@@ -65,20 +65,10 @@ from access_control.held_person_folders import (
     purge_held_artifact_files,
     restore_folder,
 )
-from access_control.people import PERSON_ROLE_ADMIN, is_administrator, team_work_owner
+from access_control.people import PERSON_ROLE_ADMIN, team_work_owner
 from access_control.people_directory import PeopleDirectory, PersonNow
 from access_control.safe_open import UnsafePath
-from custom_agents.access_runtime import send_runtime_notice_once
-from custom_agents.agent_requests import AgentUnreachable, process_host
-from custom_agents.control_runtime import stop_task_execution
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
-from custom_agents.manager_control_runtime import (
-    CommandPerson,
-    _apply_objective_control,
-    _runtime_work_roots,
-    _send_durable_response,
-    verified_command_person,
-)
 from custom_agents.schedule_management import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
@@ -90,13 +80,9 @@ from custom_agents.schedule_store import ScheduleStore, owner_canonical_user_id_
 from custom_agents.task_context_runtime import people_directory
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
 from custom_messages.contracts.control_v1 import (
-    ManagerRuntimeWorkCommand,
     MovedTeamScheduleV1,
-    PersonStandingCommandV1,
     PersonWorkOutcomeV1,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import MessageMetaType, ObjectiveStatus
 from custom_messages.system_schedules import is_person_system_schedule
 from custom_tools.openshell_sandboxes import (
     ENV_SANDBOX_NAME,
@@ -115,10 +101,6 @@ from storage.person_departure_repository import (
 
 logger = logging.getLogger(__name__)
 
-# Objectives in these states still plan more work; departure stops them.
-_RUNNING_OBJECTIVE_STATES = frozenset(
-    {ObjectiveStatus.PROPOSED, ObjectiveStatus.ACTIVE, ObjectiveStatus.BLOCKED}
-)
 # The person and chat fields of a schedule's gateway context. A moved team
 # schedule keeps none of the departed person's: the gateway's next refresh
 # fills them in for the new owner (routing_v1.PERSON_GATEWAY_FIELDS).
@@ -159,144 +141,8 @@ class DepartureDependencies:
     delete_person_team_data: Callable[[str, Optional[str]], Awaitable[list[str]]]
     send_notice_once: Callable[..., Any]
     objective_repository: Optional[ObjectiveRepository] = None
-    run_delete_records: Optional[Callable[[Callable[[str], dict[str, int]], str], dict[str, int]]] = None
     env: Optional[Mapping[str, str]] = None
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
-
-
-def _agent_dependencies(agent: Any, *, schedule_store: Any = None) -> DepartureDependencies:
-    """Build ``DepartureDependencies`` backed by a legacy manager ``agent`` object."""
-
-    from custom_tools.workspace_scope import current_instance_layout
-
-    storage = agent.task_manager.storage_settings
-    store = departure_store(agent)
-    hb_store = HeartbeatStore(storage_settings=storage, logger_=logger)
-    obj_repo = getattr(getattr(agent, "task_manager", None), "objective_repository", None)
-    ops_runtime = getattr(getattr(agent, "task_manager", None), "operations_runtime", None)
-    run_delete = (
-        ops_runtime.run_sync
-        if ops_runtime is not None and callable(getattr(ops_runtime, "run_sync", None))
-        else None
-    )
-    resolved_schedule_store: Any = (
-        schedule_store
-        if schedule_store is not None
-        else (
-            agent._ensure_schedule_store()
-            if callable(getattr(agent, "_ensure_schedule_store", None))
-            else getattr(agent, "_schedule_store", None)
-        )
-    )
-
-    async def _stop_tasks(person_id: str, reason: str, run_id: str) -> tuple[int, list[str]]:
-        tmp = PersonWorkOutcomeV1()
-        await _stop_task_trees(agent, person_id, tmp, reason=reason, command_id=run_id)
-        return tmp.tasks_stopped, list(tmp.problems)
-
-    async def _stop_objs(person_id: str, reason: str, run_id: str) -> tuple[int, list[str]]:
-        tmp = PersonWorkOutcomeV1()
-        await _stop_objectives(agent, person_id, tmp, reason=reason, command_id=run_id)
-        return tmp.objectives_stopped, list(tmp.problems)
-
-    async def _delete_team_data(person_id: str, command_id: Optional[str]) -> list[str]:
-        tmp = PersonWorkOutcomeV1()
-        await _delete_person_team_data(agent, person_id, tmp, command_id=command_id)
-        return list(tmp.problems)
-
-    def _notice(
-        *,
-        notice_id: str,
-        kind: AccessNoticeKind,
-        title: str,
-        summary: str,
-        person_id: Optional[str] = None,
-        roles: tuple[str, ...] = (),
-    ) -> Any:
-        return send_runtime_notice_once(
-            agent,
-            notice_id=notice_id,
-            kind=kind,
-            title=title,
-            summary=summary,
-            person_id=person_id,
-            roles=roles,
-        )
-
-    return DepartureDependencies(
-        team_id=str(agent.team_id),
-        actor_principal_id=str(getattr(agent, "id", "manager")),
-        people=people_directory(agent),
-        departures=store,
-        schedule_store=resolved_schedule_store,
-        heartbeat_store=hb_store,
-        layout=current_instance_layout(agent),
-        security_layer_mode=str(os.environ.get(SECURITY_LAYER_MODE_ENV) or "").strip().lower(),
-        stop_person_tasks=_stop_tasks,
-        stop_person_objectives=_stop_objs,
-        delete_person_team_data=_delete_team_data,
-        send_notice_once=_notice,
-        objective_repository=obj_repo,
-        run_delete_records=run_delete,
-        env=None,
-    )
-
-
-# -- legacy manager command wrapper (removed with .operational in Step 8 CP6) --------
-
-
-def _sender_refusal(agent: Any, command: PersonStandingCommandV1, msg_meta: MessageMeta) -> str | None:
-    """Why this command is not from the gateway for an active administrator, or None."""
-
-    if not getattr(agent, "is_team_lead", False):
-        return "manager_required"
-    person, refusal = verified_command_person(agent, msg_meta)
-    if person is None:
-        return refusal
-    if not is_administrator(person.roles):
-        return "administrator_required"
-    return None
-
-
-async def handle_person_standing_command(
-    agent: Any,
-    *,
-    command: PersonStandingCommandV1,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-) -> None:
-    """Handle the legacy manager command wrapper until gateway switches to ``people.set_standing``."""
-
-    if command.command_type == MessageMetaType.RESPONSE:
-        return
-    response = command.model_copy(deep=True)
-    response.command_type = MessageMetaType.RESPONSE
-    refusal = _sender_refusal(agent, command, msg_meta)
-    if refusal:
-        logger.warning(
-            "Refused a person standing command that is not from the gateway for an administrator. "
-            "event=person_standing_command_refused command_id=%s person_id=%s reason=%s",
-            command.command_id,
-            command.person_id,
-            refusal,
-        )
-        response.success = False
-        response.message = refusal
-    else:
-        outcome = await settle_person(agent, command.person_id, command_id=command.command_id)
-        if outcome.standing is not command.standing:
-            logger.warning(
-                "The gateway's people copy and its command disagree about a person; the manager acted on the "
-                "copy. event=person_standing_mismatch command_id=%s person_id=%s command_standing=%s copy_standing=%s",
-                command.command_id,
-                command.person_id,
-                command.standing.value,
-                outcome.standing.value if outcome.standing else None,
-            )
-        response.success = not outcome.problems
-        response.outcome = outcome
-        response.message = "settled" if response.success else "settled_with_problems"
-    await _send_durable_response(agent, content=response, incoming_header=msg_header, incoming_meta=msg_meta)
 
 
 # -- one person (shared engine) --------------------------------------------------------
@@ -307,6 +153,7 @@ async def settle_person_with_deps(
     person_id: str,
     *,
     command_id: str | None = None,
+    raise_on_lock_timeout: bool = False,
 ) -> PersonWorkOutcomeV1:
     """Bring the team's records in line with the person's current standing under a per-person DB lease."""
 
@@ -324,6 +171,8 @@ async def settle_person_with_deps(
             person_id,
             exc,
         )
+        if raise_on_lock_timeout:
+            raise
         person_now = await asyncio.to_thread(deps.people.person, person_id)
         outcome = PersonWorkOutcomeV1(standing=person_now.standing)
         outcome.problems.append(
@@ -391,150 +240,6 @@ async def _settle_person_leased(
     return outcome
 
 
-async def settle_person(agent: Any, person_id: str, *, command_id: str | None = None) -> PersonWorkOutcomeV1:
-    """Bring the manager's records in line with the person's current standing. Idempotent."""
-
-    return await settle_person_with_deps(_agent_dependencies(agent), person_id, command_id=command_id)
-
-
-async def _delete_person_team_data(
-    agent: Any,
-    person_id: str,
-    outcome: PersonWorkOutcomeV1,
-    *,
-    command_id: str | None = None,
-) -> None:
-    """Ask team services to delete the departed person's blobs and dead-letter raw copies (``team.delete_person_data``)."""
-
-    host = process_host()
-    if host is None or not hasattr(host, "delete_person_data"):
-        return
-    host_team = getattr(host, "team", None)
-    if host_team is not None and str(host_team) != str(agent.team_id):
-        return
-    person_ref = await asyncio.to_thread(people_directory(agent).person_ref, person_id)
-    if not person_ref:
-        return
-    try:
-        reply = await host.delete_person_data(person_ref)
-    except AgentUnreachable as exc:
-        logger.info(
-            "Deferred departed-person team data deletion because the lead host is not ready yet; "
-            "team services upkeep will retry. event=person_departure_team_data_deferred "
-            "person_id=%s reason=%s",
-            person_id,
-            exc,
-        )
-        if command_id is not None or not exc.clears:
-            outcome.problems.append(
-                f"Their temporary blob storage and set-aside message copies could not be cleared yet ({exc})."
-            )
-        return
-    except Exception as exc:  # noqa: BLE001 - reported; team_services upkeep retries
-        logger.warning(
-            "Could not ask team services to delete a departed person's team data. "
-            "event=person_departure_team_data_failed person_id=%s error=%s",
-            person_id,
-            exc,
-        )
-        outcome.problems.append(
-            "Their temporary blob storage and set-aside message copies could not be cleared yet."
-        )
-        return
-    reply_outcome = reply.get("outcome") if isinstance(reply, dict) else None
-    if reply_outcome == "retry_later":
-        logger.info(
-            "Departed-person dead-letter scan is continuing in the background on team services. "
-            "event=person_departure_team_data_continuing person_id=%s owners_removed=%s blobs_deleted=%s "
-            "blobs_kept=%s dlq_copies_deleted=%s dlq_copies_kept=%s",
-            person_id,
-            reply.get("owners_removed", 0),
-            reply.get("blobs_deleted", 0),
-            reply.get("blobs_kept", 0),
-            reply.get("dlq_copies_deleted", 0),
-            reply.get("dlq_copies_kept", 0),
-        )
-        return
-    if reply_outcome != "ok":
-        message = (
-            str(reply.get("message") or reply_outcome or "unknown error")
-            if isinstance(reply, dict)
-            else "invalid reply"
-        )
-        logger.warning(
-            "Team services refused or failed departed-person team data deletion. "
-            "event=person_departure_team_data_refused person_id=%s message=%s",
-            person_id,
-            message,
-        )
-        outcome.problems.append(
-            f"Their temporary blob storage and set-aside message copies could not be cleared ({message})."
-        )
-
-
-async def _stop_task_trees(
-    agent: Any, person_id: str, outcome: PersonWorkOutcomeV1, *, reason: str, command_id: str
-) -> None:
-    for root in await _runtime_work_roots(agent, person_id):
-        try:
-            result = await stop_task_execution(
-                agent,
-                task_info=root,
-                reason=reason,
-                cascade_to_subtasks=True,
-                canonical_user_id=person_id,
-                command_id=command_id,
-                send_response=False,
-            )
-        except Exception:  # noqa: BLE001 - reported; the other trees still stop
-            logger.exception(
-                "Could not stop a departed person's task. event=person_departure_task_stop_failed person_id=%s "
-                "root_task_id=%s",
-                person_id,
-                root.task.task_id,
-            )
-            outcome.problems.append(f"Task {root.task.task_id} could not be stopped.")
-            continue
-        outcome.tasks_stopped += 1
-        if not result.get("durable_cancellation_recorded"):
-            outcome.problems.append(f"Task {root.task.task_id} stopped, but its restart barrier was not saved.")
-
-
-async def _stop_objectives(
-    agent: Any, person_id: str, outcome: PersonWorkOutcomeV1, *, reason: str, command_id: str
-) -> None:
-    """Stop the person's running objectives through the objective controls, for the owner."""
-
-    objectives = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.list_user_owned_objectives,
-        owner_canonical_user_id=person_id,
-        team_id=agent.team_id,
-        limit=1000,
-        include_closed=False,
-    )
-    owner = CommandPerson(canonical_user_id=person_id, team_id=str(agent.team_id), roles=())
-    for objective in objectives:
-        if objective.status not in _RUNNING_OBJECTIVE_STATES:
-            continue
-        command = ManagerRuntimeWorkCommand(
-            command_id=f"{command_id}:{objective.objective_id}"[:200],
-            action="stop_objective",
-            scope="objective",
-            target_objective_id=objective.objective_id,
-            reason=reason,
-        )
-        response = command.model_copy(deep=True)
-        await _apply_objective_control(
-            agent, command=command, response=response, summary_override=reason, person=owner
-        )
-        if response.success:
-            outcome.objectives_stopped += 1
-        else:
-            outcome.problems.append(
-                f"Objective {objective.objective_id} could not be fully stopped ({response.message})."
-            )
-
-
 # -- schedules ---------------------------------------------------------------------------
 
 
@@ -569,12 +274,6 @@ def _clear_schedules_with_deps(
     outcome.team_schedules_moved.extend(moves.moved)
     if moves.moved:
         _tell_administrators_about_moves_with_deps(deps, person_id, moves)
-
-
-def _clear_schedules(agent: Any, person_id: str, outcome: PersonWorkOutcomeV1) -> None:
-    """Legacy agent wrapper kept for direct unit tests until Step 8 CP6."""
-
-    _clear_schedules_with_deps(_agent_dependencies(agent), person_id, outcome)
 
 
 def _is_team_schedule(schedule: Any) -> bool:
@@ -679,19 +378,6 @@ def _move_team_schedule_with_deps(
     )
 
 
-def _move_team_schedule(
-    agent: Any,
-    store: Any,
-    schedule: Any,
-    person_id: str,
-    moves: _ScheduleMoves,
-    outcome: PersonWorkOutcomeV1,
-) -> None:
-    """Legacy agent wrapper kept for direct unit tests until Step 8 CP6."""
-
-    _move_team_schedule_with_deps(_agent_dependencies(agent, schedule_store=store), schedule, person_id, moves, outcome)
-
-
 def _hand_over_heartbeat_items_with_deps(
     deps: DepartureDependencies,
     launcher: Any,
@@ -763,23 +449,25 @@ def _forget_records_with_deps(
     """Removal: delete task records, objectives, memory-review jobs and sandbox; hold memory, conversations, and folder."""
 
     store = deps.departures
-    objective_ids = store.list_objective_ids_for_person(person_id)
-    with contextlib.ExitStack() as stack:
-        lock_fn = (
-            getattr(deps.objective_repository, "objective_lifecycle_lock", None)
-            if deps.objective_repository is not None
-            else None
-        )
-        if callable(lock_fn):
-            for objective_id in sorted(objective_ids):
-                stack.enter_context(lock_fn(deps.team_id, objective_id))
-        if deps.run_delete_records is not None:
-            deleted = deps.run_delete_records(store.delete_person_records, person_id)
-        else:
-            deleted = store.delete_person_records(person_id)
+    objective_ids = sorted(store.list_objective_ids_for_person(person_id))
+    lock_fn = (
+        getattr(deps.objective_repository, "objective_lifecycle_lock", None)
+        if deps.objective_repository is not None
+        else None
+    )
+    # C23: delete each Objective one at a time under a single objective_lifecycle_lock so
+    # removal uses O(1) DB connections regardless of how many historical Objectives exist.
+    objectives_deleted = 0
+    for objective_id in objective_ids:
+        lock_ctx = lock_fn(deps.team_id, objective_id) if callable(lock_fn) else contextlib.nullcontext()
+        with lock_ctx:
+            obj_deleted = store.delete_objective_records(objective_id, owner_canonical_user_id=person_id)
+            objectives_deleted += obj_deleted.get("objectives", 0)
+
+    deleted = store.delete_person_records(person_id, include_objectives=False)
 
     outcome.task_records_deleted += deleted.get("completed_tasks", 0)
-    outcome.objectives_deleted += deleted.get("objectives", 0)
+    outcome.objectives_deleted += objectives_deleted + deleted.get("objectives", 0)
     outcome.memory_review_jobs_deleted += store.delete_memory_review_jobs(person_id)
     _delete_sandbox_with_deps(
         person_id,
@@ -1009,9 +697,18 @@ async def settle_departed_people_with_deps(
     people = await asyncio.to_thread(deps.people.people)
     for person_id, person in sorted(people.items()):
         if person.standing in _STANDING_WORDS:
-            outcome = await settle_person_with_deps(deps, person_id)
             sweep.people += 1
-            sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
+            try:
+                outcome = await settle_person_with_deps(deps, person_id)
+            except Exception as exc:  # noqa: BLE001 - reported; retried on the next sweep (C25)
+                logger.exception(
+                    "Could not settle records for a departed person during sweep. "
+                    "event=person_departure_sweep_person_failed person_id=%s",
+                    person_id,
+                )
+                sweep.problems.append(f"{person_id}: Departed records could not be settled yet ({exc}).")
+            else:
+                sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
         elif person.standing is PersonStanding.ACTIVE:
             hold = await asyncio.to_thread(deps.departures.hold_of, deps.team_id, person_id)
             if hold is not None and hold.restored_at is not None and hold.purged_at is None:
@@ -1097,41 +794,6 @@ def purge_expired_holds_with_deps(
     return purged
 
 
-async def settle_departed_people(agent: Any, *, now: datetime | None = None) -> DepartureSweep:
-    """Legacy agent wrapper over ``settle_departed_people_with_deps``."""
-
-    return await settle_departed_people_with_deps(_agent_dependencies(agent), now=now)
-
-
-def purge_expired_holds(agent: Any, *, now: datetime | None = None) -> int:
-    """Legacy agent wrapper over ``purge_expired_holds_with_deps``."""
-
-    return purge_expired_holds_with_deps(_agent_dependencies(agent), now=now)
-
-
-async def settle_departed_people_safely(agent: Any, *, when: str) -> str:
-    """``settle_departed_people`` for direct tests/callers; failures are logged, never raised."""
-
-    try:
-        sweep = await settle_departed_people(agent)
-    except Exception:  # noqa: BLE001 - the manager keeps starting; the next run tries again
-        logger.exception(
-            "Could not end the work of disabled or removed people. event=person_departure_sweep_failed when=%s",
-            when,
-        )
-        return (
-            "Ending the work of disabled or removed people failed before this review (manager log "
-            "event=person_departure_sweep_failed); report it to TeamArchitect."
-        )
-    if sweep.problems:
-        logger.warning(
-            "Ended departed people's work with problems. event=person_departure_sweep_problems when=%s problems=%s",
-            when,
-            " | ".join(sweep.problems),
-        )
-    return sweep.instruction_sentence()
-
-
 async def read_latest_departure_sweep_summary(agent: Any, *, when: str) -> str:
     """Read-only view of ``team_services``'s latest departure sweep for lead startup and maintenance (C05)."""
 
@@ -1181,13 +843,8 @@ __all__ = [
     "SECURITY_LAYER_MODE_ENV",
     "TEAM_SCHEDULES_MOVED_NOTICE_PREFIX",
     "departure_store",
-    "handle_person_standing_command",
-    "purge_expired_holds",
     "purge_expired_holds_with_deps",
     "read_latest_departure_sweep_summary",
-    "settle_departed_people",
-    "settle_departed_people_safely",
     "settle_departed_people_with_deps",
-    "settle_person",
     "settle_person_with_deps",
 ]

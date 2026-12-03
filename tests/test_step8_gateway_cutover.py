@@ -1,0 +1,517 @@
+"""End-to-end gateway cutover tests for Step 8 Checkpoint 5 (A1–A6, C11, C28).
+
+Exercises the real gateway application services (``UserGateway``,
+``GatewayOperationalControlApplication``, ``GatewayTaskProgressService``,
+``GatewayClarificationCoordinator``, ``GatewayThreadGuidance``,
+``GatewayPersonLifecycle``, ``GatewayPersonDeparture``) directly against the
+real protocol 1 ``team_services`` handlers (``TaskOperations``,
+``ObjectiveOperations``, ``PersonStandingOperations``) over signed protocol 1
+command frames and ``UA1_BLOBS``.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from assistant_gateway.application.identity_service import ResolvedGatewayUser
+from assistant_gateway.application.operational_control import GatewayStopControlRequest
+from assistant_gateway.application.task_progress import GatewayTaskProgressRequest
+from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from assistant_gateway.config import GatewayInstanceConfig
+from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
+from assistant_gateway.gateway import UserGateway
+from assistant_gateway.store import GatewayStateStore
+from custom_messages.contracts.access_v2 import PersonStanding
+from custom_messages.enums import ObjectiveStatus
+from custom_messages.records.objectives import ObjectiveScheduleLink, ObjectiveSuccessCriterion
+from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
+from custom_transport.protocol1.authority_tokens import command_token
+from custom_transport.protocol1.live import build_frame
+from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
+from storage.team_custody_repository import STATE_QUEUED, TeamCustodyRepository
+from team_services.person_steering import PersonSteeringService
+from team_services.tasks import TaskOperations
+from tests.protocol1_work_support import attach_gateway_protocol1_work
+from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
+from tests.test_step8_objectives_operations import LEAD_TYPE, _seed_objective, _seed_objective_schedule
+from tests.test_step8_people_set_standing import _set_person_standing, _standing_env
+from tests.test_step8_tasks_inventory_cancel import _seed_task
+
+NOW = datetime(2026, 12, 3, 18, 0, 0, tzinfo=timezone.utc)
+ALICE_ID = "usr_alice_cutover"
+ADMIN_ID = "usr_admin_cutover"
+
+
+class _RealTeamServicesAdapter:
+    """Signs gateway commands into real protocol 1 frames and dispatches to real team_services handlers."""
+
+    def __init__(self, *, env: dict[str, Any], handlers: dict[str, Any]) -> None:
+        self._env = env
+        self._handlers = handlers
+        self.calls: list[tuple[str, dict[str, Any], str, str]] = []
+
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        person_ref: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        self.calls.append((kind, dict(body), person_ref, request_id))
+        handler = self._handlers.get(kind)
+        if handler is None and kind == "team.delete_person_data":
+            return {
+                "outcome": "ok",
+                "deleted_blobs": 0,
+                "deleted_dead_letters": 0,
+                "skipped_dead_letters": 0,
+            }
+        if handler is None and kind == "schedules.install":
+            return {"outcome": "ok", "schedule_id": "sched_mem_1", "created": True}
+        assert handler is not None, f"Unhandled command {kind!r}"
+        gw_id = self._env["gw_id"]
+        clock = self._env["clock"]
+        tok = command_token(
+            gw_id,
+            team=TEAM,
+            command_id=request_id,
+            person_ref=person_ref,
+            issued=clock.now,
+        )
+        subject = f"ua.v1.{TEAM}.{gw_id.certificate.runtime}.svc.team"
+        unsigned = build_frame(
+            kind,
+            dict(body),
+            {"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issuer=gw_id.issuer(TEAM),
+            issued=clock.now,
+            subject=subject,
+            authority=tok,
+        )
+        signed = sign_frame(unsigned, gw_id.keys.application_key)
+        verified = verify_frame(
+            json.dumps(signed, separators=(",", ":")).encode("utf-8"),
+            trust=self._env["trust"].store,
+            receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services"),
+            arrived_on=subject,
+            now=clock.now,
+            replay=lambda _key: None,
+        )
+        return await handler.handle(verified)
+
+
+def _build_cutover_world(tmp_path: Path, *, mid_turn_steering_enabled: bool = True) -> dict[str, Any]:
+    """Wire a real ``UserGateway`` to real protocol 1 ``team_services`` sharing one SQLite database."""
+
+    config = GatewayInstanceConfig.create(
+        instance_name="step8_cutover",
+        instance_root=str(tmp_path / "instance"),
+        team_id=TEAM,
+        timezone="UTC",
+        manager_agent_id="lead_1",
+        response_queue_name=f"{TEAM}_gateway_responses",
+        heartbeat_enabled=False,
+        quiet_hours_enabled=False,
+    )
+    config.user.canonical_user_id = ALICE_ID
+    config.user.display_name = "Alice"
+
+    storage = config.manager_storage_settings
+    env = _standing_env(storage, tmp_path)
+    gw_store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    alice = gw_store.create_gateway_user(
+        display_name="Alice",
+        timezone="UTC",
+        canonical_user_id=ALICE_ID,
+    )
+    gw_store.create_team_membership(
+        canonical_user_id=alice.canonical_user_id,
+        team_id=TEAM,
+        role="member",
+    )
+    admin = gw_store.create_gateway_user(
+        display_name="Admin",
+        timezone="UTC",
+        canonical_user_id=ADMIN_ID,
+    )
+    gw_store.create_team_membership(
+        canonical_user_id=admin.canonical_user_id,
+        team_id=TEAM,
+        role="owner",
+    )
+
+    alice_ref = _set_person_standing(
+        env["access_repo"],
+        person_id=ALICE_ID,
+        standing=PersonStanding.ACTIVE,
+        roles=("member",),
+        now=env["clock"].now,
+    )
+    admin_ref = _set_person_standing(
+        env["access_repo"],
+        person_id=ADMIN_ID,
+        standing=PersonStanding.ACTIVE,
+        roles=("owner", "admin"),
+        now=env["clock"].now,
+    )
+
+    steering_service = PersonSteeringService(
+        team_id=TEAM,
+        repository=env["custody_repo"],
+        outbox_fn=lambda: env["outbox"],
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: env["clock"].now,
+    )
+    task_ops = TaskOperations(
+        team_id=TEAM,
+        custody_repository=env["custody_repo"],
+        custody_service=env["custody_service"],
+        stopper=env["stopper"],
+        people=env["people"],
+        schedule_store=env["schedule_store"],
+        plan_repository=env["plan_repo"],
+        activity=env["activity"],
+        steering=steering_service,
+        mid_turn_steering_for=lambda _agent_type: {"enabled": mid_turn_steering_enabled},
+        lead_agent_type=LEAD_TYPE,
+        clock=lambda: env["clock"].now,
+    )
+
+    handlers: dict[str, Any] = {}
+    for kind in ("tasks.inventory", "tasks.cancel", "tasks.progress", "tasks.probe", "tasks.steer"):
+        handlers[kind] = task_ops
+    for kind in (
+        "objectives.list",
+        "objectives.pause",
+        "objectives.resume",
+        "objectives.stop",
+        "objectives.abandon",
+        "objectives.delete",
+    ):
+        handlers[kind] = env["obj_ops"]
+    handlers["people.set_standing"] = env["ops"]
+
+    adapter = _RealTeamServicesAdapter(env=env, handlers=handlers)
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        state_store=gw_store,
+        team_services=adapter,
+    )
+    p1_gw = attach_gateway_protocol1_work(gateway)
+    gateway._operational_controls._blobs = env["obj_ops"]._blobs
+    gateway._task_progress_service._delivery_refs = p1_gw.delivery_refs
+
+    return {
+        **env,
+        "config": config,
+        "gateway": gateway,
+        "gw_store": gw_store,
+        "adapter": adapter,
+        "p1_gw": p1_gw,
+        "alice_ref": alice_ref,
+        "admin_ref": admin_ref,
+    }
+
+
+@pytest.mark.asyncio
+async def test_gateway_stop_inventory_and_cancel_against_real_task_operations(tmp_path: Path) -> None:
+    """A1 + C11: gateway /stop inventory and cancel run over signed svc.team.tasks.* against real TaskOperations."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    custody_repo: TeamCustodyRepository = w["custody_repo"]
+    session = gateway.application.start_new_session()
+    now = w["clock"].now
+
+    _seed_task(
+        custody_repo,
+        task_id="task_queued_1",
+        person_ref=w["alice_ref"],
+        now=now,
+        conversation_id=session.conversation_id,
+        delivery_ref="dr_alice_1",
+    )
+    _seed_task(
+        custody_repo,
+        task_id="task_claimed_1",
+        person_ref=w["alice_ref"],
+        now=now,
+        conversation_id=session.conversation_id,
+        delivery_ref="dr_alice_1",
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+
+    inv_resp = await gateway._operational_controls.stop(
+        GatewayStopControlRequest(session_key=session.session_key)
+    )
+    assert inv_resp.message_type == "runtime_work_control"
+    assert "task_queued_1" in inv_resp.text
+    assert "task_claimed_1" in inv_resp.text
+    assert w["adapter"].calls[-1][0] == "tasks.inventory"
+
+    cancel_q = await gateway._operational_controls.stop(
+        GatewayStopControlRequest(
+            session_key=session.session_key,
+            action="cancel",
+            target_task_id="task_queued_1",
+        )
+    )
+    assert w["adapter"].calls[-1][0] == "tasks.cancel"
+    assert "task_queued_1" in cancel_q.text
+    assert "1 task(s) withdrawn" in cancel_q.text
+    assert custody_repo.get(TEAM, "task_queued_1").state != STATE_QUEUED
+
+    cancel_c = await gateway._operational_controls.stop(
+        GatewayStopControlRequest(
+            session_key=session.session_key,
+            action="cancel",
+            target_task_id="task_claimed_1",
+        )
+    )
+    assert "task_claimed_1" in cancel_c.text
+    assert "1 active task(s) awaiting stop confirmation" in cancel_c.text
+    assert custody_repo.get(TEAM, "task_claimed_1").stop_requested is True
+
+
+@pytest.mark.asyncio
+async def test_gateway_objectives_list_hydrates_details_blob_and_controls_with_digest(tmp_path: Path) -> None:
+    """A2: gateway objectives.list hydrates UA1_BLOBS details_file and objectives.pause/resume enforces seen_version."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    obj_repo = w["obj_repo"]
+    session = gateway.application.start_new_session()
+
+    huge_outcome = "All gateway ops run over signed svc.team.* " + ("x" * 16_000)
+    _seed_objective_schedule(
+        w["schedule_store"],
+        schedule_id="sched_obj_1",
+        objective_id="obj_cutover_1",
+        owner_id=ALICE_ID,
+    )
+    _seed_objective(
+        obj_repo,
+        objective_id="obj_cutover_1",
+        owner_canonical_user_id=ALICE_ID,
+        title="Ship Step 8 Gateway Cutover",
+        desired_outcome=huge_outcome,
+        status=ObjectiveStatus.ACTIVE,
+        success_criteria=[
+            ObjectiveSuccessCriterion(
+                criterion_id="sc_1",
+                description="Zero .operational traffic",
+                status="open",
+            )
+        ],
+        schedule_links=[
+            ObjectiveScheduleLink(
+                schedule_id="sched_obj_1",
+                schedule_name="Daily cutover check",
+            )
+        ],
+    )
+
+    objectives = await gateway._operational_controls.list_objectives(
+        session_key=session.session_key
+    )
+    assert len(objectives) == 1
+    view = objectives[0]
+    assert view.objective_id == "obj_cutover_1"
+    assert view.title == "Ship Step 8 Gateway Cutover"
+    assert view.desired_outcome == huge_outcome
+    assert [sc.criterion_id for sc in view.success_criteria] == ["sc_1"]
+    assert list(view.schedule_ids) == ["sched_obj_1"]
+    assert view.record_digest
+
+    paused = await gateway._operational_controls.control_objective(
+        action="pause",
+        objective_id="obj_cutover_1",
+        expected_digest=view.record_digest,
+        session_key=session.session_key,
+    )
+    assert paused.success is True
+    assert paused.status == ObjectiveStatus.PAUSED.value
+
+    stale = await gateway._operational_controls.control_objective(
+        action="resume",
+        objective_id="obj_cutover_1",
+        expected_digest=view.record_digest,
+        session_key=session.session_key,
+    )
+    assert stale.success is False
+    assert "changed" in stale.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_gateway_progress_probe_and_steer_against_real_task_operations(tmp_path: Path) -> None:
+    """A3: tasks.progress, tasks.probe (including outage resilience), and tasks.steer run end-to-end."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    custody_repo: TeamCustodyRepository = w["custody_repo"]
+    session = gateway.application.start_new_session()
+    now = w["clock"].now
+
+    idle_resp = await gateway._task_progress_service.request(
+        GatewayTaskProgressRequest(session_key=session.session_key)
+    )
+    assert idle_resp.text == "No task is currently running for this conversation."
+    assert w["adapter"].calls[-1][0] == "tasks.progress"
+
+    _seed_task(
+        custody_repo,
+        task_id="task_live_a3",
+        person_ref=w["alice_ref"],
+        now=now,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+
+    active_resp = await gateway._task_progress_service.request(
+        GatewayTaskProgressRequest(session_key=session.session_key)
+    )
+    assert active_resp.message_type == "task_progress_status"
+    assert "No task is currently running" not in active_resp.text
+
+    gateway.state_store.record_request(
+        correlation_id="corr_live_a3",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Start task",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_live_a3",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_live_a3")
+    assert running is not None
+    held = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_a3",
+        running=running,
+        text="Focus on the API layer first",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_a3",
+        session_key=session.session_key,
+        request_text="Focus on the API layer first",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held,
+    )
+    steer_reply = await gateway._thread_guidance.deliver("corr_steer_a3")
+    assert steer_reply.text == "👍"
+    assert gateway._request_service.get_held_guidance("corr_steer_a3") is None
+    assert w["adapter"].calls[-1][0] == "tasks.steer"
+
+    gateway.state_store.add_pending_query(
+        session_key=session.session_key,
+        correlation_id="corr_live_a3",
+        task_query_id="q_a3_1",
+        parent_task_id="task_live_a3",
+        conversation_id=session.conversation_id,
+        query_text="Which environment?",
+    )
+    gateway.state_store.mark_pending_query_shown("q_a3_1")
+    assert await gateway.application.waiting_question_id(session.session_key) == "q_a3_1"
+    assert w["adapter"].calls[-1][0] == "tasks.probe"
+
+    orig_cmd = w["adapter"].command
+    w["adapter"].command = AsyncMock(side_effect=TeamServicesUnavailable("temporary outage"))  # type: ignore[method-assign]
+    try:
+        assert await gateway.application.waiting_question_id(session.session_key) == "q_a3_1"
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+
+    custody_repo.record_task_result_copy(
+        team_id=TEAM,
+        task_id="task_live_a3",
+        sender_agent_id="lead_1",
+        sender_is_team_services=False,
+        outcome_state="completed",
+        outcome_custody_token=1,
+        now=now + timedelta(seconds=5),
+    )
+    assert await gateway.application.waiting_question_id(session.session_key) is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_person_lifecycle_and_c28_departure_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A4 + C28: people.set_standing runs end-to-end and GatewayPersonDeparture.hold/restore take person_departure_lock."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    dep_repo: PersonDepartureRepository = w["dep_repo"]
+    lifecycle = gateway._person_lifecycle
+    departure = gateway._person_lifecycle._records
+    admin_user = gateway.state_store.get_gateway_user(ADMIN_ID)
+    assert admin_user is not None
+    actor = ResolvedGatewayUser(
+        user=admin_user,
+        memberships=tuple(gateway.state_store.list_team_memberships(ADMIN_ID)),
+    )
+
+    disabled_text = await lifecycle.set_enabled(
+        actor=actor,
+        target=ALICE_ID,
+        enabled=False,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+    assert "disabled" in disabled_text.lower()
+    assert any(call[0] == "people.set_standing" for call in w["adapter"].calls)
+    assert w["access_repo"].team_person(TEAM, ALICE_ID).standing == PersonStanding.DISABLED
+
+    orig_lock = PersonDepartureRepository.person_departure_lock
+
+    def _fast_timeout_lock(
+        self: PersonDepartureRepository,
+        team_id: str,
+        person_id: str,
+        *,
+        timeout_seconds: float = 0.05,
+        lease_seconds: float = 30.0,
+    ) -> Any:
+        return orig_lock(self, team_id, person_id, timeout_seconds=0.05, lease_seconds=lease_seconds)
+
+    held_lock = dep_repo.person_departure_lock(TEAM, ALICE_ID, timeout_seconds=1.0)
+    held_lock.__enter__()
+    try:
+        monkeypatch.setattr(PersonDepartureRepository, "person_departure_lock", _fast_timeout_lock)
+        with pytest.raises(PersonDepartureLockTimeout):
+            departure.hold(ALICE_ID, until=NOW + timedelta(days=30))
+        with pytest.raises(PersonDepartureLockTimeout):
+            departure.restore(ALICE_ID)
+    finally:
+        monkeypatch.setattr(PersonDepartureRepository, "person_departure_lock", orig_lock)
+        held_lock.__exit__(None, None, None)
+
+    removed_text = await lifecycle.remove(
+        actor=actor,
+        target=ALICE_ID,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+    assert "removed" in removed_text.lower()
+    assert dep_repo.hold_of(TEAM, ALICE_ID) is not None
+
+    restored_text = await lifecycle.restore(
+        actor=actor,
+        target=ALICE_ID,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+    assert "back to the team" in restored_text.lower()
+    assert w["access_repo"].team_person(TEAM, ALICE_ID).standing == PersonStanding.ACTIVE

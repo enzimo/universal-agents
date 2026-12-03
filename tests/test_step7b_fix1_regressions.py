@@ -47,7 +47,6 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import ControlType, MessageMetaType, ProgressState
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.durable_receiver import DeferDelivery
 from custom_transport.subjects import NatsSubjectMapper
@@ -1129,16 +1128,10 @@ async def test_f20_publish_subject_and_operational_gate_enforce_moved_boundaries
     )
     with pytest.raises(RuntimeError, match="moved to protocol 1"):
         await adapter.publish_subject(subject="team_sec3.agent.w2.work", envelope=task_env)
-    with pytest.raises(RuntimeError, match="cannot be published to the legacy operational subject"):
-        await adapter.publish(
-            envelope=task_env, routing_key="w2", options=TransportPublishOptions(operational=True)
-        )
-    with pytest.raises(RuntimeError, match="cannot be published to the legacy operational subject"):
-        await adapter.publish_subject(
-            subject="team_sec3.operational",
-            envelope=ctrl_env,
-            options=TransportPublishOptions(operational=True),
-        )
+    with pytest.raises(RuntimeError, match="deleted in step 8"):
+        await adapter.publish_subject(subject="team_sec3.operational", envelope=task_env)
+    with pytest.raises(RuntimeError, match="deleted in step 8"):
+        await adapter.publish_subject(subject="team_sec3.operational", envelope=ctrl_env)
 
 
 # ---------------------------------------------------------------------------

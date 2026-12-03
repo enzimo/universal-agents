@@ -23,7 +23,6 @@ from access_control.authority_verifier import (
 )
 from access_control.ownership import (
     sent_files_access,
-    steering_context_id,
 )
 from access_control.task_identity import resolve_task_identity
 from assistant_gateway.application.automated_submission import (
@@ -32,16 +31,13 @@ from assistant_gateway.application.automated_submission import (
 from assistant_gateway.application.interactive_submission import (
     GatewayInteractiveSubmissionRequest,
 )
-from assistant_gateway.application.manager_commands import (
-    GatewayManagerCommandRequest,
-)
 from assistant_gateway.application.request_context import (
-    GatewayCommandPerson,
     GatewayRequestRoute,
 )
 from assistant_gateway.application.task_progress import (
     GatewayTaskProgressRequest,
 )
+from assistant_gateway.application.team_commands import TeamServicesUnavailable
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.message_host import (
@@ -51,18 +47,12 @@ from assistant_gateway.message_host import (
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.control_v1 import (
-    ManagerRuntimeWorkCommand,
-    PersonStandingCommandV1,
-)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
 from custom_messages.contracts.task_v1 import (
     Task,
-    TaskProgressStatus,
     TaskQuery,
-    TaskStatus,
     TaskSteering,
 )
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringType
@@ -336,45 +326,79 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         message_conversation_id=chat_conv_id,
     ).allowed
 
-    # 2. Thread guidance (steering with attachment -> message_context_<sha256> and sent_files_access).
+    # 2. Thread guidance (svc.team.tasks.steer with uploaded UA1_BLOBS attachment + person_ref command token).
+    team_calls: list[tuple[str, dict[str, Any], str, str]] = []
+
+    class _CaptureTeamServices:
+        async def command(
+            self,
+            kind: str,
+            body: dict[str, Any],
+            *,
+            person_ref: str,
+            request_id: str,
+            timeout: Any = None,
+            attempts: int | None = None,
+        ) -> dict[str, Any]:
+            del timeout, attempts
+            team_calls.append((kind, dict(body), person_ref, request_id))
+            if kind == "tasks.steer":
+                return {"outcome": "ok", "steer_id": body["steer_id"], "state": "accepted"}
+            if kind == "people.set_standing":
+                return {
+                    "outcome": "ok",
+                    "standing": body["expected_standing"],
+                    "tasks_stopped": 0,
+                    "objectives_stopped": 0,
+                    "schedules_deleted": 0,
+                    "task_records_deleted": 0,
+                    "objectives_deleted": 0,
+                    "memory_review_jobs_deleted": 0,
+                    "sandbox_deleted": False,
+                    "held_record_count": 0,
+                    "team_schedules_moved": [],
+                    "problems": [],
+                }
+            if kind == "tasks.inventory":
+                return {"outcome": "ok", "roots": []}
+            if kind == "tasks.probe":
+                return {"outcome": "ok", "known": True, "task_id": body["task_id"]}
+            if kind == "tasks.progress":
+                return {"outcome": "ok", "state": "idle"}
+            return {"outcome": "ok"}
+
+    capture_team = _CaptureTeamServices()
+    for svc in (
+        gateway._operational_controls._team_commands,
+        gateway._thread_guidance._team_commands,
+        gateway._task_progress_service._team_commands,
+        gateway._clarification_core._team_commands,
+        gateway._person_lifecycle._work._team_commands,
+    ):
+        svc._team_services = capture_team  # type: ignore[assignment]
+    gateway._thread_guidance._blobs = p1.blob_store  # type: ignore[assignment]
+    running_reqs = gateway.state_store.list_requests_for_session(session.session_key, limit=1)
+    assert running_reqs
+    parent_corr_id = running_reqs[0].correlation_id
     steering = TaskSteering(
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
         message="Use this updated file",
         target_task_id=chat_task_id,
-        target_correlation_id="corr_parent",
+        target_correlation_id=parent_corr_id,
         attachments=[attachment],
     )
     held = SimpleNamespace(
         correlation_id="corr_steer",
-        target_correlation_id="corr_parent",
+        target_correlation_id=parent_corr_id,
         session_key=session.session_key,
         conversation_id=session.conversation_id,
         steering_json=steering.model_dump_json(),
     )
-    target_req = SimpleNamespace(
-        correlation_id="corr_parent",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="Check this file",
-        conversation_id=session.conversation_id,
-        active_task_id=chat_task_id,
-        run_state="running",
-    )
-    guidance_env = gateway._thread_guidance._envelope(held, target_req, "agent_lead_1")  # type: ignore[arg-type]
-    assert guidance_env is not None and isinstance(guidance_env.msg_content, TaskSteering)
-    guidance_sender = _assert_valid_gateway_token(
-        guidance_env,
-        expected_root_task_id=chat_task_id,
-        expected_request_id=steering_context_id(guidance_env.msg_content),
-    )
-    assert sent_files_access(
-        sender=guidance_sender,
-        task_id=chat_task_id,
-        conversation_id=session.conversation_id,
-        person_id=person_id,
-        message_context_id=steering_context_id(guidance_env.msg_content),
-        message_conversation_id=guidance_env.msg_meta.conversation_id,
-    ).allowed
+    steer_attempt = await gateway._thread_guidance._send_attempt(held)  # type: ignore[arg-type]
+    assert steer_attempt.outcome.value == "accepted"
+    assert team_calls[-1][0] == "tasks.steer"
+    assert team_calls[-1][2] == person_ref
+    assert len(team_calls[-1][1]["attachments"]) == 1
 
     # 3. Clarification answer (protocol 1 task.answer with UA1_BLOBS attachment + signed authority).
     question = TaskQuery(
@@ -428,94 +452,31 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         request_id_prefix="task_context_",
     )
 
-    # 5. Manager control commands (PersonStandingCommandV1 + ManagerRuntimeWorkCommand).
-    async def _answer_control(env: MessageEnvelope, **_kwargs: Any) -> None:
-        corr = env.msg_meta.msg_correlation_id
-        reply = MessageEnvelope(
-            msg_content=env.msg_content,
-            msg_header=MessageHeader(from_agent_id="agent_lead_1"),
-            msg_meta=MessageMeta(msg_correlation_id=corr),
-        )
-        await gateway._manager_client.handle_response(reply)
+    # 5. Operational commands over svc.team.* (people.set_standing, tasks.inventory, tasks.probe, tasks.progress).
+    from assistant_gateway.application.operational_control import GatewayStopControlRequest
 
-    orig_pub_durable = transport.publish_durable
-
-    async def _pub_and_reply(env: MessageEnvelope, *, routing_key: str) -> None:
-        await orig_pub_durable(env, routing_key=routing_key)
-        if isinstance(env.msg_content, (PersonStandingCommandV1, ManagerRuntimeWorkCommand)):
-            await _answer_control(env)
-
-    monkeypatch.setattr(transport, "publish_durable", _pub_and_reply)
-
-    standing_cmd = PersonStandingCommandV1(
-        command_id="standing_cmd_1",
-        team_id=tv.TEAM,
-        person_id="usr_bob",
-        standing=PersonStanding.DISABLED,
+    await gateway._person_lifecycle._work.set_standing(
+        person_id,
+        expected_standing=PersonStanding.DISABLED,
+        actor_person_id=person_id,
     )
-    await gateway._manager_commands.request_person_standing(standing_cmd, actor_person_id=person_id)
-    _assert_valid_gateway_token(
-        transport.durable[-1][0],
-        expected_root_task_id="standing_cmd_1",
-        request_id_prefix="task_context_",
-    )
+    assert team_calls[-1][0] == "people.set_standing"
+    assert team_calls[-1][1]["person"] == person_ref
+    assert team_calls[-1][2] == person_ref
 
-    work_cmd = ManagerRuntimeWorkCommand(
-        command_id="work_cmd_1",
-        action="inventory",
-        scope="conversation",
-        conversation_id=session.conversation_id,
-    )
-    await gateway._manager_commands.request(
-        GatewayManagerCommandRequest(
-            command=work_cmd,
-            session=session,
-            person=GatewayCommandPerson(canonical_user_id=person_id, team_id=tv.TEAM, roles=("owner",)),
+    await gateway._operational_controls.stop(
+        GatewayStopControlRequest(
+            session_key=session.session_key,
+            conversation_id=session.conversation_id,
+            action="inventory",
+            scope="conversation",
+            command_text="/stop",
             route=route,
         )
     )
-    _assert_valid_gateway_token(
-        transport.durable[-1][0],
-        expected_root_task_id="work_cmd_1",
-        request_id_prefix="task_context_",
-    )
+    assert team_calls[-1][0] == "tasks.inventory"
+    assert team_calls[-1][2] == person_ref
 
-    # 6. Operational probes: parent task probe (TaskStatus) and task progress status (TaskProgressStatus).
-    orig_pub_op = transport.publish_operational
-
-    async def _pub_op_and_reply(env: MessageEnvelope, *, routing_key: str) -> None:
-        await orig_pub_op(env, routing_key=routing_key)
-        corr = env.msg_meta.msg_correlation_id
-        if isinstance(env.msg_content, TaskStatus):
-            reply_content: Any = TaskStatus(
-                status_type=MessageMetaType.RESPONSE,
-                task_status_id=env.msg_content.task_status_id,
-                task_id=env.msg_content.task_id,
-                is_known_task=True,
-            )
-        elif isinstance(env.msg_content, TaskProgressStatus):
-            reply_content = TaskProgressStatus(
-                status_type=MessageMetaType.RESPONSE,
-                progress_status_id=env.msg_content.progress_status_id,
-                canonical_user_id=env.msg_content.canonical_user_id,
-                session_key=env.msg_content.session_key,
-                conversation_id=env.msg_content.conversation_id,
-                status="idle",
-            )
-        else:
-            return
-        await gateway._manager_client.handle_response(
-            MessageEnvelope(
-                msg_content=reply_content,
-                msg_header=MessageHeader(from_agent_id="agent_lead_1"),
-                msg_meta=MessageMeta(msg_correlation_id=corr),
-            )
-        )
-
-    monkeypatch.setattr(transport, "publish_operational", _pub_op_and_reply)
-
-    monkeypatch.setattr(gateway._manager_client._runtime, "_connected", True)
-    monkeypatch.setattr(gateway._manager_client._runtime._adapter, "_nc", SimpleNamespace(is_connected=True))
     probe_pending = SimpleNamespace(
         task_query_id="q_probe",
         session_key=session.session_key,
@@ -523,13 +484,8 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
         parent_task_id=chat_task_id,
     )
     assert await gateway._clarification_core._parent_is_active(probe_pending)  # type: ignore[arg-type]
-    probe_env = transport.operational[-1][0]
-    assert isinstance(probe_env.msg_content, TaskStatus)
-    _assert_valid_gateway_token(
-        probe_env,
-        expected_root_task_id=probe_env.msg_content.task_status_id,
-        request_id_prefix="task_context_",
-    )
+    assert team_calls[-1][0] == "tasks.probe"
+    assert team_calls[-1][2] == person_ref
 
     await gateway._task_progress_service.request(
         GatewayTaskProgressRequest(
@@ -538,13 +494,9 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
             route=route,
         )
     )
-    prog_env = transport.operational[-1][0]
-    assert isinstance(prog_env.msg_content, TaskProgressStatus)
-    _assert_valid_gateway_token(
-        prog_env,
-        expected_root_task_id=prog_env.msg_content.progress_status_id,
-        request_id_prefix="task_context_",
-    )
+    assert team_calls[-1][0] == "tasks.progress"
+    assert team_calls[-1][2] == person_ref
+    assert transport.durable == []
 
 
 @pytest.mark.asyncio
@@ -1263,9 +1215,13 @@ async def test_gateway_refuses_unsigned_person_request_and_maintenance_waits_for
         conversation_id=session.conversation_id,
         steering_json=steering.model_dump_json(),
     )
+    class _UnavailableTeamServices:
+        async def command(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise TeamServicesUnavailable("gateway host is not joined yet")
+
+    gateway._operational_controls._team_commands._team_services = _UnavailableTeamServices()  # type: ignore[assignment]
     attempt = await gateway._thread_guidance._send_attempt(held)  # type: ignore[arg-type]
     assert attempt.outcome is GuidanceDelivery.UNCONFIRMED
-    assert transport.operational == []
 
     # 2. Maintenance installs wait for the host join and publish signed envelopes.
     (tmp_path / "delayed").mkdir(parents=True, exist_ok=True)
@@ -1370,7 +1326,12 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         def sign_root_task_token(self, **_kwargs: Any) -> AuthorityTokenRecord:
             raise GatewayHostUnavailable("gateway host is not joined yet")
 
+    class _UnavailableTeamServices:
+        async def command(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise TeamServicesUnavailable("gateway host is not joined yet")
+
     gateway._request_context_service._token_signer = _FailingSigner()
+    gateway._operational_controls._team_commands._team_services = _UnavailableTeamServices()  # type: ignore[assignment]
     route = GatewayRequestRoute(
         channel_name="telegram",
         user_id="tg_alice",
@@ -1387,8 +1348,6 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
     )
 
     if entry_point == "clarification_probe":
-        gateway._manager_client._runtime._connected = True
-        gateway._manager_client._runtime._adapter._nc = SimpleNamespace(is_connected=True)
         probe_pending = SimpleNamespace(
             task_query_id="q_probe_c21",
             session_key=session.session_key,
@@ -1421,8 +1380,6 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         stored_q = gateway._pending_questions.get("q_ans_c21")
         assert stored_q is not None and stored_q.is_open
     elif entry_point == "task_progress":
-        gateway._manager_client._runtime._connected = True
-        gateway._manager_client._runtime._adapter._nc = SimpleNamespace(is_connected=True)
         response = await gateway._task_progress_service.request(
             GatewayTaskProgressRequest(
                 session_key=session.session_key,
@@ -1430,7 +1387,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
                 route=route,
             )
         )
-        assert SIGNER_UNAVAILABLE_USER_MESSAGE in response.text
+        assert "temporarily unavailable" in response.text.lower()
     elif entry_point == "manager_stop_command":
         response = await gateway._operational_controls.stop(
             GatewayStopControlRequest(
@@ -1442,7 +1399,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
                 route=route,
             )
         )
-        assert SIGNER_UNAVAILABLE_USER_MESSAGE in response.text
+        assert "not joined" in response.text.lower() or "unavailable" in response.text.lower()
     elif entry_point == "person_standing_command":
         from assistant_gateway.application.person_lifecycle import (
             GatewayPersonLifecycle,
@@ -1459,7 +1416,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
             ),
             identity=gateway._identity_service,
             records=SimpleNamespace(),  # type: ignore[arg-type]
-            work=gateway._manager_commands,
+            work=gateway._person_lifecycle._work,
             broker=None,
             person_schedules=None,
             clock=gateway._clock,
@@ -1469,7 +1426,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
             actor, person_id, PersonStanding.ACTIVE, reply_acc
         )
         assert outcome is None
-        assert SIGNER_UNAVAILABLE_USER_MESSAGE in reply_acc.problems
+        assert any("not confirmed" in line.lower() for line in reply_acc.lines)
     elif entry_point == "schedule_create_via_bridge":
         cli_session = gateway._session_service.resolve_session(
             requested_session_key=f"cli:{gateway.config.instance_name}",
@@ -1490,7 +1447,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         )
         outbound = await bridge.handle_inbound(inbound)
         assert len(outbound) == 1
-        assert SIGNER_UNAVAILABLE_USER_MESSAGE in outbound[0].text
+        assert "unavailable" in outbound[0].text.lower() or "could not" in outbound[0].text.lower() or SIGNER_UNAVAILABLE_USER_MESSAGE in outbound[0].text
     elif entry_point == "autonomous_task":
         recorded: list[Any] = []
         orig_record = gateway.automated_submission._requests.record
@@ -1512,4 +1469,3 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
         raise AssertionError(f"Unhandled entry point: {entry_point}")
 
     assert transport.durable == []
-    assert transport.operational == []

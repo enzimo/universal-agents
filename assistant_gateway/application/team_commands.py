@@ -36,8 +36,13 @@ _READ_KINDS = frozenset({
     "memory.list", "memory.show", "topics.list_tags", "topics.find_threads",
     "knowledge.list", "knowledge.read", "knowledge.history", "knowledge.list_contributions",
     "knowledge.count_contributions", "knowledge.read_contribution",
-    "tasks.list", "tasks.list_finished", "schedules.list",
+    "tasks.list", "tasks.list_finished", "tasks.inventory", "tasks.progress", "tasks.probe",
+    "schedules.list", "objectives.list",
 })
+# Contract command-id field name when it is not ``request_id`` (``command_binding_id``).
+_COMMAND_ID_FIELD = {
+    "tasks.steer": "steer_id",
+}
 
 
 class TeamServicesUnavailable(RuntimeError):
@@ -120,20 +125,23 @@ class GatewayTeamCommandService:
         person_id: str,
         request_id: str | None = None,
         person_ref: str | None = None,
+        attempts: int | None = None,
     ) -> dict[str, Any]:
-        """``body`` without its ``request_id``: each call is a new command with a fresh id (module docstring)."""
+        """``body`` without its command id (``request_id`` or ``steer_id``): each call uses a fresh id."""
 
         reference = person_ref if person_ref is not None else await self.resolve_person_ref(person_id, kind=kind)
         resolved_request_id = request_id if request_id is not None else self._request_ids()
-        command = {"request_id": resolved_request_id, **body}
-        for attempt in range(1, SEND_ATTEMPTS + 1):
+        id_field = _COMMAND_ID_FIELD.get(kind, "request_id")
+        command = {id_field: resolved_request_id, **body}
+        max_attempts = max(1, SEND_ATTEMPTS if attempts is None else int(attempts))
+        for attempt in range(1, max_attempts + 1):
             try:
                 return await self._team_services.command(
                     kind, command, person_ref=reference, request_id=resolved_request_id
                 )
             except TeamServicesNoAnswer:
                 self._logger.warning("A person's command got no answer in time. event=gateway_team_command_unanswered "
-                                     "kind=%s request_id=%s attempt=%s of=%s", kind, resolved_request_id, attempt, SEND_ATTEMPTS)
+                                     "kind=%s request_id=%s attempt=%s of=%s", kind, resolved_request_id, attempt, max_attempts)
         if kind in _READ_KINDS:
             raise TeamServicesNoAnswer("The team services did not answer in time. Try again in a moment.")
         raise TeamServicesNoAnswer("The team services did not answer in time, and the change may still be made. "

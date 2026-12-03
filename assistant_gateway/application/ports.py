@@ -93,14 +93,6 @@ class GatewayManagerTransport(Protocol):
     ) -> None:
         """Publish durable user or scheduled work."""
 
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish non-durable operational control traffic."""
-
 
 @runtime_checkable
 class GatewayManagerRuntime(GatewayManagerTransport, Protocol):
@@ -114,9 +106,8 @@ class GatewayManagerRuntime(GatewayManagerTransport, Protocol):
         self,
         *,
         on_response: GatewayManagerEnvelopeHandler,
-        on_operational: GatewayManagerEnvelopeHandler,
     ) -> None:
-        """Connect and install the gateway's inbound envelope handlers."""
+        """Connect and install the gateway's inbound envelope handler."""
 
     async def close(self) -> None:
         """Close subscriptions and the underlying runtime connection."""

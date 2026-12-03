@@ -29,7 +29,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
-from tests.test_gateway_task_steering import RUN_STATE_RUNNING, _SteeringTransport
+from tests.test_gateway_task_steering import RUN_STATE_RUNNING, _SteeringTeamServices
 from tests.test_gateway_task_steering import _config as steering_config
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
 
@@ -37,11 +37,12 @@ WEB_CHAT_TOKEN = "uaweb_parallel_test"
 LOCKED_TEXT = "This chat is working on a request. You can change Run concurrently after it replies."
 
 
-class _AnsweringTransport(_SteeringTransport):
+class _AnsweringTransport(_SteeringTeamServices):
     """The manager: answers each request at once and accepts each piece of guidance."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.gateway: UserGateway | None = None
         self.durable: list[MessageEnvelope] = []
         self.protocol1_requests: list[CapturedProtocol1Frame] = []
 
@@ -119,6 +120,7 @@ def _gateway(
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
         manager_transport=transport,
+        team_services=transport,
         token_signer=token_signer,
     )
     transport.gateway = gateway
@@ -269,7 +271,7 @@ async def test_the_switch_is_locked_while_a_request_is_open(tmp_path: Path, monk
         follow_up = await _send(client, thread, "Also cover June", request_id="follow_up")
         assert follow_up.status == 200, await follow_up.text()
         assert transport.durable == [], "the follow-up starts no request of its own"
-        assert [envelope.msg_content.target_task_id for envelope, _ in transport.operational] == ["task_open"]
+        assert [body["task_id"] for body, _p, _r in transport.steers] == ["task_open"]
 
         gateway.state_store.request_repository.finish_request("corr_open")
         assert (await _thread_states(client))["open_request_session_keys"] == []

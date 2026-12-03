@@ -391,6 +391,20 @@ class _ManagerControlOperations:
     def __init__(self) -> None:
         self.stop_requests = []
 
+    async def list_objectives(self, **_kwargs):
+        return [
+            SimpleNamespace(
+                objective_id="objective_1",
+                record_digest="a" * 64,
+                title="Test Objective",
+                desired_outcome="Verify exact command routing.",
+                status="active",
+                horizon="finite",
+                priority="normal",
+                updated_at="2026-08-24T12:00:00Z",
+            )
+        ]
+
     async def stop(self, request):
         self.stop_requests.append(request)
         if request.action == "list_objectives":

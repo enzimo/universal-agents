@@ -79,12 +79,6 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
     GatewayManagerTransition,
 )
-from assistant_gateway.application.manager_commands import (
-    GatewayManagerCommand,
-    GatewayManagerCommandRequest,
-    GatewayManagerCommandService,
-    GatewayManagerCommandSettings,
-)
 from assistant_gateway.application.manager_control_command_service import (
     GatewayManagerControlCommandService,
 )
@@ -225,10 +219,6 @@ __all__ = [
     "SessionCommandResult",
     "GatewayManagerClient",
     "GatewayManagerClientSettings",
-    "GatewayManagerCommand",
-    "GatewayManagerCommandRequest",
-    "GatewayManagerCommandService",
-    "GatewayManagerCommandSettings",
     "GatewayManagerRuntime",
     "GatewayManagerTransition",
     "GatewayManagerTransport",

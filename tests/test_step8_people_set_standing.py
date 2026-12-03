@@ -908,3 +908,183 @@ def test_team_operations_registers_people_set_standing_and_sweep_hooks(tmp_path:
     assert len(people_families) == 1
     assert callable(people_families[0].prepare)
     assert callable(people_families[0].upkeep)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c23_forget_records_locks_one_objective_at_a_time_o1_connections(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C23: removing a person with many historical Objectives holds at most 1 objective_lifecycle_lock at a time (O(1) connections)."""
+
+    import contextlib
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _standing_env(storage, tmp_path)
+        obj_repo = env["obj_repo"]
+        dep_repo = env["dep_repo"]
+        ops: PersonStandingOperations = env["ops"]
+
+        for idx in range(5):
+            status = ObjectiveStatus.DELETED if idx < 3 else ObjectiveStatus.ACTIVE
+            _seed_objective(
+                obj_repo,
+                objective_id=f"obj_c23_{idx}",
+                owner_canonical_user_id="usr_alice",
+                status=status,
+            )
+
+        dep_repo.record_hold(TEAM, "usr_alice", at=NOW, hold_until=NOW + timedelta(days=30))
+        _set_person_standing(env["access_repo"], person_id="usr_alice", standing=PersonStanding.REMOVED)
+
+        active_objectives: list[str] = []
+        max_concurrent_distinct_objectives = 0
+        locked_ids: list[str] = []
+        orig_lock = obj_repo.objective_lifecycle_lock
+
+        @contextlib.contextmanager
+        def _counting_lock(team_id: str, objective_id: str):
+            nonlocal max_concurrent_distinct_objectives
+            active_objectives.append(objective_id)
+            max_concurrent_distinct_objectives = max(
+                max_concurrent_distinct_objectives,
+                len(set(active_objectives)),
+            )
+            locked_ids.append(objective_id)
+            try:
+                with orig_lock(team_id, objective_id):
+                    yield
+            finally:
+                active_objectives.remove(objective_id)
+
+        monkeypatch.setattr(obj_repo, "objective_lifecycle_lock", _counting_lock)
+
+        reply = asyncio.run(
+            ops.handle(
+                env["verify_cmd"](
+                    PEOPLE_SET_STANDING_KIND,
+                    {"request_id": "req_c23_o1", "person": env["alice_ref"], "expected_standing": "removed"},
+                    person_ref=env["admin_ref"],
+                )
+            )
+        )
+        assert reply["outcome"] == "ok"
+        assert reply["objectives_deleted"] == 5
+        assert max_concurrent_distinct_objectives == 1
+        assert len(locked_ids) >= 5
+        assert dep_repo.list_objective_ids_for_person("usr_alice") == []
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c24_lock_timeout_returns_unstored_retryable_runtime_error(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C24: PersonDepartureLockTimeout returns unstored runtime_error so retry succeeds once the lease clears."""
+
+    from storage.person_departure_repository import PersonDepartureLockTimeout
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _standing_env(storage, tmp_path)
+        dep_repo = env["dep_repo"]
+        ops: PersonStandingOperations = env["ops"]
+        _seed_objective(
+            env["obj_repo"],
+            objective_id="obj_c24",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveStatus.ACTIVE,
+        )
+        _set_person_standing(env["access_repo"], person_id="usr_alice", standing=PersonStanding.DISABLED)
+
+        orig_acquire = dep_repo.acquire_person_departure_lease
+        fail_once = {"first": True}
+
+        def _timeout_first(*args: Any, **kwargs: Any) -> Any:
+            if fail_once["first"]:
+                fail_once["first"] = False
+                raise PersonDepartureLockTimeout("simulated contention")
+            return orig_acquire(*args, **kwargs)
+
+        monkeypatch.setattr(dep_repo, "acquire_person_departure_lease", _timeout_first)
+
+        req_body = {"request_id": "req_c24_retry", "person": env["alice_ref"], "expected_standing": "disabled"}
+        reply_1 = asyncio.run(
+            ops.handle(env["verify_cmd"](PEOPLE_SET_STANDING_KIND, req_body, person_ref=env["admin_ref"]))
+        )
+        assert reply_1["outcome"] == "runtime_error"
+
+        # Retry with the IDENTICAL request_id after the lease clears: must actually run and settle (not replay cached no-op)!
+        reply_2 = asyncio.run(
+            ops.handle(env["verify_cmd"](PEOPLE_SET_STANDING_KIND, req_body, person_ref=env["admin_ref"]))
+        )
+        assert reply_2["outcome"] == "ok"
+        assert reply_2["state"] == "settled"
+        assert reply_2["objectives_stopped"] == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c25_sweep_isolates_per_person_exception_and_continues(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C25: an uncaught exception for one departed person does not abort remaining people, expired purges, or record_sweep."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _standing_env(storage, tmp_path)
+        access_repo = env["access_repo"]
+        dep_repo = env["dep_repo"]
+        ops: PersonStandingOperations = env["ops"]
+
+        # Seed two departed people: usr_alice (fails) and usr_zoe (succeeds), plus an expired hold to purge.
+        _set_person_standing(access_repo, person_id="usr_alice", standing=PersonStanding.DISABLED)
+        _set_person_standing(access_repo, person_id="usr_zoe", standing=PersonStanding.DISABLED)
+        _seed_objective(
+            env["obj_repo"],
+            objective_id="obj_zoe_c25",
+            owner_canonical_user_id="usr_zoe",
+            status=ObjectiveStatus.ACTIVE,
+        )
+
+        dep_repo.record_hold(TEAM, "usr_expired_c25", at=NOW - timedelta(days=40), hold_until=NOW - timedelta(days=1))
+
+        from custom_agents import person_departure_runtime as pdr
+
+        orig_settle = pdr.settle_person_with_deps
+
+        async def _boom_alice(deps: Any, person_id: str, **kwargs: Any) -> Any:
+            if person_id == "usr_alice":
+                raise RuntimeError("simulated DB lock failure for alice")
+            return await orig_settle(deps, person_id, **kwargs)
+
+        monkeypatch.setattr(pdr, "settle_person_with_deps", _boom_alice)
+
+        sweep = asyncio.run(ops.run_departure_sweep(now=NOW))
+        assert sweep.people >= 2
+        assert sweep.purged == 1
+        assert any("usr_alice" in p and "simulated DB lock failure" in p for p in sweep.problems)
+        # usr_zoe was STILL settled and record_sweep recorded the run!
+        zoe_obj = env["obj_repo"].get_objective("obj_zoe_c25", owner_agent_id=f"manager_scope:{TEAM}:{LEAD_TYPE}")
+        assert zoe_obj is not None and zoe_obj.status == ObjectiveStatus.PAUSED
+        latest = dep_repo.latest_sweep(TEAM)
+        assert latest is not None and latest.people_count == sweep.people and latest.purged_count == 1
+
+
+def test_c28_prepare_skips_immediate_iteration_0_upkeep_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """C28: running _prepare_departure_sweep skips the immediate back-to-back iteration-0 upkeep sweep, then runs on iteration 1."""
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _standing_env(storage, tmp_path)
+        ops: PersonStandingOperations = env["ops"]
+        calls: list[int] = []
+        orig_run = ops.run_departure_sweep
+
+        async def _counting_sweep(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return await orig_run(*args, **kwargs)
+
+        monkeypatch.setattr(ops, "run_departure_sweep", _counting_sweep)
+
+        async def _exercise() -> None:
+            await ops._prepare_departure_sweep()
+            await ops._upkeep_departure_sweep()  # iteration 0 -> skipped
+            await ops._upkeep_departure_sweep()  # iteration 1 -> runs
+
+        asyncio.run(_exercise())
+        assert len(calls) == 2

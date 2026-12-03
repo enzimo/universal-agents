@@ -38,9 +38,8 @@ from custom_transport.unexpected_close import UnexpectedCloseSignal
 
 
 def _sample_envelope(message_id: str = "msg-1") -> MessageEnvelope:
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import TaskStatus
-    from custom_messages.enums import MessageMetaType
 
     return MessageEnvelope(
         msg_header=MessageHeader(
@@ -49,7 +48,11 @@ def _sample_envelope(message_id: str = "msg-1") -> MessageEnvelope:
             to_routing_path="agent_b",
         ),
         msg_meta=MessageMeta(),
-        msg_content=TaskStatus(status_type=MessageMetaType.REQUEST, task_id=f"ping_{message_id}"),
+        msg_content=AccessRequestResolvedV1(
+            message_id=message_id,
+            team_id="team_1",
+            request_id=f"ping_{message_id}",
+        ),
     )
 
 
@@ -939,7 +942,7 @@ async def test_connect_cancellation_closes_client_deliberately_in_adapter_and_ga
     monkeypatch.setattr(runtime._adapter, "subscribe_route", _cancel_subscribe)
 
     with pytest.raises(asyncio.CancelledError):
-        await runtime.connect(on_response=lambda _e: asyncio.sleep(0), on_operational=lambda _e: asyncio.sleep(0))
+        await runtime.connect(on_response=lambda _e: asyncio.sleep(0))
 
     assert fake_nc2.is_closed is True
     assert runtime._adapter._lifecycle.deliberate_close is True
@@ -1152,7 +1155,7 @@ async def test_close_awaits_force_close_task_handles_self_close_and_aborting_blo
         await adapter3.publish(
             envelope=_sample_envelope(),
             routing_key="ops",
-            options=TransportPublishOptions(durable=False, operational=True),
+            options=TransportPublishOptions(durable=False),
         )
     assert len(created_clients) == 1
     assert adapter3._nc is None
@@ -1195,7 +1198,7 @@ async def test_close_awaits_force_close_task_handles_self_close_and_aborting_blo
     await adapter4.publish(
         envelope=_sample_envelope(),
         routing_key="ops",
-        options=TransportPublishOptions(durable=False, operational=True),
+        options=TransportPublishOptions(durable=False),
     )
     assert len(created_clients) == 3
     assert len(created_clients[-1].published) == 1

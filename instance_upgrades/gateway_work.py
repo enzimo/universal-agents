@@ -153,9 +153,10 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Stage 2 = step 6b (credential form, manual signup, and tool setup work drain + retired SignupAutomationResult cleanup).
 # Stage 3 = step 7a (agent-to-agent credential/signup legacy work drain into UA1_DLQ_<team>).
 # Stage 4 = step 7b (WorkerTaskHandbackV1 wrapper drain/conversion + runtime_task_custody migration and drop).
-CURRENT_UPGRADE_STAGE: Final[int] = 4
+# Stage 5 = step 8 (moved operational/control wrapper drain: ManagerRuntimeWorkCommand, PersonStandingCommandV1, TaskProgressStatus, TaskStatus, TaskSteering).
+CURRENT_UPGRADE_STAGE: Final[int] = 5
 
-# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, 7a, and 7b.
+# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, 7a, 7b, and 8.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "UserNotification",
@@ -168,6 +169,11 @@ _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
         "SecureCredentialCollectionResult",
         "SignupAutomationRequest",
         "WorkerTaskHandbackV1",
+        "ManagerRuntimeWorkCommand",
+        "PersonStandingCommandV1",
+        "TaskProgressStatus",
+        "TaskStatus",
+        "TaskSteering",
     }
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
@@ -183,6 +189,20 @@ _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
         "SignupAutomationResult",
         "ToolSetupRequestV1",
         "ToolSetupResultV1",
+        "ManagerRuntimeWorkCommand",
+        "PersonStandingCommandV1",
+        "TaskProgressStatus",
+        "TaskStatus",
+        "TaskSteering",
+    }
+)
+_STAGE5_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
+    {
+        "ManagerRuntimeWorkCommand",
+        "PersonStandingCommandV1",
+        "TaskProgressStatus",
+        "TaskStatus",
+        "TaskSteering",
     }
 )
 
@@ -825,6 +845,11 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
         "AutomationMessage",
         "SignupAutomationResult",
         "WorkerTaskHandbackV1",
+        "ManagerRuntimeWorkCommand",
+        "PersonStandingCommandV1",
+        "TaskProgressStatus",
+        "TaskStatus",
+        "TaskSteering",
     ):
         return str(msg_cls)
     if "notification_id" in content and "urgency" in content and "text" in content:
@@ -859,6 +884,11 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
                 and '"signup_request_id"' not in raw_messages
                 and '"SignupAutomationResult"' not in raw_messages
                 and '"WorkerTaskHandbackV1"' not in raw_messages
+                and '"ManagerRuntimeWorkCommand"' not in raw_messages
+                and '"PersonStandingCommandV1"' not in raw_messages
+                and '"TaskProgressStatus"' not in raw_messages
+                and '"TaskStatus"' not in raw_messages
+                and '"TaskSteering"' not in raw_messages
             ):
                 continue
         parsed = json.loads(raw_messages)
@@ -2327,6 +2357,77 @@ def _retire_legacy_runtime_custody_table(conn: Any, dialect: SqlDialect) -> None
     ensure_team_custody_schema(conn, dialect)
 
 
+def _remove_stage5_obsolete_deferred_messages(
+    manager_storage: StorageSettings | None,
+    *,
+    team_id: str,
+    counts: GatewayWorkUpgradeCounts,
+    persist_issues: Callable[[Sequence[GatewayWorkUpgradeIssue]], None],
+) -> list[GatewayWorkUpgradeIssue]:
+    """For stage-1..4 -> stage-5 upgrades, prune retired Step 8 operational/control entries from ``agent_deferred_messages``."""
+
+    if manager_storage is None:
+        return []
+    connect = _open_connection_if_exists(manager_storage)
+    if connect is None:
+        return []
+    dialect = _dialect_for(manager_storage)
+    p = dialect.bind
+    issues: list[GatewayWorkUpgradeIssue] = []
+    with connect() as conn:
+        if not _table_exists(conn, dialect, "agent_deferred_messages"):
+            return []
+        if dialect == SQLITE:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            lock_clause = " ORDER BY owner_agent_id FOR UPDATE" if dialect == POSTGRES else ""
+            rows = conn.execute(
+                f"SELECT owner_agent_id, messages_json FROM agent_deferred_messages "
+                f"WHERE (team_id = {p} OR team_id IS NULL){lock_clause}",
+                (team_id,),
+            ).fetchall()
+            for row in rows:
+                owner_agent_id, raw_messages = _row_values(row)
+                if not raw_messages or not any(
+                    f'"{cls}"' in raw_messages for cls in _STAGE5_OBSOLETE_DEFERRED_CLASSES
+                ):
+                    continue
+                parsed = json.loads(raw_messages)
+                if not isinstance(parsed, list):
+                    continue
+                kept: list[Any] = []
+                row_changed = False
+                for idx, item in enumerate(parsed):
+                    obsolete_cls = _deferred_item_obsolete_class(item)
+                    if obsolete_cls in _STAGE5_OBSOLETE_DEFERRED_CLASSES:
+                        msg_id = str((item.get("msg_header") or {}).get("message_id") or f"idx:{idx}")
+                        counts.deferred_messages_removed += 1
+                        issues.append(
+                            GatewayWorkUpgradeIssue(
+                                category="deferred_message_removed",
+                                table="agent_deferred_messages",
+                                record_id=f"{owner_agent_id}:{msg_id}",
+                                reason=f"obsolete_wrapper_{obsolete_cls}",
+                                detail=f"Removed retired {obsolete_cls} deferred wrapper entry.",
+                            )
+                        )
+                        row_changed = True
+                        continue
+                    kept.append(item)
+                if row_changed:
+                    conn.execute(
+                        f"UPDATE agent_deferred_messages SET messages_json = {p} WHERE owner_agent_id = {p}",
+                        (canonical_json(kept), owner_agent_id),
+                    )
+            if issues:
+                persist_issues(issues)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return issues
+
+
 def _run_stage4_manager_upgrade(
     manager_storage: StorageSettings | None,
     *,
@@ -2677,6 +2778,15 @@ def upgrade_gateway_work(
                     layout=config.layout,
                     team_id=team_id,
                     now=moment,
+                    counts=counts,
+                    persist_issues=_persist_issues,
+                )
+            )
+        if prior_stage < 5:
+            stage_incremental_issues.extend(
+                _remove_stage5_obsolete_deferred_messages(
+                    manager_storage,
+                    team_id=team_id,
                     counts=counts,
                     persist_issues=_persist_issues,
                 )

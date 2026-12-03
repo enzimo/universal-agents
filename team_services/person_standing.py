@@ -50,7 +50,7 @@ from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.objective_repository import ObjectiveRepository
 from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
-from storage.person_departure_repository import PersonDepartureRepository
+from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.dead_letters import TeamPersonDepartureService
 from team_services.objectives import ObjectiveOperations
@@ -118,6 +118,7 @@ class PersonStandingOperations:
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self._team_id = team_id
+        self._skip_next_upkeep_sweep = False
         self._people = people
         self._custody_repository = custody_repository
         self._stopper = stopper
@@ -305,8 +306,13 @@ class PersonStandingOperations:
 
     async def _prepare_departure_sweep(self) -> None:
         await self.run_departure_sweep()
+        # C28: _maintain runs upkeep immediately on iteration 0 right after prepare; skip that back-to-back duplicate.
+        self._skip_next_upkeep_sweep = True
 
     async def _upkeep_departure_sweep(self) -> None:
+        if self._skip_next_upkeep_sweep:
+            self._skip_next_upkeep_sweep = False
+            return
         await self.run_departure_sweep()
 
     # -- people.set_standing command handler ------------------------------------------
@@ -397,7 +403,16 @@ class PersonStandingOperations:
                 self._dependencies(),
                 target.person_id,
                 command_id=request_id,
+                raise_on_lock_timeout=True,
             )
+        except PersonDepartureLockTimeout:
+            # C24: return an unstored retryable runtime_error so CommandOnce never caches a no-op reply.
+            reply = _message_reply(
+                "runtime_error",
+                f"Another departure cleanup for {target.person_id} is already in progress. Try again shortly.",
+            )
+            body_model("people.set_standing.reply")[0].validate_python(reply)
+            return reply
         except Exception:
             self._logger.exception(
                 "Settling a person's standing failed unexpectedly. "

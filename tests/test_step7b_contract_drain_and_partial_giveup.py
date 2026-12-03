@@ -44,7 +44,6 @@ from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.frame import expected_idempotency_key
 from custom_messages.wire.kinds import KINDS
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import (
     NAMED_WORKER_CONSUMER_ROLE,
     NatsTransportAdapter,
@@ -720,10 +719,13 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
         agent_steer, steer_env.msg_meta, steer_env.msg_header, transport_subject=f"{TEAM}.agent.worker_1.control"
     ) is True
 
-    # 2b. Moved steering commands (PROACTIVE_GUIDANCE, INTERRUPT_RESPONSE) refused on non-operational
-    # legacy subjects, while STATUS and INTERRUPT_REQUEST replies are allowed on any reply route
-    # (C48: including custom test/operator response queue names without '.gateway.').
-    for moved_type in (TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE):
+    # 2b. All TaskSteering variants moved to protocol 1 in Step 8 and are refused on legacy subjects.
+    for moved_type in (
+        TaskSteeringType.PROACTIVE_GUIDANCE,
+        TaskSteeringType.INTERRUPT_RESPONSE,
+        TaskSteeringType.STATUS,
+        TaskSteeringType.INTERRUPT_REQUEST,
+    ):
         moved_env = MessageEnvelope(
             msg_content=TaskSteering(steering_type=moved_type, target_task_id="sub_1"),
             msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
@@ -733,41 +735,17 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
             await adapter.publish(envelope=moved_env, routing_key="worker_1")
     assert adapter.publish_subject.await_count == 0
 
-    custom_reply_status_env = MessageEnvelope(
-        msg_content=TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="root_1"),
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_test_responses"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    await adapter.publish(envelope=custom_reply_status_env, routing_key=f"{TEAM}_test_responses")
-    assert adapter.publish_subject.await_count == 1
-    adapter.publish_subject.reset_mock()
-
-    # 3. Step 8 (.operational TaskSteering) allowed, while ControlInstruction is refused even on .operational (SEC-3)!
+    # 3. Step 8 deleted .operational (Decision 68): both ControlInstruction and TaskSteering are refused on .operational.
     assert _is_legacy_moved_gateway_delivery(
         stop_ctrl, stop_env.msg_meta, stop_env.msg_header, transport_subject=f"{TEAM}.operational"
     ) is True
     assert _is_legacy_moved_gateway_delivery(
         agent_steer, steer_env.msg_meta, steer_env.msg_header, transport_subject=f"{TEAM}.operational"
-    ) is False
-    with pytest.raises(RuntimeError, match="cannot be published to the legacy operational subject"):
-        await adapter.publish(envelope=stop_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
-    await adapter.publish(envelope=steer_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
+    ) is True
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=stop_env, routing_key="lead_1")
 
-    # 4. Step 8 lead->gateway TaskSteering(STATUS / INTERRUPT_REQUEST) on gateway response route allowed!
-    gw_status_env = MessageEnvelope(
-        msg_content=TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="root_1"),
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_gateway_resp"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    gw_interrupt_env = MessageEnvelope(
-        msg_content=TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="root_1"),
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_gateway_resp"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    await adapter.publish(envelope=gw_status_env, routing_key=f"{TEAM}_gateway_resp")
-    await adapter.publish(envelope=gw_interrupt_env, routing_key=f"{TEAM}_gateway_resp")
-
-    # 5. Step 8 ScheduledMessage & Step 9 AccessRequestResolvedV1 allowed!
+    # 4. Step 10 ScheduledMessage & Step 9 AccessRequestResolvedV1 remain allowed!
     sched_env = MessageEnvelope(
         msg_content=ScheduledMessage(
             schedule_id="sched_1",
@@ -787,7 +765,7 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
     ) is False
     await adapter.publish(envelope=sched_env, routing_key="worker_1")
     await adapter.publish(envelope=access_env, routing_key="lead_1")
-    assert adapter.publish_subject.await_count == 5
+    assert adapter.publish_subject.await_count == 2
 
 
 @pytest.mark.asyncio

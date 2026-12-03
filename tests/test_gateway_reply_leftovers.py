@@ -40,8 +40,8 @@ from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSet
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import ControlType, MessageMetaType, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import ControlType, MessageMetaType
 from custom_transport.protocol1.authority_tokens import root_task_token
 from tests.broker_access_support import broker_people_store
 from tests.protocol1_work_support import (
@@ -645,15 +645,9 @@ async def _passed_on(client, correlation_id: str = CORRELATION) -> None:
     [
         ("response", Task(task_id=WAITING_TASK, task_type=MessageMetaType.RESPONSE, answer="Done"), True),
         ("response", UserNotification(text="Still working.", source_task_id=WAITING_TASK), True),
-        # Agents' operational messages to each other carry the request's correlation too.
-        (
-            "operational",
-            TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id=WAITING_TASK, status_reason="Applied."),
-            False,
-        ),
         ("gateway", SystemStatusMessage(system_status="The team lead is unavailable."), False),
     ],
-    ids=["final_reply", "notification", "operational_steering", "gateway_notice"],
+    ids=["final_reply", "notification", "gateway_notice"],
 )
 async def test_leftovers_get_the_handling_of_the_way_they_came_in(caplog, way_in, content, delivered):
     # Imported here so the file still runs on code without the fix (module docstring).
@@ -662,10 +656,9 @@ async def test_leftovers_get_the_handling_of_the_way_they_came_in(caplog, way_in
     caplog.set_level(logging.DEBUG, logger="test.gateway.manager_client")
     unsolicited: list[MessageEnvelope] = []
     client = _client(_FakeManagerRuntime(), unsolicited=unsolicited)
-    leftover = _envelope(content, from_agent_id="worker_1" if way_in == "operational" else "manager_1")
+    leftover = _envelope(content, from_agent_id="manager_1")
     arrive: dict[str, Callable[[], Awaitable[object]]] = {
         "response": lambda: client.handle_response(leftover),
-        "operational": lambda: client.handle_operational(leftover),
         "gateway": lambda: client.queue_response(CORRELATION, leftover, route=ArrivalRoute.GATEWAY),
     }
 
@@ -674,14 +667,12 @@ async def test_leftovers_get_the_handling_of_the_way_they_came_in(caplog, way_in
     await _passed_on(client)
 
     assert unsolicited == ([leftover] if delivered else [])
-    if way_in == "operational":
-        assert "dropped unmatched operational response type=TaskSteering" in caplog.text
     if way_in == "gateway":
         assert "event=gateway_reply_leftover_not_passed_on reason=gateway_notice" in caplog.text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("way_in", ["operational", "response"])
+@pytest.mark.parametrize("way_in", ["response"])
 async def test_a_leftover_agent_status_is_ignored_as_on_arrival(caplog, way_in) -> None:
     """An agent status left on a closed wait is dropped the way one is dropped on arrival.
 

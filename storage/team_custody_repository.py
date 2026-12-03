@@ -3002,26 +3002,23 @@ class TeamCustodyRepository:
         with self._connect() as conn:
             conn.begin_write()
             lock = self._lock_clause()
-            root_rows = conn.execute(
-                f"""SELECT DISTINCT root_task_id FROM {TEAM_CUSTODY_TABLE}
-                    WHERE team_id = {p} AND person_ref = {p}""",
-                (team_id, person_ref),
-            ).fetchall()
-            person_roots = sorted({str(r[0]) for r in root_rows if r[0]})
-            if person_roots:
-                placeholders = ", ".join(p for _ in person_roots)
-                owner_clause = f"(person_ref = {p} OR (person_ref IS NULL AND root_task_id IN ({placeholders})))"
-                params: list[Any] = [team_id, person_ref, *person_roots, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK]
-            else:
-                owner_clause = f"person_ref = {p}"
-                params = [team_id, person_ref, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK]
+            # C26: use a direct SQL subquery (constant 7 bind parameters regardless of task history size).
             rows = conn.execute(
                 f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
                     WHERE team_id = {p}
-                      AND {owner_clause}
+                      AND (
+                          person_ref = {p}
+                          OR (
+                              person_ref IS NULL
+                              AND root_task_id IN (
+                                  SELECT DISTINCT root_task_id FROM {TEAM_CUSTODY_TABLE}
+                                  WHERE team_id = {p} AND person_ref = {p}
+                              )
+                          )
+                      )
                       AND (state IN ({p}, {p}, {p}) OR team_view_delete_after IS NOT NULL)
                     ORDER BY team_id ASC, task_id ASC{lock}""",
-                tuple(params),
+                (team_id, person_ref, team_id, person_ref, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK),
             ).fetchall()
             for raw_row in rows:
                 row = _row_to_record(raw_row)

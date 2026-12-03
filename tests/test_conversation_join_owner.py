@@ -23,6 +23,8 @@ and the context engine's thread renderer.
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import logging
 import sqlite3
@@ -40,7 +42,13 @@ from custom_agents import task_message_runtime
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
-from custom_agents.person_departure_runtime import _clear_schedules, _move_team_schedule, _ScheduleMoves
+from custom_agents.person_departure_runtime import (
+    DepartureDependencies,
+    _clear_schedules_with_deps,
+    _move_team_schedule_with_deps,
+    _ScheduleMoves,
+)
+from custom_agents.task_context_runtime import people_directory
 from custom_agents.schedule_management import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
@@ -373,6 +381,31 @@ def test_a_run_for_no_person_starts_its_own_conversation(world, monkeypatch) -> 
 # -- schedules that change hands -------------------------------------------------------------
 
 
+def _departure_deps(agent: Any, *, schedule_store: Any = None) -> DepartureDependencies:
+    storage = agent.task_manager.storage_settings
+
+    async def _noop_stop(_person_id: str, _reason: str, _run_id: str) -> tuple[int, list[str]]:
+        return 0, []
+
+    async def _noop_team_data(_person_id: str, _cmd_id: str | None) -> list[str]:
+        return []
+
+    return DepartureDependencies(
+        team_id=str(agent.team_id),
+        actor_principal_id=str(agent.id),
+        people=people_directory(agent),
+        departures=PersonDepartureRepository(storage),
+        schedule_store=schedule_store or agent._schedule_store,
+        heartbeat_store=HeartbeatStore(storage_settings=storage),
+        layout=None,
+        security_layer_mode="broker",
+        stop_person_tasks=_noop_stop,
+        stop_person_objectives=_noop_stop,
+        delete_person_team_data=_noop_team_data,
+        send_notice_once=lambda **_kwargs: True,
+    )
+
+
 def test_a_moved_team_schedule_continues_in_a_new_conversation_of_its_new_owner(world, monkeypatch, caplog) -> None:
     agent = _agent(world.tmp_path, monkeypatch=monkeypatch)
     _people(agent, (OLIVE, PersonStanding.DISABLED, ()), (OTTO, PersonStanding.ACTIVE, ("admin",)))
@@ -383,8 +416,8 @@ def test_a_moved_team_schedule_continues_in_a_new_conversation_of_its_new_owner(
     stored = _store_schedule(agent, schedule)
     outcome = PersonWorkOutcomeV1()
 
-    _move_team_schedule(
-        agent, agent._schedule_store, stored, OLIVE,
+    _move_team_schedule_with_deps(
+        _departure_deps(agent), stored, OLIVE,
         _ScheduleMoves(new_owner=OTTO), outcome,
     )
 
@@ -406,8 +439,8 @@ def test_a_restored_persons_conversation_comes_back_untouched_after_a_move(world
     store = agent._conversation_store
     _say(store, "conv_olive_proactive", OLIVE, "olive_turn", SECRET)
     stored = _store_schedule(agent, _team_schedule("sched_coremem", OLIVE, "conv_olive_proactive"))
-    _move_team_schedule(
-        agent, agent._schedule_store, stored, OLIVE,
+    _move_team_schedule_with_deps(
+        _departure_deps(agent), stored, OLIVE,
         _ScheduleMoves(new_owner=OTTO), PersonWorkOutcomeV1(),
     )
     departures = PersonDepartureRepository(agent.task_manager.storage_settings)
@@ -558,8 +591,8 @@ def test_moving_a_heartbeat_launcher_gives_its_items_new_conversations(world) ->
     other = store.add_item(source_id="hb_other", title="Other", instruction="Other source.", conversation_id="conv_other")
     stored = _store_schedule(agent, launcher)
 
-    _move_team_schedule(
-        agent, agent._schedule_store, stored, OLIVE,
+    _move_team_schedule_with_deps(
+        _departure_deps(agent), stored, OLIVE,
         _ScheduleMoves(new_owner=OTTO), PersonWorkOutcomeV1(),
     )
 
@@ -607,7 +640,7 @@ def test_a_failed_heartbeat_handover_stays_stopped_until_retry_and_restore_keeps
             failure.setattr(agent._schedule_store, "update", fail_schedule_update)
         else:
             failure.setattr(HeartbeatStore, "start_new_item_conversation", fail_item_reset)
-        _clear_schedules(agent, OLIVE, outcome)
+        _clear_schedules_with_deps(_departure_deps(agent), OLIVE, outcome)
 
     pending = agent._schedule_store.get_scheduled_message(launcher.schedule_id)
     assert outcome.problems and not outcome.team_schedules_moved
@@ -631,7 +664,7 @@ def test_a_failed_heartbeat_handover_stays_stopped_until_retry_and_restore_keeps
     )
     store = HeartbeatStore(storage_settings=agent.task_manager.storage_settings)
     retry = PersonWorkOutcomeV1()
-    _clear_schedules(agent, OLIVE, retry)
+    _clear_schedules_with_deps(_departure_deps(agent), OLIVE, retry)
     moved = agent._schedule_store.get_scheduled_message(launcher.schedule_id)
     assert not retry.problems and len(retry.team_schedules_moved) == 1
     assert moved.payload_meta.gateway_context.canonical_user_id == OTTO

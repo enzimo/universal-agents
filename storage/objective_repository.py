@@ -29,10 +29,11 @@ import logging
 import sqlite3
 import threading
 import time
-import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Protocol
+
+from id_generation import new_id
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -804,7 +805,7 @@ class SqliteObjectiveRepository(_RelationalObjectiveRepository):
             if not must_acquire:
                 yield
                 return
-            owner_token = uuid.uuid4().hex
+            owner_token = new_id("objlock")
             deadline = time.monotonic() + max(0.0, float(timeout_seconds))
             acquired = False
             while True:

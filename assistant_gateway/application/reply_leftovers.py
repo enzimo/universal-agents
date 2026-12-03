@@ -107,8 +107,6 @@ class ArrivalRoute(StrEnum):
 
     # The gateway's response route (GatewayManagerClient.handle_response).
     RESPONSE = "response"
-    # The operational subject (GatewayManagerClient.handle_operational).
-    OPERATIONAL = "operational"
     # The gateway's own message for the wait, such as the "team lead unavailable" notice.
     GATEWAY = "gateway"
 

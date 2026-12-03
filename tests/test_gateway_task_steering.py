@@ -17,13 +17,10 @@ from assistant_gateway.gateway import (
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     RequesterType,
-    TaskSteeringStatus,
-    TaskSteeringStatusCode,
-    TaskSteeringType,
 )
 
 
@@ -65,95 +62,53 @@ async def _send_task_steering(
     )
 
 
-class _SteeringTransport:
+class _SteeringTeamServices:
+    """In-process ``svc.team.tasks.steer`` stub that accepts every steer request."""
+
     def __init__(self) -> None:
-        self.gateway: UserGateway | None = None
-        self.operational: list[tuple[MessageEnvelope, str]] = []
+        self.steers: list[tuple[dict[str, object], str, str]] = []
 
-    async def publish_durable(
+    async def command(
         self,
-        envelope: MessageEnvelope,
+        kind: str,
+        body: dict[str, object],
         *,
-        routing_key: str,
-    ) -> None:
-        del envelope, routing_key
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
-        assert self.gateway is not None
-        steering = envelope.msg_content
-        assert isinstance(steering, TaskSteering)
-        await self.gateway._manager_client.handle_response(
-            MessageEnvelope(
-                msg_content=TaskSteering(
-                    steering_type=TaskSteeringType.STATUS,
-                    target_task_id=steering.target_task_id,
-                    target_correlation_id=(steering.target_correlation_id),
-                    conversation_id=steering.conversation_id,
-                    status=TaskSteeringStatus.ACCEPTED,
-                    status_reason="accepted",
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id="manager_agent_1",
-                    to_routing_path="team_steering_gateway",
-                    agent_signature="",
-                ),
-                msg_meta=MessageMeta(
-                    msg_correlation_id=(envelope.msg_meta.msg_correlation_id),
-                    conversation_id=steering.conversation_id,
-                    requester_type=RequesterType.AGENT_REQUESTER,
-                ),
-            )
-        )
+        person_ref: str,
+        request_id: str,
+        timeout: object = None,
+        attempts: int | None = None,
+    ) -> dict[str, object]:
+        del timeout, attempts
+        assert kind == "tasks.steer"
+        self.steers.append((dict(body), person_ref, request_id))
+        return {"outcome": "ok", "steer_id": body["steer_id"], "state": "accepted"}
 
 
-class _StaleSteeringThenTaskTransport:
+class _NotStartedTeamServices:
+    """In-process ``svc.team.tasks.steer`` stub that reports ``not_started``."""
+
     def __init__(self) -> None:
-        self.gateway: UserGateway | None = None
-        self.operational: list[MessageEnvelope] = []
+        self.steers: list[tuple[dict[str, object], str, str]] = []
+
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        person_ref: str,
+        request_id: str,
+        timeout: object = None,
+        attempts: int | None = None,
+    ) -> dict[str, object]:
+        del timeout, attempts
+        assert kind == "tasks.steer"
+        self.steers.append((dict(body), person_ref, request_id))
+        return {"outcome": "not_started", "message": "Target task has not started yet."}
+
+
+class _CaptureDurableTransport:
+    def __init__(self) -> None:
         self.durable: list[MessageEnvelope] = []
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        del routing_key
-        self.operational.append(envelope)
-        assert self.gateway is not None
-        steering = envelope.msg_content
-        assert isinstance(steering, TaskSteering)
-        await self.gateway._manager_client.handle_response(
-            MessageEnvelope(
-                msg_content=TaskSteering(
-                    steering_id=steering.steering_id,
-                    steering_type=TaskSteeringType.STATUS,
-                    target_task_id=steering.target_task_id,
-                    target_correlation_id=steering.target_correlation_id,
-                    conversation_id=steering.conversation_id,
-                    status=TaskSteeringStatus.STALE,
-                    status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
-                    status_reason="Target task was not found.",
-                    idempotency_key=steering.idempotency_key,
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id="manager_agent_1",
-                    to_routing_path="team_steering_gateway",
-                    agent_signature="",
-                ),
-                msg_meta=MessageMeta(
-                    msg_correlation_id=envelope.msg_meta.msg_correlation_id,
-                    conversation_id=steering.conversation_id,
-                    requester_type=RequesterType.AGENT_REQUESTER,
-                ),
-            )
-        )
 
     async def publish_durable(
         self,
@@ -163,33 +118,10 @@ class _StaleSteeringThenTaskTransport:
     ) -> None:
         del routing_key
         self.durable.append(envelope)
-        assert self.gateway is not None
-        task = envelope.msg_content
-        assert isinstance(task, Task)
-        await self.gateway._manager_client.handle_response(
-            MessageEnvelope(
-                msg_content=Task(
-                    task_id=task.task_id,
-                    task_type=MessageMetaType.RESPONSE,
-                    answer="Restart request accepted.",
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id="manager_agent_1",
-                    to_routing_path="team_steering_gateway",
-                    agent_signature="",
-                ),
-                msg_meta=envelope.msg_meta.model_copy(
-                    update={
-                        "requester_type": RequesterType.USER_REQUESTER,
-                        "is_response_requested": False,
-                    }
-                ),
-            )
-        )
 
 
 @pytest.mark.asyncio
-async def test_gateway_task_steering_uses_session_owner_display_name(
+async def test_gateway_task_steering_sends_session_owners_person_ref(
     tmp_path: Path,
 ) -> None:
     config = _config(tmp_path)
@@ -198,13 +130,12 @@ async def test_gateway_task_steering_uses_session_owner_display_name(
     config.save()
     bootstrap_instance(config)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    transport = _SteeringTransport()
+    team_services = _SteeringTeamServices()
     gateway = UserGateway(
         config,
         state_store=store,
-        manager_transport=transport,
+        team_services=team_services,
     )
-    transport.gateway = gateway
     alice = store.create_gateway_user(
         display_name="Alice",
         timezone="America/Chicago",
@@ -214,6 +145,7 @@ async def test_gateway_task_steering_uses_session_owner_display_name(
         team_id=config.gateway.team_id,
         role="member",
     )
+    gateway._identity_service._people_directory.record(alice.canonical_user_id)
     session = store.create_session(
         session_key="website:web-chat:alice",
         conversation_id="conversation_alice",
@@ -224,7 +156,7 @@ async def test_gateway_task_steering_uses_session_owner_display_name(
         owner_canonical_user_id=alice.canonical_user_id,
     )
 
-    await _send_task_steering(
+    response = await _send_task_steering(
         gateway,
         "include Alice's constraint",
         session_key=session.session_key,
@@ -232,14 +164,14 @@ async def test_gateway_task_steering_uses_session_owner_display_name(
         canonical_user_id=alice.canonical_user_id,
     )
 
-    assert len(transport.operational) == 1
-    published, _ = transport.operational[0]
-    assert published.msg_meta.from_agent_name == "Alice"
-    assert published.msg_meta.request_timezone == "America/Chicago"
-    assert published.msg_meta.gateway_context is not None
-    assert (
-        published.msg_meta.gateway_context.canonical_user_id == alice.canonical_user_id
-    )
+    assert response.text == "👍"
+    assert len(team_services.steers) == 1
+    body, person_ref, request_id = team_services.steers[0]
+    assert body["task_id"] == "task_active"
+    assert body["text"] == "include Alice's constraint"
+    assert body["steer_id"] == request_id
+    alice_ref = gateway._identity_service._people_directory.person_ref(alice.canonical_user_id)
+    assert person_ref == alice_ref
 
 
 @pytest.mark.parametrize(
@@ -258,9 +190,13 @@ async def test_user_message_during_credential_workflow_stays_with_running_reques
     request_kind: str,
     credential_status: str,
 ) -> None:
-    transport = _StaleSteeringThenTaskTransport()
-    gateway = UserGateway(_config(tmp_path), manager_transport=transport)
-    transport.gateway = gateway
+    transport = _CaptureDurableTransport()
+    team_services = _NotStartedTeamServices()
+    gateway = UserGateway(
+        _config(tmp_path),
+        manager_transport=transport,
+        team_services=team_services,
+    )
     session = gateway.application.resolve_session(
         channel_name="cli", user_id="user", chat_id="cli"
     )
@@ -289,7 +225,7 @@ async def test_user_message_during_credential_workflow_stays_with_running_reques
 
     assert response.message_type == "task_steering"
     assert response.text == NOT_STARTED_TEXT
-    assert len(transport.operational) == 1
+    assert len(team_services.steers) == 1
     assert transport.durable == []
     assert gateway.request_repository.get_held_guidance(response.correlation_id) is not None
     credential_request = gateway.state_store.get_request("corr_credential")
@@ -344,13 +280,14 @@ async def test_guidance_for_a_task_the_lead_has_not_admitted_is_held_without_new
     config.save()
     bootstrap_instance(config)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    transport = _StaleSteeringThenTaskTransport()
+    transport = _CaptureDurableTransport()
+    team_services = _NotStartedTeamServices()
     gateway = UserGateway(
         config,
         state_store=store,
         manager_transport=transport,
+        team_services=team_services,
     )
-    transport.gateway = gateway
     user = store.create_gateway_user(
         display_name="Web User",
         timezone="UTC",
@@ -360,6 +297,7 @@ async def test_guidance_for_a_task_the_lead_has_not_admitted_is_held_without_new
         team_id=config.gateway.team_id,
         role="member",
     )
+    gateway._identity_service._people_directory.record(user.canonical_user_id)
     session = store.create_session(
         session_key="website:web-chat:stale-steering",
         conversation_id="conversation_stale_steering",
@@ -393,7 +331,7 @@ async def test_guidance_for_a_task_the_lead_has_not_admitted_is_held_without_new
 
     assert response.message_type == "task_steering"
     assert response.text == NOT_STARTED_TEXT
-    assert len(transport.operational) == 1
+    assert len(team_services.steers) == 1
     assert transport.durable == []
     running = gateway.state_store.get_request("corr_stale_active_task")
     assert running.run_state == RUN_STATE_RUNNING
@@ -419,9 +357,8 @@ async def test_uncertain_request_publication_keeps_later_messages_on_that_reques
 ) -> None:
     from tests.protocol1_work_support import attach_gateway_protocol1_work
 
-    transport = _SteeringTransport()
-    gateway = UserGateway(_config(tmp_path), manager_transport=transport)
-    transport.gateway = gateway
+    team_services = _SteeringTeamServices()
+    gateway = UserGateway(_config(tmp_path), team_services=team_services)
     attach_gateway_protocol1_work(gateway)
     attempts = 0
 
@@ -448,51 +385,52 @@ async def test_uncertain_request_publication_keeps_later_messages_on_that_reques
 
     assert response.message_type == "task_steering"
     assert attempts == 1
-    steering = transport.operational[0][0].msg_content
-    assert steering.target_task_id == running.active_task_id
-    assert steering.target_correlation_id == running.correlation_id
+    body, _person_ref, _req_id = team_services.steers[0]
+    assert body["task_id"] == running.active_task_id
+    assert body["text"] == "Use June figures"
 
 
 @pytest.mark.asyncio
 async def test_newer_guidance_waits_for_an_older_in_flight_publication(tmp_path: Path) -> None:
-    class DelayedFirstGuidance(_SteeringTransport):
+    class DelayedFirstGuidance(_SteeringTeamServices):
         def __init__(self):
             super().__init__()
             self.entered = asyncio.Event()
             self.release = asyncio.Event()
 
-        async def publish_operational(self, envelope, *, routing_key):
-            if envelope.msg_content.guidance_text == "First guidance":
+        async def command(self, kind, body, *, person_ref, request_id, timeout=None, attempts=None):
+            if body.get("text") == "First guidance":
                 self.entered.set()
                 await self.release.wait()
-            await super().publish_operational(envelope, routing_key=routing_key)
+            return await super().command(
+                kind, body, person_ref=person_ref, request_id=request_id, timeout=timeout, attempts=attempts
+            )
 
-    transport = DelayedFirstGuidance()
-    gateway = UserGateway(_config(tmp_path), manager_transport=transport)
-    transport.gateway = gateway
+    team_services = DelayedFirstGuidance()
+    gateway = UserGateway(_config(tmp_path), team_services=team_services)
     session = gateway.application.start_new_session()
     first = asyncio.create_task(_send_task_steering(
         gateway, "First guidance", session_key=session.session_key, target_task_id="task_running"
     ))
     try:
         async with asyncio.timeout(10):
-            await transport.entered.wait()
+            await team_services.entered.wait()
             second = await gateway.application.send_user_message(
                 "Second guidance", session_key=session.session_key
             )
-            assert transport.operational == []
+            assert team_services.steers == []
             # The timer must obey the same ordering as a direct send.
             await gateway._thread_guidance.retry_held()
-            assert transport.operational == []
-            transport.release.set()
+            assert team_services.steers == []
+            team_services.release.set()
             await first
             await gateway._thread_guidance.retry_held()
     finally:
-        transport.release.set()
+        team_services.release.set()
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
 
-    assert [envelope.msg_content.guidance_text for envelope, _ in transport.operational] == [
+    assert [body["text"] for body, _p, _r in team_services.steers] == [
         "First guidance", "Second guidance"
     ]
     assert gateway.request_repository.get_held_guidance(second.correlation_id) is None
@@ -500,43 +438,28 @@ async def test_newer_guidance_waits_for_an_older_in_flight_publication(tmp_path:
 
 @pytest.mark.asyncio
 async def test_a_pending_answer_keeps_the_guidance_and_the_later_messages_behind_it(tmp_path: Path) -> None:
-    """The lead saved the guidance but could not pass it on to every worker yet (task_steering_runtime).
+    """When team services answers retry_later, the gateway keeps the message and keeps later messages behind it."""
 
-    It answers pending; the gateway keeps the message, sends it again and keeps the
-    thread's later messages behind it until the lead accepts it.
-    """
-
-    class PendingTwice(_SteeringTransport):
+    class PendingTwice(_SteeringTeamServices):
         def __init__(self):
             super().__init__()
             self.pending_left = {"First guidance": 2}
 
-        async def publish_operational(self, envelope, *, routing_key):
-            steering = envelope.msg_content
-            if not self.pending_left.get(steering.guidance_text):
-                await super().publish_operational(envelope, routing_key=routing_key)
-                return
-            self.pending_left[steering.guidance_text] -= 1
-            self.operational.append((envelope, routing_key))
-            await self.gateway._manager_client.handle_response(
-                MessageEnvelope(
-                    msg_content=TaskSteering(
-                        steering_type=TaskSteeringType.STATUS,
-                        target_task_id=steering.target_task_id,
-                        conversation_id=steering.conversation_id,
-                        status=TaskSteeringStatus.PENDING,
-                        status_reason="The guidance was saved for the task, but it could not be passed on yet.",
-                        idempotency_key=steering.idempotency_key,
-                    ),
-                    msg_header=MessageHeader(from_agent_id="manager_agent_1", to_routing_path="team_steering_gateway"),
-                    msg_meta=MessageMeta(msg_correlation_id=envelope.msg_meta.msg_correlation_id,
-                                         requester_type=RequesterType.AGENT_REQUESTER),
+        async def command(self, kind, body, *, person_ref, request_id, timeout=None, attempts=None):
+            text = str(body.get("text") or "")
+            if not self.pending_left.get(text):
+                return await super().command(
+                    kind, body, person_ref=person_ref, request_id=request_id, timeout=timeout, attempts=attempts
                 )
-            )
+            self.pending_left[text] -= 1
+            self.steers.append((dict(body), person_ref, request_id))
+            return {
+                "outcome": "retry_later",
+                "message": "The guidance could not be passed on yet.",
+            }
 
-    transport = PendingTwice()
-    gateway = UserGateway(_config(tmp_path), manager_transport=transport)
-    transport.gateway = gateway
+    team_services = PendingTwice()
+    gateway = UserGateway(_config(tmp_path), team_services=team_services)
     session = gateway.application.start_new_session()
 
     first = await _send_task_steering(
@@ -545,15 +468,15 @@ async def test_a_pending_answer_keeps_the_guidance_and_the_later_messages_behind
     assert first.text == UNCONFIRMED_TEXT
     assert gateway.request_repository.get_held_guidance(first.correlation_id) is not None
 
-    # A later message: the held one goes first, is answered pending again, and keeps it back.
+    # A later message: the held one goes first, is answered retry_later again, and keeps it back.
     second = await gateway.application.send_user_message("Second guidance", session_key=session.session_key)
     assert second.text == UNCONFIRMED_TEXT
-    assert [envelope.msg_content.guidance_text for envelope, _ in transport.operational] == ["First guidance"] * 2
+    assert [body["text"] for body, _p, _r in team_services.steers] == ["First guidance"] * 2
 
     # The retry timer's next send is accepted; then the later message goes.
     await gateway._thread_guidance.retry_held()
 
-    assert [envelope.msg_content.guidance_text for envelope, _ in transport.operational] == [
+    assert [body["text"] for body, _p, _r in team_services.steers] == [
         "First guidance", "First guidance", "First guidance", "Second guidance"
     ]
     assert gateway.request_repository.get_held_guidance(first.correlation_id) is None
@@ -564,23 +487,21 @@ async def test_a_pending_answer_keeps_the_guidance_and_the_later_messages_behind
 async def test_unconfirmed_older_guidance_keeps_its_order_after_gateway_restart(tmp_path: Path) -> None:
     config = _config(tmp_path)
     path = str(tmp_path / "gateway.db")
-    first_transport = _StaleSteeringThenTaskTransport()
-    first_gateway = UserGateway(config, state_store=GatewayStateStore(path), manager_transport=first_transport)
-    first_transport.gateway = first_gateway
+    first_team_services = _NotStartedTeamServices()
+    first_gateway = UserGateway(config, state_store=GatewayStateStore(path), team_services=first_team_services)
     session = first_gateway.application.start_new_session()
     first = await _send_task_steering(
         first_gateway, "First guidance", session_key=session.session_key, target_task_id="task_running"
     )
     assert first_gateway.request_repository.get_held_guidance(first.correlation_id) is not None
 
-    next_transport = _StaleSteeringThenTaskTransport()
-    next_gateway = UserGateway(config, state_store=GatewayStateStore(path), manager_transport=next_transport)
-    next_transport.gateway = next_gateway
+    next_team_services = _NotStartedTeamServices()
+    next_gateway = UserGateway(config, state_store=GatewayStateStore(path), team_services=next_team_services)
     second = await next_gateway.application.send_user_message("Second guidance", session_key=session.session_key)
     await next_gateway._thread_guidance.retry_held()
 
-    assert next_transport.operational
-    assert all(envelope.msg_content.guidance_text == "First guidance" for envelope in next_transport.operational)
+    assert next_team_services.steers
+    assert all(body["text"] == "First guidance" for body, _p, _r in next_team_services.steers)
     assert next_gateway.request_repository.get_held_guidance(second.correlation_id) is not None
 
 
@@ -598,9 +519,8 @@ async def test_sibling_schedule_final_never_finishes_the_original_chat_request(t
             captured_root.append(captured)
             started.set()
 
-    transport = _SteeringTransport()
-    gateway = UserGateway(_config(tmp_path), manager_transport=transport)
-    transport.gateway = gateway
+    team_services = _SteeringTeamServices()
+    gateway = UserGateway(_config(tmp_path), team_services=team_services)
     attach_gateway_protocol1_work(gateway, on_publish=on_publish)
     session = gateway.application.start_new_session()
     original = asyncio.create_task(gateway.application.send_user_message(

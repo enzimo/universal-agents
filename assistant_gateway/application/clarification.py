@@ -49,21 +49,24 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
+from assistant_gateway.application.team_commands import (
+    GatewayTeamCommandService,
+    TeamCommandRefused,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,
 )
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE
 from custom_messages.contracts.task_v1 import (
     TaskQuery,
     TaskQueryChoiceOption,
-    TaskStatus,
 )
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
@@ -161,6 +164,7 @@ class GatewayClarificationCore:
         request_context: GatewayRequestContextService,
         manager: GatewayManagerClient,
         id_generator: GatewayIdGenerator,
+        team_commands: GatewayTeamCommandService | None = None,
         protocol1_work: GatewayProtocol1WorkPort | None = None,
         is_agent_live: Callable[[str], bool] | None = None,
         logger: logging.Logger | None = None,
@@ -173,6 +177,7 @@ class GatewayClarificationCore:
         self._request_context = request_context
         self._manager = manager
         self._id_generator = id_generator
+        self._team_commands = team_commands
         self._protocol1_work = protocol1_work
         self._is_agent_live = is_agent_live
         self._logger = logger or logging.getLogger(__name__)
@@ -211,77 +216,40 @@ class GatewayClarificationCore:
         parent_task_id = pending_query.parent_task_id
         if not parent_task_id:
             return False
-        manager_id = self._manager.manager_id
-        # Conservatively keep waiting questions open while no team lead is known
-        # or while the gateway is reconnecting to the message server.
-        if manager_id is None or not self._manager.connected:
+        if self._team_commands is None:
+            # Conservatively keep waiting questions open when no team_services probe client is wired.
             return True
         session = self._session_repository.get_session(pending_query.session_key)
         canonical_user_id = str(
             getattr(session, "owner_canonical_user_id", "") or ""
         ).strip()
-        correlation_id = self._id_generator.new_correlation_id()
-        request = TaskStatus(
-            status_type=MessageMetaType.REQUEST,
-            task_id=parent_task_id,
-            target_agent_id=manager_id,
-            target_named_agent_type=self._settings.manager_named_agent_type,
-            correlation_id=correlation_id,
-        )
-        await self._request_context.ensure_signer_ready()
-        async with self._manager.control_channel(correlation_id) as queue:
-            try:
-                envelope = MessageEnvelope(
-                    msg_content=request,
-                    msg_header=MessageHeader(
-                        from_agent_id=self._settings.response_route,
-                        to_routing_path=manager_id,
-                        response_routing_key=self._settings.response_route,
-                        agent_signature="",
-                        idempotency_key=request.task_status_id,
-                    ),
-                    msg_meta=MessageMeta(
-                        from_agent_name=f"{self._settings.instance_name}_gateway",
-                        msg_correlation_id=correlation_id,
-                        conversation_id=pending_query.conversation_id,
-                        request_timezone=self._settings.request_timezone,
-                        requester_type=RequesterType.USER_REQUESTER,
-                        is_response_requested=True,
-                        gateway_context=(
-                            self._request_context.build_gateway_context(
-                                session_key=pending_query.session_key,
-                                delivery_mode="task_status_probe",
-                                route=GatewayRequestRoute(
-                                    canonical_user_id=(canonical_user_id or None)
-                                ),
-                                manager_agent_id=manager_id,
-                                root_task_id=request.task_status_id,
-                            )
-                        ),
-                    ),
-                )
-                await self._manager.publish_operational(envelope)
-                response_envelope = await asyncio.wait_for(
-                    queue.get(),
-                    timeout=self._settings.parent_probe_timeout_seconds,
-                )
-                response = response_envelope.msg_content
-                if (
-                    response_envelope.msg_header.from_agent_id != manager_id
-                    or not isinstance(response, TaskStatus)
-                    or response.task_status_id != request.task_status_id
-                ):
-                    return True
-                return bool(response.is_known_task)
-            except (asyncio.TimeoutError, RuntimeError) as exc:
-                self._logger.warning(
-                    "Gateway could not validate parent task %s for pending "
-                    "TaskQuery %s; preserving pending query: %s",
-                    parent_task_id,
-                    pending_query.task_query_id,
-                    exc,
-                )
+        if not canonical_user_id:
+            return True
+        try:
+            reply = await self._team_commands.request(
+                "tasks.probe",
+                {"task_id": parent_task_id},
+                person_id=canonical_user_id,
+                attempts=1,
+            )
+            if reply.get("outcome") != "ok":
                 return True
+            return bool(reply.get("known"))
+        except (
+            asyncio.TimeoutError,
+            TeamServicesUnavailable,
+            TeamCommandRefused,
+            GatewayAuthorityTokenUnavailable,
+            RuntimeError,
+        ) as exc:
+            self._logger.warning(
+                "Gateway could not validate parent task %s for pending "
+                "TaskQuery %s; preserving pending query: %s",
+                parent_task_id,
+                pending_query.task_query_id,
+                exc,
+            )
+            return True
 
     async def reply_to_task_query(
         self,

@@ -1527,7 +1527,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         get_process_verifier,
         set_process_verifier,
     )
-    from access_control.ownership import steering_context_id
     from assistant_gateway.application.local_responses import (
         GatewayLocalResponseFactory,
         GatewayLocalResponseSettings,
@@ -1660,6 +1659,24 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
                 )
                 await q.put(status_env)
 
+    from datetime import timezone
+    from assistant_gateway.application.team_commands import GatewayTeamCommandService
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.task_steering_runtime import PERSON_GUIDANCE_SOURCE
+
+    sent_commands: list[tuple[str, dict[str, Any], str, str]] = []
+
+    class _TeamServicesStub:
+        async def command(
+            self, kind: str, body: dict[str, Any], *, person_ref: str, request_id: str
+        ) -> dict[str, Any]:
+            sent_commands.append((kind, dict(body), person_ref, request_id))
+            return {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False}
+
+    class _RefsStub:
+        def person_ref(self, person_id: str) -> str | None:
+            return ALICE_REF if person_id == ALICE_ID else None
+
     class _EventOutputStub:
         async def emit(self, _event: Any) -> None:
             return None
@@ -1673,12 +1690,16 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         requests=gw_requests,
         sessions=h["projection"]._sessions,
         manager=_ManagerStub(),
+        team_commands=GatewayTeamCommandService(
+            team_services=_TeamServicesStub(),
+            references=_RefsStub(),
+            request_ids=lambda: "steer_c61",
+        ),
         request_context=request_ctx,
         local_responses=GatewayLocalResponseFactory(
             settings=GatewayLocalResponseSettings(instance_name="inst_c61", response_route="gw_resp"),
             id_generator=_IdGen(),
         ),
-        render_envelope=lambda _env: "accepted",
         event_output=_EventOutputStub(),
         clock=SystemGatewayClock(),
         protocol1_work=h["gw_bridge"],
@@ -1700,7 +1721,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         held=held,
     )
 
-    # 1. If UA1_BLOBS upload fails, guidance stays held and publish_operational is NOT called.
+    # 1. If UA1_BLOBS upload fails, guidance stays held and tasks.steer is NOT called.
     real_blob_store = h["gw_bridge"]._blob_store
 
     class _FailingBlobStore:
@@ -1716,7 +1737,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     fail_reply = await guidance.deliver("corr_guide_c61")
     assert failing_store.attempts == 1
     assert fail_reply.text == UNCONFIRMED_TEXT
-    assert published_operational == []
+    assert sent_commands == []
     assert gw_requests.get_held_guidance("corr_guide_c61") is not None
     assert await stat_blob(h["blob_js"], TEAM, expected_digest) is None
 
@@ -1724,11 +1745,16 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     h["gw_bridge"]._blob_store = real_blob_store
     await guidance.retry_held()
     assert gw_requests.get_held_guidance("corr_guide_c61") is None
-    assert len(published_operational) == 1
-    sent_env = published_operational[0]
-    sent_steering = sent_env.msg_content
-    assert isinstance(sent_steering, TaskSteering)
-    expected_req_id = steering_context_id(sent_steering)
+    assert len(sent_commands) == 1
+    sent_kind, sent_body, sent_person_ref, sent_req_id = sent_commands[0]
+    assert sent_kind == "tasks.steer"
+    assert sent_person_ref == ALICE_REF
+    assert sent_req_id == "corr_guide_c61"
+    assert sent_body["steer_id"] == "corr_guide_c61"
+    assert sent_body["task_id"] == "task_root_c61"
+    wire_attachments = sent_body.get("attachments") or []
+    assert len(wire_attachments) == 1
+    expected_req_id = "corr_guide_c61"
 
     meta = await stat_blob(h["blob_js"], TEAM, expected_digest)
     assert meta is not None and not meta.deleted
@@ -1739,7 +1765,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     assert owners[0].person_ref == ALICE_REF
     assert owners[0].owner_id == expected_req_id
 
-    # Agent receives TaskSteering and reads the attachment purely from FakeJetStream UA1_BLOBS (no disk scanning).
+    # Agent receives protocol 1 task.steer and reads the attachment purely from FakeJetStream UA1_BLOBS (no disk scanning).
     prev_verifier = get_process_verifier()
     set_process_verifier(
         AuthorityTokenVerifier(
@@ -1778,11 +1804,27 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
             ),
             owner_person_id=ALICE_ID,
         )
-        await task_steering_runtime.handle_task_steering_message(
+        decoded_steer = DecodedTaskSteer(
+            task_id="task_root_c61",
+            steer_id="corr_guide_c61",
+            person_steering_id="corr_guide_c61",
+            action_type="guidance",
+            guidance_source=PERSON_GUIDANCE_SOURCE,
+            guidance_text=str(sent_body["text"]),
+            attachments=tuple(wire_attachments),
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team_services",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        task_steering_runtime.register_protocol1_steering_hooks()
+        await apply_protocol1_task_steer(
             lead,
-            sent_steering,
-            sent_env.msg_header,
-            sent_env.msg_meta,
+            task_info=lead.task_manager.get_task_info("task_root_c61"),
+            decoded=decoded_steer,
+            blob_store=h["blob_store"],
         )
         # Remove the gateway's local upload file to prove the agent reads strictly from UA1_BLOBS.
         stored.local_path.unlink()

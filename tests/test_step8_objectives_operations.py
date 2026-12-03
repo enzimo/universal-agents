@@ -1470,3 +1470,107 @@ def test_postgres_objective_lifecycle_lock_commits_and_never_stays_idle_in_trans
                     "AND query LIKE '%pg_try_advisory_lock%'"
                 ).fetchall()
                 assert rows == []
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c22_delete_retry_after_deleted_commit_before_command_once_save(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C22: crashing after _finish_deletion_locked commits DELETED but before CommandOnce saves must replay ok with rebuilt receipts."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        custody_repo = env["custody_repo"]
+
+        obj = _seed_objective(
+            obj_repo,
+            objective_id="obj_c22_crash",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveStatus.ACTIVE,
+        )
+        seen_before = contract_sha256(obj.model_dump(mode="json"))
+
+        # Seed a queued task owned by this Objective so attempt 1 records a restart barrier and withdraws it.
+        _seed_task(
+            custody_repo,
+            task_id="task_c22_root",
+            root_task_id="task_c22_root",
+            person_ref=env["alice_ref"],
+            now=env["clock"].now,
+            objective_id="obj_c22_crash",
+        )
+
+        # Simulate crash right after _finish_deletion_locked commits DELETED, before CommandOnce persists the reply.
+        orig_store = ops._store_control_reply
+        crashed = {"done": False}
+
+        def _fail_first_store(once: Any, reply: dict[str, Any]) -> dict[str, Any]:
+            if not crashed["done"] and reply.get("outcome") == "ok":
+                crashed["done"] = True
+                raise RuntimeError("simulated process crash before CommandOnce commit")
+            return orig_store(once, reply)
+
+        monkeypatch.setattr(ops, "_store_control_reply", _fail_first_store)
+
+        req_body = {
+            "request_id": "req_delete_c22",
+            "objective_id": "obj_c22_crash",
+            "seen_version": seen_before,
+        }
+        frame_1 = env["verify_cmd"]("objectives.delete", req_body, person_ref=env["alice_ref"])
+        with pytest.raises(RuntimeError, match="simulated process crash"):
+            asyncio.run(ops.handle(frame_1))
+
+        # Objective is ALREADY DELETED in DB with deletion_operation_id == req_delete_c22, and CommandOnce has no row!
+        saved = obj_repo.get_objective("obj_c22_crash", owner_agent_id=_durable_scope())
+        assert saved is not None
+        assert saved.status == ObjectiveStatus.DELETED
+        assert saved.deletion_operation_id == "req_delete_c22"
+
+        # Retry identical delete frame with original seen_version: must return ok/deleted with rebuilt prior-barrier receipts, NOT changed_since_read!
+        frame_2 = env["verify_cmd"]("objectives.delete", req_body, person_ref=env["alice_ref"])
+        reply_2 = asyncio.run(ops.handle(frame_2))
+        assert reply_2["outcome"] == "ok"
+        assert reply_2["status"] == "deleted"
+        assert reply_2["incomplete"] == []
+        assert len(reply_2["receipts"]) == 1
+        assert reply_2["receipts"][0]["root_task_id"] == "task_c22_root"
+        assert reply_2["receipts"][0]["cancelled_task_count"] == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c27_lead_host_objectives_list_propagates_db_errors_as_runtime_error(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C27: lead_host objectives.list queries ObjectiveRepository directly so DB failures return runtime_error, never empty ok."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("simulated database outage")
+
+        monkeypatch.setattr(obj_repo, "list_objectives", _boom)
+
+        frame = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="objectives.list",
+                issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
+            ),
+            raw={"body": {"request_id": "req_lead_c27", "offset": 0, "limit": 20}},
+            certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
+            authority=SimpleNamespace(
+                token=SimpleNamespace(
+                    bound_to=SimpleNamespace(type="root_task", id="root_obj_1"),
+                    person=env["alice_ref"],
+                ),
+                certificate=SimpleNamespace(runtime="gateway-1", roles=("gateway",)),
+            ),
+        )
+        reply = asyncio.run(ops.handle(frame))
+        assert reply["outcome"] == "runtime_error"
+        assert "could not be loaded" in reply["message"]

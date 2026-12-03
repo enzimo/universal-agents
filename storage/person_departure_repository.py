@@ -322,10 +322,20 @@ class PersonDepartureRepository:
         sets.append(_RecordSet("conversation_threads", "owner_canonical_user_id", person))
         return sets
 
-    def _deleted_record_sets(self, conn: Any, person_id: str) -> list[_RecordSet]:
-        """Task records and objectives: deleted at once on removal."""
+    def _deleted_record_sets(
+        self,
+        conn: Any,
+        person_id: str,
+        *,
+        include_objectives: bool = True,
+    ) -> list[_RecordSet]:
+        """Task records and (optionally) objectives: deleted at once on removal."""
 
-        objectives = self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id)
+        objectives = (
+            self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id)
+            if include_objectives
+            else ()
+        )
         person = (person_id,)
         sets = [
             _RecordSet("completed_tasks", "owner_canonical_user_id", person),
@@ -350,14 +360,15 @@ class PersonDepartureRepository:
             # retries, and they can quote the person's memory, so they are not held.
             _RecordSet(OUTCOMES_TABLE, OUTCOME_PERSON_COLUMN, person),
         ]
-        if objectives:
-            sets += [
-                _RecordSet("objective_work_checkpoints", "objective_id", objectives),
-                _RecordSet("objective_work_sessions", "objective_id", objectives),
-                _RecordSet("objective_work_policies", "objective_id", objectives),
-                _RecordSet("plans", "objective_id", objectives),
-            ]
-        sets.append(_RecordSet("objectives", "owner_canonical_user_id", person))
+        if include_objectives:
+            if objectives:
+                sets += [
+                    _RecordSet("objective_work_checkpoints", "objective_id", objectives),
+                    _RecordSet("objective_work_sessions", "objective_id", objectives),
+                    _RecordSet("objective_work_policies", "objective_id", objectives),
+                    _RecordSet("plans", "objective_id", objectives),
+                ]
+            sets.append(_RecordSet("objectives", "owner_canonical_user_id", person))
         return sets
 
     def _delete(self, conn: Any, record_set: _RecordSet) -> int:
@@ -379,13 +390,39 @@ class PersonDepartureRepository:
 
     # -- deleting, holding, restoring ------------------------------------------------------
 
-    def delete_person_records(self, person_id: str) -> dict[str, int]:
-        """Delete the person's task records and objectives in one transaction; rows deleted by table."""
+    def delete_objective_records(
+        self,
+        objective_id: str,
+        *,
+        owner_canonical_user_id: str | None = None,
+    ) -> dict[str, int]:
+        """Delete one Objective and its dependent work/plan rows in a single transaction (C23)."""
+
+        obj_ids = (objective_id,)
+        extra = (("owner_canonical_user_id", owner_canonical_user_id),) if owner_canonical_user_id else ()
+        record_sets = (
+            _RecordSet("objective_work_checkpoints", "objective_id", obj_ids),
+            _RecordSet("objective_work_sessions", "objective_id", obj_ids),
+            _RecordSet("objective_work_policies", "objective_id", obj_ids),
+            _RecordSet("plans", "objective_id", obj_ids),
+            _RecordSet("objectives", "objective_id", obj_ids, extra),
+        )
+        deleted: dict[str, int] = {}
+        with self._connect() as conn:
+            conn.begin_write()
+            for record_set in record_sets:
+                if self._table_exists(conn, record_set.table):
+                    deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            conn.commit()
+        return deleted
+
+    def delete_person_records(self, person_id: str, *, include_objectives: bool = True) -> dict[str, int]:
+        """Delete the person's task records and (optionally) objectives in one transaction; rows deleted by table."""
 
         deleted: dict[str, int] = {}
         with self._connect() as conn:
             conn.begin_write()
-            for record_set in self._deleted_record_sets(conn, person_id):
+            for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
             conn.commit()

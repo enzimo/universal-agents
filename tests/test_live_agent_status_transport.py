@@ -6,10 +6,8 @@ from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.team_services_support import InProcessTeamServices
 import asyncio
 import contextlib
-import logging
 import sqlite3
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,15 +16,10 @@ from live_nats_client import LiveNatsClient, resolve_live_transport_settings
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
-from custom_agents.manager_control_runtime import (
-    handle_task_progress_status,
-)
 from custom_agents.schedule_store import ScheduleStore
 from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
 from custom_agents.scheduled_runtime import prepare_memory_review_schedule
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -36,12 +29,10 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.schedule_v1 import (
     ScheduledMessage,
 )
-from custom_messages.contracts.task_v1 import Task, TaskProgressStatus
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
-    ControlType,
     MessageMetaType,
     ProgressState,
-    RoutingType,
     ScheduleManagementClass,
 )
 from custom_messages.system_schedules import (
@@ -52,7 +43,6 @@ from custom_transport.subjects import NatsSubjectMapper
 from id_generation import new_id
 from runtime_settings.projection import _project_transport
 from runtime_settings.transport import TransportSettings
-from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.broker_access_support import signed_task_token
 
 pytestmark = [
@@ -235,110 +225,54 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             (ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
         ],
     )
-    root_info = SimpleNamespace(
-        task=root_task,
-        state=ProgressState.IN_PROGRESS,
-        owner_person_id=config.user.canonical_user_id,
-        meta=MessageMeta(
-            conversation_id=session.conversation_id,
-            gateway_context=GatewayContext(
-                canonical_user_id=config.user.canonical_user_id,
-                delivery_ref=session_ref,
-                task_context=signed_task_token(
-                    config.user.canonical_user_id, team_id=team_id, roles=("admin",),
-                ),
-            ),
-        ),
+    from storage.team_custody_repository import TeamCustodyRepository
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
+
+    now_utc = datetime.now(timezone.utc)
+    access_repo = AccessRepository(config.manager_storage_settings)
+    person_ref = "p_live_admin_01"
+    access_repo.replace_people(
+        team_id,
+        [
+            TeamPersonV1(
+                person_ref=person_ref,
+                team_id=team_id,
+                person_id=config.user.canonical_user_id,
+                standing=PersonStanding.ACTIVE,
+                roles=("owner", "admin"),
+                changed_at_utc=now_utc,
+            )
+        ],
+        at=now_utc,
     )
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        # Delegated-task records shown in the progress view live in this store.
-        storage_settings=config.manager_storage_settings,
-        get_top_level_task_infos=lambda: [root_info],
-        get_task_plan_id=lambda _task_id: None,
-        get_plan=lambda _plan_id: None,
-        get_subtasks=lambda _task_id: [],
+    custody_repo = TeamCustodyRepository(config.manager_storage_settings)
+    custody_repo.record_task_request_copy(
+        team_id=team_id,
+        task_id=root_task.task_id,
+        root_task_id=root_task.task_id,
+        parent_task_id=None,
+        person_ref=person_ref,
+        conversation_id=session.conversation_id,
+        delivery_ref=session_ref,
+        target_kind="agent",
+        target_id=manager_id,
+        now=now_utc,
+        message_id="msg_live_decoupled_req",
+    )
+    custody_repo.claim_task(
+        team_id=team_id,
+        task_id=root_task.task_id,
+        holder_agent_id=manager_id,
+        holder_agent_type="TeamArchitect",
+        holder_role="lead",
+        now=now_utc,
+        message_id="msg_live_decoupled_claim",
     )
 
     async with LiveNatsClient(team_id, transport=live_transport) as manager_client:
-
-        class _ManagerComms:
-            async def send_message(
-                self, *, message: MessageEnvelope, routing_key: str
-            ) -> None:
-                await manager_client.publish(routing_key, message, durable=True)
-
-        async def send_operational(message: MessageEnvelope) -> None:
-            await manager_client.publish(
-                RoutingType.ALL_AGENTS_ROUTE.value,
-                message,
-                operational=True,
-                durable=False,
-            )
-
-        manager = SimpleNamespace(
-            id=manager_id,
-            name="Live Decoupled Manager",
-            role="manager",
-            named_agent_type="TeamArchitect",
-            team_id=team_id,
-            is_team_lead=True,
-            is_executing=True,
-            paused=False,
-            memory_config={},
-            task_manager=task_manager,
-            team_comms=_ManagerComms(),
-            _logger=logging.getLogger("test.live.decoupled_manager"),
-            _pinned_memory_repository=create_pinned_memory_repository(
-                config.manager_storage_settings
-            ),
-            _scheduler_wake=asyncio.Event(),
-            _send_operational_message=send_operational,
-        )
-        schedule_store = ScheduleStore(storage_settings=config.manager_storage_settings)
-        manager._ensure_schedule_store = lambda: schedule_store
         work_started = asyncio.Event()
         release_work = asyncio.Event()
-
-        async def operational_handler(delivery) -> None:
-            envelope = delivery.envelope
-            content = envelope.msg_content
-            if (
-                isinstance(content, AgentStatus)
-                and content.status_type == MessageMetaType.REQUEST
-            ):
-                response = MessageEnvelope(
-                    msg_content=AgentStatus(
-                        self_id=manager_id,
-                        team_id=team_id,
-                        named_agent_type="TeamArchitect",
-                        is_paused=False,
-                        is_executing=True,
-                        has_execution_capacity=False,
-                        is_busy=True,
-                        name=manager.name,
-                        agent_role=manager.role,
-                        status_type=MessageMetaType.RESPONSE,
-                        info_type=ControlType.STATUS_REQUEST_BASIC,
-                    ),
-                    msg_header=MessageHeader(
-                        from_agent_id=manager_id,
-                        to_routing_path=envelope.msg_header.response_routing_key,
-                        agent_signature="",
-                    ),
-                    msg_meta=MessageMeta(
-                        msg_correlation_id=envelope.msg_meta.msg_correlation_id,
-                    ),
-                )
-                await send_operational(response)
-            elif isinstance(content, TaskProgressStatus):
-                await handle_task_progress_status(
-                    manager,
-                    request=content,
-                    msg_header=envelope.msg_header,
-                    msg_meta=envelope.msg_meta,
-                )
-            await delivery.ack()
 
         async def manager_work_handler(delivery) -> None:
             if not isinstance(delivery.envelope.msg_content, (Task, ScheduledMessage)):
@@ -350,13 +284,6 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             finally:
                 await delivery.ack()
 
-        await manager_client.adapter.subscribe_subject(
-            name="live-decoupled-manager-operational",
-            subject=manager_client.mapper.operational_subject(),
-            handler=operational_handler,
-            delivery=SubscriptionDelivery.CORE,
-            logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-        )
         await manager_client.adapter.subscribe_route(
             name="live-decoupled-manager-work",
             routing_key=manager_id,

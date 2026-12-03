@@ -2,9 +2,9 @@
 
 A reply wait (``response_channel``) takes the messages for its correlation and
 task while it is open. A message that no wait takes goes through
-``_nothing_waiting_for_response`` or ``_nothing_waiting_for_operational``. What
-is still queued when a wait closes is passed on through the same path, as if
-it had arrived after the close (``reply_leftovers``).
+``_nothing_waiting_for_response``. What is still queued when a wait closes is
+passed on through the same path, as if it had arrived after the close
+(``reply_leftovers``).
 """
 
 from __future__ import annotations
@@ -25,16 +25,11 @@ from assistant_gateway.application.reply_leftovers import ArrivalRoute, ReplyLef
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
-    SignupAutomationRequest,
-    SignupAutomationResult,
     ToolSetupRequestV1,
-    ToolSetupResultV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.enums import RoutingType
 
 
 EnvelopeHandler = Callable[[MessageEnvelope], Awaitable[None]]
@@ -45,17 +40,6 @@ ManagerTransitionHandler = Callable[
 ]
 TraceEnabled = Callable[[], bool]
 _MANAGER_CONTROL_TYPES = GATEWAY_MANAGER_CONTROL_TYPES
-_PROTOCOL1_MOVED_OPERATIONAL_TYPES = (
-    Task,
-    TaskQuery,
-    UserNotification,
-    SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
-    SignupAutomationRequest,
-    SignupAutomationResult,
-    ToolSetupRequestV1,
-    ToolSetupResultV1,
-)
 
 
 @dataclass(frozen=True)
@@ -146,16 +130,12 @@ class GatewayManagerClient:
         self._leftovers = ReplyLeftovers(
             handlers={
                 ArrivalRoute.RESPONSE: self._nothing_waiting_for_response,
-                ArrivalRoute.OPERATIONAL: self._nothing_waiting_for_operational,
             },
-            # Only a response-route message can be a request a task waits on;
-            # an operational one is never shown, so nothing waits on it.
             lost_handlers={ArrivalRoute.RESPONSE: self._response_leftover_lost},
             attempts=settings.leftover_attempts,
             retry_seconds=settings.leftover_retry_seconds,
             logger=logger,
         )
-        self._control_queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
 
     @property
     def manager_id(self) -> str | None:
@@ -247,11 +227,7 @@ class GatewayManagerClient:
 
         if self._runtime is None:
             raise RuntimeError("Gateway manager runtime is not configured.")
-        handlers: dict[str, EnvelopeHandler] = {
-            "on_response": self.handle_response,
-            "on_operational": self.handle_operational,
-        }
-        await self._runtime.connect(**handlers)
+        await self._runtime.connect(on_response=self.handle_response)
         self._lifecycle_connected = True
 
     async def close(self) -> None:
@@ -291,19 +267,6 @@ class GatewayManagerClient:
             yield queue
         finally:
             self.unregister_response_channel(correlation_id, task_id=task_id, queue=queue)
-
-    @asynccontextmanager
-    async def control_channel(
-        self,
-        correlation_id: str,
-    ) -> AsyncIterator[asyncio.Queue[MessageEnvelope]]:
-        """Register one control-response correlation for a bounded operation."""
-
-        queue = self.register_control_channel(correlation_id)
-        try:
-            yield queue
-        finally:
-            self.unregister_control_channel(correlation_id, queue=queue)
 
     def register_response_channel(
         self,
@@ -346,47 +309,6 @@ class GatewayManagerClient:
         self._leftovers.pass_on(
             correlation_id=correlation_id, task_id=task_id, leftovers=current.drain()
         )
-
-    def register_control_channel(
-        self,
-        correlation_id: str,
-        *,
-        queue: asyncio.Queue[MessageEnvelope] | None = None,
-    ) -> asyncio.Queue[MessageEnvelope]:
-        """Register and return a control queue for a correlation."""
-
-        if correlation_id in self._control_queues:
-            raise RuntimeError(
-                f"Control correlation {correlation_id!r} is already registered."
-            )
-        registered = queue or asyncio.Queue()
-        self._control_queues[correlation_id] = registered
-        return registered
-
-    def unregister_control_channel(
-        self,
-        correlation_id: str,
-        *,
-        queue: asyncio.Queue[MessageEnvelope] | None = None,
-    ) -> None:
-        """Remove a control queue without deleting a newer replacement."""
-
-        current = self._control_queues.get(correlation_id)
-        if queue is None or current is queue:
-            self._control_queues.pop(correlation_id, None)
-
-    def get_control_channel(
-        self,
-        correlation_id: str,
-    ) -> asyncio.Queue[MessageEnvelope]:
-        """Return the registered control queue for a correlation."""
-
-        try:
-            return self._control_queues[correlation_id]
-        except KeyError as exc:
-            raise RuntimeError(
-                f"Control correlation {correlation_id!r} is not registered."
-            ) from exc
 
     def has_pending_response(self, correlation_id: str) -> bool:
         """Return whether a terminal response correlation is active."""
@@ -479,9 +401,6 @@ class GatewayManagerClient:
         header = getattr(envelope, "msg_header", None)
         content = getattr(envelope, "msg_content", None)
         correlation_id = getattr(meta, "msg_correlation_id", None)
-        if correlation_id and correlation_id in self._control_queues:
-            await self._control_queues[correlation_id].put(envelope)
-            return
         if isinstance(content, _MANAGER_CONTROL_TYPES):
             self._logger.warning(
                 "Dropped an unmatched manager control response. "
@@ -534,50 +453,11 @@ class GatewayManagerClient:
         if self._on_unsolicited is not None:
             await self._on_unsolicited(envelope)
 
-    async def handle_operational(self, envelope: MessageEnvelope) -> None:
-        """Route one inbound operational envelope by correlation."""
-
-        header = getattr(envelope, "msg_header", None)
-        if getattr(header, "from_agent_id", None) == self.settings.response_route:
-            return
-        content = getattr(envelope, "msg_content", None)
-        meta = getattr(envelope, "msg_meta", None)
-        correlation_id = getattr(meta, "msg_correlation_id", None)
-        if isinstance(content, _PROTOCOL1_MOVED_OPERATIONAL_TYPES):
-            self._logger.warning(
-                "Refused an obsolete wrapper message on legacy operational route; "
-                "this message kind moved to protocol 1 (F13). "
-                "event=gateway_legacy_operational_moved_kind_refused message_class=%s "
-                "message_id=%s correlation_id=%s",
-                type(content).__name__,
-                getattr(header, "message_id", None),
-                correlation_id,
-            )
-            return
-        if correlation_id and correlation_id in self._control_queues:
-            await self._control_queues[correlation_id].put(envelope)
-            return
-        if correlation_id and await self.queue_response(correlation_id, envelope, route=ArrivalRoute.OPERATIONAL):
-            return
-        await self._nothing_waiting_for_operational(envelope)
-
     async def _response_leftover_lost(self, envelope: MessageEnvelope) -> None:
         """A response-route leftover given up on or cut off by shutdown: its task is told (reply_leftovers)."""
 
         if self._on_leftover_lost is not None:
             await self._on_leftover_lost(envelope)
-
-    async def _nothing_waiting_for_operational(self, envelope: MessageEnvelope) -> None:
-        """An operational message no reply wait takes: on arrival, or left on a closed wait (reply_leftovers)."""
-
-        if self._drop_agent_status(envelope, source="operational"):
-            return
-        self._logger.debug(
-            "Gateway manager client dropped unmatched operational response "
-            "type=%s correlation_id=%s.",
-            type(getattr(envelope, "msg_content", None)).__name__,
-            getattr(getattr(envelope, "msg_meta", None), "msg_correlation_id", None),
-        )
 
     def _drop_agent_status(self, envelope: MessageEnvelope, *, source: str) -> bool:
         """An agent status message is never shown to anyone: who is live comes from the team's records
@@ -610,26 +490,6 @@ class GatewayManagerClient:
         ):
             raise RuntimeError("Gateway is not connected.")
         await self._outbound_transport.publish_durable(
-            envelope,
-            routing_key=routing_key,
-        )
-
-    async def publish_operational(self, envelope: MessageEnvelope) -> None:
-        """Publish one operational envelope using its logical target."""
-
-        if self._outbound_transport is None:
-            raise RuntimeError("Gateway is not connected.")
-        if (
-            self._outbound_runtime is not None
-            and not self._lifecycle_connected
-            and not self._outbound_runtime.connected
-        ):
-            raise RuntimeError("Gateway is not connected.")
-        target = (
-            envelope.msg_header.to_routing_path or RoutingType.ALL_AGENTS_ROUTE.value
-        )
-        routing_key = str(getattr(target, "value", target))
-        await self._outbound_transport.publish_operational(
             envelope,
             routing_key=routing_key,
         )

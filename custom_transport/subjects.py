@@ -73,8 +73,7 @@ class NatsSubjectMapper:
     def route_subject(self, routing_key: str, *, envelope: Optional[MessageEnvelope] = None) -> str:
         route = str(routing_key or "").strip()
         if route == RoutingType.ALL_AGENTS_ROUTE:
-            # Nothing goes to every agent's mailbox (message contract step 7d); the only
-            # all-agents subject left is the operational one, published with ``operational``.
+            # Nothing goes to every agent's mailbox; .operational was deleted in step 8 (decision 68).
             raise ValueError("There is no all-agents mailbox; send to one agent or a type.")
         if route == self.team_id:
             raise ValueError(
@@ -117,8 +116,6 @@ class NatsSubjectMapper:
         logical_agent_route = _logical_agent_route(suffix)
         if logical_agent_route is not None:
             return logical_agent_route
-        if suffix == "operational":
-            return RoutingType.ALL_AGENTS_ROUTE.value
         return subject
 
     def agent_work_subject(self, agent_id: str) -> str:
@@ -134,9 +131,6 @@ class NatsSubjectMapper:
 
     def gateway_response_subject(self, gateway_route: str) -> str:
         return f"{self.prefix}.gateway.{encode_subject_token(gateway_route)}.response"
-
-    def operational_subject(self) -> str:
-        return f"{self.prefix}.operational"
 
     def work_stream_name(self) -> str:
         return encode_durable_name(f"{self.prefix}_WORK").upper()

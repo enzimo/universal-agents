@@ -46,13 +46,14 @@ from access_control.held_person_folders import (
 from access_control.requests import AccessRequests
 from access_control.safe_open import UnsafePath
 from assistant_gateway.application.identity_service import GatewayIdentityService
-from assistant_gateway.application.manager_commands import GatewayManagerCommandService
 from assistant_gateway.application.person_lifecycle import (
     ForgottenRecords,
     GatewayPersonLifecycle,
     GatewayPersonLifecycleSettings,
     GatewayPersonTeamData,
+    GatewayPersonWork,
     HeldPersonData,
+    PersonStandingResult,
     PersonTeamDataDeletionResult,
 )
 from assistant_gateway.application.ports import GatewayClock, GatewayPersonSchedules, GatewaySecureBroker
@@ -75,9 +76,11 @@ from custom_messages.contracts.access_v2 import (
     GrantStatus,
     GrantV1,
     LinkOwnerKind,
+    PersonStanding,
     SubjectKind,
     SubjectRefV1,
 )
+from custom_messages.contracts.control_v1 import MovedTeamScheduleV1, PersonWorkOutcomeV1
 from runtime_settings.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.person_departure_repository import PersonDepartureRepository, PersonHold
@@ -311,27 +314,28 @@ class GatewayPersonDeparture:
 
     def hold(self, person_id: str, *, until: datetime) -> HeldPersonData:
         departures = self._departures()
-        now = self._clock.now_utc()
-        existing = departures.hold_of(self._team_id, person_id)
-        if existing is None or not existing.restorable(now):
-            if existing is not None and existing.restored_at is None and existing.purged_at is None:
-                self._purge(departures, existing)  # an expired hold not purged yet
-            existing = departures.record_hold(self._team_id, person_id, at=now, hold_until=until)
-        try:
-            moved = hold_folder(self._layout, person_id)
-        except UnsafePath as exc:
-            logger.error(
-                "Could not move a removed person's folder to the holding area; it stays in place. "
-                "event=person_folder_hold_failed person_id=%s reason=%s error=%s",
-                person_id,
-                exc.reason,
-                exc,
-            )
-            return HeldPersonData(
-                hold_until=existing.hold_until,
-                problem=f"Their folder could not be moved to the holding area ({exc}); it stays in place.",
-            )
-        return HeldPersonData(hold_until=existing.hold_until, folder_moved=moved)
+        with departures.person_departure_lock(self._team_id, person_id):
+            now = self._clock.now_utc()
+            existing = departures.hold_of(self._team_id, person_id)
+            if existing is None or not existing.restorable(now):
+                if existing is not None and existing.restored_at is None and existing.purged_at is None:
+                    self._purge(departures, existing)  # an expired hold not purged yet
+                existing = departures.record_hold(self._team_id, person_id, at=now, hold_until=until)
+            try:
+                moved = hold_folder(self._layout, person_id)
+            except UnsafePath as exc:
+                logger.error(
+                    "Could not move a removed person's folder to the holding area; it stays in place. "
+                    "event=person_folder_hold_failed person_id=%s reason=%s error=%s",
+                    person_id,
+                    exc.reason,
+                    exc,
+                )
+                return HeldPersonData(
+                    hold_until=existing.hold_until,
+                    problem=f"Their folder could not be moved to the holding area ({exc}); it stays in place.",
+                )
+            return HeldPersonData(hold_until=existing.hold_until, folder_moved=moved)
 
     def _purge(self, departures: PersonDepartureRepository, hold: PersonHold) -> None:
         # The files first: their records name them, so a failure keeps the records for the next purge.
@@ -352,25 +356,26 @@ class GatewayPersonDeparture:
 
     def restore(self, person_id: str) -> HeldPersonData:
         departures = self._departures()
-        hold = departures.hold_of(self._team_id, person_id)
-        if hold is None:
-            raise KeyError(person_id)
-        try:
-            moved = restore_folder(self._layout, person_id)
-        except UnsafePath as exc:
-            logger.error(
-                "Could not move a person's held folder back. event=person_folder_restore_failed person_id=%s "
-                "reason=%s error=%s",
-                person_id,
-                exc.reason,
-                exc,
-            )
-            return HeldPersonData(
-                hold_until=hold.hold_until,
-                problem=f"Their held folder could not be moved back ({exc}).",
-            )
-        departures.mark_restored(self._team_id, person_id, at=self._clock.now_utc())
-        return HeldPersonData(hold_until=hold.hold_until, restored=True, folder_moved=moved)
+        with departures.person_departure_lock(self._team_id, person_id):
+            hold = departures.hold_of(self._team_id, person_id)
+            if hold is None:
+                raise KeyError(person_id)
+            try:
+                moved = restore_folder(self._layout, person_id)
+            except UnsafePath as exc:
+                logger.error(
+                    "Could not move a person's held folder back. event=person_folder_restore_failed person_id=%s "
+                    "reason=%s error=%s",
+                    person_id,
+                    exc.reason,
+                    exc,
+                )
+                return HeldPersonData(
+                    hold_until=hold.hold_until,
+                    problem=f"Their held folder could not be moved back ({exc}).",
+                )
+            departures.mark_restored(self._team_id, person_id, at=self._clock.now_utc())
+            return HeldPersonData(hold_until=hold.hold_until, restored=True, folder_moved=moved)
 
 
 
@@ -577,24 +582,111 @@ def _load_delivery_refs(config: GatewayInstanceConfig, log: logging.Logger) -> D
         return None
 
 
+class GatewayTeamPersonWork:
+    """``GatewayPersonWork`` over ``GatewayTeamCommandService`` (``people.set_standing``)."""
+
+    def __init__(
+        self,
+        *,
+        team_commands: GatewayTeamCommandService,
+        references: GatewayPersonReferences,
+        person_id_lookup: Callable[[str], str | None] | None = None,
+        logger_: logging.Logger = logger,
+    ) -> None:
+        self._team_commands = team_commands
+        self._references = references
+        self._person_id_lookup = person_id_lookup
+        self._logger = logger_
+
+    async def set_standing(
+        self,
+        person_id: str,
+        *,
+        expected_standing: PersonStanding,
+        actor_person_id: str,
+    ) -> PersonStandingResult:
+        target_ref = await asyncio.to_thread(self._references.person_ref, person_id)
+        if not target_ref:
+            raise TeamServicesUnavailable(
+                f"Person {person_id} has no team reference recorded yet."
+            )
+        reply = await self._team_commands.request(
+            "people.set_standing",
+            {
+                "person": target_ref,
+                "expected_standing": expected_standing.value,
+            },
+            person_id=actor_person_id,
+        )
+        outcome_kind = str(reply.get("outcome") or "")
+        if outcome_kind == "administrator_required":
+            return PersonStandingResult(
+                refused_reason=str(reply.get("message") or "administrator_required")
+            )
+        if outcome_kind != "ok":
+            raise TeamServicesUnavailable(
+                str(reply.get("message") or outcome_kind or "people.set_standing failed")
+            )
+        moved: list[MovedTeamScheduleV1] = []
+        for item in reply.get("team_schedules_moved") or ():
+            if not isinstance(item, dict):
+                continue
+            owner_ref = str(item.get("new_owner") or "")
+            owner_id = (
+                await asyncio.to_thread(self._person_id_lookup, owner_ref)
+                if self._person_id_lookup is not None and owner_ref
+                else None
+            ) or owner_ref
+            moved.append(
+                MovedTeamScheduleV1(
+                    schedule_id=str(item.get("schedule_id") or ""),
+                    schedule_name=item.get("schedule_name"),
+                    new_owner_person_id=owner_id,
+                )
+            )
+        raw_standing = reply.get("standing")
+        resolved_standing = (
+            PersonStanding(str(raw_standing))
+            if raw_standing in {s.value for s in PersonStanding}
+            else expected_standing
+        )
+        return PersonStandingResult(
+            outcome=PersonWorkOutcomeV1(
+                standing=resolved_standing,
+                tasks_stopped=int(reply.get("tasks_stopped") or 0),
+                objectives_stopped=int(reply.get("objectives_stopped") or 0),
+                schedules_deleted=int(reply.get("schedules_deleted") or 0),
+                team_schedules_moved=moved,
+                task_records_deleted=int(reply.get("task_records_deleted") or 0),
+                objectives_deleted=int(reply.get("objectives_deleted") or 0),
+                memory_review_jobs_deleted=int(reply.get("memory_review_jobs_deleted") or 0),
+                held_record_count=int(reply.get("held_record_count") or 0),
+                restored_record_count=int(reply.get("restored_record_count") or 0),
+                sandbox_deleted=bool(reply.get("sandbox_deleted", False)),
+                problems=[str(p) for p in (reply.get("problems") or ()) if str(p or "").strip()],
+            )
+        )
+
+
 def build_gateway_person_lifecycle(
     config: GatewayInstanceConfig,
     *,
     identity: GatewayIdentityService,
     state_store: GatewayStateStore,
-    manager_commands: GatewayManagerCommandService,
     broker: GatewaySecureBroker,
     access_requests: Callable[[], AccessRequests],
     person_schedules: GatewayPersonSchedules,
     clock: GatewayClock,
     personal_setup: GatewayPersonalSetup,
+    work: GatewayPersonWork | None = None,
     team_data: GatewayPersonTeamData | None = None,
     team_commands: GatewayTeamCommandService | None = None,
     references: GatewayPersonReferences | None = None,
+    person_id_lookup: Callable[[str], str | None] | None = None,
     delivery_refs: DeliveryRefs | None = None,
     logger: logging.Logger | None = None,
 ) -> GatewayPersonLifecycle:
-    """The person lifecycle for this gateway: its stores, the manager, the broker, team data, and per-person schedules."""
+    """The person lifecycle for this gateway: its stores, team_services, broker, team data, and per-person schedules."""
 
     storage = config.manager_storage_settings
     active_logger = logger or globals()["logger"]
@@ -603,6 +695,18 @@ def build_gateway_person_lifecycle(
         resolved_team_data = GatewayTeamData(
             team_commands=team_commands,
             references=references,
+            logger_=active_logger,
+        )
+    resolved_work = work
+    if resolved_work is None:
+        if team_commands is None or references is None:
+            raise ValueError(
+                "build_gateway_person_lifecycle requires either work or (team_commands, references)."
+            )
+        resolved_work = GatewayTeamPersonWork(
+            team_commands=team_commands,
+            references=references,
+            person_id_lookup=person_id_lookup,
             logger_=active_logger,
         )
     resolved_delivery_refs = (
@@ -625,7 +729,7 @@ def build_gateway_person_lifecycle(
         ),
         identity=identity,
         records=records,
-        work=manager_commands,
+        work=resolved_work,
         broker=broker,
         person_schedules=person_schedules,
         clock=clock,
@@ -643,6 +747,7 @@ def build_gateway_person_lifecycle(
 __all__ = [
     "GatewayPersonDeparture",
     "GatewayTeamData",
+    "GatewayTeamPersonWork",
     "build_gateway_person_lifecycle",
     "grant_concerns",
     "request_concerns",

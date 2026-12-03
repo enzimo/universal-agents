@@ -804,12 +804,13 @@ class ObjectiveOperations:
             view = ObjectiveView(
                 person_id=caller.person.person_id if caller.person is not None else None
             )
-            listed = self._manager.objective_coordinator.list_objectives(
-                view=view,
+            listed = self._objective_repository.list_objectives(
                 limit=100,
+                owner_agent_id=self._manager.durable_manager_scope_id(),
                 statuses=sorted(statuses) if statuses else None,
                 horizons=sorted(horizons) if horizons else None,
                 include_closed=include_closed,
+                view=view,
             )
             total = len(listed)
             page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
@@ -1337,7 +1338,7 @@ class ObjectiveOperations:
             current_version = _whole_record_digest(objective)
             same_delete_retry = (
                 action == "delete"
-                and objective.status == ObjectiveStatus.DELETING
+                and objective.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
                 and objective.deletion_operation_id == request_id
             )
             if seen_version != current_version and not same_delete_retry:
@@ -1350,6 +1351,10 @@ class ObjectiveOperations:
                 )
             if objective.status == ObjectiveStatus.DELETED:
                 if action == "delete":
+                    rebuilt = self._stopper.rebuild_receipts(
+                        command_id=request_id,
+                        person_id=person.person_id,
+                    )[:_MAX_RECEIPTS]
                     return _PreparedControl(
                         reply={
                             "outcome": "ok",
@@ -1357,7 +1362,7 @@ class ObjectiveOperations:
                             "status": ObjectiveStatus.DELETED.value,
                             "seen_version": current_version,
                             "incomplete": [],
-                            "receipts": [],
+                            "receipts": rebuilt,
                         }
                     )
                 return _PreparedControl(

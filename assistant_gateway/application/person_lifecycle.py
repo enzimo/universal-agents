@@ -80,7 +80,7 @@ from custom_messages.contracts.access_v2 import (
     PersonStanding,
     SignInService,
 )
-from custom_messages.contracts.control_v1 import PersonStandingCommandV1, PersonWorkOutcomeV1
+from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
 
 _DATE_FORMAT = "%Y-%m-%d %H:%M UTC"
 _MANAGER_NOT_CONFIRMED = (
@@ -175,14 +175,26 @@ class GatewayPersonTeamData(Protocol):
         """Send ``team.delete_person_data`` for ``person_id``, authorized for ``actor_person_id``."""
 
 
+@dataclass(frozen=True)
+class PersonStandingResult:
+    """Result of calling ``svc.team.people.set_standing``."""
+
+    outcome: PersonWorkOutcomeV1 | None = None
+    refused_reason: str | None = None
+
+
 @runtime_checkable
 class GatewayPersonWork(Protocol):
-    """Tell the manager a person's standing changed (``GatewayManagerCommandService``)."""
+    """Tell the team services a person's standing changed (``people.set_standing``)."""
 
-    async def request_person_standing(
-        self, command: PersonStandingCommandV1, *, actor_person_id: str
-    ) -> PersonStandingCommandV1:
-        """Send the command, signed for the acting administrator, and wait for the manager's answer."""
+    async def set_standing(
+        self,
+        person_id: str,
+        *,
+        expected_standing: PersonStanding,
+        actor_person_id: str,
+    ) -> PersonStandingResult:
+        """Send ``people.set_standing``, signed for the acting administrator, and wait for the answer."""
 
 
 @dataclass(frozen=True)
@@ -783,21 +795,18 @@ class GatewayPersonLifecycle:
     async def _tell_manager(
         self, actor: ResolvedGatewayUser, person_id: str, standing: PersonStanding, reply: _Reply
     ) -> PersonWorkOutcomeV1 | None:
-        command = PersonStandingCommandV1(
-            person_id=person_id,
-            standing=standing,
-        )
         try:
-            response = await self._work.request_person_standing(
-                command, actor_person_id=actor.user.canonical_user_id
+            result = await self._work.set_standing(
+                person_id,
+                expected_standing=standing,
+                actor_person_id=actor.user.canonical_user_id,
             )
         except GatewayAuthorityTokenUnavailable as exc:
             self._logger.warning(
-                "Could not sign a person standing command yet; nothing was published. "
-                "event=person_standing_signer_unavailable person_id=%s standing=%s command_id=%s error=%s",
+                "Could not sign a person standing command yet; nothing was sent. "
+                "event=person_standing_signer_unavailable person_id=%s standing=%s error=%s",
                 person_id,
                 standing.value,
-                command.command_id,
                 exc,
             )
             reply.problems.append(SIGNER_UNAVAILABLE_USER_MESSAGE)
@@ -809,11 +818,10 @@ class GatewayPersonLifecycle:
             return None
         except (RuntimeError, TimeoutError) as exc:
             self._logger.warning(
-                "The manager did not confirm a person standing change yet. event=person_standing_unconfirmed "
-                "person_id=%s standing=%s command_id=%s error=%s",
+                "Team services did not confirm a person standing change yet. event=person_standing_unconfirmed "
+                "person_id=%s standing=%s error=%s",
                 person_id,
                 standing.value,
-                command.command_id,
                 exc,
             )
             reply.lines.append(
@@ -822,18 +830,26 @@ class GatewayPersonLifecycle:
                 else _MANAGER_NOT_CONFIRMED
             )
             return None
-        if not response.success:
+        if result.refused_reason is not None or result.outcome is None:
+            reason = result.refused_reason or "refused"
             self._logger.warning(
-                "The manager reported problems with a person standing change. event=person_standing_problems "
-                "person_id=%s standing=%s message=%s",
+                "Team services refused a person standing change. event=person_standing_refused "
+                "person_id=%s standing=%s reason=%s",
                 person_id,
                 standing.value,
-                response.message,
+                reason,
             )
-        outcome = response.outcome
-        if outcome is None:
-            reply.problems.append(f"The manager refused the change ({response.message}).")
+            reply.problems.append(f"The team services refused the change ({reason}).")
             return None
+        outcome = result.outcome
+        if outcome.problems:
+            self._logger.warning(
+                "Team services reported problems with a person standing change. event=person_standing_problems "
+                "person_id=%s standing=%s problems=%s",
+                person_id,
+                standing.value,
+                " | ".join(outcome.problems),
+            )
         reply.problems.extend(outcome.problems)
         return outcome
 
@@ -926,5 +942,6 @@ __all__ = [
     "GatewayPersonTeamData",
     "GatewayPersonWork",
     "HeldPersonData",
+    "PersonStandingResult",
     "PersonTeamDataDeletionResult",
 ]

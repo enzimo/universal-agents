@@ -128,10 +128,6 @@ from custom_agents.output_retention import SavedOutputRetention
 from custom_agents.internal_improvement_runtime import (
     publish_internal_improvement_schedule_ensure,
 )
-from custom_agents.manager_control_runtime import (
-    handle_manager_runtime_work_command,
-    handle_task_progress_status,
-)
 from custom_agents.manager_bootstrap_runtime import resume_manager_data_cleanups, run_manager_bootstrap
 from custom_agents.sdk.strands.skills import (
     is_agent_skills_plugin,
@@ -273,8 +269,6 @@ from custom_transport.base import (
     ConsumerScope,
     FetchPolicy,
     InboundDelivery,
-    SubscriptionDelivery,
-    TransportPublishOptions,
 )
 from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
@@ -364,7 +358,6 @@ from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
 from custom_agents.turn_registry import (
     end_turn,
-    executing_task_ids,
     pin_turn_strands,
     running_turn_task_ids,
     start_turn,
@@ -393,18 +386,18 @@ def _is_legacy_moved_gateway_delivery(
     is_team_lead: bool = False,
     transport_subject: str = "",
 ) -> bool:
-    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, and 7b).
+    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, 7b, and 8).
 
     All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
-    question/answer, and credential/signup escalation kinds (step 7a), and all
-    ``ControlInstruction`` plus non-operational / agent-to-agent ``TaskSteering`` (step 7b) are
-    refused on legacy agent subjects. ``WorkerTaskHandbackV1`` was deleted in step 7b; Step 8
-    (``.operational`` gateway ``TaskSteering`` and ``ScheduledMessage``) and Step 9
-    (``AccessRequestResolvedV1``) remain.
+    question/answer, and credential/signup escalation kinds (step 7a), all ``ControlInstruction``
+    (step 7b), and all moved step 8 operational/control wrappers (``ManagerRuntimeWorkCommand``,
+    ``PersonStandingCommandV1``, ``TaskProgressStatus``, ``TaskStatus``, and ``TaskSteering``)
+    are refused on legacy agent subjects. Step 9 (``AccessRequestResolvedV1``) and Step 10
+    (``ScheduledMessage``) remain allowed.
     """
 
-    _ = (msg_meta, msg_header, is_team_lead)
-    if isinstance(
+    _ = (msg_meta, msg_header, is_team_lead, transport_subject)
+    return isinstance(
         msg_content,
         (
             Task,
@@ -418,15 +411,14 @@ def _is_legacy_moved_gateway_delivery(
             SecureCredentialCollectionResult,
             SignupAutomationRequest,
             SignupAutomationResult,
+            ControlInstruction,
+            ManagerRuntimeWorkCommand,
+            PersonStandingCommandV1,
+            TaskProgressStatus,
+            TaskStatus,
+            TaskSteering,
         ),
-    ):
-        return True
-    if isinstance(msg_content, ControlInstruction):
-        return True
-    is_operational = str(transport_subject or "").endswith(".operational")
-    if not is_operational and isinstance(msg_content, TaskSteering):
-        return True
-    return False
+    )
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -1293,8 +1285,6 @@ class UniversalAgent(BaseModel):
     _provider_cooldown_until: Optional[float] = PrivateAttr(default=None)
     _provider_cooldown: Any = PrivateAttr(default=None)
     _activity_client: Optional[ActivityCollectorClient] = PrivateAttr(default=None)
-    _operational_exchange_name: Optional[str] = PrivateAttr(default=None)
-    _operational_queue_name: Optional[str] = PrivateAttr(default=None)
     _untracked_subtask_warnings: set[str] = PrivateAttr(default_factory=set)
     _runtime_loop: Optional[asyncio.AbstractEventLoop] = PrivateAttr(default=None)
     _task_runtime_coordinator: Optional[TaskRuntimeCoordinator] = PrivateAttr(
@@ -4119,33 +4109,6 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, AgentStatus):
             self._ignore_agent_status(msg_content, msg_header, msg_meta)
-        elif isinstance(msg_content, TaskStatus):
-            await self._handle_task_status_message(
-                task_status=msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
-        elif isinstance(msg_content, TaskProgressStatus):
-            await handle_task_progress_status(
-                self,
-                request=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, ManagerRuntimeWorkCommand):
-            await handle_manager_runtime_work_command(
-                self,
-                command=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, PersonStandingCommandV1):
-            from custom_agents.person_departure_runtime import handle_person_standing_command
-
-            await handle_person_standing_command(
-                self,
-                command=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, RetiredGatewayCommand):
             # A 0.9 gateway's command queued before an in-place upgrade: the person is
             # told it was not carried out (custom_agents.retired_gateway_commands).
@@ -4250,149 +4213,6 @@ class UniversalAgent(BaseModel):
 
     def _requires_execution_slot(self, envelope: MessageEnvelope) -> bool:
         return requires_execution_slot(envelope)
-
-    @staticmethod
-    def _is_operational_content(content: ContentType) -> bool:
-        """What still travels on the operational subject until phase 3 (plan decision 68): the gateway's task
-        progress, its parent-task status probe and thread guidance, with their replies. Agents ask each other
-        on their own addresses (``custom_agents.live_controls``)."""
-
-        return isinstance(content, (TaskProgressStatus, TaskStatus, TaskSteering))
-
-    def _operational_target_matches(
-        self,
-        *,
-        msg_content: ContentType,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-    ) -> bool:
-        """Whether a command on the operational subject names this agent (plan decision 68).
-
-        Every agent receives the subject, so an agent acts only on a command that names it by
-        id (``target_agent_id``, else the address) or by name; a named type, when given, must
-        match too. The gateway names the team lead in each of its three commands (task
-        progress, the parent-task probe and thread guidance). A command naming no agent is
-        ignored with a warning: until message contract step 7d it fanned out to every agent and
-        the one holding the task (or a task with the same correlation id) picked it out.
-        """
-
-        target_agent_id = getattr(msg_content, "target_agent_id", None) or msg_header.to_routing_path
-        if target_agent_id in {None, "", RoutingType.ALL_AGENTS_ROUTE.value, RoutingType.ALL_AGENTS_ROUTE}:
-            target_agent_id = None
-        target_agent_name = getattr(msg_content, "target_agent_name", None) or getattr(msg_meta, "to_agent_name", None)
-        target_named_agent_type = getattr(msg_content, "target_named_agent_type", None) or getattr(
-            msg_meta, "to_named_agent_type", None
-        )
-        if not target_agent_id and not target_agent_name:
-            self._logger.warning(
-                "[%s] Ignored a command on the operational subject that names no agent. "
-                "event=operational_command_unaddressed agent_id=%s content_type=%s from_agent_id=%s "
-                "correlation_id=%s",
-                self.id, self.id, type(msg_content).__name__, msg_header.from_agent_id,
-                getattr(msg_meta, "msg_correlation_id", None),
-            )
-            return False
-        if target_agent_id and str(target_agent_id) != self.id:
-            return False
-        if target_agent_name and str(target_agent_name) != self.name:
-            return False
-        if target_named_agent_type and str(target_named_agent_type) != str(self.named_agent_type or ""):
-            return False
-        return True
-
-    async def _send_operational_message(self, message: MessageEnvelope) -> None:
-        if not self.team_id:
-            raise RuntimeError("Operational fanout requires a team_id.")
-        await self._ensure_nats_transport_adapter().publish(
-            envelope=message,
-            routing_key=str(
-                message.msg_header.to_routing_path or RoutingType.ALL_AGENTS_ROUTE.value
-            ),
-            options=TransportPublishOptions(
-                durable=False,
-                operational=True,
-                idempotency_key=message.msg_header.idempotency_key
-                or message.msg_header.message_id,
-            ),
-        )
-
-    async def _handle_task_status_message(
-        self,
-        task_status: TaskStatus,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-    ) -> None:
-        if task_status.status_type == MessageMetaType.RESPONSE:
-            # Agents ask each other with task.probe (custom_agents.live_controls); a reply here is the gateway's.
-            return
-
-        if not self._operational_target_matches(
-            msg_content=task_status,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
-        ):
-            return
-
-        response_key = msg_header.response_routing_key
-        if not response_key:
-            self._logger.warning(
-                f"[{self.id}] TaskStatus request {task_status.task_status_id} had no response routing key."
-            )
-            return
-
-        task_info = await self.task_manager.operations_runtime.run(
-            self.task_manager.get_task_info, task_status.task_id
-        )
-        last_task_update_at = (
-            task_info.task.task_state[-1][1]
-            if task_info is not None and task_info.task.task_state
-            else None
-        )
-        response = TaskStatus(
-            task_status_id=task_status.task_status_id,
-            status_type=MessageMetaType.RESPONSE,
-            task_id=task_status.task_id,
-            parent_task_id=(
-                task_status.parent_task_id
-                or (task_info.task.parent_task_id if task_info is not None else None)
-            ),
-            target_agent_id=task_status.target_agent_id,
-            target_agent_name=task_status.target_agent_name,
-            target_named_agent_type=task_status.target_named_agent_type,
-            correlation_id=task_status.correlation_id,
-            responder_agent_id=self.id,
-            responder_agent_name=self.name,
-            responder_named_agent_type=self.named_agent_type,
-            is_known_task=task_info is not None,
-            is_current_task=(
-                task_info is not None
-                and task_status.task_id in executing_task_ids(self)
-            ),
-            task_state=task_info.state if task_info is not None else None,
-            last_task_update_at=last_task_update_at,
-            is_executing=self.is_executing,
-            is_exiting=self._should_exit.is_set(),
-            status_text=(
-                "Task is known by this agent."
-                if task_info is not None
-                else "Task is not known by this agent."
-            ),
-        )
-        envelope = MessageEnvelope(
-            msg_content=response,
-            msg_header=MessageHeader(
-                from_agent_id=self.id,
-                to_routing_path=response_key,
-                agent_signature="",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name=self.name,
-                msg_correlation_id=msg_meta.msg_correlation_id
-                or task_status.correlation_id,
-                conversation_id=getattr(msg_meta, "conversation_id", None),
-            ),
-        )
-        await self._send_operational_message(envelope)
 
     def _turn_action_from_outbox_record(self, record: Any) -> TurnAction:
         action_payload = dict(record.payload_json.get("action") or {})
@@ -5011,21 +4831,6 @@ class UniversalAgent(BaseModel):
 
             await _subscribe_manager_control_route(self, adapter)
 
-            if self.team_id:
-                self._operational_exchange_name = (
-                    self._nats_mapper().operational_subject()
-                )
-                await adapter.subscribe_subject(
-                    name=f"{self.id}:operational",
-                    subject=self._operational_exchange_name,
-                    handler=self.on_nats_operational_delivery,
-                    logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-                    delivery=SubscriptionDelivery.CORE,
-                )
-                # Operational requests fan out over one Core NATS subject. Replies
-                # target the requesting agent id and are correlated in memory.
-                self._operational_queue_name = self.id
-
             if self.is_team_lead and self.named_agent_type:
                 # The lead is the only TeamArchitect; work addressed to its type
                 # (manager escalations) is admitted to its own queue like any
@@ -5336,72 +5141,6 @@ class UniversalAgent(BaseModel):
         finally:
             await self._refresh_self_agent_state(is_exiting=self._should_exit.is_set())
             schedule_pending_work(self)
-
-    async def on_nats_operational_delivery(self, delivery: InboundDelivery) -> None:
-        """Process live NATS operational fanout messages."""
-
-        msg_envelope = delivery.envelope
-        msg_header = msg_envelope.msg_header
-        msg_content = msg_envelope.msg_content
-        msg_meta = msg_envelope.msg_meta or MessageMeta()
-        if msg_header.from_agent_id == self.id:
-            await delivery.ack()
-            return
-        if self._message_targets_other_team(msg_envelope):
-            await delivery.ack()
-            return
-        if not self._is_operational_content(msg_content):
-            # Agent status, pause, resume, exit and the other commands that moved to agents' own
-            # addresses in step 7 (custom_agents.live_controls) are not read here any more.
-            self._logger.warning(
-                "[%s] Ignored a message type the operational subject no longer carries. "
-                "event=operational_message_ignored agent_id=%s content_type=%s from_agent_id=%s correlation_id=%s",
-                self.id, self.id, type(msg_content).__name__, msg_header.from_agent_id,
-                getattr(msg_meta, "msg_correlation_id", None),
-            )
-            await delivery.ack()
-            return
-
-        if (
-            isinstance(msg_content, TaskSteering)
-            and not bool(getattr(self, "is_team_lead", False))
-        ):
-            # SEC-3 / Step 7b: only gateway->lead operational steering remains on
-            # `.operational` until Step 8; non-lead worker steering uses signed
-            # protocol 1 `task.steer` frames on `work.control.<holder>`.
-            self._logger.warning(
-                "[%s] Refused legacy operational TaskSteering on a non-lead worker. "
-                "event=operational_worker_steering_refused agent_id=%s steering_type=%s "
-                "from_agent_id=%s correlation_id=%s",
-                self.id,
-                self.id,
-                getattr(msg_content, "steering_type", None),
-                msg_header.from_agent_id,
-                getattr(msg_meta, "msg_correlation_id", None),
-            )
-            await delivery.ack()
-            return
-
-        if (
-            isinstance(msg_content, (TaskStatus, TaskProgressStatus))
-            and msg_content.status_type == MessageMetaType.RESPONSE
-        ):
-            # Answers to the gateway's questions, for the gateway only.
-            await delivery.ack()
-            return
-
-        if not self._operational_target_matches(
-            msg_content=msg_content,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
-        ):
-            await delivery.ack()
-            return
-
-        await self._dispatch_message(
-            msg_header=msg_header, msg_content=msg_content, msg_meta=msg_meta
-        )
-        await delivery.ack()
 
     def get_self_status(
         self,

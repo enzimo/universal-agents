@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
+from custom_messages.contracts.control_v1 import (
+    ManagerRuntimeWorkCommand,
+    PersonStandingCommandV1,
+)
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
@@ -18,12 +22,16 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskQuery
-from custom_messages.enums import RoutingType
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskProgressStatus,
+    TaskQuery,
+    TaskStatus,
+    TaskSteering,
+)
 from custom_transport.base import (
     DeliveryHandler,
     InboundDelivery,
-    SubscriptionDelivery,
     TransportMessageNotSentError,
     TransportPublishOptions,
 )
@@ -42,9 +50,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Gateway<->agent work kinds moved to protocol 1 in steps 6a and 6b. The legacy
-# gateway_response consumer stays alive strictly for step 7/8 steering/control, and
-# must never send or accept moved kinds on the old wrapper (AGENTS.md section 1, A5).
+# Gateway<->agent work and operational control kinds moved to protocol 1 in steps 6a, 6b, and 8.
+# The legacy gateway_response consumer must never send or accept moved kinds on the old wrapper (AGENTS.md section 1).
 _PROTOCOL1_MOVED_GATEWAY_KINDS = (
     Task,
     TaskQuery,
@@ -55,6 +62,11 @@ _PROTOCOL1_MOVED_GATEWAY_KINDS = (
     SignupAutomationResult,
     ToolSetupRequestV1,
     ToolSetupResultV1,
+    ManagerRuntimeWorkCommand,
+    PersonStandingCommandV1,
+    TaskProgressStatus,
+    TaskStatus,
+    TaskSteering,
 )
 
 # How long the response receiver waits before it offers again a message whose
@@ -245,7 +257,6 @@ class NatsGatewayManagerRuntime:
         self,
         *,
         on_response: GatewayManagerEnvelopeHandler,
-        on_operational: GatewayManagerEnvelopeHandler,
     ) -> None:
         if self._connected:
             return
@@ -264,17 +275,6 @@ class NatsGatewayManagerRuntime:
                     f"gateway_{response_route}"
                 ),
                 consumer_role="gateway_response",
-            )
-            await self._adapter.subscribe_subject(
-                name=f"{self.settings.instance_name}:operational",
-                subject=self._mapper.operational_subject(),
-                handler=self._delivery_handler(
-                    on_operational,
-                    reject_moved_kinds=True,
-                    subscription_label="operational",
-                ),
-                logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-                delivery=SubscriptionDelivery.CORE,
             )
         except BaseException:
             await self._adapter.close()
@@ -399,25 +399,3 @@ class NatsGatewayManagerRuntime:
                 idempotency_key,
                 type(envelope.msg_content).__name__,
             )
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        try:
-            await self._adapter.publish(
-                envelope=envelope,
-                routing_key=routing_key,
-                options=TransportPublishOptions(
-                    durable=False,
-                    operational=True,
-                    idempotency_key=(
-                        envelope.msg_header.idempotency_key
-                        or envelope.msg_header.message_id
-                    ),
-                ),
-            )
-        except TransportMessageNotSentError as exc:
-            raise GatewayMessageServerReconnecting(str(exc)) from exc

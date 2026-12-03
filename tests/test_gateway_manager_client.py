@@ -14,10 +14,10 @@ from assistant_gateway.application.manager_client import (
 from assistant_gateway.application.reply_leftovers import ArrivalRoute
 from assistant_gateway.team_view import GatewayTeamView, TeamLeadFollower
 from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand, SystemStatusMessage
-from custom_messages.contracts.task_v1 import Task, TaskSteering
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import MessageMetaType, TaskSteeringType
+from custom_messages.enums import MessageMetaType
 from custom_messages.wire.encoding import format_timestamp
 from custom_transport.protocol1.host_runtime import LIVENESS_INTERVAL, MessageHost
 from custom_transport.protocol1.team_agents import TeamAgents, _Held
@@ -59,7 +59,7 @@ class _FakeManagerRuntime:
         self.operational_publish_hook = None
         self.durable_publish_hook = None
 
-    async def connect(self, *, on_response, on_operational) -> None:
+    async def connect(self, *, on_response, on_operational=None) -> None:
         self.connect_calls += 1
         self.connected = True
         self.on_response = on_response
@@ -201,20 +201,13 @@ async def test_manager_client_rejects_duplicate_correlation_registration(task_id
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel", ["response", "operational"])
-async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_replies(channel) -> None:
+async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_replies() -> None:
     unsolicited = []
     client = _client(_FakeManagerRuntime(), unsolicited=unsolicited)
-    receive = getattr(client, f"handle_{channel}")
+    receive = client.handle_response
 
     def reply(task_id):
-        # Operational channel refuses protocol-1-moved wrapper kinds (F13), so use a
-        # non-moved operational message carrying task_id (TaskSteering.target_task_id).
-        content = (
-            TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id=task_id)
-            if channel == "operational"
-            else Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer="Done")
-        )
+        content = Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer="Done")
         return MessageEnvelope(
             msg_content=content,
             msg_header=MessageHeader(from_agent_id="manager_1"),
@@ -226,16 +219,12 @@ async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_re
             assert client.pending_response_ids == ("corr_shared",)
             await receive(reply("task_two"))
             received = await second.get()
-            received_task_id = (
-                received.msg_content.target_task_id
-                if channel == "operational"
-                else received.msg_content.task_id
-            )
+            received_task_id = received.msg_content.task_id
             assert received_task_id == "task_two"
             assert first.empty()
             await receive(reply("task_other"))
             assert first.empty() and second.empty()
-            assert len(unsolicited) == (1 if channel == "response" else 0)
+            assert len(unsolicited) == 1
             # A service-wide availability notice must release every wait,
             # even though only one correlation is exposed to the watcher.
             await client.queue_response("corr_shared", _system_envelope("corr_shared"), route=ArrivalRoute.GATEWAY)
@@ -543,8 +532,6 @@ async def test_manager_client_handles_transient_reconnect_without_false_not_conn
     # Unstarted gateway still raises "Gateway is not connected."
     with pytest.raises(RuntimeError, match="Gateway is not connected"):
         await client.publish_durable(_system_envelope("c0"), routing_key="manager_1")
-    with pytest.raises(RuntimeError, match="Gateway is not connected"):
-        await client.publish_operational(_system_envelope("c0_op"))
 
     await client.connect()
     assert client.connected is True
@@ -563,11 +550,8 @@ async def test_manager_client_handles_transient_reconnect_without_false_not_conn
         raise GatewayMessageServerReconnecting()
 
     runtime.durable_publish_hook = raise_reconnecting
-    runtime.operational_publish_hook = raise_reconnecting
     with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
         await client.publish_durable(_system_envelope("c1"), routing_key="manager_1")
-    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
-        await client.publish_operational(_system_envelope("c2"))
 
     # After close(), gateway returns to "Gateway is not connected."
     await client.close()
@@ -601,6 +585,19 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
         thread_id=None,
         owner_canonical_user_id="u1",
     )
+    team_calls: list[str] = []
+
+    class _FakeTeamCommands:
+        def __init__(self) -> None:
+            self.hook = None
+
+        async def request(self, kind: str, _body: dict, **_kw) -> dict:
+            team_calls.append(kind)
+            if self.hook is not None:
+                return await self.hook()
+            return {"outcome": "ok", "state": "idle"}
+
+    team_commands = _FakeTeamCommands()
     service = GatewayTaskProgressService(
         settings=GatewayTaskProgressSettings(
             instance_name="inst",
@@ -628,39 +625,31 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
             id_generator=_FixedIds(),
         ),
         id_generator=_FixedIds(),
+        team_commands=team_commands,  # type: ignore[arg-type]
         logger=logging.getLogger("test.task_progress.reconnect"),
     )
     request = GatewayTaskProgressRequest(
         route=GatewayRequestRoute(channel_name="web", user_id="u1", chat_id="c1"),
     )
 
-    # 1. No known manager -> team lead offline.
+    # 1. Offline lead still gets durable progress from team_services (Step 8: no live lead required).
     offline_reply = await service.request(request)
-    assert "team lead is offline" in offline_reply.text
+    assert "No task is currently running" in offline_reply.text
 
-    # 2. Manager is known, gateway is reconnecting -> reconnecting message.
+    # 2. GatewayMessageServerReconnecting from team_commands reports the reconnect text, not timeout.
     await client.set_lead("lead_1", source="agent_records")
-    runtime.connected = False
-    reconnecting_reply = await service.request(request)
-    assert reconnecting_reply.text == TASK_STATUS_RECONNECTING_TEXT
-    assert runtime.operational == []  # nothing was sent
-
-    # 3. Connected at check time, then publish_operational raises
-    # GatewayMessageServerReconnecting. Its branch comes before the
-    # (TimeoutError, RuntimeError) one, since the error is a RuntimeError: a
-    # reordering would report the reconnect as a timeout.
     await client.connect()
 
-    async def fail_reconnecting(_env):
+    async def fail_reconnecting():
         raise GatewayMessageServerReconnecting()
 
-    runtime.operational_publish_hook = fail_reconnecting
+    team_commands.hook = fail_reconnecting
     caplog.set_level(logging.WARNING, logger="test.task_progress.reconnect")
     reconnecting_publish_reply = await service.request(request)
     assert reconnecting_publish_reply.text == TASK_STATUS_RECONNECTING_TEXT
     events = [record.getMessage() for record in caplog.records]
     assert any("event=gateway_task_progress_reconnecting" in message for message in events)
-    assert not any("event=gateway_task_progress_timeout" in message for message in events)
+    assert not any("event=gateway_task_progress_unavailable" in message for message in events)
 
 
 @pytest.mark.asyncio
