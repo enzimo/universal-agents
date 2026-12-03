@@ -9,8 +9,8 @@ patched clock). A one-time schedule due immediately instructs the agent to call
 1. The scheduled run starts and pauses with a persisted ``timed_wait`` blocker.
 2. The worker's execution slot is freed while waiting (``current_in_progress_task_id``
    is ``None``, ``can_start_new_task()`` and ``may_take_pool_task()`` are ``True``).
-3. After 1 real minute passes, the scheduler resumes the paused turn in the
-   same task and the final response reports a UTC time at least 1 minute after
+3. After 1 real minute passes, the scheduler resumes the same task on a fresh
+   turn from the saved note and the final response reports a UTC time at least 1 minute after
    the wait started.
 
 Run with ``RUN_LIVE_TIMED_WAIT=1`` against a private NATS server (``NATS_URL`` /
@@ -283,7 +283,8 @@ async def test_live_scheduled_one_time_job_waits_one_minute_and_resumes_in_same_
                 assert len(started_events) == 1, history_details
                 assert started_events[0].get("minutes") == 1, started_events[0]
                 assert len(ended_events) == 1, history_details
-                assert ended_events[0].get("how") == "live_turn", ended_events[0]
+                # Every timed wait resumes on a fresh turn from its saved note (PR 252).
+                assert ended_events[0].get("how") == "note", ended_events[0]
                 waited = ended_events[0].get("waited_minutes")
                 assert isinstance(waited, (int, float)) and waited >= 1.0, ended_events[0]
 
