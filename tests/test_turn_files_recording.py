@@ -68,6 +68,8 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.conversation_summary import ConversationSummaryConfig, LLMTurnSummaryGenerator, TurnSummaryRequest
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
+    GUIDANCE_CONTEXT_REJECTED_REASON,
+    GUIDANCE_REJECTED_EVENT,
     consume_pending_proactive_guidance_message,
     handle_task_steering_message,
 )
@@ -456,24 +458,24 @@ async def test_guidance_keeps_no_files_the_gateway_did_not_send_for_the_task(
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
 
     forged = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, foreign, "forged_guidance", "Look at these.")
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await _send(lead, forged, meta_for(lead, forged))
 
-    # The text is still taken (as before this change); none of the files are.
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
+    # F15: top-level guidance without a matching gateway-signed context is refused as a whole
+    # before files are considered, so neither text nor files are kept and no sent_file_refused lines are logged.
+    assert [(status, text) for _id, status, text in statuses] == [
+        (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    ]
     assert _turn_files(lead) == before_turn
     assert _files_entries(lead.task_manager) == []
     assert _own(lead.task_manager, lead._conversation_store) == before_own
     ids = [attachment.attachment_id for attachment in foreign]
     found, unknown = TaskAttachments.load(lead.task_manager.get_task_info(TASK), lead._conversation_store).find(ids)
     assert (found, unknown) == ([], ids)
-    text = await _model_text(lead)
-    assert "Look at these." in text
-    assert not any(attachment_id in text for attachment_id in ids)
-    refused = _messages(caplog, "sent_file_refused")
-    assert len(refused) == len(ids)
-    for line, attachment_id in zip(refused, ids):
-        assert f"reason={reason} attachment_id={attachment_id} task_id={TASK}" in line
+    assert await _model_text(lead) == ""
+    assert _messages(caplog, "sent_file_refused") == []
+    [rejected] = _messages(caplog, GUIDANCE_REJECTED_EVENT)
+    assert f"task_id={TASK}" in rejected and f"reason={reason}" in rejected
 
 
 @pytest.mark.asyncio
@@ -511,12 +513,14 @@ async def test_a_guidance_context_every_agent_process_received_vouches_for_no_ot
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
     bobs = _upload(layout, "bobs scan.png", session_key="web:bob-session", conversation_id="conv_bob")
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [bobs], "replayed_guidance", "Look."), overheard.model_copy(deep=True))
 
     _assert_not_kept(lead, bobs, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=context_not_for_message attachment_id={bobs.attachment_id} task_id={TASK}" in refused
+    assert statuses[-1][1:] == (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    assert _messages(caplog, "sent_file_refused") == []
+    [rejected] = _messages(caplog, GUIDANCE_REJECTED_EVENT)
+    assert f"task_id={TASK}" in rejected and "reason=context_not_for_message" in rejected
 
 
 @pytest.mark.asyncio
@@ -524,8 +528,7 @@ async def test_a_status_check_context_on_guidance_keeps_no_files_and_is_not_blam
     lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The gateway's status check carries Ann's context naming no task, on the subject every agent process
-    receives. A faulty one puts it on guidance with a file: refused for naming no task, and the warning
-    does not send the operator after a request queued across the update."""
+    receives. A faulty one puts it on guidance with a file: refused as a whole for naming no task."""
 
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
     scan = _upload(layout, "scan.png")
@@ -536,13 +539,15 @@ async def test_a_status_check_context_on_guidance_keeps_no_files_and_is_not_blam
         gateway_context=GatewayContext(canonical_user_id=ANN, session_key=SESSION, task_context=status_check),
     )
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [scan], "probe_guidance", "Look."), meta)
 
     _assert_not_kept(lead, scan, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=context_names_no_task attachment_id={scan.attachment_id} task_id={TASK}" in refused
-    assert "does not vouch" in refused and "send the file again" not in refused
+    assert statuses[-1][1:] == (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    assert _files_entries(lead.task_manager) == []
+    assert _messages(caplog, "sent_file_refused") == []
+    [rejected] = _messages(caplog, GUIDANCE_REJECTED_EVENT)
+    assert f"task_id={TASK}" in rejected and "reason=context_names_no_task" in rejected
 
 
 @pytest.mark.asyncio

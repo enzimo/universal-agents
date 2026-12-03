@@ -314,58 +314,77 @@ def _sent_tasks(agent) -> list[Task]:
     ]
 
 
-def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_meanwhile(tmp_path) -> None:
-    manager = _make_task_manager(tmp_path)
-    task = _queued_request(manager)
-    workflow = _open_workflow(manager, task.task_id)
-    second_turn: dict[str, str] = {}
+def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_meanwhile(tmp_path, monkeypatch) -> None:
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_key,
+    )
 
-    async def first(_agent, _content):
-        return _final_answer("Here are the prices from the first registrar.")
+    use_gateway_key(monkeypatch)
+    try:
+        manager = _make_task_manager(tmp_path)
+        task = _queued_request(manager)
+        workflow = _open_workflow(manager, task.task_id)
+        second_turn: dict[str, str] = {}
 
-    async def second(agent, content):
-        # What every turn start reads (custom_agents.sdk.strands.turn): the note and the queued guidance.
-        second_turn["task_id"] = content.task_id
-        second_turn["note"] = manager.read_runtime_resume_directive(content.task_id) or ""
-        second_turn["guidance"] = await task_steering_runtime.consume_pending_proactive_guidance_message(
-            agent, content.task_id
-        )
-        service = AccessWorkflowService(AccessWorkflowRepository(manager.storage_settings))
-        service.progress(
-            service.repository.get(workflow.workflow_id),
-            WorkflowProgressV2(step_id="do_the_work", state=WorkflowStepState.COMPLETE, summary="Reported the prices."),
-        )
-        return _final_answer("Here are the prices from both registrars.")
+        async def first(_agent, _content):
+            return _final_answer("Here are the prices from the first registrar.")
 
-    agent = _queue_agent(tmp_path, manager, [first, second])
+        async def second(agent, content):
+            # What every turn start reads (custom_agents.sdk.strands.turn): the note and the queued guidance.
+            second_turn["task_id"] = content.task_id
+            second_turn["note"] = manager.read_runtime_resume_directive(content.task_id) or ""
+            second_turn["guidance"] = await task_steering_runtime.consume_pending_proactive_guidance_message(
+                agent, content.task_id
+            )
+            service = AccessWorkflowService(AccessWorkflowRepository(manager.storage_settings))
+            service.progress(
+                service.repository.get(workflow.workflow_id),
+                WorkflowProgressV2(step_id="do_the_work", state=WorkflowStepState.COMPLETE, summary="Reported the prices."),
+            )
+            return _final_answer("Here are the prices from both registrars.")
 
-    async def scenario() -> None:
-        assert await agent._check_and_process_next_task()
-        _assert_held_to_run_again(manager, agent, task.task_id, workflow.workflow_id)
-        await task_steering_runtime.handle_task_steering_message(
-            agent,
-            TaskSteering(
+        agent = _queue_agent(tmp_path, manager, [first, second])
+
+        async def scenario() -> None:
+            assert await agent._check_and_process_next_task()
+            _assert_held_to_run_again(manager, agent, task.task_id, workflow.workflow_id)
+            steering = TaskSteering(
                 steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
                 target_task_id=task.task_id,
+                conversation_id="conv_prices",
                 guidance_text="Also check the price of the .test domain.",
                 idempotency_key="guidance_prices",
-            ),
-            MessageHeader(from_agent_id="gateway"),
-            MessageMeta(msg_correlation_id="corr_prices", conversation_id="conv_prices"),
-        )
-        assert await agent._check_and_process_next_task()  # the same task, at once
-        assert not await agent._check_and_process_next_task()
+            )
+            await task_steering_runtime.handle_task_steering_message(
+                agent,
+                steering,
+                MessageHeader(from_agent_id="gateway"),
+                signed_guidance_meta(
+                    steering,
+                    team_id=agent.team_id,
+                    task_id=task.task_id,
+                    conversation_id="conv_prices",
+                    person_id=OWNER,
+                    msg_correlation_id="corr_prices",
+                ),
+            )
+            assert await agent._check_and_process_next_task()  # the same task, at once
+            assert not await agent._check_and_process_next_task()
 
-    asyncio.run(scenario())
+        asyncio.run(scenario())
 
-    assert second_turn["task_id"] == task.task_id
-    assert WORKFLOW_CONTINUATION_NOTE in second_turn["note"] and workflow.workflow_id in second_turn["note"]
-    assert "Also check the price of the .test domain." in second_turn["guidance"]
-    answers = [item for item in _sent_tasks(agent) if item.task_type == MessageMetaType.RESPONSE]
-    assert [item.answer for item in answers] == ["Here are the prices from both registrars."]
-    assert manager.get_task_info(task.task_id) is None  # finished and archived
-    saved = manager.get_task_from_db(task.task_id, owner_agent_id=agent.id)
-    assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
+        assert second_turn["task_id"] == task.task_id
+        assert WORKFLOW_CONTINUATION_NOTE in second_turn["note"] and workflow.workflow_id in second_turn["note"]
+        assert "Also check the price of the .test domain." in second_turn["guidance"]
+        answers = [item for item in _sent_tasks(agent) if item.task_type == MessageMetaType.RESPONSE]
+        assert [item.answer for item in answers] == ["Here are the prices from both registrars."]
+        assert manager.get_task_info(task.task_id) is None  # finished and archived
+        saved = manager.get_task_from_db(task.task_id, owner_agent_id=agent.id)
+        assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
+    finally:
+        forget_task_context_keys()
 
 
 # -- a repeated answer without progress fails the task and tells the person (A4) --

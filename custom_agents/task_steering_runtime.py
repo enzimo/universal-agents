@@ -8,16 +8,29 @@ decision. Guidance that arrives after a decision is found when the task's
 result is applied (``task_message_runtime._apply_task_processing_result``),
 and the task runs again with it.
 
-Files sent with guidance (``TaskSteering.attachments``) are accepted before
-the message is acknowledged (``_accept_sent_files``, which records them with
-``custom_agents.sent_files_runtime``), and only after the handler decided to
-take the message. They are kept only when the gateway vouches that it sent
-them with this message for this task (``steering_files_check``); a delegated
-task keeps none. Records outside this host's upload folders are dropped too.
-The rest are added to the task's conversation turn and recorded in its
-history, and the model sees them by name and id with the guidance text.
-Guidance sent on to the task's workers carries no files, only a line saying
-how many came with it and that the team lead has them.
+Top-level task guidance (``parent_task_id is None``) is accepted only when the
+gateway vouches that it sent that exact message (key, text, replied message and
+files) for this task, in this conversation, for this person
+(``access_control.ownership.task_guidance_access``, checked by
+``task_guidance_check``). Refused top-level guidance receives a ``REJECTED``
+reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON`` (which ends the held copy
+at the gateway), logs ``event=task_steering_guidance_rejected``, and never
+reaches the model, task history, attachments, or subtasks; because it is
+refused before files are considered, it keeps no files and logs no per-file
+``sent_file_refused`` lines. Guidance forwarded by the team lead to delegated
+workers (``parent_task_id is not None``) stays unsigned and is accepted as
+text.
+
+Files sent with accepted guidance (``TaskSteering.attachments``) are recorded
+before the message is acknowledged (``_accept_sent_files``, which records them
+with ``custom_agents.sent_files_runtime``). Top-level guidance reuses the
+already-verified ``task_guidance_check`` decision so the signature is checked
+once; a delegated task keeps no files from guidance (``DELEGATED_TASK_REASON``).
+Records outside this host's upload folders are dropped too. The rest are added
+to the task's conversation turn and recorded in its history, and the model sees
+them by name and id with the guidance text. Guidance sent on to the task's
+workers carries no files, only a line saying how many came with it and that the
+team lead has them.
 
 Files are recorded before the guidance entry itself, so a message can be
 refused after its files were kept (for example, when the task ends between
@@ -38,16 +51,22 @@ from weakref import WeakValueDictionary
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
+from access_control.ownership import (
+    OwnershipDecision,
+    steering_context_id,
+    task_guidance_access,
+)
 from custom_agents.conversation_attachments import (
+    DELEGATED_TASK_REASON,
     TaskAttachments,
     kept_message_files,
     sent_file_lines,
-    steering_files_check,
 )
 from custom_agents.execution_lanes import is_parallel_lane
 from custom_agents.message_routing import resolve_requester_routing_key
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.sent_files_runtime import keep_sent_files
+from custom_agents.task_context_runtime import verified_message_context
 from custom_agents.task_human_interaction_blockers import (
     DURABLE_WAIT_STARTED_EVENT,
     clear_human_interaction_blocker,
@@ -79,6 +98,12 @@ from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 logger = logging.getLogger(__name__)
 GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
 GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
+GUIDANCE_CONTEXT_REJECTED_EVENT = "task_guidance_context_rejected"
+GUIDANCE_REJECTED_EVENT = "task_steering_guidance_rejected"
+GUIDANCE_CONTEXT_REJECTED_REASON = (
+    "This message could not be confirmed as sent by you through the gateway, "
+    "so it was not used. Send it again."
+)
 
 
 def bind_turn_strands_agent(
@@ -342,16 +367,104 @@ async def _record_guidance_history(
     return entry is not None
 
 
+def task_guidance_check(
+    task_info: Any,
+    steering: TaskSteering,
+    meta: Any,
+    *,
+    team_id: str,
+) -> tuple[OwnershipDecision, str | None]:
+    """Whether top-level ``steering`` and its files are vouched for by the gateway.
+
+    Top-level guidance and any files it carries are decided together by
+    ``access_control.ownership.task_guidance_access`` against the gateway's
+    signed context bound to ``steering_context_id(steering)``. Returns the
+    decision and any signature-verification error text (for logging only).
+    """
+
+    verified = verified_message_context(
+        meta, team_id=team_id, event=GUIDANCE_CONTEXT_REJECTED_EVENT
+    )
+    conversation_id = str(getattr(task_info.meta, "conversation_id", None) or "").strip() or None
+    decision = task_guidance_access(
+        sender=verified.context,
+        task_id=task_info.task.task_id,
+        conversation_id=conversation_id,
+        person_id=getattr(task_info, "owner_person_id", None),
+        message_context_id=steering_context_id(steering),
+    )
+    return decision, verified.error
+
+
+def _log_rejected_guidance(
+    agent: Any,
+    task_info: Any,
+    steering: TaskSteering,
+    msg_header: MessageHeader,
+    msg_meta: MessageMeta,
+    *,
+    reason: str,
+    verify_error: str | None,
+) -> None:
+    """Emit the structured warning for a refused top-level guidance message."""
+
+    sender = (
+        str(getattr(msg_header, "from_agent_id", "") or "").strip()
+        or str(getattr(msg_meta, "from_agent_name", "") or "").strip()
+        or "-"
+    )
+    conversation_id = (
+        steering.conversation_id
+        or getattr(msg_meta, "conversation_id", None)
+        or getattr(task_info.meta, "conversation_id", None)
+        or "-"
+    )
+    if verify_error:
+        agent._logger.warning(
+            "[%s] Refused top-level task guidance without a matching gateway-signed context. "
+            "event=%s task_id=%s sender=%s reason=%s steering_id=%s conversation_id=%s error=%s",
+            agent.id,
+            GUIDANCE_REJECTED_EVENT,
+            task_info.task.task_id,
+            sender,
+            reason,
+            steering.steering_id,
+            conversation_id,
+            verify_error,
+        )
+        return
+    agent._logger.warning(
+        "[%s] Refused top-level task guidance without a matching gateway-signed context. "
+        "event=%s task_id=%s sender=%s reason=%s steering_id=%s conversation_id=%s",
+        agent.id,
+        GUIDANCE_REJECTED_EVENT,
+        task_info.task.task_id,
+        sender,
+        reason,
+        steering.steering_id,
+        conversation_id,
+    )
+
+
 async def _accept_sent_files(
-    agent: Any, task_info: Any, steering: TaskSteering, msg_meta: MessageMeta
+    agent: Any,
+    task_info: Any,
+    steering: TaskSteering,
+    *,
+    files_decision: Optional[OwnershipDecision] = None,
 ) -> Optional[TaskSteering]:
     """``steering`` with only the files that were kept, after recording them; None when the task is gone."""
 
     if not steering.attachments:
         return steering
-    decision = steering_files_check(
-        task_info, steering, msg_meta, team_id=str(getattr(agent, "team_id", "") or "")
-    )
+    if task_info.task.parent_task_id is not None:
+        decision = OwnershipDecision(False, DELEGATED_TASK_REASON)
+    elif files_decision is not None:
+        decision = files_decision
+    else:
+        raise RuntimeError(
+            "Top-level guidance files require the verified decision from task_guidance_check."
+        )
     kept = await keep_sent_files(
         agent,
         task_info,
@@ -365,12 +478,18 @@ async def _accept_sent_files(
 
 
 async def _keep_guidance(
-    agent: Any, task_info: Any, steering: TaskSteering, msg_meta: MessageMeta
+    agent: Any,
+    task_info: Any,
+    steering: TaskSteering,
+    *,
+    files_decision: Optional[OwnershipDecision] = None,
 ) -> tuple[Optional[TaskSteering], list[UserTaskAttachment]]:
     """The guidance as taken (None when its task is gone), and the files this delivery kept for it."""
 
     task_id = task_info.task.task_id
-    accepted = await _accept_sent_files(agent, task_info, steering, msg_meta)
+    accepted = await _accept_sent_files(
+        agent, task_info, steering, files_decision=files_decision
+    )
     if accepted is None:
         return None, []
     if not await _record_guidance_history(agent, task_id, accepted, applied=False):
@@ -583,6 +702,45 @@ async def handle_task_steering_message(
         )
         return
 
+    if steering.steering_type != TaskSteeringType.PROACTIVE_GUIDANCE:
+        await _send_steering_status_response(
+            agent,
+            steering,
+            msg_header,
+            msg_meta,
+            status=TaskSteeringStatus.REJECTED,
+            reason=f"Unsupported steering type: {steering.steering_type}",
+        )
+        return
+
+    guidance_decision: Optional[OwnershipDecision] = None
+    if task_info.task.parent_task_id is None:
+        guidance_decision, verify_error = task_guidance_check(
+            task_info,
+            steering,
+            msg_meta,
+            team_id=str(getattr(agent, "team_id", "") or ""),
+        )
+        if not guidance_decision.allowed:
+            _log_rejected_guidance(
+                agent,
+                task_info,
+                steering,
+                msg_header,
+                msg_meta,
+                reason=guidance_decision.reason,
+                verify_error=verify_error,
+            )
+            await _send_steering_status_response(
+                agent,
+                steering,
+                msg_header,
+                msg_meta,
+                status=TaskSteeringStatus.REJECTED,
+                reason=GUIDANCE_CONTEXT_REJECTED_REASON,
+            )
+            return
+
     seen = agent._processed_task_steering_ids
     dedupe_key = steering.idempotency_key or steering.steering_id
     _saved_guidance, saved_keys = _saved_proactive_guidance(task_info)
@@ -596,61 +754,53 @@ async def handle_task_steering_message(
             reason="Duplicate steering event ignored.",
         )
         return
-    if steering.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-        if not (steering.guidance_text or "").strip():
-            await _send_steering_status_response(
-                agent,
-                steering,
-                msg_header,
-                msg_meta,
-                status=TaskSteeringStatus.REJECTED,
-                reason="Proactive guidance must include guidance_text.",
-            )
-            return
-        accepted, kept_now = await _keep_guidance(agent, task_info, steering, msg_meta)
-        if accepted is None:
-            await _refuse_steering(
-                agent,
-                steering,
-                msg_header,
-                msg_meta,
-                status=TaskSteeringStatus.STALE,
-                reason="This agent no longer holds the target task.",
-                status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
-                task_info=task_info,
-                kept_now=kept_now,
-            )
-            return
-        seen.add(dedupe_key)
-        agent._pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
-        forwarded_count = await _forward_proactive_guidance_to_pending_subtasks(
-            agent,
-            task_id,
-            accepted,
-            msg_meta,
-        )
-        reason = (
-            f"Proactive steering accepted and forwarded to {forwarded_count} active delegated subtask(s)."
-            if forwarded_count
-            else "Proactive steering accepted and will apply at the next safe checkpoint."
-        )
+
+    if not (steering.guidance_text or "").strip():
         await _send_steering_status_response(
             agent,
             steering,
             msg_header,
             msg_meta,
-            status=TaskSteeringStatus.ACCEPTED,
-            reason=reason,
+            status=TaskSteeringStatus.REJECTED,
+            reason="Proactive guidance must include guidance_text.",
         )
         return
-
+    accepted, kept_now = await _keep_guidance(
+        agent, task_info, steering, files_decision=guidance_decision
+    )
+    if accepted is None:
+        await _refuse_steering(
+            agent,
+            steering,
+            msg_header,
+            msg_meta,
+            status=TaskSteeringStatus.STALE,
+            reason="This agent no longer holds the target task.",
+            status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
+            task_info=task_info,
+            kept_now=kept_now,
+        )
+        return
+    seen.add(dedupe_key)
+    agent._pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
+    forwarded_count = await _forward_proactive_guidance_to_pending_subtasks(
+        agent,
+        task_id,
+        accepted,
+        msg_meta,
+    )
+    reason = (
+        f"Proactive steering accepted and forwarded to {forwarded_count} active delegated subtask(s)."
+        if forwarded_count
+        else "Proactive steering accepted and will apply at the next safe checkpoint."
+    )
     await _send_steering_status_response(
         agent,
         steering,
         msg_header,
         msg_meta,
-        status=TaskSteeringStatus.REJECTED,
-        reason=f"Unsupported steering type: {steering.steering_type}",
+        status=TaskSteeringStatus.ACCEPTED,
+        reason=reason,
     )
 
 

@@ -44,6 +44,12 @@ from custom_tools.comms_tools import TeamComms
 from custom_transport.base import SubscriptionDelivery, TransportPublishOptions
 from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
 from test_turn_action_outbox import _make_agent
+from tests.broker_access_support import (
+    context_signer,
+    forget_task_context_keys,
+    signed_guidance_meta,
+    use_gateway_key,
+)
 
 
 class StuckStreamModel(Model):
@@ -84,7 +90,15 @@ async def _wait_until(predicate, timeout: float) -> None:
         await asyncio.sleep(0.02)
 
 
-def _chat_task(task_id: str, reply: str, agent_id: str) -> MessageEnvelope:
+def _chat_task(task_id: str, reply: str, agent_id: str, *, team_id: str) -> MessageEnvelope:
+    conversation_id = f"conv_{task_id}"
+    signed = context_signer().issue(
+        team_id=team_id,
+        person_id="owner",
+        person_roles=("owner",),
+        root_task_id=task_id,
+        conversation_id=conversation_id,
+    )
     return MessageEnvelope(
         msg_content=Task(
             task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=task_id
@@ -94,9 +108,10 @@ def _chat_task(task_id: str, reply: str, agent_id: str) -> MessageEnvelope:
         ),
         msg_meta=MessageMeta(
             msg_correlation_id=f"corr_{task_id}",
+            conversation_id=conversation_id,
             requester_type=RequesterType.USER_REQUESTER,
             is_response_requested=True,
-            gateway_context=GatewayContext(canonical_user_id="owner"),
+            gateway_context=GatewayContext(canonical_user_id="owner", task_context=signed),
         ),
     )
 
@@ -106,6 +121,7 @@ def _chat_task(task_id: str, reply: str, agent_id: str) -> MessageEnvelope:
 @pytest.mark.nats
 @pytest.mark.asyncio
 async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, monkeypatch):
+    use_gateway_key(monkeypatch)
     team = _team("stuck")
     manager = TaskManager(db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=10)
     manager.set_owner_identity("lead", "Lead", team, "TeamArchitect")
@@ -167,14 +183,14 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
 
         await agent.team_comms.send_message(
-            message=_chat_task("first", reply, agent.id), routing_key=agent.id
+            message=_chat_task("first", reply, agent.id, team_id=team), routing_key=agent.id
         )
         await asyncio.wait_for(provider.entered.wait(), 5)
         assert agent.is_executing
 
         # A message in another conversation: admitted to the task queue and acknowledged.
         await agent.team_comms.send_message(
-            message=_chat_task("second", reply, agent.id), routing_key=agent.id
+            message=_chat_task("second", reply, agent.id, team_id=team), routing_key=agent.id
         )
         await _wait_until(lambda: manager.get_task_info("second") is not None, 3)
 
@@ -182,6 +198,7 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
         steering = TaskSteering(
             steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
             target_task_id="first",
+            conversation_id="conv_first",
             target_agent_id=agent.id,
             guidance_text="Draft the email instead of sending it.",
             idempotency_key="steer_first",
@@ -193,9 +210,14 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
                     from_agent_id=reply, to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
                     response_routing_key=reply, idempotency_key="steer_first",
                 ),
-                msg_meta=MessageMeta(
+                msg_meta=signed_guidance_meta(
+                    steering,
+                    team_id=team,
+                    task_id="first",
+                    conversation_id="conv_first",
+                    person_id="owner",
+                    roles=("owner",),
                     msg_correlation_id="corr_steer",
-                    requester_type=RequesterType.USER_REQUESTER,
                     is_response_requested=True,
                 ),
             ),
@@ -225,3 +247,4 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
         if pending is not None:
             await asyncio.gather(pending, return_exceptions=True)
         await adapter.close()
+        forget_task_context_keys()

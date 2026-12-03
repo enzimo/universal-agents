@@ -16,18 +16,20 @@ prompt's file list and delegation all ask it.
 Which files are kept at all, before anything is saved:
 
 - A top-level task keeps the files on its request, guidance and answers only
-  when the gateway vouches that it sent exactly those files with that
-  message for this task, in this conversation, for this person: the
-  message's own signed context names all three and has the id derived from
-  the message's key and its file records
+  when the gateway vouches that it sent them with that message for this task,
+  in this conversation, for this person: the message's own signed context
+  names all three and has the id derived from the message
   (``access_control.ownership.sent_files_access``, checked by
-  ``admit_request_files`` at admission, ``steering_files_check`` for guidance
-  messages and ``answer_files_check`` for answers to
-  questions). Other agent processes also send tasks and steering
-  messages, every worker of a request holds a copy of its signed context,
-  and every agent process receives each guidance's context; the rule's
-  docstring explains why none of them can vouch for other files.
-  Refused files are dropped from the message itself and logged one by one.
+  ``admit_request_files`` at admission and ``answer_files_check`` for answers
+  to questions; top-level guidance and its files are decided together by
+  ``access_control.ownership.task_guidance_access`` in
+  ``custom_agents.task_steering_runtime.task_guidance_check``). Other agent
+  processes also send tasks and steering messages, every worker of a request
+  holds a copy of its signed context, and every agent process receives each
+  guidance's context; the rule's docstring explains why none of them can vouch
+  for other messages or files. Refused files on requests and answers are
+  dropped from the message itself and logged one by one; refused top-level
+  guidance is rejected as a whole before files are considered.
 - A delegated task keeps no files from guidance, and questions an agent
   asks bring none; a delegated task's files are the ones its delegation
   named (``Task.attachments``). The lead sends guidance on to its workers
@@ -152,11 +154,10 @@ from access_control.ownership import (
     request_context_id,
     request_files_access,
     sent_files_access,
-    steering_context_id,
 )
 from custom_agents.task_context_runtime import verified_message_context
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
 from runtime_settings.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
@@ -232,6 +233,7 @@ _REFUSAL_TEXT = {
     TASK_NOT_FOUND_REASON: "the task it was sent to is not held here",
 }
 _NOT_VOUCHED_TEXT = "the gateway does not vouch that it sent it for this task"
+_SENT_FILES_CONTEXT_REJECTED_EVENT = "sent_files_context_rejected"
 # What ``log_refused_files`` says for a new request whose signed context names
 # no task (``CONTEXT_NAMES_NO_TASK``): the gateway before the update that
 # started keeping each message's files signed a request's context without one,
@@ -1084,7 +1086,7 @@ def _vouched_request_files(
     """The request's files when the gateway vouches it sent them for this request; none (logged) otherwise."""
 
     decision = sent_files_access(
-        sender=verified_message_context(meta, team_id=team_id, event="sent_files_context_rejected").context,
+        sender=verified_message_context(meta, team_id=team_id, event=_SENT_FILES_CONTEXT_REJECTED_EVENT).context,
         task_id=task.task_id,
         conversation_id=conversation_id,
         person_id=person_id,
@@ -1096,19 +1098,6 @@ def _vouched_request_files(
         task.attachments, decision.reason, task_id=task.task_id, conversation_id=conversation_id, request=True
     )
     return []
-
-
-def steering_files_check(task_info: Any, steering: TaskSteering, meta: Any, *, team_id: str) -> OwnershipDecision:
-    """Whether the files on ``steering`` (a guidance or an answer, with message meta ``meta``) may become the task's.
-
-    A delegated task keeps none (module docstring). For a top-level task the
-    message must carry a context the gateway signed for this message and
-    these files; ``steering`` is the message as it arrived.
-    """
-
-    if task_info.task.parent_task_id is not None:
-        return OwnershipDecision(False, DELEGATED_TASK_REASON)
-    return _sent_to_task_check(task_info, meta, team_id, steering_context_id(steering))
 
 
 def answer_files_check(task_info: Any, answer: TaskQuery, meta: Any, *, team_id: str) -> OwnershipDecision:
@@ -1132,7 +1121,7 @@ def answer_files_check(task_info: Any, answer: TaskQuery, meta: Any, *, team_id:
 def _sent_to_task_check(task_info: Any, meta: Any, team_id: str, message_context_id: str) -> OwnershipDecision:
     task = task_info.task
     return sent_files_access(
-        sender=verified_message_context(meta, team_id=team_id, event="sent_files_context_rejected").context,
+        sender=verified_message_context(meta, team_id=team_id, event=_SENT_FILES_CONTEXT_REJECTED_EVENT).context,
         task_id=task.task_id,
         conversation_id=_text(getattr(task_info.meta, "conversation_id", None)),
         person_id=getattr(task_info, "owner_person_id", None),
@@ -1282,7 +1271,6 @@ __all__ = [
     "locate_upload",
     "log_refused_files",
     "sent_file_lines",
-    "steering_files_check",
     "step_request",
     "task_files_details",
     "team_lead_escalation",
