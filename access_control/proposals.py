@@ -175,7 +175,6 @@ def proposal_digest(proposal: AccessProposalV1) -> str:
 _HTTP_TOOL_PROSE_EXCLUDE: dict[str, Any] = {
     "display_name": True,
     "description": True,
-    "routes": {"__all__": {"name": True}},
     "setup": {
         "external_steps": {"__all__": {"title": True, "instructions": True, "verify": True}},
     },
@@ -209,10 +208,12 @@ def proposal_content_digest(proposal: AccessProposalV1) -> str:
     after a crash reuses the existing WAITING Inbox card even when wording
     differs:
     - top-level ``title`` and ``reason``;
-    - ``tools`` and ``tool_changes``: ``display_name``, ``description``,
-      ``routes[*].name``, and ``setup.external_steps[*].(title, instructions, verify)``
-      (keeps ``tool_id``, ``hosts``, route ``method``/``path``/``level``,
-      ``uses_credential``, ``credential_injections``, ``gate_injections``,
+    - ``tools`` and ``tool_changes``: ``display_name``, ``description``, and
+      ``setup.external_steps[*].(title, instructions, verify)`` (keeps
+      ``tool_id``, ``hosts``, ``routes`` including route ``name`` — which is an
+      operation identifier used by ``route:<name>`` blocks and tool-change
+      diffs — plus ``method``/``path``/``level``, ``uses_credential``,
+      ``credential_injections``, ``gate_injections``,
       ``previous_definition_digest``, and structured setup fields
       ``prerequisites``, ``step_id``, ``url``, ``who``);
     - ``clis``: ``display_name``, ``description``, ``installed_cli.blocked_commands``

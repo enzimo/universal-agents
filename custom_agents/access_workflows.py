@@ -399,6 +399,8 @@ class AccessWorkflowService:
         if step is None:
             raise ValueError("Unknown workflow step.")
         self._check_denials(record, step)
+        if step.state == WorkflowStepState.COMPLETE:
+            raise WorkflowConflict("A completed step cannot be superseded.")
         if step.state == WorkflowStepState.OMITTED:
             raise WorkflowConflict("A step that was left out cannot resume automatically. Agree a new goal with the person.")
         changed = step.model_copy(

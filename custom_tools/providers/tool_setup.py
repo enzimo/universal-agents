@@ -338,8 +338,10 @@ class _Start:
         then closes leftover orphan workflow steps (excluding any step linked
         by ``active_run``) and withdraws unreferenced ``WAITING`` requests, and
         marks each orphan ``RUN_STOPPED`` (``STOP_REASON_SUPERSEDED``) last. A
-        crash at any step leaves the orphan ``WAITING`` so the next retry
-        reuses ``active_run`` and finishes cleanup without omitting active steps.
+        crash or a failed step close leaves the orphan ``WAITING`` without
+        withdrawing its requests, so the next retry reuses ``active_run`` and
+        finishes cleanup without omitting active steps or stranding an open
+        workflow step.
         """
 
         from custom_agents.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
@@ -359,8 +361,18 @@ class _Start:
                     and piece.workflow_step_id not in transferred_steps
                     and piece.workflow_step_id not in active_step_ids
                 }
-                if remaining_steps:
-                    self._omit_superseded_steps(orphan.workflow_id, remaining_steps, run_id=orphan.run_id)
+                if remaining_steps and not self._omit_superseded_steps(
+                    orphan.workflow_id, remaining_steps, run_id=orphan.run_id
+                ):
+                    logger.warning(
+                        "Leaving orphaned tool setup run WAITING because not all superseded workflow steps closed; "
+                        "a later call will finish cleanup. event=tool_setup_run_supersede_deferred "
+                        "superseded_run_id=%s active_run_id=%s task_id=%s",
+                        orphan.run_id,
+                        active_run.run_id,
+                        active_run.task_id,
+                    )
+                    continue
             self._withdraw_superseded_requests(orphan, keep_request_ids=active_request_ids)
             repository.save(
                 orphan.model_copy(update={"status": RUN_STOPPED, "stop_reason": STOP_REASON_SUPERSEDED})
@@ -399,35 +411,76 @@ class _Start:
             except HandDownRefused:
                 continue
 
-    def _omit_superseded_steps(self, workflow_id: str, step_ids: Iterable[str], *, run_id: str) -> None:
-        """Close open workflow steps from a superseded run so the completion guard never stalls."""
+    def _omit_superseded_steps(self, workflow_id: str, step_ids: Iterable[str], *, run_id: str) -> bool:
+        """Close open workflow steps from a superseded run so the completion guard never stalls.
 
-        from custom_agents.access_workflows import workflow_service_for
+        Retries version conflicts up to ``SAVE_ATTEMPTS`` (re-reading the
+        workflow each time). Returns ``True`` only when every listed step is
+        closed or gone; returning ``False`` leaves the orphan ``WAITING`` so a
+        later call finishes cleanup without withdrawing requests early.
+        """
+
+        from custom_agents.access_workflows import SAVE_ATTEMPTS, workflow_service_for
         from custom_agents.tool_setup_runs import SETUP_SUPERSEDED_CODE
         from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES
+        from storage.access_workflow_repository import WorkflowConflict
 
         service = workflow_service_for(self.agent)
+        all_closed = True
         for step_id in sorted(step_ids):
-            try:
-                record = service.repository.get(workflow_id)
-                step = record.step(step_id) if record is not None else None
-                if record is None or step is None or step.state in CLOSED_STEP_STATES or step.blocked_by_person:
-                    continue
-                service.supersede_step(
-                    record,
-                    step_id,
-                    summary="Superseded by a newer setup run.",
-                    code=SETUP_SUPERSEDED_CODE,
-                )
-            except Exception as exc:  # noqa: BLE001 - superseded run cleanup must not break the replacement run
-                logger.warning(
-                    "Could not close a superseded workflow step. event=tool_setup_superseded_step_close_failed "
-                    "run_id=%s workflow_id=%s step_id=%s error=%s",
-                    run_id,
-                    workflow_id,
-                    step_id,
-                    type(exc).__name__,
-                )
+            for attempt in range(SAVE_ATTEMPTS):
+                try:
+                    record = service.repository.get(workflow_id)
+                    step = record.step(step_id) if record is not None else None
+                    if (
+                        record is None
+                        or record.terminal
+                        or step is None
+                        or step.state in CLOSED_STEP_STATES
+                        or step.blocked_by_person
+                    ):
+                        break
+                    service.supersede_step(
+                        record,
+                        step_id,
+                        summary="Superseded by a newer setup run.",
+                        code=SETUP_SUPERSEDED_CODE,
+                    )
+                    break
+                except WorkflowConflict as exc:
+                    if attempt < SAVE_ATTEMPTS - 1:
+                        logger.warning(
+                            "Workflow changed while closing a superseded step; retrying. "
+                            "event=tool_setup_superseded_step_close_retry run_id=%s workflow_id=%s "
+                            "step_id=%s attempt=%s",
+                            run_id,
+                            workflow_id,
+                            step_id,
+                            attempt + 1,
+                        )
+                        continue
+                    logger.warning(
+                        "Could not close a superseded workflow step after retries. "
+                        "event=tool_setup_superseded_step_close_failed run_id=%s workflow_id=%s "
+                        "step_id=%s error=%s",
+                        run_id,
+                        workflow_id,
+                        step_id,
+                        type(exc).__name__,
+                    )
+                    all_closed = False
+                except Exception as exc:  # noqa: BLE001 - superseded run cleanup must not break the replacement run
+                    logger.warning(
+                        "Could not close a superseded workflow step. event=tool_setup_superseded_step_close_failed "
+                        "run_id=%s workflow_id=%s step_id=%s error=%s",
+                        run_id,
+                        workflow_id,
+                        step_id,
+                        type(exc).__name__,
+                    )
+                    all_closed = False
+                    break
+        return all_closed
 
     def _publish(self, run: Any, names: dict[str, str], extra_steps: list[dict[str, Any]]) -> Any:
         """One access workflow for the run (none when the task already has one)."""

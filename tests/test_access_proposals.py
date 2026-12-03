@@ -1348,7 +1348,7 @@ async def test_c09_proposal_dedupe_ignores_tool_and_cli_prose_and_tracks_structu
         **PORTAINER,
         "display_name": "Portainer Container Manager",
         "description": "Completely reworded description after crash",
-        "routes": [{"name": "get_all_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+        "routes": tool_v1["routes"],
         "setup": {
             "external_steps": [
                 {
@@ -1374,7 +1374,7 @@ async def test_c09_proposal_dedupe_ignores_tool_and_cli_prose_and_tracks_structu
         )
     assert first["status"] == "waiting", first
 
-    # Reworded tool display_name, description, route name, and setup step prose MUST reuse the exact same card.
+    # Reworded tool display_name, description, and setup step prose MUST reuse the exact same card.
     with task_work(task_id):
         reworded = json.loads(
             await propose_access_change(
@@ -1391,7 +1391,7 @@ async def test_c09_proposal_dedupe_ignores_tool_and_cli_prose_and_tracks_structu
     # Changing a structured field on the tool (route level read -> write) MUST open a new card.
     tool_v3_changed_level = {
         **tool_v2_reworded,
-        "routes": [{"name": "get_all_stacks", "method": "GET", "path": "/api/stacks", "level": "write"}],
+        "routes": [{"name": "list_stacks", "method": "GET", "path": "/api/stacks", "level": "write"}],
     }
     with task_work(task_id):
         changed = json.loads(
@@ -1520,3 +1520,81 @@ async def test_c09_proposal_dedupe_ignores_tool_and_cli_prose_and_tracks_structu
     assert proposal_content_digest(cli_base) != proposal_content_digest(cli_changed_blocked)
     assert proposal_content_digest(cli_base) != proposal_content_digest(cli_changed_setup_url)
     assert proposal_content_digest(cli_base) != proposal_content_digest(http_structured_change)
+
+
+@pytest.mark.asyncio
+async def test_c13_proposal_dedupe_keeps_route_names_separate(world) -> None:
+    """C13: route names are operation identifiers (route:<name>), so differing only in a route name stays separate."""
+
+    from access_control.proposals import proposal_content_digest
+    from custom_messages.contracts.access_v2 import AccessLevel, AccessProposalV1, HttpRouteV1, ProposedHttpToolV1
+
+    lead, _requests, _gate, _instance, service = world
+    task_id = lead.test_task_id
+    set_agent_ref(lead)
+
+    proposal_a = AccessProposalV1(
+        title="Add Portainer",
+        reason="Need Portainer routes",
+        tools=(
+            ProposedHttpToolV1(
+                tool_id="http:portainer",
+                display_name="Portainer",
+                hosts=("portainer.example.test",),
+                routes=(
+                    HttpRouteV1(name="list_stacks", method="GET", path="/api/stacks", level=AccessLevel.READ),
+                    HttpRouteV1(name="remove_stack", method="DELETE", path="/api/stacks/{id}", level=AccessLevel.WRITE),
+                ),
+                uses_credential=False,
+            ),
+        ),
+    )
+    proposal_swapped = AccessProposalV1(
+        title="Add Portainer",
+        reason="Need Portainer routes",
+        tools=(
+            ProposedHttpToolV1(
+                tool_id="http:portainer",
+                display_name="Portainer",
+                hosts=("portainer.example.test",),
+                routes=(
+                    HttpRouteV1(name="remove_stack", method="GET", path="/api/stacks", level=AccessLevel.READ),
+                    HttpRouteV1(name="list_stacks", method="DELETE", path="/api/stacks/{id}", level=AccessLevel.WRITE),
+                ),
+                uses_credential=False,
+            ),
+        ),
+    )
+    assert proposal_content_digest(proposal_a) != proposal_content_digest(proposal_swapped)
+
+    tool_first = {
+        **PORTAINER,
+        "routes": [{"name": "list_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+    }
+    tool_renamed_route = {
+        **PORTAINER,
+        "routes": [{"name": "fetch_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+    }
+    with task_work(task_id):
+        first = json.loads(
+            await propose_access_change(
+                title="Add Portainer",
+                reason="First route name",
+                tool_context=Context("tu-c13-1"),
+                tools=[tool_first],
+            )
+        )
+    assert first["status"] == "waiting", first
+
+    with task_work(task_id):
+        second = json.loads(
+            await propose_access_change(
+                title="Add Portainer",
+                reason="Renamed route",
+                tool_context=Context("tu-c13-2"),
+                tools=[tool_renamed_route],
+            )
+        )
+    assert second["status"] == "waiting", second
+    assert second["request_id"] != first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 2

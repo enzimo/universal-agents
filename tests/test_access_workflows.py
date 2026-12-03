@@ -551,3 +551,25 @@ def test_c07_omitted_optional_prerequisites_still_block_dependent_steps(tmp_path
     assert rec_setup.incomplete_dependencies(rec_setup.step("verify")) == ["research"]
     refused_setup = progress(lead_setup, flow_setup["workflow_id"], "verify", "running")
     assert "prerequisites" in refused_setup["reason"]
+
+
+def test_c12_supersede_step_refuses_completed_step(tmp_path: Path) -> None:
+    """C12: supersede_step refuses a COMPLETE step instead of turning it into OMITTED."""
+
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+
+    lead = make_agent(tmp_path, task_id="task-c12-complete")
+    flow = publish(lead, key="c12-complete")
+    service = workflow_service_for(lead)
+    initial = workflow(lead, flow["workflow_id"])
+    step_id = initial.steps[0].step_id
+    assert "workflow_id" in progress(lead, flow["workflow_id"], step_id, "complete", "Approved")
+    rec = workflow(lead, flow["workflow_id"])
+    assert rec.step(step_id).state is WorkflowStepState.COMPLETE
+
+    with pytest.raises(WorkflowConflict, match="completed"):
+        service.supersede_step(rec, step_id, summary="Superseded.", code="setup_superseded")
+
+    after = workflow(lead, flow["workflow_id"])
+    assert after.step(step_id).state is WorkflowStepState.COMPLETE
+    assert after.step(step_id).superseded is False

@@ -1494,3 +1494,111 @@ async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
     assert resumed_outcome(lead)["status"] == "ready"
     wf_done = wf_service.repository.get(run_a.workflow_id)
     assert wf_done is not None and wf_done.incomplete_dependencies(wf_done.step(WORK_STEP_ID)) == []
+
+
+@pytest.mark.asyncio
+async def test_c12_superseded_step_close_retries_conflict_and_defers_orphan_stop_on_persistent_error(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """C12: transient WorkflowConflict retries and closes leftover steps; persistent error leaves orphan WAITING."""
+
+    from custom_agents.access_workflows import AccessWorkflowService
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import (
+        RUN_STOPPED,
+        RUN_WAITING,
+        STOP_REASON_SUPERSEDED,
+        WORK_STEP_ID,
+    )
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from storage.access_workflow_repository import WorkflowConflict
+
+    # Part 1: transient WorkflowConflict on the first supersede_step attempt is retried and succeeds.
+    lead_retry = lead_agent(tmp_path / "retry")
+    lead_retry.task_manager.get_next_task_to_process()
+    lead_retry.task_manager.update_main_task_state(
+        "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
+    )
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {
+                "sign_in": {"state": "signed_in", "account": "me@example.test"},
+                "team_sign_in_app": "configured",
+            },
+        },
+    )
+    _tc1, _wait1 = start(lead_retry, [GITHUB, "cli:google"], purpose="check GitHub and Google")
+    run_a = the_run(lead_retry)
+    reqs_a = {r.target.id: r for r in store(lead_retry).list_requests(TEAM)}
+    gh_req_id = reqs_a[GITHUB].request_id
+    google_req_id = reqs_a["cli:google"].request_id
+
+    orig_supersede = AccessWorkflowService.supersede_step
+    conflicts_raised = 0
+
+    def _conflict_once(self, record, step_id, *, summary, code):
+        nonlocal conflicts_raised
+        if conflicts_raised == 0:
+            conflicts_raised += 1
+            raise WorkflowConflict("concurrent workflow write")
+        return orig_supersede(self, record, step_id, summary=summary, code=code)
+
+    monkeypatch.setattr(AccessWorkflowService, "supersede_step", _conflict_once)
+    _tc2, wait_b = start(lead_retry, [GITHUB], purpose="check GitHub only")
+    assert conflicts_raised == 1
+
+    wf_retry = workflow_service_for(lead_retry).repository.get(run_a.workflow_id)
+    assert wf_retry is not None
+    assert wf_retry.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf_retry.step("access_google").superseded is True
+    assert store(lead_retry).get_request(google_req_id).status is AccessRequestStatus.WITHDRAWN
+    runs_retry = run_repository(lead_retry).for_task(team_id=TEAM, task_id="task-lead")
+    assert next(r for r in runs_retry if r.run_id == run_a.run_id).status == RUN_STOPPED
+
+    await pause_turn(lead_retry, wait_b)
+    await decide(lead_retry, gh_req_id, AccessReviewChoice.APPROVE)
+    assert resumed_outcome(lead_retry)["status"] == "ready"
+    wf_retry_done = workflow_service_for(lead_retry).repository.get(run_a.workflow_id)
+    assert wf_retry_done is not None and wf_retry_done.incomplete_dependencies(wf_retry_done.step(WORK_STEP_ID)) == []
+
+    # Part 2: persistent failure while closing a leftover step leaves the orphan WAITING and keeps its request
+    # un-withdrawn so a subsequent retry finishes cleanup cleanly.
+    lead_defer = lead_agent(tmp_path / "defer")
+    lead_defer.task_manager.get_next_task_to_process()
+    lead_defer.task_manager.update_main_task_state(
+        "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
+    )
+    _tc3, _wait3 = start(lead_defer, [GITHUB, "cli:google"], purpose="check GitHub and Google")
+    run_c = the_run(lead_defer)
+    reqs_c = {r.target.id: r for r in store(lead_defer).list_requests(TEAM)}
+    google_req_c = reqs_c["cli:google"].request_id
+
+    def _always_fail(self, record, step_id, *, summary, code):
+        raise RuntimeError("transient workflow store outage")
+
+    monkeypatch.setattr(AccessWorkflowService, "supersede_step", _always_fail)
+    with caplog.at_level(logging.WARNING):
+        _tc4, wait_d = start(lead_defer, [GITHUB], purpose="check GitHub only while store fails")
+    assert "event=tool_setup_run_supersede_deferred" in caplog.text
+
+    runs_deferred = run_repository(lead_defer).for_task(team_id=TEAM, task_id="task-lead")
+    orphan_mid = next(r for r in runs_deferred if r.run_id == run_c.run_id)
+    assert orphan_mid.status == RUN_WAITING
+    assert store(lead_defer).get_request(google_req_c).status is AccessRequestStatus.WAITING
+    wf_mid = workflow_service_for(lead_defer).repository.get(run_c.workflow_id)
+    assert wf_mid is not None and wf_mid.step("access_google").state is WorkflowStepState.WAITING
+
+    # Once the store recovers, a retried call reuses run D and finishes closing run C cleanly.
+    monkeypatch.setattr(AccessWorkflowService, "supersede_step", orig_supersede)
+    _tc5, wait_d2 = start(lead_defer, [GITHUB], purpose="check GitHub only after store recovers")
+    assert wait_d2.wait_id == wait_d.wait_id
+    runs_final = run_repository(lead_defer).for_task(team_id=TEAM, task_id="task-lead")
+    orphan_final = next(r for r in runs_final if r.run_id == run_c.run_id)
+    assert orphan_final.status == RUN_STOPPED and orphan_final.stop_reason == STOP_REASON_SUPERSEDED
+    assert store(lead_defer).get_request(google_req_c).status is AccessRequestStatus.WITHDRAWN
+    wf_final = workflow_service_for(lead_defer).repository.get(run_c.workflow_id)
+    assert wf_final is not None
+    assert wf_final.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf_final.step("access_google").superseded is True
