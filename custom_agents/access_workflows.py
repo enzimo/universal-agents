@@ -19,13 +19,17 @@ so the lineage cannot be claimed by a message field. A request that matches
 no single open step is kept on the workflow as "not on a step" and logged.
 Tool setup pages (sign-ins, account links, the team's sign-in app) are linked
 to steps that expect them the same way, and their results update the steps
-(``custom_agents.access_workflow_setups``).
+(``custom_agents.access_workflow_setups``). A request that is already decided
+when it is linked (such as a retry that rebinds it or setup-run recovery)
+closes its step if it was denied, and is recorded as a person's approval if a
+person granted it; withdrawn requests are not linked.
 
 Denials. When a person denies a request linked to a step, the step is closed
 ("blocked by the person") the next time trusted code sees the decision: a new
-request the step covers, a progress report, or the page. A new request that
-only a blocked step covers is refused, so an agent cannot ask again
-automatically. The access store stays the source of every request's status.
+request the step covers, a progress report, the page, or when the denied
+request is linked. A new request that only a blocked step covers is refused,
+so an agent cannot ask again automatically. The access store stays the source
+of every request's status.
 
 This module grants nothing and decides no access; every request is decided
 by a person or the access service, and every call is decided again when made.
