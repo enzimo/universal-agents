@@ -109,6 +109,23 @@ class FolderCheck:
     hand_on_for_task: bool = False
 
 
+@dataclass(frozen=True)
+class OperationCheck:
+    """One operation access check inside a multi-operation ``decide_all`` call."""
+
+    resolution: OperationResolutionV1
+    hand_on_for_task: bool = False
+
+
+class MissingEvaluatedGrantsError(RuntimeError):
+    """Cedar allowed a side with grant ids absent from the evaluated grant list (fail closed)."""
+
+    def __init__(self, missing_ids: tuple[str, ...]) -> None:
+        self.missing_ids = missing_ids
+        detail = ", ".join(missing_ids) if missing_ids else "<none>"
+        super().__init__(f"Evaluated grant ids missing from grant list: {detail}")
+
+
 class AccessDenied(PermissionError):
     """An access check denied the operation; ``decision`` says why."""
 
@@ -448,44 +465,33 @@ class AccessService:
                         blocking_policy_ids=agent_result.blocking,
                     )
                 )
-        person_result, person_grants = (
-            (_SideResult(True, (), ()), [])
-            if person is None
-            else self._person_side(person, resolution, task_id)
-        )
-        if not person_result.allowed:
-            person_blocked = bool(_blocks(person_result.blocking))
-            return _EvaluatedDecision(
-                AccessDecisionV1(
-                    allowed=False,
-                    **base,
-                    reason=(
-                        f"The person this task works for is blocked from {tool_name}, and agents never "
-                        "exceed their person."
-                        if person_blocked
-                        else f"The person this task works for does not have {resolution.level.value} access to "
-                        f"{tool_name}, and agents never exceed their person."
-                    ),
-                    next_step=(
-                        f"Ask a team administrator to remove the block on {tool_name} for them."
-                        if person_blocked
-                        else f"Ask a team administrator to give them {resolution.level.value} access to {tool_name}."
-                    ),
-                    agent_grant_ids=agent_result.grant_ids if agent_result else (),
-                    blocking_policy_ids=person_result.blocking,
+        person_result: _SideResult | None = None
+        person_grants: list[GrantV1] = []
+        if person is not None:
+            person_result, person_grants = self._person_side(person, resolution, task_id)
+            if not person_result.allowed:
+                person_blocked = bool(_blocks(person_result.blocking))
+                return _EvaluatedDecision(
+                    AccessDecisionV1(
+                        allowed=False,
+                        **base,
+                        reason=(
+                            f"The person this task works for is blocked from {tool_name}, and agents never "
+                            "exceed their person."
+                            if person_blocked
+                            else f"The person this task works for does not have {resolution.level.value} access to "
+                            f"{tool_name}, and agents never exceed their person."
+                        ),
+                        next_step=(
+                            f"Ask a team administrator to remove the block on {tool_name} for them."
+                            if person_blocked
+                            else f"Ask a team administrator to give them {resolution.level.value} access to {tool_name}."
+                        ),
+                        agent_grant_ids=agent_result.grant_ids if agent_result else (),
+                        blocking_policy_ids=person_result.blocking,
+                    )
                 )
-            )
-        to_consume = _combine_side_grants(agent_result, agent_grants, person_result, person_grants)
-        return _EvaluatedDecision(
-            AccessDecisionV1(
-                allowed=True,
-                **base,
-                reason="allowed",
-                agent_grant_ids=agent_result.grant_ids if agent_result else (),
-                person_grant_ids=person_result.grant_ids,
-            ),
-            to_consume=to_consume,
-        )
+        return _build_allowed_evaluation(base, agent_result, agent_grants, person_result, person_grants)
 
     def _already_used_decision(self, decision: AccessDecisionV1, exc: AccessStoreConflict) -> AccessDecisionV1:
         return AccessDecisionV1(
@@ -604,6 +610,87 @@ class AccessService:
             (evaluated,), agent=agent, person=person, task_id=task_id, consume=consume
         )
         return decisions[0]
+
+    def decide_all(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        checks: Sequence[OperationCheck],
+        task_id: str | None,
+        consume: bool = True,
+    ) -> tuple[AccessDecisionV1, ...]:
+        """Decide one or more operations together in one all-or-nothing write.
+
+        Every check is evaluated on both sides before any one-time grant is
+        used. Returns one allowed decision per check when every check passes
+        and the deduplicated union of selected one-time grants is consumed
+        together, or a single-element tuple holding the refusal when any check
+        is denied or a one-time grant was already used.
+        """
+
+        if not checks:
+            return ()
+        evaluated: list[_EvaluatedDecision] = []
+        for check in checks:
+            item = self._evaluate_operation(
+                agent=agent,
+                person=person,
+                resolution=check.resolution,
+                task_id=task_id,
+                hand_on_for_task=check.hand_on_for_task,
+            )
+            evaluated.append(item)
+            if not item.decision.allowed:
+                decisions, _claimed = self._commit_evaluated(
+                    (item,), agent=agent, person=person, task_id=task_id, consume=False
+                )
+                return decisions
+        decisions, _claimed = self._commit_evaluated(
+            tuple(evaluated), agent=agent, person=person, task_id=task_id, consume=consume
+        )
+        return decisions
+
+    def decide_and_claim_change(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        resolution: OperationResolutionV1,
+        task_id: str | None,
+        request_id: str,
+        hand_on_for_task: bool = False,
+    ) -> tuple[AccessDecisionV1, AccessRequestV1 | None]:
+        """Decide one operation and atomically consume its one-time grant(s) while claiming an approved change.
+
+        Evaluates ``resolution`` on both sides without writing. When denied,
+        records the denial and returns ``(decision, None)`` without touching
+        ``request_id``. When allowed, consumes any selected one-time grant(s)
+        and claims ``request_id`` in one store write transaction:
+        - ``ChangeClaimConflict`` -> rolls back and raises ``HandDownRefused``
+          (keeping every one-time grant intact);
+        - any other ``AccessStoreConflict`` -> rolls back (keeping the approved
+          change unclaimed) and returns ``(denied_decision, None)``;
+        - success -> records the allowed decision with ``consumed_grant_ids``
+          and returns ``(decision, claimed_request)``.
+        """
+
+        evaluated = self._evaluate_operation(
+            agent=agent,
+            person=person,
+            resolution=resolution,
+            task_id=task_id,
+            hand_on_for_task=hand_on_for_task,
+        )
+        decisions, claimed = self._commit_evaluated(
+            (evaluated,),
+            agent=agent,
+            person=person,
+            task_id=task_id,
+            consume=True,
+            claim_request_id=request_id,
+        )
+        return decisions[0], claimed
 
     def hand_on_sources(self, agent: AgentPrincipal, person_id: str | None) -> list[GrantV1]:
         """The team lead's access a worker's delegated task can draw on without asking (``hand_on_for_task``).
@@ -841,11 +928,9 @@ class AccessService:
                         blocking_policy_ids=agent_result.blocking,
                     )
                 )
-        person_result: _SideResult
-        person_grants: list[GrantV1]
-        if person is None:
-            person_result, person_grants = _SideResult(True, (), ()), []
-        else:
+        person_result: _SideResult | None = None
+        person_grants: list[GrantV1] = []
+        if person is not None:
             person_grants = self.valid_grants(person.subjects(), task_id=task_id)
             person_result = self._evaluate(
                 principal=person.uid(),
@@ -856,37 +941,33 @@ class AccessService:
                 resource_entities=entities,
                 task_id=task_id,
             )
-        if not person_result.allowed:
-            blocked = bool(_blocks(person_result.blocking))
-            return _EvaluatedDecision(
-                AccessDecisionV1(
-                    allowed=False,
-                    **base,
-                    reason=(
-                        f"The person this task works for is blocked from {folder_id}, and agents never exceed their person."
-                        if blocked
-                        else f"The person this task works for does not have {check.level.value} access to {folder_id}, "
-                        "and agents never exceed their person."
-                    ),
-                    next_step=(
-                        f"Ask a team administrator to remove the block on {folder_id} for them."
-                        if blocked
-                        else f"Ask a team administrator to give them {check.level.value} access to {folder_id}."
-                    ),
-                    agent_grant_ids=agent_result.grant_ids if agent_result else (),
-                    blocking_policy_ids=person_result.blocking,
-                )
+            if not person_result.allowed:
+                return _folder_person_refusal(base, folder_id, check.level, person_result, agent_result)
+        return _build_allowed_evaluation(base, agent_result, agent_grants, person_result, person_grants)
+
+    def has_folder_block(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        folder_id: str,
+        target_id: str,
+        task_id: str | None,
+    ) -> bool:
+        """Whether any active block for ``agent`` or ``person`` covers ``folder_id`` or ``target_id``."""
+
+        grants: list[GrantV1] = []
+        if agent is not None:
+            grants.extend(self._principal_grants(agent, task_id=task_id, person_id=_person_id(person)))
+        if person is not None:
+            grants.extend(self.valid_grants(person.subjects(), task_id=task_id))
+        return any(
+            grant.kind is GrantKind.BLOCK
+            and (
+                (grant.target.kind is TargetKind.FOLDER and covers(grant.target.id, folder_id))
+                or (grant.target.kind is TargetKind.FILE and grant.target.id == target_id)
             )
-        to_consume = _combine_side_grants(agent_result, agent_grants, person_result, person_grants)
-        return _EvaluatedDecision(
-            AccessDecisionV1(
-                allowed=True,
-                **base,
-                reason="allowed",
-                agent_grant_ids=agent_result.grant_ids if agent_result else (),
-                person_grant_ids=person_result.grant_ids,
-            ),
-            to_consume=to_consume,
+            for grant in grants
         )
 
     def decide_folders(
@@ -1644,6 +1725,9 @@ def _select_side_grant(result: _SideResult, grants: list[GrantV1]) -> tuple[str,
     """Select the one-time grant id to consume for one allowed side, or () when unlimited access suffices.
 
     Applied identically on the agent side and the person side:
+    - Any grant id in ``result.grant_ids`` missing from ``grants`` fails closed:
+      logs an error and raises ``MissingEvaluatedGrantsError`` so a stale or
+      mismatched grant list can never turn a one-time grant into unlimited access.
     - Any built-in unlimited Cedar permit (``std:admin``, ``std:owner``,
       ``std:task-person-folder``, ``std:owner-credential``) means consume nothing.
     - Any matched grant without a use limit (``uses_remaining is None``,
@@ -1654,24 +1738,70 @@ def _select_side_grant(result: _SideResult, grants: list[GrantV1]) -> tuple[str,
 
     if not result.allowed:
         return ()
+    unique_ids = tuple(dict.fromkeys(result.grant_ids))
+    by_id = {grant.grant_id: grant for grant in grants}
+    missing = tuple(grant_id for grant_id in unique_ids if grant_id not in by_id)
+    if missing:
+        logger.error(
+            "Access evaluation matched grant ids missing from the evaluated grant list; refusing fail-closed. "
+            "event=missing_evaluated_grants missing_grant_ids=%s",
+            ",".join(missing),
+        )
+        raise MissingEvaluatedGrantsError(missing)
     if any(not policy_id.startswith(_GRANT_POLICY_PREFIXES) for policy_id in result.policy_ids):
         return ()
-    by_id = {grant.grant_id: grant for grant in grants}
-    matched = [by_id[grant_id] for grant_id in dict.fromkeys(result.grant_ids) if grant_id in by_id]
-    if not matched or any(grant.uses_remaining is None for grant in matched):
+    matched = [by_id[grant_id] for grant_id in unique_ids]
+    if not matched:
+        logger.error(
+            "Access evaluation returned allow with no determining policies or grants; refusing fail-closed. "
+            "event=missing_evaluated_grants policy_ids=%s",
+            ",".join(result.policy_ids),
+        )
+        raise MissingEvaluatedGrantsError(())
+    if any(grant.uses_remaining is None for grant in matched):
         return ()
     chosen = min(matched, key=_one_time_grant_priority)
     return (_underlying_grant_id(chosen.grant_id),)
 
 
+def _build_allowed_evaluation(
+    base: dict[str, Any],
+    agent_result: _SideResult | None,
+    agent_grants: list[GrantV1],
+    person_result: _SideResult | None,
+    person_grants: list[GrantV1],
+) -> _EvaluatedDecision:
+    try:
+        to_consume = _combine_side_grants(agent_result, agent_grants, person_result, person_grants)
+    except MissingEvaluatedGrantsError:
+        return _EvaluatedDecision(
+            AccessDecisionV1(
+                allowed=False,
+                **base,
+                reason="The access check could not verify the grants that allowed this call, so it was refused.",
+                next_step="Try again or ask a team administrator to check the access state.",
+            )
+        )
+    return _EvaluatedDecision(
+        AccessDecisionV1(
+            allowed=True,
+            **base,
+            reason="allowed",
+            agent_grant_ids=agent_result.grant_ids if agent_result else (),
+            person_grant_ids=person_result.grant_ids if person_result else (),
+        ),
+        to_consume=to_consume,
+    )
+
+
 def _combine_side_grants(
     agent_result: _SideResult | None,
     agent_grants: list[GrantV1],
-    person_result: _SideResult,
+    person_result: _SideResult | None,
     person_grants: list[GrantV1],
 ) -> tuple[str, ...]:
     agent_selected = _select_side_grant(agent_result, agent_grants) if agent_result is not None else ()
-    person_selected = _select_side_grant(person_result, person_grants)
+    person_selected = _select_side_grant(person_result, person_grants) if person_result is not None else ()
     return tuple(dict.fromkeys((*agent_selected, *person_selected)))
 
 
@@ -1760,6 +1890,35 @@ def _recipient_allowed(
     return any(subject in covering for subject in allowed)
 
 
+def _folder_person_refusal(
+    base: dict[str, Any],
+    folder_id: str,
+    level: AccessLevel,
+    person_result: _SideResult,
+    agent_result: _SideResult | None,
+) -> _EvaluatedDecision:
+    blocked = bool(_blocks(person_result.blocking))
+    return _EvaluatedDecision(
+        AccessDecisionV1(
+            allowed=False,
+            **base,
+            reason=(
+                f"The person this task works for is blocked from {folder_id}, and agents never exceed their person."
+                if blocked
+                else f"The person this task works for does not have {level.value} access to {folder_id}, "
+                "and agents never exceed their person."
+            ),
+            next_step=(
+                f"Ask a team administrator to remove the block on {folder_id} for them."
+                if blocked
+                else f"Ask a team administrator to give them {level.value} access to {folder_id}."
+            ),
+            agent_grant_ids=agent_result.grant_ids if agent_result else (),
+            blocking_policy_ids=person_result.blocking,
+        )
+    )
+
+
 def _folder_refusal(agent_type: str, level: AccessLevel, folder_id: str, result: _SideResult, other_person: bool) -> str:
     if other_person:
         return f"{folder_id} is in another person's private folder, and its owner has not shared it at this level."
@@ -1817,5 +1976,7 @@ __all__ = [
     "AccessService",
     "FolderCheck",
     "HandDownRefused",
+    "MissingEvaluatedGrantsError",
+    "OperationCheck",
     "attenuation_problems",
 ]

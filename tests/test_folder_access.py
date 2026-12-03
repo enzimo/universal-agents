@@ -1,31 +1,41 @@
-"""Folder allow cache and multi-folder tool calls with one-time grants (custom_agents.folder_access, file_access).
+"""Folder allow cache, tool-call one-time folder memory, and multi-folder tool calls.
 
 Covers:
 - folder allow cache never caches an allow that used a one-time grant on either
-  the agent side or the person side, while still caching lasting allows;
+  the agent side or the person side, while still caching lasting allows (even
+  when paired with a one-time folder in a single ``move_file`` call);
 - C05: ``file_access.move_file`` evaluates source and destination together so a
   move within one folder uses a one-time grant once, a move across two folders
   uses both needed grants in one all-or-nothing write, and a refused
-  destination leaves the source grant untouched.
+  destination leaves the source grant untouched;
+- C09: tool-call-scoped one-time folder memory in ``custom_agents.folder_access``
+  (wired via ``AccessDecisionHook`` ``BeforeToolCallEvent``/``AfterToolCallEvent``)
+  allows one tool call to check the same folder or an unblocked path inside it
+  at the same or a lower level without consuming again, drops memory on exit or
+  error, and isolates calls, tasks, agents and people.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from strands.models.model import Model
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime
-from custom_agents.folder_access import decide_folder_use, forget_kept_answers
+from custom_agents.access_runtime import AccessDecisionHook
+from custom_agents.folder_access import decide_folder_use, forget_kept_answers, tool_call_scope
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
+    GrantKind,
     GrantLifetime,
     GrantV1,
     SubjectKind,
@@ -34,7 +44,9 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_tools import file_access
+from custom_tools.local_media_context_tool import load_local_media_for_model_context
 from custom_tools.path_policy import PathPolicyError
+from custom_tools.runtime_context import set_agent_ref
 from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -321,3 +333,342 @@ def test_move_file_across_two_folders_is_all_or_nothing_and_spends_both_once(env
     assert not src.exists() and dst.read_text(encoding="utf-8") == "cross-folder"
     for grant in (g_src_agent, g_src_person, g_dst_agent, g_dst_person):
         assert env.repo.get(grant.grant_id).uses_remaining == 0
+
+
+def test_move_file_from_one_time_to_lasting_folder_caches_only_lasting_folder(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C11: move_file from a one-time folder to a lasting folder caches only the lasting folder."""
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-move-mixed-cache")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.WRITE))
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/archive", AccessLevel.WRITE))
+    env.service.grant_by_person(OWNER, _folder_grant(MEMBER_SUBJECT, "data/archive", AccessLevel.WRITE))
+    g_reports = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    src = env.reports / "mixed.txt"
+    dst = env.archive / "mixed.txt"
+    src.write_text("moved", encoding="utf-8")
+
+    file_access.move_file(src, dst, agent=agent_member)
+    assert not src.exists() and dst.read_text(encoding="utf-8") == "moved"
+    assert env.repo.get(g_reports.grant_id).uses_remaining == 0
+
+    runtime_service = access_runtime.runtime_access(agent_member).service
+    assert runtime_service is not None
+    with monkeypatch.context() as patch:
+        def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("lasting destination folder should have been served from cache")
+
+        patch.setattr(runtime_service, "decide_folders", fail_if_called)
+        cached_archive = decide_folder_use(agent_member, "data/archive/other.txt", is_file=True, level=AccessLevel.WRITE)
+        assert cached_archive is not None and cached_archive.allowed
+
+    # The one-time source folder was NOT cached, so a follow-up check decides again and is refused.
+    refused_reports = decide_folder_use(agent_member, "data/reports/other.txt", is_file=True, level=AccessLevel.WRITE)
+    assert refused_reports is not None and not refused_reports.allowed
+
+
+# Minimal valid 1x1 PNG bytes for testing load_local_media_for_model_context.
+_TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class _ScriptedToolModel(Model):
+    """Minimal Strands Model stub that invokes a scripted sequence of tool calls and finishes."""
+
+    def __init__(self, steps: list[list[tuple[str, str, dict[str, Any]]]]) -> None:
+        super().__init__()
+        self._steps = list(steps)
+        self.tool_results: list[dict[str, Any]] = []
+
+    def update_config(self, **kwargs: Any) -> None:
+        pass
+
+    def get_config(self) -> dict[str, Any]:
+        return {}
+
+    async def structured_output(self, output_model: Any, prompt: Any, system_prompt: Any = None, **kwargs: Any):
+        raise NotImplementedError
+
+    async def stream(self, messages: Any, tool_specs: Any = None, system_prompt: Any = None, **kwargs: Any):
+        self.tool_results = [
+            block["toolResult"]
+            for message in messages
+            for block in message.get("content", [])
+            if isinstance(block, dict) and "toolResult" in block
+        ]
+        if not self._steps:
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockStart": {"start": {}}}
+            yield {"contentBlockDelta": {"delta": {"text": "done"}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            return
+        calls = self._steps.pop(0)
+        yield {"messageStart": {"role": "assistant"}}
+        for name, tool_use_id, tool_input in calls:
+            yield {"contentBlockStart": {"start": {"toolUse": {"name": name, "toolUseId": tool_use_id}}}}
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(tool_input)}}}}
+            yield {"contentBlockStop": {}}
+        yield {"messageStop": {"stopReason": "tool_use"}}
+
+
+def test_tool_call_one_time_folder_memory_allows_local_media_once_and_refuses_second_call(env) -> None:
+    """C09: load_local_media_for_model_context (status then read_bytes) succeeds once with a
+    person-side one-time folder grant through AccessDecisionHook, and a second tool call is refused."""
+
+    from strands import Agent
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-media-once")
+    agent_member.supports_image_input = True
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    g_person = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    picture = env.reports / "picture.png"
+    picture.write_bytes(_TINY_PNG)
+
+    model = _ScriptedToolModel(
+        [
+            [("load_local_media_for_model_context", "call-media-1", {"path": str(picture)})],
+            [("load_local_media_for_model_context", "call-media-2", {"path": str(picture)})],
+        ]
+    )
+    strands_agent = Agent(
+        model=model,
+        tools=[load_local_media_for_model_context],
+        hooks=[AccessDecisionHook(agent_member)],
+        callback_handler=None,
+    )
+
+    set_agent_ref(agent_member)
+    try:
+        strands_agent("Load the picture twice.")
+    finally:
+        set_agent_ref(None)
+
+    by_id = {result["toolUseId"]: result for result in model.tool_results}
+    first_result = by_id["call-media-1"]
+    second_result = by_id["call-media-2"]
+    assert first_result["status"] == "success", first_result
+    assert any("image" in block for block in first_result["content"]), first_result
+    assert env.repo.get(g_person.grant_id).uses_remaining == 0
+
+    assert second_result["status"] == "error", second_result
+    second_text = "".join(block.get("text", "") for block in second_result["content"])
+    assert "does not have read access to data/reports" in second_text
+
+
+def test_tool_call_one_time_folder_memory_levels_subfolders_blocks_and_isolation(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C09: same/lower level and unblocked subfolders reuse tool-call memory; higher levels,
+    blocked subfolders, other folders, other calls, other tasks and other people decide normally."""
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-scope-1")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.WRITE))
+    g_read = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    (env.reports / "sub").mkdir()
+    (env.reports / "secret").mkdir()
+    (env.reports / "a.txt").write_text("alpha", encoding="utf-8")
+    (env.reports / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+    (env.reports / "secret" / "c.txt").write_text("classified", encoding="utf-8")
+    # Block only data/reports/secret so subfolder reuse must still honor narrower blocks.
+    env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            kind=GrantKind.BLOCK,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports/secret"),
+            level=AccessLevel.FULL,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="secret subfolder is blocked",
+        ),
+    )
+
+    with tool_call_scope("task-scope-1", "call-read-1"):
+        # First check (status) consumes the one-time READ grant.
+        loc, entry = file_access.status(env.reports / "a.txt", agent=agent_member)
+        assert entry is not None and loc.path == (env.reports / "a.txt").resolve()
+        assert env.repo.get(g_read.grant_id).uses_remaining == 0
+
+        # Repeat check of same folder and unblocked subfolder at READ reuse memory without decide_folders.
+        runtime_service = access_runtime.runtime_access(agent_member).service
+        assert runtime_service is not None
+        with monkeypatch.context() as patch:
+            def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("repeat check in same tool call should not decide again")
+
+            patch.setattr(runtime_service, "decide_folders", fail_if_called)
+            assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "alpha"
+            assert file_access.read_text(env.reports / "sub" / "b.txt", agent=agent_member)[1] == "beta"
+
+        # Subfolder with a block decides normally and is refused by Cedar.
+        with pytest.raises(PathPolicyError) as blocked_exc:
+            file_access.read_text(env.reports / "secret" / "c.txt", agent=agent_member)
+        assert blocked_exc.value.reason_code == file_access.ACCESS_DENIED
+        assert "blocked" in str(blocked_exc.value)
+
+        # Higher level (WRITE > READ) decides normally and is refused.
+        with pytest.raises(PathPolicyError) as higher_exc:
+            file_access.write_text(env.reports / "a.txt", "overwrite", agent=agent_member)
+        assert higher_exc.value.reason_code == file_access.ACCESS_DENIED
+
+        # Another folder decides normally and is refused.
+        with pytest.raises(PathPolicyError) as other_folder_exc:
+            file_access.status(env.archive / "x.txt", agent=agent_member)
+        assert other_folder_exc.value.reason_code == file_access.ACCESS_DENIED
+
+        # Another tool call id, another task, or another person cannot reuse call-read-1's memory.
+        with tool_call_scope("task-scope-1", "call-other"):
+            refused_call = decide_folder_use(agent_member, "data/reports/a.txt", is_file=True, level=AccessLevel.READ)
+            assert refused_call is not None and not refused_call.allowed
+
+        other_person = PersonPrincipal("member-2", TEAM, ("member",))
+        agent_other_person = env.make_agent(person=other_person, task_id="task-scope-1")
+        refused_person = decide_folder_use(
+            agent_other_person, "data/reports/a.txt", is_file=True, level=AccessLevel.READ
+        )
+        assert refused_person is not None and not refused_person.allowed
+
+        agent_other_task = env.make_agent(person=MEMBER, task_id="task-scope-2")
+        refused_task = decide_folder_use(agent_other_task, "data/reports/a.txt", is_file=True, level=AccessLevel.READ)
+        assert refused_task is not None and not refused_task.allowed
+
+    # Lower-level check (WRITE remembered -> READ checked) also reuses memory within one tool call.
+    agent_write = env.make_agent(person=MEMBER, task_id="task-scope-write")
+    g_write = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_write.work_id,
+            uses_remaining=1,
+        ),
+    )
+    with tool_call_scope("task-scope-write", "call-write-1"):
+        file_access.write_text(env.reports / "w.txt", "written", agent=agent_write)
+        assert env.repo.get(g_write.grant_id).uses_remaining == 0
+        assert file_access.read_text(env.reports / "w.txt", agent=agent_write)[1] == "written"
+
+
+def test_tool_call_one_time_folder_memory_is_dropped_after_tool_error(env) -> None:
+    """C09: when a tool fails after checking a one-time folder, memory is dropped on error."""
+
+    from strands import Agent, tool
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-err-1")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    g_person = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    # Give worker + member standard access to a test tool (use file_read's catalog entry).
+    target = env.reports / "fail.txt"
+    target.write_text("secret", encoding="utf-8")
+
+    # 1. Through real Strands Agent + AccessDecisionHook: tool raises after file_access.status.
+    fail_first = True
+
+    @tool(name="file_read")
+    def failing_file_read(path: str) -> str:
+        nonlocal fail_first
+        file_access.status(path)
+        if fail_first:
+            fail_first = False
+            raise RuntimeError("simulated mid-tool crash")
+        return file_access.read_text(path)[1]
+
+    model = _ScriptedToolModel(
+        [
+            [("file_read", "call-err-1", {"path": str(target)})],
+            # Even reusing the same toolUseId in a follow-up call must not see dropped memory.
+            [("file_read", "call-err-1", {"path": str(target)})],
+        ]
+    )
+    strands_agent = Agent(
+        model=model,
+        tools=[failing_file_read],
+        hooks=[AccessDecisionHook(agent_member)],
+        callback_handler=None,
+    )
+    set_agent_ref(agent_member)
+    try:
+        strands_agent("Read the file.")
+    finally:
+        set_agent_ref(None)
+
+    assert len(model.tool_results) == 2
+    assert model.tool_results[0]["status"] == "error"
+    assert "simulated mid-tool crash" in model.tool_results[0]["content"][0]["text"]
+    assert env.repo.get(g_person.grant_id).uses_remaining == 0
+
+    assert model.tool_results[1]["status"] == "error"
+    assert "does not have read access to data/reports" in model.tool_results[1]["content"][0]["text"]
+
+    # 2. Directly through tool_call_scope: exception drops memory on exit.
+    agent_err2 = env.make_agent(person=MEMBER, task_id="task-err-2")
+    g_person2 = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_err2.work_id,
+            uses_remaining=1,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        with tool_call_scope("task-err-2", "call-err-scope"):
+            file_access.status(target, agent=agent_err2)
+            assert env.repo.get(g_person2.grant_id).uses_remaining == 0
+            raise RuntimeError("boom")
+
+    with tool_call_scope("task-err-2", "call-err-scope"):
+        with pytest.raises(PathPolicyError) as exc_info:
+            file_access.read_bytes(target, agent=agent_err2)
+        assert exc_info.value.reason_code == file_access.ACCESS_DENIED

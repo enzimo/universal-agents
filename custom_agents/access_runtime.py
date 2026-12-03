@@ -34,7 +34,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from typing import Any, Mapping, cast
 
-from strands.hooks import BeforeToolCallEvent, HookRegistry
+from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
 from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
@@ -631,6 +631,9 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
     startup check (``end_grants_of_finished_tasks``).
     """
 
+    from custom_tools.runtime_context import forget_task_tool_calls
+
+    forget_task_tool_calls(task_id)
     requests = _withdraw_waiting_requests(agent, task_id, why=f"The task ended ({state.value}) first.")
     if requests is None:
         return
@@ -651,6 +654,9 @@ def _clean_up_released_task(agent: Any, task_id: str) -> None:
     stays: the task, and the request it belongs to, have not ended.
     """
 
+    from custom_tools.runtime_context import forget_task_tool_calls
+
+    forget_task_tool_calls(task_id)
     _withdraw_waiting_requests(agent, task_id, why="The task moved to another agent, which asks again if it needs to.")
 
 
@@ -768,6 +774,7 @@ class AccessDecisionHook:
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ACCESS_HOOK_ORDER)
+        registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
         if event.cancel_tool or _is_turn_output(event):
@@ -807,6 +814,20 @@ class AccessDecisionHook:
             return
         if decision is not None and not decision.allowed:
             event.cancel_tool = refusal_text(decision)
+            return
+        tool_use_id = str(event.tool_use.get("toolUseId") or "").strip()
+        if tool_use_id:
+            from custom_tools.runtime_context import begin_tool_call, bound_task_id
+
+            begin_tool_call(bound_task_id(), tool_use_id)
+
+    def after_tool_call(self, event: AfterToolCallEvent) -> None:
+        tool_use_id = str(event.tool_use.get("toolUseId") or "").strip()
+        if not tool_use_id:
+            return
+        from custom_tools.runtime_context import bound_task_id, end_tool_call
+
+        end_tool_call(bound_task_id(), tool_use_id)
 
 
 __all__ = [

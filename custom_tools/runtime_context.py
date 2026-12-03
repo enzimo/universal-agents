@@ -137,6 +137,86 @@ def guidance_cancelled_tool_call() -> bool:
 
 
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
+# Active (task_id, tool_call_id) for the current tool invocation, plus in-memory
+# folder allow entries scoped to that single call (dropped on call/task exit).
+_active_tool_call: ContextVar[tuple[str | None, str] | None] = turn_scoped(
+    ContextVar("active_tool_call", default=None), None
+)
+_tool_call_state_lock = threading.Lock()
+_tool_call_folder_allows: dict[tuple[str | None, str], dict[tuple[Any, ...], dict[str, tuple[Any, bool]]]] = {}
+
+
+def active_tool_call() -> tuple[str | None, str] | None:
+    """Return ``(task_id, tool_call_id)`` for the running tool call, or None."""
+
+    return _active_tool_call.get()
+
+
+def begin_tool_call(task_id: str | None, tool_call_id: str | None) -> tuple[str | None, str] | None:
+    """Activate tool-call-scoped memory for ``(task_id, tool_call_id)``."""
+
+    call_id = str(tool_call_id or "").strip()
+    previous = _active_tool_call.get()
+    if not call_id:
+        return previous
+    new_key = (task_id, call_id)
+    if previous is not None and previous != new_key:
+        # Drop any stale scope if an earlier call unwound without AfterToolCallEvent.
+        with _tool_call_state_lock:
+            _tool_call_folder_allows.pop(previous, None)
+    _active_tool_call.set(new_key)
+    return previous
+
+
+def end_tool_call(
+    task_id: str | None,
+    tool_call_id: str | None,
+    *,
+    restore: tuple[str | None, str] | None = None,
+) -> None:
+    """Drop tool-call-scoped memory when a tool call ends (success or error)."""
+
+    call_id = str(tool_call_id or "").strip()
+    if not call_id:
+        return
+    call_key = (task_id, call_id)
+    with _tool_call_state_lock:
+        _tool_call_folder_allows.pop(call_key, None)
+    if _active_tool_call.get() == call_key:
+        _active_tool_call.set(restore)
+
+
+@contextmanager
+def tool_call_scope(task_id: str | None, tool_call_id: str | None) -> Iterator[None]:
+    """Bind tool-call-scoped memory for one tool call and drop it on exit."""
+
+    previous = begin_tool_call(task_id, tool_call_id)
+    try:
+        yield
+    finally:
+        end_tool_call(task_id, tool_call_id, restore=previous)
+
+
+def forget_task_tool_calls(task_id: str | None) -> None:
+    """Drop every tool-call-scoped memory entry belonging to ``task_id``."""
+
+    if not task_id:
+        return
+    with _tool_call_state_lock:
+        stale = [key for key in _tool_call_folder_allows if key[0] == task_id]
+        for key in stale:
+            del _tool_call_folder_allows[key]
+    active = _active_tool_call.get()
+    if active is not None and active[0] == task_id:
+        _active_tool_call.set(None)
+
+
+def clear_all_tool_call_folder_allows() -> None:
+    """Drop every tool-call-scoped folder allow entry (tests / store reset)."""
+
+    with _tool_call_state_lock:
+        _tool_call_folder_allows.clear()
+    _active_tool_call.set(None)
 
 
 def set_agent_ref(agent: UniversalAgent | None) -> None:
@@ -172,6 +252,8 @@ def task_work(
         yield work
     finally:
         work.handling_finished = True
+        if task_id:
+            forget_task_tool_calls(task_id)
         _task_work.reset(token)
 
 

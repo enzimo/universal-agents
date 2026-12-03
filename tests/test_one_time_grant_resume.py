@@ -50,8 +50,10 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessRequestStatus,
     AccessRequestV1,
+    ClassificationSource,
     GrantLifetime,
     GrantV1,
+    OperationResolutionV1,
     SubjectKind,
     SubjectRefV1,
     TargetKind,
@@ -1017,3 +1019,75 @@ def test_consume_and_claim_change_with_valid_approval_and_bad_grant_raises_plain
     assert stored_fresh is not None and stored_fresh.uses_remaining == 0
     assert uses_taken(store_settings, g_fresh) == 1
     assert repo.version(TEAM) == version_before + 1
+
+
+def test_cross_side_one_time_consumption_race_is_all_or_nothing_on_both_backends(
+    store_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C11 / A3: service-level cross-side one-time race rolls back atomically on SQLite and PostgreSQL."""
+
+    member = PersonPrincipal("member-race-1", TEAM, ("member",))
+    worker_principal = AgentPrincipal(WORKER_ID, WORKER_TYPE, "worker", TEAM)
+    worker_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}")
+    member_subject = SubjectRefV1(kind=SubjectKind.USER, id=member.person_id)
+    target = TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills")
+    task_id = "req-cross-side-race"
+
+    repo = AccessRepository(store_settings)
+    cedar = CedarAccessClient(binary=str(BINARY))
+    try:
+        service = AccessService(store=repo, catalog=load_catalog(), cedar=cedar, team_id=TEAM)
+        g_agent = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=worker_subject,
+                target=target,
+                level=AccessLevel.WRITE,
+                for_person_id=member.person_id,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=task_id,
+                uses_remaining=1,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        g_person = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=member_subject,
+                target=target,
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=task_id,
+                uses_remaining=1,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        skill_op = OperationResolutionV1(
+            tool_id="fn:team_skills",
+            operation="change.team_skill_install",
+            level=AccessLevel.WRITE,
+            source=ClassificationSource.TRUSTED,
+        )
+        real_consume_all = repo.consume_all
+
+        def spend_person_before_consume(grant_ids: Any, *, at: datetime) -> tuple[str, ...]:
+            ids = tuple(grant_ids)
+            assert set(ids) == {g_agent.grant_id, g_person.grant_id}
+            real_consume_all((g_person.grant_id,), at=at)
+            return real_consume_all(ids, at=at)
+
+        monkeypatch.setattr(repo, "consume_all", spend_person_before_consume)
+        denied = service.decide(agent=worker_principal, person=member, resolution=skill_op, task_id=task_id)
+        assert not denied.allowed
+        assert denied.consumed_grant_ids == ()
+        stored_agent = repo.get(g_agent.grant_id)
+        assert stored_agent is not None and stored_agent.uses_remaining == 1
+        assert uses_taken(store_settings, g_agent) == 0
+    finally:
+        cedar.close()
