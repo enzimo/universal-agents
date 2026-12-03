@@ -30,6 +30,7 @@ from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
+from access_control.folders import person_folder_id
 from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook
 from custom_agents.folder_access import decide_folder_use, forget_kept_answers, tool_call_scope
@@ -207,6 +208,113 @@ def test_folder_allow_cache_never_caches_one_time_grants_on_either_side(env, mon
     assert env.repo.get(g_person.grant_id).uses_remaining == 0
     p2 = decide_folder_use(agent_member, "data/reports/q2.txt", is_file=True, level=AccessLevel.READ)
     assert p2 is not None and not p2.allowed
+
+
+def test_folder_allow_cache_single_file_share_does_not_open_sibling_file(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C13: a lasting single-file share caches only that file, never sibling files in the owner's folder."""
+
+    owner_folder = person_folder_id(OWNER.person_id)
+    owner_dir = env.layout.workspaces_dir / owner_folder
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    shared_file = owner_dir / "x.txt"
+    private_file = owner_dir / "y.txt"
+    shared_file.write_text("shared-with-member", encoding="utf-8")
+    private_file.write_text("PRIVATE to owner", encoding="utf-8")
+
+    # Owner shares only x.txt (TargetKind.FILE) with MEMBER.
+    env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FILE, id=f"{owner_folder}/x.txt"),
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="share one file",
+        ),
+    )
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c13-share")
+
+    # Before reading x.txt, y.txt is refused.
+    with pytest.raises(PathPolicyError) as before_exc:
+        file_access.read_text(private_file, agent=agent_member)
+    assert before_exc.value.reason_code == file_access.ACCESS_DENIED
+
+    # Reading the shared file x.txt succeeds and caches x.txt alone.
+    assert file_access.read_text(shared_file, agent=agent_member)[1] == "shared-with-member"
+
+    # Immediately reading sibling y.txt must still be refused (not answered from x.txt's cache entry).
+    with pytest.raises(PathPolicyError) as after_exc:
+        file_access.read_text(private_file, agent=agent_member)
+    assert after_exc.value.reason_code == file_access.ACCESS_DENIED
+
+    # Repeat read of x.txt itself stays cached.
+    runtime_service = access_runtime.runtime_access(agent_member).service
+    assert runtime_service is not None
+    with monkeypatch.context() as patch:
+        def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("repeat read of the exact shared file should use the allow cache")
+
+        patch.setattr(runtime_service, "decide_folders", fail_if_called)
+        assert file_access.read_text(shared_file, agent=agent_member)[1] == "shared-with-member"
+
+
+def test_folder_allow_cache_file_block_is_not_bypassed_by_sibling_read(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C13: reading an allowed sibling file does not let the 10-second cache bypass a single-file block."""
+
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    env.service.grant_by_person(OWNER, _folder_grant(MEMBER_SUBJECT, "data/reports", AccessLevel.READ))
+    env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            kind=GrantKind.BLOCK,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FILE, id="data/reports/b.txt"),
+            level=AccessLevel.FULL,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="block one file",
+        ),
+    )
+    allowed_file = env.reports / "a.txt"
+    blocked_file = env.reports / "b.txt"
+    allowed_file.write_text("allowed-text", encoding="utf-8")
+    blocked_file.write_text("blocked-secret", encoding="utf-8")
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c13-block")
+    assert file_access.read_text(allowed_file, agent=agent_member)[1] == "allowed-text"
+
+    # Reading the blocked sibling file immediately afterward must be refused by Cedar.
+    with pytest.raises(PathPolicyError) as exc_info:
+        file_access.read_text(blocked_file, agent=agent_member)
+    assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+    assert "blocked" in str(exc_info.value)
+
+    # Repeat read of a.txt itself stays cached, while an unrelated unblocked folder keeps folder-level caching.
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/archive", AccessLevel.READ))
+    env.service.grant_by_person(OWNER, _folder_grant(MEMBER_SUBJECT, "data/archive", AccessLevel.READ))
+    (env.archive / "one.txt").write_text("1", encoding="utf-8")
+    (env.archive / "two.txt").write_text("2", encoding="utf-8")
+    assert file_access.read_text(allowed_file, agent=agent_member)[1] == "allowed-text"
+    assert file_access.read_text(env.archive / "one.txt", agent=agent_member)[1] == "1"
+
+    runtime_service = access_runtime.runtime_access(agent_member).service
+    assert runtime_service is not None
+    with monkeypatch.context() as patch:
+        def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("expected cache hit")
+
+        patch.setattr(runtime_service, "decide_folders", fail_if_called)
+        assert file_access.read_text(allowed_file, agent=agent_member)[1] == "allowed-text"
+        assert file_access.read_text(env.archive / "two.txt", agent=agent_member)[1] == "2"
 
 
 def test_move_file_within_one_folder_uses_person_or_agent_one_time_grant_once(env) -> None:

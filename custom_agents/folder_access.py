@@ -9,11 +9,12 @@ folder, then the person side. With authorization off there is no decision
 
 A crawl or a Python environment writes many files into one folder in a single
 tool call, so lasting allowed answers are kept for a few seconds, keyed by the
-folder the file is in, the agent, the task, the person and the access store's
-version. Every grant, revocation or block changes that version, so a change
-applies to the next file; a grant that ends by time is seen within the few
-seconds. An answer that used a one-time grant on either side is never kept in
-that cache, and refusals are never kept.
+folder the file is in (or the exact file path whenever any active file-level
+grant, share, or block exists in that folder), the agent, the task, the person
+and the access store's version. Every grant, revocation or block changes that
+version, so a change applies to the next file; a grant that ends by time is
+seen within the few seconds. An answer that used a one-time grant on either
+side is never kept in that cache, and refusals are never kept.
 
 A one-time folder grant allows one tool call, however many files that call
 checks in the folder (for example ``status`` followed by ``read_bytes`` on a
@@ -41,7 +42,7 @@ from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.folders import covers, folder_chain, folder_owner, is_person_folder
 from access_control.identity import IdentityRejected
 from custom_agents.access_runtime import authorization_enabled, runtime_access, task_access
-from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
+from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel, GrantStatus, TargetKind
 from custom_tools.runtime_context import (
     _tool_call_folder_allows,
     _tool_call_state_lock,
@@ -57,7 +58,9 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_ANSWER_SECONDS = 10.0
 _MAX_KEPT_ANSWERS = 4096
+_MAX_FILE_SCOPED_CACHE = 64
 _kept: dict[tuple[Any, ...], float] = {}
+_file_scoped_folders_cache: dict[tuple[Any, ...], frozenset[str]] = {}
 _kept_lock = threading.Lock()
 
 
@@ -94,7 +97,41 @@ def forget_kept_answers() -> None:
 
     with _kept_lock:
         _kept.clear()
+        _file_scoped_folders_cache.clear()
     clear_all_tool_call_folder_allows()
+
+
+def _file_scoped_folders(service: AccessService, team_id: str, version: int) -> frozenset[str]:
+    """Folders holding any active file-level grant, share, or block at ``version``.
+
+    Files inside these folders cannot share a folder-keyed allow cache entry
+    because sibling files may have different access (a single-file share or a
+    single-file block). Cached per ``(store, team_id, version)`` so the steady
+    path stays an in-memory dictionary lookup.
+    """
+
+    store = service.store
+    cache_id = (id(store), getattr(store, "settings", None), team_id, version)
+    with _kept_lock:
+        cached = _file_scoped_folders_cache.get(cache_id)
+    if cached is not None:
+        return cached
+    parents: set[str] = set()
+    for grant in store.for_status(team_id, (GrantStatus.ACTIVE,)):
+        if grant.target.kind is not TargetKind.FILE:
+            continue
+        try:
+            chain = folder_chain(grant.target.id)
+        except ValueError:
+            continue
+        parents.add(chain[1] if len(chain) > 1 else chain[0])
+    result = frozenset(parents)
+    if store.version(team_id) == version:
+        with _kept_lock:
+            if len(_file_scoped_folders_cache) >= _MAX_FILE_SCOPED_CACHE:
+                _file_scoped_folders_cache.clear()
+            _file_scoped_folders_cache[cache_id] = result
+    return result
 
 
 def _identity_key(
@@ -153,14 +190,17 @@ def _prepare_checks(
     principal: AgentPrincipal,
     person: PersonPrincipal | None,
     task_id: str | None,
+    file_scoped_folders: frozenset[str],
 ) -> list[_PreparedCheck]:
     person_id = person.person_id if person is not None else None
     prepared: list[_PreparedCheck] = []
     for check in checks:
         chain = folder_chain(check.target_id)
-        # Files directly in one folder always get the same answer: grants and
-        # blocks name folders, never single files.
         folder_key = chain[1] if check.is_file and len(chain) > 1 else chain[0]
+        # Key by exact file path whenever any active file-level grant, share,
+        # or block exists in this folder, so a single-file share never opens
+        # sibling files and a sibling allow never bypasses a single-file block.
+        cache_target = chain[0] if check.is_file and folder_key in file_scoped_folders else folder_key
         other_person = is_person_folder(chain[0]) and folder_owner(chain[0], person_id) != person_id
         # Another person's shared file is remembered only as that exact file so
         # a single-file share never covers sibling files in their folder.
@@ -172,7 +212,7 @@ def _prepare_checks(
             principal=principal,
             person=person,
             task_id=task_id,
-            folder_key=folder_key,
+            folder_key=cache_target,
             level=check.level,
         )
         normalized = FolderCheck(
@@ -341,6 +381,7 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
             ),
         )
     version_before = access.service.store.version(access.team_id)
+    file_scoped_folders = _file_scoped_folders(access.service, access.team_id, version_before)
     prepared = _prepare_checks(
         checks,
         team_id=access.team_id,
@@ -348,6 +389,7 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
         principal=principal,
         person=person,
         task_id=task_id,
+        file_scoped_folders=file_scoped_folders,
     )
     call_key = _active_call_key(task_id)
     identity_key = _identity_key(team_id=access.team_id, principal=principal, person=person)
