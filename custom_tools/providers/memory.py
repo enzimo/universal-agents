@@ -39,10 +39,10 @@ from access_control.ownership import PRIVATE_UPDATE
 from custom_agents.memory_review_runtime import (
     FACT_SUMMARY_REVIEW_KIND,
     expected_fact_summary_hashes,
+    fact_summary_conversation_id,
     handle_failed_memory_review_job,
 )
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
-from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
 from custom_tools.provider_contract import ToolProvider
@@ -180,20 +180,16 @@ def _authorize_fact_summary_write(
     memory_id: int,
     person: str,
 ) -> tuple[Optional[tuple[str, ...]], Optional[str], Optional[tuple[str, str]]]:
-    """Verify MemReviewAgent holds an active in-scope fact_summary job listing ``(bank, memory_id)``.
+    """Verify the calling agent owns an active in-scope fact_summary job listing ``(bank, memory_id)``.
+
+    Looks up pending jobs directly by the deterministic queue key
+    (``fact_summary_conversation_id``) and matches the job's ``owner_team_id``
+    and ``owner_named_agent_type`` against the calling agent rather than
+    hardcoding an agent type.
 
     Returns ``(allowed_fact_text_hashes, review_job_id, refusal)`` where
     ``refusal`` is ``(reason, message)`` on denial.
     """
-    if getattr(agent, "named_agent_type", None) != MEM_REVIEW_AGENT_TYPE:
-        return (
-            None,
-            None,
-            (
-                "summarize_reviewer_only",
-                "Only MemReviewAgent working an active fact_summary review job may save fact summaries.",
-            ),
-        )
     store = getattr(agent, "_memory_review_store", None)
     if store is None:
         return (
@@ -204,49 +200,60 @@ def _authorize_fact_summary_write(
                 "Memory review store is not initialized, so fact_summary job scope cannot be verified.",
             ),
         )
-    team_id = str(getattr(agent, "team_id", "") or "")
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    agent_named_type = str(getattr(agent, "named_agent_type", "") or "").strip()
     agent_id = getattr(agent, "id", None)
+    if not team_id or not agent_named_type:
+        return (
+            None,
+            None,
+            (
+                "fact_summary_job_required",
+                f"No active in-scope fact_summary review job owned by this agent lists {bank} #{memory_id}.",
+            ),
+        )
+    queue_key = fact_summary_conversation_id(
+        team_id=team_id,
+        bank=bank,
+        canonical_user_id=person,
+    )
+    jobs = store.list_review_jobs(
+        limit=20,
+        owner_team_id=team_id,
+        owner_named_agent_type=agent_named_type,
+        conversation_id=queue_key,
+        pending_only=True,
+    )
     allowed_hashes: list[str] = []
     matched_job_id: Optional[str] = None
-    offset = 0
-    page_limit = 200
-    while True:
-        page = store.list_review_jobs(
-            limit=page_limit,
-            offset=offset,
-            owner_team_id=team_id,
-            owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
-            pending_only=True,
-        )
-        for job in page:
-            if job.status == "claimed" and job.claim_owner_agent_id != agent_id:
-                continue
-            payload = dict(job.source_payload or {})
-            if payload.get("review_kind") != FACT_SUMMARY_REVIEW_KIND:
-                continue
-            if str(payload.get("bank") or "").strip().lower() != bank:
-                continue
-            if bank == USERMEM_BANK and str(payload.get("canonical_user_id") or "").strip() != person:
-                continue
-            if not review_job_in_scope(agent, job, action=PRIVATE_UPDATE):
-                continue
-            expected_hashes = expected_fact_summary_hashes(payload.get("facts"))
-            matched_hash = expected_hashes.get(memory_id)
-            if matched_hash:
-                if matched_hash not in allowed_hashes:
-                    allowed_hashes.append(matched_hash)
-                if matched_job_id is None:
-                    matched_job_id = str(job.review_job_id)
-        if len(page) < page_limit:
-            break
-        offset += len(page)
+    for job in jobs:
+        if job.owner_team_id != team_id or job.owner_named_agent_type != agent_named_type:
+            continue
+        if job.status == "claimed" and job.claim_owner_agent_id != agent_id:
+            continue
+        payload = dict(job.source_payload or {})
+        if payload.get("review_kind") != FACT_SUMMARY_REVIEW_KIND:
+            continue
+        if str(payload.get("bank") or "").strip().lower() != bank:
+            continue
+        if bank == USERMEM_BANK and str(payload.get("canonical_user_id") or "").strip() != person:
+            continue
+        if not review_job_in_scope(agent, job, action=PRIVATE_UPDATE):
+            continue
+        expected_hashes = expected_fact_summary_hashes(payload.get("facts"))
+        matched_hash = expected_hashes.get(memory_id)
+        if matched_hash:
+            if matched_hash not in allowed_hashes:
+                allowed_hashes.append(matched_hash)
+            if matched_job_id is None:
+                matched_job_id = str(job.review_job_id)
     if not allowed_hashes:
         return (
             None,
             None,
             (
                 "fact_summary_job_required",
-                f"No active in-scope fact_summary review job lists {bank} #{memory_id}.",
+                f"No active in-scope fact_summary review job owned by this agent lists {bank} #{memory_id}.",
             ),
         )
     return tuple(allowed_hashes), matched_job_id, None
@@ -285,7 +292,7 @@ def memory(
       (`"never"` clears expiry) and `metadata`. Needs `record_digest`.
     - `delete`: remove `memory_id`. Needs `record_digest`.
     - `undo`: reverse a create, replace, delete or expiry by `event_id` while the fact is still as that change left it.
-    - `summarize`: store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
+    - `summarize`: memory review `fact_summary` jobs only; store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
 
     `record_digest` comes from `list`, `read_memory_facts`, or your own create or replace; facts in your
     instructions carry none, so read or list first. If the fact changed since you read it (edited, or
@@ -306,7 +313,7 @@ def memory(
         memory_id: Fact to replace, delete or summarize.
         record_digest: Fact's record_digest as read (replace, delete, summarize).
         fact_text: Fact, as one durable statement.
-        summary_text: Summary text for summarize.
+        summary_text: Summary text (`fact_summary` review jobs only).
         tags: Topic tags for the fact.
         valid_from_utc: Start time, ISO 8601 UTC.
         invalid_after_utc: Expiry time, ISO 8601 UTC ("never" with replace clears it).

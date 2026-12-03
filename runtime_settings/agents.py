@@ -9,6 +9,7 @@ from runtime_settings.knowledge import KnowledgeSettings
 from runtime_settings.memory import (
     DEFAULT_FACT_SUMMARY_MAX_CHARS,
     DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    MAX_FACT_SUMMARY_MAX_CHARS,
     MIN_FACT_SUMMARY_MAX_CHARS,
     MIN_FACT_SUMMARY_MIN_CHARS,
     MemoryConfig,
@@ -92,7 +93,7 @@ class AgentRuntimeDefaultsSettings(BaseModel):
             "Memory plugin, pinned-memory, domain-topic, and review settings, including "
             f"review.fact_summary_min_chars (default {DEFAULT_FACT_SUMMARY_MIN_CHARS}, min {MIN_FACT_SUMMARY_MIN_CHARS}) and "
             f"review.fact_summary_max_chars (default {DEFAULT_FACT_SUMMARY_MAX_CHARS}, min {MIN_FACT_SUMMARY_MAX_CHARS}, "
-            "strictly less than min_chars)."
+            f"max {MAX_FACT_SUMMARY_MAX_CHARS}, strictly less than min_chars)."
         ),
     )
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)

@@ -177,7 +177,8 @@ configured threshold, the Memory Review Agent writes a short summary in the
 background and prompts show that summary marked `[summary]`; any agent can look
 up the full text, tags, and details whenever it needs them. **Settings →
 Memories** and `/usermem` / `/coremem` commands always show the full memory
-text.
+text, along with the current read-only short version agents see when a summary
+has been saved.
 
 The assistant changes or deletes a memory only as it last read it. If the
 memory changed in the meantime, for example from another chat or in Settings,

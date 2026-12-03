@@ -856,8 +856,8 @@ text or `[summary]`, and human-readable date) without tags, metadata, or raw UTC
 timestamps; agents read full text, tags, and metadata on demand with
 `read_memory_facts`. Background summarization for long facts is controlled by
 `agent.memory.review.fact_summary_min_chars` (default `400`, minimum `50`) and
-`agent.memory.review.fact_summary_max_chars` (default `240`, minimum `20`, must
-be less than `fact_summary_min_chars`). Configuration now rejects unsupported plugin ids in either
+`agent.memory.review.fact_summary_max_chars` (default `240`, minimum `20`,
+maximum `4000`, must be less than `fact_summary_min_chars`). Configuration now rejects unsupported plugin ids in either
 `agent.memory.plugins.order` or the plugin settings, even when an entry or the
 plugin manager is disabled. Remove `user_profile_summary`, `team_profile_summary`,
 `long_term_profile_full`, and `memory_graph_retrieval` from existing configurations.

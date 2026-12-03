@@ -214,6 +214,7 @@ def test_fact_summary_defaults_are_consistent_across_schemas_and_example(tmp_pat
         ({"fact_summary_max_chars": "240"}, "fact_summary_max_chars must be an integer"),
         ({"fact_summary_min_chars": 49}, "at least 50"),
         ({"fact_summary_max_chars": 19}, "at least 20"),
+        ({"fact_summary_min_chars": 5000, "fact_summary_max_chars": 4001}, "at most 4000"),
         ({"fact_summary_max_chars": 400}, "must be less than"),
         ({"fact_summary_min_chars": 200}, "must be less than"),
         ({"fact_summary_min_chars": 200, "fact_summary_max_chars": 200}, "must be less than"),
@@ -237,6 +238,11 @@ def test_fact_summary_settings_accept_minimum_boundary_values() -> None:
         {"review": {"fact_summary_min_chars": 50, "fact_summary_max_chars": 49}}
     )
     assert tight["review"]["fact_summary_max_chars"] == 49
+
+    ceiling = normalize_memory_config(
+        {"review": {"fact_summary_min_chars": 4001, "fact_summary_max_chars": 4000}}
+    )
+    assert ceiling["review"]["fact_summary_max_chars"] == 4000
 
 
 def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tmp_path: Path) -> None:

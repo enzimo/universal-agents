@@ -428,7 +428,7 @@
         },
         "memory": {
           "additionalProperties": true,
-          "description": "Memory plugin, pinned-memory, domain-topic, and review settings, including review.fact_summary_min_chars (default 400, min 50) and review.fact_summary_max_chars (default 240, min 20, strictly less than min_chars).",
+          "description": "Memory plugin, pinned-memory, domain-topic, and review settings, including review.fact_summary_min_chars (default 400, min 50) and review.fact_summary_max_chars (default 240, min 20, max 4000, strictly less than min_chars).",
           "title": "Memory",
           "type": "object"
         },

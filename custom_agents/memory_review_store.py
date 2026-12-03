@@ -98,8 +98,24 @@ class MemoryReviewStore:
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]:
         return self._repository.get_review_job(review_job_id)
 
-    def list_review_jobs(self, *, limit: int = 100, owner_team_id: str | None = None, owner_named_agent_type: str | None = None, pending_only: bool = False, offset: int = 0) -> list[MemoryReviewJobRow]:
-        return self._repository.list_review_jobs(limit=limit, owner_team_id=owner_team_id, owner_named_agent_type=owner_named_agent_type, pending_only=pending_only, offset=offset)
+    def list_review_jobs(
+        self,
+        *,
+        limit: int = 100,
+        owner_team_id: str | None = None,
+        owner_named_agent_type: str | None = None,
+        conversation_id: str | None = None,
+        pending_only: bool = False,
+        offset: int = 0,
+    ) -> list[MemoryReviewJobRow]:
+        return self._repository.list_review_jobs(
+            limit=limit,
+            owner_team_id=owner_team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            conversation_id=conversation_id,
+            pending_only=pending_only,
+            offset=offset,
+        )
 
     def claim_review_jobs_for_role(
         self,

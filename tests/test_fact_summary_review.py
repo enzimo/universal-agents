@@ -2404,3 +2404,318 @@ def test_quiet_timer_turn_with_post_turn_fact_summary_prunes_both_threads(
     with connect_sqlite(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM conversation_task_links").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
+
+
+def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C23: Finishing a suppressed Protocol 1 memory review task closes team custody, team view, and lead inbox quietly."""
+    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.protocol1_work import (
+        build_agent_protocol1_work_bridge,
+        build_task_result_body,
+        close_suppressed_protocol1_task_if_needed,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, RoutingType
+    from custom_messages.wire.frame import Receiver
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from storage.protocol1_replay_ledger import ReplayStatus
+    from storage.team_custody_repository import (
+        NewTaskCustodyRequest,
+        STATE_CLAIMED,
+        STATE_COMPLETED,
+        TeamCustodyRepository,
+    )
+    from tests.test_step7a_custody_runtime_and_bridge import (
+        INSTALLATION,
+        NOW as P1_NOW,
+        TEAM as P1_TEAM,
+        _FakeClock,
+        _build_identities,
+        _make_delivery,
+    )
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "p1_custody.db")}})
+    custody_repo = TeamCustodyRepository(storage)
+    clock = _FakeClock(P1_NOW)
+    ids = _build_identities(tmp_path, clock)
+    trust = ids["trust"]
+    lead_identity = ids["lead"]
+    worker_identity = ids["worker"]
+    lead_id = ids["lead_agent"]
+    worker_id = "worker_1"
+    task_id = "task_memreview_c23"
+    now = clock.now
+
+    # 1. Protocol 1 task.request copy opens custody row, and worker claim moves it to 'claimed'.
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=P1_TEAM,
+            task_id=task_id,
+            root_task_id=task_id,
+            parent_task_id=None,
+            request_id="req_c23_1",
+            task_number=1,
+            origin="schedule_run",
+            requester_id=lead_id,
+            requester_target="agent",
+            target_kind="pool",
+            target_id=MEM_REVIEW_AGENT_TYPE,
+            dispatch_message_id="msg_req_c23",
+            authority_token={"bound_to": {"kind": "root_task", "id": task_id}, "person": "p-alice"},
+            person_ref="p-alice",
+            schedule_id="sched_memreview_alice",
+            objective_id=None,
+            copy_expires_at=now + timedelta(hours=4),
+            now=now,
+        )
+    )
+    claim_outcome = custody_repo.process_claim(
+        team_id=P1_TEAM,
+        task_id=task_id,
+        claimant_agent_id=worker_id,
+        claimant_runtime_id=worker_identity.runtime,
+        claimant_agent_type=MEM_REVIEW_AGENT_TYPE,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({MEM_REVIEW_AGENT_TYPE}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    assert claim_outcome.decision == "confirmed"
+    claimed_row = custody_repo.get(P1_TEAM, task_id)
+    assert claimed_row is not None and claimed_row.state == STATE_CLAIMED
+    assert [r.task_id for r in custody_repo.list_active_team_view_rows(P1_TEAM, now=now)] == [task_id]
+    assert custody_repo.holds_root_task(P1_TEAM, worker_id, task_id) is True
+
+    # 2. Worker finishes with suppressed outbound dispatch -> close_suppressed_protocol1_task_if_needed
+    # emits task.result via bridge.send_delegated_task_result and closes local custody coordinator.
+    sent_results: list[dict[str, object]] = []
+    closed_tasks: list[str] = []
+
+    async def _fake_send_result(**kwargs: object) -> None:
+        sent_results.append(kwargs)
+
+    incoming_task = Task(
+        task_id=task_id,
+        parent_task_id=None,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Review fact summaries.",
+    )
+    response_task = Task(
+        task_id=task_id,
+        parent_task_id=None,
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="Review fact summaries.",
+        answer="Completed review.",
+        task_state=[(ProgressState.COMPLETED, now.isoformat())],
+    )
+    incoming_meta = MessageMeta(
+        requester_type=RequesterType.TIMER_REQUESTER,
+        is_response_requested=False,
+        gateway_context=GatewayContext(delivery_mode=MEMORY_REVIEW_DELIVERY_MODE),
+    )
+    response_header = MessageHeader(
+        from_agent_id=worker_id,
+        to_routing_path=lead_id,
+        response_routing_key=worker_id,
+    )
+    worker_agent = SimpleNamespace(
+        id=worker_id,
+        team_id=P1_TEAM,
+        named_agent_type=MEM_REVIEW_AGENT_TYPE,
+        _protocol1_work_bridge=SimpleNamespace(send_delegated_task_result=_fake_send_result),
+        _protocol1_custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=1)),
+    )
+    closed = asyncio.run(
+        close_suppressed_protocol1_task_if_needed(
+            worker_agent,
+            incoming_content=incoming_task,
+            incoming_meta=incoming_meta,
+            response_task=response_task,
+            response_header=response_header,
+            response_meta=incoming_meta,
+            routing_key=lead_id,
+        )
+    )
+    assert closed is True
+    assert closed_tasks == [task_id]
+    assert len(sent_results) == 1
+    assert sent_results[0]["requester_agent_id"] == lead_id
+    assert sent_results[0]["custody_version"] == 1
+
+    # Guards: legacy transport (no bridge) and local self-scheduled runs send nothing.
+    legacy_worker = SimpleNamespace(id=worker_id, team_id=P1_TEAM, _protocol1_work_bridge=None)
+    assert (
+        asyncio.run(
+            close_suppressed_protocol1_task_if_needed(
+                legacy_worker,
+                incoming_content=incoming_task,
+                incoming_meta=incoming_meta,
+                response_task=response_task,
+                response_header=response_header,
+                response_meta=incoming_meta,
+                routing_key=lead_id,
+            )
+        )
+        is False
+    )
+    assert (
+        asyncio.run(
+            close_suppressed_protocol1_task_if_needed(
+                worker_agent,
+                incoming_content=incoming_task,
+                incoming_meta=incoming_meta,
+                response_task=response_task,
+                response_header=MessageHeader(from_agent_id=worker_id, to_routing_path=RoutingType.SELF_ROUTE.value),
+                response_meta=incoming_meta,
+                routing_key=RoutingType.SELF_ROUTE.value,
+            )
+        )
+        is False
+    )
+
+    # 3. work.team receives the task.result copy -> custody row becomes terminal, scrubbed, absent from team view.
+    result_body = build_task_result_body(
+        task=sent_results[0]["task"],
+        delivery_ref=None,
+        custody_version=sent_results[0]["custody_version"],
+        require_delivery_ref=False,
+    )
+    copy_result = custody_repo.record_task_result_copy(
+        team_id=P1_TEAM,
+        task_id=task_id,
+        sender_agent_id=worker_id,
+        sender_is_team_services=False,
+        outcome_state=str(result_body["outcome"]["state"]),
+        outcome_custody_token=int(result_body["outcome"]["custody_token"]),
+        now=now + timedelta(seconds=5),
+    )
+    assert copy_result.refusal_code is None
+    assert copy_result.applied is True
+    terminal_row = custody_repo.get(P1_TEAM, task_id)
+    assert terminal_row is not None
+    assert terminal_row.state == STATE_COMPLETED
+    assert terminal_row.authority_token_json is None
+    assert custody_repo.list_active_team_view_rows(P1_TEAM, now=now + timedelta(seconds=5)) == []
+    assert custody_repo.list_active_team_view_rows(P1_TEAM, now=now + timedelta(days=1)) == []
+    assert custody_repo.list_active_team_view_rows(P1_TEAM, now=now + timedelta(days=30)) == []
+    assert custody_repo.holds_root_task(P1_TEAM, worker_id, task_id) is False
+
+    # 4. TeamLead's real protocol 1 work bridge receives the signed task.result -> closes quietly at DEBUG, no error.
+    lead_tm = TaskManager(storage_settings=storage)
+    lead_tm.set_owner_identity(lead_id, "TeamArchitect", P1_TEAM, "TeamArchitect")
+    lead_inbox = DeferredMessageInbox(
+        owner=DeferredInboxOwner(
+            agent_id=lead_id,
+            agent_name="TeamArchitect",
+            team_id=P1_TEAM,
+            named_agent_type="TeamArchitect",
+        ),
+        repository=lead_tm.runtime_state_store._repository,
+        is_execution_cancelled=AsyncMock(return_value=False),
+        logger=logging.getLogger("test.c23.lead_inbox"),
+    )
+    lead_logger = logging.getLogger("test.c23.lead")
+    lead_agent = SimpleNamespace(
+        id=lead_id,
+        name="TeamArchitect",
+        team_id=P1_TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        task_manager=lead_tm,
+        deferred_inbox=lead_inbox,
+        _logger=lead_logger,
+    )
+    lead_host = SimpleNamespace(
+        team=P1_TEAM,
+        profile=SimpleNamespace(runtime=lead_identity.runtime),
+        host=SimpleNamespace(identity=lead_identity, nc=None),
+        loop=None,
+    )
+    lead_admitted: list[int] = []
+    lead_bridge = build_agent_protocol1_work_bridge(
+        lead_agent,
+        lead_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: lead_admitted.append(1),
+    )
+    signed_result = sign_durable_frame(
+        identity=worker_identity,
+        kind="task.result",
+        team=P1_TEAM,
+        body=result_body,
+        audience={"installation": INSTALLATION, "team": P1_TEAM, "target": "agent", "id": lead_id},
+        agent=worker_id,
+        issued_at=now + timedelta(seconds=5),
+    )
+    delivery = _make_delivery(
+        trust,
+        signed_result,
+        receiver=Receiver(INSTALLATION, P1_TEAM, "agent", lead_id, lead_identity.runtime, agent_role="lead"),
+        receiver_scope=f"lead:{P1_TEAM}",
+        now=now + timedelta(seconds=5),
+    )
+    with caplog.at_level(logging.DEBUG, logger="test.c23.lead"):
+        first_status = asyncio.run(lead_bridge.handle_inbox_delivery(delivery))
+        replay_status = asyncio.run(lead_bridge.handle_inbox_delivery(delivery))
+    assert first_status is ReplayStatus.NEW
+    assert replay_status is ReplayStatus.DUPLICATE
+    assert lead_admitted == []
+    assert list(lead_inbox.messages) == []
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert any("event=protocol1_memory_review_result_closed" in r.getMessage() for r in caplog.records)
+
+
+def test_repeated_stale_queued_replacements_emit_pickup_stalled_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C28(1): Repeated stale-queued replacements without pickup warn with bank, person, and streak."""
+    review_store, _pinned_repo, _db_path = _stores(tmp_path)
+    queue_key = fact_summary_conversation_id(team_id=TEAM, bank=USERMEM_BANK, canonical_user_id=PERSON_A)
+    base_payload = {
+        "review_kind": FACT_SUMMARY_REVIEW_KIND,
+        "bank": USERMEM_BANK,
+        "canonical_user_id": PERSON_A,
+    }
+    t0 = BASE_NOW
+    first = review_store.enqueue_review_job_if_no_pending(
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        task_id="task_0",
+        conversation_id=queue_key,
+        turn_index=0,
+        source_payload=base_payload,
+        stale_queued_before_utc=(t0 - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS)).isoformat(),
+        now_utc=t0.isoformat(),
+    )
+    assert first is not None
+
+    with caplog.at_level(logging.WARNING):
+        for step in range(1, 4):
+            now_dt = t0 + timedelta(hours=3 * step)
+            replaced = review_store.enqueue_review_job_if_no_pending(
+                owner_team_id=TEAM,
+                owner_named_agent_type="MemReviewAgent",
+                task_id=f"task_{step}",
+                conversation_id=queue_key,
+                turn_index=0,
+                source_payload=base_payload,
+                stale_queued_before_utc=(now_dt - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS)).isoformat(),
+                now_utc=now_dt.isoformat(),
+            )
+            assert replaced is not None
+            assert replaced.source_payload.get("stale_queued_replacement_streak") == step
+
+    stalled_logs = [
+        r.getMessage() for r in caplog.records if "event=memory_review_pickup_stalled" in r.getMessage()
+    ]
+    assert len(stalled_logs) == 1
+    assert f"bank={USERMEM_BANK}" in stalled_logs[0]
+    assert f"person_id={PERSON_A}" in stalled_logs[0]
+    assert f"conversation_id={queue_key}" in stalled_logs[0]
+    assert "consecutive_unpicked_replacements=3" in stalled_logs[0]

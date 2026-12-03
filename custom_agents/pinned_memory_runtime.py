@@ -229,7 +229,7 @@ class PinnedMemoryService:
             memory_id=self._require_memory_id(bank, "summarize", command.memory_id),
             summary_text=command.summary_text,
             expected_record_digest=command.expected_record_digest,
-            allowed_fact_text_hashes=command.allowed_summary_fact_text_hashes,
+            allowed_fact_text_hashes=command.allowed_summary_fact_text_hashes or (),
             review_job_id=command.summary_review_job_id,
         )
 
@@ -347,10 +347,15 @@ class PinnedMemoryService:
         memory_id: int,
         summary_text: Optional[str],
         expected_record_digest: Optional[str],
-        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        allowed_fact_text_hashes: Collection[str],
         review_job_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Store a concise summary bound to the fact version read, without altering fact text, digest, or ledger."""
+        """Store a concise summary bound to the fact version read, without altering fact text, digest, or ledger.
+
+        Callers must supply non-empty ``allowed_fact_text_hashes`` derived from
+        an active, in-scope ``fact_summary`` review job so summary writes cannot
+        bypass review-job scoping at the service boundary.
+        """
         normalized_bank = _normalize_bank(bank)
         self._ensure_write_allowed(bank=normalized_bank, action="summarize")
         scope = self._resolve_scope(normalized_bank, context)
@@ -358,6 +363,13 @@ class PinnedMemoryService:
         if not expected_version:
             raise PinnedMemoryInputError(
                 f"{normalized_bank} summarize needs the record_digest of the fact as you read it; list {normalized_bank} to get it."
+            )
+        normalized_allowed = tuple(
+            item for item in (str(raw or "").strip() for raw in (allowed_fact_text_hashes or ())) if item
+        )
+        if not normalized_allowed:
+            raise PinnedMemoryInputError(
+                f"{normalized_bank} summarize requires allowed_fact_text_hashes from an active fact_summary review job."
             )
         audit_context = {
             "team_id": str(context.team_id or ""),
@@ -374,7 +386,7 @@ class PinnedMemoryService:
                 summary_text=str(summary_text or ""),
                 expected_record_digest=expected_version,
                 max_summary_chars=max_chars,
-                allowed_fact_text_hashes=allowed_fact_text_hashes,
+                allowed_fact_text_hashes=normalized_allowed,
                 audit_context=audit_context,
             )
         else:
@@ -384,7 +396,7 @@ class PinnedMemoryService:
                 summary_text=str(summary_text or ""),
                 expected_record_digest=expected_version,
                 max_summary_chars=max_chars,
-                allowed_fact_text_hashes=allowed_fact_text_hashes,
+                allowed_fact_text_hashes=normalized_allowed,
                 audit_context=audit_context,
             )
         if row is None:

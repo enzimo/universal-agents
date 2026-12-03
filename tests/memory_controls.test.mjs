@@ -209,7 +209,7 @@ test("memory text stays text, even when it contains markup", async () => {
   assert.equal(byTag(f.content, "b").length, 0);
   assert.equal(byTag(f.content, "i").length, 0);
   assert.equal(byClass(f.content, "memory-fact")[0].textContent, "<script>alert(1)</script>");
-  assert.equal(byClass(f.content, "memory-summary")[0].textContent, "Prompt summary: <i>Short summary</i>");
+  assert.equal(byClass(f.content, "memory-summary")[0].textContent, "Short version agents see: <i>Short summary</i>");
 });
 
 test("read-only prompt summary is omitted when absent", async () => {

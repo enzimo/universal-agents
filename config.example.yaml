@@ -584,7 +584,7 @@ agent:
       memreview_agent_count: 2                  # Default managed MemReview worker count.
       review_task_ttl_seconds: 14400            # MemReview task NATS TTL in seconds (4 hours).
       fact_summary_min_chars: 400               # Facts longer than this many characters are summarized in the background for compact context (minimum 50).
-      fact_summary_max_chars: 240               # Maximum length in characters of a stored fact summary (minimum 20, strictly less than fact_summary_min_chars).
+      fact_summary_max_chars: 240               # Maximum length in characters of a stored fact summary (minimum 20, maximum 4000, strictly less than fact_summary_min_chars).
     notifications:
       quiet_hours_aware: true                   # Route memory/topic notices through quiet-hours-aware gateway delivery.
       active_engagement_grace_seconds: 300      # Grace window for treating a source conversation as actively engaged.

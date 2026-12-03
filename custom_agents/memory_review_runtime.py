@@ -652,7 +652,8 @@ def enqueue_pinned_memory_audit_job(
         "facts": facts_payload,
         "instructions": (
             f"Review active {normalized_bank} facts for validity, overlap, conflicts, and summary accuracy "
-            "(facts with a current summary carry it in summary_text). "
+            "(facts with a current summary carry it in summary_text; if a summary misstates an otherwise "
+            "valid fact, report it via notify_user because summarize is only available during fact_summary jobs). "
             "If a fact is outdated or invalid, use replace/delete tools so the pinned-memory event archive "
             "permanently records the fact text plus valid_from_utc and invalid_after_utc dates. "
             "Pass each fact's record_digest from these facts; a change refused as changed_since_read means "

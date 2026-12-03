@@ -33,7 +33,7 @@ from custom_agents.pinned_memory_runtime import (
 from custom_messages.contracts.control_v1 import PinnedMemoryFactPayload
 from team_services.memory import wire_fact
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.pinned_memory_repository import create_pinned_memory_repository
+from storage.pinned_memory_repository import create_pinned_memory_repository, fact_text_sha256
 
 PHONE = "+15555550123"
 SESSION = "session_private_key"
@@ -133,6 +133,9 @@ def test_every_service_result_shows_only_the_public_view(
         memory_id=memory_id,
         summary_text="Onboarding at step_3.",
         expected_record_digest=replaced["fact"]["record_digest"],
+        allowed_summary_fact_text_hashes=(
+            fact_text_sha256("Onboarding guide progress: completed through step_3."),
+        ),
     )
     shown = run("show", memory_id=memory_id)
     listed = run("list")

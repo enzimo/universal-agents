@@ -64,6 +64,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
+from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskAnswer, TaskQuery
 from custom_messages.enums import (
@@ -71,6 +72,7 @@ from custom_messages.enums import (
     ProgressState,
     RecoverablePauseTrigger,
     RequesterType,
+    RoutingType,
     TaskQueryDecision,
     TaskQueryReason,
 )
@@ -5579,6 +5581,66 @@ async def dispatch_protocol1_outbound(
     )
 
 
+async def close_suppressed_protocol1_task_if_needed(
+    agent: Any,
+    *,
+    incoming_content: Any,
+    incoming_meta: Any,
+    response_task: Any,
+    response_header: MessageHeader,
+    response_meta: MessageMeta,
+    routing_key: Optional[str],
+) -> bool:
+    """Close protocol 1 custody via ``task.result`` when a fire-and-forget memory review finishes locally.
+
+    Suppressing the outbound response avoids an ordinary agent reply on legacy
+    transport, but on protocol 1 every pool ``task.request`` opens a custody
+    record in ``team_services_task_custody`` and ``UA1_TEAM_VIEW_<team>``.
+    Emitting the delegated ``task.result`` (copy-first to ``work.team``) and
+    closing the local custody coordinator transitions that record to terminal;
+    the team lead's ``_admit_delegated_result`` closes it quietly at debug.
+    """
+    if getattr(agent, "_protocol1_work_bridge", None) is None:
+        return False
+    if not (
+        isinstance(incoming_content, Task)
+        and isinstance(response_task, Task)
+        and response_task.task_type == MessageMetaType.RESPONSE
+        and response_task.task_id == incoming_content.task_id
+        and incoming_content.parent_task_id is None
+    ):
+        return False
+    delivery_mode = str(
+        getattr(getattr(incoming_meta, "gateway_context", None), "delivery_mode", "") or ""
+    ).strip().lower()
+    if delivery_mode != MEMORY_REVIEW_DELIVERY_MODE:
+        return False
+    route = str(routing_key or getattr(response_header, "to_routing_path", "") or "").strip()
+    own_agent_id = str(getattr(agent, "id", "") or "").strip()
+    if not route or route in {RoutingType.SELF_ROUTE.value, own_agent_id}:
+        return False
+    if _is_gateway_outbound_route(agent, route):
+        return False
+    dispatched = await dispatch_agent_protocol1_outbound(
+        agent,
+        envelope=MessageEnvelope(
+            msg_content=response_task,
+            msg_meta=response_meta,
+            msg_header=response_header,
+        ),
+        routing_key=route,
+    )
+    if dispatched:
+        _LOGGER.debug(
+            "Closed protocol 1 custody for suppressed memory review task via task.result. "
+            "event=protocol1_suppressed_memory_review_custody_closed agent_id=%s task_id=%s route=%s",
+            own_agent_id or "-",
+            response_task.task_id,
+            route,
+        )
+    return dispatched
+
+
 async def send_agent_outbound(
     agent: Any,
     *,
@@ -6206,6 +6268,7 @@ def build_agent_protocol1_work_bridge(
             logger=agent_logger,
         )
         envelope = decoded.envelope
+        custody_rec = None
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             parent_task_id = await _run_task_manager_op(
                 agent.task_manager, agent.task_manager.get_parent_task_id, decoded.task_id
@@ -6226,6 +6289,24 @@ def build_agent_protocol1_work_bridge(
                         )
                     }
                 )
+            elif (
+                custody_rec is not None
+                and custody_rec.parent_task_id is None
+                and custody_rec.origin in {"schedule_run", "system_work"}
+                and (
+                    (custody_rec.target_kind == "pool" and custody_rec.target_id == MEM_REVIEW_AGENT_TYPE)
+                    or custody_rec.holder_agent_type == MEM_REVIEW_AGENT_TYPE
+                )
+            ):
+                agent_logger.debug(
+                    "Accepted protocol 1 completion result for fire-and-forget memory review task. "
+                    "event=protocol1_memory_review_result_closed team_id=%s task_id=%s sender=%s state=%s",
+                    team_id,
+                    decoded.task_id,
+                    decoded.sender_agent_id,
+                    decoded.outcome_state,
+                )
+                return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
             envelope,
             replay_admission=replay_admission,
@@ -6747,6 +6828,7 @@ __all__ = [
     "build_task_question_body",
     "build_task_result_body",
     "build_tool_setup_request_body",
+    "close_suppressed_protocol1_task_if_needed",
     "create_agent_protocol1_work_bridge",
     "decode_credential_form_result_envelope",
     "decode_task_answer_envelope",

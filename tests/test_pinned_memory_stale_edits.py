@@ -442,6 +442,7 @@ def test_summarize_stores_version_bound_summary_without_changing_digest_undo_or_
             memory_id=1,
             summary_text=f"  {SHORT_SUMMARY}\n",
             expected_record_digest=digest_before,
+            allowed_fact_text_hashes=(fact_text_sha256(LONG_FACT),),
         )
 
     assert summarized["ok"] is True
@@ -499,6 +500,7 @@ def test_summarize_stores_version_bound_summary_without_changing_digest_undo_or_
         memory_id=1,
         summary_text=SHORT_SUMMARY,
         expected_record_digest=replaced["fact"]["record_digest"],
+        allowed_fact_text_hashes=(fact_text_sha256(LONG_FACT),),
     )
     person_service = _service(storage, origin="gateway")
     person_edit = person_service.replace(bank=bank, context=person_ctx, memory_id=1, fact_text="Updated by person.")
@@ -515,6 +517,7 @@ def test_summarize_stores_version_bound_summary_without_changing_digest_undo_or_
         memory_id=second["memory_id"],
         summary_text=SHORT_SUMMARY,
         expected_record_digest=second["fact"]["record_digest"],
+        allowed_fact_text_hashes=(fact_text_sha256(LONG_FACT),),
     )
     undone = service.undo(bank=bank, context=lead_ctx, event_id=second["event_id"])
     assert undone["deleted"] is True
@@ -529,15 +532,35 @@ def test_summarize_refuses_stale_digest_invalid_text_and_disabled_agent_writes(
     service = _service(storage)
     created = _run(service, bank, "create", fact_text=LONG_FACT)["fact"]
     digest = created["record_digest"]
+    long_hashes = (fact_text_sha256(LONG_FACT),)
+
+    # Missing allowed_fact_text_hashes is refused at the service boundary (C25).
+    with pytest.raises(PinnedMemoryInputError, match="allowed_fact_text_hashes"):
+        _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=digest)
 
     # Missing record_digest.
     with pytest.raises(PinnedMemoryInputError, match="record_digest"):
-        _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY)
+        _run(
+            service,
+            bank,
+            "summarize",
+            memory_id=1,
+            summary_text=SHORT_SUMMARY,
+            allowed_summary_fact_text_hashes=long_hashes,
+        )
 
     # Empty / whitespace summary.
     with caplog.at_level(logging.INFO):
         with pytest.raises(PinnedMemoryInputError, match="non-empty"):
-            _run(service, bank, "summarize", memory_id=1, summary_text="   \n  ", expected_record_digest=digest)
+            _run(
+                service,
+                bank,
+                "summarize",
+                memory_id=1,
+                summary_text="   \n  ",
+                expected_record_digest=digest,
+                allowed_summary_fact_text_hashes=long_hashes,
+            )
     assert any("event=pinned_memory_summary_refused reason=empty_summary" in r.getMessage() for r in caplog.records)
 
     # Longer than configured fact_summary_max_chars (refusal states the configured limit).
@@ -548,7 +571,15 @@ def test_summarize_refuses_stale_digest_invalid_text_and_disabled_agent_writes(
     )
     too_long = "x" * 41
     with pytest.raises(PinnedMemoryInputError, match="maximum length of 40 characters"):
-        _run(narrow_service, bank, "summarize", memory_id=1, summary_text=too_long, expected_record_digest=digest)
+        _run(
+            narrow_service,
+            bank,
+            "summarize",
+            memory_id=1,
+            summary_text=too_long,
+            expected_record_digest=digest,
+            allowed_summary_fact_text_hashes=long_hashes,
+        )
     assert all(too_long not in r.getMessage() for r in caplog.records)
 
     # Summary not shorter than the fact text.
@@ -561,6 +592,7 @@ def test_summarize_refuses_stale_digest_invalid_text_and_disabled_agent_writes(
             memory_id=short_fact["memory_id"],
             summary_text="Prefers morning standups.",
             expected_record_digest=short_fact["record_digest"],
+            allowed_summary_fact_text_hashes=(fact_text_sha256("Prefers morning standups."),),
         )
 
     # Agent writes disabled for bank refuses summarize and names the setting.
@@ -570,12 +602,28 @@ def test_summarize_refuses_stale_digest_invalid_text_and_disabled_agent_writes(
         command_origin=AGENT_TOOL,
     )
     with pytest.raises(PinnedMemoryInputError, match=f"agent\\.memory\\.{bank}\\.agent_write_tools_enabled=false"):
-        _run(disabled_service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=digest)
+        _run(
+            disabled_service,
+            bank,
+            "summarize",
+            memory_id=1,
+            summary_text=SHORT_SUMMARY,
+            expected_record_digest=digest,
+            allowed_summary_fact_text_hashes=long_hashes,
+        )
 
     # Stale record_digest after text change raises PinnedMemoryConflictError.
     _change(service, bank, "replace", created, fact_text=LONG_FACT + " Extra detail.")
     with pytest.raises(PinnedMemoryConflictError, match="changed after it was loaded"):
-        _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=digest)
+        _run(
+            service,
+            bank,
+            "summarize",
+            memory_id=1,
+            summary_text=SHORT_SUMMARY,
+            expected_record_digest=digest,
+            allowed_summary_fact_text_hashes=long_hashes,
+        )
 
 
 @pytest.mark.parametrize("bank", BANKS)
@@ -634,7 +682,15 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
         bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_3"
     ) == 1
     current_digest = _run(service, bank, "show", memory_id=1)["fact"]["record_digest"]
-    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=current_digest)
+    _run(
+        service,
+        bank,
+        "summarize",
+        memory_id=1,
+        summary_text=SHORT_SUMMARY,
+        expected_record_digest=current_digest,
+        allowed_summary_fact_text_hashes=(text_hash,),
+    )
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.summary_attempt_job_id is None
     assert repo.mark_summary_declined(
@@ -672,14 +728,30 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
     current_fact = _run(service, bank, "show", memory_id=1)["fact"]
     text_replaced = _change(service, bank, "replace", current_fact, fact_text=LONG_FACT + " Updated.")
     updated_fact = _run(service, bank, "show", memory_id=1)["fact"]
-    _run(service, bank, "summarize", memory_id=1, summary_text="Summary of updated fact.", expected_record_digest=updated_fact["record_digest"])
+    _run(
+        service,
+        bank,
+        "summarize",
+        memory_id=1,
+        summary_text="Summary of updated fact.",
+        expected_record_digest=updated_fact["record_digest"],
+        allowed_summary_fact_text_hashes=(fact_text_sha256(LONG_FACT + " Updated."),),
+    )
     _run(service, bank, "undo", event_id=text_replaced["event_id"])
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.summary_text is None and row.summary_source_sha256 is None and row.summary_attempt_count == 0
 
     # Re-summarize, delete, and undo delete -> restored fact has no summary.
     refreshed = _run(service, bank, "show", memory_id=1)["fact"]
-    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=refreshed["record_digest"])
+    _run(
+        service,
+        bank,
+        "summarize",
+        memory_id=1,
+        summary_text=SHORT_SUMMARY,
+        expected_record_digest=refreshed["record_digest"],
+        allowed_summary_fact_text_hashes=(text_hash,),
+    )
     deleted = _change(service, bank, "delete", refreshed)
     _run(service, bank, "undo", event_id=deleted["event_id"])
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
@@ -690,7 +762,15 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
     repo.record_summary_attempts(
         bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_3"
     )
-    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=refreshed["record_digest"])
+    _run(
+        service,
+        bank,
+        "summarize",
+        memory_id=1,
+        summary_text=SHORT_SUMMARY,
+        expected_record_digest=refreshed["record_digest"],
+        allowed_summary_fact_text_hashes=(text_hash,),
+    )
     _change(service, bank, "replace", refreshed, fact_text=LONG_FACT + " Revised.")
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.summary_text is None
@@ -769,6 +849,7 @@ def test_ensure_column_upgrades_existing_table_without_summary_columns(storage) 
         memory_id=1,
         summary_text=SHORT_SUMMARY,
         expected_record_digest=shown["record_digest"],
+        allowed_summary_fact_text_hashes=(fact_text_sha256(LONG_FACT),),
     )
     assert summarized["summary_text"] == SHORT_SUMMARY
 

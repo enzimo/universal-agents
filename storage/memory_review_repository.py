@@ -48,6 +48,8 @@ def _parse_utc_iso(value: Optional[str]) -> Optional[datetime]:
 REVIEW_JOB_PICKUP_CAP_ERROR = "exceeded_max_pickup_attempts"
 REVIEW_JOB_SUPERSEDED_STALE_QUEUED = "superseded_stale_queued"
 REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM = "superseded_expired_claim"
+STALE_QUEUED_PICKUP_WARNING_STREAK = 3
+STALE_QUEUED_STREAK_PAYLOAD_KEY = "stale_queued_replacement_streak"
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,16 @@ class MemoryReviewRepository(Protocol):
 
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]: ...
 
-    def list_review_jobs(self, *, limit: int = 100, owner_team_id: str | None = None, owner_named_agent_type: str | None = None, pending_only: bool = False, offset: int = 0) -> list[MemoryReviewJobRow]: ...
+    def list_review_jobs(
+        self,
+        *,
+        limit: int = 100,
+        owner_team_id: str | None = None,
+        owner_named_agent_type: str | None = None,
+        conversation_id: str | None = None,
+        pending_only: bool = False,
+        offset: int = 0,
+    ) -> list[MemoryReviewJobRow]: ...
 
     def claim_review_jobs_for_role(
         self,
@@ -336,6 +347,24 @@ class _RelationalMemoryReviewRepository:
                     """,
                     (reason, now_iso, stale_row.review_job_id),
                 )
+            stale_queued_rows = [
+                stale_row for stale_row, reason in superseded if reason == REVIEW_JOB_SUPERSEDED_STALE_QUEUED
+            ]
+            stale_streak = (
+                max(
+                    (
+                        int((stale_row.source_payload or {}).get(STALE_QUEUED_STREAK_PAYLOAD_KEY) or 0)
+                        for stale_row in stale_queued_rows
+                    ),
+                    default=0,
+                )
+                + 1
+                if stale_queued_rows
+                else 0
+            )
+            payload_to_store = dict(source_payload or {})
+            if stale_streak > 0:
+                payload_to_store[STALE_QUEUED_STREAK_PAYLOAD_KEY] = stale_streak
             review_job_id = self._insert_review_job(
                 conn,
                 owner_team_id=owner_team_id,
@@ -343,7 +372,7 @@ class _RelationalMemoryReviewRepository:
                 task_id=task_id,
                 conversation_id=conversation_id,
                 turn_index=turn_index,
-                source_payload=source_payload,
+                source_payload=payload_to_store,
                 created_at_utc=now_iso,
             )
             conn.commit()
@@ -358,6 +387,17 @@ class _RelationalMemoryReviewRepository:
                 reason,
                 stale_row.status,
                 stale_row.pickup_count,
+            )
+        if stale_streak >= STALE_QUEUED_PICKUP_WARNING_STREAK:
+            self._logger.warning(
+                "Memory review queue has been replaced repeatedly without pickup. "
+                "event=memory_review_pickup_stalled conversation_id=%s bank=%s person_id=%s "
+                "replacement_job_id=%s consecutive_unpicked_replacements=%s",
+                conversation_id,
+                payload_to_store.get("bank") or "-",
+                payload_to_store.get("canonical_user_id") or "-",
+                review_job_id,
+                stale_streak,
             )
         if superseded_out is not None and superseded:
             superseded_out.extend(superseded)
@@ -462,10 +502,23 @@ class _RelationalMemoryReviewRepository:
             ).fetchone()
         return self._row_to_review_job(row)
 
-    def list_review_jobs(self, *, limit: int = 100, owner_team_id: str | None = None, owner_named_agent_type: str | None = None, pending_only: bool = False, offset: int = 0) -> list[MemoryReviewJobRow]:
+    def list_review_jobs(
+        self,
+        *,
+        limit: int = 100,
+        owner_team_id: str | None = None,
+        owner_named_agent_type: str | None = None,
+        conversation_id: str | None = None,
+        pending_only: bool = False,
+        offset: int = 0,
+    ) -> list[MemoryReviewJobRow]:
         conditions = []
         params: list[Any] = []
-        for column, value in (("owner_team_id", owner_team_id), ("owner_named_agent_type", owner_named_agent_type)):
+        for column, value in (
+            ("owner_team_id", owner_team_id),
+            ("owner_named_agent_type", owner_named_agent_type),
+            ("conversation_id", conversation_id),
+        ):
             if value is not None:
                 conditions.append(f"{column} = {self._dialect.bind}")
                 params.append(value)

@@ -298,6 +298,7 @@ def test_compact_hydration_lifecycle_with_store_summarize_replace_and_undo(tmp_p
         memory_id=1,
         summary_text=LONG_FACT_SUMMARY,
         expected_record_digest=digest,
+        allowed_fact_text_hashes=(fact_text_sha256(LONG_FACT),),
     )
     summarized = _hydrate(bank, repo, timezone_name="UTC")
     assert f"[1] {LONG_FACT_SUMMARY} {FACT_SUMMARY_MARKER} (since Nov 3, 2026)" in summarized

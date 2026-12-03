@@ -1804,6 +1804,18 @@ async def _execute_turn_action_record(
             getattr(content, "task_id", None),
             record_id,
         )
+        if local_finalization_task_id is not None:
+            from custom_agents.protocol1_work import close_suppressed_protocol1_task_if_needed
+
+            await close_suppressed_protocol1_task_if_needed(
+                self,
+                incoming_content=incoming_content,
+                incoming_meta=incoming_meta,
+                response_task=content,
+                response_header=header,
+                response_meta=meta,
+                routing_key=routing_key,
+            )
     else:
         if (
             _is_waiting_delegation(content, meta)

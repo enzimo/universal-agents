@@ -15,6 +15,7 @@ DEFAULT_FACT_SUMMARY_MIN_CHARS = 400
 DEFAULT_FACT_SUMMARY_MAX_CHARS = 240
 MIN_FACT_SUMMARY_MIN_CHARS = 50
 MIN_FACT_SUMMARY_MAX_CHARS = 20
+MAX_FACT_SUMMARY_MAX_CHARS = 4000
 
 _TEAM_REVIEW_PREFIX = f"agent.memory.{MEMORY_REVIEW_SECTION}"
 
@@ -36,6 +37,7 @@ def _validate_int_threshold(
     key: str,
     minimum: int,
     *,
+    maximum: int | None = None,
     path_prefix: str = _TEAM_REVIEW_PREFIX,
 ) -> int | None:
     if key not in review:
@@ -45,6 +47,8 @@ def _validate_int_threshold(
         raise ValueError(f"{path_prefix}.{key} must be an integer, got {raw!r}.")
     if raw < minimum:
         raise ValueError(f"{path_prefix}.{key} must be at least {minimum}, got {raw}.")
+    if maximum is not None and raw > maximum:
+        raise ValueError(f"{path_prefix}.{key} must be at most {maximum}, got {raw}.")
     return raw
 
 
@@ -92,7 +96,13 @@ def validate_fact_summary_bounds(
     if not isinstance(review, dict):
         raise ValueError(f"{path_prefix} must be a mapping.")
     min_chars = _validate_int_threshold(review, FACT_SUMMARY_MIN_CHARS_KEY, MIN_FACT_SUMMARY_MIN_CHARS, path_prefix=path_prefix)
-    max_chars = _validate_int_threshold(review, FACT_SUMMARY_MAX_CHARS_KEY, MIN_FACT_SUMMARY_MAX_CHARS, path_prefix=path_prefix)
+    max_chars = _validate_int_threshold(
+        review,
+        FACT_SUMMARY_MAX_CHARS_KEY,
+        MIN_FACT_SUMMARY_MAX_CHARS,
+        maximum=MAX_FACT_SUMMARY_MAX_CHARS,
+        path_prefix=path_prefix,
+    )
     if require_both:
         effective_min = DEFAULT_FACT_SUMMARY_MIN_CHARS if min_chars is None else min_chars
         effective_max = DEFAULT_FACT_SUMMARY_MAX_CHARS if max_chars is None else max_chars

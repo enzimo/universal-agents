@@ -553,7 +553,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.memory.review.memreview_agent_count": "Default managed MemReview worker count.",
     "agent.memory.review.review_task_ttl_seconds": "MemReview task NATS TTL in seconds.",
     "agent.memory.review.fact_summary_min_chars": "Facts longer than this many characters are summarized in the background for compact context (minimum 50).",
-    "agent.memory.review.fact_summary_max_chars": "Maximum length in characters of a stored fact summary (minimum 20, strictly less than fact_summary_min_chars).",
+    "agent.memory.review.fact_summary_max_chars": "Maximum length in characters of a stored fact summary (minimum 20, maximum 4000, strictly less than fact_summary_min_chars).",
     "agent.memory.notifications": "Memory and topic notice delivery settings.",
     "agent.memory.notifications.quiet_hours_aware": "Route memory/topic notices through quiet-hours-aware gateway delivery.",
     "agent.memory.notifications.active_engagement_grace_seconds": "Grace window for treating a source conversation as actively engaged.",

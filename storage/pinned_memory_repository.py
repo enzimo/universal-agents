@@ -45,8 +45,9 @@ Rules, all checked inside one write transaction:
   takes the store's write lock and checks ``expected_record_digest`` inside the
   same transaction, but never changes ``updated_at_utc``, ``record_digest``,
   ``pinned_memory_fact_events``, undo eligibility, or ``change_ledger``.
-  Summaries are cleared whenever a replace changes ``fact_text`` and on any
-  undo.
+  Summaries are cleared whenever a replace or undo changes ``fact_text`` (or
+  deletes the fact), and preserved when a tag, metadata, or validity-only edit
+  or undo leaves ``fact_text`` unchanged.
 """
 
 from __future__ import annotations

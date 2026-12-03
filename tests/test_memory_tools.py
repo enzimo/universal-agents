@@ -342,7 +342,15 @@ def test_memory_summarize_saves_with_audit_log_and_leaves_digest_undo_and_ledger
     digest_2 = created_second["fact"]["record_digest"]
     digest_3 = created_third["fact"]["record_digest"]
 
-    # TeamArchitect (even holding fn:memory write) is refused from calling summarize directly (F5).
+    reviewer, review_store, job = _make_summary_reviewer(
+        agent,
+        db_path=tmp_path / "review.db",
+        bank=bank,
+        facts=[created_first["fact"], created_second["fact"], created_third["fact"]],
+    )
+    # TeamArchitect (even holding fn:memory write and sharing the review store where
+    # MemReviewAgent owns the active job) is refused from calling summarize directly (F5, C25).
+    agent._memory_review_store = review_store
     lead_refused = memory(
         action="summarize",
         bank=bank,
@@ -351,14 +359,8 @@ def test_memory_summarize_saves_with_audit_log_and_leaves_digest_undo_and_ledger
         summary_text=summary_text,
     )
     assert lead_refused["status"] == "error"
-    assert json.loads(result_text(lead_refused))["error_code"] == "summarize_reviewer_only"
+    assert json.loads(result_text(lead_refused))["error_code"] == "fact_summary_job_required"
 
-    reviewer, review_store, job = _make_summary_reviewer(
-        agent,
-        db_path=tmp_path / "review.db",
-        bank=bank,
-        facts=[created_first["fact"], created_second["fact"], created_third["fact"]],
-    )
     set_agent_ref(reviewer)
     try:
         with caplog.at_level(logging.INFO):
