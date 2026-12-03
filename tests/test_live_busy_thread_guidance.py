@@ -37,6 +37,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader
 from custom_messages.enums import MessageMetaType, TaskSteeringStatus, TaskSteeringType
 from id_generation import new_id
 from live_nats_client import LiveNatsClient, resolve_live_transport_settings
+from tests.broker_access_support import forget_task_context_keys, use_gateway_key
 from tests.test_live_multi_agent_state_boundaries import _agent, _start_agent, _stop_agents
 
 
@@ -253,30 +254,35 @@ async def _team(
         config.manager.request_timeout_seconds = request_timeout_seconds
     if configure is not None:
         configure(config)
-    with (
-        patch("custom_agents.strands_agent.Agent", return_value=lead_model),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
-    ):
-        lead = _agent(
-            agent_id=manager_id,
-            name="manager",
-            team_id=team_id,
-            named_agent_type="TeamArchitect",
-            db_path=tmp_path / "manager.db",
-            workspace_dir=workspace,
-            is_lead=True,
-        )
-        team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model)
-        agents = [(lead, await _start_agent(lead))]
-        await team.start_gateway()
-        try:
-            yield team
-        finally:
-            for turn in turns:
-                if turn.release is not None:
-                    turn.release.set()
-            await team.stop_gateway()
-            await _stop_agents(agents)
+    try:
+        with (
+            pytest.MonkeyPatch.context() as monkeypatch,
+            patch("custom_agents.strands_agent.Agent", return_value=lead_model),
+            patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        ):
+            use_gateway_key(monkeypatch)
+            lead = _agent(
+                agent_id=manager_id,
+                name="manager",
+                team_id=team_id,
+                named_agent_type="TeamArchitect",
+                db_path=tmp_path / "manager.db",
+                workspace_dir=workspace,
+                is_lead=True,
+            )
+            team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model)
+            agents = [(lead, await _start_agent(lead))]
+            await team.start_gateway()
+            try:
+                yield team
+            finally:
+                for turn in turns:
+                    if turn.release is not None:
+                        turn.release.set()
+                await team.stop_gateway()
+                await _stop_agents(agents)
+    finally:
+        forget_task_context_keys()
 
 
 async def _wait_until(predicate: Callable[[], bool], *, timeout: float = WAIT_SECONDS) -> None:
