@@ -954,9 +954,10 @@ def test_every_catalog_change_kind_resolves_identically_for_holds_and_held_consu
 
 
 def test_read_only_checks_never_consume_one_time_grants(storage) -> None:
-    """A4: holds, may_hand_on_for_task, decide(..., consume=False), decide_call(..., consume=False), and Inbox submit_change consume nothing."""
+    """A4: holds, may_hand_on_for_task, decide(..., consume=False), deferred decide_call(apply_change), and Inbox submit_change consume nothing."""
 
     ua_agent = worker(storage)
+    changes_grant = give_one_use(storage, ua_agent, "apply_change")
     exec_grant = give_one_use(storage, ua_agent, "list_execution_profiles")
     service = access_runtime.runtime_access(ua_agent).service
     assert service is not None
@@ -1005,7 +1006,7 @@ def test_read_only_checks_never_consume_one_time_grants(storage) -> None:
     set_agent_ref(ua_agent)
     try:
         with task_work("task-1"):
-            d_call = access_runtime.decide_call(ua_agent, "list_execution_profiles", {}, consume=False)
+            d_call = access_runtime.decide_call(ua_agent, "apply_change", {"change_id": "chg-readonly-1"})
             assert d_call is not None and d_call.allowed and d_call.consumed_grant_ids == ()
     finally:
         set_agent_ref(None)
@@ -1019,8 +1020,10 @@ def test_read_only_checks_never_consume_one_time_grants(storage) -> None:
     )
     assert not outcome.already_held and outcome.request is not None
 
+    assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 1
     assert AccessRepository(storage).get(exec_grant.grant_id).uses_remaining == 1
     assert AccessRepository(storage).get(member_skill_grant.grant_id).uses_remaining == 1
+    assert uses_taken(storage, changes_grant) == 0
     assert uses_taken(storage, exec_grant) == 0
     assert uses_taken(storage, member_skill_grant) == 0
 

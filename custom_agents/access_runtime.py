@@ -381,14 +381,12 @@ def decide_call(
     agent: Any,
     function: str,
     arguments: Mapping[str, Any] | None,
-    *,
-    consume: bool | None = None,
 ) -> AccessDecisionV1 | None:
     """The decision for one function call, or None when this point does not decide it.
 
-    When ``consume`` is omitted, functions in ``DEFERRED_CONSUME_FUNCTIONS``
-    are checked with ``consume=False`` in the pre-tool hook and decided a
-    second time inside trusted tool code immediately before the effect runs
+    Functions in ``DEFERRED_CONSUME_FUNCTIONS`` are checked with
+    ``consume=False`` in the pre-tool hook and decided a second time inside
+    trusted tool code immediately before the effect runs
     (``decide_held_change`` or ``decide_call_and_claim_change``). That
     intentional second decision record captures the exact moment any one-time
     grant is spent (after approval and digest checks).
@@ -404,14 +402,13 @@ def decide_call(
     if isinstance(identity, AccessDecisionV1):
         return identity
     principal, person, _task_id = identity
-    should_consume = (function not in DEFERRED_CONSUME_FUNCTIONS) if consume is None else consume
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     return access.service.decide(
         agent=principal,
         person=person,
         resolution=resolution,
         task_id=principal.work_id,
-        consume=should_consume,
+        consume=function not in DEFERRED_CONSUME_FUNCTIONS,
         hand_on_for_task=True,
     )
 

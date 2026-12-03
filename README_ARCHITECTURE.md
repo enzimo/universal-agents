@@ -146,7 +146,11 @@ sides of every action: **the agent side and the person the task works for.**
   a `SubjectKind.SCHEDULE` for a recurring worker job—workers never keep lasting
   grants for a person's work). Administrators hold team controls; members hold
   standard everyday tools, sandboxed code execution, MCP servers, and knowledge
-  review. Blocks take effect immediately and always override grants.
+  review. Blocks take effect immediately and always override grants. One-time
+  grants are consumed on both the agent side and the person side in one
+  all-or-nothing store transaction (consuming nothing on a side already covered
+  by an unlimited grant or built-in policy, and never caching folder allows
+  backed by a one-time grant).
 - **Approval-driven changes and durable waits:** Agents request missing access
   through `request_access`. All waiting operations (`request_access`,
   `apply_change`, `request_access_workflow_approvals`, `propose_access_change`,
@@ -160,7 +164,11 @@ sides of every action: **the agent side and the person the task works for.**
   links—go through `propose_access_change`. Platform changes (runtime settings,
   restarts, specialists, team skills, managed services, SSH targets) are staged
   as digest-bound plans and applied once through `apply_change` after approval
-  (with a narrow admin-only exception for switching model choice). Team skill
+  (with narrow held-access paths for admin-only model choice on `fn:model_choice`
+  and team skill management on `fn:team_skills`). Held-access changes consume
+  any one-time grants on both `fn:changes` and the change target together right
+  before applying, and Inbox-approved changes consume any `fn:changes` one-time
+  grant and claim the approval in one store transaction. Team skill
   installations run static SkillSpector checks and optional native semantic
   review before approval.
 - **Tools follow access:** An agent's available tools are synchronized from its
