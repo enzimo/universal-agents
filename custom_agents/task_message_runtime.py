@@ -1771,7 +1771,18 @@ async def _handle_task_request(
             self, task_request, msg_header, normalized_meta, conversation_admitted=not defer_pool_root_turn_admission,
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
-    if not await apply_redispatch_notice(self, task_request.task_id, normalized_meta):
+    defer_takeover = bool(protocol1_custody and awaiting_custody)
+    redispatch_ok = (
+        await apply_redispatch_notice(
+            self,
+            task_request.task_id,
+            normalized_meta,
+            defer_scheduled_takeover=True,
+        )
+        if defer_takeover
+        else await apply_redispatch_notice(self, task_request.task_id, normalized_meta)
+    )
+    if not redispatch_ok:
         return replay_status_box[-1] if replay_status_box else None
     if not protocol1_custody:
         # Legacy delegated work: tell the requester this worker holds the task.

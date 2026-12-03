@@ -125,6 +125,7 @@ class LeaseLossWindDown:
     # treats their cancellation as a handback, not a stop.
     interrupting_task_ids: set[str] = field(default_factory=set)
     exit_on_complete: bool = True
+    last_remaining_ids: frozenset[str] = field(default_factory=frozenset)
     task: Optional[asyncio.Task[Any]] = None
 
 
@@ -155,7 +156,10 @@ def start_lease_loss_wind_down(
 
     existing: Optional[LeaseLossWindDown] = getattr(agent, "_lease_loss_wind_down", None)
     if existing is not None:
-        return existing
+        # Allow a startup worker (exit_on_complete=False) whose earlier wind-down pass finished
+        # to start a fresh pass if any late-admitted task is still held (CON-3 / FA-5).
+        if existing.exit_on_complete or existing.task is None or not existing.task.done():
+            return existing
     launch = getattr(agent, "_worker_launch", None)
     now = datetime.now(timezone.utc)
     limits = _worker_limits(agent)
@@ -279,18 +283,42 @@ async def divert_request_during_wind_down(agent: Any, delivery: Any) -> bool:
 async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
     try:
         await _leave_shared_queue(agent)
-        # Operation arguments are deep-copied by the task lane; bind the owned
-        # manager with partial so the classification reads live state.
-        custody = await agent.task_manager.operations_runtime.run(
-            partial(_classify_custody, agent.task_manager)
-        )
-        state.resumable_task_ids.update(info.task.task_id for info in custody.resumable)
-        for task_info in custody.running:
-            await _finish_or_hand_back_running_task(agent, state, task_info)
-        for task_info in custody.not_started:
-            await _hand_back_unstarted_task(agent, state, task_info)
-        await _hand_back_deferred_requests(agent, state)
-        await _wait_for_resumable_tasks(agent, state)
+        # CON-3 / FA-5: For startup workers (exit_on_complete=False), loop to re-check for any
+        # late-admitted tasks that finished committing after the first custody snapshot.
+        max_passes = 1 if state.exit_on_complete else 5
+        for _pass_idx in range(max_passes):
+            # Operation arguments are deep-copied by the task lane; bind the owned
+            # manager with partial so the classification reads live state.
+            custody = await agent.task_manager.operations_runtime.run(
+                partial(_classify_custody, agent.task_manager)
+            )
+            state.resumable_task_ids.update(info.task.task_id for info in custody.resumable)
+            for task_info in custody.running:
+                await _finish_or_hand_back_running_task(agent, state, task_info)
+            for task_info in custody.not_started:
+                await _hand_back_unstarted_task(agent, state, task_info)
+            await _hand_back_deferred_requests(agent, state)
+            await _wait_for_resumable_tasks(agent, state)
+            if state.exit_on_complete or agent._should_exit.is_set():
+                break
+            recheck = await agent.task_manager.operations_runtime.run(
+                partial(_classify_custody, agent.task_manager)
+            )
+            recheck_ids = [
+                info.task.task_id
+                for group in (recheck.running, recheck.not_started, recheck.resumable)
+                for info in group
+            ]
+            if not recheck_ids:
+                break
+            prev_ids = [
+                info.task.task_id
+                for group in (custody.running, custody.not_started, custody.resumable)
+                for info in group
+            ]
+            if recheck_ids == prev_ids:
+                # No progress on these tasks in this pass (e.g. missing custody token); stop spinning.
+                break
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -319,6 +347,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 for group in (remaining_custody.running, remaining_custody.not_started, remaining_custody.resumable)
                 for info in group
             ]
+            state.last_remaining_ids = frozenset(remaining_ids)
             if remaining_ids:
                 agent._logger.warning(
                     "Startup worker wind-down ended while tasks are still held locally (C50). "
@@ -562,12 +591,27 @@ def _deadline_timed_wait_wind_down_message(cause: WindDownCause, waited_minutes:
 
 
 async def _send_wind_down_error_response(
-    agent: Any, state: LeaseLossWindDown, task_info: TaskInfo, message: str
+    agent: Any,
+    state: LeaseLossWindDown,
+    task_info: TaskInfo,
+    message: str,
+    *,
+    custody_token: int | None = None,
 ) -> None:
+    token = (
+        custody_token
+        if isinstance(custody_token, int) and not isinstance(custody_token, bool) and custody_token >= 1
+        else getattr(task_info, "custody_token", None)
+    )
     try:
-        await agent._send_task_error_response(
-            task_info.task, task_info.header, task_info.meta, message
-        )
+        if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
+            await agent._send_task_error_response(
+                task_info.task, task_info.header, task_info.meta, message, custody_token=token
+            )
+        else:
+            await agent._send_task_error_response(
+                task_info.task, task_info.header, task_info.meta, message
+            )
     except Exception:
         agent._logger.warning(
             "Could not send wind-down failure response to requester. "
@@ -632,7 +676,13 @@ async def _fail_hopeless_timed_waits(
             state.deadline.isoformat(),
         )
         await _stop_subtasks(agent, task_id, outcome.pending_subtasks, reason=outcome.message)
-        await _send_wind_down_error_response(agent, state, outcome.task_info, outcome.message)
+        await _send_wind_down_error_response(
+            agent,
+            state,
+            outcome.task_info,
+            outcome.message,
+            custody_token=getattr(outcome.task_info, "custody_token", None),
+        )
     return handled
 
 
@@ -730,6 +780,7 @@ async def _fail_waiting_task(
             f"when its worker {_WHAT_HAPPENED[state.evidence.cause]}. No reply arrived within "
             f"{waited_minutes} minutes, so the task ended without a result."
         )
+    captured_token = getattr(task_info, "custody_token", None)
     await _stop_pending_subtasks(agent, task_id, reason=message)
     # Failing the task runs the task-ended callbacks, which withdraw any
     # access request it waited on and end its task-bound grants
@@ -763,7 +814,9 @@ async def _fail_waiting_task(
         failed,
     )
     if failed:
-        await _send_wind_down_error_response(agent, state, task_info, message)
+        await _send_wind_down_error_response(
+            agent, state, task_info, message, custody_token=captured_token
+        )
 
 
 async def _stop_pending_subtasks(agent: Any, task_id: str, *, reason: str) -> None:
@@ -895,10 +948,18 @@ def _resolve_handback_target(agent: Any, handed_back: _PendingHandback) -> Optio
             ):
                 return "agent", cleaned
     try:
+        from types import SimpleNamespace
+
+        fallback_info = SimpleNamespace(
+            header=SimpleNamespace(
+                response_routing_key=handed_back.response_routing_key,
+                from_agent_id=handed_back.from_agent_id,
+            )
+        )
         lead_id = _resolve_team_lead_agent_id(
             agent,
             routing_key=_lead_routing_key(agent),
-            fallback_task_id=handed_back.task_id,
+            fallback_task_info=fallback_info,
         )
         if lead_id and lead_id != self_id:
             return "agent", lead_id

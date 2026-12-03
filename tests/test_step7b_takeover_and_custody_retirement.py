@@ -1796,7 +1796,7 @@ def test_c28_retire_runtime_snapshots_closes_custody_and_upkeep_closes_ended_leg
     # 2. Migrated LEGACY_MIGRATION_REQUESTER rows close ONLY on positive terminal evidence.
     with sqlite3.connect(str(storage.sqlite_path)) as conn:
         conn.execute(
-            "CREATE TABLE runtime_task_custody ("
+            "CREATE TABLE IF NOT EXISTS runtime_task_custody ("
             "team_id TEXT NOT NULL, task_id TEXT NOT NULL, holder_agent_id TEXT NOT NULL, "
             "holder_named_agent_type TEXT, claimed_at TEXT NOT NULL, PRIMARY KEY (team_id, task_id))"
         )
@@ -2199,7 +2199,7 @@ def test_c32_probe_g_upkeep_during_legacy_migrated_takeover_keeps_row_claimed_an
         )
         with sqlite3.connect(str(storage_settings.sqlite_path)) as conn:
             conn.execute(
-                "CREATE TABLE runtime_task_custody ("
+                "CREATE TABLE IF NOT EXISTS runtime_task_custody ("
                 "team_id TEXT NOT NULL, task_id TEXT NOT NULL, holder_agent_id TEXT NOT NULL, "
                 "holder_named_agent_type TEXT, claimed_at TEXT NOT NULL, PRIMARY KEY (team_id, task_id))"
             )
@@ -2299,7 +2299,7 @@ def test_c33_probe_g_null_agent_type_backfill_and_non_settling_refusal_never_del
         )
         with sqlite3.connect(str(storage_settings.sqlite_path)) as conn:
             conn.execute(
-                "CREATE TABLE runtime_task_custody ("
+                "CREATE TABLE IF NOT EXISTS runtime_task_custody ("
                 "team_id TEXT NOT NULL, task_id TEXT NOT NULL, holder_agent_id TEXT NOT NULL, "
                 "holder_named_agent_type TEXT, claimed_at TEXT NOT NULL, PRIMARY KEY (team_id, task_id))"
             )
@@ -3920,6 +3920,17 @@ def test_c47_probe_w_leftover_queued_without_waiting_mark_is_prepared_rearmed_an
             outcome_custody_token=1,
             now=clock.now,
         )
+        # Saved WITHOUT awaiting_custody=True BEFORE team_services queued row (simulates legacy/corrupt pre-crash snapshot):
+        worker_1.task_manager.add_task(
+            Task(task_id=queued_no_mark, task_type=MessageMetaType.REQUEST, problem_statement="queued without waiting mark"),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
+            MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher"),
+            owner_person_id="usr_alice",
+            protocol1_custody=True,
+            protocol1_root_task_id=queued_no_mark,
+            protocol1_origin="delegation",
+            awaiting_custody=False,
+        )
         env["custody_repo"].record_task_request_copy(
             NewTaskCustodyRequest(
                 team_id=TEAM,
@@ -3944,17 +3955,6 @@ def test_c47_probe_w_leftover_queued_without_waiting_mark_is_prepared_rearmed_an
                 sender_agent_id="lead_1",
                 sender_session_role="lead",
             )
-        )
-        # Saved WITHOUT awaiting_custody=True!
-        worker_1.task_manager.add_task(
-            Task(task_id=queued_no_mark, task_type=MessageMetaType.REQUEST, problem_statement="queued without waiting mark"),
-            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
-            MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher"),
-            owner_person_id="usr_alice",
-            protocol1_custody=True,
-            protocol1_root_task_id=queued_no_mark,
-            protocol1_origin="delegation",
-            awaiting_custody=False,
         )
 
         order: list[str] = []

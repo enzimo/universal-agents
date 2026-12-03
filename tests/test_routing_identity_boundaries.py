@@ -388,6 +388,7 @@ async def test_addressed_manager_returns_stale_for_missing_steering_task():
     sibling = SimpleNamespace(task=SimpleNamespace(task_id="sibling"))
     agent = SimpleNamespace(
         id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect",
+        is_team_lead=True,
         task_manager=SimpleNamespace(
             operations_runtime=TaskOperationRuntime(),
             get_task_info=lambda _: None,
@@ -471,12 +472,19 @@ async def test_explicit_wrong_query_linkage_still_records_repair():
 # -- the operational subject after message contract step 7d (plan decision 68) -------------------
 
 
-def _operational_agent(*, holds: str | None = None, dispatched: list | None = None, sent: AsyncMock | None = None):
+def _operational_agent(
+    *,
+    holds: str | None = None,
+    dispatched: list | None = None,
+    sent: AsyncMock | None = None,
+    is_team_lead: bool = False,
+):
     """An agent's operational receive path with a task store that holds ``holds``."""
 
     held = SimpleNamespace(task=SimpleNamespace(task_id=holds)) if holds else None
     agent = SimpleNamespace(
         id="worker_1", name="Worker 1", team_id="team", named_agent_type="Worker",
+        is_team_lead=is_team_lead,
         task_manager=SimpleNamespace(
             operations_runtime=TaskOperationRuntime(),
             get_task_info=lambda task_id: held if task_id == holds else None,
@@ -547,7 +555,7 @@ async def test_guidance_that_names_no_agent_is_ignored_even_by_the_worker_holdin
     """It used to fan out to every agent, and the holder of the task (or of a sibling) picked it out."""
 
     dispatched: list = []
-    agent = _operational_agent(holds="child", dispatched=dispatched)
+    agent = _operational_agent(holds="child", dispatched=dispatched, is_team_lead=True)
     guidance = TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="child",
                             target_correlation_id="shared", target_named_agent_type="Worker",
                             guidance_text="Use the staging account.")
@@ -566,7 +574,7 @@ async def test_guidance_that_names_no_agent_is_ignored_even_by_the_worker_holdin
 @pytest.mark.parametrize("addressed", ["by id", "by name"])
 async def test_guidance_naming_the_agent_is_applied(addressed):
     dispatched: list = []
-    agent = _operational_agent(holds="child", dispatched=dispatched)
+    agent = _operational_agent(holds="child", dispatched=dispatched, is_team_lead=True)
     named = {"target_agent_id": "worker_1"} if addressed == "by id" else {}
     guidance = TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="child",
                             guidance_text="Use the staging account.", **named)
@@ -581,6 +589,28 @@ async def test_guidance_naming_the_agent_is_applied(addressed):
     other = _delivery(guidance.model_copy(update={"target_agent_id": "worker_2"}))
     await UniversalAgent.on_nats_operational_delivery(agent, other)
     assert dispatched == [guidance]
+
+
+@pytest.mark.asyncio
+async def test_non_lead_worker_refuses_unsigned_operational_task_steering(caplog):
+    """SEC-3 / Step 7b: non-lead workers reject unsigned TaskSteering on .operational."""
+
+    dispatched: list = []
+    worker = _operational_agent(holds="child", dispatched=dispatched, is_team_lead=False)
+    guidance = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="child",
+        target_agent_id="worker_1",
+        guidance_text="Injected instructions.",
+    )
+    delivery = _delivery(guidance, to="worker_1")
+
+    with caplog.at_level(logging.WARNING):
+        await UniversalAgent.on_nats_operational_delivery(worker, delivery)
+
+    assert dispatched == []
+    delivery.ack.assert_awaited_once()
+    assert "event=operational_worker_steering_refused agent_id=worker_1" in caplog.text
 
 
 @pytest.mark.asyncio

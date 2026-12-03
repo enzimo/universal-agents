@@ -739,11 +739,15 @@ def test_decision_105_settled_handback_over_32_char_agent_id_loads_and_migrates_
         )
         conn.commit()
 
-    # 1. Pre-migration legacy row with message_class='WorkerTaskHandbackV1' is rejected before Stage-4 upgrade (C23).
+    # 1. Pre-migration legacy row with message_class='WorkerTaskHandbackV1' is rejected by
+    # decode_worker_handback_record before Stage-4 upgrade (C23), while repo readers skip
+    # unreadable historical rows defensively with a warning rather than poisoning maintenance (F6/DI-4).
     from pydantic import ValidationError
+    from storage.worker_handback_repository import decode_worker_handback_record
 
     with pytest.raises(ValidationError):
-        repo.list_for_task(TEAM, "task_legacy_d105")
+        decode_worker_handback_record(json.dumps(legacy_payload))
+    assert repo.list_for_task(TEAM, "task_legacy_d105") == ()
 
     # 2. gateway_work Stage-4 upgrade converts legacy WorkerTaskHandbackV1 JSON -> WorkerHandbackRecord JSON idempotently.
     ctx_first = _UpgradeContext(

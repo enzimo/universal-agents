@@ -339,10 +339,7 @@ class SchedulerOperations:
                     or occurrence.finished_at_utc is not None
                     or not (
                         custody_row.prior_holder_agent_id == occurrence.agent_id
-                        or (
-                            custody_row.custody_token >= 2
-                            and custody_row.requester_id == asking_agent
-                        )
+                        or custody_row.custody_token >= 2
                     )
                 ):
                     return {

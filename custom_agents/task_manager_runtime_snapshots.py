@@ -625,21 +625,6 @@ class RuntimeSnapshotCoordinator:
         adopted_executed_ids = sorted(
             tid for tid in adopted_ids if tid not in adopted_workflow.task_state.subtask_to_parent_map
         )
-        # Build merged snapshot JSON on a shallow clone first so live self.state stays untouched if DB commit fails.
-        preview_state = shallow_clone_workflow_state(self.state)
-        merge_adopted_workflow_state(
-            preview_state,
-            adopted_workflow,
-            plans_enabled=plans_enabled,
-            objectives_enabled=objectives_enabled,
-        )
-        merged_json = json.dumps(
-            capture_runtime_snapshot(
-                preview_state,
-                plans_enabled=plans_enabled,
-                objectives_enabled=objectives_enabled,
-            ).model_dump(mode="json")
-        )
         removed_from_source = (
             (set(adopted_ids) | set(adopt_tree)) if retire_excluded_from_source else set(adopted_ids)
         )
@@ -661,26 +646,47 @@ class RuntimeSnapshotCoordinator:
             if remaining_snap is not None
             else None
         )
-        replacement_row = TaskRuntimeSnapshotRow(
-            owner_agent_id=self.identity.owner_agent_id,
-            owner_agent_name=self.identity.owner_agent_name,
-            team_id=self.identity.team_id,
-            owner_named_agent_type=self.identity.owner_named_agent_type,
-            runtime_state_json=merged_json,
-            updated_at=None,
-        )
-        try:
-            self.runtime_state_store.commit_incremental_task_adoption(
-                source=source_row,
-                remaining_source=remaining_row,
-                replacement=replacement_row,
-                adopted_task_ids=adopted_ids,
-                expect_replacement_existing=self._holds_custody,
+        # Build merged snapshot JSON on a shallow clone first so live self.state stays untouched if DB commit fails.
+        # If one of replacement's own pre-existing tasks moved away concurrently, release only the lost
+        # task(s) and retry once so approved adoption commits without resurrecting moved tasks.
+        for _attempt in range(2):
+            preview_state = shallow_clone_workflow_state(self.state)
+            merge_adopted_workflow_state(
+                preview_state,
+                adopted_workflow,
+                plans_enabled=plans_enabled,
+                objectives_enabled=objectives_enabled,
             )
-        except RuntimeCustodyLost as lost:
-            if lost.store is CustodyStore.TASK_RUNTIME:
-                self._release_lost_custody(lost)
-            raise
+            merged_json = json.dumps(
+                capture_runtime_snapshot(
+                    preview_state,
+                    plans_enabled=plans_enabled,
+                    objectives_enabled=objectives_enabled,
+                ).model_dump(mode="json")
+            )
+            replacement_row = TaskRuntimeSnapshotRow(
+                owner_agent_id=self.identity.owner_agent_id,
+                owner_agent_name=self.identity.owner_agent_name,
+                team_id=self.identity.team_id,
+                owner_named_agent_type=self.identity.owner_named_agent_type,
+                runtime_state_json=merged_json,
+                updated_at=None,
+            )
+            try:
+                self.runtime_state_store.commit_incremental_task_adoption(
+                    source=source_row,
+                    remaining_source=remaining_row,
+                    replacement=replacement_row,
+                    adopted_task_ids=adopted_ids,
+                    expect_replacement_existing=self._holds_custody,
+                )
+                break
+            except RuntimeCustodyLost as lost:
+                if lost.store is CustodyStore.TASK_RUNTIME:
+                    self._release_lost_custody(lost)
+                    if _attempt == 0:
+                        continue
+                raise
 
         merge_adopted_workflow_state(
             self.state,

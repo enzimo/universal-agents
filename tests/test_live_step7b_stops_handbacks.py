@@ -48,7 +48,6 @@ from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
-    apply_protocol1_task_steer,
 )
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_work import (
@@ -73,7 +72,7 @@ from custom_messages.wire.queues import (
     pool_stream_name,
 )
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.blobs import BlobOwner, get_blob, put_blob
+from custom_transport.protocol1.blobs import BlobOwner, put_blob
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
@@ -380,6 +379,45 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             ack_wait_seconds=15.0,
             on_confirmed=lambda tid: worker_confirmed.append(tid),
         )
+        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+
+        register_protocol1_stop_executor_hook()
+        worker_control = Protocol1ControlCoordinator(
+            agent_id=WORKER1_AGENT_ID,
+            task_lock_registry=worker_coord.task_lock_registry,
+        )
+        from unittest.mock import AsyncMock
+
+        worker_agent_stub = SimpleNamespace(
+            id=WORKER1_AGENT_ID,
+            name="Researcher-2",
+            team_id=TEAM,
+            named_agent_type=POOL_TYPE,
+            is_team_lead=False,
+            task_manager=worker_tm,
+            _logger=logging.getLogger("test.live.7b.worker.stop"),
+            _protocol1_control_coordinator=worker_control,
+            _protocol1_custody_coordinator=worker_coord,
+            _team_custody_repository=custody_repo,
+            _protocol1_work_bridge=None,
+            team_comms=None,
+            deferred_inbox=None,
+            _active_turn_registry=None,
+            _refresh_self_agent_state=AsyncMock(),
+            _notify_context_after_turn=AsyncMock(),
+            _finalize_conversation_turn=AsyncMock(),
+            named_agent_type_queue_map={},
+            _agent_id_by_name={},
+            _stop_reasons_by_task_id={},
+            _pending_proactive_task_steering={},
+            _conversation_store=None,
+            _conversation_compactor=None,
+            _conversation_summary_generator=None,
+            _conversation_artifact_offloader=None,
+            _running_turns={},
+            _active_tasks=set(),
+            _owned_tasks=set(),
+        )
         lead_replay = Protocol1ReplayLedger(
             StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lr.db"))),
             receiver_scope=f"lead:{TEAM}",
@@ -397,10 +435,17 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
                 inbox_open["ready"] = False
             return st
 
-        async def _worker_on_stop(decoded: DecodedTaskStop, _v: Any, adm: ReplayAdmission) -> ReplayStatus:
+        async def _worker_on_stop(decoded: DecodedTaskStop, verified: Any, adm: ReplayAdmission) -> ReplayStatus:
+            # EV-4: Route through the real Protocol1ControlCoordinator.handle_task_stop path!
+            outcome = await worker_control.handle_task_stop(
+                decoded,
+                verified,
+                agent=worker_agent_stub,
+                team_custody_repo=custody_repo,
+                team_id=TEAM,
+            )
+            assert outcome in {"stopped", "already_stopped"}
             worker_stops.append(decoded)
-            worker_tm.update_main_task_state(decoded.task_id, ProgressState.CANCELLED, format_timestamp(utc_now()))
-            worker_coord.record_task_closed(decoded.task_id)
             active_turn_cancelled.set()
             return worker_replay.record_standalone(adm)
 
@@ -435,6 +480,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             custody_coordinator=worker_coord,
             person_resolver=_resolve_person,
         )
+        worker_agent_stub._protocol1_work_bridge = worker_bridge
         await _run_in_stack(
             stack,
             lambda stop: lead_bridge.run(
@@ -507,7 +553,9 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
         assert worker_stops[0].sender_agent_id == LEAD_AGENT_ID
         # Verify the 20 queued tasks were NEVER pulled before task.stop acted!
         assert worker_tm.get_task_info("task_queued_backlog_00") is None
-        assert worker_tm.get_task_info(active_task_id).state == ProgressState.CANCELLED
+        info_after_stop = worker_tm.get_task_info(active_task_id)
+        assert info_after_stop is None or info_after_stop.state == ProgressState.CANCELLED
+        assert worker_tm.is_execution_cancelled(active_task_id)
 
         await _wait_until(
             lambda: bool(getattr(custody_repo.get(TEAM, active_task_id), "stop_requested", False)),
@@ -802,7 +850,6 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
         worker_tm = _make_task_manager(tmp_path, "worker_steer_tm", WORKER1_AGENT_ID, POOL_TYPE)
         worker_confirmed: list[str] = []
         applied_steers: list[DecodedTaskSteer] = []
-        verified_blob_bytes: list[bytes] = []
 
         worker_coord = Protocol1CustodyCoordinator(
             agent_id=WORKER1_AGENT_ID,
@@ -859,24 +906,16 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             _, st = _admit_into_tm(worker_tm, decoded, worker_replay, adm)
             return st
 
-        async def _worker_on_steer(decoded: DecodedTaskSteer, _v: Any, adm: ReplayAdmission) -> ReplayStatus:
-            info = worker_tm.get_task_info(decoded.task_id)
-            assert info is not None
-            for att in decoded.attachments:
-                blob_ref = att.get("blob") or {}
-                raw = await get_blob(
-                    worker_conn.nc.jetstream(),
-                    TEAM,
-                    str(blob_ref["sha256"]),
-                    expected_size=int(blob_ref["size"]),
-                )
-                verified_blob_bytes.append(raw)
-            outcome = await apply_protocol1_task_steer(
-                worker_agent_stub,
-                task_info=info,
-                decoded=decoded,
+        async def _worker_on_steer(decoded: DecodedTaskSteer, verified: Any, adm: ReplayAdmission) -> ReplayStatus:
+            # EV-4: Route through the real Protocol1ControlCoordinator.handle_task_steer path
+            # (which verifies sender + holder, fetches blobs via ClientBlobStore, and applies steering)!
+            outcome = await worker_control.handle_task_steer(
+                decoded,
+                verified,
+                agent=worker_agent_stub,
+                team_custody_repo=custody_repo,
+                team_id=TEAM,
                 blob_store=worker_blob_store,
-                logger=worker_agent_stub._logger,
             )
             worker_agent_stub._steer_outcomes.append(outcome)
             applied_steers.append(decoded)
@@ -1011,12 +1050,29 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
         assert applied_steers[1].replied_message is not None
         assert applied_steers[1].replied_message.author == "requester"
         assert applied_steers[1].replied_message.text == "Please double-check Q4."
-        assert verified_blob_bytes == [payload_bytes]
         info_after_guidance = worker_tm.get_task_info(sub_task_id)
         assert info_after_guidance is not None
         assert any(
             "Q4 cloud margins" in (e.summary or "") or "Q4 cloud margins" in str(e.details or "")
             for e in (info_after_guidance.task.execution_history or [])
+        )
+        # EV-4: Prove ClientBlobStore fetched and verified the blob through apply_protocol1_task_steer!
+        assert any(
+            (e.details or {}).get("event") == "task_files_accepted"
+            for e in (info_after_guidance.task.execution_history or [])
+        )
+        history_len_before_dup = len(info_after_guidance.task.execution_history or [])
+
+        # EV-4: Sending a duplicate task.steer with the same steer_id (deduped at outbox/NATS
+        # or worker duplicate_guidance) followed by release must NOT create a duplicate history entry!
+        await lead_bridge.send_task_steer(
+            holder_agent_id=WORKER1_AGENT_ID,
+            task_id=sub_task_id,
+            steer_id="steer_guidance_1",
+            action_type="guidance",
+            guidance_source="person_as_is",
+            guidance_text="Focus specifically on Q4 cloud margins.",
+            person_steering_id="psteer_1",
         )
 
         # 3. Release frame -> records release event in task history!
@@ -1026,11 +1082,21 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             steer_id="steer_release_1",
             action_type="release",
         )
-        await _wait_until(lambda: len(applied_steers) >= 3, message="release steer delivered")
-        assert applied_steers[2].action_type == "release"
-        assert worker_agent_stub._steer_outcomes[2] == "release_recorded"
+        await _wait_until(
+            lambda: any(s.action_type == "release" for s in applied_steers),
+            message="release steer delivered",
+        )
+        assert applied_steers[-1].action_type == "release"
+        assert worker_agent_stub._steer_outcomes[-1] == "release_recorded"
         info_after_release = worker_tm.get_task_info(sub_task_id)
         assert info_after_release is not None
+        guidance_entries = [
+            e
+            for e in (info_after_release.task.execution_history or [])
+            if "Q4 cloud margins" in (e.summary or "") or "Q4 cloud margins" in str(e.details or "")
+        ]
+        assert len(guidance_entries) == 1
+        assert len(info_after_release.task.execution_history or []) == history_len_before_dup + 1
         assert any(
             (e.details or {}).get("event") == STEERING_RELEASE_APPLIED_EVENT
             and (e.details or {}).get("steer_id") == "steer_release_1"

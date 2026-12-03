@@ -96,7 +96,10 @@ from custom_agents.protocol1_control_work import (
     decode_task_stop,
     send_compensating_cancelled_result,
 )
-from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+from custom_agents.protocol1_custody_runtime import (
+    PerTaskLockRegistry,
+    Protocol1CustodyCoordinator,
+)
 from custom_agents.protocol1_delegation import (
     DecodedAgentTaskQuestion,
     DecodedCustodyConfirmed,
@@ -1873,7 +1876,7 @@ class AgentProtocol1WorkBridge:
                         person_resolver=self._person_resolver,
                     )
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "custody.moved":
             decoded_moved = decode_custody_moved(delivery.verified)
             if self._on_custody_moved is not None:
@@ -1884,7 +1887,7 @@ class AgentProtocol1WorkBridge:
             if self._custody_coordinator is not None:
                 coordinator = self._custody_coordinator
                 await self._invoke_on_agent_loop(lambda: coordinator.handle_custody_moved(decoded_moved))
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.claimed":
             decoded_claimed = decode_task_claimed(delivery.verified)
             if self._on_task_claimed is not None:
@@ -1892,7 +1895,7 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: claimed_handler(decoded_claimed, delivery.verified, delivery.admission)
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.handback":
             decoded_handback = decode_task_handback(delivery.verified)
             if self._on_task_handback is not None:
@@ -1900,7 +1903,7 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: handback_handler(decoded_handback, delivery.verified, delivery.admission)
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.report":
             decoded_report = decode_task_report(
                 delivery.verified,
@@ -1919,7 +1922,7 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: progress_handler(decoded_progress, delivery.verified, delivery.admission)
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.account":
             decoded_account = decode_task_account(delivery.verified)
             if self._on_task_account is not None:
@@ -1927,7 +1930,7 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: account_handler(decoded_account, delivery.verified, delivery.admission)
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.stop":
             decoded_stop = decode_task_stop(delivery.verified)
             if self._on_task_stop is not None:
@@ -1935,7 +1938,7 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: stop_handler(decoded_stop, delivery.verified, delivery.admission)
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.steer":
             decoded_steer = decode_task_steer(delivery.verified)
             if self._on_task_steer is not None:
@@ -1943,7 +1946,7 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: steer_handler(decoded_steer, delivery.verified, delivery.admission)
                 )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "delivery.refused":
             body = delivery.verified.raw.get("body")
             self._logger.warning(
@@ -1957,7 +1960,7 @@ class AgentProtocol1WorkBridge:
                 body.get("reason") if isinstance(body, Mapping) else "-",
                 body.get("task_id") if isinstance(body, Mapping) else "-",
             )
-            return self._replay_ledger.record_standalone(delivery.admission)
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         self._logger.warning(
             "Agent control receiver refused unsupported protocol 1 kind on this step. "
             "event=agent_control_unsupported_kind agent_id=%s kind=%s message_id=%s",
@@ -2063,7 +2066,11 @@ class AgentProtocol1WorkBridge:
                         fresh_admission=True,
                     )
                 )
-            if custody_outcome == "awaiting":
+            still_stopped = bool(
+                self._control_coordinator is not None
+                and self._control_coordinator.is_task_stopped(decoded.task_id)
+            )
+            if custody_outcome == "awaiting" and not still_stopped:
                 await self.send_task_claimed(
                     task_id=decoded.task_id,
                     reply_target=decoded.reply_target,
@@ -4188,6 +4195,7 @@ _ADOPT_APPROVED_TAKEOVER_HANDLER: Optional[Callable[..., Awaitable[str]]] = None
 _TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None
 _ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
 _ADOPTED_TASK_DRAINING_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None
+_CONFIRMED_REDISPATCH_TAKEOVER_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
 _MISSING_RUNTIME_LOOP = object()
 
 
@@ -4228,6 +4236,15 @@ def register_protocol1_task_handback_handler(
 
     global _PROTOCOL1_TASK_HANDBACK_HANDLER
     _PROTOCOL1_TASK_HANDBACK_HANDLER = handler
+
+
+def register_confirmed_redispatch_takeover_handler(
+    handler: Optional[Callable[[Any, str], Awaitable[bool]]],
+) -> None:
+    """Register the higher-layer handler that moves a rerun's ``schedule_occurrences`` receipt after ``custody.confirmed`` (FA-6)."""
+
+    global _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER
+    _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER = handler
 
 
 def register_pool_ready_checker(checker: Optional[PoolReadyChecker]) -> None:
@@ -5087,16 +5104,27 @@ def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
 
 def _task_custody_version_for(agent: Any, task_id: str) -> int:
     task_manager = getattr(agent, "task_manager", None)
-    if task_manager is None:
-        return 1
-    try:
-        info = task_manager.get_task_info(task_id)
-        if info is not None:
-            token = getattr(info, "custody_token", None)
-            if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
-                return token
-    except Exception:  # noqa: BLE001 - default to minimum valid protocol 1 custody_token=1
-        pass
+    if task_manager is not None:
+        try:
+            info = task_manager.get_task_info(task_id)
+            if info is not None:
+                token = getattr(info, "custody_token", None)
+                if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
+                    return token
+        except Exception:  # noqa: BLE001 - fall through to coordinator token cache
+            pass
+    custody_coord = getattr(agent, "_protocol1_custody_coordinator", None)
+    if custody_coord is None:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        custody_coord = getattr(bridge, "custody_coordinator", None)
+    last_token_fn = getattr(custody_coord, "last_custody_token", None)
+    if callable(last_token_fn):
+        try:
+            cached = last_token_fn(task_id)
+            if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 1:
+                return cached
+        except Exception:  # noqa: BLE001
+            pass
     return 1
 
 
@@ -5298,6 +5326,7 @@ def _resolve_team_lead_agent_id(
     *,
     routing_key: Optional[str],
     fallback_task_id: Optional[str] = None,
+    fallback_task_info: Any = None,
 ) -> str:
     """Resolve the concrete live TeamLead ``agent_id`` for worker-to-lead protocol 1 frames."""
 
@@ -5337,23 +5366,24 @@ def _resolve_team_lead_agent_id(
     except Exception:  # noqa: BLE001 - fall through to task header lookup
         pass
 
-    if fallback_task_id:
+    info = fallback_task_info
+    if info is None and fallback_task_id:
         task_manager = getattr(agent, "task_manager", None)
         if task_manager is not None:
             info = task_manager.get_task_info(fallback_task_id)
-            if info is not None:
-                for candidate in (
-                    getattr(info.header, "response_routing_key", None),
-                    getattr(info.header, "from_agent_id", None),
-                ):
-                    cleaned = str(candidate or "").strip()
-                    if (
-                        cleaned
-                        and cleaned != str(getattr(agent, "id", "") or "")
-                        and cleaned not in lead_type_queues
-                        and _is_pool_queue_route(agent, cleaned) is None
-                    ):
-                        return cleaned
+    if info is not None:
+        for candidate in (
+            getattr(getattr(info, "header", None), "response_routing_key", None),
+            getattr(getattr(info, "header", None), "from_agent_id", None),
+        ):
+            cleaned = str(candidate or "").strip()
+            if (
+                cleaned
+                and cleaned != str(getattr(agent, "id", "") or "")
+                and cleaned not in lead_type_queues
+                and _is_pool_queue_route(agent, cleaned) is None
+            ):
+                return cleaned
 
     raise RuntimeError(
         f"Cannot resolve a live team lead agent_id for protocol 1 routing (routing_key={routing_key!r})."
@@ -6146,6 +6176,12 @@ def build_agent_protocol1_work_bridge(
             deferred_pool_root_tasks.discard(tid)
             if not ok:
                 return False
+        # FA-6: Apply deferred schedule_occurrences takeover only once custody is confirmed so
+        # claim-race losers never mutate schedule_occurrences.agent_id before custody.confirmed.
+        takeover_handler = _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER
+        if takeover_handler is not None:
+            if not await takeover_handler(agent, tid):
+                return False
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
@@ -6191,6 +6227,13 @@ def build_agent_protocol1_work_bridge(
         return "handed_back"
 
     ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
+    shared_task_locks = PerTaskLockRegistry()
+    control_coordinator = Protocol1ControlCoordinator(
+        agent_id=agent_id,
+        task_lock_registry=shared_task_locks,
+        clock=clock,
+        logger=agent_logger,
+    )
     custody_coordinator = Protocol1CustodyCoordinator(
         agent_id=agent_id,
         task_manager=agent.task_manager,
@@ -6201,15 +6244,12 @@ def build_agent_protocol1_work_bridge(
         on_dropped=_on_custody_dropped,
         on_confirmed_released=_on_confirmed_custody_released,
         is_draining=lambda: is_contract_draining(agent),
+        is_task_stopped=control_coordinator.is_task_stopped,
+        task_lock_registry=shared_task_locks,
         on_takeover_settled=_on_takeover_settled_cb,
         on_adopted_task_gone=_on_adopted_task_gone_cb,
         on_adopted_task_draining=_on_adopted_task_draining_cb,
         ack_wait_seconds=ack_wait,
-        clock=clock,
-        logger=agent_logger,
-    )
-    control_coordinator = Protocol1ControlCoordinator(
-        agent_id=agent_id,
         clock=clock,
         logger=agent_logger,
     )
@@ -6238,96 +6278,110 @@ def build_agent_protocol1_work_bridge(
             if replay_admission.receiver_scope == replay_ledger.receiver_scope
             else Protocol1ReplayLedger(storage_settings, receiver_scope=replay_admission.receiver_scope)
         )
-        early_stop = control_coordinator.consume_early_stop(task_request.task_id)
-        if early_stop is not None or control_coordinator.is_task_stopped(task_request.task_id):
-            sent = control_coordinator.has_sent_stop_response(task_request.task_id)
-            if not sent:
-                row = await asyncio.to_thread(team_custody_repo.get, team_id, task_request.task_id)
-                sent = await send_compensating_cancelled_result(
-                    agent,
-                    row=row,
-                    task_id=task_request.task_id,
-                    reason=(early_stop.reason if early_stop is not None and early_stop.reason else "Task stopped by requester."),
-                    agent_id=agent_id,
-                    logger=agent_logger,
-                )
-            control_coordinator.record_task_stopped(task_request.task_id, response_sent=sent)
-            agent_logger.info(
-                "Dropped protocol 1 task.request because an early task.stop already arrived for it. "
-                "event=protocol1_task_request_dropped_by_early_stop agent_id=%s task_id=%s stop_id=%s",
-                agent_id,
-                task_request.task_id,
-                early_stop.stop_id if early_stop is not None else "-",
-            )
-            return await asyncio.to_thread(admit_ledger.record_standalone, replay_admission)
-        # Only pass Step 7a kwargs when _handle_task_request supports them (lightweight test fakes may not).
-        handle_req = agent._handle_task_request
-        req_kwargs: dict[str, Any] = {
-            "task_request": task_request,
-            "msg_header": envelope.msg_header,
-            "msg_meta": msg_meta,
-            "message_handled_at": utc_now().isoformat(),
-            "source_queue_name": source_queue,
-            "message_stored_at": decoded.stored_at,
-            "replay_admission": replay_admission,
-            "replay_ledger": admit_ledger,
-        }
-        try:
-            sig = inspect.signature(handle_req)
-            param_names = frozenset(sig.parameters.keys())
-            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        except (TypeError, ValueError):
-            param_names = frozenset()
-            accepts_var_kw = True
-        if accepts_var_kw or "protocol1_custody" in param_names:
-            req_kwargs.update(
-                {
-                    "protocol1_custody": True,
-                    "awaiting_custody": emit_claim_on_admit,
-                    "protocol1_root_task_id": decoded.root_task_id,
-                    "protocol1_origin": decoded.origin,
-                    "from_pool": decoded.from_pool,
-                }
-            )
-        status = await handle_req(**req_kwargs)
-        refresh = getattr(agent, "_refresh_self_agent_state", None)
-        if callable(refresh):
-            should_exit = getattr(agent, "_should_exit", None)
-            await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
-        if not isinstance(status, ReplayStatus):
-            raise TypeError(
-                "Protocol 1 task.request admission did not return a ReplayStatus "
-                f"(task_id={task_request.task_id!r}, message_id={replay_admission.message_id!r}, "
-                f"got={status!r})"
-            )
-        if status is ReplayStatus.NEW:
-            gw_ctx = getattr(msg_meta, "gateway_context", None)
-            if (
-                emit_claim_on_admit
-                and decoded.from_pool
-                and task_request.parent_task_id is None
-                and decoded.origin != "system_work"
-                and getattr(gw_ctx, "task_context", None) is None
+        # CON-2 / CON-4: Serialize request admission with task.stop, task.steer, and custody
+        # registration on the ONE shared per-task lock so early steers/stops cannot race admission.
+        async with shared_task_locks.lock(task_request.task_id):
+            # CON-3 / FA-5: Refuse admitting new tasks on a draining or winding-down non-lead worker
+            # so in-flight PullRunner deliveries NAK back to JetStream instead of hanging drain.
+            if not getattr(agent, "is_team_lead", False) and (
+                is_contract_draining(agent) or getattr(agent, "_lease_loss_wind_down", None) is not None
             ):
-                deferred_pool_root_tasks.add(task_request.task_id)
-            early_steers = control_coordinator.consume_early_steers(task_request.task_id)
-            if early_steers:
-                admitted_info = await _run_task_manager_op(
-                    agent.task_manager, agent.task_manager.get_task_info, task_request.task_id
+                from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                raise DeferDelivery(
+                    delay_seconds=1.0,
+                    reason="agent_draining_or_winding_down",
                 )
-                if admitted_info is not None:
-                    for buffered_steer in early_steers:
-                        with contextlib.suppress(DeliveryRefused):
-                            await apply_protocol1_task_steer(
-                                agent,
-                                task_info=admitted_info,
-                                decoded=buffered_steer,
-                                blob_store=resolved_blob_store,
-                                logger=agent_logger,
-                            )
-            if not emit_claim_on_admit:
-                on_admitted()
-        return status
+            early_stop = control_coordinator.consume_early_stop(task_request.task_id)
+            if early_stop is not None or control_coordinator.is_task_stopped(task_request.task_id):
+                sent = control_coordinator.has_sent_stop_response(task_request.task_id)
+                if not sent:
+                    row = await asyncio.to_thread(team_custody_repo.get, team_id, task_request.task_id)
+                    sent = await send_compensating_cancelled_result(
+                        agent,
+                        row=row,
+                        task_id=task_request.task_id,
+                        reason=(early_stop.reason if early_stop is not None and early_stop.reason else "Task stopped by requester."),
+                        agent_id=agent_id,
+                        logger=agent_logger,
+                    )
+                control_coordinator.record_task_stopped(task_request.task_id, response_sent=sent)
+                agent_logger.info(
+                    "Dropped protocol 1 task.request because an early task.stop already arrived for it. "
+                    "event=protocol1_task_request_dropped_by_early_stop agent_id=%s task_id=%s stop_id=%s",
+                    agent_id,
+                    task_request.task_id,
+                    early_stop.stop_id if early_stop is not None else "-",
+                )
+                return await asyncio.to_thread(admit_ledger.record_standalone, replay_admission)
+            # Only pass Step 7a kwargs when _handle_task_request supports them (lightweight test fakes may not).
+            handle_req = agent._handle_task_request
+            req_kwargs: dict[str, Any] = {
+                "task_request": task_request,
+                "msg_header": envelope.msg_header,
+                "msg_meta": msg_meta,
+                "message_handled_at": utc_now().isoformat(),
+                "source_queue_name": source_queue,
+                "message_stored_at": decoded.stored_at,
+                "replay_admission": replay_admission,
+                "replay_ledger": admit_ledger,
+            }
+            try:
+                sig = inspect.signature(handle_req)
+                param_names = frozenset(sig.parameters.keys())
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            except (TypeError, ValueError):
+                param_names = frozenset()
+                accepts_var_kw = True
+            if accepts_var_kw or "protocol1_custody" in param_names:
+                req_kwargs.update(
+                    {
+                        "protocol1_custody": True,
+                        "awaiting_custody": emit_claim_on_admit,
+                        "protocol1_root_task_id": decoded.root_task_id,
+                        "protocol1_origin": decoded.origin,
+                        "from_pool": decoded.from_pool,
+                    }
+                )
+            status = await handle_req(**req_kwargs)
+            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            if callable(refresh):
+                should_exit = getattr(agent, "_should_exit", None)
+                await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
+            if not isinstance(status, ReplayStatus):
+                raise TypeError(
+                    "Protocol 1 task.request admission did not return a ReplayStatus "
+                    f"(task_id={task_request.task_id!r}, message_id={replay_admission.message_id!r}, "
+                    f"got={status!r})"
+                )
+            if status is ReplayStatus.NEW:
+                gw_ctx = getattr(msg_meta, "gateway_context", None)
+                if (
+                    emit_claim_on_admit
+                    and decoded.from_pool
+                    and task_request.parent_task_id is None
+                    and decoded.origin != "system_work"
+                    and getattr(gw_ctx, "task_context", None) is None
+                ):
+                    deferred_pool_root_tasks.add(task_request.task_id)
+                early_steers = control_coordinator.consume_early_steers(task_request.task_id)
+                if early_steers:
+                    admitted_info = await _run_task_manager_op(
+                        agent.task_manager, agent.task_manager.get_task_info, task_request.task_id
+                    )
+                    if admitted_info is not None:
+                        for buffered_steer in early_steers:
+                            with contextlib.suppress(DeliveryRefused):
+                                await apply_protocol1_task_steer(
+                                    agent,
+                                    task_info=admitted_info,
+                                    decoded=buffered_steer,
+                                    blob_store=resolved_blob_store,
+                                    logger=agent_logger,
+                                )
+                if not emit_claim_on_admit:
+                    on_admitted()
+            return status
 
     def _open_blocking_escalation_subtask(task_id: str, question_id: str) -> Any:
         sub_info = agent.task_manager.get_task_info(question_id)
@@ -6720,6 +6774,26 @@ def build_agent_protocol1_work_bridge(
         )
 
         _ = verified
+        # GEN-2: Defer handbacks whose task/parent/root is pending pre-adoption custody takeover
+        # BEFORE verify_requester_task_handback_details mutates delegated_repo or closes custody.
+        related_ids = [decoded.task_id]
+        row_hint, del_hint = await asyncio.to_thread(
+            lambda: (
+                team_custody_repo.get(team_id, decoded.task_id),
+                delegated_repo.get(team_id, decoded.task_id) if delegated_repo is not None else None,
+            )
+        )
+        for candidate in (
+            getattr(row_hint, "parent_task_id", None),
+            getattr(row_hint, "root_task_id", None),
+            getattr(del_hint, "parent_task_id", None),
+        ):
+            if isinstance(candidate, str) and candidate and candidate not in related_ids:
+                related_ids.append(candidate)
+        if any(custody_coordinator.has_pending_pre_adoption_takeover(cid) for cid in related_ids):
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+            raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # C16(3): check local stop state before redispatching and drop handbacks for stopped tasks.
         local_cancelled = await _run_task_manager_op(
             agent.task_manager, agent.task_manager.is_execution_cancelled, decoded.task_id

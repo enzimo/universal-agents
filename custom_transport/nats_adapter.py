@@ -125,6 +125,13 @@ _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "ToolSetupResultV1",
 })
 _GATEWAY_REPLY_STEERING_TYPES = frozenset({"status", "interrupt_request"})
+# Step 8 operational fanout carries only gateway task progress, parent-task status probes,
+# and gateway->lead thread steering (with their replies).
+_OPERATIONAL_ALLOWED_MESSAGE_CLASSES = frozenset({
+    "TaskProgressStatus",
+    "TaskStatus",
+    "TaskSteering",
+})
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
 # Longest text taken from an unreadable message into a log line.
@@ -1301,16 +1308,30 @@ class NatsTransportAdapter:
             subject = self.mapper.operational_subject()
         else:
             subject = self.mapper.route_subject(routing_key, envelope=envelope)
-        if not opts.operational:
-            self._refuse_moved_legacy_publish(subject, envelope)
+        self._refuse_moved_legacy_publish(
+            subject, envelope, operational=bool(opts.operational)
+        )
         return await self.publish_subject(
             subject=subject, envelope=envelope, options=opts
         )
 
     @staticmethod
-    def _refuse_moved_legacy_publish(subject: str, envelope: MessageEnvelope) -> None:
+    def _refuse_moved_legacy_publish(
+        subject: str,
+        envelope: MessageEnvelope,
+        *,
+        operational: bool = False,
+    ) -> None:
         msg_class = getattr(envelope.msg_content, "message_class", None)
         if not msg_class:
+            return
+        is_operational = operational or str(subject or "").endswith(".operational")
+        if is_operational:
+            if msg_class not in _OPERATIONAL_ALLOWED_MESSAGE_CLASSES:
+                raise RuntimeError(
+                    f"{type(envelope.msg_content).__name__} cannot be published to the "
+                    f"legacy operational subject {subject!r}."
+                )
             return
         if msg_class in _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES:
             raise RuntimeError(
@@ -1338,6 +1359,9 @@ class NatsTransportAdapter:
         options: Optional[TransportPublishOptions] = None,
     ) -> Any:
         opts = options or TransportPublishOptions()
+        self._refuse_moved_legacy_publish(
+            subject, envelope, operational=bool(opts.operational)
+        )
         body = encode_envelope(envelope)
         headers = self._headers_for(envelope, opts)
         # What the agent recorded before this message is on the disk first.

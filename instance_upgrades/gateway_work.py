@@ -191,6 +191,17 @@ class DeadLetterRoomInsufficientError(RuntimeError):
     """``UA1_DLQ_<team>`` lacks room for the old queued messages in ``<prefix>_WORK``."""
 
 
+GATEWAY_WORK_UPGRADE_ISSUE_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "unconvertible_chat_fields",
+        "legacy_attachment",
+        "deferred_message_removed",
+        "queued_message_set_aside",
+        "invalid_settled_handback",
+    }
+)
+
+
 @dataclass(frozen=True)
 class GatewayWorkUpgradeIssue:
     """One upgrade item requiring an administrator Access Inbox notice (never silently dropped)."""
@@ -1905,18 +1916,12 @@ def _load_pending_report(path: Path, team_id: str) -> list[GatewayWorkUpgradeIss
     raw_issues = body.get("issues")
     if not isinstance(raw_issues, list):
         return []
-    valid_categories = {
-        "unconvertible_chat_fields",
-        "legacy_attachment",
-        "deferred_message_removed",
-        "queued_message_set_aside",
-    }
     loaded: list[GatewayWorkUpgradeIssue] = []
     for item in raw_issues:
         if not isinstance(item, Mapping):
             continue
         category = item.get("category")
-        if category not in valid_categories:
+        if category not in GATEWAY_WORK_UPGRADE_ISSUE_CATEGORIES:
             continue
         loaded.append(
             GatewayWorkUpgradeIssue(
@@ -2170,7 +2175,11 @@ def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _Upgrade
     """
 
     from custom_messages.contracts.worker_handback_v1 import WorkerHandbackRecord
-    from storage.worker_handback_repository import HANDBACK_STATUS_RECEIVED
+    from storage.worker_handback_repository import (
+        HANDBACK_STATUS_INVALID_SETTLED,
+        HANDBACK_STATUS_RECEIVED,
+        PENDING_CLOSE_TO_CLOSED,
+    )
 
     if not _table_exists(conn, dialect, "worker_task_handbacks"):
         return
@@ -2180,6 +2189,8 @@ def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _Upgrade
     p = dialect.bind
     has_team = "team_id" in existing_cols
     has_status = "status" in existing_cols
+    has_updated_at = "updated_at" in existing_cols
+    unsettled_statuses = frozenset({HANDBACK_STATUS_RECEIVED, *PENDING_CLOSE_TO_CLOSED})
     where = ""
     params: tuple[Any, ...] = ()
     if has_team:
@@ -2190,14 +2201,39 @@ def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _Upgrade
         f"SELECT {select_cols} FROM worker_task_handbacks{where}",
         params,
     ).fetchall()
+
+    def _quarantine_invalid_settled(hb_id: Any, status_val: Any) -> None:
+        if not has_status or str(status_val) == HANDBACK_STATUS_INVALID_SETTLED:
+            return
+        if has_updated_at:
+            set_clause = f"status = {p}, updated_at = {p}"
+            upd_params: list[Any] = [HANDBACK_STATUS_INVALID_SETTLED, ctx.now.isoformat(), hb_id]
+        else:
+            set_clause = f"status = {p}"
+            upd_params = [HANDBACK_STATUS_INVALID_SETTLED, hb_id]
+        if has_team:
+            conn.execute(
+                f"UPDATE worker_task_handbacks SET {set_clause} "
+                f"WHERE handback_id = {p} AND (team_id = {p} OR team_id IS NULL)",
+                (*upd_params, ctx.team_id),
+            )
+        else:
+            conn.execute(
+                f"UPDATE worker_task_handbacks SET {set_clause} WHERE handback_id = {p}",
+                tuple(upd_params),
+            )
+
     def _record_or_raise_invalid(hb_id: Any, status_val: Any, exc: Exception) -> None:
         detail = str(exc).splitlines()[0][:200]
-        is_settled = status_val is not None and str(status_val) != HANDBACK_STATUS_RECEIVED
+        is_settled = status_val is not None and str(status_val) not in unsettled_statuses
         if not is_settled:
             raise RuntimeError(
                 f"Unsettled handback row {hb_id} in worker_task_handbacks could not be upgraded "
                 f"(status={status_val}): {detail}"
             ) from exc
+        if str(status_val) == HANDBACK_STATUS_INVALID_SETTLED:
+            return
+        _quarantine_invalid_settled(hb_id, status_val)
         ctx.issues.append(
             GatewayWorkUpgradeIssue(
                 category="invalid_settled_handback",
@@ -2205,13 +2241,13 @@ def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _Upgrade
                 record_id=str(hb_id),
                 reason=(
                     "A historical settled handback record did not match the current record format "
-                    f"and was left unchanged (status={status_val})."
+                    f"and was quarantined as {HANDBACK_STATUS_INVALID_SETTLED} (previous status={status_val})."
                 ),
                 detail=detail,
             )
         )
         LOGGER.warning(
-            "Skipped converting an invalid historical settled handback row during upgrade. "
+            "Quarantined an invalid historical settled handback row during upgrade. "
             "event=gateway_work_upgrade_invalid_settled_handback handback_id=%s status=%s error=%s",
             hb_id,
             status_val,
@@ -2271,6 +2307,12 @@ def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _Upgrade
                 )
             if had_legacy_class:
                 ctx.counts.worker_handbacks_converted += 1
+        elif has_status and str(row_status) != HANDBACK_STATUS_INVALID_SETTLED:
+            try:
+                WorkerHandbackRecord.model_validate(doc)
+            except Exception as exc:  # noqa: BLE001 - F6/DI-4: quarantine unreadable historical settled rows
+                _record_or_raise_invalid(handback_id, row_status, exc)
+                continue
 
 
 def _retire_legacy_runtime_custody_table(conn: Any, dialect: SqlDialect) -> None:

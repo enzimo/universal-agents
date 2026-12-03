@@ -223,7 +223,9 @@ def _verified_sender_flags(verified: VerifiedFrame) -> tuple[Optional[str], str,
         str(raw_agent).strip() if isinstance(raw_agent, str) and raw_agent.strip() else None
     )
     sender_runtime = str(verified.frame.issuer.runtime)
-    sender_is_team_services = "team_services" in cert_roles
+    sender_is_team_services = (
+        "team_services" in cert_roles and sender_agent_id is None and session is None
+    )
     sender_is_lead = (
         "lead_host" in cert_roles
         and session is not None
@@ -923,6 +925,12 @@ async def apply_protocol1_task_steer(
 
     task_id = task_info.task.task_id
     if decoded.action_type == "hold":
+        if any(
+            (e.details or {}).get("event") == STEERING_HOLD_APPLIED_EVENT
+            and (e.details or {}).get("steer_id") == decoded.steer_id
+            for e in (task_info.task.execution_history or [])
+        ):
+            return "duplicate_hold"
         entry = await _run_tm_op(
             agent.task_manager,
             agent.task_manager.append_history_entry,
@@ -942,6 +950,12 @@ async def apply_protocol1_task_steer(
         return "hold_recorded"
 
     if decoded.action_type == "release":
+        if any(
+            (e.details or {}).get("event") == STEERING_RELEASE_APPLIED_EVENT
+            and (e.details or {}).get("steer_id") == decoded.steer_id
+            for e in (task_info.task.execution_history or [])
+        ):
+            return "duplicate_release"
         entry = await _run_tm_op(
             agent.task_manager,
             agent.task_manager.append_history_entry,
@@ -1025,6 +1039,7 @@ class Protocol1ControlCoordinator:
         agent_id: str,
         max_early_entries: int = DEFAULT_MAX_EARLY_CONTROL_ENTRIES,
         max_stopped_entries: int = DEFAULT_MAX_STOPPED_TASK_ENTRIES,
+        task_lock_registry: Optional[Any] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1039,11 +1054,20 @@ class Protocol1ControlCoordinator:
         # produce at most one cancelled task.result while still allowing a late forwarded stop
         # to close a previously unconfirmed stop once team_services confirms custody (C16/C17).
         self._stopped_tasks: OrderedDict[str, tuple[datetime, bool]] = OrderedDict()
-        self._task_locks: dict[str, asyncio.Lock] = {}
-        self._task_lock_refs: dict[str, int] = {}
+        self._shared_lock_registry = task_lock_registry
+        self._task_locks: dict[str, asyncio.Lock] = (
+            task_lock_registry._locks if task_lock_registry is not None else {}
+        )
+        self._task_lock_refs: dict[str, int] = (
+            task_lock_registry._refs if task_lock_registry is not None else {}
+        )
 
     @contextlib.asynccontextmanager
     async def _task_lock(self, task_id: str) -> Any:
+        if self._shared_lock_registry is not None:
+            async with self._shared_lock_registry.lock(task_id):
+                yield
+            return
         lock = self._task_locks.get(task_id)
         if lock is None:
             lock = asyncio.Lock()
@@ -1059,6 +1083,22 @@ class Protocol1ControlCoordinator:
                 self._task_locks.pop(task_id, None)
             else:
                 self._task_lock_refs[task_id] = remaining
+
+    @contextlib.asynccontextmanager
+    async def _task_lock_for(self, task_id: str, *, agent: Any = None) -> Any:
+        """Acquire the ONE shared per-task lock across control, custody, and request admission (CON-2, CON-4)."""
+
+        if self._shared_lock_registry is not None:
+            async with self._shared_lock_registry.lock(task_id):
+                yield
+            return
+        custody_coord = getattr(agent, "_protocol1_custody_coordinator", None) if agent is not None else None
+        if custody_coord is not None and callable(getattr(custody_coord, "_task_lock", None)):
+            async with custody_coord._task_lock(task_id):
+                yield
+            return
+        async with self._task_lock(task_id):
+            yield
 
     def _prune_expired(self) -> None:
         now = _utc(self._clock())
@@ -1143,7 +1183,7 @@ class Protocol1ControlCoordinator:
 
         stop_task_execution = _resolve_task_stop_executor()
 
-        async with self._task_lock(decoded.task_id):
+        async with self._task_lock_for(decoded.task_id, agent=agent):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
             row = await asyncio.to_thread(
                 verify_task_stop_sender,
@@ -1154,6 +1194,10 @@ class Protocol1ControlCoordinator:
                 task_info=task_info,
                 logger=self._logger,
             )
+            if task_info is None:
+                task_info = await _run_tm_op(
+                    agent.task_manager, agent.task_manager.get_task_info, decoded.task_id
+                )
             reason = decoded.reason or "Task stopped by requester."
             # C16(1)/C17: requester primary stop_id and team_services forward fwd:<hash> both pass
             # replay checks; key local stop idempotency on task_id so a normal confirmed stop sends
@@ -1318,7 +1362,7 @@ class Protocol1ControlCoordinator:
     ) -> str:
         """Handle one verified protocol 1 ``task.steer`` on ``work.control.<agent>`` (C20(2))."""
 
-        async with self._task_lock(decoded.task_id):
+        async with self._task_lock_for(decoded.task_id, agent=agent):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
             bridge = getattr(agent, "_protocol1_work_bridge", None)
             custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
@@ -1340,6 +1384,10 @@ class Protocol1ControlCoordinator:
                 pending_takeover_from_holder=pending_from_holder,
                 logger=self._logger,
             )
+            if task_info is None:
+                task_info = await _run_tm_op(
+                    agent.task_manager, agent.task_manager.get_task_info, decoded.task_id
+                )
             if decoded.task_id in self._stopped_tasks or decoded.task_id in self._early_stops:
                 raise DeliveryRefused("task_closed", task_id=decoded.task_id)
 

@@ -420,8 +420,10 @@ def _is_legacy_moved_gateway_delivery(
         ),
     ):
         return True
+    if isinstance(msg_content, ControlInstruction):
+        return True
     is_operational = str(transport_subject or "").endswith(".operational")
-    if not is_operational and isinstance(msg_content, (ControlInstruction, TaskSteering)):
+    if not is_operational and isinstance(msg_content, TaskSteering):
         return True
     return False
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
@@ -5354,6 +5356,26 @@ class UniversalAgent(BaseModel):
                 "[%s] Ignored a message type the operational subject no longer carries. "
                 "event=operational_message_ignored agent_id=%s content_type=%s from_agent_id=%s correlation_id=%s",
                 self.id, self.id, type(msg_content).__name__, msg_header.from_agent_id,
+                getattr(msg_meta, "msg_correlation_id", None),
+            )
+            await delivery.ack()
+            return
+
+        if (
+            isinstance(msg_content, TaskSteering)
+            and not bool(getattr(self, "is_team_lead", False))
+        ):
+            # SEC-3 / Step 7b: only gateway->lead operational steering remains on
+            # `.operational` until Step 8; non-lead worker steering uses signed
+            # protocol 1 `task.steer` frames on `work.control.<holder>`.
+            self._logger.warning(
+                "[%s] Refused legacy operational TaskSteering on a non-lead worker. "
+                "event=operational_worker_steering_refused agent_id=%s steering_type=%s "
+                "from_agent_id=%s correlation_id=%s",
+                self.id,
+                self.id,
+                getattr(msg_content, "steering_type", None),
+                msg_header.from_agent_id,
                 getattr(msg_meta, "msg_correlation_id", None),
             )
             await delivery.ack()

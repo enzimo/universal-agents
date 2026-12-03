@@ -306,11 +306,12 @@ class _RelationalRuntimeStateRepository:
         try:
             with self._connect() as conn:
                 self._begin_recovery(conn)
-                conn.execute(
+                locked_rows = conn.execute(
                     f"SELECT {columns} FROM active_task_runtime WHERE owner_agent_id IN ({placeholders}) "
                     f"ORDER BY owner_agent_id{self._recovery_lock_clause}",
                     owners,
                 ).fetchall()
+                raw_headers = {str(r[0]): str(r[4]) for r in locked_rows}
                 read_rows = self._read_task_rows(
                     conn,
                     f"SELECT {columns} FROM active_task_runtime WHERE owner_agent_id IN ({placeholders})",
@@ -325,6 +326,43 @@ class _RelationalRuntimeStateRepository:
                         raise RuntimeCustodyLost(replacement.owner_agent_id, CustodyStore.TASK_RUNTIME)
                     if not expect_replacement_existing and replacement_exists:
                         raise RuntimeRecoveryConflict("Incremental adoption destination row appeared concurrently.")
+
+                    # Verify replacement's pre-existing confirmed tasks against both its locked
+                    # active_task_runtime row and team_services_task_custody so concurrent partial
+                    # takeover of replacement's own work cannot resurrect a moved task.
+                    preexisting_executed = custody.executed_task_ids(replacement_parts.records) - set(adopted_ids)
+                    preexisting_confirmed = {
+                        tid
+                        for tid in preexisting_executed
+                        if not json.loads(replacement_parts.records[("tasks", tid)]).get("awaiting_custody", False)
+                    }
+                    lost_replacement_ids: set[str] = set()
+                    if replacement_exists and preexisting_confirmed:
+                        existing_replacement_task_ids = set(
+                            parse_storage_header(raw_headers[replacement.owner_agent_id])["task_order"]
+                        )
+                        lost_replacement_ids.update(preexisting_confirmed - existing_replacement_task_ids)
+                    if replacement.team_id and preexisting_confirmed:
+                        lost_replacement_ids.update(
+                            self._tasks_not_held_by_owner(
+                                conn,
+                                team_id=replacement.team_id,
+                                owner_agent_id=replacement.owner_agent_id,
+                                task_ids=preexisting_confirmed,
+                            )
+                        )
+                        for tid in sorted(preexisting_confirmed - lost_replacement_ids):
+                            finished_by = custody.finished_by_team(
+                                conn, self._dialect, team_id=replacement.team_id, task_id=tid
+                            )
+                            if finished_by is not None and finished_by != replacement.owner_agent_id:
+                                lost_replacement_ids.add(tid)
+                    if lost_replacement_ids:
+                        raise RuntimeCustodyLost(
+                            replacement.owner_agent_id,
+                            CustodyStore.TASK_RUNTIME,
+                            lost_task_ids=tuple(sorted(lost_replacement_ids)),
+                        )
 
                     self._transfer_task_custody(
                         conn,
@@ -701,9 +739,9 @@ class _RelationalRuntimeStateRepository:
         if team_id:
             saved_executed = custody.executed_task_ids(parts.records)
             entering = saved_executed - previous_task_ids
-            # C39: Refuse saving any confirmed task (awaiting_custody=False) entering this row
-            # whose authoritative team_services custody row already names a different active holder
-            # (e.g. a former holder trying to re-save a task after partial incremental takeover).
+            # Refuse saving any confirmed task (awaiting_custody=False) entering this row
+            # whose authoritative team_services custody row no longer names this owner as the
+            # active claimed holder (another holder, handed_back, queued, or terminal).
             # Unconfirmed tasks (awaiting_custody=True) may still be racing a claim and are settled
             # by custody.confirmed / custody.moved.
             entering_confirmed = {
@@ -711,7 +749,7 @@ class _RelationalRuntimeStateRepository:
                 for tid in entering
                 if not json.loads(parts.records[("tasks", tid)]).get("awaiting_custody", False)
             }
-            moved_elsewhere = self._tasks_claimed_by_other_holder(
+            moved_elsewhere = self._tasks_not_held_by_owner(
                 conn,
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
@@ -911,12 +949,18 @@ class _RelationalRuntimeStateRepository:
                         is not None
                     )
                     if row_team_id and not task.awaiting_custody and not is_delegated_subtask:
-                        moved = self._tasks_claimed_by_other_holder(
+                        moved = self._tasks_not_held_by_owner(
                             conn,
                             team_id=str(row_team_id),
                             owner_agent_id=owner_agent_id,
                             task_ids=(task.task_id,),
                         )
+                        if not moved:
+                            finished_by = custody.finished_by_team(
+                                conn, self._dialect, team_id=str(row_team_id), task_id=task.task_id
+                            )
+                            if finished_by is not None and finished_by != owner_agent_id:
+                                moved = (task.task_id,)
                         if moved:
                             raise RuntimeCustodyLost(
                                 owner_agent_id,
@@ -1054,7 +1098,7 @@ class _RelationalRuntimeStateRepository:
     def _team_custody_table_exists(self, conn: Any) -> bool:
         return self._table_exists_on_conn(conn, self._dialect, "team_services_task_custody")
 
-    def _tasks_claimed_by_other_holder(
+    def _tasks_not_held_by_owner(
         self,
         conn: Any,
         *,
@@ -1062,7 +1106,7 @@ class _RelationalRuntimeStateRepository:
         owner_agent_id: str,
         task_ids: Sequence[str] | set[str] | frozenset[str],
     ) -> tuple[str, ...]:
-        """Return any ``task_ids`` whose ``team_services_task_custody`` row names another active holder (C39)."""
+        """Return any ``task_ids`` whose ``team_services_task_custody`` row is not actively claimed by ``owner_agent_id``."""
 
         ids = sorted({str(tid) for tid in task_ids if tid})
         if not ids or not self._team_custody_table_exists(conn):
@@ -1072,11 +1116,9 @@ class _RelationalRuntimeStateRepository:
         rows = conn.execute(
             f"""SELECT task_id FROM team_services_task_custody
                 WHERE team_id = {p}
-                  AND state = {p}
-                  AND holder_agent_id IS NOT NULL
-                  AND holder_agent_id != {p}
-                  AND task_id IN ({placeholders})""",
-            (team_id, STATE_CLAIMED, owner_agent_id, *ids),
+                  AND task_id IN ({placeholders})
+                  AND (state != {p} OR holder_agent_id IS NULL OR holder_agent_id != {p})""",
+            (team_id, *ids, STATE_CLAIMED, owner_agent_id),
         ).fetchall()
         return tuple(sorted(str(row[0]) for row in rows))
 

@@ -617,24 +617,31 @@ async def _record_and_close_unhandled_handback(
         ),
     )
     storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
-    if storage_settings is not None:
-        repository = _handback_repository(agent)
-        # C27: Save directly under a non-redispatchable closing-pending status (NEVER 'received')
-        # so a failed custody close can be retried to close custody without ever publishing a task.request.
-        initial_status = CLOSED_TO_PENDING_CLOSE.get(closing_status, closing_status)
-        await run_tm_op(agent.task_manager, partial(repository.record, record, status=initial_status))
-        try:
-            await _settle(agent, repository, record, closing_status)
-        except Exception:
-            await run_tm_op(agent.task_manager, repository.touch, record.handback_id, agent.team_id)
-            raise
-    else:
-        await _close_handback_custody(
-            agent,
-            task_id=task_id,
-            handback_id=decoded.handback_id,
-            status=closing_status,
-        )
+    async with _handback_lock(agent, record.handback_id):
+        if storage_settings is not None:
+            repository = _handback_repository(agent)
+            # C27: Save directly under a non-redispatchable closing-pending status (NEVER 'received')
+            # so a failed custody close can be retried to close custody without ever publishing a task.request.
+            initial_status = CLOSED_TO_PENDING_CLOSE.get(closing_status, closing_status)
+            await run_tm_op(agent.task_manager, partial(repository.record, record, status=initial_status))
+            try:
+                await _settle(
+                    agent,
+                    repository,
+                    record,
+                    closing_status,
+                    expected_status=initial_status,
+                )
+            except Exception:
+                await run_tm_op(agent.task_manager, repository.touch, record.handback_id, agent.team_id)
+                raise
+        else:
+            await _close_handback_custody(
+                agent,
+                task_id=task_id,
+                handback_id=decoded.handback_id,
+                status=closing_status,
+            )
 
 
 async def record_and_process_handback(
@@ -816,18 +823,30 @@ async def _retry_closing_handback_safely(
 ) -> None:
     """Retry closing custody for a pending-close handback without ever publishing task.request (C27)."""
 
-    try:
-        await _settle(agent, repository, handback, closing_status)
-    except Exception:
-        await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
-        agent._logger.exception(
-            "Closing handback custody stop failed; the lead will retry closing custody without redispatching. "
-            "event=worker_handback_close_retry_failed agent_id=%s handback_id=%s task_id=%s target_status=%s",
-            agent.id,
-            handback.handback_id,
-            handback.handed_back.task_id,
-            closing_status,
+    async with _handback_lock(agent, handback.handback_id):
+        current_status = await run_tm_op(
+            agent.task_manager, repository.status, handback.handback_id, agent.team_id
         )
+        if current_status not in PENDING_CLOSE_TO_CLOSED:
+            return
+        try:
+            await _settle(
+                agent,
+                repository,
+                handback,
+                closing_status,
+                expected_status=current_status,
+            )
+        except Exception:
+            await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
+            agent._logger.exception(
+                "Closing handback custody stop failed; the lead will retry closing custody without redispatching. "
+                "event=worker_handback_close_retry_failed agent_id=%s handback_id=%s task_id=%s target_status=%s",
+                agent.id,
+                handback.handback_id,
+                handback.handed_back.task_id,
+                closing_status,
+            )
 
 
 async def process_pending_handbacks(agent: Any) -> None:
@@ -874,23 +893,24 @@ async def _process_safely(
     *,
     delegated_already_requeued: bool = False,
 ) -> None:
-    try:
-        await _process_handback(
-            agent,
-            repository,
-            handback,
-            delegated_already_requeued=delegated_already_requeued,
-        )
-    except Exception:
-        await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
-        agent._logger.exception(
-            "Returned task could not be sent out again; the lead will retry. "
-            "event=worker_handback_redispatch_failed agent_id=%s handback_id=%s "
-            "task_id=%s",
-            agent.id,
-            handback.handback_id,
-            handback.handed_back.task_id,
-        )
+    async with _handback_lock(agent, handback.handback_id):
+        try:
+            await _process_handback(
+                agent,
+                repository,
+                handback,
+                delegated_already_requeued=delegated_already_requeued,
+            )
+        except Exception:
+            await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
+            agent._logger.exception(
+                "Returned task could not be sent out again; the lead will retry. "
+                "event=worker_handback_redispatch_failed agent_id=%s handback_id=%s "
+                "task_id=%s",
+                agent.id,
+                handback.handback_id,
+                handback.handed_back.task_id,
+            )
 
 
 async def _process_handback(
@@ -904,7 +924,13 @@ async def _process_handback(
         agent.task_manager, repository.status, handback.handback_id, agent.team_id
     )
     if current_status in PENDING_CLOSE_TO_CLOSED:
-        await _settle(agent, repository, handback, PENDING_CLOSE_TO_CLOSED[current_status])
+        await _settle(
+            agent,
+            repository,
+            handback,
+            PENDING_CLOSE_TO_CLOSED[current_status],
+            expected_status=current_status,
+        )
         return
     if current_status is not None and current_status != HANDBACK_STATUS_RECEIVED:
         return
@@ -1212,6 +1238,8 @@ async def _settle(
     repository: WorkerHandbackRepository,
     handback: WorkerHandbackRecord,
     status: str,
+    *,
+    expected_status: str | None = HANDBACK_STATUS_RECEIVED,
 ) -> None:
     if status != HANDBACK_STATUS_REDISPATCHED:
         # C22(1): Close team_services custody via task.stop on work.team so non-redispatched
@@ -1222,9 +1250,25 @@ async def _settle(
             handback_id=handback.handback_id,
             status=status,
         )
-    await run_tm_op(
-        agent.task_manager, repository.set_status, handback.handback_id, agent.team_id, status
+    updated = await run_tm_op(
+        agent.task_manager,
+        partial(repository.set_status, expected_status=expected_status),
+        handback.handback_id,
+        agent.team_id,
+        status,
     )
+    if not updated and expected_status is not None:
+        agent._logger.info(
+            "Skipped overwriting an already-settled handback status. "
+            "event=worker_handback_settle_skipped agent_id=%s handback_id=%s task_id=%s "
+            "expected_status=%s attempted_status=%s",
+            agent.id,
+            handback.handback_id,
+            handback.handed_back.task_id,
+            expected_status,
+            status,
+        )
+        return
     if status != HANDBACK_STATUS_REDISPATCHED:
         agent._logger.warning(
             "Returned task was not sent out again. "
@@ -1237,8 +1281,37 @@ async def _settle(
         )
 
 
-async def apply_redispatch_notice(agent: Any, task_id: str, meta: MessageMeta) -> bool:
+def _handback_lock(agent: Any, handback_id: str) -> asyncio.Lock:
+    locks = getattr(agent, "_worker_handback_locks", None)
+    if not isinstance(locks, dict):
+        locks = {}
+        try:
+            setattr(agent, "_worker_handback_locks", locks)
+        except Exception:
+            return asyncio.Lock()
+    lock = locks.get(handback_id)
+    if lock is None:
+        if len(locks) >= 512:
+            for stale_key in [k for k, v in list(locks.items()) if not v.locked()]:
+                locks.pop(stale_key, None)
+        lock = asyncio.Lock()
+        locks[handback_id] = lock
+    return lock
+
+
+async def apply_redispatch_notice(
+    agent: Any,
+    task_id: str,
+    meta: MessageMeta,
+    *,
+    defer_scheduled_takeover: bool = False,
+) -> bool:
     """On the receiving worker: take over a re-sent task before it runs.
+
+    When ``defer_scheduled_takeover`` is True (protocol 1 task still ``awaiting_custody``),
+    mutating ``schedule_occurrences`` (``reassign_run`` / ``supersede_run``) is deferred until
+    ``custody.confirmed`` via ``apply_confirmed_redispatch_takeover`` so claim-race losers
+    never steal or corrupt occurrence ownership (FA-6).
 
     Returns False when the task was dropped because the schedule already ran
     again while this rerun was in flight; the caller must not start it.
@@ -1247,8 +1320,9 @@ async def apply_redispatch_notice(agent: Any, task_id: str, meta: MessageMeta) -
     notice = getattr(meta, "redispatch_notice", None)
     if notice is None:
         return True
-    if not await _take_over_scheduled_run(agent, task_id, notice):
-        return False
+    if not defer_scheduled_takeover:
+        if not await _take_over_scheduled_run(agent, task_id, notice):
+            return False
     directive = render_redispatch_directive(notice)
     if directive:
         await agent.task_manager.operations_runtime.run(
@@ -1257,14 +1331,29 @@ async def apply_redispatch_notice(agent: Any, task_id: str, meta: MessageMeta) -
     agent._logger.info(
         "Accepted a task the TeamLead sent out again. "
         "event=redispatched_task_admitted agent_id=%s task_id=%s handback_id=%s "
-        "prior_disposition=%s interruption_count=%s",
+        "prior_disposition=%s interruption_count=%s deferred_schedule_takeover=%s",
         agent.id,
         task_id,
         notice.handback_id,
         notice.prior_disposition,
         notice.interruption_count,
+        defer_scheduled_takeover,
     )
     return True
+
+
+async def apply_confirmed_redispatch_takeover(agent: Any, task_id: str) -> bool:
+    """Apply deferred ``schedule_occurrences`` takeover once ``custody.confirmed`` arrives (FA-6)."""
+
+    info = await agent.task_manager.operations_runtime.run(
+        agent.task_manager.get_task_info, task_id
+    )
+    if info is None:
+        return True
+    notice = getattr(info.meta, "redispatch_notice", None)
+    if notice is None:
+        return True
+    return await _take_over_scheduled_run(agent, task_id, notice)
 
 
 async def _take_over_scheduled_run(
@@ -1549,9 +1638,14 @@ def register_confirmation_timeout_handback_hook() -> None:
 
     from custom_agents.protocol1_work import (
         register_confirmation_timeout_handback_handler,
+        register_confirmed_redispatch_takeover_handler,
         register_protocol1_task_handback_handler,
     )
 
     register_confirmation_timeout_handback_handler(handle_protocol1_confirmation_timeout_handback)
     register_protocol1_task_handback_handler(handle_protocol1_task_handback)
+    register_confirmed_redispatch_takeover_handler(apply_confirmed_redispatch_takeover)
+
+
+register_confirmation_timeout_handback_hook()
 

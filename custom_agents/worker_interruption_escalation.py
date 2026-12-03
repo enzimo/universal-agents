@@ -30,7 +30,8 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
-from custom_agents.control_runtime import send_task_cancel_response
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import (
     ManagerEscalationContext,
     MessageHeader,
@@ -161,9 +162,90 @@ async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) 
         reason=reason,
         cancelled_at=now,
     )
-    await send_task_cancel_response(
-        agent, handed_back.task, handed_back.header, handed_back.meta, reason
+    # Close team_services custody cleanly via authorized task.stop (never emit a lead-signed
+    # task.result on a STATE_HANDED_BACK task where TeamLead is not the holder, FA-4).
+    from custom_agents.protocol1_control_work import (
+        can_send_team_stop,
+        deterministic_stop_id,
+        send_protocol1_task_stop,
     )
+    from storage.worker_handback_repository import HANDBACK_STATUS_ESCALATED
+
+    if can_send_team_stop(agent):
+        await send_protocol1_task_stop(
+            agent,
+            task_id=task_id,
+            stop_id=deterministic_stop_id(
+                f"handback:{handback.handback_id}:{HANDBACK_STATUS_ESCALATED}:{task_id}"
+            ),
+            reason=reason,
+            cascade_to_subtasks=True,
+        )
+    await notify_requester_of_escalation(agent, handback, reason)
+
+
+async def notify_requester_of_escalation(
+    agent: Any, handback: WorkerHandbackRecord, reason: str
+) -> None:
+    """Tell the person/requester why the handed-back task was stopped without sending a non-holder task.result."""
+
+    handed_back = handback.handed_back
+    routing_key = (
+        getattr(handed_back.header, "response_routing_key", None)
+        or getattr(handed_back.header, "from_agent_id", None)
+    )
+    if not routing_key:
+        return
+    gateway_context = getattr(handed_back.meta, "gateway_context", None)
+    if gateway_context is not None:
+        gateway_context = gateway_context.model_copy(
+            update={
+                "scheduled_job_id": None,
+                "schedule_owner_agent_id": None,
+                "heartbeat_source_id": None,
+                "task_context": None,
+                "schedule_run": None,
+                "delivery_mode": "autonomous",
+            }
+        )
+    correlation_id = f"interruption_escalation:{handback.handback_id}"
+    envelope = MessageEnvelope(
+        msg_content=UserNotification(
+            text=reason,
+            urgency="normal",
+            reason="worker_interruption_escalated",
+            source_task_id=handed_back.task_id,
+            source_agent_id=str(getattr(agent, "id", "")),
+            source_agent_name=getattr(agent, "name", None),
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=getattr(agent, "name", None),
+            msg_correlation_id=correlation_id,
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            conversation_id=getattr(handed_back.meta, "conversation_id", None),
+            gateway_context=gateway_context,
+        ),
+        msg_header=MessageHeader(
+            from_agent_id=str(getattr(agent, "id", "")),
+            to_routing_path=str(routing_key),
+            response_routing_key=str(getattr(agent, "id", "")),
+            idempotency_key=correlation_id,
+        ),
+    )
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    try:
+        await send_agent_outbound(agent, message=envelope, routing_key=str(routing_key))
+    except Exception:
+        agent._logger.warning(
+            "Could not send interruption-escalation notice to requester; custody was still closed. "
+            "event=worker_interruption_escalation_notify_failed agent_id=%s task_id=%s handback_id=%s",
+            getattr(agent, "id", ""),
+            handed_back.task_id,
+            handback.handback_id,
+            exc_info=True,
+        )
 
 
 async def _open_investigation(

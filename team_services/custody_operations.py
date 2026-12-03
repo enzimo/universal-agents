@@ -26,7 +26,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from access_control.people import is_administrator
@@ -42,19 +42,21 @@ from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored, Out
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.team_custody_repository import (
     CustodyDecideRefused,
-    LEGACY_MIGRATION_REQUESTER,
+    CustodySequenceChanged,
     STATE_CLAIMED,
     TeamTaskCustodyRecord,
 )
 from team_services.custody import (
-    CLOCK_SKEW_SECONDS,
-    CONNECTED_CUSTODY_WINDOW_SECONDS,
     TeamCustodyService,
     custody_window_for_host,
+    custody_window_open_until,
+    holder_host_retired,
+    holder_session_ended,
     live_authority_token,
+    refresh_trust_revocations,
 )
 from team_services.service import OperationFamily
-from team_services.sessions import AGENT_SESSION, PLACEMENT, placement_key, session_key
+from team_services.sessions import AGENT_SESSION, PLACEMENT, placement_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -543,12 +545,7 @@ class CustodyOperations:
         records: Optional[StateRecords],
         now: datetime,
     ) -> None:
-        """Pull the latest ``revocations.<installation>`` from ``UA1_CERTS`` before revocation checks (C13)."""
-
-        if records is None:
-            return
-        with contextlib.suppress(FrameRefused):
-            await records.take_trust_record("revocations", f"revocations.{installation}", now=now)
+        await refresh_trust_revocations(installation=installation, records=records, now=now)
 
     async def _holder_host_retired(
         self,
@@ -559,22 +556,13 @@ class CustodyOperations:
         trust: PersistentTrustStore,
         now: datetime,
     ) -> bool:
-        runtime = row.holder_runtime_id
-        if not runtime:
-            return False
-        await self._refresh_revocations(installation=installation, records=records, now=now)
-        with trust.lock:
-            certs = trust.store.certificates_of_runtime(installation, runtime)
-            if certs and trust.store.revoked(certs[-1]):
-                return True
-        if records is not None:
-            prefix = f"host.{installation}.{runtime}."
-            for key in await records.keys("certificate", prefix):
-                with contextlib.suppress(FrameRefused):
-                    await records.take_trust_record("certificate", key, now=now)
-        with trust.lock:
-            certs = trust.store.certificates_of_runtime(installation, runtime)
-            return bool(certs) and trust.store.revoked(certs[-1])
+        return await holder_host_retired(
+            row,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now,
+        )
 
     async def _holder_session_ended(
         self,
@@ -585,19 +573,35 @@ class CustodyOperations:
         trust: PersistentTrustStore,
         now: datetime,
     ) -> bool:
-        sess_id = row.holder_session_id
-        if not sess_id:
-            return False
-        if records is not None:
-            with contextlib.suppress(FrameRefused):
-                await records.take_trust_record(
-                    AGENT_SESSION,
-                    session_key(installation, self._team_id, sess_id),
-                    now=now,
-                )
-        with trust.lock:
-            sess = trust.store.agent_session(installation, self._team_id, sess_id)
-        return sess is not None and sess.ends_at <= now
+        return await holder_session_ended(
+            row,
+            team_id=self._team_id,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now,
+        )
+
+    async def holder_custody_window_open_until(
+        self,
+        row: TeamTaskCustodyRecord,
+        now: datetime,
+    ) -> Optional[datetime]:
+        """Shared liveness + custody-window check used by both ``custody.decide`` and ``TeamCustodyService.maintain()``."""
+
+        return await custody_window_open_until(
+            row,
+            team_id=self._team_id,
+            installation=self._custody._installation_fn(),
+            records=self._records_fn(),
+            trust=self._trust_fn(),
+            now=now,
+            latest_host_issued_at=lambda rt, claimed_at: self._latest_host_issued_at(
+                rt, claimed_at=claimed_at
+            ),
+            observe_host_issued_at=self.observe_host_issued_at,
+            logger=self._logger,
+        )
 
     async def _check_custody_window_open(
         self,
@@ -610,73 +614,23 @@ class CustodyOperations:
     ) -> Optional[dict[str, Any]]:
         """Return a ``custody_window_open`` reply if the current holder's window is still open."""
 
-        if row.state != STATE_CLAIMED or row.requester_id == LEGACY_MIGRATION_REQUESTER:
-            return None
-
-        if trust is not None:
-            if await self._holder_host_retired(
-                row,
-                installation=installation,
-                records=records,
-                trust=trust,
-                now=now,
-            ):
-                return None
-            if await self._holder_session_ended(
-                row,
-                installation=installation,
-                records=records,
-                trust=trust,
-                now=now,
-            ):
-                return None
-
-        window = row.custody_window or {
-            "renewed_by": "host_record",
-            "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS,
-        }
-        if window.get("renewed_by") == "reconnection":
-            ends_at = parse_timestamp(str(window["ends_at"]))
-            window_end = ends_at + timedelta(seconds=CLOCK_SKEW_SECONDS)
-            if now < window_end:
-                return _message(
-                    "custody_window_open",
-                    "The current holder's reconnection custody window is still open.",
-                    window_ends_at=format_timestamp(window_end),
-                )
-            return None
-
-        seconds = int(window.get("seconds") or CONNECTED_CUSTODY_WINDOW_SECONDS)
-        holder_runtime = row.holder_runtime_id
-        if holder_runtime and records is not None:
-            try:
-                stored_host = await records.read_report("host", holder_runtime, now=now)
-            except FrameRefused as refused:
-                if refused.code == "revoked":
-                    return None
-                self._logger.warning(
-                    "Refused UA1_HOSTS record during custody.decide window check. "
-                    "event=custody_host_record_refused team=%s runtime=%s code=%s",
-                    self._team_id,
-                    holder_runtime,
-                    refused.code,
-                )
-                stored_host = None
-            if stored_host is not None:
-                self.observe_host_issued_at(
-                    holder_runtime,
-                    parse_timestamp(stored_host.record.document.issued_at),
-                )
-
-        latest_issued = self._latest_host_issued_at(
-            holder_runtime,
-            claimed_at=row.claimed_at or row.updated_at,
+        window_end = await custody_window_open_until(
+            row,
+            team_id=self._team_id,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now,
+            latest_host_issued_at=lambda rt, claimed_at: self._latest_host_issued_at(
+                rt, claimed_at=claimed_at
+            ),
+            observe_host_issued_at=self.observe_host_issued_at,
+            logger=self._logger,
         )
-        window_end = latest_issued + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
-        if now < window_end:
+        if window_end is not None:
             return _message(
                 "custody_window_open",
-                "The current holder's host_record custody window is still open.",
+                "The current holder's custody window is still open.",
                 window_ends_at=format_timestamp(window_end),
             )
         return None
@@ -930,136 +884,189 @@ class CustodyOperations:
         if outbox is None or not installation:
             raise RuntimeError("team_services outbox or installation identity is not ready for custody.decide")
 
-        # 4. Enforce custody window + host/session liveness unless gateway override is present.
-        if override is None:
-            window_refusal = await self._check_custody_window_open(
-                row,
-                installation=installation,
-                records=records,
-                trust=trust,
-                now=now,
-            )
-            if window_refusal is not None:
-                return await self._store_and_return_refusal(outcome, window_refusal)
+        # 4-6. Re-evaluate under bounded retry if a concurrent same-holder re-claim refreshes custody_sequence.
+        result = None
+        for _seq_attempt in range(3):
+            if _seq_attempt > 0:
+                row = await asyncio.to_thread(self._repository.get, self._team_id, task_id)
+                if row is None:
+                    return await self._store_and_return_refusal(
+                        outcome,
+                        _message("not_found", f"Task {task_id} was not found."),
+                    )
+                if row.is_terminal or row.stop_requested:
+                    return await self._store_and_return_refusal(
+                        outcome,
+                        _message(
+                            "request_closed",
+                            f"Task {task_id} is already closed or stopping (state={row.state}).",
+                        ),
+                    )
+                if seen_custody_token != row.custody_token:
+                    return await self._store_and_return_refusal(
+                        outcome,
+                        _message(
+                            "stale_custody",
+                            f"Seen custody_token {seen_custody_token} does not match current {row.custody_token}.",
+                            current_custody_token=int(row.custody_token),
+                        ),
+                    )
 
-        # 5. Resolve target (agent placement/session/host connection_class vs pool).
-        to = decision["to"]
-        target_kind = str(to["target"])
-        resolved_target: Optional[_ResolvedTarget] = None
-        new_window: Optional[dict[str, Any]] = None
-        if target_kind == "agent":
-            if records is None or trust is None:
-                raise RuntimeError("StateRecords and TrustStore are required to verify target agent placement")
-            resolved_target, target_refusal = await self._resolve_target_agent(
-                target_agent=str(to["agent"]),
-                installation=installation,
-                verified=verified,
-                records=records,
-                trust=trust,
-                now=now,
+            # Enforce active-person check so departed/disabled people's tasks are never reassigned
+            # and their live AuthorityToken is never re-issued.
+            if row.person_ref and self._people is not None:
+                owner_person = await asyncio.to_thread(self._people.person_by_ref, row.person_ref)
+                if owner_person is not None and not owner_person.active:
+                    return await self._store_and_return_refusal(
+                        outcome,
+                        _message(
+                            "request_closed",
+                            f"Task {task_id} belongs to an inactive or departed person.",
+                        ),
+                    )
+
+            # 4. Enforce custody window + host/session liveness unless gateway override is present.
+            if override is None:
+                window_refusal = await self._check_custody_window_open(
+                    row,
+                    installation=installation,
+                    records=records,
+                    trust=trust,
+                    now=now,
+                )
+                if window_refusal is not None:
+                    return await self._store_and_return_refusal(outcome, window_refusal)
+
+            # 5. Resolve target (agent placement/session/host connection_class vs pool).
+            to = decision["to"]
+            target_kind = str(to["target"])
+            resolved_target: Optional[_ResolvedTarget] = None
+            new_window: Optional[dict[str, Any]] = None
+            if target_kind == "agent":
+                if records is None or trust is None:
+                    raise RuntimeError("StateRecords and TrustStore are required to verify target agent placement")
+                resolved_target, target_refusal = await self._resolve_target_agent(
+                    target_agent=str(to["agent"]),
+                    installation=installation,
+                    verified=verified,
+                    records=records,
+                    trust=trust,
+                    now=now,
+                )
+                if target_refusal is not None or resolved_target is None:
+                    return await self._store_and_return_refusal(
+                        outcome,
+                        target_refusal or _message("not_allowed", "Target agent could not be verified."),
+                    )
+                target_id = resolved_target.agent_id
+                new_window = custody_window_for_host(resolved_target.connection_class, now)
+            else:
+                target_id = str(to["pool"])
+
+            same_type_self_takeover = (
+                target_kind == "agent"
+                and sender.agent_id == target_id
+                and resolved_target is not None
+                and row.holder_agent_type is not None
+                and resolved_target.agent_type == row.holder_agent_type
             )
-            if target_refusal is not None or resolved_target is None:
+            moved_reason = "adopted_elsewhere" if same_type_self_takeover else "reassigned"
+
+            def _build_moved(
+                _old_row: TeamTaskCustodyRecord,
+                old_holder: str,
+                old_token: int,
+                moved_seq: int,
+            ) -> NewDurableOutboxEntry:
+                return outbox.prepare_entry(
+                    kind="custody.moved",
+                    team=self._team_id,
+                    body={
+                        "task_id": task_id,
+                        "custody_token": max(1, int(old_token)),
+                        "sequence": int(moved_seq),
+                        "reason": moved_reason,
+                    },
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "agent",
+                        "id": old_holder,
+                    },
+                    correlation={"task_id": task_id, "former_holder": old_holder, "reason": moved_reason},
+                )
+
+            def _build_confirmed(updated: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+                assert new_window is not None
+                return outbox.prepare_entry(
+                    kind="custody.confirmed",
+                    team=self._team_id,
+                    body={
+                        "task_id": updated.task_id,
+                        "custody_token": int(updated.custody_token),
+                        "sequence": int(updated.custody_sequence),
+                        "reason": "reassigned",
+                        "custody_window": new_window,
+                    },
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "agent",
+                        "id": target_id,
+                    },
+                    authority=live_authority_token(updated.authority_token, now),
+                    correlation={"task_id": updated.task_id, "holder": target_id, "reason": "reassigned"},
+                )
+
+            # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
+            expected_seq = (
+                int(row.custody_sequence) if (override is None and row.state == STATE_CLAIMED) else None
+            )
+            try:
+                result = await asyncio.to_thread(
+                    self._repository.decide_custody_reassign,
+                    team_id=self._team_id,
+                    task_id=task_id,
+                    seen_custody_token=seen_custody_token,
+                    target_kind="agent" if target_kind == "agent" else "pool",
+                    target_id=target_id,
+                    new_holder_runtime_id=resolved_target.runtime_id if resolved_target is not None else None,
+                    new_holder_agent_type=resolved_target.agent_type if resolved_target is not None else None,
+                    new_holder_session_id=resolved_target.session_id if resolved_target is not None else None,
+                    new_custody_window=new_window,
+                    now=now,
+                    command_outcome=outcome,
+                    require_claimed_state=sender.is_worker,
+                    expected_holder_agent_type=sender.agent_type if sender.is_worker else None,
+                    expected_custody_sequence=expected_seq,
+                    build_moved_outbox=_build_moved,
+                    build_confirmed_outbox=_build_confirmed if target_kind == "agent" else None,
+                )
+                break
+            except CustodySequenceChanged:
+                continue
+            except OutcomeAlreadyStored as already:
+                return already.reply
+            except OutcomeKeyTaken as taken:
+                return _message("not_allowed", str(taken))
+            except CustodyDecideRefused as refused:
+                stored_after = await asyncio.to_thread(self._repository.stored_command_outcome, outcome)
+                if stored_after is not None:
+                    try:
+                        return outcome.answer_from(stored_after)
+                    except OutcomeKeyTaken as taken:
+                        return _message("not_allowed", str(taken))
+                extra: dict[str, Any] = {}
+                if refused.current_custody_token is not None:
+                    extra["current_custody_token"] = max(1, int(refused.current_custody_token))
                 return await self._store_and_return_refusal(
                     outcome,
-                    target_refusal or _message("not_allowed", "Target agent could not be verified."),
+                    _message(refused.outcome, refused.message, **extra),
                 )
-            target_id = resolved_target.agent_id
-            new_window = custody_window_for_host(resolved_target.connection_class, now)
-        else:
-            target_id = str(to["pool"])
-
-        same_type_self_takeover = (
-            target_kind == "agent"
-            and sender.agent_id == target_id
-            and resolved_target is not None
-            and row.holder_agent_type is not None
-            and resolved_target.agent_type == row.holder_agent_type
-        )
-        moved_reason = "adopted_elsewhere" if same_type_self_takeover else "reassigned"
-
-        def _build_moved(
-            _old_row: TeamTaskCustodyRecord,
-            old_holder: str,
-            old_token: int,
-            moved_seq: int,
-        ) -> NewDurableOutboxEntry:
-            return outbox.prepare_entry(
-                kind="custody.moved",
-                team=self._team_id,
-                body={
-                    "task_id": task_id,
-                    "custody_token": max(1, int(old_token)),
-                    "sequence": int(moved_seq),
-                    "reason": moved_reason,
-                },
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "agent",
-                    "id": old_holder,
-                },
-                correlation={"task_id": task_id, "former_holder": old_holder, "reason": moved_reason},
-            )
-
-        def _build_confirmed(updated: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
-            assert new_window is not None
-            return outbox.prepare_entry(
-                kind="custody.confirmed",
-                team=self._team_id,
-                body={
-                    "task_id": updated.task_id,
-                    "custody_token": int(updated.custody_token),
-                    "sequence": int(updated.custody_sequence),
-                    "reason": "reassigned",
-                    "custody_window": new_window,
-                },
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "agent",
-                    "id": target_id,
-                },
-                authority=live_authority_token(updated.authority_token, now),
-                correlation={"task_id": updated.task_id, "holder": target_id, "reason": "reassigned"},
-            )
-
-        # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
-        try:
-            result = await asyncio.to_thread(
-                self._repository.decide_custody_reassign,
-                team_id=self._team_id,
-                task_id=task_id,
-                seen_custody_token=seen_custody_token,
-                target_kind="agent" if target_kind == "agent" else "pool",
-                target_id=target_id,
-                new_holder_runtime_id=resolved_target.runtime_id if resolved_target is not None else None,
-                new_holder_agent_type=resolved_target.agent_type if resolved_target is not None else None,
-                new_holder_session_id=resolved_target.session_id if resolved_target is not None else None,
-                new_custody_window=new_window,
-                now=now,
-                command_outcome=outcome,
-                require_claimed_state=sender.is_worker,
-                expected_holder_agent_type=sender.agent_type if sender.is_worker else None,
-                build_moved_outbox=_build_moved,
-                build_confirmed_outbox=_build_confirmed if target_kind == "agent" else None,
-            )
-        except OutcomeAlreadyStored as already:
-            return already.reply
-        except OutcomeKeyTaken as taken:
-            return _message("not_allowed", str(taken))
-        except CustodyDecideRefused as refused:
-            stored_after = await asyncio.to_thread(self._repository.stored_command_outcome, outcome)
-            if stored_after is not None:
-                try:
-                    return outcome.answer_from(stored_after)
-                except OutcomeKeyTaken as taken:
-                    return _message("not_allowed", str(taken))
-            extra: dict[str, Any] = {}
-            if refused.current_custody_token is not None:
-                extra["current_custody_token"] = max(1, int(refused.current_custody_token))
-            return await self._store_and_return_refusal(
-                outcome,
-                _message(refused.outcome, refused.message, **extra),
+        if result is None:
+            return _message(
+                "custody_window_open",
+                "The holder's custody state changed concurrently; retry later.",
             )
 
         # 7. Mirror to UA1_TEAM_VIEW_<team> FIRST, then publish custody.moved / custody.confirmed.

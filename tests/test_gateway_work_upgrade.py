@@ -949,12 +949,15 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
                 "parent_task_id": "t_sub_1",
             },
         }).encode()),
-        # Stage 4 (Step 7b): non-operational TaskSteering & ControlInstruction on agent subjects move to protocol 1.
+        # Stage 4 (Step 7b): non-operational TaskSteering, ControlInstruction, and WorkerTaskHandbackV1 move to protocol 1.
         (1_000_011, f"{prefix}.agent.lead_1.control", json.dumps({
             "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
         }).encode()),
         (1_000_012, f"{prefix}.agent.worker_1.control", json.dumps({
             "msg_content": {"message_class": "ControlInstruction", "type": "control"},
+        }).encode()),
+        (1_000_013, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "WorkerTaskHandbackV1", "handback_id": "hb_stream_1"},
         }).encode()),
     ]
 
@@ -1033,7 +1036,7 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
     for seq in (
         1, 2, 3, 4, 5, 6, 1_000_000,
         1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
-        1_000_008, 1_000_009, 1_000_010,
+        1_000_008, 1_000_009, 1_000_010, 1_000_011, 1_000_012, 1_000_013,
     ):
         assert notices_by_seq[seq]["reason"] == "upgrade_old_format"
         assert notices_by_seq[seq]["raw"]["stored"] is True
@@ -2641,7 +2644,7 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
             ),
         )
         conn.execute(
-            """CREATE TABLE runtime_task_custody (
+            """CREATE TABLE IF NOT EXISTS runtime_task_custody (
                 team_id TEXT NOT NULL,
                 task_id TEXT NOT NULL,
                 holder_agent_id TEXT NOT NULL,
@@ -2654,6 +2657,33 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
             "INSERT INTO runtime_task_custody(team_id,task_id,holder_agent_id,holder_named_agent_type,claimed_at) "
             "VALUES (?,?,?,?,?)",
             (TEAM, "task_legacy_custody_s4", "worker_legacy", "Researcher", now_iso),
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY,
+                owner_agent_name TEXT,
+                team_id TEXT,
+                owner_named_agent_type TEXT,
+                messages_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO agent_deferred_messages(owner_agent_id,owner_agent_name,team_id,"
+            "owner_named_agent_type,messages_json,updated_at) VALUES (?,?,?,?,?,?)",
+            (
+                "lead_1",
+                "Lead",
+                TEAM,
+                "TeamArchitect",
+                json.dumps([
+                    {
+                        "msg_header": {"message_id": "def_hb_s4_1", "from_agent_id": "worker_old"},
+                        "msg_content": {"message_class": "WorkerTaskHandbackV1", "handback_id": "hb_def_1"},
+                    }
+                ]),
+                now_iso,
+            ),
         )
         conn.commit()
 
@@ -2681,6 +2711,7 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
     assert drain_calls == 1
     assert res.counts.queued_messages_set_aside == 1
     assert res.counts.worker_handbacks_converted == 1
+    assert res.counts.deferred_messages_removed == 1
     assert any(
         issue.category == "invalid_settled_handback" and issue.record_id == "hb_stage4_bad_settled"
         for issue in res.issues

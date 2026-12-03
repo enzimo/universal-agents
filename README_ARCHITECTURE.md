@@ -8596,20 +8596,19 @@ it by id or name (`UniversalAgent._operational_target_matches`; the gateway name
 lead in all three) and ignores one naming no agent with `event=operational_command_unaddressed`;
 other message types on it are dropped with `event=operational_message_ignored`. No agent
 publishes a status there: a status request left in a mailbox by a 0.9 sender is logged
-(`event=agent_status_request_ignored`) and not answered. A lead's guidance for a delegated
-task goes to the worker holding it through its control mailbox (`agent.<id>.control`,
-durable, read while it works; plan decision 59), and a subtask no worker has taken yet gets
-none. Only that guidance takes this route (`custom_transport.subjects._is_passed_on_guidance`,
-checked after the lead, gateway and type-queue routes): every other `TaskSteering` (status
-answers, input requests and their answers) and guidance sent to a type queue keep the
-routes they had, so a type queue's name never becomes a control mailbox nobody reads. The holder of each subtask
+(`event=agent_status_request_ignored`) and not answered. Non-lead workers reject legacy
+`TaskSteering` delivered on `.operational` (`event=operational_worker_steering_refused`): a
+lead's guidance for a delegated task now travels as a signed protocol 1 `task.steer` frame on
+the holder's control mailbox (`work.control.<holder>`, read while it works; Phase 3 Step 7b),
+and a subtask no worker has taken yet gets none. The holder of each subtask
 comes from team-wide task custody first, then the parent's delegated-task records looked up
 by team and parent, then, for a subtask asked of an agent by name, the team's directory
 (`delegated_work_runtime.current_holders`): custody names the worker before its claim reaches
 the lead and after a takeover whose claim is not recorded yet, and records looked up by parent
-are found after the lead restarted with a new id. Each copy's id is
-`<guidance key>:<subtask id>`, so passing guidance on again is safe: NATS drops a repeat within
-its duplicate window and the worker ignores a key it saved. A copy that could not be sent,
+are found after the lead restarted with a new id. Each copy's `steer_id` is deterministic
+(`steer_id_for_guidance(guidance_key, subtask_id)`), so passing guidance on again is safe:
+NATS drops a repeat within its duplicate window and the worker ignores a key it saved in its
+protocol 1 replay ledger. A copy that could not be sent,
 or a subtask whose holder could not be read, is logged with its ids
 (`event=task_steering_forward_failed`, `event=delegated_task_holders_unreadable`) without
 stopping the others, and the lead answers `pending` instead of `accepted`; the gateway keeps

@@ -282,6 +282,41 @@ def _reply_target_from_task_info(info: Any) -> tuple[str, str]:
     return "agent", sender
 
 
+class PerTaskLockRegistry:
+    """Shared per-task ``asyncio.Lock`` registry used across custody, control, and request admission.
+
+    Lock ordering invariant:
+    - All per-task coordination (``_admit_request``, ``handle_task_stop``, ``handle_task_steer``,
+      ``register_awaiting_task``, ``handle_custody_confirmed``, ``handle_custody_moved``,
+      ``_drop_adopted_task``, ``_on_confirmation_timeout``) acquires AT MOST ONE per-task lock
+      from this single shared registry.
+    - Settlement / re-arm callbacks (``_notify_takeover_settled`` -> ``handle_takeover_settled``
+      -> ``rearm_awaiting_tasks_on_startup``) MUST NEVER be awaited while any per-task lock is held.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._refs: dict[str, int] = {}
+
+    @contextlib.asynccontextmanager
+    async def lock(self, task_id: str) -> Any:
+        entry = self._locks.get(task_id)
+        if entry is None:
+            entry = asyncio.Lock()
+            self._locks[task_id] = entry
+        self._refs[task_id] = self._refs.get(task_id, 0) + 1
+        try:
+            async with entry:
+                yield
+        finally:
+            remaining = self._refs.get(task_id, 1) - 1
+            if remaining <= 0:
+                self._refs.pop(task_id, None)
+                self._locks.pop(task_id, None)
+            else:
+                self._refs[task_id] = remaining
+
+
 class Protocol1CustodyCoordinator:
     """Manage host-side ``awaiting_custody`` state, early-custody buffering, and timeout handbacks."""
 
@@ -297,6 +332,8 @@ class Protocol1CustodyCoordinator:
         on_dropped: Optional[Callable[[str, str], Any]] = None,
         on_confirmed_released: Optional[Callable[[str, str], Any]] = None,
         is_draining: Optional[Callable[[], bool]] = None,
+        is_task_stopped: Optional[Callable[[str], bool]] = None,
+        task_lock_registry: Optional[PerTaskLockRegistry] = None,
         on_takeover_settled: Optional[Callable[[PendingCustodyTakeover, str], Any]] = None,
         on_adopted_task_gone: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
         on_adopted_task_draining: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
@@ -315,6 +352,7 @@ class Protocol1CustodyCoordinator:
         self._on_dropped = on_dropped
         self._on_confirmed_released = on_confirmed_released
         self._is_draining = is_draining
+        self._is_task_stopped = is_task_stopped
         self._on_takeover_settled = on_takeover_settled
         self._on_adopted_task_gone = on_adopted_task_gone
         self._on_adopted_task_draining = on_adopted_task_draining
@@ -327,6 +365,7 @@ class Protocol1CustodyCoordinator:
         self._pending_custody: OrderedDict[str, _BufferedCustodyEvent] = OrderedDict()
         self._high_water_sequence: OrderedDict[str, int] = OrderedDict()
         self._min_custody_token: OrderedDict[str, int] = OrderedDict()
+        self._last_custody_token: OrderedDict[str, int] = OrderedDict()
         self._dropped_at: OrderedDict[str, datetime] = OrderedDict()
         self._timed_out_meta: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._awaiting_meta: dict[str, _AwaitingTaskMeta] = {}
@@ -335,29 +374,43 @@ class Protocol1CustodyCoordinator:
         self._pending_takeover_messages: dict[str, list[tuple[str, Callable[[], Any]]]] = {}
         self._takeover_tasks: dict[str, asyncio.Task[None]] = {}
         self._in_flight_decide_task_ids: set[str] = set()
+        self._uncertain_decide_task_ids: set[str] = set()
+        self._uncertain_wake_events: dict[str, asyncio.Event] = {}
         self._approved_unsettled_takeover_task_ids: set[str] = set()
         self._settlement_tasks: set[asyncio.Task[Any]] = set()
-        self._task_locks: dict[str, asyncio.Lock] = {}
-        self._task_lock_refs: dict[str, int] = {}
+        self._lock_registry: PerTaskLockRegistry = (
+            task_lock_registry if task_lock_registry is not None else PerTaskLockRegistry()
+        )
+        self._task_locks = self._lock_registry._locks
+        self._task_lock_refs = self._lock_registry._refs
         self._closed = False
+
+    @property
+    def task_lock_registry(self) -> PerTaskLockRegistry:
+        return self._lock_registry
+
+    def set_is_task_stopped(self, checker: Optional[Callable[[str], bool]]) -> None:
+        self._is_task_stopped = checker
+
+    def last_custody_token(self, task_id: str) -> Optional[int]:
+        """Return the last confirmed ``custody_token`` observed for ``task_id``, if cached."""
+
+        token = self._last_custody_token.get(task_id)
+        return int(token) if isinstance(token, int) and token >= 1 else None
+
+    def _record_last_custody_token(self, task_id: str, custody_token: int) -> None:
+        tok = int(custody_token)
+        if tok < 1:
+            return
+        self._last_custody_token[task_id] = tok
+        self._last_custody_token.move_to_end(task_id)
+        while len(self._last_custody_token) > self._max_watermark_entries:
+            self._last_custody_token.popitem(last=False)
 
     @contextlib.asynccontextmanager
     async def _task_lock(self, task_id: str) -> Any:
-        lock = self._task_locks.get(task_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._task_locks[task_id] = lock
-        self._task_lock_refs[task_id] = self._task_lock_refs.get(task_id, 0) + 1
-        try:
-            async with lock:
-                yield
-        finally:
-            remaining = self._task_lock_refs.get(task_id, 1) - 1
-            if remaining <= 0:
-                self._task_lock_refs.pop(task_id, None)
-                self._task_locks.pop(task_id, None)
-            else:
-                self._task_lock_refs[task_id] = remaining
+        async with self._lock_registry.lock(task_id):
+            yield
 
     def _record_timed_out_meta(self, task_id: str, reply_target: str, reply_id: str) -> None:
         self._timed_out_meta[task_id] = (reply_target, reply_id)
@@ -551,17 +604,25 @@ class Protocol1CustodyCoordinator:
         )
 
     def has_in_flight_takeovers(self) -> bool:
-        """True while any takeover attempt has sent ``custody.decide`` or is settling approved custody (C46)."""
+        """True while any takeover attempt sent ``custody.decide`` (including lost-answer retry) or is settling (C46, C51)."""
 
-        return bool(self._in_flight_decide_task_ids or self._approved_unsettled_takeover_task_ids)
+        return bool(
+            self._in_flight_decide_task_ids
+            or self._uncertain_decide_task_ids
+            or self._approved_unsettled_takeover_task_ids
+        )
 
     def has_pending_takeovers(self) -> bool:
-        """True while any gone-holder custody takeover is pending or in flight (C37, C44, C46)."""
+        """True while any gone-holder custody takeover is pending or in flight (C37, C44, C46, C51)."""
 
         if self._draining_now():
-            # While draining, keep reporting work for any in-flight custody.decide RPC, any approved
-            # takeover still settling (handback/adoption), or already-adopted in-memory takeover.
-            if self._in_flight_decide_task_ids or self._approved_unsettled_takeover_task_ids:
+            # While draining, keep reporting work for any in-flight/uncertain custody.decide RPC,
+            # any approved takeover still settling (handback/adoption), or already-adopted takeover.
+            if (
+                self._in_flight_decide_task_ids
+                or self._uncertain_decide_task_ids
+                or self._approved_unsettled_takeover_task_ids
+            ):
                 return True
             for tid, tk in self._pending_takeovers.items():
                 if tk.source_owner_agent_id is None:
@@ -651,17 +712,21 @@ class Protocol1CustodyCoordinator:
         cancelled_ids: list[str] = []
         deferred_in_flight: list[str] = []
         for tid in sorted(set(self._pending_takeovers) | set(self._takeover_tasks)):
+            wake = self._uncertain_wake_events.get(tid)
+            if wake is not None:
+                wake.set()
             tk = self._pending_takeovers.get(tid)
             if tk is not None and tk.source_owner_agent_id is None:
                 # Task is already adopted in memory; leave its custody takeover loop running (C44).
                 continue
             if (
                 tid in self._in_flight_decide_task_ids
+                or tid in self._uncertain_decide_task_ids
                 or tid in self._approved_unsettled_takeover_task_ids
             ):
-                # An attempt is already in flight or settling approved custody (handback/adoption);
-                # never cancel it mid-attempt so an 'ok' outcome hands back or adopts cleanly without
-                # stranding a claimed custody row (C44, C46).
+                # An attempt is already in flight, waiting to verify a lost custody.decide answer
+                # (C51), or settling approved custody (handback/adoption); never cancel it mid-attempt
+                # so an 'ok' outcome hands back or adopts cleanly without stranding custody.
                 deferred_in_flight.append(tid)
                 continue
             self._pending_takeovers.pop(tid, None)
@@ -684,20 +749,20 @@ class Protocol1CustodyCoordinator:
             )
         return len(cancelled_ids)
 
-    async def _finish_pending_takeover(
+    def _pop_pending_takeover_for_settlement(
         self,
         task_id: str,
         *,
         outcome: str,
         takeover: Optional[PendingCustodyTakeover] = None,
         notify_settlement: bool = True,
-    ) -> None:
-        """Single state transition removing ``task_id`` from ``_pending_takeovers`` and notifying owner settlement once (C41)."""
+    ) -> Optional[PendingCustodyTakeover]:
+        """Synchronously pop ``task_id`` from ``_pending_takeovers`` and return it if settlement should run outside locks."""
 
         popped = self._pending_takeovers.pop(task_id, None)
         settled = popped or takeover
         if settled is None:
-            return
+            return None
         if outcome in ("dropped", "gone", "cancelled", "contract_drain", "closed"):
             self._discard_pre_adoption_messages(task_id, reason=outcome)
         if (
@@ -707,8 +772,44 @@ class Protocol1CustodyCoordinator:
             or self._closed
             or self._draining_now()
         ):
+            return None
+        return settled
+
+    def _schedule_takeover_settlement(self, takeover: PendingCustodyTakeover, outcome: str) -> None:
+        if takeover.source_owner_agent_id is None or self._on_takeover_settled is None or self._closed:
             return
-        await self._notify_takeover_settled(settled, outcome)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        settlement_task = loop.create_task(
+            self._notify_takeover_settled(takeover, outcome),
+            name=f"p1_takeover_settled_{self._agent_id}_{takeover.task_id}",
+        )
+        self._settlement_tasks.add(settlement_task)
+        settlement_task.add_done_callback(self._settlement_tasks.discard)
+
+    async def _finish_pending_takeover(
+        self,
+        task_id: str,
+        *,
+        outcome: str,
+        takeover: Optional[PendingCustodyTakeover] = None,
+        notify_settlement: bool = True,
+    ) -> None:
+        """Single state transition removing ``task_id`` from ``_pending_takeovers`` and notifying owner settlement once (C41).
+
+        MUST ONLY be awaited when no ``_task_lock(task_id)`` is held.
+        """
+
+        settled = self._pop_pending_takeover_for_settlement(
+            task_id,
+            outcome=outcome,
+            takeover=takeover,
+            notify_settlement=notify_settlement,
+        )
+        if settled is not None:
+            await self._notify_takeover_settled(settled, outcome)
 
     async def _notify_takeover_settled(self, takeover: PendingCustodyTakeover, outcome: str) -> None:
         if takeover.source_owner_agent_id is None or self._on_takeover_settled is None:
@@ -806,6 +907,7 @@ class Protocol1CustodyCoordinator:
         custody_window: dict[str, Any],
         owner_person_id: Optional[str],
         authority_record: Optional[AuthorityTokenRecord],
+        deferred_settlements: Optional[list[tuple[PendingCustodyTakeover, str]]] = None,
     ) -> str:
         """Apply confirmation through ``operations_runtime`` with pre-clear finalization and atomic sequence advance (F7/F22)."""
 
@@ -847,10 +949,16 @@ class Protocol1CustodyCoordinator:
         if not applied:
             return "stale"
 
+        self._record_last_custody_token(task_id, custody_token)
         self._dropped_at.pop(task_id, None)
         self._timed_out_meta.pop(task_id, None)
         self._pending_custody.pop(task_id, None)
-        await self._finish_pending_takeover(task_id, outcome="already_confirmed")
+        settled = self._pop_pending_takeover_for_settlement(task_id, outcome="already_confirmed")
+        if settled is not None:
+            if deferred_settlements is not None:
+                deferred_settlements.append((settled, "already_confirmed"))
+            else:
+                self._schedule_takeover_settlement(settled, "already_confirmed")
         self._cancel_takeover_task(task_id)
         self._cancel_timer(task_id)
         self._awaiting_meta.pop(task_id, None)
@@ -902,8 +1010,9 @@ class Protocol1CustodyCoordinator:
     ) -> str:
         """Record an admitted ``awaiting_custody`` task, apply any buffered custody frame, or arm its timer."""
 
+        deferred_settlements: list[tuple[PendingCustodyTakeover, str]] = []
         async with self._task_lock(task_id):
-            return await self._register_awaiting_task_locked(
+            outcome = await self._register_awaiting_task_locked(
                 task_id,
                 reply_target=reply_target,
                 reply_id=reply_id,
@@ -914,7 +1023,11 @@ class Protocol1CustodyCoordinator:
                 admitted_at=admitted_at,
                 fresh_admission=fresh_admission,
                 arm_timer=arm_timer,
+                deferred_settlements=deferred_settlements,
             )
+        for settled_takeover, settled_outcome in deferred_settlements:
+            await self._notify_takeover_settled(settled_takeover, settled_outcome)
+        return outcome
 
     async def register_adopted_awaiting_task_locked(
         self,
@@ -925,11 +1038,10 @@ class Protocol1CustodyCoordinator:
     ) -> str:
         """Register an incrementally adopted task while the caller already holds ``_task_lock(task_id)``."""
 
-        info = await run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
+        info, root_task_id = await self._read_task_info_and_root(task_id, None)
         if info is None:
             return "dropped"
         reply_target, reply_id = _reply_target_from_task_info(info)
-        root_task_id = _resolve_root_task_id(self._task_manager, info, None)
         parent_task_id = getattr(info.task, "parent_task_id", None)
         origin = _origin_for_task(info, None)
         outcome = await self._register_awaiting_task_locked(
@@ -960,7 +1072,13 @@ class Protocol1CustodyCoordinator:
         admitted_at: Optional[datetime] = None,
         fresh_admission: bool = False,
         arm_timer: bool = True,
+        deferred_settlements: Optional[list[tuple[PendingCustodyTakeover, str]]] = None,
     ) -> str:
+        if self._is_task_stopped is not None and self._is_task_stopped(task_id):
+            self._cancel_timer(task_id)
+            self._awaiting_meta.pop(task_id, None)
+            self._pending_custody.pop(task_id, None)
+            return "dropped"
         info, resolved_root = await self._read_task_info_and_root(task_id, None)
         if info is None:
             self._cancel_timer(task_id)
@@ -1064,6 +1182,7 @@ class Protocol1CustodyCoordinator:
                 custody_window=dict(buffered.custody_window or {}),
                 owner_person_id=buffered.owner_person_id,
                 authority_record=buffered.authority_record,
+                deferred_settlements=deferred_settlements,
             )
 
         if arm_timer:
@@ -1235,6 +1354,7 @@ class Protocol1CustodyCoordinator:
                     )
                     raise DeliveryRefused("task_unknown", task_id=decoded.task_id)
 
+        deferred_settlements: list[tuple[PendingCustodyTakeover, str]] = []
         async with self._task_lock(decoded.task_id):
             high_water = self._high_water_sequence.get(decoded.task_id, 0)
             if decoded.sequence <= high_water:
@@ -1309,18 +1429,23 @@ class Protocol1CustodyCoordinator:
                 authority_bound_type=authority_bound_type,
                 authority_root_task_id=authority_root_task_id,
             )
-            return await self._apply_confirmed_custody(
+            outcome = await self._apply_confirmed_custody(
                 task_id=decoded.task_id,
                 custody_token=decoded.custody_token,
                 sequence=decoded.sequence,
                 custody_window=dict(decoded.custody_window),
                 owner_person_id=owner_person_id,
                 authority_record=decoded.authority_token_record,
+                deferred_settlements=deferred_settlements,
             )
+        for settled_takeover, settled_outcome in deferred_settlements:
+            await self._notify_takeover_settled(settled_takeover, settled_outcome)
+        return outcome
 
     async def handle_custody_moved(self, decoded: DecodedCustodyMoved) -> str:
         """Apply (or buffer) a verified ``custody.moved`` frame from ``team_services``."""
 
+        settled_takeover: Optional[PendingCustodyTakeover] = None
         async with self._task_lock(decoded.task_id):
             high_water = self._high_water_sequence.get(decoded.task_id, 0)
             if decoded.sequence <= high_water:
@@ -1391,7 +1516,7 @@ class Protocol1CustodyCoordinator:
 
             self._cancel_timer(decoded.task_id)
             self._cancel_takeover_task(decoded.task_id)
-            await self._finish_pending_takeover(decoded.task_id, outcome="dropped")
+            settled_takeover = self._pop_pending_takeover_for_settlement(decoded.task_id, outcome="dropped")
             self._awaiting_meta.pop(decoded.task_id, None)
             self._timed_out_meta.pop(decoded.task_id, None)
             self._record_dropped(
@@ -1402,13 +1527,21 @@ class Protocol1CustodyCoordinator:
             if was_confirmed and self._on_confirmed_released is not None:
                 await self._invoke_callback(self._on_confirmed_released, decoded.task_id, decoded.reason)
             await self._invoke_callback(self._on_dropped, decoded.task_id, decoded.reason)
-            return "dropped"
+        if settled_takeover is not None:
+            await self._notify_takeover_settled(settled_takeover, "dropped")
+        return "dropped"
 
     async def _drop_adopted_task(self, task_id: str, *, reason: str) -> bool:
-        """Drop a pending takeover task cleanly without sending any result or error."""
+        """Drop a pending takeover task cleanly without sending any result or error.
 
+        Drops the task from ``TaskManager`` and releases ``_task_lock(task_id)`` BEFORE awaiting
+        takeover settlement so ``handle_takeover_settled`` -> ``rearm_awaiting_tasks_on_startup``
+        cannot self-deadlock on ``_task_lock(task_id)`` (CON-1).
+        """
+
+        settled_takeover: Optional[PendingCustodyTakeover] = None
         async with self._task_lock(task_id):
-            await self._finish_pending_takeover(task_id, outcome="dropped")
+            settled_takeover = self._pop_pending_takeover_for_settlement(task_id, outcome="dropped")
             self._cancel_timer(task_id)
             self._awaiting_meta.pop(task_id, None)
             dropped = await run_tm_op(
@@ -1422,7 +1555,9 @@ class Protocol1CustodyCoordinator:
             if dropped:
                 self._record_dropped(task_id)
                 await self._invoke_callback(self._on_dropped, task_id, reason)
-            return bool(dropped)
+        if settled_takeover is not None:
+            await self._notify_takeover_settled(settled_takeover, "dropped")
+        return bool(dropped)
 
     async def _is_still_awaiting_custody(self, task_id: str) -> bool:
         info = await run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
@@ -1681,6 +1816,7 @@ class Protocol1CustodyCoordinator:
                         if pre_row is not None and pre_row.custody_token >= 1
                         else takeover.seen_custody_token
                     )
+                    self._uncertain_decide_task_ids.discard(task_id)
                     return await self._complete_approved_takeover(
                         takeover,
                         new_custody_token=new_tok,
@@ -1688,6 +1824,11 @@ class Protocol1CustodyCoordinator:
                         adopt_on_approved=adopt_on_approved,
                         transient_retry_attempt=transient_retry_attempt,
                     )
+                if pre_settled is not None:
+                    self._uncertain_decide_task_ids.discard(task_id)
+            else:
+                self._uncertain_decide_task_ids.discard(task_id)
+            self._uncertain_decide_task_ids.discard(task_id)
             await self._finish_pending_takeover(
                 task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
             )
@@ -1739,6 +1880,7 @@ class Protocol1CustodyCoordinator:
                                 if pre_row is not None and pre_row.custody_token >= 1
                                 else int(getattr(existing_info, "custody_token", None) or takeover.seen_custody_token)
                             )
+                            self._uncertain_decide_task_ids.discard(task_id)
                             return await self._complete_approved_takeover(
                                 takeover,
                                 new_custody_token=max(1, new_tok),
@@ -1747,8 +1889,10 @@ class Protocol1CustodyCoordinator:
                                 transient_retry_attempt=transient_retry_attempt,
                             )
                         if pre_kind == "settled_elsewhere":
+                            self._uncertain_decide_task_ids.discard(task_id)
                             await self._drop_adopted_task(task_id, reason="settled_elsewhere")
                             return "dropped", None, takeover
+                        self._uncertain_decide_task_ids.discard(task_id)
             elif lookup_custody_row is not None:
                 pre_settled = await self._check_custody_row_settled(
                     takeover, lookup_custody_row=lookup_custody_row
@@ -1757,6 +1901,7 @@ class Protocol1CustodyCoordinator:
                     pre_kind, pre_row = pre_settled
                     if pre_kind == "already_ours":
                         new_tok = int(pre_row.custody_token) if pre_row is not None and pre_row.custody_token >= 1 else takeover.seen_custody_token
+                        self._uncertain_decide_task_ids.discard(task_id)
                         return await self._complete_approved_takeover(
                             takeover,
                             new_custody_token=new_tok,
@@ -1765,6 +1910,7 @@ class Protocol1CustodyCoordinator:
                             transient_retry_attempt=transient_retry_attempt,
                         )
                     if pre_kind == "settled_elsewhere":
+                        self._uncertain_decide_task_ids.discard(task_id)
                         self._logger.info(
                             "Pre-adoption takeover skipped because team_services custody already settled elsewhere. "
                             "event=protocol1_takeover_refused agent_id=%s task_id=%s from_holder=%s "
@@ -1777,6 +1923,7 @@ class Protocol1CustodyCoordinator:
                         )
                         await self._drop_pending_takeover(takeover, reason="settled_elsewhere")
                         return "dropped", None, takeover
+                    self._uncertain_decide_task_ids.discard(task_id)
 
         attempt_index = transient_retry_attempt + stale_retry_attempt
         # C46: Keep task_id protected from cancel_pending_takeovers across the ENTIRE attempt —
@@ -1808,10 +1955,15 @@ class Protocol1CustodyCoordinator:
                                 adopt_on_approved=adopt_on_approved,
                                 transient_retry_attempt=attempt_index,
                             )
+                    self._uncertain_decide_task_ids.discard(task_id)
                     await self._finish_pending_takeover(
                         task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
                     )
                     return "dropped", None, takeover
+                # C51: custody.decide failed without a definite reply; team_services may have
+                # committed the reassignment before the timeout/disconnect. Keep task_id protected
+                # from drain cancellation until the next attempt reads the authoritative custody row.
+                self._uncertain_decide_task_ids.add(task_id)
                 delay = self._transient_backoff(attempt_index)
                 sig = ("exception", type(exc).__name__)
                 if should_log_refusal is None or should_log_refusal(sig):
@@ -1826,6 +1978,8 @@ class Protocol1CustodyCoordinator:
                     )
                 return "retry_transient", delay, takeover
 
+            # Definite reply received from team_services; answer is no longer uncertain.
+            self._uncertain_decide_task_ids.discard(task_id)
             outcome = str(reply.get("outcome") or "")
             message = str(reply.get("message") or "-")
             if outcome == "ok":
@@ -2072,11 +2226,35 @@ class Protocol1CustodyCoordinator:
                         elapsed,
                     )
                 if delay is not None and delay > 0:
-                    await asyncio.sleep(delay)
+                    if current.task_id in self._uncertain_decide_task_ids:
+                        wake = self._uncertain_wake_events.setdefault(current.task_id, asyncio.Event())
+                        wake.clear()
+                        if self._draining_now():
+                            continue
+                        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+                        wake_task = asyncio.create_task(wake.wait())
+                        try:
+                            _done, pending = await asyncio.wait(
+                                (sleep_task, wake_task),
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for p in pending:
+                                p.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                        except BaseException:
+                            sleep_task.cancel()
+                            wake_task.cancel()
+                            await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+                            raise
+                    else:
+                        await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
         finally:
             self._in_flight_decide_task_ids.discard(takeover.task_id)
+            self._uncertain_decide_task_ids.discard(takeover.task_id)
+            self._uncertain_wake_events.pop(takeover.task_id, None)
             self._approved_unsettled_takeover_task_ids.discard(takeover.task_id)
             current_task = asyncio.current_task()
             if self._takeover_tasks.get(takeover.task_id) is current_task:

@@ -22,13 +22,15 @@ Processes durable frames on ``UA1_TEAM_WORK_<team>``:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.durable_receiver import (
@@ -36,18 +38,23 @@ from custom_transport.protocol1.durable_receiver import (
     DeliveryRefused,
     DurableDelivery,
 )
+from custom_transport.protocol1.state_records import StateRecords
+from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import (
     CustodyRequestRefused,
+    LEGACY_MIGRATION_REQUESTER,
     NewTaskCustodyRequest,
+    STATE_CLAIMED,
     STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
 from team_services.blobs import BlobService
+from team_services.sessions import AGENT_SESSION, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.team_view import TeamViewTaskWriter
 
@@ -67,6 +74,173 @@ def custody_window_for_host(connection_class: str, now: datetime) -> dict[str, A
         ends_at = now.astimezone(timezone.utc) + timedelta(days=INTERMITTENT_CUSTODY_WINDOW_DAYS)
         return {"renewed_by": "reconnection", "ends_at": format_timestamp(ends_at)}
     return {"renewed_by": "host_record", "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS}
+
+
+def _utc_moment(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+async def refresh_trust_revocations(
+    *,
+    installation: str,
+    records: Optional[StateRecords],
+    now: datetime,
+) -> None:
+    """Pull the latest ``revocations.<installation>`` from ``UA1_CERTS`` before revocation checks."""
+
+    if records is None:
+        return
+    with contextlib.suppress(FrameRefused):
+        await records.take_trust_record("revocations", f"revocations.{installation}", now=now)
+
+
+async def holder_host_retired(
+    row: TeamTaskCustodyRecord,
+    *,
+    installation: str,
+    records: Optional[StateRecords],
+    trust: PersistentTrustStore,
+    now: datetime,
+) -> bool:
+    """Return True if the holder's runtime certificate is revoked."""
+
+    runtime = row.holder_runtime_id
+    if not runtime:
+        return False
+    await refresh_trust_revocations(installation=installation, records=records, now=now)
+    with trust.lock:
+        certs = trust.store.certificates_of_runtime(installation, runtime)
+        if certs and trust.store.revoked(certs[-1]):
+            return True
+    if records is not None:
+        prefix = f"host.{installation}.{runtime}."
+        for key in await records.keys("certificate", prefix):
+            with contextlib.suppress(FrameRefused):
+                await records.take_trust_record("certificate", key, now=now)
+    with trust.lock:
+        certs = trust.store.certificates_of_runtime(installation, runtime)
+        return bool(certs) and trust.store.revoked(certs[-1])
+
+
+async def holder_session_ended(
+    row: TeamTaskCustodyRecord,
+    *,
+    team_id: str,
+    installation: str,
+    records: Optional[StateRecords],
+    trust: PersistentTrustStore,
+    now: datetime,
+) -> bool:
+    """Return True if the holder's recorded ``agent_session`` has ended at ``now``."""
+
+    sess_id = row.holder_session_id
+    if not sess_id:
+        return False
+    if records is not None:
+        with contextlib.suppress(FrameRefused):
+            await records.take_trust_record(
+                AGENT_SESSION,
+                session_key(installation, team_id, sess_id),
+                now=now,
+            )
+    with trust.lock:
+        sess = trust.store.agent_session(installation, team_id, sess_id)
+    return sess is not None and sess.ends_at <= now
+
+
+async def custody_window_open_until(
+    row: TeamTaskCustodyRecord,
+    *,
+    team_id: str,
+    installation: Optional[str],
+    records: Optional[StateRecords],
+    trust: Optional[PersistentTrustStore],
+    now: datetime,
+    latest_host_issued_at: Callable[[Optional[str], datetime], datetime],
+    observe_host_issued_at: Optional[Callable[[str, datetime], None]] = None,
+    logger: logging.Logger = _LOGGER,
+) -> Optional[datetime]:
+    """Return the UTC end of ``row``'s open custody window, or ``None`` if expired or holder is gone.
+
+    Shared single source of truth used by both ``CustodyOperations`` (``custody.decide``) and
+    ``TeamCustodyService.maintain()`` (dead-holder ``stop_requested`` sweep).
+    """
+
+    now_utc = _utc_moment(now)
+    # Pre-0.10 migrated rows lack protocol 1 holder runtime/session metadata only until first 0.10 takeover.
+    if row.state != STATE_CLAIMED or (
+        row.requester_id == LEGACY_MIGRATION_REQUESTER
+        and row.holder_runtime_id is None
+        and row.holder_session_id is None
+        and int(row.custody_token) == 1
+    ):
+        return None
+
+    if trust is not None and installation:
+        if await holder_host_retired(
+            row,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now_utc,
+        ):
+            return None
+        if await holder_session_ended(
+            row,
+            team_id=team_id,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now_utc,
+        ):
+            return None
+
+    window = row.custody_window or {
+        "renewed_by": "host_record",
+        "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS,
+    }
+    if window.get("renewed_by") == "reconnection" or (
+        "ends_at" in window and "seconds" not in window and window.get("renewed_by") != "host_record"
+    ):
+        raw_ends_at = str(window["ends_at"]).strip()
+        ends_at = datetime.fromisoformat(raw_ends_at.replace("Z", "+00:00"))
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        else:
+            ends_at = ends_at.astimezone(timezone.utc)
+        window_end = ends_at + timedelta(seconds=CLOCK_SKEW_SECONDS)
+        return window_end if now_utc < window_end else None
+
+    seconds = int(window.get("seconds") or CONNECTED_CUSTODY_WINDOW_SECONDS)
+    holder_runtime = row.holder_runtime_id
+    if holder_runtime and records is not None:
+        try:
+            stored_host = await records.read_report("host", holder_runtime, now=now_utc)
+        except FrameRefused as refused:
+            if refused.code == "revoked":
+                return None
+            logger.warning(
+                "Refused UA1_HOSTS record during custody window check. "
+                "event=custody_host_record_refused team=%s runtime=%s code=%s",
+                team_id,
+                holder_runtime,
+                refused.code,
+            )
+            stored_host = None
+        if stored_host is not None and observe_host_issued_at is not None:
+            observe_host_issued_at(
+                holder_runtime,
+                parse_timestamp(stored_host.record.document.issued_at),
+            )
+
+    latest_issued = latest_host_issued_at(
+        holder_runtime,
+        row.claimed_at or row.updated_at,
+    )
+    window_end = _utc_moment(latest_issued) + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
+    return window_end if now_utc < window_end else None
 
 
 def forwarded_stop_id(stop_id: str, holder_agent_id: str) -> str:
@@ -352,6 +526,41 @@ class TeamCustodyService:
         self._schedule_store = schedule_store
         self._clock = clock
         self._logger = logger
+        self._holder_window_checker: Optional[
+            Callable[[TeamTaskCustodyRecord, datetime], Awaitable[Optional[datetime]]]
+        ] = None
+
+    def set_holder_window_checker(
+        self,
+        checker: Callable[[TeamTaskCustodyRecord, datetime], Awaitable[Optional[datetime]]],
+    ) -> None:
+        """Share ``CustodyOperations``' live host-liveness and custody-window checker."""
+
+        self._holder_window_checker = checker
+
+    async def _holder_custody_window_open_until(
+        self,
+        row: TeamTaskCustodyRecord,
+        *,
+        now: datetime,
+    ) -> Optional[datetime]:
+        if self._holder_window_checker is not None:
+            return await self._holder_window_checker(row, now)
+        # Standalone fallback (e.g. without CustodyOperations): still uses the exact same
+        # custody_window_open_until helper with claimed_at / stop_requested_at as baseline.
+        baseline = row.claimed_at or row.updated_at
+        if row.stop_requested_at is not None and row.stop_requested_at > baseline:
+            baseline = row.stop_requested_at
+        return await custody_window_open_until(
+            row,
+            team_id=self._team_id,
+            installation=self._installation_fn(),
+            records=None,
+            trust=None,
+            now=now,
+            latest_host_issued_at=lambda _rt, _claimed: baseline,
+            logger=self._logger,
+        )
 
     @property
     def repository(self) -> TeamCustodyRepository:
@@ -469,6 +678,22 @@ class TeamCustodyService:
                 )
         if changed and record is not None:
             await self._sync_view_best_effort(record, now)
+            if record.state == STATE_WITHDRAWN:
+                if self._stream_withdrawal is not None:
+                    await self._stream_withdrawal.withdraw_task(req.task_id, record=record)
+                if self._blobs is not None and record.task_id == record.root_task_id:
+                    await self._blobs.mark_request_ended_for_task(
+                        req.task_id,
+                        ended_at=delivery.stored_at,
+                        sender_is_lead=False,
+                        sender_is_team_services=True,
+                    )
+                self._logger.info(
+                    "Applied early stop tombstone to delayed task.request copy. "
+                    "event=team_custody_request_withdrawn_by_early_stop team=%s task_id=%s",
+                    self._team_id,
+                    req.task_id,
+                )
         return status
 
     async def handle_task_claimed(self, delivery: DurableDelivery) -> ReplayStatus:
@@ -732,7 +957,11 @@ class TeamCustodyService:
         if worker_records is None:
             return None
         occurrence = worker_records.for_task(task_id, self._team_id)
-        if occurrence is None or occurrence.agent_id != sender_agent_id:
+        if (
+            occurrence is None
+            or occurrence.agent_id != sender_agent_id
+            or occurrence.finished_at_utc is not None
+        ):
             return None
 
         origin = "schedule_run"
@@ -747,8 +976,12 @@ class TeamCustodyService:
                 origin = "system_work"
 
         if origin != "system_work" and self._people is not None and occurrence.owner_canonical_user_id:
+            from custom_messages.contracts.access_v2 import PersonStanding
+
             person_rec = self._people.store.team_person(self._team_id, occurrence.owner_canonical_user_id)
             if person_rec is not None:
+                if person_rec.standing != PersonStanding.ACTIVE:
+                    return None
                 raw_ref = str(getattr(person_rec, "person_ref", "") or "").strip()
                 person_ref = raw_ref or None
 
@@ -919,6 +1152,13 @@ class TeamCustodyService:
 
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
         sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
+        authority_root_task_id: Optional[str] = None
+        if verified.authority is not None:
+            bound_to = getattr(verified.authority.token, "bound_to", None)
+            if getattr(bound_to, "type", None) == "root_task":
+                bound_id = str(getattr(bound_to, "id", "") or "").strip()
+                if bound_id:
+                    authority_root_task_id = bound_id
         now = self._clock()
         outbox = self._outbox_fn()
         installation = self._installation_fn()
@@ -961,6 +1201,7 @@ class TeamCustodyService:
             sender_is_team_services=sender_is_team_services,
             sender_is_lead=sender_is_lead,
             now=now,
+            authority_root_task_id=authority_root_task_id,
             replay_admission=delivery.admission,
             build_forward_stop_outbox=_build_forward_stop,
         )
@@ -975,6 +1216,17 @@ class TeamCustodyService:
                 result.refusal_reason,
             )
             raise DeliveryRefused(result.refusal_code or "not_holder", task_id=task_id)
+
+        if result.action == "early_stop_recorded":
+            self._logger.info(
+                "Recorded early task.stop tombstone ahead of delayed task.request copy. "
+                "event=team_custody_early_stop_recorded team=%s task_id=%s stop_id=%s sender=%s",
+                self._team_id,
+                task_id,
+                stop_id,
+                sender_agent or "-",
+            )
+            return result.replay_status
 
         if result.action == "withdrawn" and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
@@ -1166,11 +1418,100 @@ class TeamCustodyService:
             await self._sync_view_best_effort(record, moment)
         return closed
 
+    async def sweep_dead_holder_stop_requested(
+        self, *, now: Optional[datetime] = None
+    ) -> list[TeamTaskCustodyRecord]:
+        """Close ``STATE_CLAIMED`` + ``stop_requested`` rows whose holder is dead, ended, or window-expired."""
+
+        moment = now or self._clock()
+        candidates = await asyncio.to_thread(
+            self._repository.list_claimed_stop_requested,
+            self._team_id,
+        )
+        if not candidates:
+            return []
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        closed: list[TeamTaskCustodyRecord] = []
+        for row in candidates:
+            window_end = await self._holder_custody_window_open_until(row, now=moment)
+            if window_end is not None:
+                continue
+
+            def _build_moved(
+                old_row: TeamTaskCustodyRecord,
+                old_holder: str,
+                old_token: int,
+                moved_seq: int,
+            ) -> NewDurableOutboxEntry:
+                assert outbox is not None and installation
+                return outbox.prepare_entry(
+                    kind="custody.moved",
+                    team=self._team_id,
+                    body={
+                        "task_id": old_row.task_id,
+                        "custody_token": max(1, int(old_token)),
+                        "sequence": int(moved_seq),
+                        "reason": "cancelled",
+                    },
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "agent",
+                        "id": old_holder,
+                    },
+                    correlation={
+                        "task_id": old_row.task_id,
+                        "former_holder": old_holder,
+                        "reason": "cancelled",
+                    },
+                )
+
+            updated, moved_entry = await asyncio.to_thread(
+                self._repository.close_dead_holder_stop_requested,
+                team_id=self._team_id,
+                task_id=row.task_id,
+                expected_custody_token=int(row.custody_token),
+                expected_custody_sequence=int(row.custody_sequence),
+                now=moment,
+                build_moved_outbox=_build_moved if (outbox is not None and installation) else None,
+            )
+            if updated is None:
+                continue
+            closed.append(updated)
+            await self._publish_entry_best_effort(moved_entry)
+            if self._blobs is not None and updated.task_id == updated.root_task_id:
+                try:
+                    await self._blobs.mark_request_ended_for_task(
+                        updated.task_id,
+                        ended_at=moment,
+                        sender_is_lead=False,
+                        sender_is_team_services=True,
+                    )
+                except Exception:
+                    self._logger.warning(
+                        "Could not end blob request for dead-holder stopped task. "
+                        "event=team_custody_dead_holder_stop_blob_failed team=%s task_id=%s",
+                        self._team_id,
+                        updated.task_id,
+                        exc_info=True,
+                    )
+            await self._sync_view_best_effort(updated, moment)
+            self._logger.info(
+                "Closed stop_requested custody row whose holder is no longer active. "
+                "event=team_custody_dead_holder_stop_closed team=%s task_id=%s prior_holder=%s",
+                self._team_id,
+                updated.task_id,
+                updated.prior_holder_agent_id or "-",
+            )
+        return closed
+
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired unsent copies, close ended legacy migrated rows, and flush team view."""
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, and flush team view."""
 
         now = self._clock()
         await self.expire_unsent_copies(now=now)
+        await self.sweep_dead_holder_stop_requested(now=now)
         await self.close_finished_legacy_migrated_rows(now=now)
         await self.sync_pending_team_view(now=now)
 

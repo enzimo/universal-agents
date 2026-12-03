@@ -165,6 +165,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     _log_turn_failure(agent, task_id, error)
     now_ts = datetime.now(timezone.utc).isoformat()
     runtime_error = task_runtime_error_message(error)
+    captured_token = getattr(task_info, "custody_token", None)
     try:
         await agent.task_manager.operations_runtime.run(agent.task_manager.fail_task, task_id, runtime_error, now_ts)
     except RuntimeCustodyLost as lost:
@@ -193,7 +194,12 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     if isinstance(error, ProviderLimitExhausted):
         # The typed reason travels with the failure, for the requester's trusted code.
         failed_task = failed_task.model_copy(update={"failure": error.failure})
-    await agent._send_task_error_response(failed_task, task_info.header, task_info.meta, runtime_error)
+    if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1:
+        await agent._send_task_error_response(
+            failed_task, task_info.header, task_info.meta, runtime_error, custody_token=captured_token
+        )
+    else:
+        await agent._send_task_error_response(failed_task, task_info.header, task_info.meta, runtime_error)
 
 
 async def settle_failed_turn(agent: Any, task_id: str, task_info: Any, error: Exception) -> None:

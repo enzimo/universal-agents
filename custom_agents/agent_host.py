@@ -88,6 +88,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import inspect
 import hashlib
 import json
 import logging
@@ -2172,7 +2173,13 @@ class AgentProcessHost:
                     agent_id = str(hosted.agent.id)
                     if agent_id not in drained_ids:
                         try:
-                            await self._drain_one(hosted, reason)
+                            from custom_messages.contracts.worker_handback_v1 import (
+                                WIND_DOWN_PARTITION_HANDOVER,
+                            )
+
+                            await self._drain_one(
+                                hosted, reason, cause=WIND_DOWN_PARTITION_HANDOVER
+                            )
                         except Exception:
                             self.logger.warning(
                                 "Draining an agent for partition handover failed; continuing to deadline. "
@@ -2352,7 +2359,7 @@ class AgentProcessHost:
                 backlog_fn = getattr(outbox, "pending_backlog", None)
                 if callable(backlog_fn):
                     try:
-                        backlog = backlog_fn()
+                        backlog = await asyncio.to_thread(backlog_fn)
                         pending_total += int(getattr(backlog, "count", 0) or 0)
                     except Exception:  # noqa: BLE001
                         pending_total += 1
@@ -2393,8 +2400,10 @@ class AgentProcessHost:
         joined = self.host.live is not None
         reason = (f"Its process runs another message contract ({self.host.contract_sha256}) than its installation "
                   f"({theirs}).")
+        from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
+
         for hosted in list(self.agents.values()):
-            await self._drain_one(hosted, reason)
+            await self._drain_one(hosted, reason, cause=WIND_DOWN_OTHER_CONTRACT)
         # Stop taking work even when publishing the host's status fails.
         if joined:
             await self.host.drain()
@@ -2445,15 +2454,41 @@ class AgentProcessHost:
         self.logger.warning("The process drained and gave up its agents. event=agent_host_drained runtime=%s",
                             self.profile.runtime)
 
-    async def _drain_one(self, hosted: _HostedAgent, reason: Optional[str] = None) -> None:
+    async def _drain_one(
+        self,
+        hosted: _HostedAgent,
+        reason: Optional[str] = None,
+        *,
+        cause: Optional[str] = None,
+    ) -> None:
         """Start draining one agent on its own loop, once."""
 
         if hosted.draining:
             return
         assert self.host is not None
+        from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
+
         reason = reason or (f"Its process runs another message contract ({self.host.contract_sha256}) than its "
                             f"installation ({self.host.installation_contract}).")
-        await self._on_agent_loop_result(hosted, lambda: self.drain_agent(hosted.agent, reason))
+        drain_cause = cause or WIND_DOWN_OTHER_CONTRACT
+        drain_fn: Any = self.drain_agent
+        inspect_target = getattr(drain_fn, "side_effect", None)
+        if not callable(inspect_target):
+            inspect_target = drain_fn
+        supports_cause = False
+        try:
+            sig = inspect.signature(inspect_target)
+            supports_cause = "cause" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_cause = False
+        if supports_cause:
+            await self._on_agent_loop_result(
+                hosted, lambda: drain_fn(hosted.agent, reason, cause=drain_cause)
+            )
+        else:
+            await self._on_agent_loop_result(hosted, lambda: drain_fn(hosted.agent, reason))
         hosted.draining = True
 
     async def _still_holds(self, hosted: _HostedAgent) -> bool:
@@ -2662,11 +2697,17 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             register_confirmation_timeout_handback_hook()
             register_pool_ready_hook()
 
+            from custom_agents.lease_loss_wind_down import is_winding_down
+
             gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
             work_bridge = build_agent_protocol1_work_bridge(
                 agent,
                 host,
-                inbox_ready=lambda: not is_contract_draining(agent) and mailbox_has_room(agent),
+                inbox_ready=lambda: (
+                    not is_contract_draining(agent)
+                    and not is_winding_down(agent)
+                    and mailbox_has_room(agent)
+                ),
                 on_admitted=lambda: schedule_pending_work(agent),
                 gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
             )

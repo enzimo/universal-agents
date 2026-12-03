@@ -742,14 +742,15 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
     assert adapter.publish_subject.await_count == 1
     adapter.publish_subject.reset_mock()
 
-    # 3. Step 8 (.operational ControlInstruction & TaskSteering) allowed!
+    # 3. Step 8 (.operational TaskSteering) allowed, while ControlInstruction is refused even on .operational (SEC-3)!
     assert _is_legacy_moved_gateway_delivery(
         stop_ctrl, stop_env.msg_meta, stop_env.msg_header, transport_subject=f"{TEAM}.operational"
-    ) is False
+    ) is True
     assert _is_legacy_moved_gateway_delivery(
         agent_steer, steer_env.msg_meta, steer_env.msg_header, transport_subject=f"{TEAM}.operational"
     ) is False
-    await adapter.publish(envelope=stop_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
+    with pytest.raises(RuntimeError, match="cannot be published to the legacy operational subject"):
+        await adapter.publish(envelope=stop_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
     await adapter.publish(envelope=steer_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
 
     # 4. Step 8 lead->gateway TaskSteering(STATUS / INTERRUPT_REQUEST) on gateway response route allowed!
@@ -786,7 +787,7 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
     ) is False
     await adapter.publish(envelope=sched_env, routing_key="worker_1")
     await adapter.publish(envelope=access_env, routing_key="lead_1")
-    assert adapter.publish_subject.await_count == 6
+    assert adapter.publish_subject.await_count == 5
 
 
 @pytest.mark.asyncio
@@ -931,7 +932,11 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
     # 1. Real wind-down for startup worker on partition handover -> real task.handback, no exit!
     ag1, tm1 = _make_real_startup_worker("x1", wait_seconds=1800.0)
     _add(tm1, "unstarted_x1")
-    await drain_agent(ag1, "Partition(s) [3] are being handed over away from host worker-host-1.")
+    await drain_agent(
+        ag1,
+        "Partition(s) [3] are being handed over away from host worker-host-1.",
+        cause=WIND_DOWN_PARTITION_HANDOVER,
+    )
     await asyncio.wait_for(ag1._contract_drain.task, timeout=5)
     await asyncio.wait_for(ag1._lease_loss_wind_down.task, timeout=5)
     sent1 = ag1._protocol1_work_bridge.handbacks()
@@ -952,7 +957,11 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
     ag1._lease_loss_wind_down = None
     await asyncio.sleep(0.01)
     _add(tm1, "unstarted_x1")
-    await drain_agent(ag1, "Partition(s) [3] are being handed over away from host worker-host-1.")
+    await drain_agent(
+        ag1,
+        "Partition(s) [3] are being handed over away from host worker-host-1.",
+        cause=WIND_DOWN_PARTITION_HANDOVER,
+    )
     await asyncio.wait_for(ag1._contract_drain.task, timeout=5)
     await asyncio.wait_for(ag1._lease_loss_wind_down.task, timeout=5)
     sent_all = ag1._protocol1_work_bridge.handbacks()

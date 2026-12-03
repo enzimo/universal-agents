@@ -230,16 +230,26 @@ async def discard_runtime_state_for_team_change(
         await agent._finalize_conversation_turn(
             task_info, task_status=ProgressState.FAILED.value
         )
+        captured_token = getattr(task_info, "custody_token", None)
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.fail_task, task_info.task.task_id, error_message, now_ts
         )
         try:
-            await agent._send_task_error_response(
-                task_info.task,
-                task_info.header,
-                task_info.meta,
-                error_message,
-            )
+            if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1:
+                await agent._send_task_error_response(
+                    task_info.task,
+                    task_info.header,
+                    task_info.meta,
+                    error_message,
+                    custody_token=captured_token,
+                )
+            else:
+                await agent._send_task_error_response(
+                    task_info.task,
+                    task_info.header,
+                    task_info.meta,
+                    error_message,
+                )
         except Exception as exc:
             agent._logger.warning(
                 f"[{agent.id}] Failed to send team-change discard response for task "
@@ -925,11 +935,82 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
         or (row.holder_agent_id and row.holder_agent_id != own_id)
     ):
         return
-    reply_target = "team_services"
-    reply_id = ""
-    if row is not None and row.requester_target == "agent" and row.requester_id:
-        reply_target = "agent"
-        reply_id = str(row.requester_id)
+    reply_target, reply_id = await _resolve_adopted_handback_target(agent, row, task_id)
+    # GEN-3: For a TeamLead whose edge-bound root task snapshot disappeared, sending task.handback
+    # to work.team alone leaves custody stranded in STATE_HANDED_BACK forever (gateway never receives
+    # handbacks). Emit a failed task.result to the edge (or withdraw custody) instead.
+    if row is not None and row.requester_target == "edge" and getattr(agent, "is_team_lead", False):
+        reason_text = "Saved task was missing from the former holder's runtime state after takeover approval."
+        send_result = getattr(bridge, "send_task_result", None)
+        if callable(send_result) and row.requester_id and row.delivery_ref:
+            from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
+            from custom_messages.enums import MessageMetaType, ProgressState
+
+            now_iso = _recovery_now(agent).isoformat()
+            failed_task = Task(
+                task_id=task_id,
+                task_type=MessageMetaType.RESPONSE,
+                problem_statement="",
+                errors=[reason_text],
+                task_state=[(ProgressState.FAILED, now_iso)],
+                execution_history=[
+                    TaskHistoryEntry(
+                        agent_id=own_id or str(getattr(agent, "id", "")),
+                        summary=reason_text,
+                        timestamp=now_iso,
+                    )
+                ],
+            )
+            await send_result(
+                task=failed_task,
+                reply_edge=str(row.requester_id),
+                delivery_ref=str(row.delivery_ref),
+                conversation_id=row.conversation_id,
+                custody_version=max(1, int(new_custody_token)),
+                summary=reason_text,
+            )
+            agent._logger.info(
+                "Sent failed protocol 1 task.result to edge for a TeamLead root task whose saved snapshot disappeared. "
+                "event=protocol1_takeover_gone_edge_task_failed agent_id=%s task_id=%s custody_token=%d edge=%s",
+                agent.id,
+                task_id,
+                int(new_custody_token),
+                row.requester_id,
+            )
+            return
+        await bridge.send_task_handback(
+            task_id=task_id,
+            disposition="interrupted",
+            reason=reason_text,
+            reply_target="team_services",
+            reply_id="",
+            custody_token=max(1, int(new_custody_token)),
+            interrupted_at=_recovery_now(agent),
+            deduplicate_unsent=True,
+        )
+        from custom_agents.protocol1_control_work import (
+            can_send_team_stop,
+            deterministic_stop_id,
+            send_protocol1_task_stop,
+        )
+
+        if can_send_team_stop(agent):
+            await send_protocol1_task_stop(
+                agent,
+                task_id=task_id,
+                stop_id=deterministic_stop_id(f"gone_edge_task:{own_id}:{task_id}"),
+                reason=reason_text,
+                cascade_to_subtasks=False,
+            )
+        agent._logger.info(
+            "Closed custody for a TeamLead edge task whose saved snapshot disappeared before adoption. "
+            "event=protocol1_takeover_gone_edge_task_closed agent_id=%s task_id=%s custody_token=%d",
+            agent.id,
+            task_id,
+            int(new_custody_token),
+        )
+        return
+
     await bridge.send_task_handback(
         task_id=task_id,
         disposition="interrupted",
@@ -949,6 +1030,32 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
         reply_target,
         reply_id or "-",
     )
+
+
+async def _resolve_adopted_handback_target(agent: Any, row: Any, task_id: str) -> tuple[str, str]:
+    """Resolve ``(reply_target, reply_id)`` for releasing an adopted worker/delegated task."""
+
+    reply_target = "team_services"
+    reply_id = ""
+    if row is not None and row.requester_target == "agent" and row.requester_id:
+        return "agent", str(row.requester_id)
+    if row is not None and row.requester_target == "edge" and not getattr(agent, "is_team_lead", False):
+        from custom_agents.protocol1_work import _resolve_team_lead_agent_id
+
+        fallback_info = None
+        tm = getattr(agent, "task_manager", None)
+        if tm is not None and task_id:
+            ops = getattr(tm, "operations_runtime", None)
+            if ops is not None and callable(getattr(ops, "run", None)):
+                fallback_info = await ops.run(tm.get_task_info, task_id)
+            else:
+                fallback_info = tm.get_task_info(task_id)
+        lead_id = _resolve_team_lead_agent_id(
+            agent, routing_key=None, fallback_task_info=fallback_info
+        )
+        if lead_id:
+            return "agent", lead_id
+    return reply_target, reply_id
 
 
 async def handle_adopted_task_draining(agent: Any, takeover: Any, new_custody_token: int) -> str:
@@ -982,23 +1089,14 @@ async def handle_adopted_task_draining(agent: Any, takeover: Any, new_custody_to
     if row is not None and row.requester_target == "edge" and getattr(agent, "is_team_lead", False):
         return "adopt"
 
-    reply_target = "team_services"
-    reply_id = ""
-    if row is not None and row.requester_target == "agent" and row.requester_id:
-        reply_target = "agent"
-        reply_id = str(row.requester_id)
-    elif row is not None and row.requester_target == "edge" and not getattr(agent, "is_team_lead", False):
-        from custom_agents.protocol1_work import _resolve_team_lead_agent_id
-
-        lead_id = _resolve_team_lead_agent_id(agent, routing_key=None, fallback_task_id=task_id)
-        if lead_id:
-            reply_target = "agent"
-            reply_id = lead_id
+    reply_target, reply_id = await _resolve_adopted_handback_target(agent, row, task_id)
+    drain_state = getattr(agent, "_contract_drain", None)
+    drain_cause = getattr(drain_state, "cause", None) or WIND_DOWN_OTHER_CONTRACT
 
     await bridge.send_task_handback(
         task_id=task_id,
         disposition="interrupted",
-        reason=f"{WIND_DOWN_OTHER_CONTRACT}: Agent began contract drain during custody takeover.",
+        reason=f"{drain_cause}: Agent began drain during custody takeover.",
         reply_target=reply_target,
         reply_id=reply_id,
         custody_token=max(1, int(new_custody_token)),

@@ -49,7 +49,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 from custom_agents.contract_drain_state import ContractDrain, is_pool_worker
 from custom_messages.contracts.worker_handback_v1 import (
@@ -57,15 +57,6 @@ from custom_messages.contracts.worker_handback_v1 import (
     WIND_DOWN_PARTITION_HANDOVER,
     WindDownCause,
 )
-
-
-def _drain_cause_for_reason(reason: str) -> WindDownCause:
-    """Distinguish partition handover drains from other-message-contract drains (C50.7)."""
-
-    lowered = str(reason or "").lower()
-    if "partition" in lowered and ("handover" in lowered or "handed over" in lowered):
-        return WIND_DOWN_PARTITION_HANDOVER
-    return WIND_DOWN_OTHER_CONTRACT
 
 # How often a pool worker checks whether its running turns ended before it winds down.
 TURN_POLL_SECONDS = 1.0
@@ -95,20 +86,19 @@ async def drain_agent(
     agent: Any,
     reason: str,
     *,
-    cause: Optional[WindDownCause] = None,
+    cause: WindDownCause = WIND_DOWN_OTHER_CONTRACT,
 ) -> None:
     """Drain one agent (module docstring); on its own loop, once. Returns when it took no more new work."""
 
     state = getattr(agent, "_contract_drain", None)
     worker = is_pool_worker(agent)
     can_hand_back = _can_hand_back_on_drain(agent)
-    resolved_cause: WindDownCause = cause or _drain_cause_for_reason(reason)
     if state is None:
         state = ContractDrain(
             reason=reason,
             started_at=datetime.now(timezone.utc),
             holds_back_unstarted=can_hand_back,
-            cause=resolved_cause,
+            cause=cause,
         )
         agent._contract_drain = state
         report = getattr(agent, "_report_record_state", None)
@@ -239,7 +229,29 @@ async def holds_work(agent: Any) -> bool:
     task_manager = agent.task_manager
     unfinished = await task_manager.operations_runtime.run(partial(_unfinished_task_ids, task_manager))
     inbox = getattr(agent, "deferred_inbox", None)
-    return bool(unfinished) or bool(inbox is not None and list(inbox.messages))
+    has_deferred = bool(inbox is not None and list(inbox.messages))
+    # CON-3 / FA-5: If a startup worker's wind-down finished while a late task was admitted,
+    # re-arm wind-down once for any newly appeared unfinished task so host drain never wedges.
+    if (unfinished or has_deferred) and wind_down is not None and wind_down_task is not None and wind_down_task.done():
+        drain_state = getattr(agent, "_contract_drain", None)
+        prior_remaining: frozenset[str] = getattr(wind_down, "last_remaining_ids", frozenset())
+        has_new_unfinished = bool(frozenset(unfinished) - prior_remaining)
+        if (
+            (has_new_unfinished or has_deferred)
+            and drain_state is not None
+            and drain_state.holds_back_unstarted
+            and not wind_down.exit_on_complete
+            and _can_hand_back_on_drain(agent)
+        ):
+            from custom_agents.lease_loss_wind_down import start_lease_loss_wind_down
+
+            start_lease_loss_wind_down(
+                agent,
+                reason=drain_state.reason,
+                cause=drain_state.cause,
+                exit_on_complete=False,
+            )
+    return bool(unfinished) or has_deferred
 
 
 def _unfinished_task_ids(task_manager: Any) -> list[str]:

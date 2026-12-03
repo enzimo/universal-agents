@@ -1375,6 +1375,227 @@ def test_task_steer_and_task_stop_authorization_refusals(tmp_path: Path) -> None
             )
         assert exc_stop.value.reason == "not_holder"
 
+        # EV-3: Unauthorized non-lead, non-requester worker sending task.steer is refused at wire
+        # verification (FrameRefused("wrong_sender")), and task.stop / direct handle_task_steer
+        # from an unauthorized non-requester agent to the REAL holder (worker_2) is refused with
+        # DeliveryRefused("not_holder")!
+        from custom_agents.protocol1_control_work import DecodedTaskSteer, DecodedTaskStop
+        from custom_messages.wire.refusals import FrameRefused
+
+        worker_2 = _make_agent(agent_id="worker_2", is_lead=False, storage_settings=storage_settings)
+        worker_2.task_manager.add_task(
+            "sub_owned_by_w2",
+            parent_task_id="root_1",
+            root_task_id="root_1",
+            enqueue=True,
+        )
+        coord_w2 = Protocol1ControlCoordinator(agent_id="worker_2")
+        with pytest.raises(FrameRefused) as exc_wire_steer:
+            _make_delivery(
+                env=env,
+                sender_id=env["w1_id"],
+                sender_agent="worker_1",
+                sender_session="s-w1",
+                receiver_agent="worker_2",
+                receiver_runtime=env["w2_id"].runtime,
+                kind="task.steer",
+                body=build_task_steer_body(task_id="sub_owned_by_w2", steer_id="s_unauth_w1", action_type="guidance", guidance_text="hijack"),
+                clock=clock,
+            )
+        assert exc_wire_steer.value.code == "wrong_sender"
+
+        # Non-lead non-requester agent invoking handle_task_steer on worker_2 -> DeliveryRefused("not_holder")!
+        unauth_decoded_steer = DecodedTaskSteer(
+            task_id="sub_owned_by_w2",
+            steer_id="s_unauth_agent",
+            person_steering_id=None,
+            action_type="guidance",
+            guidance_source="agent",
+            guidance_text="hijack",
+            attachments=(),
+            replied_message=None,
+            sender_agent_id="worker_1",
+            sender_runtime=env["w1_id"].runtime,
+            sender_is_team_services=False,
+            sender_is_lead=False,
+            expires_at=clock.now + timedelta(minutes=5),
+        )
+        unauth_steer_verified = SimpleNamespace(
+            frame=SimpleNamespace(kind="task.steer", issuer=SimpleNamespace(agent="worker_1", runtime=env["w1_id"].runtime)),
+            certificate=SimpleNamespace(roles=("worker_host",)),
+            session=SimpleNamespace(agent_id="worker_1", role="worker"),
+            authority=None,
+        )
+        with pytest.raises(DeliveryRefused) as exc_unauth_steer:
+            await coord_w2.handle_task_steer(
+                unauth_decoded_steer,
+                unauth_steer_verified,
+                agent=worker_2,
+                team_custody_repo=env["custody_repo"],
+                team_id=TEAM,
+                blob_store=None,
+            )
+        assert exc_unauth_steer.value.reason == "not_holder"
+
+        with pytest.raises(FrameRefused) as exc_wire_stop:
+            _make_delivery(
+                env=env,
+                sender_id=env["w1_id"],
+                sender_agent="worker_1",
+                sender_session="s-w1",
+                receiver_agent="worker_2",
+                receiver_runtime=env["w2_id"].runtime,
+                kind="task.stop",
+                body=build_task_stop_body(task_id="sub_owned_by_w2", stop_id="stop_unauth_w1"),
+                clock=clock,
+            )
+        assert exc_wire_stop.value.code == "wrong_sender"
+
+        unauth_decoded_stop = DecodedTaskStop(
+            task_id="sub_owned_by_w2",
+            stop_id="stop_unauth_agent",
+            reason="unauthorized stop",
+            cascade_to_subtasks=True,
+            sender_agent_id="worker_1",
+            sender_runtime=env["w1_id"].runtime,
+            sender_is_team_services=False,
+            sender_is_lead=False,
+            expires_at=clock.now + timedelta(minutes=5),
+        )
+        with pytest.raises(DeliveryRefused) as exc_unauth_stop:
+            await coord_w2.handle_task_stop(
+                unauth_decoded_stop,
+                unauth_steer_verified,
+                agent=worker_2,
+                team_custody_repo=env["custody_repo"],
+                team_id=TEAM,
+            )
+        assert exc_unauth_stop.value.reason == "not_holder"
+
+        # EV-3: Duplicate task.steer (guidance -> duplicate_guidance, and hold/release replay dedup)
+        # on the real holder via handle_control_delivery!
+        w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
+        w2_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w2_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w2_id"].runtime),
+            js=env["js"],
+        )
+        w2_bridge = build_agent_protocol1_work_bridge(
+            worker_2,
+            w2_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker_2._protocol1_work_bridge = w2_bridge
+        guidance_body = build_task_steer_body(
+            task_id="sub_owned_by_w2",
+            steer_id="steer_dup_guid_1",
+            action_type="guidance",
+            guidance_text="Keep answers concise.",
+        )
+        g_deliv_1 = _make_delivery(
+            env=env,
+            sender_id=env["lead_id"],
+            sender_agent="lead_1",
+            sender_session="s-lead",
+            receiver_agent="worker_2",
+            receiver_runtime=env["w2_id"].runtime,
+            kind="task.steer",
+            body=guidance_body,
+            clock=clock,
+        )
+        assert await w2_bridge.handle_control_delivery(g_deliv_1) is ReplayStatus.NEW
+        # Same message_id -> ReplayStatus.DUPLICATE; new message_id with same steer_id -> duplicate_guidance!
+        assert await w2_bridge.handle_control_delivery(g_deliv_1) is ReplayStatus.DUPLICATE
+        g_deliv_2 = _make_delivery(
+            env=env,
+            sender_id=env["lead_id"],
+            sender_agent="lead_1",
+            sender_session="s-lead",
+            receiver_agent="worker_2",
+            receiver_runtime=env["w2_id"].runtime,
+            kind="task.steer",
+            body=guidance_body,
+            clock=clock,
+        )
+        res_dup_g = await worker_2._protocol1_control_coordinator.handle_task_steer(
+            decode_task_steer(g_deliv_2.verified),
+            g_deliv_2.verified,
+            agent=worker_2,
+            team_custody_repo=env["custody_repo"],
+            team_id=TEAM,
+            blob_store=None,
+        )
+        assert res_dup_g == "duplicate_guidance"
+        # Hold / release replay dedup by message_id:
+        hold_deliv = _make_delivery(
+            env=env,
+            sender_id=env["lead_id"],
+            sender_agent="lead_1",
+            sender_session="s-lead",
+            receiver_agent="worker_2",
+            receiver_runtime=env["w2_id"].runtime,
+            kind="task.steer",
+            body=build_task_steer_body(task_id="sub_owned_by_w2", steer_id="steer_hold_dup", action_type="hold"),
+            clock=clock,
+        )
+        assert await w2_bridge.handle_control_delivery(hold_deliv) is ReplayStatus.NEW
+        assert await w2_bridge.handle_control_delivery(hold_deliv) is ReplayStatus.DUPLICATE
+        hold_entries = [
+            e
+            for e in (worker_2.task_manager.get_task_info("sub_owned_by_w2").task.execution_history or [])
+            if (e.details or {}).get("steer_id") == "steer_hold_dup"
+        ]
+        assert len(hold_entries) == 1
+
+        # EV-3: cascade_to_subtasks=True vs False passes through stop execution faithfully!
+        seen_cascade: list[bool] = []
+        from custom_agents import protocol1_control_work as pcw
+
+        orig_resolver = pcw._resolve_task_stop_executor
+
+        async def _capture_cascade(_ag: Any, *, cascade_to_subtasks: bool, **_kw: Any) -> dict[str, Any]:
+            seen_cascade.append(cascade_to_subtasks)
+            return {}
+
+        pcw._resolve_task_stop_executor = lambda: _capture_cascade  # type: ignore[assignment]
+        try:
+            for flag, tid, sid in (
+                (False, "sub_owned_by_w2", "stop_casc_false"),
+                (True, "sub_owned_by_w2_b", "stop_casc_true"),
+            ):
+                if tid != "sub_owned_by_w2":
+                    worker_2.task_manager.add_task(
+                        tid, parent_task_id="root_1", root_task_id="root_1", enqueue=True
+                    )
+                stop_c = _make_delivery(
+                    env=env,
+                    sender_id=env["lead_id"],
+                    sender_agent="lead_1",
+                    sender_session="s-lead",
+                    receiver_agent="worker_2",
+                    receiver_runtime=env["w2_id"].runtime,
+                    kind="task.stop",
+                    body=build_task_stop_body(
+                        task_id=tid,
+                        stop_id=sid,
+                        cascade_to_subtasks=flag,
+                    ),
+                    clock=clock,
+                )
+                await coord_w2.handle_task_stop(
+                    decode_task_stop(stop_c.verified),
+                    stop_c.verified,
+                    agent=worker_2,
+                    team_custody_repo=env["custody_repo"],
+                    team_id=TEAM,
+                )
+        finally:
+            pcw._resolve_task_stop_executor = orig_resolver
+        assert seen_cascade == [False, True]
+
     asyncio.run(_run())
 
 

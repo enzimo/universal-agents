@@ -536,6 +536,7 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        custody_service.set_holder_window_checker(custody_operations.holder_custody_window_open_until)
         families.append(custody_operations.family())
         work_inbox = TeamWorkInbox(
             team_id=team_id,
