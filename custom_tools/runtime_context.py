@@ -20,7 +20,6 @@ grants and model keys of whichever turn started last.
 from __future__ import annotations
 
 import asyncio
-import logging
 import secrets
 import threading
 from collections.abc import Iterable, Iterator
@@ -166,7 +165,6 @@ _MAX_TOOL_CALL_GRANTS = 4096
 _tool_call_state_lock = threading.Lock()
 _active_tool_calls: dict[str, ToolCallScope] = {}
 _tool_call_grants: dict[str, dict[tuple[Any, ...], set[str]]] = {}
-_logger = logging.getLogger(__name__)
 
 
 def active_tool_call() -> ToolCallScope | None:
@@ -216,17 +214,14 @@ def drop_active_tool_call() -> None:
     _active_tool_call.set(None)
 
 
-def begin_tool_call(task_id: str | None, tool_call_id: str | None = None) -> ToolCallScope:
+def begin_tool_call(task_id: str | None) -> ToolCallScope:
     """Activate fresh tool-call-scoped memory with a newly minted per-call token.
 
     Scopes do not nest (fail-closed): any previous scope bound in this context
-    is dropped unconditionally before the new scope begins, regardless of
-    ``tool_call_id`` (repeated or empty ids can never inherit a prior call's
-    spent grants). ``tool_call_id`` is accepted only for diagnostic context and
-    is never used as a lookup key.
+    is dropped unconditionally before the new scope begins, so a subsequent
+    call can never inherit a prior call's spent grants.
     """
 
-    del tool_call_id  # Never key per-call memory on model-supplied ids.
     drop_active_tool_call()
     work = _task_work.get()
     scope = ToolCallScope(
@@ -264,7 +259,7 @@ def end_tool_call(scope: ToolCallScope | None = None) -> None:
 
 
 @contextmanager
-def tool_call_scope(task_id: str | None, tool_call_id: str | None = None) -> Iterator[ToolCallScope]:
+def tool_call_scope(task_id: str | None) -> Iterator[ToolCallScope]:
     """Bind fresh tool-call-scoped memory for one tool call and drop it on exit.
 
     Scopes are explicitly non-nested (fail-closed): entering a second scope in
@@ -273,7 +268,7 @@ def tool_call_scope(task_id: str | None, tool_call_id: str | None = None) -> Ite
     leave a detached scope handle behind.
     """
 
-    scope = begin_tool_call(task_id, tool_call_id)
+    scope = begin_tool_call(task_id)
     try:
         yield scope
     finally:

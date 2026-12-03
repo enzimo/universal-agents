@@ -632,7 +632,7 @@ def test_tool_call_one_time_folder_memory_levels_subfolders_blocks_and_isolation
         ),
     )
 
-    with tool_call_scope("task-scope-1", "call-read-1"):
+    with tool_call_scope("task-scope-1"):
         # First check (status) consumes the one-time READ grant.
         loc, entry = file_access.status(env.reports / "a.txt", agent=agent_member)
         assert entry is not None and loc.path == (env.reports / "a.txt").resolve()
@@ -671,8 +671,8 @@ def test_tool_call_one_time_folder_memory_levels_subfolders_blocks_and_isolation
             file_access.status(env.archive / "x.txt", agent=agent_member)
         assert other_folder_exc.value.reason_code == file_access.ACCESS_DENIED
 
-        # Another tool call id, another task, or another person cannot reuse call-read-1's memory.
-        with tool_call_scope("task-scope-1", "call-other"):
+        # Another tool call, another task, or another person cannot reuse the first call's memory.
+        with tool_call_scope("task-scope-1"):
             refused_call = decide_folder_use(agent_member, "data/reports/a.txt", is_file=True, level=AccessLevel.READ)
             assert refused_call is not None and not refused_call.allowed
 
@@ -700,7 +700,7 @@ def test_tool_call_one_time_folder_memory_levels_subfolders_blocks_and_isolation
             uses_remaining=1,
         ),
     )
-    with tool_call_scope("task-scope-write", "call-write-1"):
+    with tool_call_scope("task-scope-write"):
         file_access.write_text(env.reports / "w.txt", "written", agent=agent_write)
         assert env.repo.get(g_write.grant_id).uses_remaining == 0
         assert file_access.read_text(env.reports / "w.txt", agent=agent_write)[1] == "written"
@@ -781,12 +781,12 @@ def test_tool_call_one_time_folder_memory_is_dropped_after_tool_error(env) -> No
         ),
     )
     with pytest.raises(RuntimeError, match="boom"):
-        with tool_call_scope("task-err-2", "call-err-scope"):
+        with tool_call_scope("task-err-2"):
             file_access.status(target, agent=agent_err2)
             assert env.repo.get(g_person2.grant_id).uses_remaining == 0
             raise RuntimeError("boom")
 
-    with tool_call_scope("task-err-2", "call-err-scope"):
+    with tool_call_scope("task-err-2"):
         with pytest.raises(PathPolicyError) as exc_info:
             file_access.read_bytes(target, agent=agent_err2)
         assert exc_info.value.reason_code == file_access.ACCESS_DENIED
@@ -825,7 +825,7 @@ def test_tool_call_one_time_memory_refuses_existing_file_block_in_same_folder(en
     (env.reports / "a.txt").write_text("allowed-a", encoding="utf-8")
     (env.reports / "b.txt").write_text("blocked-secret", encoding="utf-8")
 
-    with tool_call_scope("task-c12-existing-block", "call-c12-1"):
+    with tool_call_scope("task-c12-existing-block"):
         assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "allowed-a"
         assert env.repo.get(g_person.grant_id).uses_remaining == 0
 
@@ -855,7 +855,7 @@ def test_tool_call_one_time_memory_refuses_block_or_revocation_placed_mid_call(e
     )
     (env.reports / "a.txt").write_text("alpha", encoding="utf-8")
 
-    with tool_call_scope("task-c12-mid-block", "call-c12-mid"):
+    with tool_call_scope("task-c12-mid-block"):
         assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "alpha"
         assert env.repo.get(g_person.grant_id).uses_remaining == 0
 
@@ -920,12 +920,12 @@ def test_tool_call_one_time_memory_follows_shared_folder_and_shared_file_scope(e
             reason="one-time shared folder",
         ),
     )
-    with tool_call_scope("task-c15-shared-dir", "call-dir-1"):
+    with tool_call_scope("task-c15-shared-dir"):
         assert file_access.read_text(shared_dir / "x.txt", agent=agent_dir)[1] == "from-x"
         assert env.repo.get(g_dir.grant_id).uses_remaining == 0
         assert file_access.read_text(shared_dir / "y.txt", agent=agent_dir)[1] == "from-y"
 
-    with tool_call_scope("task-c15-shared-dir", "call-dir-2"):
+    with tool_call_scope("task-c15-shared-dir"):
         with pytest.raises(PathPolicyError) as exc_dir2:
             file_access.read_text(shared_dir / "x.txt", agent=agent_dir)
         assert exc_dir2.value.reason_code == file_access.ACCESS_DENIED
@@ -948,7 +948,7 @@ def test_tool_call_one_time_memory_follows_shared_folder_and_shared_file_scope(e
             reason="one-time shared single file",
         ),
     )
-    with tool_call_scope("task-c15-shared-file", "call-file-1"):
+    with tool_call_scope("task-c15-shared-file"):
         assert file_access.status(only_file, agent=agent_file)[1] is not None
         assert env.repo.get(g_file.grant_id).uses_remaining == 0
         assert file_access.read_text(only_file, agent=agent_file)[1] == "only-shared"
@@ -1039,7 +1039,7 @@ def test_tool_call_one_time_memory_preserves_second_unused_grant_on_repeat_check
     (env.reports / "sub" / "a.txt").write_text("alpha", encoding="utf-8")
     (env.reports / "sub" / "b.txt").write_text("beta", encoding="utf-8")
 
-    with tool_call_scope("task-c12-two-grants", "call-1"):
+    with tool_call_scope("task-c12-two-grants"):
         assert file_access.read_text(env.reports / "sub" / "a.txt", agent=agent_member)[1] == "alpha"
         assert env.repo.get(g_narrow.grant_id).uses_remaining == 0
         assert env.repo.get(g_broad.grant_id).uses_remaining == 1
@@ -1050,7 +1050,7 @@ def test_tool_call_one_time_memory_preserves_second_unused_grant_on_repeat_check
         assert env.repo.get(g_broad.grant_id).uses_remaining == 1
 
     # A second tool call can still spend g_broad once.
-    with tool_call_scope("task-c12-two-grants", "call-2"):
+    with tool_call_scope("task-c12-two-grants"):
         assert file_access.read_text(env.reports / "sub" / "b.txt", agent=agent_member)[1] == "beta"
         assert env.repo.get(g_broad.grant_id).uses_remaining == 0
 
@@ -1115,13 +1115,13 @@ def test_tool_call_one_time_write_grant_allows_read_then_write_once_and_refuses_
     target = env.reports / "doc.txt"
     target.write_text("before", encoding="utf-8")
 
-    with tool_call_scope("task-c17-read-then-write", "call-rw-1"):
+    with tool_call_scope("task-c17-read-then-write"):
         assert file_access.read_text(target, agent=agent_member)[1] == "before"
         assert env.repo.get(g_write.grant_id).uses_remaining == 0
         file_access.write_text(target, "after", agent=agent_member)
         assert target.read_text(encoding="utf-8") == "after"
 
-    with tool_call_scope("task-c17-read-then-write", "call-rw-2"):
+    with tool_call_scope("task-c17-read-then-write"):
         with pytest.raises(PathPolicyError) as exc_info:
             file_access.write_text(target, "second-call", agent=agent_member)
         assert exc_info.value.reason_code == file_access.ACCESS_DENIED
@@ -1171,7 +1171,7 @@ def test_folder_allow_cache_listing_and_sibling_read_never_bypass_single_file_bl
 
 
 def test_duplicate_concurrent_tool_call_id_never_shares_or_drops_one_time_memory(env) -> None:
-    """C21 / F3: concurrent calls with the same model-supplied tool_call_id get isolated per-call tokens."""
+    """C21 / F3: concurrent tool calls in separate contexts get isolated per-call tokens."""
 
     import contextvars
 
@@ -1200,17 +1200,17 @@ def test_duplicate_concurrent_tool_call_id_never_shares_or_drops_one_time_memory
     from custom_agents.folder_access import begin_tool_call, end_tool_call
 
     def _run_call_b() -> None:
-        with tool_call_scope("task-c21-dup", "dup-call-1"):
+        with tool_call_scope("task-c21-dup"):
             with pytest.raises(PathPolicyError) as exc_info:
                 file_access.read_text(first_file, agent=agent_member)
             assert exc_info.value.reason_code == file_access.ACCESS_DENIED
 
-    scope_a = ctx_a.run(begin_tool_call, "task-c21-dup", "dup-call-1")
+    scope_a = ctx_a.run(begin_tool_call, "task-c21-dup")
     try:
         assert ctx_a.run(file_access.read_text, first_file, agent=agent_member)[1] == "one"
         assert env.repo.get(g_person.grant_id).uses_remaining == 0
 
-        # Call B starts concurrently in context B with the exact same tool_call_id.
+        # Call B starts concurrently in context B for the same task.
         # Because per-call memory is keyed by a freshly minted per-call token,
         # Call B gets its own empty memory and is refused without disturbing Call A.
         ctx_b.run(_run_call_b)
@@ -1220,8 +1220,8 @@ def test_duplicate_concurrent_tool_call_id_never_shares_or_drops_one_time_memory
     finally:
         ctx_a.run(end_tool_call, scope_a)
 
-    # After Call A finishes, the same id in a subsequent call starts fresh with no memory and is refused.
-    with tool_call_scope("task-c21-dup", "dup-call-1"):
+    # After Call A finishes, a subsequent call starts fresh with no memory and is refused.
+    with tool_call_scope("task-c21-dup"):
         with pytest.raises(PathPolicyError) as exc_info:
             file_access.read_text(first_file, agent=agent_member)
         assert exc_info.value.reason_code == file_access.ACCESS_DENIED
@@ -1248,7 +1248,7 @@ def test_concurrent_task_work_for_same_task_does_not_wipe_running_tool_call_memo
     )
 
     with rc.task_work("task-f2"):
-        with tool_call_scope("task-f2", "call-1"):
+        with tool_call_scope("task-f2"):
             first = decide_folder_use(agent, "data/reports/a.txt", is_file=True, level=AccessLevel.READ)
             assert first is not None and first.allowed and first.consumed_grant_ids == (grant.grant_id,)
             again = decide_folder_use(agent, "data/reports/b.txt", is_file=True, level=AccessLevel.READ)
@@ -1266,14 +1266,14 @@ def test_concurrent_task_work_for_same_task_does_not_wipe_running_tool_call_memo
             assert third is not None and third.allowed
 
         # Exiting the call's OWN task_work drops any unwound scope started inside it.
-        leaked = rc.begin_tool_call("task-f2", "call-leaked")
+        leaked = rc.begin_tool_call("task-f2")
         assert leaked.call_token in rc._active_tool_calls
 
     assert leaked.call_token not in rc._active_tool_calls
     assert rc.active_tool_call() is None
 
     # Task-end callback (forget_task_tool_calls) still drops scopes for that task_id.
-    outside_scope = rc.begin_tool_call("task-f2", "call-outside")
+    outside_scope = rc.begin_tool_call("task-f2")
     assert outside_scope.call_token in rc._active_tool_calls
     rc.forget_task_tool_calls("task-f2")
     assert outside_scope.call_token not in rc._active_tool_calls
@@ -1281,7 +1281,7 @@ def test_concurrent_task_work_for_same_task_does_not_wipe_running_tool_call_memo
 
 
 def test_stale_tool_call_memory_dropped_on_same_id_empty_id_unknown_tool_none_task_and_nesting(env) -> None:
-    """F3: unwound scopes never survive same-id reuse, empty toolUseId, unknown tools, task_id=None, or nesting."""
+    """F3: unwound scopes never survive repeat calls, empty toolUseId, unknown tools, task_id=None, or nesting."""
 
     import asyncio
     from strands.hooks import BeforeToolCallEvent
@@ -1304,32 +1304,39 @@ def test_stale_tool_call_memory_dropped_on_same_id_empty_id_unknown_tool_none_ta
 
     with rc.task_work("task-f3"):
         # Call 1 spends the one-time grant and unwinds WITHOUT end_tool_call.
-        scope1 = rc.begin_tool_call("task-f3", "call-1")
+        scope1 = rc.begin_tool_call("task-f3")
         d1 = decide_folder_use(agent, "data/reports/a.txt", is_file=True, level=AccessLevel.READ)
         assert d1 is not None and d1.allowed and d1.consumed_grant_ids == (grant.grant_id,)
         assert env.repo.get(grant.grant_id).uses_remaining == 0
 
-        # 1. Next call with the SAME tool_call_id drops scope1 and gets a fresh token -> refused.
-        scope2 = rc.begin_tool_call("task-f3", "call-1")
+        # 1. Next begin_tool_call drops scope1 and mints a fresh token -> refused.
+        scope2 = rc.begin_tool_call("task-f3")
         assert scope2.call_token != scope1.call_token
         assert scope1.call_token not in rc._active_tool_calls
         d2 = decide_folder_use(agent, "data/reports/b.txt", is_file=True, level=AccessLevel.READ)
         assert d2 is not None and not d2.allowed
 
-        # 2. Next call with EMPTY tool_call_id via begin_tool_call drops previous -> refused.
+        # 2, 3 & 4. AccessDecisionHook.before_tool_call inside the same asyncio turn context:
+        # repeated toolUseId, empty toolUseId, and unknown tool (selected_tool=None) all drop stale scope.
         rc.remember_tool_call_grants(scope2.call_token, ("id",), (grant.grant_id,))
-        scope3 = rc.begin_tool_call("task-f3", "")
-        assert scope2.call_token not in rc._active_tool_calls
-        assert scope3.call_token != scope2.call_token
-        d3 = decide_folder_use(agent, "data/reports/b.txt", is_file=True, level=AccessLevel.READ)
-        assert d3 is not None and not d3.allowed
-
-        # 3 & 4. AccessDecisionHook.before_tool_call inside the same asyncio turn context:
-        # empty toolUseId drops stale scope -> refused; unknown tool (selected_tool=None) clears active scope.
-        rc.remember_tool_call_grants(scope3.call_token, ("id",), (grant.grant_id,))
         hook = AccessDecisionHook(agent)
 
         async def _run_hook_checks() -> None:
+            ev_same = BeforeToolCallEvent(
+                agent=agent,
+                selected_tool=object(),
+                tool_use={"name": "file_read", "toolUseId": "call-1", "input": {"path": "data/reports/b.txt"}},
+                invocation_state={},
+            )
+            await hook.before_tool_call(ev_same)
+            assert not ev_same.cancel_tool
+            assert scope2.call_token not in rc._active_tool_calls
+            after_same = rc.active_tool_call()
+            assert after_same is not None
+            d_same = decide_folder_use(agent, "data/reports/b.txt", is_file=True, level=AccessLevel.READ)
+            assert d_same is not None and not d_same.allowed
+
+            rc.remember_tool_call_grants(after_same.call_token, ("id",), (grant.grant_id,))
             ev_empty = BeforeToolCallEvent(
                 agent=agent,
                 selected_tool=object(),
@@ -1338,7 +1345,7 @@ def test_stale_tool_call_memory_dropped_on_same_id_empty_id_unknown_tool_none_ta
             )
             await hook.before_tool_call(ev_empty)
             assert not ev_empty.cancel_tool
-            assert scope3.call_token not in rc._active_tool_calls
+            assert after_same.call_token not in rc._active_tool_calls
             d4 = decide_folder_use(agent, "data/reports/b.txt", is_file=True, level=AccessLevel.READ)
             assert d4 is not None and not d4.allowed
 
@@ -1356,12 +1363,12 @@ def test_stale_tool_call_memory_dropped_on_same_id_empty_id_unknown_tool_none_ta
             assert stale_before_unknown.call_token not in rc._active_tool_calls
 
         asyncio.run(_run_hook_checks())
-        assert scope3.call_token not in rc._active_tool_calls
+        assert scope2.call_token not in rc._active_tool_calls
 
     # 5. task_work(None) cleans up any unwound scope on exit with zero leak.
     rc.clear_all_tool_call_grants()
     with rc.task_work(None):
-        no_task_scope = rc.begin_tool_call(None, "call-no-task")
+        no_task_scope = rc.begin_tool_call(None)
         rc.remember_tool_call_grants(no_task_scope.call_token, ("id",), ("g-leaked",))
         assert no_task_scope.call_token in rc._active_tool_calls
     assert rc._active_tool_calls == {}
@@ -1369,9 +1376,9 @@ def test_stale_tool_call_memory_dropped_on_same_id_empty_id_unknown_tool_none_ta
     assert rc.active_tool_call() is None
 
     # 6. Nested tool_call_scope is explicitly non-nested (fail-closed): outer dropped, no zombie on exit.
-    with tool_call_scope("task-f3", "outer") as outer:
+    with tool_call_scope("task-f3") as outer:
         rc.remember_tool_call_grants(outer.call_token, ("id",), ("g1",))
-        with tool_call_scope("task-f3", "inner") as inner:
+        with tool_call_scope("task-f3") as inner:
             assert outer.call_token not in rc._active_tool_calls
             assert rc.active_tool_call() == inner
         assert rc.active_tool_call() is None
