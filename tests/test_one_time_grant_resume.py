@@ -797,27 +797,22 @@ def test_revocation_after_eligibility_refuses_consumption(
     cedar = CedarAccessClient(binary=str(BINARY))
     try:
         service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM)
-        read_grant = repo.get
-        consume = repo.consume
+        consume_all = repo.consume_all
 
-        def read_then_revoke(grant_id: str):
-            snapshot = read_grant(grant_id)
-            assert snapshot is not None and snapshot.status.value == "active"
+        def consume_after_revocation(grant_ids: Any, *, at: datetime) -> tuple[str, ...]:
+            ids = tuple(grant_ids)
+            assert ids == (grant.grant_id,)
             if revocation == "revoke":
                 other_writer.revoke(
-                    grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
+                    grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
                 )
             else:
-                assert grant_id in other_writer.end_task_grants(TEAM, [ua_agent.work_id], at=NOW)
-            assert other_writer.get(grant_id).status.value == "revoked"
-            return snapshot
+                assert grant.grant_id in other_writer.end_task_grants(TEAM, [ua_agent.work_id], at=NOW)
+            revoked_row = other_writer.get(grant.grant_id)
+            assert revoked_row is not None and revoked_row.status.value == "revoked"
+            return consume_all(ids, at=at)
 
-        def consume_after_revocation(grant_id: str, *, at: datetime):
-            with monkeypatch.context() as patch:
-                patch.setattr(repo, "get", read_then_revoke)
-                return consume(grant_id, at=at)
-
-        monkeypatch.setattr(repo, "consume", consume_after_revocation)
+        monkeypatch.setattr(repo, "consume_all", consume_after_revocation)
         result = decide_once(service, ua_agent.work_id, consume=True)
 
         assert not result.allowed
@@ -984,3 +979,41 @@ def test_consume_and_claim_change_concurrent_race_allows_exactly_one(store_setti
     assert uses_taken(store_settings, g1) == 1
     stored_g1 = repo.get(g1.grant_id)
     assert stored_g1 is not None and stored_g1.uses_remaining == 0
+
+
+def test_consume_and_claim_change_with_valid_approval_and_bad_grant_raises_plain_conflict_and_retries(
+    store_settings: Any,
+) -> None:
+    """Valid unclaimed approval + spent/revoked grant raises plain AccessStoreConflict and leaves both intact."""
+
+    ua_agent = worker(store_settings)
+    g_fresh = give_one_use(store_settings, ua_agent, "apply_change")
+    g_spent = give_one_use(store_settings, ua_agent, "set_up_tools")
+    g_revoked = give_one_use(store_settings, ua_agent, "list_execution_profiles")
+    repo = AccessRepository(store_settings)
+    req = _granted_change_request("access_req_bad_grant_1")
+    repo.create_request(req)
+
+    repo.consume_all((g_spent.grant_id,), at=NOW)
+    repo.revoke(g_revoked.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+    version_before = repo.version(TEAM)
+
+    for bad_id in (g_spent.grant_id, g_revoked.grant_id):
+        for order in ((g_fresh.grant_id, bad_id), (bad_id, g_fresh.grant_id)):
+            with pytest.raises(AccessStoreConflict) as exc_info:
+                repo.consume_and_claim_change(order, req.request_id, at=NOW)
+            assert type(exc_info.value) is AccessStoreConflict
+            assert not isinstance(exc_info.value, ChangeClaimConflict)
+            stored_fresh = repo.get(g_fresh.grant_id)
+            assert stored_fresh is not None and stored_fresh.uses_remaining == 1
+            assert uses_taken(store_settings, g_fresh) == 0
+            assert repo.version(TEAM) == version_before
+            stored_req = repo.get_request(req.request_id)
+            assert stored_req is not None and stored_req.applied_at_utc is None
+
+    claimed = repo.consume_and_claim_change((g_fresh.grant_id,), req.request_id, at=NOW)
+    assert claimed.applied_at_utc == NOW
+    stored_fresh = repo.get(g_fresh.grant_id)
+    assert stored_fresh is not None and stored_fresh.uses_remaining == 0
+    assert uses_taken(store_settings, g_fresh) == 1
+    assert repo.version(TEAM) == version_before + 1

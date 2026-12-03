@@ -1389,32 +1389,6 @@ class AccessRepository:
             conn.commit()
         return targets
 
-    def consume(self, grant_id: str, *, at: datetime) -> None:
-        """Atomically consume one remaining use of an active grant, or raise if none is left.
-
-        The guarded ``UPDATE ... WHERE status = 'active' AND uses_remaining > 0``
-        runs inside a write transaction, so sibling calls, concurrent calls, or
-        repeated calls after restarts can never share a single one-time use.
-        """
-
-        grant = self.get(grant_id)
-        if grant is None:
-            raise KeyError(grant_id)
-        p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
-            updated = conn.execute(
-                f"UPDATE access_grants SET uses_remaining = uses_remaining - 1 "
-                f"WHERE grant_id={p} AND status={p} AND uses_remaining > 0",
-                (grant_id, GrantStatus.ACTIVE.value),
-            )
-            if getattr(updated, "rowcount", 1) != 1:
-                conn.commit()
-                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.")
-            self._event(conn, self._new_event(grant, "grant_consumed", None, at))
-            self._bump(conn, grant.team_id)
-            conn.commit()
-
     def revoke_all(self, team_id: str, grant_ids: Iterable[str], *, actor: SubjectRefV1, at: datetime) -> list[str]:
         """Revoke several grants (one entry) and what was handed down from them, in one transaction."""
 

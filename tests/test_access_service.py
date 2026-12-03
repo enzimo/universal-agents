@@ -559,3 +559,197 @@ def test_curation_standard_access_belongs_only_to_the_curator_and_people(world, 
         assert not allowed(service, other, None, operation)
     assert not allowed(service, LEAD, BOB, operation)
     assert not allowed(service, BOA, BOB, operation)
+
+
+def test_person_side_one_time_grant_is_consumed_once_including_agent_none(world):
+    """F14: person-side one-time grants are consumed on the first allowed call, with or without an agent."""
+
+    service, _clock = world
+    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    # Agent holds a lasting team-wide grant; Bob holds only a one-time grant for this task.
+    service.grant_by_person(ALICE, spec(BOA_TYPE, PORTAINER, WRITE))
+    person_grant = service.grant_by_person(
+        ALICE,
+        spec(bob_subject, PORTAINER, WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
+    )
+    restart = portainer(service, "POST", "/api/stacks/1/restart")
+
+    first = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-1")
+    assert first.allowed
+    assert first.consumed_grant_ids == (person_grant.grant_id,)
+    assert service.store.get(person_grant.grant_id).uses_remaining == 0
+
+    second = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-1")
+    assert not second.allowed
+
+    # Person-only decision (agent=None) also consumes a person-side one-time grant once.
+    solo_grant = service.grant_by_person(
+        ALICE,
+        spec(bob_subject, PORTAINER, WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-2", uses_remaining=1),
+    )
+    first_solo = service.decide(agent=None, person=BOB, resolution=restart, task_id="task-2")
+    assert first_solo.allowed
+    assert first_solo.consumed_grant_ids == (solo_grant.grant_id,)
+    assert service.store.get(solo_grant.grant_id).uses_remaining == 0
+    assert not service.decide(agent=None, person=BOB, resolution=restart, task_id="task-2").allowed
+
+
+def test_cross_side_one_time_consumption_is_all_or_nothing_on_race(world, monkeypatch):
+    """If the person-side one-time grant is spent in a race, the agent-side one-time grant keeps its use."""
+
+    service, _clock = world
+    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    agent_grant = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            PORTAINER,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-race",
+            uses_remaining=1,
+        ),
+    )
+    person_grant = service.grant_by_person(
+        ALICE,
+        spec(bob_subject, PORTAINER, WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-race", uses_remaining=1),
+    )
+    restart = portainer(service, "POST", "/api/stacks/1/restart")
+
+    real_consume_all = service.store.consume_all
+
+    def spend_person_before_consume(grant_ids, *, at):
+        ids = tuple(grant_ids)
+        assert set(ids) == {agent_grant.grant_id, person_grant.grant_id}
+        real_consume_all((person_grant.grant_id,), at=at)
+        return real_consume_all(ids, at=at)
+
+    monkeypatch.setattr(service.store, "consume_all", spend_person_before_consume)
+    denied = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-race")
+    assert not denied.allowed
+    assert denied.consumed_grant_ids == ()
+    assert service.store.get(agent_grant.grant_id).uses_remaining == 1
+
+
+def test_unlimited_and_builtin_permits_preserve_one_time_grants_on_both_sides(world):
+    """A side with an unlimited or built-in permit consumes nothing, keeping its one-time grant intact."""
+
+    service, _clock = world
+    worker_role = SubjectRefV1(kind=SubjectKind.ROLE, id=f"{TEAM}/worker")
+    alice_subject = SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id)
+
+    # Agent holds a lasting READ grant (via role) plus a one-time WRITE step-up grant (via agent type).
+    service.grant_by_person(ALICE, spec(worker_role, GOOGLE, READ))
+    step_up = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            GOOGLE,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-step",
+            uses_remaining=1,
+        ),
+    )
+    # Admin (ALICE) also holds a one-time person grant; std:admin already permits her side.
+    admin_one_time = service.store.create(
+        spec(
+            alice_subject,
+            PORTAINER,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-step",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_admin_once"})
+    )
+    service.grant_by_person(ALICE, spec(BOA_TYPE, PORTAINER, WRITE))
+
+    read_decision = service.decide(agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "search", "x"]), task_id="task-step")
+    assert read_decision.allowed
+    assert read_decision.consumed_grant_ids == ()
+    assert service.store.get(step_up.grant_id).uses_remaining == 1
+
+    write_decision = service.decide(
+        agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "send", "--to", "a@b.c"]), task_id="task-step"
+    )
+    assert write_decision.allowed
+    assert write_decision.consumed_grant_ids == (step_up.grant_id,)
+    assert service.store.get(step_up.grant_id).uses_remaining == 0
+
+    admin_decision = service.decide(
+        agent=BOA, person=ALICE, resolution=portainer(service, "POST", "/api/stacks/1/restart"), task_id="task-step"
+    )
+    assert admin_decision.allowed
+    assert admin_decision.consumed_grant_ids == ()
+    assert service.store.get(admin_one_time.grant_id).uses_remaining == 1
+
+
+def test_multiple_one_time_grants_on_one_side_consume_only_one_deterministically(world):
+    """When two one-time grants both allow a side, only the lower-level/narrower/older one is spent."""
+
+    service, clock = world
+    worker_role = SubjectRefV1(kind=SubjectKind.ROLE, id=f"{TEAM}/worker")
+    # 1. Level preference: READ is consumed before WRITE on a READ call.
+    g_write = service.store.create(
+        spec(
+            worker_role,
+            GOOGLE,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-multi",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_a_write", "created_at_utc": clock.now - timedelta(minutes=5)})
+    )
+    g_read = service.store.create(
+        spec(
+            BOA_TYPE,
+            GOOGLE,
+            READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-multi",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_z_read", "created_at_utc": clock.now})
+    )
+    first = service.decide(agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "search", "x"]), task_id="task-multi")
+    assert first.allowed
+    assert first.consumed_grant_ids == (g_read.grant_id,)
+    assert service.store.get(g_read.grant_id).uses_remaining == 0
+    assert service.store.get(g_write.grant_id).uses_remaining == 1
+
+    # Second call (WRITE) now uses the preserved WRITE one-time grant.
+    second = service.decide(
+        agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "send", "--to", "a@b.c"]), task_id="task-multi"
+    )
+    assert second.allowed
+    assert second.consumed_grant_ids == (g_write.grant_id,)
+    assert service.store.get(g_write.grant_id).uses_remaining == 0
+
+    # 2. Narrowness preference: TOOL is consumed before TOOL_SET at the same level.
+    g_set = service.store.create(
+        spec(
+            worker_role,
+            TargetRefV1(kind=TargetKind.TOOL_SET, id="standard"),
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-narrow",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_set_write", "created_at_utc": clock.now - timedelta(minutes=5)})
+    )
+    g_tool = service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-narrow",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_tool_write", "created_at_utc": clock.now})
+    )
+    publish = service.catalog.resolve_function("publish_single_page_site")
+    d_narrow = service.decide(agent=BOA, person=ALICE, resolution=publish, task_id="task-narrow")
+    assert d_narrow.allowed
+    assert d_narrow.consumed_grant_ids == (g_tool.grant_id,)
+    assert service.store.get(g_tool.grant_id).uses_remaining == 0
+    assert service.store.get(g_set.grant_id).uses_remaining == 1

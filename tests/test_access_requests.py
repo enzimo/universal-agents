@@ -326,3 +326,40 @@ def test_the_team_lead_keeps_what_it_asked_for_in_a_scheduled_run_for_itself(req
     assert grant.subject == SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
     assert uses(requests, replace(lead_in_digest, schedule_id="triage"), OWNER, "cli:x#auth.status", task_id="run-2")
     assert not uses(requests, replace(WORKER, schedule_id="digest"), OWNER, "cli:x#auth.status", task_id="run-3")
+
+
+def test_one_time_approval_when_person_lacks_access_is_spent_once_even_with_lasting_agent_grant(requests) -> None:
+    """F14 / A2: approving a one-time request for a member who lacked access consumes the person's grant once."""
+
+    # Team-wide lasting grant for the worker, so the agent side always passes on lasting access.
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=WORKER.type_subject(),
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    # Member still lacks access to cli:x, so the request opens an admin review with person_lacks_access.
+    outcome = ask(requests, target=X_POSTS, level=AccessLevel.READ, person=MEMBER, lifetime=GrantLifetime.ONE_TIME)
+    assert outcome.waiting and outcome.request is not None and outcome.request.person_lacks_access
+
+    decided = requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert decided.status is AccessRequestStatus.GRANTED
+    person_grants = [
+        grant
+        for grant_id in decided.grant_ids
+        if (grant := requests.service.store.get(grant_id)) is not None and grant.subject.kind is SubjectKind.USER
+    ]
+    assert len(person_grants) == 1
+    assert person_grants[0].lifetime is GrantLifetime.ONE_TIME and person_grants[0].uses_remaining == 1
+
+    # First call uses the person's one-time grant; second call in the same request is refused
+    # even though the worker holds a lasting team-wide grant.
+    assert uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert requests.service.store.get(person_grants[0].grant_id).uses_remaining == 0
+    assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")

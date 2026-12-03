@@ -30,7 +30,7 @@ import logging
 import os
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -108,6 +108,14 @@ def _root_of(real: Path, scope: WorkspaceScope, agent: Any) -> tuple[Path, bool]
     raise PathPolicyError(f"No registered folder holds {real}.", reason_code=UNSAFE_PATH)
 
 
+def _resolve_location(
+    raw: str | Path, *, for_write: bool, scope: WorkspaceScope, agent: Any
+) -> tuple[Path, FileLocation]:
+    real = ensure_allowed_path(str(raw), for_write=for_write, agent=agent)
+    root, task_folder = _root_of(real, scope, agent)
+    return real, FileLocation(root, real.relative_to(root).parts, task_folder)
+
+
 def locate(
     raw: str | Path, *, for_write: bool = False, agent: Any = None, is_file: bool | None = True
 ) -> FileLocation:
@@ -119,34 +127,62 @@ def locate(
 
     agent = agent if agent is not None else get_agent_ref()
     scope = current_workspace_scope(agent)
-    real = ensure_allowed_path(str(raw), for_write=for_write, agent=agent)
-    root, task_folder = _root_of(real, scope, agent)
-    _decide(real, scope, for_write=for_write, agent=agent, is_file=is_file)
-    return FileLocation(root, real.relative_to(root).parts, task_folder)
+    real, location = _resolve_location(raw, for_write=for_write, scope=scope, agent=agent)
+    _decide_paths(((real, for_write, is_file),), scope, agent=agent)
+    return location
 
 
-def _decide(real: Path, scope: WorkspaceScope, *, for_write: bool, agent: Any, is_file: bool | None) -> None:
-    """Ask the access service about a path in a registered folder root.
+def _collect_folder_checks(
+    items: Sequence[tuple[Path, bool, bool | None]], scope: WorkspaceScope, *, agent: Any
+) -> tuple[list[Any], list[Path]]:
+    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
+    from custom_agents.folder_access import FolderCheck
 
-    The read-only skill folders are judged by the folder rules alone.
+    checks: list[Any] = []
+    checked_paths: list[Path] = []
+    for real, for_write, is_file in items:
+        target_id = roots.folder_id_of(real)
+        if target_id is None:
+            continue
+        resolved_is_file = (not os.path.isdir(real)) if is_file is None else is_file
+        checks.append(
+            FolderCheck(
+                target_id=target_id,
+                is_file=resolved_is_file,
+                level=AccessLevel.WRITE if for_write else AccessLevel.READ,
+            )
+        )
+        checked_paths.append(real)
+    return checks, checked_paths
+
+
+def _decide_paths(
+    items: Sequence[tuple[Path, bool, bool | None]], scope: WorkspaceScope, *, agent: Any
+) -> None:
+    """Ask the access service about one or more paths in registered folder roots.
+
+    The read-only skill folders are judged by the folder rules alone. Multi-path
+    tool calls (``move_file``) pass all paths together so one-time grants are
+    deduplicated and consumed in one all-or-nothing write.
     """
 
-    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
-    target_id = roots.folder_id_of(real)
-    if target_id is None or agent is None:
+    if agent is None:
         return
-    if is_file is None:
-        is_file = not os.path.isdir(real)
-    from custom_agents.folder_access import decide_folder_use
+    checks, checked_paths = _collect_folder_checks(items, scope, agent=agent)
+    if not checks:
+        return
+    from custom_agents.folder_access import decide_folders_use
 
     try:
-        decision = decide_folder_use(
-            agent, target_id, is_file=is_file, level=AccessLevel.WRITE if for_write else AccessLevel.READ
-        )
+        decisions = decide_folders_use(agent, checks)
     except RuntimeError as exc:
-        raise PathPolicyError(f"The access check for {real} could not run: {exc}", reason_code=ACCESS_DENIED) from exc
-    if decision is not None and not decision.allowed:
-        raise PathPolicyError(f"{decision.reason} {decision.next_step}".strip(), reason_code=ACCESS_DENIED)
+        target_desc = checked_paths[0] if len(checked_paths) == 1 else ", ".join(str(path) for path in checked_paths)
+        raise PathPolicyError(f"The access check for {target_desc} could not run: {exc}", reason_code=ACCESS_DENIED) from exc
+    if decisions is None:
+        return
+    denied = next((decision for decision in decisions if not decision.allowed), None)
+    if denied is not None:
+        raise PathPolicyError(f"{denied.reason} {denied.next_step}".strip(), reason_code=ACCESS_DENIED)
 
 
 def _for_writing(raw: str | Path, agent: Any, *, is_file: bool = True) -> FileLocation:
@@ -303,13 +339,23 @@ def move_file(
     """Copy or move one file between folders the agent may use; never overwrites.
 
     A move needs write access where the file is (it is removed there) and
-    where it goes; a copy needs read access to the source. The content is read
-    once without following links and written as a new file, so a file that
-    already exists at the destination is left alone.
+    where it goes; a copy needs read access to the source. Both paths are
+    checked together before any one-time grant is used, so a move within one
+    folder uses that folder's one-time grant once, a move across two folders
+    uses each needed one-time grant together, and a refused destination leaves
+    the source grant unused. The content is read once without following links
+    and written as a new file, so a file that already exists at the destination
+    is left alone.
     """
 
-    origin = locate(source, for_write=not keep_original, agent=agent)
-    target = _for_writing(destination, agent)
+    resolved_agent = agent if agent is not None else get_agent_ref()
+    scope = current_workspace_scope(resolved_agent)
+    source_write = not keep_original
+    real_origin, origin = _resolve_location(source, for_write=source_write, scope=scope, agent=resolved_agent)
+    real_target, target = _resolve_location(destination, for_write=True, scope=scope, agent=resolved_agent)
+    _decide_paths(((real_origin, source_write, True), (real_target, True, True)), scope, agent=resolved_agent)
+    if target.task_folder:
+        target.root.mkdir(parents=True, exist_ok=True)
     with _safely(origin):
         data = safe_open.read_bytes(origin.root, origin.parts, max_bytes=MAX_MOVE_BYTES)
     with _safely(target):
