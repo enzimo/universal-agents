@@ -394,4 +394,3 @@ def test_former_holder_cannot_resurrect_handed_back_or_cancelled_task(manager, n
         )["tasks"]
     ]
     assert persisted_tasks == ["large"]
-

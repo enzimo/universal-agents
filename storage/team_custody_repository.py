@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 
-from custom_messages.wire.kinds import KINDS as _WIRE_KINDS
 from storage.config import StorageSettings
 from storage.operation_outcomes import (
     CommandOutcome,
@@ -66,9 +65,11 @@ TEAM_EARLY_STOPS_TABLE = "team_services_early_stops"
 LEGACY_CUSTODY_TABLE = "runtime_task_custody"
 LEGACY_MIGRATION_REQUESTER = "legacy_migration"
 SCHEDULE_OCCURRENCE_REQUESTER = "schedule_occurrence"
-# Match the longest task.request frame lifetime (7 days) so a delayed outbox retry never
-# outlives its early-stop tombstone (F8 / C59).
-EARLY_STOP_TTL_SECONDS = int(_WIRE_KINDS["task.request"].expiry_seconds or (7 * 24 * 60 * 60))
+# Match the longest task.request frame lifetime (7 days; parity with
+# custom_messages.wire.kinds.KINDS["task.request"].expiry_seconds is verified in
+# tests/test_step7b_fix1_regressions.py so importing this module does not load wire models)
+# so a delayed outbox retry never outlives its early-stop tombstone (F8 / C59).
+EARLY_STOP_TTL_SECONDS = 7 * 24 * 60 * 60
 
 STATE_QUEUED = "queued"
 STATE_CLAIMED = "claimed"
