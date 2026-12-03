@@ -1394,3 +1394,190 @@ def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() 
     d_denied = _resume_directive(SimpleNamespace(), denied_req, ["req-prop-1"])
     assert "not approved" in d_denied and "nothing was applied" in d_denied
     assert "have already been applied" not in d_denied
+
+
+def test_waiting_for_task_filters_by_agent_id_or_agent_type_and_orders_deterministically(storage) -> None:
+    """C05: waiting_for_task filters optionally by agent_id/agent_type and orders by (created_at, request_id)."""
+
+    from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestV1
+
+    store = AccessRepository(storage)
+    t0 = datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc)
+
+    def _req(
+        request_id: str,
+        *,
+        agent_id: str,
+        agent_type: str,
+        task_id: str = "task-order",
+        created_at: datetime = t0,
+        status: AccessRequestStatus = AccessRequestStatus.WAITING,
+    ) -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id=request_id,
+            team_id=TEAM,
+            requester_agent_id=agent_id,
+            requester_agent_type=agent_type,
+            person_id=OWNER.person_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{agent_type}"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.READ,
+            reason="need schedules",
+            task_id=task_id,
+            work_id=task_id,
+            status=status,
+            created_at_utc=created_at,
+        )
+
+    store.create_request(_req("req_b", agent_id="agent-w2", agent_type="WebResearchAgent", created_at=t0))
+    store.create_request(_req("req_a", agent_id="agent-w1", agent_type="WebResearchAgent", created_at=t0))
+    store.create_request(
+        _req("req_c", agent_id="agent-lead", agent_type="TeamArchitect", created_at=t0 + timedelta(seconds=5))
+    )
+    store.create_request(
+        _req(
+            "req_denied",
+            agent_id="agent-w1",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.DENIED,
+            created_at=t0 - timedelta(seconds=5),
+        )
+    )
+    store.create_request(_req("req_other_task", agent_id="agent-w1", agent_type="WebResearchAgent", task_id="task-other"))
+
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "task-order")] == ["req_a", "req_b", "req_c"]
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "task-order", agent_id="agent-w1")] == ["req_a"]
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "task-order", agent_type="WebResearchAgent")] == [
+        "req_a",
+        "req_b",
+    ]
+    assert [
+        r.request_id
+        for r in store.waiting_for_task(TEAM, "task-order", agent_id="agent-w2", agent_type="WebResearchAgent")
+    ] == ["req_b"]
+
+
+@pytest.mark.asyncio
+async def test_a1_request_access_crash_window_reuses_waiting_request_and_never_reuses_decided(
+    storage, tmp_path: Path, caplog
+) -> None:
+    """A1: crash after request_access submit before blocker save reuses the WAITING Inbox card on retry."""
+
+    import logging
+
+    from access_control.inbox import StoredAccessInbox
+    from access_control.requests import AccessRequests
+
+    signed = a_request()
+    worker = make_agent(storage, tmp_path, agent_type="WebResearchAgent", request=signed, task_id="task-a1-req")
+    worker.task_manager.get_next_task_to_process()
+    worker.task_manager.update_main_task_state(
+        "task-a1-req", ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat()
+    )
+    set_agent_ref(worker)
+
+    # First attempt: submit succeeds and produces a pending durable wait, then process crashes before blocker save.
+    with task_work("task-a1-req"):
+        first = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Initial wording before crash",
+                tool_context=Context("tu-a1-1"),
+                tool_id="cli:github",
+            )
+        )
+        assert pending_durable_wait() is not None
+    assert first["status"] == "waiting"
+    req_id = first["request_id"]
+    assert get_human_interaction_blocker(worker.task_manager, "task-a1-req") is None
+
+    # Simulate restart on a new worker process id for the same task and agent type.
+    worker.id = "agent-WebResearchAgent-restarted"
+
+    # Retry with reworded reason: must reuse the same WAITING request, rebind agent_id, and open no second card.
+    with caplog.at_level(logging.INFO, logger="access_control.requests"):
+        with task_work("task-a1-req"):
+            retried = json.loads(
+                tools.request_access._tool_func(
+                    level="read",
+                    reason="Reworded reason after crash recovery",
+                    tool_context=Context("tu-a1-2"),
+                    tool_id="cli:github",
+                )
+            )
+            wait_req = pending_durable_wait()
+    assert retried["status"] == "waiting"
+    assert retried["request_id"] == req_id
+    assert wait_req is not None and wait_req.wait_id == req_id
+    assert "event=access_request_reused" in caplog.text
+
+    store = AccessRepository(storage)
+    all_reqs = store.list_requests(TEAM)
+    assert [r.request_id for r in all_reqs] == [req_id]
+    assert all_reqs[0].requester_agent_id == "agent-WebResearchAgent-restarted"
+
+    # DurableWaitRefused on a reused request must NOT withdraw the existing WAITING card.
+    with task_work("task-a1-req", can_pause=False):
+        refused = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Retry on unpausable turn",
+                tool_context=Context("tu-a1-unpausable"),
+                tool_id="cli:github",
+            )
+        )
+    assert refused["status"] == "refused"
+    assert store.get_request(req_id).status is AccessRequestStatus.WAITING
+
+    # Different level or different target must create a new request instead of reusing req_id.
+    with task_work("task-a1-req"):
+        diff_level = json.loads(
+            tools.request_access._tool_func(
+                level="write",
+                reason="Need write access instead",
+                tool_context=Context("tu-a1-write"),
+                tool_id="cli:github",
+            )
+        )
+    assert diff_level["status"] == "waiting" and diff_level["request_id"] != req_id
+    with task_work("task-a1-req"):
+        diff_tool = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Also need google",
+                tool_context=Context("tu-a1-google"),
+                tool_id="cli:google",
+            )
+        )
+    assert diff_tool["status"] == "waiting" and diff_tool["request_id"] not in {req_id, diff_level["request_id"]}
+
+    # Pause durably on the reused request and decide it: task must resume cleanly.
+    info = worker.task_manager.get_task_info("task-a1-req")
+    await durable_wait_runtime.pause_for_durable_wait(
+        worker, wait_request=wait_req, task=info.task, msg_meta=info.meta
+    )
+    assert worker.task_manager.get_task_info("task-a1-req").state == ProgressState.WAITING
+    service = access_runtime.runtime_access(worker).service
+    people = AccessRequests(service=service, inbox=StoredAccessInbox(store), lead_agent_type="TeamArchitect")
+    people.decide(req_id, OWNER, AccessReviewChoice.DENY, note="Not now")
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-a1-deny", team_id=TEAM, request_id=req_id),
+        msg_header=MessageHeader(),
+        msg_meta=MessageMeta(),
+    )
+    assert worker.task_manager.get_task_info("task-a1-req").state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(worker.task_manager, "task-a1-req") is None
+
+    # A decided (DENIED) request must NEVER be reused: asking again creates a brand-new request.
+    with task_work("task-a1-req"):
+        after_deny = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Ask again after denial",
+                tool_context=Context("tu-a1-after-deny"),
+                tool_id="cli:github",
+            )
+        )
+    assert after_deny["status"] == "waiting"
+    assert after_deny["request_id"] != req_id

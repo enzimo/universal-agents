@@ -1823,15 +1823,30 @@ class AccessRepository:
             conn.commit()
         return moved
 
-    def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
+    def waiting_for_task(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
+        """Waiting requests for one task, oldest first, optionally filtered by agent id or agent type."""
+
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p} "
+                "ORDER BY created_at, request_id",
                 (team_id, task_id, AccessRequestStatus.WAITING.value),
             ).fetchall()
         requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
-        return [request for request in requests if request.requester_agent_id == agent_id]
+        return [
+            request
+            for request in requests
+            if (agent_id is None or request.requester_agent_id == agent_id)
+            and (agent_type is None or request.requester_agent_type == agent_type)
+        ]
 
     def change_requests_for_task(
         self,

@@ -157,7 +157,11 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
 
     withdrawn: list[tuple[str, str]] = []
     service = SimpleNamespace(
-        store=SimpleNamespace(waiting_for_task=lambda team, agent_id, task_id: [SimpleNamespace(request_id="req_1")]),
+        store=SimpleNamespace(
+            waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: (
+                [SimpleNamespace(request_id="req_1")] if agent_id == "worker_1" and task_id == "T" else []
+            )
+        ),
         end_task_grants=lambda ids: pytest.fail("a released task must not end the request's access"),
     )
     requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))

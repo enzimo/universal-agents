@@ -287,10 +287,10 @@ class AccessWorkflowV2(WorkflowModel):
         return any(link.setup_request_id == setup_request_id for link in (*linked, *self.unassigned_setups))
 
     def incomplete_dependencies(self, step: WorkflowStepV2) -> list[str]:
-        """The step's prerequisites that are not complete yet."""
+        """The step's prerequisites that are not closed yet (complete or omitted)."""
 
         states = {item.step_id: item.state for item in self.steps}
-        return [key for key in step.depends_on if states.get(key) != WorkflowStepState.COMPLETE]
+        return [key for key in step.depends_on if states.get(key) not in CLOSED_STEP_STATES]
 
 
 class WorkflowEventV2(WorkflowModel):

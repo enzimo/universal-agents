@@ -62,6 +62,7 @@ from access_control.proposals import (
     ACCESS_PROPOSAL_KIND,
     ProposalCompiler,
     ProposalRefused,
+    find_waiting_proposal_request,
     load_changeable_tool_file,
     proposal_summary,
     with_mcp_defaults,
@@ -768,7 +769,7 @@ def apply_by_agreement(
     return applied
 
 
-def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -> AccessRequestV1:
+def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -> tuple[AccessRequestV1, bool]:
     from custom_agents.access_runtime import runtime_access, runtime_requests, task_access
     from custom_tools.workspace_scope import _protected, runtime_layout
 
@@ -806,6 +807,15 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
             service.store, service.team_id, tool_id, now=service.clock()
         ),
     ).compile(proposal, person=person, task_id=principal.work_id)
+    existing = find_waiting_proposal_request(
+        requests,
+        requester=principal,
+        person=person,
+        proposal=compiled.proposal,
+        task_id=task_id,
+    )
+    if existing is not None:
+        return existing, False
     change_id = new_id("proposal")
     service.store.save_plan(
         service.team_id,
@@ -837,7 +847,7 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
     )
     if outcome.request is None:
         raise HandDownRefused("Proposals are always reviewed by an administrator; nothing was applied.")
-    return outcome.request
+    return outcome.request, True
 
 
 def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_context: ToolContext) -> dict[str, Any]:
@@ -856,7 +866,7 @@ def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_cont
     tool_name = str(tool_context.tool_use.get("name") or "propose_access_change")
     with durable_wait_reservation():
         check_can_start_durable_wait(ACCESS_REQUEST_INTERRUPT_KIND)
-        request = _submit(agent, build(), tool_context)
+        request, created_request = _submit(agent, build(), tool_context)
         if request.status is AccessRequestStatus.WAITING:
             try:
                 request_durable_wait(
@@ -872,10 +882,11 @@ def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_cont
                     tool_use_id=tool_use_id,
                 )
             except DurableWaitRefused as exc:
-                try:
-                    runtime_requests(agent).withdraw(request.request_id, why=str(exc))
-                except HandDownRefused:
-                    pass
+                if created_request:
+                    try:
+                        runtime_requests(agent).withdraw(request.request_id, why=str(exc))
+                    except HandDownRefused:
+                        pass
                 raise
     service = runtime_requests(agent).service
     return _result(request, service.store, service.catalog)

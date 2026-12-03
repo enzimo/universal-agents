@@ -102,6 +102,7 @@ WORK_STEP_ID = "do_the_work"
 # Workflow event codes for what trusted code, not the agent, did on a step.
 ACCESS_REQUESTED_CODE = "access_requested"
 ACCESS_APPROVED_CODE = "access_approved"
+SETUP_SUPERSEDED_CODE = "setup_superseded"
 
 
 class RunPieceV1(BaseModel):

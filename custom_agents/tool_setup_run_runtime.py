@@ -654,12 +654,37 @@ def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) ->
         )
 
 
+async def _run_for_access_decision(agent: Any, task_id: str, request_id: str) -> ToolSetupRunV1 | None:
+    """Resolve the setup run awaiting ``request_id``, preferring the task's active blocker and active WAITING runs."""
+
+    manager = agent.task_manager
+    blocker = await manager.operations_runtime.run(partial(get_human_interaction_blocker, manager), task_id)
+    if is_setup_run_blocker(blocker):
+        blocker_run_id = str((blocker or {}).get("run_id") or "").strip()
+        if blocker_run_id:
+            blocker_run = await _load(agent, blocker_run_id)
+            if blocker_run is not None and piece_for_request(blocker_run, request_id) is not None:
+                return blocker_run
+    runs = await asyncio.to_thread(run_repository(agent).for_task, team_id=str(agent.team_id), task_id=task_id)
+    waiting = next(
+        (
+            item
+            for item in reversed(runs)
+            if item.status == RUN_WAITING and piece_for_request(item, request_id) is not None
+        ),
+        None,
+    )
+    if waiting is not None:
+        return waiting
+    return next((item for item in reversed(runs) if piece_for_request(item, request_id) is not None), None)
+
+
 async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, meta: Any) -> bool:
     """Apply a decision on one of a run's access requests; False when no run waits for it."""
 
     if not request.task_id:
         return False
-    run = await _run_for(agent, str(request.task_id), lambda item: piece_for_request(item, request.request_id))
+    run = await _run_for_access_decision(agent, str(request.task_id), request.request_id)
     if run is None:
         return False
     async with _lock(agent, run.run_id):

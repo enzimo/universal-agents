@@ -23,6 +23,7 @@ EVENT_EXPLANATIONS = {
     "setup_not_on_step": "A setup page matched no single step; the page lists it separately.",
     "access_requested": "Trusted code asked for the access this step needs, when a tool was being set up.",
     "access_approved": "Trusted code closed this step: every access it needed was approved or handed on.",
+    "setup_superseded": "Trusted code closed this setup step because a newer tool setup run replaced it.",
     "agent_reported_outcome_unknown": "The agent reported that the step's external result is uncertain; it must be checked before retrying.",
     "source_task_reconciliation_requested": "The task tried to finish with unfinished steps. Its answer was held back, and the task ran again at once to finish or report them.",
     "source_task_completion_rejected": "The task tried to finish again without changing the unfinished steps. It was stopped as failed, and the person was told.",

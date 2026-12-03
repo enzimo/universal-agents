@@ -91,8 +91,10 @@ from access_control.tool_removals import (
     tool_removal_rows,
     with_tool_removal_baselines,
 )
+from pydantic import ValidationError
+
 from access_control.decisions import AccessService, HandDownRefused
-from access_control.entities import PersonPrincipal, agent_type_id
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_type_id
 from access_control.folders import FOLDER_ROOT_USERS, FolderIdError, grantable_folder_id
 from access_control.grant_entries import GrantPlan
 from access_control.mcp_servers import default_proposal_grants
@@ -102,6 +104,7 @@ from access_control.stale_blocks import active_operation_blocks_for_tool, report
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessProposalV1,
+    AccessRequestKind,
     AccessRequestStatus,
     AccessRequestV1,
     AccountLinkV1,
@@ -162,6 +165,136 @@ def proposal_digest(proposal: AccessProposalV1) -> str:
         if link.get("link_purpose") == LinkPurpose.ACCOUNT.value:
             link.pop("link_purpose", None)
     return contract_digest(payload)
+
+
+def proposal_content_digest(proposal: AccessProposalV1) -> str:
+    """SHA-256 of a proposal's structured content for crash-window deduplication.
+
+    Omits model-written prose so a retried call after a crash reuses the
+    existing WAITING Inbox card even when the model rewords its text:
+    - omits top-level ``title`` and ``reason``;
+    - omits per-item ``reason`` on ``grants`` and ``blocks``;
+    - omits per-item ``purpose`` on ``account_links``.
+
+    Hashes every structured item field that determines what will be applied:
+    - ``schema_version``;
+    - ``tools`` (tool_id, display_name, description, hosts, routes,
+      uses_credential, credential_injections, gate_injections, setup);
+    - ``tool_changes`` (same HTTP tool fields plus previous_definition_digest);
+    - ``tool_removals`` (tool_id, expected_sha256);
+    - ``clis`` (tool_id, display_name, description, installed_cli,
+      credential_injections, link_owners, setup);
+    - ``mcp_servers`` (connection_id, record_digest);
+    - ``grants`` (agent_type, target, level, lifetime, delegation_depth);
+    - ``blocks`` (agent_type, target);
+    - ``account_links`` (tool_id, owner, link_purpose);
+    - ``data_folders`` (name, path, writable);
+    - ``revoke_grant_ids``.
+
+    The approved plan digest on ``ChangeProposalV1`` remains ``proposal_digest``
+    so the reviewer's Inbox card keeps its original title, reason, and digest.
+    """
+
+    payload = {
+        "schema_version": proposal.schema_version,
+        "tools": [item.model_dump(mode="json") for item in proposal.tools],
+        "tool_changes": [item.model_dump(mode="json") for item in proposal.tool_changes],
+        "tool_removals": [item.model_dump(mode="json") for item in proposal.tool_removals],
+        "clis": [item.model_dump(mode="json") for item in proposal.clis],
+        "mcp_servers": [item.model_dump(mode="json") for item in proposal.mcp_servers],
+        "grants": [
+            {
+                "agent_type": item.agent_type,
+                "target": item.target.model_dump(mode="json"),
+                "level": item.level.value,
+                "lifetime": item.lifetime,
+                "delegation_depth": item.delegation_depth,
+            }
+            for item in proposal.grants
+        ],
+        "blocks": [
+            {
+                "agent_type": item.agent_type,
+                "target": item.target.model_dump(mode="json"),
+            }
+            for item in proposal.blocks
+        ],
+        "account_links": [
+            {
+                "tool_id": item.tool_id,
+                "owner": item.owner,
+                "link_purpose": item.link_purpose.value,
+            }
+            for item in proposal.account_links
+        ],
+        "data_folders": [item.model_dump(mode="json") for item in proposal.data_folders],
+        "revoke_grant_ids": list(proposal.revoke_grant_ids),
+    }
+    return contract_digest(payload)
+
+
+def find_waiting_proposal_request(
+    requests: AccessRequests,
+    *,
+    requester: AgentPrincipal,
+    person: PersonPrincipal | None,
+    proposal: AccessProposalV1,
+    task_id: str | None,
+) -> AccessRequestV1 | None:
+    """Find a WAITING access-proposal request of this task with the same structured content.
+
+    Only WAITING requests of the same task, person, and requester agent type are
+    matched; decided or withdrawn proposals are never reused. Rebinds
+    ``requester_agent_id`` when the task resumed on a new process id, and
+    returns None if the request was decided concurrently.
+    """
+
+    if not task_id:
+        return None
+    person_id = person.person_id if person else None
+    want_digest = proposal_content_digest(proposal)
+    candidates = requests.service.store.waiting_for_task(
+        requests.service.team_id, task_id, agent_type=requester.agent_type
+    )
+    for candidate in candidates:
+        if (
+            candidate.status is not AccessRequestStatus.WAITING
+            or candidate.kind is not AccessRequestKind.CHANGE
+            or candidate.change is None
+            or candidate.change.kind != ACCESS_PROPOSAL_KIND
+            or candidate.requester_agent_type != requester.agent_type
+            or candidate.person_id != person_id
+        ):
+            continue
+        stored = requests.service.store.get_plan(candidate.change.change_id)
+        if stored is None or stored[1] != ACCESS_PROPOSAL_KIND:
+            continue
+        try:
+            stored_proposal = AccessProposalV1.model_validate(stored[3])
+        except ValidationError as exc:
+            logger.warning(
+                "Skipped unreadable stored proposal plan during deduplication. "
+                "event=proposal_dedupe_plan_unreadable request_id=%s change_id=%s error=%s",
+                candidate.request_id,
+                candidate.change.change_id,
+                type(exc).__name__,
+            )
+            continue
+        if proposal_content_digest(stored_proposal) != want_digest:
+            continue
+        rebound = requests.rebind_waiting_request(candidate, requester)
+        if rebound is None:
+            continue
+        logger.info(
+            "Reused existing waiting access proposal on retry. event=proposal_request_reused "
+            "request_id=%s change_id=%s task_id=%s agent_type=%s",
+            rebound.request_id,
+            candidate.change.change_id,
+            task_id,
+            requester.agent_type,
+        )
+        return rebound
+    return None
 
 
 def _no_mcp_records(_connection_id: str) -> MCPConnectionRecordV1 | None:
@@ -1678,8 +1811,10 @@ __all__ = [
     "ProposalCompiler",
     "ProposalRefused",
     "check_tool_removal_conflicts",
+    "find_waiting_proposal_request",
     "load_changeable_tool_file",
     "load_removable_tool_file",
+    "proposal_content_digest",
     "proposal_digest",
     "proposal_summary",
     "with_mcp_defaults",

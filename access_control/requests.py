@@ -243,6 +243,7 @@ class RequestOutcome:
     request: AccessRequestV1 | None = None
     grant: GrantV1 | None = None
     already_held: bool = False
+    reused: bool = False
 
     @property
     def waiting(self) -> bool:
@@ -468,6 +469,76 @@ class AccessRequests:
             raise ValueError(f"Access for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
         return self.service.clock() + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
 
+    def rebind_waiting_request(
+        self, request: AccessRequestV1, requester: AgentPrincipal
+    ) -> AccessRequestV1 | None:
+        """Return ``request`` still WAITING and bound to ``requester.agent_id``, or None if it was decided."""
+
+        if request.status is not AccessRequestStatus.WAITING:
+            return None
+        if request.requester_agent_id != requester.agent_id:
+            self.service.store.rebind_requests(
+                self.service.team_id,
+                [request.request_id],
+                agent_type=requester.agent_type,
+                to_agent_id=requester.agent_id,
+            )
+            current = self.service.store.get_request(request.request_id)
+            if current is None or current.status is not AccessRequestStatus.WAITING:
+                return None
+            return current
+        return request
+
+    def find_waiting_access_request(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str | None,
+        hand_on: bool = False,
+    ) -> AccessRequestV1 | None:
+        """Find a WAITING access request of this task with the same requester type, target, level, and hand-on flag.
+
+        Used to avoid duplicate Inbox cards when a worker crashes after
+        ``submit`` and before the task's WAITING blocker is saved. Only WAITING
+        requests are returned; decided or withdrawn rows are never reused.
+        """
+
+        if not task_id:
+            return None
+        person_id = person.person_id if person else None
+        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        candidates = self.service.store.waiting_for_task(
+            self.service.team_id, task_id, agent_type=requester.agent_type
+        )
+        for candidate in candidates:
+            if (
+                candidate.status is not AccessRequestStatus.WAITING
+                or candidate.kind is not AccessRequestKind.ACCESS
+                or candidate.requester_agent_type != requester.agent_type
+                or candidate.person_id != person_id
+                or candidate.target != target
+                or candidate.level is not level
+                or candidate.hand_on != effective_hand_on
+            ):
+                continue
+            rebound = self.rebind_waiting_request(candidate, requester)
+            if rebound is None:
+                continue
+            logger.info(
+                "Reused existing waiting access request on retry. event=access_request_reused "
+                "request_id=%s task_id=%s agent_type=%s target=%s level=%s",
+                rebound.request_id,
+                task_id,
+                requester.agent_type,
+                target.id,
+                level.value,
+            )
+            return rebound
+        return None
+
     def submit(
         self,
         *,
@@ -504,6 +575,22 @@ class AccessRequests:
         if agent_holds and not person_lacks:
             return RequestOutcome(
                 f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
+            )
+        existing = self.find_waiting_access_request(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            task_id=task_id,
+            hand_on=hand_on,
+        )
+        if existing is not None:
+            who = "a team administrator" if existing.person_lacks_access else "a person who can give it"
+            return RequestOutcome(
+                f"Your request for {LEVEL_WORDS[existing.level]} access to {self.target_name(existing.target)} "
+                f"waits for {who}.",
+                request=existing,
+                reused=True,
             )
         request = AccessRequestV1(
             request_id=new_id("access_req"),

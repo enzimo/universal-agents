@@ -659,7 +659,7 @@ def _withdraw_waiting_requests(agent: Any, task_id: str, *, why: str) -> Any:
 
     try:
         requests = runtime_requests(agent)
-        waiting = requests.service.store.waiting_for_task(agent.team_id, agent.id, task_id)
+        waiting = requests.service.store.waiting_for_task(agent.team_id, task_id, agent_id=agent.id)
     except AuthorizationOff:
         return None
     except Exception:  # noqa: BLE001 - the task still ends or moves; its reviews stay until decided
