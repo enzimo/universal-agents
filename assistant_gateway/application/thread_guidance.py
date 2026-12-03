@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from pydantic import ValidationError
+
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.local_responses import GatewayLocalResponseFactory
 from assistant_gateway.application.manager_client import GatewayManagerClient
@@ -129,6 +131,14 @@ class _Attempt:
     status_value: str | None = None
 
 
+_MAX_GUIDANCE_TEXT_CHARS = 32768
+_MAX_GUIDANCE_ATTACHMENTS = 20
+_MAX_REPLIED_AUTHOR_NAME_CHARS = 128
+_MAX_REPLIED_TEXT_CHARS = 16000
+_REPLIED_AUTHORS = frozenset({"assistant", "requester", "other"})
+_PERMANENT_STEER_REFUSAL_CODES = frozenset({"invalid_body", "not_allowed", "wrong_sender"})
+
+
 def _encode_wire_replied_message(replied: RepliedMessage) -> dict[str, Any]:
     encoded: dict[str, Any] = {
         "author": replied.author,
@@ -149,6 +159,54 @@ def _encode_wire_replied_message(replied: RepliedMessage) -> dict[str, Any]:
             .replace("+00:00", "Z")
         )
     return encoded
+
+
+def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate protocol 1 ``tasks.steer`` bounds before sending so invalid guidance settles as refused."""
+
+    text = str(steering.guidance_text or "")
+    if not text:
+        return "Mid-turn guidance cannot be empty, so this message was not sent.", None
+    if len(text) > _MAX_GUIDANCE_TEXT_CHARS:
+        return (
+            f"Mid-turn guidance is too long ({len(text)} characters; maximum is "
+            f"{_MAX_GUIDANCE_TEXT_CHARS}), so this message was not sent.",
+            None,
+        )
+    if len(steering.attachments) > _MAX_GUIDANCE_ATTACHMENTS:
+        return (
+            f"Mid-turn guidance cannot include more than {_MAX_GUIDANCE_ATTACHMENTS} "
+            "attachments, so this message was not sent.",
+            None,
+        )
+    if steering.replied_message is None:
+        return None, None
+    replied = steering.replied_message
+    if replied.author not in _REPLIED_AUTHORS:
+        return "The replied message author is not supported, so this guidance was not sent.", None
+    if not replied.text or len(replied.text) > _MAX_REPLIED_TEXT_CHARS:
+        return (
+            f"The replied message text exceeds the {_MAX_REPLIED_TEXT_CHARS}-character limit, "
+            "so this guidance was not sent.",
+            None,
+        )
+    if replied.author_name and len(replied.author_name) > _MAX_REPLIED_AUTHOR_NAME_CHARS:
+        return (
+            f"The replied message author name exceeds {_MAX_REPLIED_AUTHOR_NAME_CHARS} characters, "
+            "so this guidance was not sent.",
+            None,
+        )
+    if replied.quoted_text and len(replied.quoted_text) > _MAX_REPLIED_TEXT_CHARS:
+        return (
+            f"The quoted message text exceeds the {_MAX_REPLIED_TEXT_CHARS}-character limit, "
+            "so this guidance was not sent.",
+            None,
+        )
+    try:
+        encoded = _encode_wire_replied_message(replied)
+    except ValueError:
+        return "The replied message timestamp could not be read, so this guidance was not sent.", None
+    return None, encoded
 
 
 class GatewayThreadGuidance:
@@ -305,7 +363,39 @@ class GatewayThreadGuidance:
                 status_value=TaskSteeringStatus.REJECTED.value,
             )
 
-        steering = TaskSteering.model_validate_json(held.steering_json)
+        try:
+            steering = TaskSteering.model_validate_json(held.steering_json)
+        except (ValidationError, ValueError) as exc:
+            self._logger.warning(
+                "Held guidance payload is malformed; settling as refused. "
+                "event=gateway_held_guidance_invalid correlation_id=%s target_task_id=%s error_type=%s",
+                held.correlation_id,
+                target.active_task_id,
+                type(exc).__name__,
+            )
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message="This guidance message could not be read, so it was not sent.",
+                status_value=TaskSteeringStatus.REJECTED.value,
+            )
+
+        validation_error, encoded_replied = _validate_steer_payload(steering)
+        if validation_error is not None:
+            self._logger.warning(
+                "Held guidance failed protocol 1 bounds validation; settling as refused. "
+                "event=gateway_held_guidance_invalid correlation_id=%s target_task_id=%s reason=%s",
+                held.correlation_id,
+                target.active_task_id,
+                validation_error,
+            )
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message=validation_error,
+                status_value=TaskSteeringStatus.REJECTED.value,
+            )
+
         try:
             person_ref = await self._team_commands.resolve_person_ref(
                 person_id, kind="tasks.steer"
@@ -353,8 +443,8 @@ class GatewayThreadGuidance:
         }
         if wire_attachments:
             body["attachments"] = wire_attachments
-        if steering.replied_message is not None:
-            body["replied_message"] = _encode_wire_replied_message(steering.replied_message)
+        if encoded_replied is not None:
+            body["replied_message"] = encoded_replied
 
         self._logger.info(
             "Gateway sending guidance via svc.team.tasks.steer. "
@@ -376,9 +466,44 @@ class GatewayThreadGuidance:
                 person_ref=person_ref,
                 attempts=1,
             )
+        except TeamCommandRefused as exc:
+            if exc.code in _PERMANENT_STEER_REFUSAL_CODES:
+                self._logger.warning(
+                    "Guidance permanently refused by team services; settling as refused. "
+                    "event=gateway_held_guidance_refused correlation_id=%s code=%s",
+                    held.correlation_id,
+                    exc.code,
+                )
+                return _Attempt(
+                    GuidanceDelivery.REFUSED,
+                    target_task_id=target.active_task_id,
+                    message=str(exc),
+                    status_value=TaskSteeringStatus.REJECTED.value,
+                )
+            self._logger.warning(
+                "Guidance could not be confirmed by team services; it stays held. "
+                "event=gateway_held_guidance_send_failed correlation_id=%s error_type=%s code=%s",
+                held.correlation_id,
+                type(exc).__name__,
+                exc.code,
+            )
+            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+        except (ValidationError, ValueError) as exc:
+            self._logger.warning(
+                "Guidance failed local contract validation; settling as refused. "
+                "event=gateway_held_guidance_invalid correlation_id=%s target_task_id=%s error_type=%s",
+                held.correlation_id,
+                target.active_task_id,
+                type(exc).__name__,
+            )
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message="This guidance message could not be sent because its content did not meet the message format limits.",
+                status_value=TaskSteeringStatus.REJECTED.value,
+            )
         except (
             TeamServicesUnavailable,
-            TeamCommandRefused,
             GatewayAuthorityTokenUnavailable,
             TimeoutError,
         ) as exc:

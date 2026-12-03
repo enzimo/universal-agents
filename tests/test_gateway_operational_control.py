@@ -508,7 +508,7 @@ def test_a_pause_sent_for_a_deleted_objective_reports_only_the_deletion() -> Non
     result = GatewayObjectiveControlResult(
         objective_id="objective_1",
         action="pause",
-        status="unknown",
+        status="deleted",
         success=False,
         message="",
     )
@@ -518,6 +518,33 @@ def test_a_pause_sent_for_a_deleted_objective_reports_only_the_deletion() -> Non
     assert rendered.splitlines()[0] == "Objective objective_1 was already deleted."
     assert "is now" not in rendered
     assert "Future managed runs are paused" not in rendered
+
+
+def test_c32_refused_control_with_current_status_omits_status_change_and_delete_says_was_deleted() -> None:
+    """C32: action_unavailable with current_status never prints 'is now', and completed delete says 'was deleted.'."""
+    refused_reply = {"outcome": "action_unavailable", "current_status": "satisfied"}
+    refused_result = GatewayObjectiveControlResult(
+        objective_id="obj-1",
+        action="pause",
+        status="satisfied",
+        success=False,
+        message="Objective obj-1 is satisfied, so it can't be paused. Nothing was changed.",
+    )
+    refused_rendered = _render_objective_control_chat_text(refused_result, refused_reply)
+    assert refused_rendered == "Objective obj-1 is satisfied, so it can't be paused. Nothing was changed."
+    assert "is now" not in refused_rendered
+
+    deleted_reply = {"outcome": "ok", "status": "deleted"}
+    deleted_result = GatewayObjectiveControlResult(
+        objective_id="obj-1",
+        action="delete",
+        status="deleted",
+        success=True,
+        message="Objective obj-1 was deleted.",
+    )
+    deleted_rendered = _render_objective_control_chat_text(deleted_result, deleted_reply)
+    assert deleted_rendered == "Objective obj-1 was deleted."
+    assert "is now" not in deleted_rendered
 
 
 @pytest.mark.parametrize(

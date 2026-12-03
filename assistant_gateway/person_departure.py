@@ -360,6 +360,18 @@ class GatewayPersonDeparture:
             hold = departures.hold_of(self._team_id, person_id)
             if hold is None:
                 raise KeyError(person_id)
+            now = self._clock.now_utc()
+            if not hold.restorable(now):
+                if hold.purged_at is not None or now >= hold.hold_until:
+                    problem = "Their held data expired and was already deleted."
+                else:
+                    problem = "Their held data was already restored."
+                return HeldPersonData(
+                    hold_until=hold.hold_until,
+                    restored=hold.restored_at is not None,
+                    purged=hold.purged_at is not None,
+                    problem=problem,
+                )
             try:
                 moved = restore_folder(self._layout, person_id)
             except UnsafePath as exc:
@@ -374,7 +386,7 @@ class GatewayPersonDeparture:
                     hold_until=hold.hold_until,
                     problem=f"Their held folder could not be moved back ({exc}).",
                 )
-            departures.mark_restored(self._team_id, person_id, at=self._clock.now_utc())
+            departures.mark_restored(self._team_id, person_id, at=now)
             return HeldPersonData(hold_until=hold.hold_until, restored=True, folder_moved=moved)
 
 

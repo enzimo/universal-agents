@@ -498,19 +498,26 @@ def _render_objective_control_chat_text(
     reply: Mapping[str, Any],
 ) -> str:
     lines: list[str] = []
-    if result.status and result.status != "unknown":
-        lines.append(
-            f"Objective {result.objective_id} is now {objective_status_words(result.status)}."
-        )
+    if reply.get("outcome") == "ok" and result.status and result.status != "unknown":
         if (
-            result.action == "pause"
+            result.action == "delete"
             and result.success
-            and result.status == ObjectiveStatus.PAUSED.value
+            and result.status == ObjectiveStatus.DELETED.value
         ):
+            lines.append(f"Objective {result.objective_id} was deleted.")
+        else:
             lines.append(
-                "Future managed runs are paused; any currently executing task "
-                "must be cancelled separately with /stop."
+                f"Objective {result.objective_id} is now {objective_status_words(result.status)}."
             )
+            if (
+                result.action == "pause"
+                and result.success
+                and result.status == ObjectiveStatus.PAUSED.value
+            ):
+                lines.append(
+                    "Future managed runs are paused; any currently executing task "
+                    "must be cancelled separately with /stop."
+                )
     _append_cancellation_receipts(lines, result.cancellation_receipts)
     if not result.success:
         plain = objective_control_text(result.action, result.objective_id, reply, for_web=False)
@@ -865,7 +872,9 @@ class GatewayOperationalControlApplication:
             if conv_id:
                 return {"by": "conversation", "conversation_id": conv_id}
             return "Control incomplete: this session cannot be matched without delivery references."
-        return {"by": "all"}
+        if request.scope in {"user", "all"}:
+            return {"by": "all"}
+        return f"Control incomplete: unsupported cancel scope '{request.scope}'."
 
     async def _run_cancel(
         self,

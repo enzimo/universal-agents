@@ -261,21 +261,39 @@ async def test_gateway_stop_inventory_and_cancel_against_real_task_operations(tm
         GatewayStopControlRequest(
             session_key=session.session_key,
             action="cancel",
+            scope="task",
             target_task_id="task_queued_1",
         )
     )
     assert w["adapter"].calls[-1][0] == "tasks.cancel"
+    assert w["adapter"].calls[-1][1]["selector"] == {"by": "task", "task_id": "task_queued_1"}
     assert "task_queued_1" in cancel_q.text
     assert "1 task(s) withdrawn" in cancel_q.text
     assert custody_repo.get(TEAM, "task_queued_1").state != STATE_QUEUED
+    assert custody_repo.get(TEAM, "task_claimed_1").stop_requested is False
+
+    bad_scope_calls = len(w["adapter"].calls)
+    bad_scope = await gateway._operational_controls.stop(
+        GatewayStopControlRequest(
+            session_key=session.session_key,
+            action="cancel",
+            scope="bogus",
+            target_task_id="task_claimed_1",
+        )
+    )
+    assert "Control incomplete: unsupported cancel scope 'bogus'." in bad_scope.text
+    assert len(w["adapter"].calls) == bad_scope_calls
+    assert custody_repo.get(TEAM, "task_claimed_1").stop_requested is False
 
     cancel_c = await gateway._operational_controls.stop(
         GatewayStopControlRequest(
             session_key=session.session_key,
             action="cancel",
+            scope="task",
             target_task_id="task_claimed_1",
         )
     )
+    assert w["adapter"].calls[-1][1]["selector"] == {"by": "task", "task_id": "task_claimed_1"}
     assert "task_claimed_1" in cancel_c.text
     assert "1 active task(s) awaiting stop confirmation" in cancel_c.text
     assert custody_repo.get(TEAM, "task_claimed_1").stop_requested is True
@@ -515,3 +533,180 @@ async def test_gateway_person_lifecycle_and_c28_departure_lock(
     )
     assert "back to the team" in restored_text.lower()
     assert w["access_repo"].team_person(TEAM, ALICE_ID).standing == PersonStanding.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_c29_person_departure_restore_rechecks_restorable_inside_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C29: if team_services purges a hold before GatewayPersonDeparture.restore takes the lock, restore refuses."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    dep_repo: PersonDepartureRepository = w["dep_repo"]
+    lifecycle = gateway._person_lifecycle
+    departure = gateway._person_lifecycle._records
+    admin_user = gateway.state_store.get_gateway_user(ADMIN_ID)
+    assert admin_user is not None
+    actor = ResolvedGatewayUser(
+        user=admin_user,
+        memberships=tuple(gateway.state_store.list_team_memberships(ADMIN_ID)),
+    )
+
+    removed_text = await lifecycle.remove(
+        actor=actor,
+        target=ALICE_ID,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+    assert "removed" in removed_text.lower()
+    assert dep_repo.hold_of(TEAM, ALICE_ID) is not None
+
+    # Simulate team_services purging the hold right after GatewayPersonLifecycle.restore's
+    # pre-lock held() check and before GatewayPersonDeparture.restore() acquires the lock.
+    orig_restore = departure.restore
+
+    def _race_purge_then_restore(person_id: str) -> Any:
+        dep_repo.mark_purged(TEAM, person_id, at=NOW + timedelta(seconds=1))
+        return orig_restore(person_id)
+
+    monkeypatch.setattr(departure, "restore", _race_purge_then_restore)
+    result_text = await lifecycle.restore(
+        actor=actor,
+        target=ALICE_ID,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+
+    assert "expired and was already deleted" in result_text.lower()
+    assert "still removed" in result_text.lower()
+    hold_after = dep_repo.hold_of(TEAM, ALICE_ID)
+    assert hold_after is not None
+    assert hold_after.purged_at is not None
+    assert hold_after.restored_at is None
+    assert w["access_repo"].team_person(TEAM, ALICE_ID).standing == PersonStanding.REMOVED
+
+
+@pytest.mark.asyncio
+async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guidance(
+    tmp_path: Path,
+) -> None:
+    """C30: empty, overlong (>32768), or locally invalid guidance settles as refused without blocking later messages."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    custody_repo: TeamCustodyRepository = w["custody_repo"]
+    session = gateway.application.start_new_session()
+    now = NOW
+
+    _seed_task(
+        custody_repo,
+        task_id="task_live_c30",
+        person_ref=w["alice_ref"],
+        now=now,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_live_c30",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Start task",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_live_c30",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_live_c30")
+    assert running is not None
+
+    # 1) Overlong (>32768 chars) guidance settles immediately as refused, not held.
+    overlong_text = "x" * 32769
+    held_overlong = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_overlong",
+        running=running,
+        text=overlong_text,
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_overlong",
+        session_key=session.session_key,
+        request_text=overlong_text,
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_overlong,
+    )
+    calls_before = len(w["adapter"].calls)
+    overlong_reply = await gateway._thread_guidance.deliver("corr_steer_overlong")
+    assert "too long" in overlong_reply.text.lower()
+    assert gateway._request_service.get_held_guidance("corr_steer_overlong") is None
+    assert len(w["adapter"].calls) == calls_before
+
+    # 2) Empty guidance settles immediately as refused, not held.
+    held_empty = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_empty",
+        running=running,
+        text="",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_empty",
+        session_key=session.session_key,
+        request_text="",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_empty,
+    )
+    empty_reply = await gateway._thread_guidance.deliver("corr_steer_empty")
+    assert "empty" in empty_reply.text.lower()
+    assert gateway._request_service.get_held_guidance("corr_steer_empty") is None
+    assert len(w["adapter"].calls) == calls_before
+
+    # 3) Local ValueError from transport/frame validation settles as refused instead of holding forever.
+    held_local_err = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_local_err",
+        running=running,
+        text="Bad local field",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_local_err",
+        session_key=session.session_key,
+        request_text="Bad local field",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_local_err,
+    )
+    orig_cmd = w["adapter"].command
+    w["adapter"].command = AsyncMock(side_effect=ValueError("bad wire field"))  # type: ignore[method-assign]
+    try:
+        local_err_reply = await gateway._thread_guidance.deliver("corr_steer_local_err")
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    assert "format limits" in local_err_reply.text.lower()
+    assert gateway._request_service.get_held_guidance("corr_steer_local_err") is None
+
+    # 4) Subsequent valid guidance in the same thread succeeds without being head-of-line blocked.
+    held_valid = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_valid_after_invalid",
+        running=running,
+        text="Proceed with the valid update",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_valid_after_invalid",
+        session_key=session.session_key,
+        request_text="Proceed with the valid update",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_valid,
+    )
+    valid_reply = await gateway._thread_guidance.deliver("corr_steer_valid_after_invalid")
+    assert valid_reply.text == "👍"
+    assert gateway._request_service.get_held_guidance("corr_steer_valid_after_invalid") is None
+    assert w["adapter"].calls[-1][0] == "tasks.steer"

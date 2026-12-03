@@ -3402,11 +3402,13 @@ back. Both purges, and the immediate deletion of rows held after a purge
 (work that finished late), delete those files before the held rows that name
 them (`access_control/held_person_folders.py`, `purge_held_artifact_files`). The gateway does its part after the
 identity change commits (`assistant_gateway/application/person_lifecycle.py`,
-`assistant_gateway/person_departure.py`) and sends the manager a typed
-`PersonStandingCommandV1`, which only a gateway-signed administrator context
-can send; the manager acts on the standing in the people copy
-(`custom_agents/person_departure_runtime.py`) and runs the same idempotent step
-for every disabled or removed person at start and before each maintenance run.
+`assistant_gateway/person_departure.py`) and calls `people.set_standing` on
+`svc.team`, which only a gateway-signed administrator command token can send;
+`team_services` acts on the standing in the people copy
+(`team_services/person_standing.py`, idempotent via `CommandOnce`), serializing
+hold/restore/purge with `PersonDepartureRepository.person_departure_lock`, and
+runs the same idempotent sweep for every disabled or removed person at start and
+periodically while holding the team lock.
 Database cleanup resolves PostgreSQL tables and columns through the connection's
 schema search path, just as its deletion and restoration queries do. Tables in
 unrelated schemas therefore cannot change which records it finds or restores.
@@ -7466,19 +7468,22 @@ withdrawal (`task.stop`, `custody.moved(withdrawn)`, Decision 53), lead-to-holde
 custody (`team_services_task_custody`, retiring `runtime_task_custody`),
 `UA1_TEAM_VIEW_<team>` task entries with gateway/host/team-services holder checks, and the
 worker pool controller (`UA1_POOL_WORK_<team>` `CONSUMER.INFO`) onto signed protocol 1
-frames. Only Step 8 (gateway durable commands and `.operational`), Step 9
-(`access.resolved`/`access.decision`), and Step 10 (retiring legacy `<PREFIX>_WORK` /
-`<PREFIX>_DEAD_LETTER` streams) remain in the 0.9 format. Who a task or command works for is
-verified only from protocol 1 authority tokens (`access_control.authority_verifier`,
-`access_control.task_identity`). The lead acts on gateway durable commands only with a
-gateway-signed authority token (`manager_control_runtime.verified_command_person`), and task
+frames. Only Step 9 (`access.resolved`/`access.decision`) and Step 10 (retiring
+legacy `<PREFIX>_WORK` / `<PREFIX>_DEAD_LETTER` streams) remain in the 0.9 format.
+Step 8 moved every gateway operational command (`tasks.inventory`, `tasks.cancel`,
+`tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, and
+`people.set_standing`) onto signed protocol 1 `svc.team` operations on
+`team_services` and deleted the legacy `.operational` subject (decisions 67–68).
+Who a task or command works for is verified only from protocol 1 authority tokens
+(`access_control.authority_verifier`, `access_control.task_identity`). Task
 custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
 
-| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 steps 8–10 |
+| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 steps 9–10 |
 | --- | --- |
-| Joining, certificates, revocations (the installation authority) | Step 8: gateway durable commands on running work (cancel, inventory, Objectives, person standing) and `.operational` probes/guidance (decisions 67–68) |
-| Agent sessions and placement (`sessions.*`) | Step 9: access request decisions and resolution notices (`access.resolved`, `access.decision`) |
-| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | Step 10: queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`) and legacy `<PREFIX>_WORK` retirement |
+| Joining, certificates, revocations (the installation authority) | Step 9: access request decisions and resolution notices (`access.resolved`, `access.decision`) |
+| Agent sessions and placement (`sessions.*`) | Step 10: queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`) and legacy `<PREFIX>_WORK` retirement |
+| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | |
+| Gateway operational commands on running work (`tasks.inventory`, `tasks.cancel`, `tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, `people.set_standing` on `svc.team`, end of `.operational`, decisions 67–68) | |
 | Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) | |
 | Authority tokens for root tasks, commands, and scheduled runs (signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | |
 | Gateway-to-lead work (`task.request`, `task.result`, `task.question`, `task.answer`, `person.notify`, `credential.form.*`, `tool.setup.*`) with `UA1_BLOBS` offloading | |
@@ -8032,7 +8037,7 @@ They serve the team's address (`svc.team`) and answer, so far:
   default 7, operator-only, exported in team transfer settings schema v16), and
   immediate person-departure deletion (called via unified `team.delete_person_data`
   below from both `assistant_gateway.application.person_lifecycle` and
-  `custom_agents.person_departure_runtime` on disable/remove) are serialized under one
+  `team_services.person_standing` on disable/remove) are serialized under one
   lock in the single lock-holding `team_services` instance so reusing an existing blob
   cannot race last-owner deletion. Unowned blobs are queued durably in
   `protocol1_blob_pending_deletes` in the same transaction that removes the last owner,
@@ -8529,8 +8534,8 @@ several agents at once under one deadline and keeps each answer or error apart.
 - The managed skill hint is the `skills.changed` team event, which every agent process
   receives once and hands to every agent it runs.
 
-Agents no longer subscribe to presence or the broadcast subject, ignore status replies on
-`.operational`, and the team lead no longer writes other agents' rows in `agent_states`.
+Agents no longer subscribe to presence, the broadcast subject, or `.operational` (removed in
+Step 8, plan decision 68), and the team lead no longer writes other agents' rows in `agent_states`.
 Restart approvals name other agents' running work by task: the team lead asks each live
 agent for its full status while it captures an `all` restart's state, and shows an agent
 that does not answer, or that a host runs without a session, as unknown work (see the restart
@@ -8589,35 +8594,29 @@ unavailable transition except a refused join leaves them out
 (`GatewayManagerTransition.kept_replies`), so a lead that leaves, whether it drained or left
 normally, fails only its own replies. A refused join fails every waiting reply while a lead
 is routed, because the gateway can then hear no lead at all.
-The operational subject now carries only
-the gateway's task progress, parent-task probe and thread guidance, with their replies
-(plan decision 68). Every agent receives it, so an agent acts only on a command that names
-it by id or name (`UniversalAgent._operational_target_matches`; the gateway names the team
-lead in all three) and ignores one naming no agent with `event=operational_command_unaddressed`;
-other message types on it are dropped with `event=operational_message_ignored`. No agent
-publishes a status there: a status request left in a mailbox by a 0.9 sender is logged
-(`event=agent_status_request_ignored`) and not answered. Non-lead workers reject legacy
-`TaskSteering` delivered on `.operational` (`event=operational_worker_steering_refused`): a
-lead's guidance for a delegated task now travels as a signed protocol 1 `task.steer` frame on
-the holder's control mailbox (`work.control.<holder>`, read while it works; Phase 3 Step 7b),
-and a subtask no worker has taken yet gets none. The holder of each subtask
+The legacy `.operational` subject and all agent `.operational` subscriptions are deleted
+(Step 8, plan decision 68). The gateway's task progress, parent-task probe, and thread
+guidance (including clarifying-question answers) now travel exclusively as signed protocol 1
+`svc.team` commands (`tasks.progress`, `tasks.probe`, `tasks.steer`) handled by
+`team_services` (`team_services.tasks`, `team_services.person_steering`). For `tasks.steer`,
+`team_services` authorizes the person, checks mid-turn steering and `UA1_BLOBS` attachment
+ownership, durably stores the guidance before replying `accepted`, and queues a signed
+protocol 1 `task.steer` frame to the lead's control queue (`work.control.<lead>`). The lead
+either routes a waiting clarifying-question answer to its interrupted turn or applies the
+guidance and forwards signed protocol 1 `task.steer` frames (`action.type='guidance'`,
+`source='person_as_is'`) to each active delegated subtask holder on `work.control.<holder>`
+(Phase 3 Step 7b); a subtask no worker has taken yet gets none. The holder of each subtask
 comes from team-wide task custody first, then the parent's delegated-task records looked up
 by team and parent, then, for a subtask asked of an agent by name, the team's directory
 (`delegated_work_runtime.current_holders`): custody names the worker before its claim reaches
 the lead and after a takeover whose claim is not recorded yet, and records looked up by parent
-are found after the lead restarted with a new id. Each copy's `steer_id` is deterministic
-(`steer_id_for_guidance(guidance_key, subtask_id)`), so passing guidance on again is safe:
-NATS drops a repeat within its duplicate window and the worker ignores a key it saved in its
-protocol 1 replay ledger. A copy that could not be sent,
-or a subtask whose holder could not be read, is logged with its ids
+are found after the lead restarted with a new id. Each forwarded copy's `steer_id` is
+deterministic (`deterministic_steer_id(...)`), so redeliveries are idempotent: NATS drops a
+repeat within its duplicate window and the worker ignores a key it saved in its protocol 1
+replay ledger. When forwarding to a subtask holder fails, the lead logs the failure
 (`event=task_steering_forward_failed`, `event=delegated_task_holders_unreadable`) without
-stopping the others, and the lead answers `pending` instead of `accepted`; the gateway keeps
-the guidance and sends it again, and the lead, finding the key already saved, passes it on
-again rather than answering "duplicate". Because the gateway keeps a thread's later messages
-behind a held one, the lead gives up after `GUIDANCE_PASS_ON_ATTEMPTS` (4) sends of the held
-guidance (at most about a minute on the gateway's 15-second retry timer, sooner when the person
-writes again in the thread or the gateway is woken), answers `accepted` naming the subtasks it
-could not reach and logs
+stopping the others and defers the control-queue delivery (`DeferDelivery`) up to
+`GUIDANCE_PASS_ON_ATTEMPTS` (4) attempts before logging
 `event=task_steering_forward_abandoned`; its own task applies the guidance either way. The
 skill hint is no longer a message type.
 
