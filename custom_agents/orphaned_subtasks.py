@@ -7,7 +7,7 @@ children running on workers; their results were then dropped as "Parent task
 not found" and the workers kept working, or waiting on a person, for nothing
 (found 2026-10-04).
 
-Four parts, all trusted code:
+Five parts, all trusted code:
 
 - ``register_parent_end_stops``: a task-terminal callback. When a task ends
   with subtasks still pending, it records the cancellation barrier for them
@@ -16,6 +16,10 @@ Four parts, all trusted code:
   database) and sends each the existing stop control
   (``control_runtime.request_subtask_stop``). An explicit stop ends the
   children before the parent, so it finds nothing pending here.
+- ``stop_pending_subtasks``: async helper sharing the same barrier-recording
+  and stop-sending steps (with ``PARENT_ENDED_REASON``) for callers outside
+  the task-terminal callback, such as recovery after ``fail_task`` raised
+  mid-transition before callbacks ran.
 - ``stop_report_for_ended_parent``: when a worker still reports progress or
   asks a question about a task whose parent ended (archived, or covered by a
   cancellation barrier), the lead tells that worker directly to stop. A report
@@ -57,6 +61,40 @@ PARENT_MOVED_REASON = (
 )
 
 
+def _record_parent_end_barriers(
+    manager: Any,
+    parent_task_id: str,
+    pending: Sequence[Any],
+    *,
+    cancelled_at: str | None = None,
+    task_info: Any | None = None,
+) -> None:
+    """Record execution-graph cancellation barriers for subtasks of an ended parent (task lane)."""
+
+    record_barrier = getattr(manager, "record_execution_graph_cancelled", None)
+    if not pending or not callable(record_barrier):
+        return
+    child_ids = [info.task.task_id for info in pending]
+    info = task_info if task_info is not None else manager.get_task_info(parent_task_id)
+    context = getattr(getattr(info, "meta", None), "gateway_context", None)
+    try:
+        record_barrier(
+            root_task_id=parent_task_id,
+            task_ids=child_ids,
+            canonical_user_id=getattr(context, "canonical_user_id", None),
+            command_id=f"parent_ended:{parent_task_id}",
+            reason=PARENT_ENDED_REASON,
+            cancelled_at=cancelled_at or datetime.now(timezone.utc).isoformat(),
+        )
+    except Exception:
+        logger.exception(
+            "Could not record that a task's delegated work must stop. "
+            "event=parent_end_barrier_failed task_id=%s subtask_ids=%s",
+            parent_task_id,
+            ",".join(child_ids),
+        )
+
+
 def register_parent_end_stops(agent: Any) -> None:
     """Register the task-terminal and task-release callbacks once per agent (see module docstring)."""
 
@@ -77,23 +115,7 @@ def register_parent_end_stops(agent: Any) -> None:
             if not pending:
                 return
             child_ids = [info.task.task_id for info in pending]
-            context = getattr(getattr(manager.get_task_info(task_id), "meta", None), "gateway_context", None)
-            try:
-                manager.record_execution_graph_cancelled(
-                    root_task_id=task_id,
-                    task_ids=child_ids,
-                    canonical_user_id=getattr(context, "canonical_user_id", None),
-                    command_id=f"parent_ended:{task_id}",
-                    reason=PARENT_ENDED_REASON,
-                    cancelled_at=timestamp or datetime.now(timezone.utc).isoformat(),
-                )
-            except Exception:
-                logger.exception(
-                    "Could not record that a task's delegated work must stop. "
-                    "event=parent_end_barrier_failed task_id=%s subtask_ids=%s",
-                    task_id,
-                    ",".join(child_ids),
-                )
+            _record_parent_end_barriers(manager, task_id, pending, cancelled_at=timestamp)
             logger.warning(
                 "A task ended with delegated work still running; stopping it. "
                 "event=parent_end_subtasks_stopping task_id=%s state=%s subtask_ids=%s",
@@ -126,13 +148,22 @@ def _on_owner_loop(agent: Any, make_coroutine: Any, *, name: str) -> None:
     loop.call_soon_threadsafe(partial(start_owned_task, agent, make_coroutine, name=name))
 
 
-async def _send_stops(agent: Any, parent_task_id: str, pending: list[Any]) -> None:
+async def _send_stops(agent: Any, parent_task_id: str, pending: Sequence[Any]) -> None:
+    stop_method = getattr(agent, "_request_subtask_stop", None)
+    if not callable(stop_method):
+        logger.warning(
+            "Agent has no _request_subtask_stop handler; skipped sending stops for ended parent. "
+            "event=parent_end_stop_handler_missing task_id=%s subtask_ids=%s",
+            parent_task_id,
+            ",".join(info.task.task_id for info in pending),
+        )
+        return
     for subtask_info in pending:
         try:
             # The agent's stop method (control_runtime.request_subtask_stop);
             # importing control_runtime here would close an import cycle
             # through delegated_work_runtime.
-            await agent._request_subtask_stop(
+            await stop_method(
                 parent_task_id=parent_task_id,
                 subtask_info=subtask_info,
                 reason=PARENT_ENDED_REASON,
@@ -144,6 +175,32 @@ async def _send_stops(agent: Any, parent_task_id: str, pending: list[Any]) -> No
                 parent_task_id,
                 subtask_info.task.task_id,
             )
+
+
+async def stop_pending_subtasks(
+    agent: Any,
+    parent_task_id: str,
+    pending: Sequence[Any],
+    *,
+    cancelled_at: str | None = None,
+    task_info: Any | None = None,
+) -> None:
+    """Record parent-ended cancellation barriers and send stops for ``pending`` subtasks."""
+
+    if not pending:
+        return
+    manager = agent.task_manager
+    await manager.operations_runtime.run(
+        partial(
+            _record_parent_end_barriers,
+            manager,
+            parent_task_id,
+            pending,
+            cancelled_at=cancelled_at,
+            task_info=task_info,
+        )
+    )
+    await _send_stops(agent, parent_task_id, pending)
 
 
 async def stop_left_out_delegations(agent: Any, left_out: Sequence[Any]) -> None:

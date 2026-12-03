@@ -19,7 +19,11 @@ This module owns the resolution side:
 - **finds decisions whose notice never arrived** (``resume_decided_access_waits``,
   on the agent's scheduler pass): rebinds the task's requests to this agent id
   (``AccessRepository.rebind_requests``) after restarts/takeovers and resumes
-  the task through the same durable path when all waited requests are decided.
+  the task through the same durable path when all waited requests are decided;
+- **recovers when a waited row is gone**: a waited request whose row no longer
+  exists in the access store does not hold the task; once no request of the
+  pause is still waiting, the task resumes from a note naming the missing ids,
+  with one structured warning (``event=access_request_missing_row``).
 
 Nothing here grants access: the grants were created when the person decided,
 and every later call is decided again at the access decision point.
@@ -113,6 +117,19 @@ def _missing_request_resume_note(missing_ids: list[str], decided: list[AccessReq
         "ask again for anything missing that you still need or tell the requester, call apply_change for each "
         "approved staged change, follow any reviewer notes, and do not ask again for anything denied. Decisions: "
         + json.dumps(summaries, sort_keys=True)
+    )
+
+
+def _log_missing_access_requests(
+    agent: Any, *, task_id: str, missing_ids: list[str], request_ids: list[str]
+) -> None:
+    logger.warning(
+        "Waited access request row(s) no longer exist in the access store; resumed task with a missing-request note. "
+        "event=access_request_missing_row task_id=%s agent_id=%s missing_request_ids=%s request_ids=%s",
+        task_id,
+        getattr(agent, "id", "-"),
+        ",".join(missing_ids),
+        ",".join(request_ids),
     )
 
 
@@ -240,12 +257,6 @@ def _resume_directive_with_missing(
     )
 
 
-def _resume_directive(agent: Any, request: AccessRequestV1, waited: list[str]) -> str:
-    """Build the durable resume directive for a decided single or batch access wait."""
-
-    return _resume_directive_with_missing(agent, request, waited)[0]
-
-
 async def handle_access_request_resolved(
     agent: Any, *, message: AccessRequestResolvedV1, msg_header: MessageHeader, msg_meta: MessageMeta
 ) -> None:
@@ -314,14 +325,7 @@ async def _resume_waiting_task(agent: Any, request: AccessRequestV1) -> bool:
         wake=True,
     )
     if resumed and missing:
-        logger.warning(
-            "Waited access request row(s) no longer exist in the access store; resumed task with a missing-request note. "
-            "event=access_request_missing_row task_id=%s agent_id=%s missing_request_ids=%s request_ids=%s",
-            task_id,
-            getattr(agent, "id", "-"),
-            ",".join(missing),
-            ",".join(waited),
-        )
+        _log_missing_access_requests(agent, task_id=task_id, missing_ids=missing, request_ids=waited)
     return resumed
 
 
@@ -370,14 +374,7 @@ async def _resume_with_missing_requests(
         wake=True,
     )
     if resumed:
-        logger.warning(
-            "Waited access request row(s) no longer exist in the access store; resumed task with a missing-request note. "
-            "event=access_request_missing_row task_id=%s agent_id=%s missing_request_ids=%s request_ids=%s",
-            task_id,
-            getattr(agent, "id", "-"),
-            ",".join(missing_ids),
-            ",".join(request_ids),
-        )
+        _log_missing_access_requests(agent, task_id=task_id, missing_ids=missing_ids, request_ids=request_ids)
     return resumed
 
 

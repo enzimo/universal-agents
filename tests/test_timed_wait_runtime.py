@@ -1843,17 +1843,17 @@ async def test_c15_timed_wait_missing_wait_id_stops_pending_subtask_exactly_once
 
     import sqlite3
     from custom_agents import task_manager as task_manager_mod
-    from custom_agents.orphaned_subtasks import register_parent_end_stops
+    from custom_agents.orphaned_subtasks import PARENT_ENDED_REASON, register_parent_end_stops
 
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
     agent = _make_runtime_agent(tmp_path / f"c15_{error_stage}.db")
     agent._send_task_error_response = AsyncMock()
     agent._owned_tasks = set()
     agent._should_exit = asyncio.Event()
-    stopped_subtasks: list[tuple[str, str]] = []
+    stopped_subtasks: list[tuple[str, str, str]] = []
 
     async def _record_stop(*, parent_task_id: str, subtask_info: Any, reason: str) -> None:
-        stopped_subtasks.append((parent_task_id, subtask_info.task.task_id))
+        stopped_subtasks.append((parent_task_id, subtask_info.task.task_id, reason))
 
     agent._request_subtask_stop = _record_stop
     register_parent_end_stops(agent)
@@ -1917,7 +1917,7 @@ async def test_c15_timed_wait_missing_wait_id_stops_pending_subtask_exactly_once
     )
     assert get_human_interaction_blocker(mgr, TASK_ID) is None
     assert mgr.is_execution_cancelled("child-subtask-c15") is True
-    assert stopped_subtasks == [(TASK_ID, "child-subtask-c15")]
+    assert stopped_subtasks == [(TASK_ID, "child-subtask-c15", PARENT_ENDED_REASON)]
     agent._send_task_error_response.assert_awaited_once()
     assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
     assert "event=unreadable_wait_fail_post_write_error" in caplog.text

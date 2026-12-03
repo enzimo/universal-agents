@@ -196,16 +196,19 @@ def prepare_objective_work_completion(
     session: ObjectiveWorkSession,
 ) -> StructuredAgentTurnDecision:
     """Run in the serialized task lane; the action outbox owns final dispatch."""
-    checkpoints = agent.task_manager.objective_work_repository.list_checkpoints(
-        session.objective_id,
-        owner_agent_id=session.owner_agent_id,
-        limit=500,
+    checkpoint = (
+        agent.task_manager.objective_work_repository.get_checkpoint(
+            session.checkpoint_id,
+            owner_agent_id=session.owner_agent_id,
+        )
+        if session.checkpoint_id
+        else None
     )
-    checkpoint = next(
-        (item for item in checkpoints if item.checkpoint_id == session.checkpoint_id),
-        None,
-    )
-    if checkpoint is None or checkpoint.session_id != session.session_id:
+    if (
+        checkpoint is None
+        or checkpoint.session_id != session.session_id
+        or checkpoint.objective_id != session.objective_id
+    ):
         raise ObjectiveWorkCompletionError(
             "checkpoint_mismatch",
             "the session's saved checkpoint could not be verified.",

@@ -1324,13 +1324,13 @@ async def test_f2_resume_waiting_task_toctou_does_not_drop_newly_merged_second_r
 
 
 def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() -> None:
-    """F7: decision_response includes applied/apply_error and _resume_directive never claims
+    """F7: decision_response includes applied/apply_error and _resume_directive_with_missing never claims
     failed or denied proposal items were applied."""
 
     from datetime import datetime, timezone
 
     from access_control.proposals import ACCESS_PROPOSAL_KIND
-    from custom_agents.access_request_runtime import _resume_directive, decision_response
+    from custom_agents.access_request_runtime import _resume_directive_with_missing, decision_response
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessRequestKind,
@@ -1376,14 +1376,16 @@ def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() 
     applied_req = _make(AccessRequestStatus.GRANTED, applied_at=now)
     assert decision_response(applied_req)["applied"] is True
     assert "apply_error" not in decision_response(applied_req)
-    d_applied = _resume_directive(SimpleNamespace(), applied_req, ["req-prop-1"])
+    d_applied, missing_applied = _resume_directive_with_missing(SimpleNamespace(), applied_req, ["req-prop-1"])
+    assert missing_applied == []
     assert "approved and applied" in d_applied
 
     failed_req = _make(AccessRequestStatus.GRANTED, applied_at=None, apply_error="broker write failed")
     resp_failed = decision_response(failed_req)
     assert resp_failed["applied"] is False
     assert resp_failed["apply_error"] == "broker write failed"
-    d_failed = _resume_directive(SimpleNamespace(), failed_req, ["req-prop-1"])
+    d_failed, missing_failed = _resume_directive_with_missing(SimpleNamespace(), failed_req, ["req-prop-1"])
+    assert missing_failed == []
     assert "failed or did not complete" in d_failed
     assert "items were not applied" in d_failed
     assert "broker write failed" in d_failed
@@ -1391,7 +1393,8 @@ def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() 
 
     denied_req = _make(AccessRequestStatus.DENIED)
     assert decision_response(denied_req)["applied"] is False
-    d_denied = _resume_directive(SimpleNamespace(), denied_req, ["req-prop-1"])
+    d_denied, missing_denied = _resume_directive_with_missing(SimpleNamespace(), denied_req, ["req-prop-1"])
+    assert missing_denied == []
     assert "not approved" in d_denied and "nothing was applied" in d_denied
     assert "have already been applied" not in d_denied
 

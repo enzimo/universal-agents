@@ -21,6 +21,7 @@ from functools import partial
 from typing import Any
 
 from custom_agents.custody_loss import custody_moved
+from custom_agents.orphaned_subtasks import stop_pending_subtasks
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
@@ -170,44 +171,6 @@ async def _uncancelled_subtasks(
     return uncancelled
 
 
-async def _record_subtask_barriers(
-    agent: Any,
-    manager: Any,
-    task_info: Any,
-    subtasks: Sequence[Any],
-    *,
-    task_id: str,
-    message: str,
-    now_iso: str,
-) -> None:
-    record_barrier = getattr(manager, "record_execution_graph_cancelled", None)
-    if not callable(record_barrier):
-        return
-    child_ids = [info.task.task_id for info in subtasks]
-    context = getattr(getattr(task_info, "meta", None), "gateway_context", None)
-    try:
-        await manager.operations_runtime.run(
-            partial(
-                record_barrier,
-                root_task_id=task_id,
-                task_ids=child_ids,
-                canonical_user_id=getattr(context, "canonical_user_id", None),
-                command_id=f"parent_ended:{task_id}",
-                reason=message,
-                cancelled_at=now_iso,
-            )
-        )
-    except Exception as exc:  # noqa: BLE001 - task is already FAILED; still try sending stop messages
-        logger.warning(
-            "Task failed for unreadable wait record, but recording subtask cancellation barriers raised. "
-            "event=unreadable_wait_subtask_barrier_failed task_id=%s agent_id=%s subtask_ids=%s error_type=%s",
-            task_id,
-            getattr(agent, "id", "-"),
-            ",".join(child_ids),
-            type(exc).__name__,
-        )
-
-
 async def _stop_uncancelled_subtasks(
     agent: Any,
     manager: Any,
@@ -215,35 +178,11 @@ async def _stop_uncancelled_subtasks(
     pending_subtasks: Sequence[Any],
     *,
     task_id: str,
-    message: str,
     now_iso: str,
 ) -> None:
-    """Stop pending subtasks that missed the task-ended callback when ``fail_task`` raised mid-transition."""
-
     uncancelled = await _uncancelled_subtasks(agent, manager, pending_subtasks, task_id=task_id)
-    if not uncancelled:
-        return
-    await _record_subtask_barriers(
-        agent, manager, task_info, uncancelled, task_id=task_id, message=message, now_iso=now_iso
-    )
-    stop_method = getattr(agent, "_request_subtask_stop", None)
-    for subtask_info in uncancelled:
-        try:
-            if callable(stop_method):
-                await stop_method(parent_task_id=task_id, subtask_info=subtask_info, reason=message)
-            else:
-                from custom_agents.control_runtime import request_subtask_stop
-
-                await request_subtask_stop(agent, parent_task_id=task_id, subtask_info=subtask_info, reason=message)
-        except Exception as exc:  # noqa: BLE001 - task is already FAILED
-            logger.warning(
-                "Task failed for unreadable wait record, but asking a pending subtask to stop raised. "
-                "event=unreadable_wait_subtask_stop_failed task_id=%s subtask_id=%s agent_id=%s error_type=%s",
-                task_id,
-                subtask_info.task.task_id,
-                getattr(agent, "id", "-"),
-                type(exc).__name__,
-            )
+    if uncancelled:
+        await stop_pending_subtasks(agent, task_id, uncancelled, cancelled_at=now_iso, task_info=task_info)
 
 
 async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id: str, message: str, log_event: str) -> None:
@@ -398,13 +337,7 @@ async def fail_unreadable_wait_task(
 
     if fail_raised and pending_subtasks:
         await _stop_uncancelled_subtasks(
-            agent,
-            manager,
-            task_info,
-            pending_subtasks,
-            task_id=task_id,
-            message=message,
-            now_iso=now_iso,
+            agent, manager, task_info, pending_subtasks, task_id=task_id, now_iso=now_iso
         )
 
     await _cleanup_failed_unreadable_wait(agent, task_info, task_id=task_id, message=message, log_event=log_event)

@@ -379,10 +379,10 @@ class OutsideRecords:
     """
 
     waiting_access_task_ids: frozenset[str]
+    waiting_access_request_ids: frozenset[str]
     schedule_rows: Callable[[], Iterable[Mapping[str, Any]]]
     setup_runs_for_task: Callable[[str], Iterable[ToolSetupRunV1]]
     plan: Callable[[str, str], PlanRecord | None]
-    waiting_access_request_ids: frozenset[str] = frozenset()
     _retry_names: tuple[str, ...] | None = field(default=None, init=False, repr=False)
 
     def has_retry_timer(self, task_id: str) -> bool:
