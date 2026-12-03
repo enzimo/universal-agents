@@ -9,6 +9,16 @@
   and ``tasks.cancel`` with stream withdrawal, child tree stops, CommandOnce idempotency, and
   ``access_control.ownership`` / ``access_control.people`` scoping) (A1, C06, C07).
 - ``team_services.process.team_operations`` registration of ``tasks.inventory`` and ``tasks.cancel``.
+
+Step 8 Checkpoint 2 adds:
+
+- C09: ``tasks.inventory`` shows each root's blocker, real latest activity and
+  ``objective_work_session_id`` from the shared ``team_services.task_activity`` read (a waiting
+  root with a pending access request, a pending clarifying question, the generic waiting text).
+- C10: a repeated ``tasks.cancel`` whose first run withdrew everything before its reply was
+  stored answers from the restart barriers, and a stop reply that cannot be stored is still sent.
+- C11: a root claimed by the lead counts as unconfirmed, not cancelled.
+- C12: a service stop of a missing row answers ``not_found`` and records no early stop.
 """
 
 from __future__ import annotations
@@ -28,7 +38,17 @@ from access_control.people_directory import PeopleDirectory
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.durable_owner_scope import manager_durable_scope_id
 from custom_agents.schedule_store import ScheduleStore
-from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+from custom_messages.contracts.access_v2 import (
+    AccessLevel,
+    AccessRequestStatus,
+    AccessRequestV1,
+    PersonStanding,
+    SubjectKind,
+    SubjectRefV1,
+    TargetKind,
+    TargetRefV1,
+    TeamPersonV1,
+)
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
@@ -61,6 +81,7 @@ from storage.team_custody_repository import (
 from team_services.custody import TeamCustodyService, forwarded_stop_id
 from team_services.process import team_operations
 from team_services.stream_withdrawal import StreamWithdrawalService
+from team_services.task_activity import ACCESS_REQUESTS_BLOCKER, WAITING_BLOCKER, TaskActivityReader
 from team_services.tasks import TASK_KINDS, TaskOperations, TeamTaskStopper
 from team_services.team_view import TeamViewTaskWriter, team_view_task_key
 from tests.message_contract_support import NOW as FIXTURE_NOW
@@ -249,6 +270,12 @@ def _setup_env(storage: StorageSettings, tmp_path: Path) -> dict[str, Any]:
         runtime_state_repository=runtime_state_repo,
         clock=lambda: clock.now,
     )
+    activity = TaskActivityReader(
+        team_id=TEAM,
+        held_records=runtime_state_repo,
+        access_requests=access_repo,
+        clock=lambda: clock.now,
+    )
     ops = TaskOperations(
         team_id=TEAM,
         custody_repository=custody_repo,
@@ -257,6 +284,7 @@ def _setup_env(storage: StorageSettings, tmp_path: Path) -> dict[str, Any]:
         people=people,
         schedule_store=schedule_store,
         plan_repository=plan_repo,
+        activity=activity,
         lead_agent_type="TeamArchitect",
         clock=lambda: clock.now,
     )
@@ -319,8 +347,12 @@ def _setup_env(storage: StorageSettings, tmp_path: Path) -> dict[str, Any]:
         "schedule_store": schedule_store,
         "plan_repo": plan_repo,
         "stopper": stopper,
+        "activity": activity,
         "ops": ops,
         "verify_cmd": verify_cmd,
+        "outbox": outbox,
+        "trust": trust,
+        "storage": storage,
     }
 
 
@@ -391,6 +423,83 @@ def _seed_task(
                 now=now + timedelta(seconds=1),
             )
             assert done.applied and done.record is not None and done.record.state == STATE_COMPLETED
+
+
+def _save_held_records(
+    runtime_repo: Any,
+    *,
+    owner_agent_id: str,
+    task_id: str,
+    task: Optional[Mapping[str, Any]] = None,
+    queries: Optional[list[Mapping[str, Any]]] = None,
+    blocker: Optional[Mapping[str, Any]] = None,
+    pauses: Optional[list[Mapping[str, Any]]] = None,
+) -> None:
+    """Write a holder's saved records of one task as its snapshot save would (``runtime_snapshot_layout``)."""
+
+    from storage.runtime_snapshot_layout import canonical_json, payload_digest
+
+    records: list[tuple[str, str, Any]] = []
+    if task is not None:
+        records.append(("tasks", task_id, task))
+    if queries is not None:
+        records.append(("task_queries", task_id, queries))
+    if blocker is not None:
+        records.append(("human_interaction_blockers", task_id, blocker))
+    for pause in pauses or []:
+        records.append(("recoverable_pause_records", str(pause["pause_id"]), pause))
+    p = runtime_repo._dialect.bind
+    with runtime_repo._connect() as conn:
+        for section, record_id, payload in records:
+            text = canonical_json(payload)
+            conn.execute(
+                f"INSERT INTO active_task_runtime_records "
+                f"(owner_agent_id, section, record_id, payload_json, payload_digest) VALUES ({p}, {p}, {p}, {p}, {p})",
+                (owner_agent_id, section, record_id, text, payload_digest(text)),
+            )
+        conn.commit()
+
+
+def _saved_task(
+    task_id: str,
+    *,
+    state: str,
+    history: Optional[list[Mapping[str, Any]]] = None,
+    task_state: Optional[list[tuple[str, str]]] = None,
+    objective_work_session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """A ``TaskSnapshotRecord``-shaped saved task with the fields the activity read uses."""
+
+    meta: dict[str, Any] = {"conversation_id": "conv"}
+    if objective_work_session_id is not None:
+        meta["objective_work_session_id"] = objective_work_session_id
+    return {
+        "task_id": task_id,
+        "state": state,
+        "task": {
+            "task_id": task_id,
+            "task_state": [list(item) for item in (task_state or [])],
+            "execution_history": list(history or []),
+        },
+        "meta": meta,
+    }
+
+
+def _access_request(request_id: str, *, task_id: str, person_id: str, now: datetime) -> AccessRequestV1:
+    return AccessRequestV1(
+        request_id=request_id,
+        team_id=TEAM,
+        requester_agent_id="worker_1",
+        requester_agent_type="Researcher",
+        person_id=person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Researcher"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.WRITE,
+        reason="Needs schedules",
+        task_id=task_id,
+        status=AccessRequestStatus.WAITING,
+        created_at_utc=now,
+    )
 
 
 def _list_outbox_stops(outbox_repo: Protocol1DurableOutboxRepository, owner_scope: str) -> list[dict[str, Any]]:
@@ -783,12 +892,14 @@ def test_tasks_cancel_tree_withdrawal_stop_signals_idempotency_and_cross_person_
             reply = await ops.handle(cancel_frame)
             assert reply["outcome"] == "ok"
             assert reply["all_confirmed"] is True
+            # C11: only the withdrawn queued child is cancelled for certain; the root claimed by the
+            # lead and the claimed worker child were only sent task.stop, so both are unconfirmed.
             assert reply["receipts"] == [
                 {
                     "root_task_id": "root_a",
-                    "cancelled_task_count": 3,
+                    "cancelled_task_count": 1,
                     "stop_signals_sent": 2,
-                    "unconfirmed_worker_count": 1,
+                    "unconfirmed_worker_count": 2,
                     "state": "confirmed",
                 }
             ]
@@ -1120,3 +1231,216 @@ def test_tasks_cancel_conversation_all_and_objective_selectors(backend: str, tmp
             assert repo.get(TEAM, "root_bob_obj").state == STATE_QUEUED  # type: ignore[union-attr]
 
         asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tasks_inventory_shows_blockers_latest_activity_and_work_session(backend: str, tmp_path: Path) -> None:
+    """C09: each root shows what it waits for, its real latest activity and objective_work_session_id."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = env["ops"]
+        clock: _FakeClock = env["clock"]
+        runtime_repo = env["runtime_state_repo"]
+        access_repo: AccessRepository = env["access_repo"]
+
+        # Root A: claimed by the lead and waiting; its worker child asked for access in the Inbox.
+        _seed_task(
+            repo, task_id="root_wait", person_ref=env["alice_ref"], now=clock.now,
+            conversation_id="conv_w", objective_id="obj_w", claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo, task_id="child_wait", root_task_id="root_wait", parent_task_id="root_wait",
+            person_ref=env["alice_ref"], now=clock.now + timedelta(seconds=1), target_kind="pool",
+            target_id="Researcher", claim_by=("worker_1", "Researcher", "worker"),
+        )
+        _save_held_records(
+            runtime_repo, owner_agent_id="lead_1", task_id="root_wait",
+            task=_saved_task(
+                "root_wait",
+                state="waiting",
+                history=[
+                    {"timestamp": (clock.now - timedelta(minutes=5)).isoformat(), "summary": "Planned the work."},
+                    {"timestamp": (clock.now - timedelta(minutes=1)).isoformat(), "summary": "Delegated research."},
+                ],
+                objective_work_session_id="ows_1",
+            ),
+        )
+        access_repo.create_request(_access_request("areq_1", task_id="child_wait", person_id="usr_alice", now=clock.now))
+
+        # Root B: the lead asked the person a clarifying question; the question wins over a timed wait.
+        _seed_task(
+            repo, task_id="root_question", person_ref=env["alice_ref"], now=clock.now + timedelta(seconds=2),
+            conversation_id="conv_q", claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _save_held_records(
+            runtime_repo, owner_agent_id="lead_1", task_id="root_question",
+            task=_saved_task("root_question", state="waiting"),
+            queries=[{"query_type": "request", "message": "Which quarter should the report cover?"}],
+            blocker={"kind": "timed_wait", "interrupt_id": "i1", "minutes": 5, "reason": "cool down",
+                     "resume_at": (clock.now + timedelta(minutes=5)).isoformat()},
+        )
+
+        # Root C: queued, nobody holds it, its progress says waiting: the generic waiting text.
+        _seed_task(
+            repo, task_id="root_generic", person_ref=env["alice_ref"], now=clock.now + timedelta(seconds=3),
+            conversation_id="conv_g", claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        progressed = repo.record_task_progress_or_account_copy(
+            team_id=TEAM, task_id="root_generic", sender_agent_id="lead_1", custody_token=1,
+            progress_state="waiting", now=clock.now + timedelta(seconds=4),
+        )
+        assert progressed.applied
+
+        # Root D: paused recoverably; the pause's reason is the blocker.
+        _seed_task(
+            repo, task_id="root_paused", person_ref=env["alice_ref"], now=clock.now + timedelta(seconds=5),
+            conversation_id="conv_p", claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _save_held_records(
+            runtime_repo, owner_agent_id="lead_1", task_id="root_paused",
+            task=_saved_task("root_paused", state="paused"),
+            pauses=[{"task_id": "root_paused", "pause_id": "pause_1", "trigger": "tool_budget", "status": "pending",
+                     "created_at": clock.now.isoformat(), "friendly_reason": "The tool budget ran out; continue?"}],
+        )
+
+        async def _run() -> None:
+            frame = env["verify_cmd"](
+                "tasks.inventory",
+                {"request_id": "inv_c09", "offset": 0, "limit": 20, "child_offset": 0, "child_limit": 20},
+                person_ref=env["alice_ref"],
+            )
+            reply = await ops.handle(frame)
+            assert reply["outcome"] == "ok"
+            roots = {root["root_task_id"]: root for root in reply["roots"]}
+
+            waiting = roots["root_wait"]
+            assert waiting["state"] == "waiting"
+            assert waiting["blocker"] == {"type": "inline", "text": ACCESS_REQUESTS_BLOCKER.format(ids="areq_1")}
+            assert waiting["latest_activity"] == "Delegated research."
+            assert waiting["latest_activity_at"] == format_timestamp(clock.now - timedelta(minutes=1))
+            assert waiting["objective_work_session_id"] == "ows_1"
+
+            assert roots["root_question"]["blocker"]["text"] == "Which quarter should the report cover?"
+            assert roots["root_generic"]["state"] == "waiting"
+            assert roots["root_generic"]["blocker"]["text"] == WAITING_BLOCKER
+            assert roots["root_paused"]["blocker"]["text"] == "The tool budget ran out; continue?"
+            assert "objective_work_session_id" not in roots["root_question"]
+
+            # Bob never sees Alice's blockers.
+            bob_frame = env["verify_cmd"](
+                "tasks.inventory",
+                {"request_id": "inv_c09_bob", "offset": 0, "limit": 20, "child_offset": 0, "child_limit": 20},
+                person_ref=env["bob_ref"],
+            )
+            assert (await ops.handle(bob_frame))["roots"] == []
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tasks_cancel_repeat_after_unstored_reply_answers_from_barriers(backend: str, tmp_path: Path) -> None:
+    """C10: a repeat whose first run withdrew everything before storing its reply is not answered no_matching_work."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = env["ops"]
+        stopper: TeamTaskStopper = env["stopper"]
+        clock: _FakeClock = env["clock"]
+        _seed_task(repo, task_id="root_p", person_ref=env["alice_ref"], now=clock.now, conversation_id="conv_p")
+        _seed_task(
+            repo, task_id="child_p", root_task_id="root_p", parent_task_id="root_p", person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1), target_kind="pool", target_id="Writer",
+        )
+        _seed_task(
+            repo, task_id="root_claimed", person_ref=env["alice_ref"], now=clock.now + timedelta(seconds=2),
+            conversation_id="conv_c", claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        from team_services.people import CommandPerson
+
+        alice = CommandPerson(person_id="usr_alice", team_id=TEAM, roles=("member",))
+
+        async def _run() -> None:
+            # The first run stopped everything, then the team services restarted before storing its reply.
+            first = await stopper.stop_matching(
+                person=alice, selector={"by": "conversation", "conversation_id": "conv_p"},
+                command_id="can_partial", reason="stop",
+            )
+            assert first[0]["cancelled_task_count"] == 2
+            assert repo.get(TEAM, "root_p").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+
+            frame = env["verify_cmd"](
+                "tasks.cancel",
+                {"request_id": "can_partial", "selector": {"by": "conversation", "conversation_id": "conv_p"}},
+                person_ref=env["alice_ref"],
+            )
+            repeat = await ops.handle(frame)
+            assert repeat == {
+                "outcome": "ok",
+                "receipts": [
+                    {
+                        "root_task_id": "root_p",
+                        "cancelled_task_count": 2,
+                        "stop_signals_sent": 0,
+                        "unconfirmed_worker_count": 0,
+                        "state": "confirmed",
+                    }
+                ],
+                "all_confirmed": True,
+            }
+            # The rebuilt reply is stored now: a further repeat gets the same answer.
+            assert await ops.handle(frame) == repeat
+
+            # Another person reusing the command id over a fresh run never sees Alice's barriers.
+            bob_frame = env["verify_cmd"](
+                "tasks.cancel",
+                {"request_id": "can_partial_bob", "selector": {"by": "all"}},
+                person_ref=env["bob_ref"],
+            )
+            assert (await ops.handle(bob_frame))["outcome"] == "no_matching_work"
+            assert stopper.rebuild_receipts(command_id="can_partial", person_id="usr_bob") == []
+
+            # A stop reply that cannot be stored is still sent: the stops happened.
+            def _store_fails(*_args: Any, **_kwargs: Any) -> Any:
+                raise RuntimeError("simulated outcome store outage")
+
+            original = repo.save_command_refusal
+            repo.save_command_refusal = _store_fails  # type: ignore[method-assign]
+            try:
+                claimed_frame = env["verify_cmd"](
+                    "tasks.cancel",
+                    {"request_id": "can_unstored", "selector": {"by": "task", "task_id": "root_claimed"}},
+                    person_ref=env["alice_ref"],
+                )
+                unstored = await ops.handle(claimed_frame)
+            finally:
+                repo.save_command_refusal = original  # type: ignore[method-assign]
+            assert unstored["outcome"] == "ok"
+            # C11: the root claimed by the lead was only sent task.stop, so it is unconfirmed.
+            assert unstored["receipts"][0]["cancelled_task_count"] == 0
+            assert unstored["receipts"][0]["unconfirmed_worker_count"] == 1
+            # Its repeat finds the claimed root still open and signals it again (holders ignore repeats).
+            again = await ops.handle(claimed_frame)
+            assert again["outcome"] == "ok" and again["receipts"][0]["stop_signals_sent"] == 1
+
+        asyncio.run(_run())
+
+
+def test_service_stop_of_missing_row_is_not_found_without_early_stop(tmp_path: Path) -> None:
+    """C12: the unused early-stop option is gone; a missing row answers not_found and records nothing."""
+
+    import inspect
+
+    from storage.team_custody_repository import TEAM_EARLY_STOPS_TABLE
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c12.db")))
+    repo = TeamCustodyRepository(storage)
+    assert "record_early_stop_if_missing" not in inspect.signature(repo.record_service_task_stop).parameters
+    assert "record_early_stop_if_missing" not in inspect.signature(TeamCustodyService.stop_task_from_service).parameters
+    result = repo.record_service_task_stop(team_id=TEAM, task_id="task_missing", now=NOW)
+    assert result.action == "not_found" and result.record is None
+    with repo._connect() as conn:
+        count = conn.execute(f"SELECT COUNT(*) FROM {TEAM_EARLY_STOPS_TABLE}").fetchone()[0]
+    assert count == 0

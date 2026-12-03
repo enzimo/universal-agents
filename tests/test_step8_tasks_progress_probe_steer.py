@@ -1,0 +1,789 @@
+"""Step 8 Checkpoint 2: ``tasks.progress``, ``tasks.probe`` and ``tasks.steer`` on the team services,
+and the holder's handling of a person's ``task.steer`` (A2, A3, C02, C03, C09).
+
+Team services (SQLite and PostgreSQL):
+
+- ``tasks.progress``: where the person's request in one conversation stands, with the shared
+  blocker and activity read (a waiting root with a pending access request), the child
+  breakdown with queue status, the plan's phase, the chat (``delivery_ref``) rule and
+  cross-person refusal.
+- ``tasks.probe``: the gateway's clarifying-question parent check; known only for the
+  person's own open task.
+- ``tasks.steer``: accepted guidance is stored with its signed ``task.steer`` to the holder's
+  control queue before the reply; ``not_started`` is retried and later accepted;
+  ``request_finished``, ``feature_off`` (the holder type's real ``mid_turn_steering`` setting,
+  bypassed while the task waits for the person's answer), ``not_allowed`` (another person's
+  task, a file that is not theirs, a reused id) are stored final answers.
+- C03: a holder's ``delivery.refused`` for accepted guidance becomes one person notice with
+  the excerpt, through the work inbox; the record goes with the person's departure.
+
+Holder (the lead):
+
+- C02: a person's guidance for a task waiting on its question resumes the live paused turn,
+  or becomes recovery guidance after a restart, with mid-turn steering off too; refused as
+  stale when the restart fallback is off. A local wait (access request) is not answered by it.
+- Proactive guidance: files verified in ``UA1_BLOBS`` are recorded on the request's
+  conversation turn and the task's history; guidance passes on to delegated subtasks with
+  ``FORWARDED_GUIDANCE_FILES_LINE``; a duplicate passes it on again; a failed copy takes the
+  delivery again (``DeferDelivery``) until ``GUIDANCE_PASS_ON_ATTEMPTS``; mid-turn steering
+  off refuses it (``DeliveryRefused``, which the team services turn into the person notice).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Mapping, Optional
+
+import pytest
+
+from assistant_gateway.config import GatewayInstanceConfig
+from custom_agents.durable_owner_scope import manager_durable_scope_id
+from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+from custom_agents.task_steering_runtime import (
+    ANSWER_TAKEN_LIVE,
+    ANSWER_TAKEN_RECOVERY,
+    FORWARDED_GUIDANCE_FILES_LINE,
+    GUIDANCE_PASS_ON_ATTEMPTS,
+    INTERRUPT_RESPONSE_RECOVERY_EVENT,
+)
+from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.task_v1 import TaskHistoryEntry, TaskSteeringInterruptRecord
+from custom_messages.enums import PlanStatus, ProgressState, TaskSteeringType
+from custom_messages.records.plans import PlanRecord
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
+from custom_transport.protocol1.authority_tokens import command_token
+from custom_transport.protocol1.blobs import BlobOwner
+from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+from custom_transport.protocol1.live import build_frame
+from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
+from storage.access_repository import AccessRepository
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    PersonSteerRefused,
+    TeamCustodyRepository,
+)
+from team_services.person_steering import PersonSteeringService, refusal_notice_id
+from team_services.process import mid_turn_steering_settings, team_operations
+from team_services.task_activity import ACCESS_REQUESTS_BLOCKER
+from team_services.tasks import (
+    STEER_FEATURE_OFF,
+    STEER_FILE_REFUSED,
+    STEER_NOT_STARTED,
+    STEER_NOT_YOURS,
+    STEER_REQUEST_FINISHED,
+    STEER_ROOT_ONLY,
+    STEER_STOPPING,
+    TASK_KINDS,
+    TaskOperations,
+)
+from team_services.work_inbox import TeamWorkInbox
+from tests.test_pinned_memory_stale_edits import BACKENDS
+from tests.test_pinned_memory_stale_edits import _storage as backend_storage
+from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
+from tests.test_step7b_protocol1_stops_and_steering import _InMemoryBlobStore, _make_agent, _MiniTaskManager
+from tests.test_step8_tasks_inventory_cancel import (
+    _access_request,
+    _save_held_records,
+    _saved_task,
+    _seed_task,
+    _setup_env,
+)
+
+NOW = datetime.fromisoformat("2026-03-01T12:00:00+00:00")
+OWNER_SCOPE = f"team_services:{TEAM}"
+
+
+# -- team services helpers -------------------------------------------------------------
+
+
+def _verify(env: dict[str, Any], kind: str, body: Mapping[str, Any], *, person_ref: str, command_id: str) -> Any:
+    """A gateway command frame whose command token binds ``command_id`` (``steer_id`` for tasks.steer)."""
+
+    clock: _FakeClock = env["clock"]
+    sender = env["gw_id"]
+    token = command_token(sender, team=TEAM, command_id=command_id, person_ref=person_ref, issued=clock.now)
+    subject = f"ua.v1.{TEAM}.{sender.certificate.runtime}.svc.team"
+    unsigned = build_frame(
+        kind,
+        dict(body),
+        {"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        issuer=sender.issuer(TEAM),
+        issued=clock.now,
+        subject=subject,
+        authority=token,
+    )
+    signed = sign_frame(unsigned, sender.keys.application_key)
+    return verify_frame(
+        json.dumps(signed, separators=(",", ":")).encode("utf-8"),
+        trust=env["trust"].store,
+        receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services"),
+        arrived_on=subject,
+        now=clock.now,
+        replay=lambda _key: None,
+    )
+
+
+class _OwnedBlobs:
+    """Blobs each person registered, as ``BlobService.attachment_owned_by`` checks them."""
+
+    def __init__(self) -> None:
+        self.owned: set[tuple[str, str]] = set()
+
+    async def attachment_owned_by(self, ref: Mapping[str, Any], *, person_ref: str) -> bool:
+        return (str(ref.get("sha256")), person_ref) in self.owned
+
+
+def _steer_env(env: dict[str, Any], *, steering_settings: Optional[dict[str, dict[str, Any]]] = None) -> dict[str, Any]:
+    clock: _FakeClock = env["clock"]
+    steering = PersonSteeringService(
+        team_id=TEAM,
+        repository=env["custody_repo"],
+        outbox_fn=lambda: env["outbox"],
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: clock.now,
+    )
+    settings = steering_settings or {}
+    blobs = _OwnedBlobs()
+    ops = TaskOperations(
+        team_id=TEAM,
+        custody_repository=env["custody_repo"],
+        custody_service=env["custody_service"],
+        stopper=env["stopper"],
+        people=env["people"],
+        schedule_store=env["schedule_store"],
+        plan_repository=env["plan_repo"],
+        activity=env["activity"],
+        steering=steering,
+        mid_turn_steering_for=lambda agent_type: settings.get(agent_type or "", {"enabled": True}),
+        attachment_owned_by=blobs.attachment_owned_by,
+        lead_agent_type="TeamArchitect",
+        clock=lambda: clock.now,
+    )
+    return {"ops": ops, "steering": steering, "blobs": blobs}
+
+
+def _outbox_entries(outbox_repo: Protocol1DurableOutboxRepository, kind: str) -> list[dict[str, Any]]:
+    p = outbox_repo.dialect.bind
+    with outbox_repo._connect() as conn:  # type: ignore[attr-defined]
+        rows = conn.execute(
+            f"SELECT message_id, primary_subject, correlation_json, primary_frame_text FROM protocol1_durable_outbox "
+            f"WHERE owner_scope = {p} AND kind = {p} ORDER BY created_at_utc ASC, message_id ASC",
+            (OWNER_SCOPE, kind),
+        ).fetchall()
+    return [
+        {
+            "message_id": str(row["message_id"]),
+            "subject": str(row["primary_subject"]),
+            "correlation": json.loads(str(row["correlation_json"] or "{}")),
+            "frame": json.loads(str(row["primary_frame_text"])),
+        }
+        for row in rows
+    ]
+
+
+def _steer_body(steer_id: str, task_id: str, text: str = "Use metric units.", **extra: Any) -> dict[str, Any]:
+    return {"steer_id": steer_id, "task_id": task_id, "text": text, **extra}
+
+
+# -- tasks.progress -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tasks_progress_active_request_blocker_children_and_refusals(backend: str, tmp_path: Path) -> None:
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = env["ops"]
+        clock: _FakeClock = env["clock"]
+        access_repo: AccessRepository = env["access_repo"]
+
+        _seed_task(
+            repo, task_id="root_p", person_ref=env["alice_ref"], now=clock.now, conversation_id="conv_p",
+            delivery_ref="dr_alice_0000000000000001", claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo, task_id="child_run", root_task_id="root_p", parent_task_id="root_p", person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1), target_kind="pool", target_id="Researcher",
+            claim_by=("worker_1", "Researcher", "worker"),
+        )
+        _seed_task(
+            repo, task_id="child_queued", root_task_id="root_p", parent_task_id="root_p",
+            person_ref=env["alice_ref"], now=clock.now + timedelta(seconds=2), target_kind="pool", target_id="Writer",
+        )
+        _seed_task(
+            repo, task_id="child_done", root_task_id="root_p", parent_task_id="root_p", person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=3), target_kind="pool", target_id="Analyst",
+            claim_by=("worker_2", "Analyst", "worker"), complete=True,
+        )
+        _save_held_records(
+            env["runtime_state_repo"], owner_agent_id="lead_1", task_id="root_p",
+            task=_saved_task(
+                "root_p", state="waiting",
+                history=[{"timestamp": (clock.now - timedelta(seconds=30)).isoformat(), "summary": "Waiting on research."}],
+            ),
+        )
+        access_repo.create_request(_access_request("areq_p", task_id="child_run", person_id="usr_alice", now=clock.now))
+        scope = manager_durable_scope_id(team_id=TEAM, named_agent_type="TeamArchitect")
+        env["plan_repo"].save_plan(
+            PlanRecord(plan_id="plan_p", root_task_id="root_p", owner_agent_id=scope, team_id=TEAM,
+                       plan_summary="Research then write", status=PlanStatus.ACTIVE)
+        )
+
+        async def _run() -> None:
+            body = {"request_id": "prog_1", "conversation_id": "conv_p", "delivery_ref": "dr_alice_0000000000000001"}
+            reply = await ops.handle(_verify(env, "tasks.progress", body, person_ref=env["alice_ref"], command_id="prog_1"))
+            assert reply["outcome"] == "ok" and reply["state"] == "active"
+            assert reply["root_task_id"] == "root_p"
+            assert reply["root_state"] == "waiting"
+            assert reply["blocker"] == ACCESS_REQUESTS_BLOCKER.format(ids="areq_p")
+            assert reply["last_activity"] == "Waiting on research."
+            assert reply["plan_phase"] == "Research then write"
+            assert reply["plan_status"] == "active"
+            children = {child["task_id"]: child for child in reply["children"]}
+            assert children["child_run"] == {
+                "task_id": "child_run", "state": "accepted", "queue_status": "running",
+                "agent_type": "Researcher", "holder": "worker_1",
+                "last_updated_at": children["child_run"]["last_updated_at"],
+            }
+            assert children["child_queued"]["queue_status"] == "queued"
+            assert children["child_queued"]["agent_type"] == "Writer"
+            assert children["child_done"]["queue_status"] == "finished"
+            assert children["child_done"]["state"] == "completed"
+
+            # Another chat of the same conversation does not match (the lead's former delivery_ref rule).
+            other_chat = {"request_id": "prog_2", "conversation_id": "conv_p", "delivery_ref": "dr_alice_0000000000000009"}
+            idle = await ops.handle(_verify(env, "tasks.progress", other_chat, person_ref=env["alice_ref"], command_id="prog_2"))
+            assert idle == {"outcome": "ok", "state": "idle", "children": []}
+
+            # Another person asking about Alice's conversation gets idle, never Alice's request.
+            bob = await ops.handle(
+                _verify(env, "tasks.progress", {"request_id": "prog_3", "conversation_id": "conv_p"},
+                        person_ref=env["bob_ref"], command_id="prog_3")
+            )
+            assert bob == {"outcome": "ok", "state": "idle", "children": []}
+
+            disabled = await ops.handle(
+                _verify(env, "tasks.progress", {"request_id": "prog_4", "conversation_id": "conv_p"},
+                        person_ref=env["disabled_ref"], command_id="prog_4")
+            )
+            assert disabled["outcome"] == "not_allowed"
+
+        asyncio.run(_run())
+
+
+# -- tasks.probe ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tasks_probe_knows_only_the_persons_open_task(backend: str, tmp_path: Path) -> None:
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = env["ops"]
+        clock: _FakeClock = env["clock"]
+        _seed_task(repo, task_id="root_q", person_ref=env["alice_ref"], now=clock.now,
+                   claim_by=("lead_1", "TeamArchitect", "lead"))
+        _save_held_records(
+            env["runtime_state_repo"], owner_agent_id="lead_1", task_id="root_q",
+            task=_saved_task("root_q", state="waiting", task_state=[("waiting", (clock.now - timedelta(minutes=2)).isoformat())]),
+        )
+        _seed_task(repo, task_id="root_done", person_ref=env["alice_ref"], now=clock.now,
+                   claim_by=("lead_1", "TeamArchitect", "lead"), complete=True)
+
+        async def _probe(task_id: str, person_ref: str, request_id: str) -> dict[str, Any]:
+            body = {"request_id": request_id, "task_id": task_id}
+            return await ops.handle(_verify(env, "tasks.probe", body, person_ref=person_ref, command_id=request_id))
+
+        async def _run() -> None:
+            known = await _probe("root_q", env["alice_ref"], "probe_1")
+            assert known == {
+                "outcome": "ok",
+                "known": True,
+                "state": "waiting",
+                "last_update_at": format_timestamp(clock.now - timedelta(minutes=2)),
+            }
+            # A finished parent ends the gateway's waiting question.
+            assert await _probe("root_done", env["alice_ref"], "probe_2") == {"outcome": "ok", "known": False}
+            # Another person's task, an unknown task and a disabled person leak nothing.
+            assert await _probe("root_q", env["bob_ref"], "probe_3") == {"outcome": "ok", "known": False}
+            assert await _probe("root_missing", env["alice_ref"], "probe_4") == {"outcome": "ok", "known": False}
+            assert await _probe("root_q", env["disabled_ref"], "probe_5") == {"outcome": "ok", "known": False}
+
+        asyncio.run(_run())
+
+
+# -- tasks.steer ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tasks_steer_stores_signed_task_steer_before_accepting(backend: str, tmp_path: Path) -> None:
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        steer = _steer_env(env)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = steer["ops"]
+        clock: _FakeClock = env["clock"]
+        _seed_task(repo, task_id="root_s", person_ref=env["alice_ref"], now=clock.now, conversation_id="conv_s",
+                   delivery_ref="dr_alice_0000000000000001", claim_by=("lead_1", "TeamArchitect", "lead"))
+        sha = "A" * 43
+        steer["blobs"].owned.add((sha, env["alice_ref"]))
+        attachment = {
+            "attachment_id": "att_1",
+            "kind": "document",
+            "blob": {"sha256": sha, "size": 12, "media_type": "text/plain", "name": "notes.txt"},
+        }
+        replied = {"author": "assistant", "text": "Should I use imperial units?", "shortened": False}
+        body = _steer_body("steer_ok", "root_s", attachments=[attachment], replied_message=replied)
+
+        async def _run() -> None:
+            reply = await ops.handle(_verify(env, "tasks.steer", body, person_ref=env["alice_ref"], command_id="steer_ok"))
+            assert reply == {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False}
+            entries = _outbox_entries(env["outbox_repo"], "task.steer")
+            assert len(entries) == 1
+            frame = entries[0]["frame"]
+            assert frame["audience"]["target"] == "agent" and frame["audience"]["id"] == "lead_1"
+            assert ".work.control.lead_1" in entries[0]["subject"]
+            assert frame["body"] == {
+                "task_id": "root_s",
+                "steer_id": "steer_ok",
+                "person_steering_id": "steer_ok",
+                "action": {
+                    "type": "guidance",
+                    "source": "person_as_is",
+                    "text": "Use metric units.",
+                    "attachments": [attachment],
+                    "replied_message": replied,
+                },
+            }
+            record = repo.person_steer_for_message(TEAM, entries[0]["message_id"])
+            assert record is not None and record.steer_id == "steer_ok" and record.text_excerpt == "Use metric units."
+            assert record.holder_agent_id == "lead_1" and record.person_ref == env["alice_ref"]
+
+            # A repeat answers from the stored outcome and sends nothing more.
+            repeat = await ops.handle(_verify(env, "tasks.steer", body, person_ref=env["alice_ref"], command_id="steer_ok"))
+            assert repeat == {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": True}
+            assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 1
+
+            # Another person reusing the id is refused and never sees Alice's answer.
+            bob = await ops.handle(
+                _verify(env, "tasks.steer", _steer_body("steer_ok", "root_s"), person_ref=env["bob_ref"], command_id="steer_ok")
+            )
+            assert bob["outcome"] == "not_allowed"
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tasks_steer_refusals_retries_and_feature_off(backend: str, tmp_path: Path) -> None:
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        steer = _steer_env(env, steering_settings={"Researcher": {"enabled": False}})
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = steer["ops"]
+        clock: _FakeClock = env["clock"]
+        _seed_task(repo, task_id="root_queued", person_ref=env["alice_ref"], now=clock.now)
+        _seed_task(repo, task_id="root_done", person_ref=env["alice_ref"], now=clock.now,
+                   claim_by=("lead_1", "TeamArchitect", "lead"), complete=True)
+        _seed_task(repo, task_id="root_bob", person_ref=env["bob_ref"], now=clock.now,
+                   claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="child_part", root_task_id="root_bob_free", parent_task_id="root_bob_free",
+                   person_ref=env["alice_ref"], now=clock.now, target_kind="pool", target_id="Researcher",
+                   claim_by=("worker_2", "Researcher", "worker"))
+        _seed_task(repo, task_id="root_stopping", person_ref=env["alice_ref"], now=clock.now,
+                   claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="root_files", person_ref=env["alice_ref"], now=clock.now,
+                   claim_by=("lead_1", "TeamArchitect", "lead"))
+        # Worker-held tasks whose agent type has mid-turn steering off.
+        for task_id in ("task_off", "task_waits"):
+            _seed_task(repo, task_id=task_id, person_ref=env["alice_ref"], now=clock.now, target_kind="pool",
+                       target_id="Researcher", claim_by=("worker_1", "Researcher", "worker"))
+        started = (clock.now - timedelta(minutes=3)).isoformat()
+        asked = (clock.now - timedelta(minutes=1)).isoformat()
+        _save_held_records(
+            env["runtime_state_repo"], owner_agent_id="worker_1", task_id="task_waits",
+            task=_saved_task(
+                "task_waits", state="waiting", task_state=[("in_progress", started), ("waiting", asked)],
+                history=[{"timestamp": asked, "summary": "Asked the person.",
+                          "details": {"event": INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY: True}}],
+            ),
+        )
+
+        async def _steer(steer_id: str, task_id: str, person_ref: Optional[str] = None, **extra: Any) -> dict[str, Any]:
+            body = _steer_body(steer_id, task_id, **extra)
+            return await ops.handle(
+                _verify(env, "tasks.steer", body, person_ref=person_ref or env["alice_ref"], command_id=steer_id)
+            )
+
+        async def _run() -> None:
+            # Not started: the gateway retries, and nothing is stored, so the retry is accepted once claimed.
+            assert await _steer("s_queued", "root_queued") == {"outcome": "not_started", "message": STEER_NOT_STARTED}
+            assert (await _steer("s_unknown", "root_never"))["outcome"] == "not_started"
+            claim = repo.process_claim(
+                team_id=TEAM, task_id="root_queued", claimant_agent_id="lead_1", claimant_runtime_id="rt_lead_1",
+                claimant_agent_type="TeamArchitect", claimant_roles=frozenset({"lead_host"}),
+                claimant_agent_types=frozenset({"TeamArchitect"}), claimant_session_role="lead",
+                custody_window={"renewed_by": "host_record", "seconds": 300}, now=clock.now,
+            )
+            assert claim.decision == "confirmed"
+            assert (await _steer("s_queued", "root_queued"))["outcome"] == "ok"
+
+            # Final answers are stored: a repeat gets the same answer even after things change.
+            finished = await _steer("s_done", "root_done")
+            assert finished == {"outcome": "request_finished", "message": STEER_REQUEST_FINISHED}
+            assert await _steer("s_done", "root_done") == finished
+            assert await _steer("s_bob", "root_bob") == {"outcome": "not_allowed", "message": STEER_NOT_YOURS}
+            # Guidance goes to the request, never to one of its delegated parts.
+            assert await _steer("s_child", "child_part") == {"outcome": "not_allowed", "message": STEER_ROOT_ONLY}
+
+            await env["custody_service"].stop_task_from_service("root_stopping", stop_id="stop_1", reason="stop")
+            assert await _steer("s_stopping", "root_stopping") == {"outcome": "request_finished", "message": STEER_STOPPING}
+
+            # C03: the holder type's real mid_turn_steering setting decides feature_off ...
+            assert await _steer("s_off", "task_off") == {"outcome": "feature_off", "message": STEER_FEATURE_OFF}
+            # ... except for the answer to the task's own question, taken with the setting off as before.
+            assert (await _steer("s_waits", "task_waits"))["outcome"] == "ok"
+
+            # A file that is not the person's (or is gone) is refused before anything is sent.
+            foreign = {"attachment_id": "att_x", "kind": "document",
+                       "blob": {"sha256": "B" * 43, "size": 3, "media_type": "text/plain"}}
+            assert await _steer("s_files", "root_files", attachments=[foreign]) == {
+                "outcome": "not_allowed", "message": STEER_FILE_REFUSED,
+            }
+            assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 2
+
+            # The holder changed between the check and the store: not_started, nothing stored.
+            row = repo.get(TEAM, "root_files")
+            assert row is not None and row.state == STATE_CLAIMED
+            stale = row.__class__(**{**row.__dict__, "holder_agent_id": "lead_old"})
+            once = ops._command_once(  # noqa: SLF001 - exercising the store's own race check
+                _verify(env, "tasks.steer", _steer_body("s_race", "root_files"), person_ref=env["alice_ref"],
+                        command_id="s_race"),
+                "usr_alice",
+                key_taken=lambda _e: {}, not_stored={},
+            )
+            with pytest.raises(PersonSteerRefused) as refused:
+                steer["steering"].accept_guidance(row=stale, body=_steer_body("s_race", "root_files"),
+                                                  command_outcome=once.outcome)
+            assert refused.value.code == "not_started"
+            assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 2
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_holder_refusal_of_accepted_guidance_tells_the_person_once(backend: str, tmp_path: Path) -> None:
+    """C03: delivery.refused for accepted guidance becomes one person notice with the excerpt."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        steer = _steer_env(env)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = steer["ops"]
+        clock: _FakeClock = env["clock"]
+        _seed_task(repo, task_id="root_r", person_ref=env["alice_ref"], now=clock.now, conversation_id="conv_r",
+                   delivery_ref="dr_alice_0000000000000001", claim_by=("lead_1", "TeamArchitect", "lead"))
+        recorded: list[Any] = []
+        inbox = TeamWorkInbox(
+            team_id=TEAM,
+            live_fn=lambda: None,
+            conversations=SimpleNamespace(),  # type: ignore[arg-type]
+            outbox_repository=env["outbox_repo"],
+            replay_ledger=SimpleNamespace(record_standalone=lambda admission: recorded.append(admission) or "new"),  # type: ignore[arg-type]
+            person_steering=steer["steering"],
+        )
+
+        async def _run() -> None:
+            body = _steer_body("steer_late", "root_r", text="Please also   include the appendix.")
+            accepted = await ops.handle(_verify(env, "tasks.steer", body, person_ref=env["alice_ref"], command_id="steer_late"))
+            assert accepted["outcome"] == "ok"
+            message_id = _outbox_entries(env["outbox_repo"], "task.steer")[0]["message_id"]
+            refusal = SimpleNamespace(
+                verified=SimpleNamespace(raw={"body": {
+                    "refused_message_id": message_id, "refused_kind": "task.steer",
+                    "reason": "task_closed", "task_id": "root_r",
+                }}),
+                admission="admission_1",
+            )
+            await inbox._handle_delivery_refused(refusal)  # noqa: SLF001 - the work inbox's own handler
+            notices = _outbox_entries(env["outbox_repo"], "person.notify")
+            assert len(notices) == 1
+            notice = notices[0]["frame"]
+            assert notice["audience"] == {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"}
+            assert notice["body"]["recipient"] == {"type": "person", "delivery_ref": "dr_alice_0000000000000001"}
+            assert notice["body"]["notice_id"] == refusal_notice_id("steer_late")
+            assert notice["body"]["task_id"] == "root_r" and notice["body"]["conversation_id"] == "conv_r"
+            assert "finished, or stopped accepting new messages" in notice["body"]["text"]
+            assert "Please also include the appendix." in notice["body"]["text"]
+            assert recorded == ["admission_1"]
+
+            # A repeated refusal tells nobody again; an unrelated refusal is only logged.
+            await inbox._handle_delivery_refused(refusal)  # noqa: SLF001
+            assert len(_outbox_entries(env["outbox_repo"], "person.notify")) == 1
+            assert await steer["steering"].notify_refused(refused_message_id="msg_other", reason="task_closed") is False
+
+            # The record quotes the person, so it goes with their tasks when they leave.
+            await env["custody_service"].depart_person(env["alice_ref"], now=clock.now + timedelta(seconds=5))
+            assert repo.person_steer_for_message(TEAM, message_id) is None
+
+        asyncio.run(_run())
+
+
+def test_team_operations_registers_progress_probe_and_steer_and_reads_type_settings(tmp_path: Path) -> None:
+    cfg = GatewayInstanceConfig(instance_name="test-instance", instance_root=str(tmp_path))
+    fake_host = SimpleNamespace(live=None, records=None, nc=None, refresh_trust=None)
+    families = team_operations(cfg, lambda: NOW, host=fake_host)  # type: ignore[arg-type]
+    registered = {kind for family in families for kind in family.handlers}
+    assert {"tasks.progress", "tasks.probe", "tasks.steer"} <= set(TASK_KINDS) <= registered
+
+    data = cfg.model_dump(mode="json")
+    data["agent_types"] = {"Researcher": {"agent": {"mid_turn_steering": {"enabled": False}}}}
+    typed = GatewayInstanceConfig.model_validate({**data, "instance_root": str(tmp_path)})
+    settings_for = mid_turn_steering_settings(typed)
+    assert settings_for("Researcher")["enabled"] is False
+    assert settings_for("Researcher").get("allow_restart_fallback") == settings_for("TeamArchitect").get(
+        "allow_restart_fallback"
+    )
+    assert settings_for("TeamArchitect")["enabled"] is True
+
+
+# -- holder side: a person's task.steer -----------------------------------------------------
+
+
+class _RecoveryTaskManager(_MiniTaskManager):
+    """The mini task manager with the writes a recovered interrupt answer makes."""
+
+    def __init__(self, storage_settings: StorageSettings) -> None:
+        super().__init__(storage_settings)
+        self.resume_directives: dict[str, list[str]] = {}
+        self.enqueued: list[str] = []
+
+    def append_runtime_resume_directive(self, task_id: str, directive: str) -> None:
+        self.resume_directives.setdefault(task_id, []).append(directive)
+
+    def update_main_task_state(self, task_id: str, state: ProgressState, timestamp: str) -> None:
+        info = self.task_state.tasks[task_id]
+        info.state = state
+        info.task.task_state.append((state, timestamp))
+
+    def enqueue_task(self, task_id: str, front: bool = False) -> None:
+        _ = front
+        self.enqueued.append(task_id)
+
+
+class _TurnStore:
+    def __init__(self) -> None:
+        self.merged: list[tuple[str, str, list[str]]] = []
+
+    def merge_turn_attachments(self, *, conversation_id: str, task_id: str, attachments: list[Any]) -> int:
+        self.merged.append((conversation_id, task_id, [item.attachment_id for item in attachments]))
+        return len(attachments)
+
+
+def _lead(tmp_path: Path, **steering: Any) -> Any:
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lead.db")))
+    agent = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
+    agent.task_manager = _RecoveryTaskManager(storage)
+    agent.mid_turn_steering = {"enabled": True, "apply_proactive_guidance_before_tools": True, **steering}
+    agent._conversation_store = _TurnStore()
+    return agent
+
+
+def _person_steer(task_id: str, steer_id: str, text: str, attachments: tuple[dict[str, Any], ...] = ()) -> DecodedTaskSteer:
+    return DecodedTaskSteer(
+        task_id=task_id,
+        steer_id=steer_id,
+        person_steering_id=steer_id,
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text=text,
+        attachments=attachments,
+        replied_message=None,
+        sender_agent_id=None,
+        sender_runtime="team-services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=NOW + timedelta(days=7),
+    )
+
+
+def _ask_requester(info: Any, *, started: datetime, asked: datetime) -> None:
+    info.task.task_state = [(ProgressState.IN_PROGRESS, started.isoformat()), (ProgressState.WAITING, asked.isoformat())]
+    info.state = ProgressState.WAITING
+    info.task.execution_history.append(
+        TaskHistoryEntry(summary="Asked the person.", timestamp=asked.isoformat(),
+                         details={"event": INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY: True})
+    )
+
+
+def test_person_answer_resumes_live_paused_turn_even_with_steering_off(tmp_path: Path) -> None:
+    """C02: a person's guidance for a task paused on its question resumes the live turn."""
+
+    lead = _lead(tmp_path, enabled=False)
+    info = lead.task_manager.add_task("root_c02", to_named_agent_type=None)
+    lead._interrupted_turn_sessions["root_c02"] = SimpleNamespace(
+        interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_q", reason={"kind": "clarify"})],
+        steering_id="steer_up",
+    )
+
+    async def _run() -> None:
+        outcome = await apply_protocol1_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_c02", "steer_ans", "Cover Q4."), blob_store=None
+        )
+        assert outcome == ANSWER_TAKEN_LIVE
+        pending = lead._pending_interrupt_responses["root_c02"]
+        assert pending.steering_type == TaskSteeringType.INTERRUPT_RESPONSE
+        assert pending.guidance_text == "Cover Q4."
+        assert "steer_ans" in lead._processed_task_steering_ids
+        # The same steer again is a duplicate, never a second answer.
+        again = await apply_protocol1_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_c02", "steer_ans", "Cover Q4."), blob_store=None
+        )
+        assert again == "duplicate_answer"
+
+    asyncio.run(_run())
+
+
+def test_person_answer_after_restart_becomes_recovery_guidance_or_stale(tmp_path: Path) -> None:
+    """C02: with no live session, the saved question takes the answer as recovery guidance (restart fallback)."""
+
+    lead = _lead(tmp_path)
+    info = lead.task_manager.add_task("root_rec", to_named_agent_type=None)
+    _ask_requester(info, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
+
+    async def _run() -> None:
+        outcome = await apply_protocol1_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_rec", "steer_rec", "Use the 2025 data."), blob_store=None
+        )
+        assert outcome == ANSWER_TAKEN_RECOVERY
+        assert "Use the 2025 data." in lead.task_manager.resume_directives["root_rec"][0]
+        assert lead.task_manager.enqueued == ["root_rec"]
+        events = [(entry.details or {}).get("event") for entry in info.task.execution_history]
+        assert INTERRUPT_RESPONSE_RECOVERY_EVENT in events
+
+        stale_lead = _lead(tmp_path / "stale", allow_restart_fallback=False)
+        stale_info = stale_lead.task_manager.add_task("root_stale", to_named_agent_type=None)
+        _ask_requester(stale_info, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
+        with pytest.raises(DeliveryRefused) as refused:
+            await apply_protocol1_task_steer(
+                stale_lead, task_info=stale_info, decoded=_person_steer("root_stale", "steer_stale", "Too late."),
+                blob_store=None,
+            )
+        assert refused.value.reason == "task_closed"
+        assert not stale_lead.task_manager.resume_directives
+
+    (tmp_path / "stale").mkdir()
+    asyncio.run(_run())
+
+
+def test_person_guidance_with_files_records_turn_and_is_not_an_answer_to_a_local_wait(tmp_path: Path) -> None:
+    """A local access-request pause is never answered by the person's text; guidance files reach the turn."""
+
+    lead = _lead(tmp_path)
+    info = lead.task_manager.add_task("root_g", to_named_agent_type=None)
+    lead._interrupted_turn_sessions["root_g"] = SimpleNamespace(
+        interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_a", reason={"kind": "access_request"})],
+        steering_id=None,
+    )
+    blobs = _InMemoryBlobStore()
+
+    async def _run() -> None:
+        data = b"quarterly figures"
+        ref = await blobs.put(data, media_type="text/plain", owner=BlobOwner(request_id="steer_g", person_ref="p-a"),
+                              name="q4.txt")
+        attachment = UserTaskAttachment(
+            attachment_id="att_g", filename="q4.txt", content_type="text/plain", kind="document",
+            size_bytes=len(data), sha256="a" * 64,
+            storage_refs=[AttachmentStorageRef(storage_type="blob", sha256=ref["sha256"], size=ref["size"],
+                                               media_type="text/plain", name="q4.txt")],
+        )
+        raw = encode_protocol1_attachment(attachment, ref)
+        outcome = await apply_protocol1_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_g", "steer_g", "See the file.", (raw,)), blob_store=blobs
+        )
+        assert outcome == "guidance_applied"
+        assert "root_g" not in lead._pending_interrupt_responses
+        assert [item.steering_id for item in lead._pending_proactive_task_steering["root_g"]] == ["steer_g"]
+        assert lead._conversation_store.merged == [("conv_1", "root_g", ["att_g"])]
+        assert any((entry.details or {}).get("event") == "task_files_accepted" for entry in info.task.execution_history)
+
+        # Mid-turn steering off refuses ordinary guidance, so the team services tell the person.
+        lead.mid_turn_steering = {"enabled": False}
+        with pytest.raises(DeliveryRefused) as refused:
+            await apply_protocol1_task_steer(
+                lead, task_info=info, decoded=_person_steer("root_g", "steer_off", "More."), blob_store=blobs
+            )
+        assert refused.value.reason == "task_closed"
+
+    asyncio.run(_run())
+
+
+def test_person_guidance_passes_on_to_subtasks_again_on_duplicates_and_retries_failed_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lead passes a person's guidance on via Step 7b task.steer, with the files line, and retries failures."""
+
+    import custom_agents.delegated_work_runtime as delegated_work_runtime
+    import custom_agents.task_steering_runtime as task_steering_runtime
+
+    lead = _lead(tmp_path)
+    info = lead.task_manager.add_task("root_f", to_named_agent_type=None)
+    lead.task_manager.add_task("sub_f", parent_task_id="root_f", to_named_agent_type="Researcher")
+    sent: list[dict[str, Any]] = []
+    failing = {"on": False}
+
+    async def _send(_agent: Any, **kwargs: Any) -> None:
+        if failing["on"]:
+            raise RuntimeError("simulated NATS outage")
+        sent.append(kwargs)
+
+    monkeypatch.setattr(task_steering_runtime, "send_task_steer", _send)
+    monkeypatch.setattr(delegated_work_runtime, "current_holders", lambda _agent, _root, ids: {i: "worker_1" for i in ids})
+    files = (
+        {"attachment_id": "att_1", "kind": "document",
+         "blob": {"sha256": "C" * 43, "size": 1, "media_type": "text/plain"}},
+    )
+
+    async def _keep(_agent: Any, task_info: Any, raw: Any, *, steer_id: str) -> list[UserTaskAttachment]:
+        _ = task_info, steer_id
+        return [UserTaskAttachment(attachment_id=item["attachment_id"], filename="f.txt", content_type="text/plain",
+                                   kind="document", size_bytes=1, sha256="b" * 64) for item in raw]
+
+    async def _run() -> None:
+        outcome = await task_steering_runtime.apply_person_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric.", files), keep_files=_keep
+        )
+        assert outcome == "guidance_applied"
+        assert len(sent) == 1
+        assert sent[0]["holder_agent_id"] == "worker_1" and sent[0]["task_id"] == "sub_f"
+        assert sent[0]["guidance_source"] == "person_as_is"
+        assert sent[0]["person_steering_id"] == "steer_f"
+        assert sent[0]["guidance_text"] == "Switch to metric.\n\n" + FORWARDED_GUIDANCE_FILES_LINE.format(count=1)
+        assert sent[0]["attachments"] == ()
+
+        # The guidance is saved in the task's history now: a duplicate only passes it on again.
+        again = await task_steering_runtime.apply_person_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric.", files), keep_files=_keep
+        )
+        assert again == "duplicate_guidance" and len(sent) == 2
+
+        # A copy that does not go out takes the delivery again, until the lead gives up.
+        failing["on"] = True
+        for _attempt in range(GUIDANCE_PASS_ON_ATTEMPTS - 1):
+            with pytest.raises(DeferDelivery):
+                await task_steering_runtime.apply_person_task_steer(
+                    lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric."),
+                    keep_files=_keep,
+                )
+        assert await task_steering_runtime.apply_person_task_steer(
+            lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric."), keep_files=_keep
+        ) == "duplicate_guidance"
+
+    asyncio.run(_run())

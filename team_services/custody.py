@@ -1225,7 +1225,6 @@ class TeamCustodyService:
         reason: Optional[str] = None,
         cascade_to_subtasks: bool = True,
         now: Optional[datetime] = None,
-        record_early_stop_if_missing: bool = False,
         scrub_authority: bool = False,
     ) -> CustodyStopResult:
         """Stop one task from a ``team_services`` command using the shared stop state machine (C06)."""
@@ -1247,7 +1246,6 @@ class TeamCustodyService:
             task_id=task_id,
             now=moment,
             build_forward_stop_outbox=_build_forward_stop,
-            record_early_stop_if_missing=record_early_stop_if_missing,
             scrub_authority=scrub_authority,
         )
         await self._finalize_stop_result(result, stop_id=stop_id, now=moment)

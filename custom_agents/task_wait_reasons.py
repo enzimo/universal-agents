@@ -103,10 +103,7 @@ from custom_agents.agent_liveness import parse_utc
 from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
-from custom_agents.task_steering_runtime import (
-    INTERRUPT_REQUEST_EVENT,
-    INTERRUPT_WAITS_ON_REQUESTER_KEY,
-)
+from custom_agents.requester_waits import RUNNING_STATES, last_started_at, waits_on_requester
 from custom_agents.task_human_interaction_blockers import (
     answer_held,
     is_setup_run_blocker,
@@ -119,19 +116,16 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
 )
-from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
 
 # The runtime's state classes (TaskManager.is_terminal_state and
-# is_executing_state); tests keep them equal. A running state means a turn runs
-# or is about to, so only the other states can wait on nothing.
+# is_executing_state; RUNNING_STATES lives in custom_agents.requester_waits);
+# tests keep them equal. A running state means a turn runs or is about to, so
+# only the other states can wait on nothing.
 TERMINAL_STATES = frozenset(
     {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED}
-)
-RUNNING_STATES = frozenset(
-    {ProgressState.FINALIZING_PLAN, ProgressState.IN_PROGRESS, ProgressState.PREPARING, ProgressState.RETRYING}
 )
 IDLE_STATES = frozenset(set(ProgressState) - TERMINAL_STATES - RUNNING_STATES)
 
@@ -170,13 +164,6 @@ class WaitReason(StrEnum):
 # Stores a per-task read can fail in (``UnreadableWaitRecord.store``).
 SETUP_RUN_STORE = "tool_setup_runs"
 PLAN_STORE = "plans"
-
-
-def last_started_at(task: Task) -> datetime | None:
-    """When the task last moved into a running state, or None if it never ran."""
-    started = [parse_utc(moment) for state, moment in task.task_state or [] if state in RUNNING_STATES]
-    known = [moment for moment in started if moment is not None]
-    return max(known) if known else None
 
 
 # A batch saved without a time sorts before every dated one.
@@ -329,19 +316,6 @@ class SavedWork:
         return None
 
 
-def _waits_on_requester(task: Task) -> bool:
-    """An interrupt sent to the requester after the task last started (``REQUESTER_ANSWER``)."""
-    started = last_started_at(task)
-    for entry in task.execution_history or []:
-        details = entry.details or {}
-        if details.get("event") != INTERRUPT_REQUEST_EVENT or details.get(INTERRUPT_WAITS_ON_REQUESTER_KEY) is not True:
-            continue
-        asked = parse_utc(entry.timestamp)
-        if asked is not None and (started is None or asked > started):
-            return True
-    return False
-
-
 def _awaits_outside_result(work: SavedWork, record: TaskSnapshotRecord) -> bool:
     """The latest batch waits for an outside result that has not arrived, and the task has not run since."""
     latest = work.latest_batch.get(record.task_id)
@@ -387,7 +361,7 @@ def saved_wait_reason(work: SavedWork, record: TaskSnapshotRecord) -> WaitReason
         return WaitReason.OUTSIDE_RESULT
     if _asks_unanswered_question(work, task_id):
         return WaitReason.QUESTION
-    if _waits_on_requester(record.task):
+    if waits_on_requester(record.task):
         return WaitReason.REQUESTER_ANSWER
     if is_explicit_queue_pause(record.task):
         return WaitReason.QUEUE_PAUSE

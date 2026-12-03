@@ -37,19 +37,26 @@ durable control frames arriving on ``work.control.<agent>``:
   - Early ``task.steer`` arriving before ``task.request`` is kept in a bounded in-memory buffer
     (C20(4): early guidance for an unadmitted task is lost if the holder process restarts after
     acknowledging it).
+- **A person's guidance (``task.steer`` from the team services' ``tasks.steer``, Step 8 A3):**
+  source ``person_as_is`` signed by ``team_services`` goes to
+  ``task_steering_runtime.apply_person_task_steer``: an answer to the task's waiting
+  question resumes the paused turn (C02), other guidance is saved, recorded with its
+  files on the request's conversation turn and passed on to delegated subtasks; every
+  refusal raises ``DeliveryRefused`` so the team services tell the person (C03).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import logging
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence
 
 from custom_agents.conversation_attachments import task_files_details
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
@@ -830,11 +837,16 @@ class SavedProactiveGuidanceFn(Protocol):
 
 
 MidTurnSteeringEnabledFn = Callable[[Any], bool]
+# ``task_steering_runtime.apply_person_task_steer``: a person's guidance from ``tasks.steer``.
+PersonGuidanceFn = Callable[..., Awaitable[str]]
 
 _TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
 _RECORD_GUIDANCE_HISTORY_FN: Optional[RecordGuidanceHistoryFn] = None
 _SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
 _MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
+_PERSON_GUIDANCE_FN: Optional[PersonGuidanceFn] = None
+# The ``task.steer`` guidance source of a person's own message (``tasks.steer``, Step 8 A3).
+PERSON_GUIDANCE_SOURCE = "person_as_is"
 
 
 def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
@@ -849,13 +861,24 @@ def register_task_steering_hooks(
     record_guidance_history: Optional[RecordGuidanceHistoryFn],
     saved_proactive_guidance: Optional[SavedProactiveGuidanceFn],
     mid_turn_steering_enabled: Optional[MidTurnSteeringEnabledFn],
+    person_guidance: Optional[PersonGuidanceFn],
 ) -> None:
     """Register higher-layer steering hooks invoked by ``apply_protocol1_task_steer``."""
 
     global _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
+    global _PERSON_GUIDANCE_FN
     _RECORD_GUIDANCE_HISTORY_FN = record_guidance_history
     _SAVED_PROACTIVE_GUIDANCE_FN = saved_proactive_guidance
     _MID_TURN_STEERING_ENABLED_FN = mid_turn_steering_enabled
+    _PERSON_GUIDANCE_FN = person_guidance
+
+
+def _resolve_person_guidance_hook() -> PersonGuidanceFn:
+    if _PERSON_GUIDANCE_FN is None:
+        raise RuntimeError(
+            "Protocol 1 person guidance hook is not registered yet; deferring steer application for retry."
+        )
+    return _PERSON_GUIDANCE_FN
 
 
 def _resolve_task_stop_executor() -> TaskStopExecutor:
@@ -915,6 +938,10 @@ async def apply_protocol1_task_steer(
       without pausing execution until Phase 4 introduces bounded holds and ``task.account``.
     - ``guidance`` enforces ``mid_turn_steering_enabled(agent)`` (C20(3)), verifies ``UA1_BLOBS``
       attachments (C06), deduplicates by ``steer_id``, records guidance history, and wakes execution.
+    - A person's own guidance (source ``person_as_is`` from the team services' ``tasks.steer``)
+      goes to ``task_steering_runtime.apply_person_task_steer`` (Step 8 A3/C02): it answers the
+      task's waiting question when there is one, records its files on the request's conversation
+      turn, and a lead passes it on to the workers of its delegated subtasks.
     """
 
     from custom_agents.pending_work_runtime import schedule_pending_work
@@ -975,6 +1002,18 @@ async def apply_protocol1_task_steer(
         return "release_recorded"
 
     # action_type == "guidance"
+    if decoded.guidance_source == PERSON_GUIDANCE_SOURCE and decoded.sender_is_team_services:
+        # A person's own message from tasks.steer (Step 8 A3): it may answer the task's
+        # question (C02), and a lead passes it on to its delegated subtasks.
+        person_guidance = _resolve_person_guidance_hook()
+        return await person_guidance(
+            agent,
+            task_info=task_info,
+            decoded=decoded,
+            keep_files=functools.partial(
+                verify_and_keep_protocol1_steer_attachments, blob_store=blob_store, logger=logger
+            ),
+        )
     if not mid_turn_steering_enabled(agent):
         logger.info(
             "Refused protocol 1 task.steer guidance because mid-turn steering is disabled for this agent. "

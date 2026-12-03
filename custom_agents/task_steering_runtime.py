@@ -71,7 +71,7 @@ import asyncio
 from functools import partial
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
@@ -85,6 +85,12 @@ from custom_agents.conversation_attachments import (
 from custom_agents.message_routing import resolve_requester_routing_key
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
+from custom_agents.requester_waits import (
+    INTERRUPT_REQUEST_EVENT,
+    INTERRUPT_WAITS_ON_REQUESTER_KEY,
+    waits_on_requester,
+)
+from custom_agents.conversation_runtime import record_turn_attachments
 from custom_agents.provider_error_runtime import ProviderTimeoutError, is_provider_timeout_error
 from custom_agents.sent_files_runtime import keep_sent_files
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
@@ -148,12 +154,11 @@ GUIDANCE_STEERING_KEY = "steering"
 # above, they tell a resend of a message that was used from one that was lost
 # (``_message_was_taken``).
 INTERRUPT_RESUMED_EVENT = "task_steering_interrupt_resumed"
-# History event of a turn that paused on an interrupt. Its details say whether
-# the turn waits for its requester's answer (an interrupt sent to the chat);
-# access and setup-run interrupts wait here for people's decisions through
-# their blocker instead (``custom_agents.task_wait_reasons``).
-INTERRUPT_REQUEST_EVENT = "task_steering_interrupt_request"
-INTERRUPT_WAITS_ON_REQUESTER_KEY = "waits_on_requester"
+# The history event of a turn that paused on an interrupt (INTERRUPT_REQUEST_EVENT,
+# with INTERRUPT_WAITS_ON_REQUESTER_KEY saying whether the turn waits for its
+# requester's answer) lives in ``custom_agents.requester_waits``: access and
+# setup-run interrupts wait here for people's decisions through their blocker
+# instead (``custom_agents.task_wait_reasons``).
 INTERRUPT_RESPONSE_RECOVERY_EVENT = "task_steering_interrupt_response_recovery"
 _ANSWER_TAKEN_EVENTS = frozenset({INTERRUPT_RESUMED_EVENT, INTERRUPT_RESPONSE_RECOVERY_EVENT})
 
@@ -759,7 +764,7 @@ async def _forward_proactive_guidance_to_pending_subtasks(
     agent: Any,
     task_id: str,
     steering: TaskSteering,
-    msg_meta: MessageMeta,
+    msg_meta: Optional[MessageMeta] = None,
 ) -> GuidanceForwarding:
     """Pass the lead's guidance on to the workers holding the task's delegated subtasks via protocol 1 ``task.steer`` (A2).
 
@@ -888,6 +893,32 @@ def _pass_on_answer(result: GuidanceForwarding, *, repeated: bool, attempts: int
     )
 
 
+def _count_pass_on_attempts(agent: Any, task_id: str, steering: TaskSteering, result: GuidanceForwarding) -> int:
+    """How many sends of this guidance in a row failed to reach every holder; 0 when this one did.
+
+    Counted only while copies fail; a send that reaches every holder drops the count. At
+    ``GUIDANCE_PASS_ON_ATTEMPTS`` the lead gives up (logged) and the task applies it itself.
+    """
+
+    key = steering.idempotency_key or steering.steering_id
+    failures = _pass_on_failures(agent, task_id)
+    earlier = failures.pop(key, 0)
+    attempts = earlier + 1 if result.failed else 0
+    if 0 < attempts < GUIDANCE_PASS_ON_ATTEMPTS:
+        failures[key] = attempts
+    elif attempts:
+        agent._logger.warning(
+            "[%s] Gave up passing guidance on to delegated subtasks; the task applies it itself. "
+            "event=task_steering_forward_abandoned task_id=%s steering_key=%s attempts=%s subtask_ids=%s "
+            "holder_ids=%s",
+            agent.id, task_id, key, attempts, [subtask for subtask, _holder in result.failed],
+            [holder for _subtask, holder in result.failed],
+        )
+    if not failures:
+        agent._guidance_pass_on_failures.pop(task_id, None)
+    return attempts
+
+
 async def _pass_on_guidance_and_answer(
     agent: Any,
     task_id: str,
@@ -906,23 +937,7 @@ async def _pass_on_guidance_and_answer(
     """
 
     result = await _forward_proactive_guidance_to_pending_subtasks(agent, task_id, steering, msg_meta)
-    key = steering.idempotency_key or steering.steering_id
-    failures = _pass_on_failures(agent, task_id)
-    # Counted only while copies fail; a send that reaches every holder drops the count.
-    earlier = failures.pop(key, 0)
-    attempts = earlier + 1 if result.failed else 0
-    if 0 < attempts < GUIDANCE_PASS_ON_ATTEMPTS:
-        failures[key] = attempts
-    elif attempts:
-        agent._logger.warning(
-            "[%s] Gave up passing guidance on to delegated subtasks; the task applies it itself. "
-            "event=task_steering_forward_abandoned task_id=%s steering_key=%s attempts=%s subtask_ids=%s "
-            "holder_ids=%s",
-            agent.id, task_id, key, attempts, [subtask for subtask, _holder in result.failed],
-            [holder for _subtask, holder in result.failed],
-        )
-    if not failures:
-        agent._guidance_pass_on_failures.pop(task_id, None)
+    attempts = _count_pass_on_attempts(agent, task_id, steering, result)
     status, reason = _pass_on_answer(result, repeated=repeated, attempts=attempts)
     await _send_steering_status_response(agent, steering, msg_header, msg_meta, status=status, reason=reason)
 
@@ -1137,10 +1152,8 @@ async def handle_task_steering_message(
             agent,
             task_info,
             steering,
-            msg_header,
-            msg_meta,
             dedupe_key,
-            message_stored_at=message_stored_at,
+            _gateway_answer_channel(agent, msg_header, msg_meta, message_stored_at=message_stored_at),
         )
         return
 
@@ -1154,23 +1167,77 @@ async def handle_task_steering_message(
     )
 
 
+@dataclass(frozen=True)
+class AnswerChannel:
+    """How one transport keeps an answer's files and tells its sender the outcome.
+
+    The gateway's ``TaskSteering`` answers (``handle_task_steering_message``) and a person's
+    ``task.steer`` from the team services (``apply_person_task_steer``, Step 8 C02) take a
+    clarifying question's answer through the same ``_take_interrupt_response``:
+
+    - ``keep_files(task_info, steering)``: the answer with only the files kept, after
+      recording them; None when the task is gone.
+    - ``accepted(steering, reason)``: tell the sender the answer was taken.
+    - ``refused(steering, status, reason, status_code, task_info, kept_now)``: tell the
+      sender it was not; the ``task.steer`` channel raises ``DeliveryRefused`` so the team
+      services tell the person (``team_services.person_steering``).
+    """
+
+    keep_files: Callable[[Any, TaskSteering], Awaitable[Optional[TaskSteering]]]
+    accepted: Callable[[TaskSteering, str], Awaitable[None]]
+    refused: Callable[..., Awaitable[None]]
+
+
+def _gateway_answer_channel(
+    agent: Any,
+    msg_header: MessageHeader,
+    msg_meta: MessageMeta,
+    *,
+    message_stored_at: Optional[datetime] = None,
+) -> AnswerChannel:
+    async def keep_files(task_info: Any, steering: TaskSteering) -> Optional[TaskSteering]:
+        return await _accept_sent_files(agent, task_info, steering, msg_meta, message_stored_at=message_stored_at)
+
+    async def accepted(steering: TaskSteering, reason: str) -> None:
+        await _send_steering_status_response(
+            agent, steering, msg_header, msg_meta, status=TaskSteeringStatus.ACCEPTED, reason=reason
+        )
+
+    async def refused(
+        steering: TaskSteering,
+        status: TaskSteeringStatus,
+        reason: str,
+        status_code: TaskSteeringStatusCode | None = None,
+        task_info: Any = None,
+        kept_now: Sequence[UserTaskAttachment] = (),
+    ) -> None:
+        await _refuse_steering(
+            agent, steering, msg_header, msg_meta,
+            status=status, reason=reason, status_code=status_code, task_info=task_info, kept_now=kept_now,
+        )
+
+    return AnswerChannel(keep_files=keep_files, accepted=accepted, refused=refused)
+
+
+ANSWER_TAKEN_LIVE = "interrupt_answer_live_resume"
+ANSWER_TAKEN_RECOVERY = "interrupt_answer_recovery"
+
+
 async def _take_interrupt_response(
     agent: Any,
     task_info: Any,
     steering: TaskSteering,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
     dedupe_key: str,
-    *,
-    message_stored_at: Optional[datetime] = None,
-) -> None:
+    channel: AnswerChannel,
+) -> Optional[str]:
     """Resume the task's live turn with an answer, or record it for a restarted turn.
 
     The answer is refused as stale before this delivery keeps its files when
     neither path can take it: no live session and the restart fallback
     turned off (an earlier delivery may have kept them; logged). When the
     live session ends while its files are recorded, it is refused after they
-    were kept, also logged (module docstring).
+    were kept, also logged (module docstring). Returns how the answer was
+    taken (``ANSWER_TAKEN_LIVE`` or ``ANSWER_TAKEN_RECOVERY``), or None when refused.
     """
 
     task_id = task_info.task.task_id
@@ -1179,28 +1246,23 @@ async def _take_interrupt_response(
         # Refused before this delivery keeps any file. An earlier delivery of
         # the same answer may have kept them and then stopped (a restart
         # ends the live session); the refusal logs those (module docstring).
-        await _refuse_steering(
-            agent,
+        await channel.refused(
             steering,
-            msg_header,
-            msg_meta,
-            status=TaskSteeringStatus.STALE,
-            reason="Live Strands interrupt session is no longer available.",
+            TaskSteeringStatus.STALE,
+            "Live Strands interrupt session is no longer available.",
             task_info=task_info,
         )
-        return
-    answer = await _accept_sent_files(
-        agent, task_info, steering, msg_meta, message_stored_at=message_stored_at
-    )
+        return None
+    answer = await channel.keep_files(task_info, steering)
     if answer is None:
-        await _refuse_steering(
-            agent, steering, msg_header, msg_meta,
-            status=TaskSteeringStatus.STALE,
-            reason="This agent no longer holds the target task.",
-            status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
+        await channel.refused(
+            steering,
+            TaskSteeringStatus.STALE,
+            "This agent no longer holds the target task.",
+            TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
             task_info=task_info,
         )
-        return
+        return None
     steering = answer
     agent._processed_task_steering_ids.add(dedupe_key)
     response_text = _format_interrupt_responses(steering)
@@ -1209,32 +1271,22 @@ async def _take_interrupt_response(
     if session is not None:
         _note_replaced_setup_answer(agent, task_id, steering)
         agent._pending_interrupt_responses[task_id] = steering
-        await _send_steering_status_response(
-            agent,
-            steering,
-            msg_header,
-            msg_meta,
-            status=TaskSteeringStatus.ACCEPTED,
-            reason="Interrupt response accepted for live Strands resume.",
-        )
+        await channel.accepted(steering, "Interrupt response accepted for live Strands resume.")
         # The Core NATS subscription must remain free to answer status and
         # stop requests while the resumed SDK turn runs.
         schedule_pending_work(agent)
-        return
+        return ANSWER_TAKEN_LIVE
 
     if not restart_allowed:
         # Only when the live session ended while the files were recorded.
-        await _refuse_steering(
-            agent,
+        await channel.refused(
             steering,
-            msg_header,
-            msg_meta,
-            status=TaskSteeringStatus.STALE,
-            reason="Live Strands interrupt session is no longer available.",
+            TaskSteeringStatus.STALE,
+            "Live Strands interrupt session is no longer available.",
             task_info=task_info,
             kept_now=steering.attachments,
         )
-        return
+        return None
 
     # Distinct replies can contain the same paragraphs. Keep the event
     # identity in the note so text deduplication cannot erase a correction.
@@ -1278,15 +1330,9 @@ async def _take_interrupt_response(
     await agent.task_manager.operations_runtime.run(
         agent.task_manager.enqueue_task, task_id, front=True
     )
-    await _send_steering_status_response(
-        agent,
-        steering,
-        msg_header,
-        msg_meta,
-        status=TaskSteeringStatus.ACCEPTED,
-        reason="Interrupt response accepted as durable recovery guidance.",
-    )
+    await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
     schedule_pending_work(agent)
+    return ANSWER_TAKEN_RECOVERY
 
 
 def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering) -> None:
@@ -2120,6 +2166,201 @@ async def _guidance_block(
     return "\n".join(lines)
 
 
+# -- a person's guidance from tasks.steer on the holder (Step 8 A3, C02) -------------
+
+PERSON_GUIDANCE_SOURCE = "person_as_is"
+# How long the holder waits before it takes a person's guidance again whose copies did not
+# reach every delegated subtask's worker: the gateway's held-guidance retry timer before Step 8.
+GUIDANCE_PASS_ON_RETRY_SECONDS = 15.0
+ProtocolFilesKeeper = Callable[..., Awaitable[list[UserTaskAttachment]]]
+
+
+def answers_waiting_question(agent: Any, task_info: Any) -> bool:
+    """Whether a person's guidance for this task answers the question its turn paused on (C02).
+
+    True while the task's live paused turn waits on an interrupt that is not a local wait
+    (access decision, tool setup run, timed wait: those are answered by trusted code in
+    this process, never by the person's text), or while its saved history says the turn
+    waits for its requester's answer (``custom_agents.requester_waits``) with no live
+    session left (a restart): the answer then becomes recovery guidance, as the
+    gateway's interrupt answer did before Step 8.
+    """
+
+    task_id = task_info.task.task_id
+    session = (getattr(agent, "_interrupted_turn_sessions", None) or {}).get(task_id)
+    if session is not None and any(not _is_local_wait(record) for record in session.interrupts):
+        return True
+    return waits_on_requester(task_info.task)
+
+
+def _processed_steering_ids(agent: Any) -> set[str]:
+    seen = getattr(agent, "_processed_task_steering_ids", None)
+    if not isinstance(seen, set):
+        seen = set()
+        agent._processed_task_steering_ids = seen
+    return seen
+
+
+def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_attachments: Sequence[Mapping[str, Any]]) -> AnswerChannel:
+    """The ``task.steer`` transport: verified ``UA1_BLOBS`` files, and a refusal the team services see.
+
+    Files are checked against ``UA1_BLOBS`` and recorded in the task's history
+    (``protocol1_control_work.verify_and_keep_protocol1_steer_attachments``), then merged
+    into the request's conversation turn, as the gateway's guidance files were. A refusal
+    raises ``DeliveryRefused("task_closed")``: the holder answers ``delivery.refused`` and
+    the team services tell the person their message was not used (C03).
+    """
+
+    async def keep(task_info: Any, steering: TaskSteering) -> Optional[TaskSteering]:
+        verified = await keep_files(agent, task_info, raw_attachments, steer_id=steering.steering_id)
+        if verified:
+            await asyncio.to_thread(
+                record_turn_attachments,
+                getattr(agent, "_conversation_store", None),
+                task_info,
+                list(verified),
+                logger=agent._logger,
+            )
+        return steering.model_copy(update={"attachments": list(verified)})
+
+    async def accepted(steering: TaskSteering, reason: str) -> None:
+        agent._logger.info(
+            "[%s] A person's task.steer was taken. event=task_steer_person_taken task_id=%s steer_id=%s reason=%s",
+            agent.id, steering.target_task_id, steering.steering_id, reason,
+        )
+
+    async def refused(
+        steering: TaskSteering,
+        status: TaskSteeringStatus,
+        reason: str,
+        status_code: TaskSteeringStatusCode | None = None,
+        task_info: Any = None,
+        kept_now: Sequence[UserTaskAttachment] = (),
+    ) -> None:
+        from custom_transport.protocol1.durable_receiver import DeliveryRefused
+
+        _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
+        agent._logger.warning(
+            "[%s] Refused a person's task.steer; the team services tell the person. "
+            "event=task_steer_person_refused task_id=%s steer_id=%s status=%s status_code=%s reason=%s",
+            agent.id, steering.target_task_id, steering.steering_id, status.value,
+            status_code.value if status_code else "-", reason,
+        )
+        raise DeliveryRefused("task_closed", task_id=steering.target_task_id)
+
+    return AnswerChannel(keep_files=keep, accepted=accepted, refused=refused)
+
+
+async def apply_person_task_steer(
+    agent: Any,
+    *,
+    task_info: Any,
+    decoded: Any,
+    keep_files: ProtocolFilesKeeper,
+) -> str:
+    """Take a person's guidance from ``tasks.steer`` (a verified ``task.steer`` from the team services).
+
+    - An answer to the question the task's turn paused on (``answers_waiting_question``)
+      goes through ``_take_interrupt_response``, as the gateway's interrupt answer did:
+      the live paused turn resumes with it, or after a restart it becomes recovery
+      guidance when ``allow_restart_fallback`` allows, otherwise it is refused as stale.
+      This works with mid-turn steering off, as before.
+    - Any other guidance needs mid-turn steering on. Its files are kept first, then the
+      guidance is saved in the task's history and queued for the turn, and passed on to
+      the workers holding the task's delegated subtasks (``FORWARDED_GUIDANCE_FILES_LINE``
+      in place of the files). When a copy did not go out, the delivery is taken again in
+      ``GUIDANCE_PASS_ON_RETRY_SECONDS`` (``DeferDelivery``), up to
+      ``GUIDANCE_PASS_ON_ATTEMPTS`` times; the repeat finds the guidance saved and only
+      passes it on again, as the gateway's resend did.
+
+    Every refusal raises ``DeliveryRefused`` so the person is told (C03).
+    """
+
+    # Imported here: the gateway's command-line runs import this module and must not load
+    # the protocol 1 wire models (tests/test_gateway_message_host.py).
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+
+    task_id = task_info.task.task_id
+    text = (decoded.guidance_text or "").strip()
+    if not text:
+        raise DeliveryRefused("task_unknown", task_id=task_id)
+    channel = _task_steer_answer_channel(agent, keep_files, decoded.attachments)
+    conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
+    seen = _processed_steering_ids(agent)
+    if answers_waiting_question(agent, task_info):
+        answer = TaskSteering(
+            steering_id=decoded.steer_id,
+            steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+            target_task_id=task_id,
+            conversation_id=conversation_id,
+            guidance_text=text,
+            replied_message=decoded.replied_message,
+            idempotency_key=decoded.steer_id,
+        )
+        if decoded.steer_id in seen or _message_was_taken(task_info, answer):
+            return "duplicate_answer"
+        return await _take_interrupt_response(agent, task_info, answer, decoded.steer_id, channel) or "answer_refused"
+
+    if not mid_turn_steering_enabled(agent):
+        agent._logger.info(
+            "[%s] Refused a person's guidance because mid-turn steering is off for this agent. "
+            "event=holder_task_steer_disabled task_id=%s steer_id=%s",
+            agent.id, task_id, decoded.steer_id,
+        )
+        raise DeliveryRefused("task_closed", task_id=task_id)
+    guidance = TaskSteering(
+        steering_id=decoded.steer_id,
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id=task_id,
+        conversation_id=conversation_id,
+        guidance_text=text,
+        replied_message=decoded.replied_message,
+        status=TaskSteeringStatus.ACCEPTED,
+        idempotency_key=decoded.steer_id,
+    )
+    _saved, saved_keys = _saved_proactive_guidance(task_info)
+    if decoded.steer_id in seen or decoded.steer_id in saved_keys:
+        # Taken already: pass it on again with the files an earlier delivery kept.
+        kept = list(kept_message_files(task_info.task, decoded.steer_id))
+        await _pass_on_person_guidance(agent, task_id, guidance.model_copy(update={"attachments": kept}))
+        return "duplicate_guidance"
+    accepted = await channel.keep_files(task_info, guidance)
+    if accepted is None or not await _record_guidance_history(agent, task_id, accepted, applied=False):
+        await channel.refused(
+            guidance,
+            TaskSteeringStatus.STALE,
+            "This agent no longer holds the target task.",
+            TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
+            task_info=task_info,
+            kept_now=accepted.attachments if accepted is not None else (),
+        )
+    assert accepted is not None
+    seen.add(decoded.steer_id)
+    pending = getattr(agent, "_pending_proactive_task_steering", None)
+    if not isinstance(pending, dict):
+        pending = {}
+        agent._pending_proactive_task_steering = pending
+    pending.setdefault(task_id, []).append(accepted)
+    schedule_pending_work(agent)
+    await _pass_on_person_guidance(agent, task_id, accepted)
+    return "guidance_applied"
+
+
+async def _pass_on_person_guidance(agent: Any, task_id: str, steering: TaskSteering) -> None:
+    """Pass a person's guidance on to the delegated subtasks' workers; retry the delivery when a copy failed."""
+
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+    result = await _forward_proactive_guidance_to_pending_subtasks(agent, task_id, steering)
+    attempts = _count_pass_on_attempts(agent, task_id, steering, result)
+    if 0 < attempts < GUIDANCE_PASS_ON_ATTEMPTS:
+        raise DeferDelivery(
+            delay_seconds=GUIDANCE_PASS_ON_RETRY_SECONDS,
+            reason="guidance_pass_on_failed",
+            progressive=False,
+        )
+
+
 def register_protocol1_steering_hooks() -> None:
     """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36, C45)."""
 
@@ -2129,4 +2370,5 @@ def register_protocol1_steering_hooks() -> None:
         record_guidance_history=_record_guidance_history,
         saved_proactive_guidance=_saved_proactive_guidance,
         mid_turn_steering_enabled=mid_turn_steering_enabled,
+        person_guidance=apply_person_task_steer,
     )

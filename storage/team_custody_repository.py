@@ -62,6 +62,13 @@ _LOGGER = logging.getLogger(__name__)
 
 TEAM_CUSTODY_TABLE = "team_services_task_custody"
 TEAM_EARLY_STOPS_TABLE = "team_services_early_stops"
+# A person's guidance that ``tasks.steer`` accepted and sent to the task's holder (Step 8 A3, C03):
+# kept so a holder's ``delivery.refused`` for that ``task.steer`` turns into one notice for the
+# person, with an excerpt of the guidance, instead of the guidance disappearing silently.
+TEAM_PERSON_STEERS_TABLE = "team_services_person_steers"
+# Longer than a ``task.steer`` frame lives (registry ``expiry_seconds``: 7 days), so a refusal
+# that arrives late still finds its record; older records are deleted when a new one is stored.
+PERSON_STEER_RETENTION = timedelta(days=8)
 LEGACY_CUSTODY_TABLE = "runtime_task_custody"
 LEGACY_MIGRATION_REQUESTER = "legacy_migration"
 SCHEDULE_OCCURRENCE_REQUESTER = "schedule_occurrence"
@@ -713,6 +720,28 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_EARLY_STOPS_TABLE}_expiry "
         f"ON {TEAM_EARLY_STOPS_TABLE}(team_id, expires_at)"
     )
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS {TEAM_PERSON_STEERS_TABLE} (
+            team_id TEXT NOT NULL,
+            steer_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            person_ref TEXT,
+            holder_agent_id TEXT NOT NULL,
+            text_excerpt TEXT NOT NULL,
+            accepted_at TEXT NOT NULL,
+            refusal_notice_at TEXT,
+            PRIMARY KEY (team_id, steer_id)
+        )"""
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_PERSON_STEERS_TABLE}_message "
+        f"ON {TEAM_PERSON_STEERS_TABLE}(team_id, message_id)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_PERSON_STEERS_TABLE}_person "
+        f"ON {TEAM_PERSON_STEERS_TABLE}(team_id, person_ref)"
+    )
     migrate_and_drop_legacy_runtime_custody(conn, dialect)
 
 
@@ -947,6 +976,57 @@ def _authorize_requeue(
             )
         return auth_json
     return auth_json
+
+
+PersonSteerRefusalCode = Literal["not_started", "request_finished"]
+
+
+class PersonSteerRefused(Exception):
+    """``accept_person_steer`` found the task not (or no longer) claimed; nothing was stored or sent.
+
+    ``not_started``: no holder yet (queued, handed back, or unknown), so the sender retries.
+    ``request_finished``: the task is closed, so the guidance must become a new request.
+    """
+
+    def __init__(self, code: PersonSteerRefusalCode, row: Optional["TeamTaskCustodyRecord"]) -> None:
+        super().__init__(code)
+        self.code: PersonSteerRefusalCode = code
+        self.row = row
+
+
+@dataclass(frozen=True)
+class PersonSteerRecord:
+    """One accepted person guidance sent to a holder (``TEAM_PERSON_STEERS_TABLE``)."""
+
+    team_id: str
+    steer_id: str
+    task_id: str
+    message_id: str
+    person_ref: Optional[str]
+    holder_agent_id: str
+    text_excerpt: str
+    accepted_at: datetime
+    refusal_notice_at: Optional[datetime]
+
+
+_PERSON_STEER_COLUMNS = (
+    "team_id, steer_id, task_id, message_id, person_ref, holder_agent_id, text_excerpt, accepted_at, "
+    "refusal_notice_at"
+)
+
+
+def _row_to_person_steer(row: Any) -> PersonSteerRecord:
+    return PersonSteerRecord(
+        team_id=str(row["team_id"]),
+        steer_id=str(row["steer_id"]),
+        task_id=str(row["task_id"]),
+        message_id=str(row["message_id"]),
+        person_ref=None if row["person_ref"] is None else str(row["person_ref"]),
+        holder_agent_id=str(row["holder_agent_id"]),
+        text_excerpt=str(row["text_excerpt"]),
+        accepted_at=_parse_utc(str(row["accepted_at"])),
+        refusal_notice_at=_opt_parse_utc(row["refusal_notice_at"]),
+    )
 
 
 class TeamCustodyRepository:
@@ -2958,6 +3038,11 @@ class TeamCustodyRepository:
                 updated = self._select_one(conn, team_id, row.task_id)
                 if updated is not None:
                     results.append(CustodyStopResult("already_terminal", updated, None, ReplayStatus.NEW))
+            # Accepted guidance excerpts quote the person; they go with the person's tasks.
+            conn.execute(
+                f"DELETE FROM {TEAM_PERSON_STEERS_TABLE} WHERE team_id = {p} AND person_ref = {p}",
+                (team_id, person_ref),
+            )
             conn.commit()
         return results
 
@@ -2974,7 +3059,6 @@ class TeamCustodyRepository:
         authority_root_task_id: Optional[str] = None,
         replay_admission: Optional[ReplayAdmission] = None,
         build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
-        record_early_stop_if_missing: bool = False,
         scrub_authority: bool = False,
     ) -> CustodyStopResult:
         """Shared transactional entry point for both ``work.team`` stop copies and ``team_services`` stop commands (C06)."""
@@ -3081,19 +3165,8 @@ class TeamCustodyRepository:
             else:
                 status = ReplayStatus.NEW
                 if row is None:
-                    if record_early_stop_if_missing:
-                        self._insert_early_stop_in_tx(
-                            conn,
-                            team_id=team_id,
-                            task_id=task_id,
-                            sender_key="__lead__",
-                            sender_agent_id=None,
-                            sender_is_lead=True,
-                            now=now,
-                            now_text=now_text,
-                        )
-                        conn.commit()
-                        return CustodyStopResult("early_stop_recorded", None, None, status)
+                    # A service stop only targets rows it discovered; a row deleted in between
+                    # (person data removal) is answered ``not_found`` and changes nothing.
                     conn.commit()
                     return CustodyStopResult("not_found", None, None, status)
 
@@ -3144,7 +3217,6 @@ class TeamCustodyRepository:
         task_id: str,
         now: datetime,
         build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
-        record_early_stop_if_missing: bool = False,
         scrub_authority: bool = False,
     ) -> CustodyStopResult:
         """Apply a team-services command stop (``tasks.cancel``, Objective stop, departure) via the shared transition (C06)."""
@@ -3155,9 +3227,129 @@ class TeamCustodyRepository:
             authorization_mode="team_services_command",
             now=now,
             build_forward_stop_outbox=build_forward_stop_outbox,
-            record_early_stop_if_missing=record_early_stop_if_missing,
             scrub_authority=scrub_authority,
         )
+
+    # -- Person guidance (tasks.steer, Step 8 A3 / C03) -----------------------------
+
+    def accept_person_steer(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        steer_id: str,
+        expected_holder_agent_id: str,
+        person_ref: Optional[str],
+        text_excerpt: str,
+        command_outcome: CommandOutcome,
+        now: datetime,
+        build_steer_outbox: Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry],
+    ) -> tuple[dict[str, Any], DurableOutboxEntry]:
+        """Store the guidance's outcome, its record and its signed ``task.steer`` in one transaction.
+
+        The guidance is accepted only while ``expected_holder_agent_id`` still holds the open
+        task, the holder the caller checked (its agent type's ``mid_turn_steering`` setting):
+        a repeat answers from the stored outcome (``OutcomeAlreadyStored``), a closed task
+        raises ``PersonSteerRefused("request_finished")`` and a task with no holder, or a new
+        one, raises ``PersonSteerRefused("not_started")`` so the sender retries and the new
+        holder is checked. Either refusal stores and sends nothing.
+        """
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                command_outcome.raise_if_stored(conn, self.dialect)
+                row = self._select_one(conn, team_id, task_id, for_update=True)
+                if row is None:
+                    raise PersonSteerRefused("not_started", None)
+                if row.is_terminal:
+                    raise PersonSteerRefused("request_finished", row)
+                if (
+                    row.state != STATE_CLAIMED
+                    or not row.holder_agent_id
+                    or row.holder_agent_id != expected_holder_agent_id
+                ):
+                    raise PersonSteerRefused("not_started", row)
+                entry = insert_outbox_entry_in_tx(conn, self.dialect, build_steer_outbox(row))
+                conn.execute(
+                    f"DELETE FROM {TEAM_PERSON_STEERS_TABLE} WHERE accepted_at < {p}",
+                    (_iso_utc(now - PERSON_STEER_RETENTION),),
+                )
+                conn.execute(
+                    f"""INSERT INTO {TEAM_PERSON_STEERS_TABLE} ({_PERSON_STEER_COLUMNS})
+                        VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, NULL)""",
+                    (
+                        team_id,
+                        steer_id,
+                        task_id,
+                        entry.message_id,
+                        person_ref,
+                        row.holder_agent_id,
+                        text_excerpt,
+                        now_text,
+                    ),
+                )
+                reply = command_outcome.save(conn, self.dialect, row)
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return reply, entry
+
+    def person_steer_for_message(self, team_id: str, message_id: str) -> Optional[PersonSteerRecord]:
+        """The accepted guidance whose ``task.steer`` frame had ``message_id``, if any."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT {_PERSON_STEER_COLUMNS} FROM {TEAM_PERSON_STEERS_TABLE} "
+                f"WHERE team_id = {p} AND message_id = {p}",
+                (team_id, message_id),
+            ).fetchone()
+        return None if row is None else _row_to_person_steer(row)
+
+    def claim_person_steer_refusal_notice(
+        self,
+        *,
+        team_id: str,
+        steer_id: str,
+        now: datetime,
+        build_notice_outbox: Callable[[PersonSteerRecord], Optional[NewDurableOutboxEntry]],
+    ) -> Optional[DurableOutboxEntry]:
+        """Store the person's notice about a refused guidance once, with its record marked.
+
+        Returns the stored notice entry, or None when the notice was already stored, the
+        record is gone (retention, the person's departure) or ``build_notice_outbox`` found
+        no one to tell (it logs why).
+        """
+
+        p = self.dialect.bind
+        lock = self._lock_clause()
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"SELECT {_PERSON_STEER_COLUMNS} FROM {TEAM_PERSON_STEERS_TABLE} "
+                f"WHERE team_id = {p} AND steer_id = {p}{lock}",
+                (team_id, steer_id),
+            ).fetchone()
+            record = None if row is None else _row_to_person_steer(row)
+            if record is None or record.refusal_notice_at is not None:
+                conn.rollback()
+                return None
+            new_entry = build_notice_outbox(record)
+            if new_entry is None:
+                conn.rollback()
+                return None
+            entry = insert_outbox_entry_in_tx(conn, self.dialect, new_entry)
+            conn.execute(
+                f"UPDATE {TEAM_PERSON_STEERS_TABLE} SET refusal_notice_at = {p} "
+                f"WHERE team_id = {p} AND steer_id = {p}",
+                (_iso_utc(now), team_id, steer_id),
+            )
+            conn.commit()
+            return entry
 
     def decide_custody_reassign(
         self,
@@ -3695,6 +3887,10 @@ __all__ = [
     "LEGACY_MIGRATION_REQUESTER",
     "NewTaskCustodyRequest",
     "OPEN_CUSTODY_STATES",
+    "PERSON_STEER_RETENTION",
+    "PersonSteerRecord",
+    "PersonSteerRefusalCode",
+    "PersonSteerRefused",
     "SCHEDULE_OCCURRENCE_REQUESTER",
     "STATE_CANCELLED",
     "STATE_CLAIMED",
@@ -3711,6 +3907,7 @@ __all__ = [
     "StopAuthorizationMode",
     "TEAM_CUSTODY_TABLE",
     "TEAM_EARLY_STOPS_TABLE",
+    "TEAM_PERSON_STEERS_TABLE",
     "TERMINAL_CUSTODY_STATES",
     "TeamCustodyRepository",
     "TeamTaskCustodyRecord",

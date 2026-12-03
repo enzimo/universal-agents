@@ -1,16 +1,21 @@
-"""Team-services task operations on ``svc.team`` and shared ``TeamTaskStopper``.
+"""Team-services task operations on ``svc.team`` and the shared ``TeamTaskStopper`` (Step 8 A1-A3).
 
-Implements Step 8 CP1a:
 - ``TeamTaskStopper``: shared cancellation engine used by ``tasks.cancel``, Objective
   lifecycle stops/deletions, and ``people.set_standing``. Discovers open task trees
   strictly through indexed ``team_services_task_custody`` queries (C07), writes durable
   restart cancellation barriers, withdraws unclaimed work from streams, and dispatches
   signed ``task.stop`` frames to active holders via the shared stop state machine (C06).
-- ``TaskOperations``: serves ``tasks.inventory`` (open roots, paginated children, and
-  Decision 78 schedule rows with ``action`` types) and ``tasks.cancel`` (idempotent via
-  ``CommandOnce`` and ``storage.operation_outcomes``), authorizing every read and stop
-  exclusively through ``team_services.people.command_person`` and
-  ``access_control.ownership.private_access``.
+- ``TaskOperations``: serves the gateway's commands on running work, authorizing every one
+  through ``team_services.people.command_person`` and ``access_control.ownership``:
+
+  - ``tasks.inventory``: open roots (with what each waits for, ``team_services.task_activity``),
+    paginated children and Decision 78 schedule rows with ``action`` types.
+  - ``tasks.cancel``: idempotent by ``request_id`` (below).
+  - ``tasks.progress``: where the person's request in one conversation stands.
+  - ``tasks.probe``: whether a task the person owns is still open (the gateway's check
+    of a clarifying question's parent task, ``assistant_gateway.application.clarification``).
+  - ``tasks.steer``: a person's guidance for their running request, stored with its
+    signed ``task.steer`` before it is accepted (``team_services.person_steering``).
 
 Child-stop idempotency rule (C06):
   ``TeamTaskStopper`` stops the root (with ``cascade_to_subtasks=True``) AND every open
@@ -21,6 +26,29 @@ Child-stop idempotency rule (C06):
   ``task.stop`` to the same worker, the worker's ``Protocol1ControlCoordinator`` already
   ignores repeated stops for a stopping/stopped task idempotently, and custody keeps
   ``stop_requested_at = COALESCE(stop_requested_at, now)``.
+
+Cancellation receipts (C11):
+  ``cancelled_task_count`` counts only rows the team services withdrew themselves (queued
+  or handed back), which are cancelled for certain. Every row whose holder was only sent
+  ``task.stop`` (the root's lead included) counts in ``stop_signals_sent`` and in
+  ``unconfirmed_worker_count``: it stops when its holder answers, or when a dead holder's
+  custody window ends (``sweep_dead_holder_stop_requested``). ``state`` is ``confirmed``
+  when the restart barrier was saved and every withdrawal and stop signal was stored.
+
+Repeated ``tasks.cancel`` (C10):
+  The stops commit row by row before the reply is stored, so a repeat with the same
+  ``request_id`` can come before the reply exists (the first run is still going, or the
+  team services restarted between the stops and storing the reply). A repeat first
+  looks for the stored reply. Without one it runs the stop again: rows still claimed are
+  found and signalled again (holders ignore a repeated stop), and rows it already
+  withdrew are no longer open. When nothing open matches any more, the restart barriers
+  recorded under the command's id before its first stop
+  (``RuntimeStateRepository.list_task_cancellations_for_command``) rebuild the receipts
+  from the rows' custody now, instead of answering ``no_matching_work``. A reply that
+  cannot be stored is still sent: the stops happened, and a repeat rebuilds it the same
+  way. Without a saved barrier (``barrier_not_saved``) a repeat that finds nothing open
+  answers ``no_matching_work``; that receipt already told the person the stop was not
+  fully recorded.
 """
 
 from __future__ import annotations
@@ -46,9 +74,9 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
-from storage.operation_outcomes import CommandOutcome
+from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
 from storage.plan_repository import PlanRepository
-from storage.runtime_state_repository import RuntimeStateRepository
+from storage.runtime_state_repository import RuntimeStateRepository, RuntimeTaskCancellationRow
 from storage.team_custody_repository import (
     STATE_CANCELLED,
     STATE_CLAIMED,
@@ -60,19 +88,30 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     STATE_REJECTED,
     STATE_WITHDRAWN,
+    PersonSteerRefused,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
 from team_services.custody import TeamCustodyService
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, command_person
+from team_services.person_steering import PersonSteeringService
 from team_services.service import OperationFamily
+from team_services.task_activity import (
+    RootActivity,
+    RootTree,
+    TaskActivityReader,
+    custody_progress_state,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 TASK_KINDS = (
     "tasks.inventory",
     "tasks.cancel",
+    "tasks.progress",
+    "tasks.probe",
+    "tasks.steer",
 )
 
 _MAX_MESSAGE_CHARS = 500
@@ -83,37 +122,24 @@ _AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 _RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
-_VALID_PROGRESS_STATES = frozenset(
-    {
-        "abandoned",
-        "accepted",
-        "cancelled",
-        "completed",
-        "finalizing_plan",
-        "failed",
-        "in_progress",
-        "not_started",
-        "partial",
-        "paused",
-        "preparing",
-        "retrying",
-        "undefined",
-        "waiting",
-    }
-)
-
-_FALLBACK_PROGRESS_STATE: Mapping[str, str] = {
-    STATE_QUEUED: "not_started",
-    STATE_CLAIMED: "in_progress",
-    STATE_HANDED_BACK: "retrying",
-    STATE_COMPLETED: "completed",
-    STATE_PARTIAL: "partial",
+# Custody states as ``tasks.progress`` shows a child's queue status.
+_QUEUE_STATUS: Mapping[str, str] = {
+    STATE_QUEUED: "queued",
+    STATE_HANDED_BACK: "queued",
+    STATE_CLAIMED: "running",
+    STATE_COMPLETED: "finished",
+    STATE_PARTIAL: "finished",
     STATE_FAILED: "failed",
+    STATE_REJECTED: "failed",
+    STATE_EXPIRED_UNSENT: "failed",
     STATE_CANCELLED: "cancelled",
-    STATE_REJECTED: "abandoned",
-    STATE_EXPIRED_UNSENT: "abandoned",
     STATE_WITHDRAWN: "cancelled",
 }
+# Rows a stop has closed for certain (rebuilt receipts, C10).
+_STOPPED_STATES = frozenset({STATE_WITHDRAWN, STATE_CANCELLED})
+_MAX_PROGRESS_CHILDREN = 100
+_PROGRESS_ACTIVITY_MAX = 240
+_PLAN_TEXT_MAX = 500
 
 
 def _utc(moment: datetime) -> datetime:
@@ -133,12 +159,6 @@ def _short_text(value: str, *, max_len: int = _MAX_MESSAGE_CHARS) -> str:
 
 def _message_reply(outcome: str, message: str) -> dict[str, Any]:
     return {"outcome": outcome, "message": _short_text(message)}
-
-
-def _progress_state_for(record: TeamTaskCustodyRecord) -> str:
-    if record.progress_state in _VALID_PROGRESS_STATES:
-        return record.progress_state
-    return _FALLBACK_PROGRESS_STATE.get(record.state, "undefined")
 
 
 def _valid_record_id(value: Optional[str]) -> Optional[str]:
@@ -520,13 +540,13 @@ class TeamTaskStopper:
                 )
                 continue
 
+            # C11: only a withdrawal is certain; a holder that was sent task.stop (the root's lead
+            # included) is unconfirmed until it answers (module docstring).
             if result.action == "withdrawn":
                 cancelled_task_count += 1
             elif result.action == "forwarded_to_holder":
-                cancelled_task_count += 1
                 stop_signals_sent += 1
-                if not is_root:
-                    unconfirmed_worker_count += 1
+                unconfirmed_worker_count += 1
 
         if any_failed:
             state = "failed"
@@ -643,8 +663,66 @@ class TeamTaskStopper:
         )
 
 
+    def rebuild_receipts(self, *, command_id: str, person_id: str) -> list[dict[str, Any]]:
+        """Receipts for the trees a stop command already stopped, from its barriers and custody now (C10).
+
+        Only barriers recorded for ``person_id`` count, so a reused command id never shows
+        another person's work. Empty when no barrier store is configured or none was saved.
+        """
+
+        if self._runtime_state_repository is None:
+            return []
+        barriers: list[RuntimeTaskCancellationRow] = [
+            row
+            for row in self._runtime_state_repository.list_task_cancellations_for_command(
+                team_id=self._team_id, command_id=command_id
+            )
+            if row.canonical_user_id == person_id
+        ]
+        by_root: dict[str, list[str]] = {}
+        for barrier in barriers:
+            by_root.setdefault(barrier.root_task_id, []).append(barrier.task_id)
+        receipts: list[dict[str, Any]] = []
+        for root_task_id in sorted(by_root):
+            rows = self._custody_repository.get_many(self._team_id, by_root[root_task_id]).values()
+            stopped = sum(1 for row in rows if row.state in _STOPPED_STATES)
+            signalled = [row for row in rows if row.state == STATE_CLAIMED and row.stop_requested]
+            receipts.append(
+                {
+                    "root_task_id": root_task_id,
+                    "cancelled_task_count": stopped,
+                    "stop_signals_sent": len(signalled),
+                    "unconfirmed_worker_count": len(signalled),
+                    "state": "confirmed",
+                }
+            )
+        return receipts
+
+
+MidTurnSteeringFor = Callable[[Optional[str]], Mapping[str, Any]]
+
+
+def _steer_reply(outcome: str, message: str) -> dict[str, Any]:
+    return {"outcome": outcome, "message": _short_text(message)}
+
+
+# tasks.steer answers (Step 8 A3). The baseline lead answered TaskSteering with these statuses:
+# ACCEPTED -> ok, STALE (task terminal or gone) -> request_finished, REJECTED (disabled) -> feature_off,
+# and a task not yet admitted was retried by the gateway -> not_started.
+STEER_NOT_STARTED = "The request has not started yet; your message is sent as soon as it starts."
+STEER_NOT_RECORDED = "Your message could not be recorded yet; it is sent again shortly."
+STEER_REQUEST_FINISHED = "The request already finished; send your message again as a new request."
+STEER_STOPPING = "The request is being stopped; send your message again as a new request."
+STEER_FEATURE_OFF = "The agent working on this request does not take new messages while it works."
+STEER_NOT_YOURS = "You can only send messages to your own running requests."
+STEER_ROOT_ONLY = "Messages go to the running request itself, not to one of its parts."
+STEER_EMPTY = "A message for a running request needs text."
+STEER_FILE_REFUSED = "A file sent with your message could not be checked; send the message again."
+STEER_KEY_TAKEN = "This message's id was already used; send it again."
+
+
 class TaskOperations:
-    """Serves gateway task inventory and cancellation commands on ``svc.team`` (A1)."""
+    """Serves the gateway's commands on running work on ``svc.team`` (A1-A3; module docstring)."""
 
     def __init__(
         self,
@@ -656,6 +734,10 @@ class TaskOperations:
         people: PeopleDirectory,
         schedule_store: Optional[ScheduleStore] = None,
         plan_repository: Optional[PlanRepository] = None,
+        activity: Optional[TaskActivityReader] = None,
+        steering: Optional[PersonSteeringService] = None,
+        mid_turn_steering_for: Optional[MidTurnSteeringFor] = None,
+        attachment_owned_by: Optional[Callable[..., Any]] = None,
         lead_agent_type: str = "TeamArchitect",
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
@@ -667,6 +749,11 @@ class TaskOperations:
         self._people = people
         self._schedule_store = schedule_store
         self._plan_repository = plan_repository
+        self._activity = activity or TaskActivityReader(team_id=team_id, clock=clock, logger=logger)
+        self._steering = steering
+        self._mid_turn_steering_for = mid_turn_steering_for
+        self._attachment_owned_by = attachment_owned_by
+        self._lead_agent_type = lead_agent_type
         self._durable_scope = manager_durable_scope_id(
             team_id=team_id,
             named_agent_type=lead_agent_type,
@@ -686,7 +773,38 @@ class TaskOperations:
             return await self._handle_inventory(verified)
         if kind == "tasks.cancel":
             return await self._handle_cancel(verified)
+        if kind == "tasks.progress":
+            return await self._handle_progress(verified)
+        if kind == "tasks.probe":
+            return await self._handle_probe(verified)
+        if kind == "tasks.steer":
+            return await self._handle_steer(verified)
         raise ValueError(f"Unsupported task operation kind: {kind}")
+
+    # -- shared reads -------------------------------------------------------------------
+
+    def _owned_trees(self, person: CommandPerson) -> dict[str, list[TeamTaskCustodyRecord]]:
+        """The person's open request trees with every row (open or closed) the person may read."""
+
+        person_ref = self._people.person_ref(person.person_id)
+        open_rows = (
+            self._custody_repository.list_open_for_person(self._team_id, person_ref)
+            if person_ref
+            else []
+        )
+        root_ids = sorted({row.root_task_id for row in open_rows})
+        tree_rows = (
+            self._custody_repository.list_by_root_tasks(self._team_id, root_ids, open_only=False)
+            if root_ids
+            else []
+        )
+        return _group_trees(open_rows, tree_rows, person=person, people=self._people, action=PRIVATE_READ)
+
+    @staticmethod
+    def _root_tree(root_task_id: str, rows: Sequence[TeamTaskCustodyRecord]) -> RootTree:
+        root_row = next((row for row in rows if row.task_id == root_task_id), None)
+        representative = root_row or max(rows, key=lambda row: (row.updated_at, row.task_id))
+        return RootTree(root_task_id=root_task_id, root_row=representative, rows=tuple(rows))
 
     # -- tasks.inventory --------------------------------------------------------------
 
@@ -711,26 +829,7 @@ class TaskOperations:
         child_offset = max(0, int(body["child_offset"]))
         child_limit = max(1, min(200, int(body["child_limit"])))
 
-        person_ref = self._people.person_ref(person.person_id)
-        open_rows = (
-            self._custody_repository.list_open_for_person(self._team_id, person_ref)
-            if person_ref
-            else []
-        )
-        root_ids = sorted({row.root_task_id for row in open_rows})
-        tree_rows = (
-            self._custody_repository.list_by_root_tasks(self._team_id, root_ids, open_only=False)
-            if root_ids
-            else []
-        )
-        trees = _group_trees(
-            open_rows,
-            tree_rows,
-            person=person,
-            people=self._people,
-            action=PRIVATE_READ,
-        )
-
+        trees = self._owned_trees(person)
         ordered_trees = sorted(
             trees.items(),
             key=lambda item: (
@@ -741,24 +840,17 @@ class TaskOperations:
         )
         schedules = self._wire_schedules(person)
         total = len(ordered_trees)
+        page = [self._root_tree(root_id, rows) for root_id, rows in ordered_trees[offset : offset + limit]]
+        # C09: one shared read of what each root on the page does and waits for.
+        activity = self._activity.read_roots(page)
 
         shown_roots: list[dict[str, Any]] = []
-        base_size = encoded_size(
-            {
-                "outcome": "ok",
-                "roots": [],
-                "schedules": schedules,
-                "total": total,
-                "next_offset": total,
-            }
+        size = encoded_size(
+            {"outcome": "ok", "roots": [], "schedules": schedules, "total": total, "next_offset": total}
         )
-        size = base_size
-        for root_task_id, rows in ordered_trees[offset : offset + limit]:
+        for tree in page:
             wire_root = self._wire_root(
-                root_task_id,
-                rows,
-                child_offset=child_offset,
-                child_limit=child_limit,
+                tree, activity[tree.root_task_id], child_offset=child_offset, child_limit=child_limit
             )
             row_size = encoded_size(wire_root) + 1
             if size + row_size > REPLY_BODY_MAX_BYTES:
@@ -781,87 +873,88 @@ class TaskOperations:
 
     def _wire_root(
         self,
-        root_task_id: str,
-        rows: Sequence[TeamTaskCustodyRecord],
+        tree: RootTree,
+        activity: RootActivity,
         *,
         child_offset: int,
         child_limit: int,
     ) -> dict[str, Any]:
-        root_row = next((row for row in rows if row.task_id == root_task_id), None)
-        representative = root_row or rows[0]
+        root_task_id = tree.root_task_id
+        representative = tree.root_row
         children_rows = sorted(
-            (row for row in rows if row.task_id != root_task_id),
+            (row for row in tree.rows if row.task_id != root_task_id),
             key=lambda row: row.task_id,
         )
         children_total = len(children_rows)
         child_page = children_rows[child_offset : child_offset + child_limit]
-        wire_children = [self._wire_child(child) for child in child_page]
-
-        latest_updated = max(row.updated_at for row in rows)
         root_payload: dict[str, Any] = {
             "root_task_id": root_task_id,
-            "state": _progress_state_for(representative),
-            "latest_activity_at": format_timestamp(_utc(latest_updated)),
-            "children": wire_children,
+            "state": activity.state,
+            "latest_activity_at": format_timestamp(_utc(activity.latest_activity_at)),
+            "latest_activity": _short_text(activity.latest_activity, max_len=500),
+            "children": [self._wire_child(child) for child in child_page],
             "children_total": children_total,
         }
         if child_page and child_offset + len(child_page) < children_total:
             root_payload["next_child_offset"] = child_offset + len(child_page)
-
-        conv_id = _valid_record_id(representative.conversation_id)
-        if conv_id is not None:
-            root_payload["conversation_id"] = conv_id
-        objective_id = _valid_record_id(representative.objective_id)
-        if objective_id is not None:
-            root_payload["objective_id"] = objective_id
-        plan_id = self._lookup_plan_id(root_task_id)
-        if plan_id is not None:
-            root_payload["plan_id"] = plan_id
-
-        if representative.stop_requested:
-            root_payload["latest_activity"] = "Stop requested; waiting for active holder to finish cancelling."
-        else:
-            root_payload["latest_activity"] = (
-                f"Task state is {_progress_state_for(representative).replace('_', ' ')}."
-            )
+        if activity.blocker:
+            # The contract's text_content: inline text (a blocker is at most 2000 characters).
+            root_payload["blocker"] = {"type": "inline", "text": _short_text(activity.blocker, max_len=2000)}
+        for key, value in (
+            ("conversation_id", representative.conversation_id),
+            ("objective_id", representative.objective_id),
+            ("objective_work_session_id", activity.objective_work_session_id),
+            ("plan_id", self._lookup_plan_id(root_task_id)),
+        ):
+            valid = _valid_record_id(value)
+            if valid is not None:
+                root_payload[key] = valid
         return root_payload
 
     def _wire_child(self, child: TeamTaskCustodyRecord) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "task_id": child.task_id,
-            "state": _progress_state_for(child),
+            "state": custody_progress_state(child),
             "last_updated_at": format_timestamp(_utc(child.updated_at)),
         }
-        agent_id = _valid_agent_id(child.holder_agent_id)
-        if agent_id is None and child.target_kind == "agent":
-            agent_id = _valid_agent_id(child.target_id)
+        agent_id = self._child_agent_id(child)
         if agent_id is not None:
             entry["agent_id"] = agent_id
-
-        agent_type = _valid_agent_type(child.holder_agent_type)
-        if agent_type is None and child.target_kind == "pool":
-            agent_type = _valid_agent_type(child.target_id)
+        agent_type = self._child_agent_type(child)
         if agent_type is not None:
             entry["agent_type"] = agent_type
         return entry
 
-    def _lookup_plan_id(self, root_task_id: str) -> Optional[str]:
+    @staticmethod
+    def _child_agent_id(child: TeamTaskCustodyRecord) -> Optional[str]:
+        agent_id = _valid_agent_id(child.holder_agent_id)
+        if agent_id is None and child.target_kind == "agent":
+            agent_id = _valid_agent_id(child.target_id)
+        return agent_id
+
+    @staticmethod
+    def _child_agent_type(child: TeamTaskCustodyRecord) -> Optional[str]:
+        agent_type = _valid_agent_type(child.holder_agent_type)
+        if agent_type is None and child.target_kind == "pool":
+            agent_type = _valid_agent_type(child.target_id)
+        return agent_type
+
+    def _lookup_plan(self, root_task_id: str) -> Any:
         if self._plan_repository is None or not self._durable_scope:
             return None
         try:
-            plan = self._plan_repository.get_plan_by_root_task(
-                root_task_id,
-                owner_agent_id=self._durable_scope,
-            )
+            return self._plan_repository.get_plan_by_root_task(root_task_id, owner_agent_id=self._durable_scope)
         except Exception:
             self._logger.warning(
-                "Could not read plan for task inventory root. "
-                "event=team_tasks_inventory_plan_lookup_failed team=%s root_task_id=%s",
+                "Could not read the plan of a request root. event=team_tasks_plan_lookup_failed team=%s root_task_id=%s",
                 self._team_id,
                 root_task_id,
                 exc_info=True,
             )
             return None
+
+    def _lookup_plan_id(self, root_task_id: str) -> Optional[str]:
+        plan = self._lookup_plan(root_task_id)
         return _valid_record_id(getattr(plan, "plan_id", None)) if plan is not None else None
 
     def _wire_schedules(self, person: CommandPerson) -> list[dict[str, Any]]:
@@ -914,26 +1007,14 @@ class TaskOperations:
 
         once: Optional[CommandOnce] = None
         if check.person_id is not None:
-            outcome = CommandOutcome(
-                team_id=self._team_id,
-                retry_key=str(verified.raw["idempotency_key"]),
-                person_id=check.person_id,
-                kind=verified.frame.kind,
-                body_digest=str(verified.raw["body_digest"]),
-                now=self._clock(),
-                reply_for=lambda reply: reply,
-                logger=self._logger,
-            )
-            once = CommandOnce(
-                self._custody_repository,
-                outcome,
-                reply_from_receipt=lambda reply: reply,
+            once = self._command_once(
+                verified,
+                check.person_id,
                 key_taken=lambda error: _message_reply("runtime_error", str(error)),
                 not_stored=_message_reply(
                     "runtime_error",
                     "The stop request could not be recorded. Check active work before sending it again.",
                 ),
-                logger=self._logger,
             )
             stored = await asyncio.to_thread(once.stored_reply)
             if stored is not None:
@@ -953,6 +1034,11 @@ class TaskOperations:
                 command_id=request_id,
                 reason=reason,
             )
+            if not receipts:
+                # C10: a repeat whose first run already withdrew everything it matched.
+                receipts = await asyncio.to_thread(
+                    self._stopper.rebuild_receipts, command_id=request_id, person_id=check.person.person_id
+                )
         except Exception:
             self._logger.exception(
                 "Task cancel failed. event=team_tasks_cancel_failed team=%s person=%s request_id=%s",
@@ -968,17 +1054,327 @@ class TaskOperations:
                 "No active work matched your stop request.",
             )
         else:
-            capped = receipts[:_MAX_CANCEL_RECEIPTS]
             reply = {
                 "outcome": "ok",
-                "receipts": capped,
+                "receipts": receipts[:_MAX_CANCEL_RECEIPTS],
                 "all_confirmed": all(item["state"] == "confirmed" for item in receipts),
             }
 
         body_model("tasks.cancel.reply")[0].validate_python(reply)
-        if once is not None:
-            return await asyncio.to_thread(once.final, reply)
+        if once is None:
+            return reply
+        return await asyncio.to_thread(self._store_cancel_reply, once, reply)
+
+    def _store_cancel_reply(self, once: CommandOnce, reply: dict[str, Any]) -> dict[str, Any]:
+        """Store the reply; a stop reply that cannot be stored is still sent (module docstring, C10)."""
+
+        if reply["outcome"] != "ok":
+            return once.final(reply)
+        try:
+            stored = self._custody_repository.save_command_refusal(once.outcome, reply)
+        except Exception:
+            self._logger.exception(
+                "Could not store a tasks.cancel reply; sending it anyway, a repeat rebuilds it. "
+                "event=team_tasks_cancel_reply_not_stored team=%s retry_key=%s",
+                self._team_id,
+                once.outcome.retry_key,
+            )
+            return reply
+        if stored is None:
+            return reply
+        try:
+            return once.outcome.answer_from(stored)
+        except OutcomeKeyTaken as taken:
+            return _message_reply("runtime_error", str(taken))
+
+    def _command_once(
+        self,
+        verified: VerifiedFrame,
+        person_id: str,
+        *,
+        key_taken: Callable[[OutcomeKeyTaken], dict[str, Any]],
+        not_stored: dict[str, Any],
+        reply_for: Callable[[Any], dict[str, Any]] = lambda reply: reply,
+    ) -> CommandOnce:
+        outcome = CommandOutcome(
+            team_id=self._team_id,
+            retry_key=str(verified.raw["idempotency_key"]),
+            person_id=person_id,
+            kind=verified.frame.kind,
+            body_digest=str(verified.raw["body_digest"]),
+            now=self._clock(),
+            reply_for=reply_for,
+            logger=self._logger,
+        )
+        return CommandOnce(
+            self._custody_repository,
+            outcome,
+            reply_from_receipt=lambda reply: reply,
+            key_taken=key_taken,
+            not_stored=not_stored,
+            logger=self._logger,
+        )
+
+    # -- tasks.progress ---------------------------------------------------------------
+
+    async def _handle_progress(self, verified: VerifiedFrame) -> dict[str, Any]:
+        check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
+        if check.person is None:
+            return _message_reply("not_allowed", check.reason)
+        body = verified.raw["body"]
+        try:
+            reply = await asyncio.to_thread(self._build_progress, check.person, body)
+        except Exception:
+            self._logger.exception(
+                "Task progress failed. event=team_tasks_progress_failed team=%s person=%s conversation_id=%s",
+                self._team_id,
+                check.person.person_id,
+                body.get("conversation_id"),
+            )
+            return _message_reply("not_allowed", "Where the request stands could not be read.")
+        body_model("tasks.progress.reply")[0].validate_python(reply)
         return reply
+
+    def _build_progress(self, person: CommandPerson, body: Mapping[str, Any]) -> dict[str, Any]:
+        conversation_id = str(body["conversation_id"])
+        delivery_ref = str(body.get("delivery_ref") or "") or None
+        trees = self._owned_trees(person)
+        matching = [
+            self._root_tree(root_id, rows)
+            for root_id, rows in trees.items()
+            if any(
+                row.task_id == root_id
+                and row.is_open
+                and self._progress_root_matches(row, conversation_id=conversation_id, delivery_ref=delivery_ref)
+                for row in rows
+            )
+        ]
+        if not matching:
+            return {"outcome": "ok", "state": "idle", "children": []}
+        tree = max(matching, key=lambda item: (item.root_row.updated_at, item.root_task_id))
+        activity = self._activity.read_root(tree, activity_max_len=_PROGRESS_ACTIVITY_MAX)
+        reply: dict[str, Any] = {
+            "outcome": "ok",
+            "state": "active",
+            "root_task_id": tree.root_task_id,
+            "root_state": activity.state,
+            "last_activity_at": format_timestamp(_utc(activity.latest_activity_at)),
+            "last_activity": _short_text(activity.latest_activity, max_len=_PROGRESS_ACTIVITY_MAX),
+            "children": self._progress_children(tree),
+        }
+        if activity.blocker:
+            reply["blocker"] = _short_text(activity.blocker, max_len=2000)
+        self._add_plan_progress(reply, tree.root_task_id)
+        return reply
+
+    @staticmethod
+    def _progress_root_matches(
+        row: TeamTaskCustodyRecord, *, conversation_id: str, delivery_ref: Optional[str]
+    ) -> bool:
+        # The lead's former rule (manager_control_runtime._task_owner_matches): the same
+        # conversation, and when either side names a chat, both name the same one.
+        if row.conversation_id != conversation_id:
+            return False
+        if delivery_ref or row.delivery_ref:
+            return bool(delivery_ref and row.delivery_ref and delivery_ref == row.delivery_ref)
+        return True
+
+    def _progress_children(self, tree: RootTree) -> list[dict[str, Any]]:
+        children: list[dict[str, Any]] = []
+        for child in sorted((row for row in tree.rows if row.task_id != tree.root_task_id), key=lambda row: row.task_id):
+            entry: dict[str, Any] = {
+                "task_id": child.task_id,
+                "state": custody_progress_state(child),
+                "queue_status": _QUEUE_STATUS.get(child.state, "queued"),
+                "last_updated_at": format_timestamp(_utc(child.updated_at)),
+            }
+            agent_type = self._child_agent_type(child)
+            if agent_type is not None:
+                entry["agent_type"] = agent_type
+            holder = _valid_agent_id(child.holder_agent_id)
+            if holder is not None:
+                entry["holder"] = holder
+            children.append(entry)
+            if len(children) >= _MAX_PROGRESS_CHILDREN:
+                break
+        return children
+
+    def _add_plan_progress(self, reply: dict[str, Any], root_task_id: str) -> None:
+        plan = self._lookup_plan(root_task_id)
+        if plan is None:
+            return
+        active_step = next(
+            (step for step in getattr(plan, "plan_steps", None) or [] if getattr(step, "status", None) == "in_progress"),
+            None,
+        )
+        phase = getattr(active_step, "title", None) or getattr(plan, "current_focus", None) or getattr(
+            plan, "plan_summary", None
+        )
+        status = getattr(getattr(plan, "status", None), "value", getattr(plan, "status", None))
+        if phase and str(phase).strip():
+            reply["plan_phase"] = _short_text(str(phase), max_len=_PLAN_TEXT_MAX)
+        if status and str(status).strip():
+            reply["plan_status"] = _short_text(str(status), max_len=_PLAN_TEXT_MAX)
+
+    # -- tasks.probe ------------------------------------------------------------------
+
+    async def _handle_probe(self, verified: VerifiedFrame) -> dict[str, Any]:
+        check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
+        unknown: dict[str, Any] = {"outcome": "ok", "known": False}
+        if check.person is None:
+            return unknown
+        task_id = str(verified.raw["body"]["task_id"])
+        try:
+            reply = await asyncio.to_thread(self._build_probe, check.person, task_id)
+        except Exception:
+            self._logger.exception(
+                "Task probe failed; answering that the task is not known. "
+                "event=team_tasks_probe_failed team=%s person=%s task_id=%s",
+                self._team_id,
+                check.person.person_id,
+                task_id,
+            )
+            return unknown
+        return reply or unknown
+
+    def _build_probe(self, person: CommandPerson, task_id: str) -> Optional[dict[str, Any]]:
+        # Known only while open and the person's own (contract: it never says whether another
+        # person's task exists). A closed parent ends the gateway's waiting question.
+        row = self._custody_repository.get(self._team_id, task_id)
+        if row is None or not row.is_open or not _person_owns_row(person, row, self._people, action=PRIVATE_READ):
+            return None
+        activity = self._activity.read_root(RootTree(root_task_id=row.task_id, root_row=row, rows=(row,)))
+        return {
+            "outcome": "ok",
+            "known": True,
+            "state": activity.state,
+            "last_update_at": format_timestamp(_utc(activity.latest_activity_at)),
+        }
+
+    # -- tasks.steer ------------------------------------------------------------------
+
+    async def _handle_steer(self, verified: VerifiedFrame) -> dict[str, Any]:
+        check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
+        body = verified.raw["body"]
+        if check.person_id is None:
+            return _steer_reply("not_allowed", check.reason)
+        once = self._command_once(
+            verified,
+            check.person_id,
+            key_taken=lambda _error: _steer_reply("not_allowed", STEER_KEY_TAKEN),
+            not_stored=_steer_reply("not_started", STEER_NOT_RECORDED),
+            reply_for=lambda _row: {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False},
+        )
+        stored = await asyncio.to_thread(once.stored_reply)
+        if stored is not None:
+            return {**stored, "duplicate": True} if stored.get("outcome") == "ok" else stored
+        if check.person is None:
+            return await asyncio.to_thread(once.final, _steer_reply("not_allowed", check.reason))
+
+        decision = await asyncio.to_thread(self._check_steer, check.person, body)
+        if isinstance(decision, dict):
+            return await asyncio.to_thread(once.final, decision)
+        if not await self._attachments_owned(decision, body):
+            return await asyncio.to_thread(once.final, _steer_reply("not_allowed", STEER_FILE_REFUSED))
+        if self._steering is None:
+            return _steer_reply("not_started", STEER_NOT_RECORDED)
+
+        sent: list[Any] = []
+        steering = self._steering
+
+        def _attempt() -> dict[str, Any]:
+            reply, entry = steering.accept_guidance(row=decision, body=body, command_outcome=once.outcome)
+            sent.append(entry)
+            return reply
+
+        reply = await asyncio.to_thread(once.run, _attempt, lambda error: self._steer_refusal(error, body))
+        for entry in sent:
+            await steering.publish(entry)
+        return reply
+
+    def _check_steer(self, person: CommandPerson, body: Mapping[str, Any]) -> TeamTaskCustodyRecord | dict[str, Any]:
+        """The claimed custody row the guidance goes to, or the command's answer (module docstring)."""
+
+        if not str(body.get("text") or "").strip():
+            return _steer_reply("not_allowed", STEER_EMPTY)
+        task_id = str(body["task_id"])
+        row = self._custody_repository.get(self._team_id, task_id)
+        if row is None:
+            # The request's task.request copy may not have reached work.team yet: the gateway retries.
+            return _steer_reply("not_started", STEER_NOT_STARTED)
+        if not _person_owns_row(person, row, self._people, action=PRIVATE_UPDATE):
+            return _steer_reply("not_allowed", STEER_NOT_YOURS)
+        if row.task_id != row.root_task_id:
+            # A person's guidance goes to the request (its root task), as before Step 8: the
+            # holder of the root passes it on, and a worker's question is its requester's to answer.
+            return _steer_reply("not_allowed", STEER_ROOT_ONLY)
+        if row.is_terminal:
+            return _steer_reply("request_finished", STEER_REQUEST_FINISHED)
+        if row.stop_requested:
+            return _steer_reply("request_finished", STEER_STOPPING)
+        if row.state != STATE_CLAIMED or not row.holder_agent_id:
+            return _steer_reply("not_started", STEER_NOT_STARTED)
+        if not self._holder_takes_guidance(row):
+            return _steer_reply("feature_off", STEER_FEATURE_OFF)
+        return row
+
+    def _holder_takes_guidance(self, row: TeamTaskCustodyRecord) -> bool:
+        """The holder's agent type takes mid-turn guidance, or the task waits for the person's answer (C03).
+
+        The setting is the holder type's ``mid_turn_steering`` (``runtime_settings.agents``),
+        as the holder checks it (``task_steering_runtime.mid_turn_steering_enabled``). An
+        answer to the task's own question was taken with the setting off before Step 8
+        (the gateway's interrupt answer), so a task whose saved record waits for its
+        requester takes it either way (``custom_agents.requester_waits``).
+        """
+
+        if self._mid_turn_steering_for is None:
+            return True
+        agent_type = row.holder_agent_type or self._lead_agent_type
+        if bool(self._mid_turn_steering_for(agent_type).get("enabled", True)):
+            return True
+        activity = self._activity.read_root(RootTree(root_task_id=row.task_id, root_row=row, rows=(row,)))
+        return activity.waits_on_requester
+
+    async def _attachments_owned(self, row: TeamTaskCustodyRecord, body: Mapping[str, Any]) -> bool:
+        attachments = [item for item in body.get("attachments") or [] if isinstance(item, Mapping)]
+        if not attachments:
+            return True
+        if self._attachment_owned_by is None or not row.person_ref:
+            self._logger.warning(
+                "Refused a person's guidance with files that cannot be checked here. "
+                "event=team_tasks_steer_files_unchecked team=%s task_id=%s",
+                self._team_id,
+                row.task_id,
+            )
+            return False
+        for item in attachments:
+            blob = item.get("blob")
+            if not isinstance(blob, Mapping) or not await self._attachment_owned_by(blob, person_ref=row.person_ref):
+                self._logger.warning(
+                    "Refused a person's guidance with a file that is not theirs or is gone. "
+                    "event=team_tasks_steer_file_refused team=%s task_id=%s attachment_id=%s",
+                    self._team_id,
+                    row.task_id,
+                    item.get("attachment_id"),
+                )
+                return False
+        return True
+
+    def _steer_refusal(self, error: Exception, body: Mapping[str, Any]) -> dict[str, Any]:
+        if isinstance(error, PersonSteerRefused):
+            if error.code == "request_finished":
+                return _steer_reply("request_finished", STEER_REQUEST_FINISHED)
+            return _steer_reply("not_started", STEER_NOT_STARTED)
+        self._logger.error(
+            "A person's guidance could not be stored; asking the gateway to send it again. "
+            "event=team_tasks_steer_failed team=%s task_id=%s steer_id=%s",
+            self._team_id,
+            body.get("task_id"),
+            body.get("steer_id"),
+            exc_info=error,
+        )
+        return _steer_reply("not_started", STEER_NOT_RECORDED)
 
 
 __all__ = [
