@@ -1772,3 +1772,88 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
     assert lead_del.task_manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
     note = lead_del.task_manager.read_runtime_resume_directive("task-lead") or ""
     assert "no longer exists" in note
+
+
+@pytest.mark.asyncio
+async def test_c24_reconcile_recovered_run_records_denial_seen_on_save_conflict_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C24(d): a denial first seen on a save-conflict retry inside _reconcile_recovered_run still closes its workflow step."""
+
+    from custom_agents import access_runtime
+    from custom_agents.access_workflows import workflow_service_for
+    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.contracts.access_v2 import AccessReviewChoice
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from custom_tools.providers.tool_setup import set_up_tools
+    from storage.tool_setup_run_repository import ToolSetupRunRepository
+    from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent, pause_turn, the_run
+
+    use_signed_contexts(monkeypatch)
+    monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)
+
+    lead1 = lead_agent(tmp_path / "c24_retry_deny")
+    old_lead_id = lead1.id
+    lead1.task_manager.get_next_task_to_process()
+    lead1.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, _now())
+    broker_states(
+        monkeypatch,
+        {"cli:github": {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}},
+    )
+    tc1 = ToolCall("tu-c24-retry", "set_up_tools")
+    res1 = run_tool(lead1, set_up_tools, ["cli:github"], tc1, purpose="check github")
+    assert res1["status"] == "waiting"
+    await pause_turn(lead1, tc1.waits[0])
+    run1 = the_run(lead1)
+    assert run1.workflow_id is not None
+    access_piece = next(p for p in run1.pieces if p.kind == PIECE_ACCESS)
+    req_id = access_piece.request_id
+    assert req_id is not None
+
+    # Restart on a new lead agent_id so the initial reconcile modifies agent_id and calls save_setup_run_with_retry.
+    mgr2 = TaskManager(db_path=str(tmp_path / "c24_retry_deny" / "manager.db"))
+    mgr2.set_owner_identity("ta-c24-2", "TeamArchitect", TEAM, "TeamArchitect")
+    assert mgr2.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
+    lead2_attrs = {
+        k: v
+        for k, v in vars(lead1).items()
+        if k not in ("_tool_setup_run_repository", "_access_workflow_service", "_tool_setup_run_locks", "_setup_run_check_after")
+    }
+    lead2_attrs["id"] = "ta-c24-2"
+    lead2_attrs["task_manager"] = mgr2
+    lead2 = SimpleNamespace(**lead2_attrs)
+
+    real_save = ToolSetupRunRepository.save
+    conflict_injected = {"done": False}
+
+    def _save_with_concurrent_denial(self, run):
+        if not conflict_injected["done"]:
+            conflict_injected["done"] = True
+            # Concurrent update bumps the run version AND denies the access request before the retry runs.
+            access_runtime.runtime_requests(lead2).decide(
+                req_id, reviewer=OWNER, choice=AccessReviewChoice.DENY, note="no"
+            )
+            latest = self.get(run.run_id)
+            assert latest is not None
+            real_save(self, latest)
+        return real_save(self, run)
+
+    recorded_denials: list[str] = []
+    real_record_denial = tool_setup_run_runtime.record_denial
+
+    def _spy_record_denial(agent, run, request):
+        recorded_denials.append(request.request_id)
+        return real_record_denial(agent, run, request)
+
+    monkeypatch.setattr(tool_setup_run_runtime, "record_denial", _spy_record_denial)
+    monkeypatch.setattr(ToolSetupRunRepository, "save", _save_with_concurrent_denial)
+    reconciled = await tool_setup_run_runtime._reconcile_recovered_run(lead2, run_repository(lead2).get(run1.run_id))
+    assert conflict_injected["done"] is True
+    assert recorded_denials == [req_id]
+    assert reconciled.workflow_id == run1.workflow_id
+    wf = workflow_service_for(lead2).repository.get(run1.workflow_id)
+    assert wf is not None
+    step = wf.step(access_piece.workflow_step_id)
+    assert step.blocked_by_person is True
+    assert step.state is WorkflowStepState.FAILED

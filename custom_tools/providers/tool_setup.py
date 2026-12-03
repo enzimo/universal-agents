@@ -357,7 +357,7 @@ class _Start:
         return saved, denied_all
 
     def _finish_workflow_effects(self, run: Any, denied_requests: list[Any]) -> None:
-        from custom_agents.tool_setup_run_runtime import _record_denial
+        from custom_agents.tool_setup_run_runtime import record_denial
 
         if not run.workflow_id:
             return
@@ -366,7 +366,7 @@ class _Start:
             if req.request_id in seen:
                 continue
             seen.add(req.request_id)
-            _record_denial(self.agent, run, req)
+            record_denial(self.agent, run, req)
 
     def _reuse_run(
         self,

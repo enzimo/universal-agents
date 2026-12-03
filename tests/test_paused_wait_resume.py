@@ -827,3 +827,189 @@ async def test_f8_mid_transition_fail_task_error_and_restart_complete_terminaliz
     # Subsequent pass does not send a duplicate message.
     await timed_wait_runtime.resume_due_timed_waits(agent2, at_start=False)
     assert len(sent_b) == 1
+
+
+@pytest.mark.asyncio
+async def test_c23_finish_failed_task_terminalization_does_not_duplicate_plan_step_retry_or_recovery_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C23: re-running terminalization after merges already ran never queues a 2nd RETRY_STEP task or duplicates recovery merge/history."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents import timed_wait_runtime
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.enums import ExecutionPlanItemStatus, PlanStepFailurePolicy, TaskHistoryType
+
+    # Part 1: fail_task raises in objective_work_coordinator.finish_for_task (after merge_plan_step_result_and_continue
+    # already queued one RETRY_STEP task, before _save_completed_task archived the step task).
+    # finish_failed_task_terminalization runs on the still-active FAILED step task and must NOT queue a 2nd retry or duplicate history.
+    mgr_1 = TaskManager(db_path=str(tmp_path / "c23_finish.db"))
+    mgr_1.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
+    assert mgr_1.add_task(
+        Task(task_id="root-c23-1", task_type=MessageMetaType.REQUEST, problem_statement="Root task"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(conversation_id="conv-c23-1"),
+        owner_person_id=None,
+    )
+    plan_1 = mgr_1.activate_plan_execution(
+        "root-c23-1",
+        steps=[{"title": "Fragile step", "objective": "Retry once on transient failure"}],
+        final_review=False,
+    )
+    assert plan_1 is not None
+    step_task_1 = plan_1.plan_steps[0].current_step_task_id
+    assert step_task_1 is not None
+    mgr_1.update_main_task_state(step_task_1, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(mgr_1, step_task_1, {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"})
+
+    orig_finish = mgr_1.objective_work_coordinator.finish_for_task
+    finish_calls = {"n": 0}
+
+    def _fail_finish_once(*args, **kwargs):
+        finish_calls["n"] += 1
+        if finish_calls["n"] == 1:
+            raise RuntimeError("transient error in finish_for_task after merges ran")
+        return orig_finish(*args, **kwargs)
+
+    monkeypatch.setattr(mgr_1.objective_work_coordinator, "finish_for_task", _fail_finish_once)
+    agent_1 = SimpleNamespace(
+        id="agent-1",
+        team_id="team",
+        named_agent_type="TeamArchitect",
+        task_manager=mgr_1,
+        _send_task_error_response=AsyncMock(),
+    )
+    ok_1 = await paused_wait_resume.fail_unreadable_wait_task(
+        agent_1,
+        task_id=step_task_1,
+        message=timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE,
+        log_event="timed_wait_unreadable_failed",
+    )
+    assert ok_1 is True
+    assert finish_calls["n"] == 2
+    assert mgr_1.get_task_info(step_task_1) is None
+    plan_1_after = mgr_1.get_plan(plan_1.plan_id)
+    assert plan_1_after is not None
+    assert plan_1_after.plan_steps[0].last_failure_policy == PlanStepFailurePolicy.RETRY_STEP
+    assert plan_1_after.plan_steps[0].status == ExecutionPlanItemStatus.IN_PROGRESS
+    retry_links_1 = [
+        tid
+        for tid, lnk in mgr_1.plan_state.plan_step_task_links.items()
+        if lnk.plan_id == plan_1.plan_id and tid != step_task_1
+    ]
+    assert len(retry_links_1) == 1
+    archived_1 = mgr_1.get_task_from_db(step_task_1)["main_task"]
+    failed_entries_1 = [
+        e
+        for e in archived_1.execution_history
+        if e.entry_type == TaskHistoryType.ERROR_EVENT
+        and e.summary == f"Task failed: {timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE}"
+    ]
+    assert len(failed_entries_1) == 1
+
+    # Part 2: fail_task raises in review_objective_after_task_terminal for a plan-step task with RETRY_STEP.
+    mgr_2 = TaskManager(db_path=str(tmp_path / "c23_review.db"))
+    mgr_2.set_owner_identity("agent-2", "Manager", "team", "TeamArchitect")
+    assert mgr_2.add_task(
+        Task(task_id="root-c23-2", task_type=MessageMetaType.REQUEST, problem_statement="Root task"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(conversation_id="conv-c23-2"),
+        owner_person_id=None,
+    )
+    plan_2 = mgr_2.activate_plan_execution(
+        "root-c23-2",
+        steps=[{"title": "Fragile step 2", "objective": "Retry once on transient failure"}],
+        final_review=False,
+    )
+    assert plan_2 is not None
+    step_task_2 = plan_2.plan_steps[0].current_step_task_id
+    assert step_task_2 is not None
+    mgr_2.update_main_task_state(step_task_2, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(mgr_2, step_task_2, {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"})
+
+    monkeypatch.setattr(
+        mgr_2,
+        "review_objective_after_task_terminal",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("transient error in objective review")),
+    )
+    agent_2 = SimpleNamespace(
+        id="agent-2",
+        team_id="team",
+        named_agent_type="TeamArchitect",
+        task_manager=mgr_2,
+        _send_task_error_response=AsyncMock(),
+    )
+    ok_2 = await paused_wait_resume.fail_unreadable_wait_task(
+        agent_2,
+        task_id=step_task_2,
+        message=timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE,
+        log_event="timed_wait_unreadable_failed",
+    )
+    assert ok_2 is True
+    retry_links_2 = [
+        tid
+        for tid, lnk in mgr_2.plan_state.plan_step_task_links.items()
+        if lnk.plan_id == plan_2.plan_id and tid != step_task_2
+    ]
+    assert len(retry_links_2) == 1
+
+    # Part 3: isolated recovery task whose fail_task raises in finish_for_task -> second pass skips duplicate recovery merge.
+    mgr_3 = TaskManager(db_path=str(tmp_path / "c23_recovery.db"))
+    mgr_3.set_owner_identity("agent-3", "Manager", "team", "TeamArchitect")
+    assert mgr_3.add_task(
+        Task(task_id="root-c23-3", task_type=MessageMetaType.REQUEST, problem_statement="Root task"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(conversation_id="conv-c23-3"),
+        owner_person_id=None,
+    )
+    plan_3 = mgr_3.activate_plan_execution(
+        "root-c23-3",
+        steps=[{"title": "Step 3", "objective": "Do step 3"}],
+        final_review=False,
+    )
+    assert plan_3 is not None
+    rec_info = mgr_3.start_isolated_recovery_task(
+        "root-c23-3",
+        failure_type="critical_context_pressure",
+        failure_summary="Context too large",
+        recovery_brief="Recover cleanly",
+        recovery_task_id="rec-c23-3",
+        branch_id="branch-c23-3",
+        header=MessageHeader(from_agent_id="gateway"),
+        meta=MessageMeta(conversation_id="conv-rec-c23-3"),
+        agent_name="Manager",
+        agent_id="agent-3",
+    )
+    assert rec_info is not None
+    mgr_3.update_main_task_state("rec-c23-3", ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(mgr_3, "rec-c23-3", {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"})
+
+    orig_finish_3 = mgr_3.objective_work_coordinator.finish_for_task
+    finish_calls_3 = {"n": 0}
+
+    def _fail_finish_3_once(*args, **kwargs):
+        finish_calls_3["n"] += 1
+        if finish_calls_3["n"] == 1:
+            raise RuntimeError("transient error after recovery merge")
+        return orig_finish_3(*args, **kwargs)
+
+    monkeypatch.setattr(mgr_3.objective_work_coordinator, "finish_for_task", _fail_finish_3_once)
+    agent_3 = SimpleNamespace(
+        id="agent-3",
+        team_id="team",
+        named_agent_type="TeamArchitect",
+        task_manager=mgr_3,
+        _send_task_error_response=AsyncMock(),
+    )
+    ok_3 = await paused_wait_resume.fail_unreadable_wait_task(
+        agent_3,
+        task_id="rec-c23-3",
+        message=timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE,
+        log_event="timed_wait_unreadable_failed",
+    )
+    assert ok_3 is True
+    assert finish_calls_3["n"] == 2
+    orig_history = mgr_3.get_task_info("root-c23-3").task.execution_history
+    recovery_merge_entries = [e for e in orig_history if "Isolated recovery did not complete cleanly." in e.summary]
+    assert len(recovery_merge_entries) == 1

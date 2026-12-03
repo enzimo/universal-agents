@@ -619,3 +619,137 @@ def test_f3_reused_access_request_after_crash_before_link_links_and_denial_block
         ask_tool(worker, SCHEDULES, AccessLevel.READ)
     after = workflow(lead, flow["workflow_id"])
     assert after.step("research").blocked_by_person is True
+
+
+def test_c22_decision_during_retry_rebind_closes_denied_step_and_records_person_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C22: DENY during retry rebind after a pre-link crash closes the step with step_denied (never request_granted_at_once); APPROVE records decision_recorded."""
+
+    from access_control.requests import AccessRequests
+    from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, AccessReviewChoice
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from storage.access_repository import AccessRepository
+
+    class _Crash(BaseException):
+        pass
+
+    # Part 1: crash before _stored, then DENY lands during rebind on retry.
+    lead_deny = make_agent(tmp_path / "deny", task_id="task-lead-deny")
+    flow_deny = publish(lead_deny, key="c22-deny")
+    progress(lead_deny, flow_deny["workflow_id"], "account", "complete", "Linked")
+    progress(lead_deny, flow_deny["workflow_id"], "research", "running")
+    worker_ctx_deny = lead_deny.task_manager.get_task_info("task-lead-deny").meta.gateway_context.task_context
+    worker_1 = make_agent(
+        tmp_path / "deny",
+        agent_type=WORKER_TYPE,
+        lead=False,
+        task_id="task-worker-deny",
+        signed=worker_ctx_deny,
+    )
+    original_stored = AccessRequests._stored
+
+    def _crash_link(self, request):
+        raise _Crash()
+
+    monkeypatch.setattr(AccessRequests, "_stored", _crash_link)
+    with pytest.raises(_Crash):
+        ask_tool(worker_1, SCHEDULES, AccessLevel.READ)
+    monkeypatch.setattr(AccessRequests, "_stored", original_stored)
+
+    [stored_deny] = access_runtime.runtime_requests(worker_1).service.store.list_requests(TEAM)
+    assert stored_deny.status is AccessRequestStatus.WAITING
+    assert workflow(lead_deny, flow_deny["workflow_id"]).step("research").request_ids == ()
+
+    real_rebind = AccessRepository.rebind_requests
+
+    def _deny_during_rebind(self, team_id, request_ids, **kw):
+        people_side(lead_deny).decide(stored_deny.request_id, OWNER, AccessReviewChoice.DENY)
+        return real_rebind(self, team_id, request_ids, **kw)
+
+    monkeypatch.setattr(AccessRepository, "rebind_requests", _deny_during_rebind)
+    worker_2 = make_agent(
+        tmp_path / "deny",
+        agent_type=WORKER_TYPE,
+        lead=False,
+        task_id="task-worker-deny",
+        signed=worker_ctx_deny,
+    )
+    worker_2.id = f"{worker_1.id}-restarted"
+    outcome_deny = access_runtime.runtime_requests(worker_2).submit(
+        requester=access_runtime.agent_principal(worker_2),
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=SCHEDULES),
+        level=AccessLevel.READ,
+        reason="Need schedules",
+        task_id="task-worker-deny",
+    )
+    monkeypatch.setattr(AccessRepository, "rebind_requests", real_rebind)
+
+    assert outcome_deny.request is not None
+    assert outcome_deny.request.request_id == stored_deny.request_id
+    assert outcome_deny.request.status is AccessRequestStatus.DENIED
+    rec_deny = workflow(lead_deny, flow_deny["workflow_id"])
+    step_deny = rec_deny.step("research")
+    assert step_deny.request_ids == (stored_deny.request_id,)
+    assert step_deny.blocked_by_person is True
+    assert step_deny.state is WorkflowStepState.FAILED
+    events_deny = workflow_service_for(lead_deny).repository.events(flow_deny["workflow_id"])
+    codes_deny = [ev.code for ev in events_deny if ev.step_id == "research"]
+    assert "step_denied" in codes_deny
+    assert "request_granted_at_once" not in codes_deny
+
+    # Part 2: crash before _stored, then APPROVE lands during rebind on retry -> decision_recorded, not request_granted_at_once.
+    lead_ok = make_agent(tmp_path / "approve", task_id="task-lead-ok")
+    flow_ok = publish(lead_ok, key="c22-ok")
+    progress(lead_ok, flow_ok["workflow_id"], "account", "complete", "Linked")
+    progress(lead_ok, flow_ok["workflow_id"], "research", "running")
+    worker_ctx_ok = lead_ok.task_manager.get_task_info("task-lead-ok").meta.gateway_context.task_context
+    worker_ok_1 = make_agent(
+        tmp_path / "approve",
+        agent_type=WORKER_TYPE,
+        lead=False,
+        task_id="task-worker-ok",
+        signed=worker_ctx_ok,
+    )
+    monkeypatch.setattr(AccessRequests, "_stored", _crash_link)
+    with pytest.raises(_Crash):
+        ask_tool(worker_ok_1, SCHEDULES, AccessLevel.READ)
+    monkeypatch.setattr(AccessRequests, "_stored", original_stored)
+
+    [stored_ok] = access_runtime.runtime_requests(worker_ok_1).service.store.list_requests(TEAM)
+
+    def _approve_during_rebind(self, team_id, request_ids, **kw):
+        people_side(lead_ok).decide(stored_ok.request_id, OWNER, AccessReviewChoice.APPROVE)
+        return real_rebind(self, team_id, request_ids, **kw)
+
+    monkeypatch.setattr(AccessRepository, "rebind_requests", _approve_during_rebind)
+    worker_ok_2 = make_agent(
+        tmp_path / "approve",
+        agent_type=WORKER_TYPE,
+        lead=False,
+        task_id="task-worker-ok",
+        signed=worker_ctx_ok,
+    )
+    worker_ok_2.id = f"{worker_ok_1.id}-restarted"
+    outcome_ok = access_runtime.runtime_requests(worker_ok_2).submit(
+        requester=access_runtime.agent_principal(worker_ok_2),
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=SCHEDULES),
+        level=AccessLevel.READ,
+        reason="Need schedules",
+        task_id="task-worker-ok",
+    )
+    monkeypatch.setattr(AccessRepository, "rebind_requests", real_rebind)
+
+    assert outcome_ok.request is not None
+    assert outcome_ok.request.status is AccessRequestStatus.GRANTED
+    rec_ok = workflow(lead_ok, flow_ok["workflow_id"])
+    step_ok = rec_ok.step("research")
+    assert step_ok.request_ids == (stored_ok.request_id,)
+    assert step_ok.blocked_by_person is False
+    assert step_ok.state is WorkflowStepState.RUNNING
+    events_ok = workflow_service_for(lead_ok).repository.events(flow_ok["workflow_id"])
+    codes_ok = [ev.code for ev in events_ok if ev.step_id == "research"]
+    assert "decision_recorded" in codes_ok
+    assert "request_granted_at_once" not in codes_ok

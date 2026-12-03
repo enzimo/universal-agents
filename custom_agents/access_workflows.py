@@ -53,6 +53,7 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessRequestStatus,
     AccessRequestV1,
+    SubjectKind,
     TargetKind,
     contract_digest,
 )
@@ -144,6 +145,77 @@ def check_expectations(steps: Iterable[Any], catalog: ToolCatalog, sharing: Team
                 "(access_proposal or hosted_mcp_server)."
             )
     check_setup_expectations(steps, catalog, sharing)
+
+
+def _denied_step(step: WorkflowStepV2, *, add_request_id: str | None = None) -> WorkflowStepV2:
+    """Close a workflow step after a person denied a request for it."""
+
+    request_ids = (*step.request_ids, add_request_id) if add_request_id else step.request_ids
+    return step.model_copy(
+        update={
+            "request_ids": request_ids,
+            "blocked_by_person": True,
+            "state": WorkflowStepState.OMITTED if step.optional else WorkflowStepState.FAILED,
+            "summary": "The person denied a request for this step. It grants nothing.",
+            "recovery": "This step will not be asked for again in this workflow. Agree a different plan with the person.",
+            "updated_at_utc": utc_now(),
+        }
+    )
+
+
+def _step_denied_event(workflow_id: str, step_id: str) -> WorkflowEventV2:
+    return WorkflowEventV2(
+        workflow_id=workflow_id,
+        step_id=step_id,
+        kind="decision",
+        code="step_denied",
+        message="The person denied a request for this step; it is closed to new requests.",
+    )
+
+
+def _linked_request_event(
+    workflow_id: str, step_id: str, request: AccessRequestV1, *, who: str
+) -> WorkflowEventV2:
+    title = _request_title(request)
+    if request.status is AccessRequestStatus.WAITING:
+        return WorkflowEventV2(
+            workflow_id=workflow_id,
+            step_id=step_id,
+            kind="progress",
+            code="request_waiting",
+            message=f"{who} for this step ({title}) waits for a person.",
+        )
+    if request.decided_by is not None and request.decided_by.kind is SubjectKind.USER:
+        return WorkflowEventV2(
+            workflow_id=workflow_id,
+            step_id=step_id,
+            kind="decision",
+            code="decision_recorded",
+            message=f"{who} for this step ({title}) was approved by a person.",
+        )
+    return WorkflowEventV2(
+        workflow_id=workflow_id,
+        step_id=step_id,
+        kind="progress",
+        code="request_granted_at_once",
+        message=f"{who} for this step ({title}) was granted at once.",
+    )
+
+
+def _linked_step_and_event(
+    workflow_id: str, step: WorkflowStepV2, request: AccessRequestV1, *, who: str
+) -> tuple[WorkflowStepV2, WorkflowEventV2]:
+    if request.status is AccessRequestStatus.DENIED:
+        return _denied_step(step, add_request_id=request.request_id), _step_denied_event(workflow_id, step.step_id)
+    waiting = request.status is AccessRequestStatus.WAITING
+    changed = step.model_copy(
+        update={
+            "request_ids": (*step.request_ids, request.request_id),
+            "state": WorkflowStepState.WAITING if waiting else step.state,
+            "updated_at_utc": utc_now(),
+        }
+    )
+    return changed, _linked_request_event(workflow_id, step.step_id, request, who=who)
 
 
 def _request_title(request: AccessRequestV1) -> str:
@@ -602,9 +674,13 @@ class AccessWorkflowService:
 
     def _link_once(self, workflow_id: str, request: AccessRequestV1) -> None:
         record = self.repository.get(workflow_id)
-        if record is None or record.terminal:
+        if record is None or record.terminal or request.status is AccessRequestStatus.WITHDRAWN:
             return
-        if request.request_id in record.linked_request_ids() or request.request_id in record.unassigned_request_ids:
+        if request.request_id in record.linked_request_ids():
+            if request.status is AccessRequestStatus.DENIED:
+                self._record_denial(workflow_id, request.request_id)
+            return
+        if request.request_id in record.unassigned_request_ids:
             return
         candidates = [
             step
@@ -617,28 +693,9 @@ class AccessWorkflowService:
             self._keep_unassigned(record, request, candidates=len(candidates), who=who)
             return
         step = candidates[0]
-        waiting = request.status is AccessRequestStatus.WAITING
-        changed = step.model_copy(
-            update={
-                "request_ids": (*step.request_ids, request.request_id),
-                "state": WorkflowStepState.WAITING if waiting else step.state,
-                "updated_at_utc": utc_now(),
-            }
-        )
+        changed, event = _linked_step_and_event(record.workflow_id, step, request, who=who)
         steps = tuple(changed if item.step_id == step.step_id else item for item in record.steps)
-        self._save(
-            record,
-            steps=steps,
-            phase=self._phase(steps),
-            event=WorkflowEventV2(
-                workflow_id=record.workflow_id,
-                step_id=step.step_id,
-                kind="progress",
-                code="request_waiting" if waiting else "request_granted_at_once",
-                message=f"{who} for this step ({_request_title(request)}) "
-                + ("waits for a person." if waiting else "was granted at once."),
-            ),
-        )
+        self._save(record, steps=steps, phase=self._phase(steps), event=event)
 
     def _keep_unassigned(self, record: AccessWorkflowV2, request: AccessRequestV1, *, candidates: int, who: str) -> None:
         # Steps name tools and staged changes, not folders, so a folder request is
@@ -723,30 +780,14 @@ class AccessWorkflowService:
         if all(step.blocked_by_person for step in matched):
             return record
         steps = tuple(
-            step.model_copy(
-                update={
-                    "blocked_by_person": True,
-                    "state": WorkflowStepState.OMITTED if step.optional else WorkflowStepState.FAILED,
-                    "summary": "The person denied a request for this step. It grants nothing.",
-                    "recovery": "This step will not be asked for again in this workflow. Agree a different plan with the person.",
-                    "updated_at_utc": utc_now(),
-                }
-            )
-            if request_id in step.request_ids
-            else step
+            _denied_step(step) if request_id in step.request_ids else step
             for step in record.steps
         )
         return self._save(
             record,
             steps=steps,
             phase=self._phase(steps),
-            event=WorkflowEventV2(
-                workflow_id=workflow_id,
-                step_id=matched[0].step_id,
-                kind="decision",
-                code="step_denied",
-                message="The person denied a request for this step; it is closed to new requests.",
-            ),
+            event=_step_denied_event(workflow_id, matched[0].step_id),
         )
 
     # -- what the page and the agent read ---------------------------------------

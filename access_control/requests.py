@@ -33,7 +33,7 @@ Grants that agents give are recorded under the giver's agent type, because
 access goes to agent types and an agent's instance id changes on restart. The
 team lead acts under its configured agent type.
 
-Crash-window retry reuse (``find_waiting_access_request``, ``rebind_waiting_request``):
+Crash-window retry reuse (``_find_or_decided_access_request``, ``rebind_waiting_request``):
 when a worker crashes after ``submit`` stores a request and before the task's
 durable wait blocker is saved, a retried call for the same task, person,
 requester agent type, target, and level reuses the existing ``WAITING`` request
@@ -578,7 +578,14 @@ class AccessRequests:
         hours: int | None = None,
         now: datetime | None = None,
     ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
-        """Find a matching WAITING request to reuse, or one concurrently decided during rebind."""
+        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, and duration, or one concurrently decided during rebind.
+
+        Used to avoid duplicate Inbox cards when a worker crashes after
+        ``submit`` and before the task's WAITING blocker is saved. Only WAITING
+        requests are reused; if a matching request is decided while rebinding,
+        the decided row is returned as the second tuple element so ``submit``
+        reports the decision instead of opening a second Inbox card.
+        """
 
         if not task_id:
             return None, None
@@ -627,37 +634,6 @@ class AccessRequests:
                 )
                 return None, current
         return None, None
-
-    def find_waiting_access_request(
-        self,
-        *,
-        requester: AgentPrincipal,
-        person: PersonPrincipal | None,
-        target: TargetRefV1,
-        level: AccessLevel,
-        task_id: str | None,
-        hand_on: bool = False,
-        lifetime: GrantLifetime | None = None,
-        hours: int | None = None,
-    ) -> AccessRequestV1 | None:
-        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, and duration.
-
-        Used to avoid duplicate Inbox cards when a worker crashes after
-        ``submit`` and before the task's WAITING blocker is saved. Only WAITING
-        requests are returned; decided or withdrawn rows are never reused.
-        """
-
-        rebound, _decided = self._find_or_decided_access_request(
-            requester=requester,
-            person=person,
-            target=target,
-            level=level,
-            task_id=task_id,
-            hand_on=hand_on,
-            lifetime=lifetime,
-            hours=hours,
-        )
-        return rebound
 
     def submit(
         self,

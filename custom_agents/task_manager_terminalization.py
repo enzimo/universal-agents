@@ -102,23 +102,31 @@ class TaskManagerTerminalizationMixin:
         task_info.task.errors = list(task_info.task.errors or [])
         if not any(error_msg in existing for existing in task_info.task.errors):
             task_info.task.errors.append(f"{timestamp}: {error_msg}")
-        self.append_history_entry(
-            task_id,
-            f"Task failed: {error_msg}",
-            entry_type=TaskHistoryType.ERROR_EVENT,
-            importance=TaskHistoryImportance.CRITICAL,
-            timestamp=timestamp,
-            details={"error": error_msg},
+        failure_summary = f"Task failed: {error_msg}"
+        history = list(getattr(task_info.task, "execution_history", None) or [])
+        already_recorded = any(
+            getattr(entry, "entry_type", None) == TaskHistoryType.ERROR_EVENT
+            and getattr(entry, "summary", None) == failure_summary
+            for entry in history
         )
-        self._emit_activity(
-            activity_type=TaskActivityType.FAILED,
-            stage=TaskActivityStage.FAILED,
-            task_id=task_id,
-            summary="Task failed.",
-            detail=error_msg,
-            details={"error": error_msg},
-            created_at=timestamp,
-        )
+        if not already_recorded:
+            self.append_history_entry(
+                task_id,
+                failure_summary,
+                entry_type=TaskHistoryType.ERROR_EVENT,
+                importance=TaskHistoryImportance.CRITICAL,
+                timestamp=timestamp,
+                details={"error": error_msg},
+            )
+            self._emit_activity(
+                activity_type=TaskActivityType.FAILED,
+                stage=TaskActivityStage.FAILED,
+                task_id=task_id,
+                summary="Task failed.",
+                detail=error_msg,
+                details={"error": error_msg},
+                created_at=timestamp,
+            )
         self.merge_recovery_result_and_resume_original(
             task_id,
             ProgressState.FAILED,

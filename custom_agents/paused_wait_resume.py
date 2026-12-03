@@ -316,14 +316,11 @@ async def _finish_unarchived_failed_task(
 ) -> None:
     """Finish terminalization/archiving when ``FAILED`` persisted before archive or cleanup ran."""
 
-    finish = getattr(manager, "finish_failed_task_terminalization", None)
-    if not callable(finish):
-        return
     run_ops = manager.operations_runtime.run
     if await run_ops(manager.get_task_info, task_id) is None:
         return
     try:
-        await run_ops(partial(finish, task_id, message, now_iso))
+        await run_ops(partial(manager.finish_failed_task_terminalization, task_id, message, now_iso))
     except Exception as exc:  # noqa: BLE001 - task is already FAILED; continue cleanup and notification
         logger.warning(
             "Could not finish terminalization for an unarchived FAILED unreadable-wait task. "

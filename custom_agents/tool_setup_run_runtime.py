@@ -324,6 +324,11 @@ def _reconcile_single_access_piece(
             update={"status": FAILED, "note": "The access request for this tool no longer exists."}
         )
         return run.with_piece(missing_piece), None
+    if relink_access_requests and stored.status in {
+        AccessRequestStatus.GRANTED,
+        AccessRequestStatus.DENIED,
+    }:
+        requests.notify_stored(stored)
     updated = record_access_decision(run, request_id, stored.status.value)
     denied = stored if stored.status is AccessRequestStatus.DENIED else None
     return updated, denied
@@ -1024,7 +1029,7 @@ def _settled_access_steps(run: ToolSetupRunV1) -> list[str]:
     ]
 
 
-def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) -> None:
+def record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) -> None:
     """A denied request closes its workflow step at once (logged on failure)."""
 
     from custom_agents.access_workflows import workflow_service_for
@@ -1129,7 +1134,7 @@ async def on_access_decided(agent: Any, request: AccessRequestV1) -> bool:
             current = await _save(agent, changed)
         piece = piece_for_request(current, request.request_id)
     if piece is not None and request.status.value == "denied":
-        await asyncio.to_thread(_record_denial, agent, current, request)
+        await asyncio.to_thread(record_denial, agent, current, request)
     resumed = await advance(agent, run.run_id)
     if resumed:
         return True
@@ -1334,7 +1339,7 @@ async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetup
         current = await _load(agent, run.run_id)
         if current is None or current.status != RUN_WAITING:
             return current or run
-        reconciled, denied_requests = await asyncio.to_thread(
+        reconciled, initial_denied = await asyncio.to_thread(
             reconcile_setup_run,
             agent,
             current,
@@ -1342,21 +1347,32 @@ async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetup
             relink_access_requests=True,
             update_agent_id=True,
         )
+        denied_requests.extend(initial_denied)
         if reconciled != current:
-            current = await asyncio.to_thread(
-                save_setup_run_with_retry,
-                run_repository(agent),
-                reconciled,
-                lambda latest: reconcile_setup_run(
+
+            def _prepare_retry(latest: ToolSetupRunV1) -> ToolSetupRunV1:
+                updated, retry_denied = reconcile_setup_run(
                     agent,
                     latest,
                     start_pending_access_steps=True,
                     relink_access_requests=True,
                     update_agent_id=True,
-                )[0],
+                )
+                denied_requests.extend(retry_denied)
+                return updated
+
+            current = await asyncio.to_thread(
+                save_setup_run_with_retry,
+                run_repository(agent),
+                reconciled,
+                _prepare_retry,
             )
+    seen: set[str] = set()
     for denied in denied_requests:
-        await asyncio.to_thread(_record_denial, agent, current, denied)
+        if denied.request_id in seen:
+            continue
+        seen.add(denied.request_id)
+        await asyncio.to_thread(record_denial, agent, current, denied)
     if current.workflow_id:
         await asyncio.to_thread(complete_access_steps, agent, current)
     return current
@@ -1459,6 +1475,7 @@ __all__ = [
     "outcome_for",
     "reconcile_own_workflow",
     "reconcile_setup_run",
+    "record_denial",
     "resume_ended_setup_runs",
     "resume_if_settled",
     "run_repository",
