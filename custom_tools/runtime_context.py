@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -138,18 +138,45 @@ def guidance_cancelled_tool_call() -> bool:
 
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
 # Active (task_id, tool_call_id) for the current tool invocation, plus in-memory
-# folder allow entries scoped to that single call (dropped on call/task exit).
+# one-time grant ids spent by that single call (dropped on call/task exit).
 _active_tool_call: ContextVar[tuple[str | None, str] | None] = turn_scoped(
     ContextVar("active_tool_call", default=None), None
 )
+_MAX_TOOL_CALL_GRANTS = 4096
 _tool_call_state_lock = threading.Lock()
-_tool_call_folder_allows: dict[tuple[str | None, str], dict[tuple[Any, ...], dict[str, tuple[Any, bool]]]] = {}
+_tool_call_grants: dict[tuple[str | None, str], dict[tuple[Any, ...], set[str]]] = {}
 
 
 def active_tool_call() -> tuple[str | None, str] | None:
     """Return ``(task_id, tool_call_id)`` for the running tool call, or None."""
 
     return _active_tool_call.get()
+
+
+def tool_call_grants(
+    call_key: tuple[str | None, str], identity_key: tuple[Any, ...]
+) -> frozenset[str]:
+    """Return one-time grant ids already spent by ``call_key`` for ``identity_key``."""
+
+    with _tool_call_state_lock:
+        grants = _tool_call_grants.get(call_key, {}).get(identity_key)
+        return frozenset(grants) if grants else frozenset()
+
+
+def remember_tool_call_grants(
+    call_key: tuple[str | None, str],
+    identity_key: tuple[Any, ...],
+    grant_ids: Iterable[str],
+) -> None:
+    """Record one-time grant ids spent by ``call_key`` for ``identity_key`` until the call ends."""
+
+    ids = tuple(grant_id for grant_id in grant_ids if grant_id)
+    if not ids:
+        return
+    with _tool_call_state_lock:
+        if len(_tool_call_grants) >= _MAX_TOOL_CALL_GRANTS and call_key not in _tool_call_grants:
+            _tool_call_grants.clear()
+        _tool_call_grants.setdefault(call_key, {}).setdefault(identity_key, set()).update(ids)
 
 
 def begin_tool_call(task_id: str | None, tool_call_id: str | None) -> tuple[str | None, str] | None:
@@ -163,7 +190,7 @@ def begin_tool_call(task_id: str | None, tool_call_id: str | None) -> tuple[str 
     if previous is not None and previous != new_key:
         # Drop any stale scope if an earlier call unwound without AfterToolCallEvent.
         with _tool_call_state_lock:
-            _tool_call_folder_allows.pop(previous, None)
+            _tool_call_grants.pop(previous, None)
     _active_tool_call.set(new_key)
     return previous
 
@@ -181,7 +208,7 @@ def end_tool_call(
         return
     call_key = (task_id, call_id)
     with _tool_call_state_lock:
-        _tool_call_folder_allows.pop(call_key, None)
+        _tool_call_grants.pop(call_key, None)
     if _active_tool_call.get() == call_key:
         _active_tool_call.set(restore)
 
@@ -203,19 +230,19 @@ def forget_task_tool_calls(task_id: str | None) -> None:
     if not task_id:
         return
     with _tool_call_state_lock:
-        stale = [key for key in _tool_call_folder_allows if key[0] == task_id]
+        stale = [key for key in _tool_call_grants if key[0] == task_id]
         for key in stale:
-            del _tool_call_folder_allows[key]
+            del _tool_call_grants[key]
     active = _active_tool_call.get()
     if active is not None and active[0] == task_id:
         _active_tool_call.set(None)
 
 
-def clear_all_tool_call_folder_allows() -> None:
-    """Drop every tool-call-scoped folder allow entry (tests / store reset)."""
+def clear_all_tool_call_grants() -> None:
+    """Drop every tool-call-scoped grant entry (tests / store reset)."""
 
     with _tool_call_state_lock:
-        _tool_call_folder_allows.clear()
+        _tool_call_grants.clear()
     _active_tool_call.set(None)
 
 

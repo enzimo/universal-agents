@@ -183,6 +183,7 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         depth: int = 0,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> bool:
         if depth > 8 or grant.status is not GrantStatus.ACTIVE:
             return False
@@ -192,7 +193,11 @@ class AccessService:
             return False
         if grant.expires_at_utc is not None and now >= grant.expires_at_utc:
             return False
-        if grant.uses_remaining is not None and grant.uses_remaining <= 0:
+        if (
+            grant.uses_remaining is not None
+            and grant.uses_remaining <= 0
+            and grant.grant_id not in reusable_grant_ids
+        ):
             return False
         if grant.lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME} and grant.task_id != task_id:
             return False
@@ -208,6 +213,7 @@ class AccessService:
             task_id=parent.task_id or task_id,
             person_id=person_id,
             depth=depth + 1,
+            reusable_grant_ids=reusable_grant_ids,
         )
 
     def valid_grants(
@@ -217,6 +223,7 @@ class AccessService:
         task_id: str | None,
         person_id: str | None = None,
         now: datetime | None = None,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> list[GrantV1]:
         """Grants valid now for the subjects, on a task working for ``person_id``.
 
@@ -225,6 +232,11 @@ class AccessService:
         (decision D13). A person's own grants never name a person to work for.
         Agents' grants come from ``agent_grants``, which also applies where
         an agent's access comes from ("access follows the work").
+
+        ``reusable_grant_ids`` names one-time grants already spent by the
+        active tool call: they still count for that call only while active,
+        unexpired, and matching the same task and person, without using them
+        again.
         """
 
         moment = now or self.clock()
@@ -233,7 +245,13 @@ class AccessService:
         return standard + [
             grant
             for grant in self.store.for_subjects(self.team_id, wanted)
-            if self._valid(grant, now=moment, task_id=task_id, person_id=person_id)
+            if self._valid(
+                grant,
+                now=moment,
+                task_id=task_id,
+                person_id=person_id,
+                reusable_grant_ids=reusable_grant_ids,
+            )
         ]
 
     def _principal_grants(
@@ -242,12 +260,15 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> list[GrantV1]:
         """Valid grants of an agent (on work for ``person_id``) or of a person."""
 
         if isinstance(principal, AgentPrincipal):
-            return self.agent_grants(principal, task_id=task_id, person_id=person_id)
-        return self.valid_grants(principal.subjects(), task_id=task_id)
+            return self.agent_grants(
+                principal, task_id=task_id, person_id=person_id, reusable_grant_ids=reusable_grant_ids
+            )
+        return self.valid_grants(principal.subjects(), task_id=task_id, reusable_grant_ids=reusable_grant_ids)
 
     def agent_grants(
         self,
@@ -256,6 +277,7 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         now: datetime | None = None,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> list[GrantV1]:
         """The grants an agent's current work counts ("access follows the work", owner's decision 2026-09-30).
 
@@ -275,12 +297,23 @@ class AccessService:
         return [
             grant
             for grant in self.valid_grants(
-                agent.subjects(), task_id=task_id, person_id=person_id, now=now
+                agent.subjects(),
+                task_id=task_id,
+                person_id=person_id,
+                now=now,
+                reusable_grant_ids=reusable_grant_ids,
             )
             if lead or not _lasting_consent(grant)
         ]
 
-    def shared_with(self, agent: AgentPrincipal, person: PersonPrincipal | None, task_id: str | None) -> list[GrantV1]:
+    def shared_with(
+        self,
+        agent: AgentPrincipal,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+        *,
+        reusable_grant_ids: frozenset[str] = frozenset(),
+    ) -> list[GrantV1]:
         """What people shared with the task's person, as grants for the agent (decision D15).
 
         An agent may use the folder of the person its task works for
@@ -294,7 +327,9 @@ class AccessService:
         agent_subject = SubjectRefV1(kind=SubjectKind.AGENT, id=agent.agent_id)
         return [
             grant.model_copy(update={"grant_id": f"{SHARED_GRANT_PREFIX}{grant.grant_id}", "subject": agent_subject})
-            for grant in self.valid_grants(person.subjects(), task_id=task_id)
+            for grant in self.valid_grants(
+                person.subjects(), task_id=task_id, reusable_grant_ids=reusable_grant_ids
+            )
             if grant.kind is GrantKind.ACCESS
             and grant.target.kind in {TargetKind.FOLDER, TargetKind.FILE}
             and grant.target.id.split("/", 1)[0] == FOLDER_ROOT_USERS
@@ -861,6 +896,7 @@ class AccessService:
         person: PersonPrincipal | None,
         check: FolderCheck,
         task_id: str | None,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> _EvaluatedDecision:
         """Evaluate one file or folder check on both sides without consuming grants or recording yet."""
 
@@ -892,8 +928,10 @@ class AccessService:
         if agent is not None:
 
             def agent_side() -> tuple[_SideResult, list[GrantV1]]:
-                grants = self._principal_grants(agent, task_id=task_id, person_id=person_id)
-                grants += self.shared_with(agent, person, task_id)
+                grants = self._principal_grants(
+                    agent, task_id=task_id, person_id=person_id, reusable_grant_ids=reusable_grant_ids
+                )
+                grants += self.shared_with(agent, person, task_id, reusable_grant_ids=reusable_grant_ids)
                 result = self._evaluate(
                     principal=agent.uid(),
                     principal_entities=agent_entities(agent),
@@ -931,7 +969,9 @@ class AccessService:
         person_result: _SideResult | None = None
         person_grants: list[GrantV1] = []
         if person is not None:
-            person_grants = self.valid_grants(person.subjects(), task_id=task_id)
+            person_grants = self.valid_grants(
+                person.subjects(), task_id=task_id, reusable_grant_ids=reusable_grant_ids
+            )
             person_result = self._evaluate(
                 principal=person.uid(),
                 principal_entities=person_entities(person),
@@ -943,31 +983,13 @@ class AccessService:
             )
             if not person_result.allowed:
                 return _folder_person_refusal(base, folder_id, check.level, person_result, agent_result)
-        return _build_allowed_evaluation(base, agent_result, agent_grants, person_result, person_grants)
-
-    def has_folder_block(
-        self,
-        *,
-        agent: AgentPrincipal | None,
-        person: PersonPrincipal | None,
-        folder_id: str,
-        target_id: str,
-        task_id: str | None,
-    ) -> bool:
-        """Whether any active block for ``agent`` or ``person`` covers ``folder_id`` or ``target_id``."""
-
-        grants: list[GrantV1] = []
-        if agent is not None:
-            grants.extend(self._principal_grants(agent, task_id=task_id, person_id=_person_id(person)))
-        if person is not None:
-            grants.extend(self.valid_grants(person.subjects(), task_id=task_id))
-        return any(
-            grant.kind is GrantKind.BLOCK
-            and (
-                (grant.target.kind is TargetKind.FOLDER and covers(grant.target.id, folder_id))
-                or (grant.target.kind is TargetKind.FILE and grant.target.id == target_id)
-            )
-            for grant in grants
+        return _build_allowed_evaluation(
+            base,
+            agent_result,
+            agent_grants,
+            person_result,
+            person_grants,
+            reusable_grant_ids=reusable_grant_ids,
         )
 
     def decide_folders(
@@ -978,21 +1000,31 @@ class AccessService:
         checks: Sequence[FolderCheck],
         task_id: str | None,
         consume: bool = True,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> tuple[AccessDecisionV1, ...]:
         """Decide one or more file/folder checks for one tool call in one all-or-nothing write.
 
         Every check is evaluated on both sides before any one-time grant is
-        used. Returns one allowed decision per check when every check passes
-        and the deduplicated union of selected one-time grants is consumed
-        together, or a single-element tuple holding the refusal when any check
-        is denied or a one-time grant was already used.
+        used. ``reusable_grant_ids`` names one-time grants already spent by
+        this tool call so Cedar still evaluates blocks, revocations, levels,
+        and targets fresh without consuming those grants again. Returns one
+        allowed decision per check when every check passes and the deduplicated
+        union of newly selected one-time grants is consumed together, or a
+        single-element tuple holding the refusal when any check is denied or a
+        one-time grant was already used.
         """
 
         if not checks:
             return ()
         evaluated: list[_EvaluatedDecision] = []
         for check in checks:
-            item = self._evaluate_folder(agent=agent, person=person, check=check, task_id=task_id)
+            item = self._evaluate_folder(
+                agent=agent,
+                person=person,
+                check=check,
+                task_id=task_id,
+                reusable_grant_ids=reusable_grant_ids,
+            )
             evaluated.append(item)
             if not item.decision.allowed:
                 decisions, _claimed = self._commit_evaluated(
@@ -1713,7 +1745,7 @@ def _one_time_grant_priority(grant: GrantV1) -> tuple[int, int, int, datetime, d
     )
 
 
-def _underlying_grant_id(grant_id: str) -> str:
+def underlying_grant_id(grant_id: str) -> str:
     """Strip the synthetic ``shared-`` prefix from per-decision shared-folder copies."""
 
     if grant_id.startswith(SHARED_GRANT_PREFIX):
@@ -1721,8 +1753,13 @@ def _underlying_grant_id(grant_id: str) -> str:
     return grant_id
 
 
-def _select_side_grant(result: _SideResult, grants: list[GrantV1]) -> tuple[str, ...]:
-    """Select the one-time grant id to consume for one allowed side, or () when unlimited access suffices.
+def _select_side_grant(
+    result: _SideResult,
+    grants: list[GrantV1],
+    *,
+    reusable_grant_ids: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Select the one-time grant id to consume for one allowed side, or () when unlimited/reused access suffices.
 
     Applied identically on the agent side and the person side:
     - Any grant id in ``result.grant_ids`` missing from ``grants`` fails closed:
@@ -1731,9 +1768,10 @@ def _select_side_grant(result: _SideResult, grants: list[GrantV1]) -> tuple[str,
     - Any built-in unlimited Cedar permit (``std:admin``, ``std:owner``,
       ``std:task-person-folder``, ``std:owner-credential``) means consume nothing.
     - Any matched grant without a use limit (``uses_remaining is None``,
-      including standard role grants and lasting/task grants) means consume nothing.
-    - Otherwise every matched permit is a one-time grant; consume exactly one,
-      selected deterministically by ``_one_time_grant_priority``.
+      including standard role grants and lasting/task grants) or already spent
+      by the active tool call (in ``reusable_grant_ids``) means consume nothing.
+    - Otherwise every matched permit is an unspent one-time grant; consume
+      exactly one, selected deterministically by ``_one_time_grant_priority``.
     """
 
     if not result.allowed:
@@ -1758,10 +1796,13 @@ def _select_side_grant(result: _SideResult, grants: list[GrantV1]) -> tuple[str,
             ",".join(result.policy_ids),
         )
         raise MissingEvaluatedGrantsError(())
-    if any(grant.uses_remaining is None for grant in matched):
+    if any(
+        grant.uses_remaining is None or underlying_grant_id(grant.grant_id) in reusable_grant_ids
+        for grant in matched
+    ):
         return ()
     chosen = min(matched, key=_one_time_grant_priority)
-    return (_underlying_grant_id(chosen.grant_id),)
+    return (underlying_grant_id(chosen.grant_id),)
 
 
 def _build_allowed_evaluation(
@@ -1770,9 +1811,17 @@ def _build_allowed_evaluation(
     agent_grants: list[GrantV1],
     person_result: _SideResult | None,
     person_grants: list[GrantV1],
+    *,
+    reusable_grant_ids: frozenset[str] = frozenset(),
 ) -> _EvaluatedDecision:
     try:
-        to_consume = _combine_side_grants(agent_result, agent_grants, person_result, person_grants)
+        to_consume = _combine_side_grants(
+            agent_result,
+            agent_grants,
+            person_result,
+            person_grants,
+            reusable_grant_ids=reusable_grant_ids,
+        )
     except MissingEvaluatedGrantsError:
         return _EvaluatedDecision(
             AccessDecisionV1(
@@ -1799,9 +1848,19 @@ def _combine_side_grants(
     agent_grants: list[GrantV1],
     person_result: _SideResult | None,
     person_grants: list[GrantV1],
+    *,
+    reusable_grant_ids: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
-    agent_selected = _select_side_grant(agent_result, agent_grants) if agent_result is not None else ()
-    person_selected = _select_side_grant(person_result, person_grants) if person_result is not None else ()
+    agent_selected = (
+        _select_side_grant(agent_result, agent_grants, reusable_grant_ids=reusable_grant_ids)
+        if agent_result is not None
+        else ()
+    )
+    person_selected = (
+        _select_side_grant(person_result, person_grants, reusable_grant_ids=reusable_grant_ids)
+        if person_result is not None
+        else ()
+    )
     return tuple(dict.fromkeys((*agent_selected, *person_selected)))
 
 
@@ -1979,4 +2038,5 @@ __all__ = [
     "MissingEvaluatedGrantsError",
     "OperationCheck",
     "attenuation_problems",
+    "underlying_grant_id",
 ]

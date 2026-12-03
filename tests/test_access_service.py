@@ -957,6 +957,65 @@ def test_decide_all_is_atomic_across_multiple_operations_and_sides(world, monkey
     for grant in (g_changes, g_skill_agent, g_skill_person_2):
         assert service.store.get(grant.grant_id).uses_remaining == 0
 
+    # C14(2): decide_all with consume=False checks every operation and consumes nothing.
+    g_dry_changes = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-dry",
+            uses_remaining=1,
+        ),
+    )
+    g_dry_skill_agent = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            skills_target,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-dry",
+            uses_remaining=1,
+        ),
+    )
+    g_dry_skill_person = service.grant_by_person(
+        ALICE,
+        spec(
+            bob_subject,
+            skills_target,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-dry",
+            uses_remaining=1,
+        ),
+    )
+    dry = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(apply_res), OperationCheck(skill_res)),
+        task_id="task-all-dry",
+        consume=False,
+    )
+    assert len(dry) == 2 and all(d.allowed and d.consumed_grant_ids == () for d in dry)
+    for grant in (g_dry_changes, g_dry_skill_agent, g_dry_skill_person):
+        assert service.store.get(grant.grant_id).uses_remaining == 1
+
+    # C14(3): two checks relying on the same one-time grant both succeed and consume it once.
+    shared_pair = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(skill_res), OperationCheck(skill_res)),
+        task_id="task-all-dry",
+    )
+    assert len(shared_pair) == 2 and all(d.allowed for d in shared_pair)
+    assert service.store.get(g_dry_skill_agent.grant_id).uses_remaining == 0
+    assert service.store.get(g_dry_skill_person.grant_id).uses_remaining == 0
+    assert service.store.get(g_dry_changes.grant_id).uses_remaining == 1
+
 
 def test_decide_and_claim_change_atomic_paths(world, monkeypatch):
     """Checkpoint 2b: decide_and_claim_change handles denial, grant-race rollback, claim conflict, and success."""
@@ -1065,3 +1124,27 @@ def test_decide_and_claim_change_atomic_paths(world, monkeypatch):
             agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim", request_id=req1.request_id
         )
     assert service.store.get(g_extra.grant_id).uses_remaining == 1
+
+    # 5. C14(1): lasting access (no one-time grant to consume) still claims the approval atomically.
+    service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=None,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+        ),
+    )
+    req2 = make_approved_change("req_claim_lasting")
+    lasting_decision, lasting_claimed = service.decide_and_claim_change(
+        agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim-lasting", request_id=req2.request_id
+    )
+    assert lasting_decision.allowed and lasting_decision.consumed_grant_ids == ()
+    assert lasting_claimed is not None and lasting_claimed.request_id == req2.request_id
+    assert service.store.get_request(req2.request_id).applied_at_utc is not None
+    assert service.store.get(g_extra.grant_id).uses_remaining == 1
+    with pytest.raises(HandDownRefused):
+        service.decide_and_claim_change(
+            agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim-lasting", request_id=req2.request_id
+        )

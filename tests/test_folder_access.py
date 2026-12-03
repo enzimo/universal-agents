@@ -634,16 +634,22 @@ def test_tool_call_one_time_folder_memory_levels_subfolders_blocks_and_isolation
         assert entry is not None and loc.path == (env.reports / "a.txt").resolve()
         assert env.repo.get(g_read.grant_id).uses_remaining == 0
 
-        # Repeat check of same folder and unblocked subfolder at READ reuse memory without decide_folders.
+        # Repeat checks in the same tool call STILL go through AccessService.decide_folders
+        # (with reusable_grant_ids) so blocks and revocations are evaluated fresh, without consuming again.
         runtime_service = access_runtime.runtime_access(agent_member).service
         assert runtime_service is not None
-        with monkeypatch.context() as patch:
-            def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
-                raise AssertionError("repeat check in same tool call should not decide again")
+        seen_calls: list[frozenset[str]] = []
+        real_decide_folders = runtime_service.decide_folders
 
-            patch.setattr(runtime_service, "decide_folders", fail_if_called)
+        def spy_decide_folders(*args: Any, **kwargs: Any) -> Any:
+            seen_calls.append(kwargs.get("reusable_grant_ids", frozenset()))
+            return real_decide_folders(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_service, "decide_folders", spy_decide_folders)
             assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "alpha"
             assert file_access.read_text(env.reports / "sub" / "b.txt", agent=agent_member)[1] == "beta"
+        assert seen_calls == [frozenset({g_read.grant_id}), frozenset({g_read.grant_id})]
 
         # Subfolder with a block decides normally and is refused by Cedar.
         with pytest.raises(PathPolicyError) as blocked_exc:
@@ -780,3 +786,266 @@ def test_tool_call_one_time_folder_memory_is_dropped_after_tool_error(env) -> No
         with pytest.raises(PathPolicyError) as exc_info:
             file_access.read_bytes(target, agent=agent_err2)
         assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+
+
+def test_tool_call_one_time_memory_refuses_existing_file_block_in_same_folder(env) -> None:
+    """C12: an existing single-file block on a sibling file is still refused inside the same tool call."""
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c12-existing-block")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    g_person = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            kind=GrantKind.BLOCK,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FILE, id="data/reports/b.txt"),
+            level=AccessLevel.FULL,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="block b.txt",
+        ),
+    )
+    (env.reports / "a.txt").write_text("allowed-a", encoding="utf-8")
+    (env.reports / "b.txt").write_text("blocked-secret", encoding="utf-8")
+
+    with tool_call_scope("task-c12-existing-block", "call-c12-1"):
+        assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "allowed-a"
+        assert env.repo.get(g_person.grant_id).uses_remaining == 0
+
+        # Repeat check of a.txt succeeds, while blocked sibling b.txt is refused by Cedar.
+        assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "allowed-a"
+        with pytest.raises(PathPolicyError) as exc_info:
+            file_access.read_text(env.reports / "b.txt", agent=agent_member)
+        assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+        assert "blocked" in str(exc_info.value)
+
+
+def test_tool_call_one_time_memory_refuses_block_or_revocation_placed_mid_call(env) -> None:
+    """C12: a folder block placed (or grant revoked) mid-call immediately refuses the repeat check."""
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c12-mid-block")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    g_person = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    (env.reports / "a.txt").write_text("alpha", encoding="utf-8")
+
+    with tool_call_scope("task-c12-mid-block", "call-c12-mid"):
+        assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "alpha"
+        assert env.repo.get(g_person.grant_id).uses_remaining == 0
+
+        # Administrator places a folder block while the tool call is still running.
+        block = env.service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                kind=GrantKind.BLOCK,
+                subject=MEMBER_SUBJECT,
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
+                level=AccessLevel.FULL,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+                reason="mid-call block",
+            ),
+        )
+        with pytest.raises(PathPolicyError) as exc_info:
+            file_access.read_text(env.reports / "a.txt", agent=agent_member)
+        assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+        assert "blocked" in str(exc_info.value)
+
+        # Even if the block is lifted, revoking the one-time grant mid-call also stops reuse.
+        env.repo.revoke(block.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+        assert file_access.read_text(env.reports / "a.txt", agent=agent_member)[1] == "alpha"
+        env.service.revoke_by_person(OWNER, g_person.grant_id)
+        with pytest.raises(PathPolicyError) as revoked_exc:
+            file_access.read_text(env.reports / "a.txt", agent=agent_member)
+        assert revoked_exc.value.reason_code == file_access.ACCESS_DENIED
+
+
+def test_tool_call_one_time_memory_follows_shared_folder_and_shared_file_scope(env) -> None:
+    """C15: per-call memory relies on Cedar's real target scope — shared folders cover all files in
+    the folder for one call, while shared single files cover only that file."""
+
+    owner_folder = person_folder_id(OWNER.person_id)
+    shared_dir = env.layout.workspaces_dir / owner_folder / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    (shared_dir / "x.txt").write_text("from-x", encoding="utf-8")
+    (shared_dir / "y.txt").write_text("from-y", encoding="utf-8")
+    only_file = env.layout.workspaces_dir / owner_folder / "only.txt"
+    private_file = env.layout.workspaces_dir / owner_folder / "private.txt"
+    only_file.write_text("only-shared", encoding="utf-8")
+    private_file.write_text("stay-private", encoding="utf-8")
+
+    # 1. One-time share on a whole folder covers both x.txt and y.txt in one tool call, then refuses call 2.
+    agent_dir = env.make_agent(person=MEMBER, task_id="task-c15-shared-dir")
+    g_dir = env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id=f"{owner_folder}/shared"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_dir.work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="one-time shared folder",
+        ),
+    )
+    with tool_call_scope("task-c15-shared-dir", "call-dir-1"):
+        assert file_access.read_text(shared_dir / "x.txt", agent=agent_dir)[1] == "from-x"
+        assert env.repo.get(g_dir.grant_id).uses_remaining == 0
+        assert file_access.read_text(shared_dir / "y.txt", agent=agent_dir)[1] == "from-y"
+
+    with tool_call_scope("task-c15-shared-dir", "call-dir-2"):
+        with pytest.raises(PathPolicyError) as exc_dir2:
+            file_access.read_text(shared_dir / "x.txt", agent=agent_dir)
+        assert exc_dir2.value.reason_code == file_access.ACCESS_DENIED
+
+    # 2. One-time share on a single file covers repeat checks of that file only, never a sibling file.
+    agent_file = env.make_agent(person=MEMBER, task_id="task-c15-shared-file")
+    g_file = env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FILE, id=f"{owner_folder}/only.txt"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_file.work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="one-time shared single file",
+        ),
+    )
+    with tool_call_scope("task-c15-shared-file", "call-file-1"):
+        assert file_access.status(only_file, agent=agent_file)[1] is not None
+        assert env.repo.get(g_file.grant_id).uses_remaining == 0
+        assert file_access.read_text(only_file, agent=agent_file)[1] == "only-shared"
+        with pytest.raises(PathPolicyError) as exc_priv:
+            file_access.read_text(private_file, agent=agent_file)
+        assert exc_priv.value.reason_code == file_access.ACCESS_DENIED
+
+
+def test_parallel_tool_calls_in_one_model_step_share_no_one_time_folder_memory(env) -> None:
+    """C14: two tool calls emitted in the same model step keep separate per-call memory so only one succeeds."""
+
+    from strands import Agent
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c14-parallel")
+    agent_member.supports_image_input = True
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    g_person = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    pic_a = env.reports / "pic_a.png"
+    pic_b = env.reports / "pic_b.png"
+    pic_a.write_bytes(_TINY_PNG)
+    pic_b.write_bytes(_TINY_PNG)
+
+    model = _ScriptedToolModel(
+        [
+            [
+                ("load_local_media_for_model_context", "call-par-1", {"path": str(pic_a)}),
+                ("load_local_media_for_model_context", "call-par-2", {"path": str(pic_b)}),
+            ]
+        ]
+    )
+    strands_agent = Agent(
+        model=model,
+        tools=[load_local_media_for_model_context],
+        hooks=[AccessDecisionHook(agent_member)],
+        callback_handler=None,
+    )
+    set_agent_ref(agent_member)
+    try:
+        strands_agent("Load both pictures in parallel.")
+    finally:
+        set_agent_ref(None)
+
+    assert len(model.tool_results) == 2
+    statuses = sorted(result["status"] for result in model.tool_results)
+    assert statuses == ["error", "success"], model.tool_results
+    assert env.repo.get(g_person.grant_id).uses_remaining == 0
+
+
+def test_tool_call_one_time_memory_preserves_second_unused_grant_on_repeat_check(env) -> None:
+    """C12: when a second one-time grant also covers the path, a repeat check in the same tool call
+    reuses the already-spent grant without burning the second grant."""
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c12-two-grants")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    (env.reports / "sub").mkdir()
+    g_narrow = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports/sub",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    g_broad = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM),
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    (env.reports / "sub" / "a.txt").write_text("alpha", encoding="utf-8")
+    (env.reports / "sub" / "b.txt").write_text("beta", encoding="utf-8")
+
+    with tool_call_scope("task-c12-two-grants", "call-1"):
+        assert file_access.read_text(env.reports / "sub" / "a.txt", agent=agent_member)[1] == "alpha"
+        assert env.repo.get(g_narrow.grant_id).uses_remaining == 0
+        assert env.repo.get(g_broad.grant_id).uses_remaining == 1
+
+        # Repeat READ check in the same tool call relies on g_narrow and leaves g_broad untouched.
+        assert file_access.read_text(env.reports / "sub" / "b.txt", agent=agent_member)[1] == "beta"
+        assert env.repo.get(g_narrow.grant_id).uses_remaining == 0
+        assert env.repo.get(g_broad.grant_id).uses_remaining == 1
+
+    # A second tool call can still spend g_broad once.
+    with tool_call_scope("task-c12-two-grants", "call-2"):
+        assert file_access.read_text(env.reports / "sub" / "b.txt", agent=agent_member)[1] == "beta"
+        assert env.repo.get(g_broad.grant_id).uses_remaining == 0
