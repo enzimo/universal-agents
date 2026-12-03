@@ -149,16 +149,40 @@ class TeamWorkInbox:
             await self._custody.prepare()
 
     async def maintain(self, *, outbox_retention: timedelta = timedelta(days=1)) -> None:
-        """Prune completed outbox entries, expire unsent task copies, and flush dirty team-view rows."""
+        """Prune completed outbox entries, expire unsent task copies, and flush dirty team-view rows (C56)."""
 
         now = self._clock()
         if self._custody is not None:
-            await self._custody.maintain()
-        await asyncio.to_thread(
-            self._outbox_repository.prune_completed,
-            older_than_utc=now - outbox_retention,
-        )
-        await asyncio.to_thread(self._replay_ledger.prune, now_utc=now)
+            try:
+                await self._custody.maintain()
+            except Exception:
+                self._logger.warning(
+                    "Team custody upkeep failed inside work inbox maintain; continuing pruning. "
+                    "event=team_work_inbox_maintain_step_failed team_id=%s step=custody_maintain",
+                    self.team_id,
+                    exc_info=True,
+                )
+        try:
+            await asyncio.to_thread(
+                self._outbox_repository.prune_completed,
+                older_than_utc=now - outbox_retention,
+            )
+        except Exception:
+            self._logger.warning(
+                "Outbox pruning failed inside work inbox maintain; continuing replay-ledger pruning. "
+                "event=team_work_inbox_maintain_step_failed team_id=%s step=outbox_prune",
+                self.team_id,
+                exc_info=True,
+            )
+        try:
+            await asyncio.to_thread(self._replay_ledger.prune, now_utc=now)
+        except Exception:
+            self._logger.warning(
+                "Replay-ledger pruning failed inside work inbox maintain. "
+                "event=team_work_inbox_maintain_step_failed team_id=%s step=replay_ledger_prune",
+                self.team_id,
+                exc_info=True,
+            )
 
     def _log_outbox_expired(self, entry: DurableOutboxEntry) -> None:
         self._logger.error(

@@ -286,7 +286,7 @@ async def test_a5_agent_process_host_drains_protocol1_outbox_with_retries_before
         team=TEAM,
         layout=InstanceLayout(Path("/tmp/ua-a5-outbox-test")),
         drain_poll_seconds=0.01,
-        drain_agent=AsyncMock(side_effect=lambda _ag, _r: events.append("drain_agent")),
+        drain_agent=AsyncMock(side_effect=lambda _ag, _r, *, cause="other_message_contract": events.append("drain_agent")),
         holds_work=AsyncMock(return_value=False),
     )
     process_host.host = fake_host  # type: ignore[assignment]

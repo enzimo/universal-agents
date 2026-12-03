@@ -917,6 +917,13 @@ class CustodyOperations:
             if row.person_ref and self._people is not None:
                 owner_person = await asyncio.to_thread(self._people.person_by_ref, row.person_ref)
                 if owner_person is not None and not owner_person.active:
+                    self._logger.warning(
+                        "Refused custody.decide because task owner is inactive or departed. "
+                        "event=custody_decide_owner_inactive team_id=%s task_id=%s person_ref=%s",
+                        self._team_id,
+                        task_id,
+                        row.person_ref,
+                    )
                     return await self._store_and_return_refusal(
                         outcome,
                         _message(

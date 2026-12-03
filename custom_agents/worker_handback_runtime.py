@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from custom_agents.protocol1_control_work import can_send_team_stop  # noqa: F401 - re-exported for callers/tests
 from custom_agents.protocol1_custody_runtime import run_tm_op
@@ -135,10 +135,13 @@ async def _close_handback_custody(
     task_id: str,
     handback_id: str,
     status: str,
+    reason: Optional[str] = None,
 ) -> None:
-    """Close a handed-back task's ``team_services`` custody row via ``task.stop`` on ``work.team`` (C22, C27)."""
+    """Close a handed-back task's ``team_services`` custody row via ``task.stop`` on ``work.team`` (C22, C27, C59)."""
 
-    if not can_send_team_stop(agent):
+    from custom_agents import protocol1_control_work
+
+    if not protocol1_control_work.can_send_team_stop(agent):
         agent._logger.warning(
             "Agent is not authorized to send task.stop to close handed-back task custody; "
             "leaving custody closure to the TeamLead or team_services. "
@@ -149,14 +152,14 @@ async def _close_handback_custody(
             status,
         )
         return
-    from custom_agents.protocol1_control_work import deterministic_stop_id, send_protocol1_task_stop
-
-    await send_protocol1_task_stop(
+    await protocol1_control_work.send_protocol1_task_stop(
         agent,
         task_id=task_id,
-        reason=f"handback_settled:{status}",
+        reason=reason or f"handback_settled:{status}",
         holder_agent_id=None,
-        stop_id=deterministic_stop_id(task_id, command_id=f"handback:{handback_id}:{status}"),
+        stop_id=protocol1_control_work.deterministic_stop_id(
+            task_id, command_id=f"handback:{handback_id}:{status}"
+        ),
         cascade_to_subtasks=True,
     )
 
@@ -959,12 +962,18 @@ async def _process_handback(
             interruption_limit(agent),
         )
         if streak.should_escalate:
-            await escalate_interruptions(agent, handback, streak)
+            escalation_reason = await escalate_interruptions(agent, handback, streak)
             skip_status = HANDBACK_STATUS_ESCALATED
+        else:
+            escalation_reason = None
+    else:
+        escalation_reason = None
     if skip_status is None:
         skip_status = await _scheduled_run_status(agent, task_id)
     if skip_status is not None:
-        await _settle(agent, repository, handback, skip_status)
+        await _settle(
+            agent, repository, handback, skip_status, close_reason=escalation_reason
+        )
         return
 
     # C21 (Choice A) + C25: Ask svc.scheduler ONLY for top-level scheduled runs (no parent task).
@@ -1240,6 +1249,7 @@ async def _settle(
     status: str,
     *,
     expected_status: str | None = HANDBACK_STATUS_RECEIVED,
+    close_reason: str | None = None,
 ) -> None:
     if status != HANDBACK_STATUS_REDISPATCHED:
         # C22(1): Close team_services custody via task.stop on work.team so non-redispatched
@@ -1249,6 +1259,7 @@ async def _settle(
             task_id=handback.handed_back.task_id,
             handback_id=handback.handback_id,
             status=status,
+            reason=close_reason,
         )
     updated = await run_tm_op(
         agent.task_manager,
@@ -1353,11 +1364,113 @@ async def apply_confirmed_redispatch_takeover(agent: Any, task_id: str) -> bool:
     notice = getattr(info.meta, "redispatch_notice", None)
     if notice is None:
         return True
-    return await _take_over_scheduled_run(agent, task_id, notice)
+    return await _take_over_scheduled_run(agent, task_id, notice, close_claimed_custody=True)
+
+
+async def _close_overtaken_claimed_custody(agent: Any, task_id: str) -> None:
+    """Close claimed ``team_services`` custody with the confirmed ``custody_token`` before dropping an overtaken rerun (C54)."""
+
+    info = await agent.task_manager.operations_runtime.run(
+        agent.task_manager.get_task_info, task_id
+    )
+    if info is None or not getattr(info, "protocol1_custody", False):
+        return
+    token = getattr(info, "custody_token", None)
+    if not isinstance(token, int) or isinstance(token, bool) or token < 1:
+        return
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is None:
+        return
+    coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+        bridge, "custody_coordinator", None
+    )
+    reply_target = ""
+    reply_id = ""
+    awaiting_meta = getattr(coordinator, "_awaiting_meta", None)
+    if isinstance(awaiting_meta, Mapping) and task_id in awaiting_meta:
+        meta_entry = awaiting_meta[task_id]
+        reply_target = str(getattr(meta_entry, "reply_target", "") or "").strip()
+        reply_id = str(getattr(meta_entry, "reply_id", "") or "").strip()
+    if not reply_target or not reply_id:
+        from custom_agents.protocol1_custody_runtime import _reply_target_from_task_info
+
+        reply_target, reply_id = _reply_target_from_task_info(info)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cancelled_task = Task(
+        task_id=task_id,
+        parent_task_id=info.task.parent_task_id,
+        task_state=[(ProgressState.CANCELLED, now_iso)],
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement=info.task.problem_statement,
+        errors=["schedule_ran_again_before_rerun"],
+        answer="Scheduled rerun dropped because its schedule already ran again.",
+    )
+    gw_ctx = getattr(info.meta, "gateway_context", None)
+    delivery_ref = getattr(gw_ctx, "delivery_ref", None)
+    conversation_id = getattr(info.meta, "conversation_id", None)
+    closed_via = "none"
+    if reply_target == "agent" and reply_id:
+        await bridge.send_delegated_task_result(
+            task=cancelled_task,
+            requester_agent_id=reply_id,
+            conversation_id=conversation_id,
+            custody_version=token,
+            cancel_reason="stopped",
+        )
+        if coordinator is not None:
+            coordinator.record_task_closed(task_id)
+        closed_via = "delegated_cancelled_result"
+    elif reply_target == "edge" and reply_id and delivery_ref:
+        await bridge.send_task_result(
+            task=cancelled_task,
+            reply_edge=reply_id,
+            delivery_ref=str(delivery_ref),
+            conversation_id=conversation_id,
+            custody_version=token,
+            cancel_reason="stopped",
+        )
+        if coordinator is not None:
+            coordinator.record_task_closed(task_id)
+        closed_via = "edge_cancelled_result"
+    else:
+        lead_id: Optional[str] = None
+        try:
+            from custom_agents.protocol1_work import _resolve_team_lead_agent_id
+
+            lead_id = _resolve_team_lead_agent_id(agent, routing_key=None, fallback_task_info=info)
+        except Exception:  # noqa: BLE001 - fall back to stored reply target
+            lead_id = None
+        hb_target = "agent" if lead_id else reply_target
+        hb_id = lead_id or reply_id
+        if hb_target and hb_id:
+            await bridge.send_task_handback(
+                task_id=task_id,
+                disposition="not_started",
+                reason="schedule_ran_again_before_rerun",
+                reply_target=hb_target,
+                reply_id=hb_id,
+                custody_token=token,
+                launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+            )
+            closed_via = "handback"
+    agent._logger.info(
+        "Closed claimed custody before dropping overtaken scheduled rerun. "
+        "event=scheduled_rerun_overtaken_custody_closed agent_id=%s task_id=%s "
+        "custody_token=%d closed_via=%s",
+        agent.id,
+        task_id,
+        token,
+        closed_via,
+    )
 
 
 async def _take_over_scheduled_run(
-    agent: Any, task_id: str, notice: TaskRedispatchNoticeV1
+    agent: Any,
+    task_id: str,
+    notice: TaskRedispatchNoticeV1,
+    *,
+    close_claimed_custody: bool = False,
 ) -> bool:
     """Move a rerun's occurrence receipt here, or drop an overtaken rerun.
 
@@ -1379,6 +1492,8 @@ async def _take_over_scheduled_run(
         records.ran_again_since, occurrence.schedule_id, agent.team_id, occurrence.due_at
     )
     if overtaken:
+        if close_claimed_custody:
+            await _close_overtaken_claimed_custody(agent, task_id)
         await agent.task_manager.operations_runtime.run(
             partial(records.supersede_run, task_id, agent.team_id),
             reason="schedule_ran_again_before_rerun",

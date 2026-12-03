@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -60,6 +60,7 @@ from instance_upgrades.gateway_work import (
 )
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from storage.protocol1_replay_ledger import ReplayStatus
 from storage.sql_dialect import SQLITE
 from storage.team_custody_repository import (
     CommandOutcome,
@@ -69,6 +70,7 @@ from storage.team_custody_repository import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_HANDED_BACK,
+    STATE_QUEUED,
     STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
@@ -483,13 +485,22 @@ async def test_f7_maintain_sweeps_dead_holder_stop_requested_claimed_row(tmp_pat
 
 
 def test_f8_early_stop_before_request_copy_withdraws_delayed_request_for_lead_and_non_lead(
-    tmp_path: Path,
+    dual_storage: StorageSettings,
 ) -> None:
-    repo = TeamCustodyRepository(_sqlite(tmp_path, "f8.db"))
+    from custom_messages.wire.kinds import KINDS
+    from storage.team_custody_repository import EARLY_STOP_TTL_SECONDS
+
+    assert EARLY_STOP_TTL_SECONDS == int(KINDS["task.request"].expiry_seconds or 0)
+    assert EARLY_STOP_TTL_SECONDS >= 24 * 60 * 60
+
+    suffix = uuid4().hex[:8]
+    team_id = f"team_f8_{suffix}"
+    repo = TeamCustodyRepository(dual_storage)
     # 1. Lead stops task-A before task.request copy arrives.
+    t_lead = f"t_early_lead_{suffix}"
     res_lead = repo.record_task_stop_copy(
-        team_id="team_f8",
-        task_id="t_early_lead",
+        team_id=team_id,
+        task_id=t_lead,
         sender_agent_id="lead_1",
         sender_is_lead=True,
         sender_is_team_services=False,
@@ -497,13 +508,13 @@ def test_f8_early_stop_before_request_copy_withdraws_delayed_request_for_lead_an
     )
     assert res_lead.action == "early_stop_recorded"
     _, row_a, created_a = repo.record_task_request_copy(
-        _req(team_id="team_f8", task_id="t_early_lead", now=NOW + timedelta(seconds=1))
+        _req(team_id=team_id, task_id=t_lead, now=NOW + timedelta(seconds=1))
     )
     assert created_a is True and row_a is not None
     assert row_a.state == STATE_WITHDRAWN and row_a.stop_requested is True
     claim_a = repo.process_claim(
-        team_id="team_f8",
-        task_id="t_early_lead",
+        team_id=team_id,
+        task_id=t_lead,
         claimant_agent_id="worker_1",
         claimant_runtime_id="rt_1",
         claimant_agent_type="Researcher",
@@ -516,9 +527,10 @@ def test_f8_early_stop_before_request_copy_withdraws_delayed_request_for_lead_an
     assert claim_a.decision == "withdrawn"
 
     # 2. Non-lead requester stops task-B before task.request copy arrives (never refused/dead-lettered!).
+    t_sub = f"t_early_sub_{suffix}"
     res_nonlead = repo.record_task_stop_copy(
-        team_id="team_f8",
-        task_id="t_early_sub",
+        team_id=team_id,
+        task_id=t_sub,
         sender_agent_id="specialist_1",
         sender_is_lead=False,
         sender_is_team_services=False,
@@ -528,8 +540,8 @@ def test_f8_early_stop_before_request_copy_withdraws_delayed_request_for_lead_an
     assert res_nonlead.refusal_code is None
     _, row_b, created_b = repo.record_task_request_copy(
         _req(
-            team_id="team_f8",
-            task_id="t_early_sub",
+            team_id=team_id,
+            task_id=t_sub,
             requester_id="specialist_1",
             now=NOW + timedelta(seconds=1),
         )
@@ -845,9 +857,19 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
 
     tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
     tm.set_owner_identity("lead_1", "Lead", "team_f15", "TeamArchitect")
-    sent_notices: list[MessageEnvelope] = []
+    sent_notices: list[tuple[MessageEnvelope, str]] = []
+    stop_calls: list[dict[str, Any]] = []
 
-    async def _fake_stop(_ag: Any, *, task_id: str, stop_id: str, reason: str, cascade_to_subtasks: bool) -> bool:
+    async def _fake_stop(
+        _ag: Any,
+        *,
+        task_id: str,
+        stop_id: str,
+        reason: str,
+        cascade_to_subtasks: bool,
+        holder_agent_id: Any = None,
+    ) -> bool:
+        stop_calls.append({"task_id": task_id, "stop_id": stop_id, "reason": reason})
         stop_res = repo.record_task_stop_copy(
             team_id="team_f15",
             task_id=task_id,
@@ -860,11 +882,13 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
         return True
 
     async def _fake_outbound(_ag: Any, *, message: MessageEnvelope, routing_key: str) -> None:
-        sent_notices.append(message)
+        sent_notices.append((message, routing_key))
 
     monkeypatch.setattr(pcw, "can_send_team_stop", lambda _ag: True)
     monkeypatch.setattr(pcw, "send_protocol1_task_stop", _fake_stop)
     from custom_agents import protocol1_work as p1w
+    from custom_agents import worker_handback_runtime as whr
+    from storage.worker_handback_repository import HANDBACK_STATUS_ESCALATED
 
     monkeypatch.setattr(p1w, "send_agent_outbound", _fake_outbound)
 
@@ -876,6 +900,7 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
         task_manager=tm,
         _logger=logging.getLogger("test.f15"),
     )
+    hb_repo = WorkerHandbackRepository(settings)
     hb_rec = WorkerHandbackRecord(
         handback_id="hb_esc_1",
         team_id="team_f15",
@@ -887,14 +912,52 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
             disposition=HANDBACK_INTERRUPTED,
             prior_state="in_progress",
             task=Task(task_id="t_esc_1", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-            header=MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+            # Deliberately put an agent id in header so C59(2) proves custody requester_target="edge" wins!
+            header=MessageHeader(from_agent_id="agent_internal", response_routing_key="agent_internal"),
             meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id="alice", scheduled_job_id="sched_1")),
         ),
     )
+    hb_repo.record(hb_rec)
     await esc._cancel_task(lead, hb_rec, "Stopped after 3 interruptions.")
+    # _cancel_task does NOT emit a duplicate task.stop; _settle emits the single authoritative stop (C59).
+    assert stop_calls == []
+    await whr._settle(
+        lead, hb_repo, hb_rec, HANDBACK_STATUS_ESCALATED, close_reason="Stopped after 3 interruptions."
+    )
+    assert len(stop_calls) == 1
     assert repo.get("team_f15", "t_esc_1").state == STATE_WITHDRAWN
     assert len(sent_notices) == 1
-    assert isinstance(sent_notices[0].msg_content, UserNotification)
+    assert isinstance(sent_notices[0][0].msg_content, UserNotification)
+    assert sent_notices[0][1] == "edge:gw_1"
+
+    # Also verify C59(2): an agent-only task with no person/edge route does NOT send UserNotification to an agent id.
+    repo.record_task_request_copy(
+        _req(
+            team_id="team_f15",
+            task_id="t_esc_agent_only",
+            requester_target="agent",
+            requester_id="lead_1",
+            origin="system_work",
+            person_ref=None,
+        )
+    )
+    hb_agent_only = WorkerHandbackRecord(
+        handback_id="hb_esc_agent_only",
+        team_id="team_f15",
+        worker_agent_id="worker_1",
+        worker_named_agent_type="Researcher",
+        evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="lease lost"),
+        handed_back=HandedBackTaskV1(
+            task_id="t_esc_agent_only",
+            disposition=HANDBACK_INTERRUPTED,
+            prior_state="in_progress",
+            task=Task(task_id="t_esc_agent_only", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+            header=MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
+            meta=MessageMeta(),
+        ),
+    )
+    await esc.notify_requester_of_escalation(lead, hb_agent_only, "Stopped.")
+    assert len(sent_notices) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1516,3 +1579,1948 @@ async def test_f16_scheduled_redispatch_defers_occurrence_takeover_until_confirm
     assert await apply_confirmed_redispatch_takeover(winner, "t_sched_f16") is True
     assert store.worker_records.for_task("t_sched_f16", "team_f16").agent_id == "worker_winner"
 
+
+# ===========================================================================
+# Fix Round 2 regressions (C54-C59)
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+# C54: Overtaken scheduled rerun closes claimed team_services custody cleanly
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c54_overtaken_scheduled_rerun_closes_claimed_custody_terminal(
+    tmp_path: Path,
+) -> None:
+    """Confirming a redispatched scheduled rerun whose schedule ran again closes custody to STATE_CANCELLED."""
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_agents.worker_handback_runtime import apply_confirmed_redispatch_takeover
+    from custom_messages.contracts.routing_v1 import TaskRedispatchNoticeV1
+
+    settings = _sqlite(tmp_path, "c54.db")
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        _req(
+            team_id="team_c54",
+            task_id="t_sched_overtaken",
+            requester_target="agent",
+            requester_id="lead_1",
+            origin="schedule_run",
+            parent_task_id=None,
+            schedule_id="sched_c54",
+        )
+    )
+    claim = repo.process_claim(
+        team_id="team_c54",
+        task_id="t_sched_overtaken",
+        claimant_agent_id="worker_winner",
+        claimant_runtime_id="rt_w",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 60},
+        now=NOW,
+    )
+    assert claim.decision == "confirmed"
+    assert repo.get("team_c54", "t_sched_overtaken").state == STATE_CLAIMED
+
+    from storage.schedule_occurrences import (
+        ScheduleOccurrenceV1,
+        ensure_occurrence_schema,
+        occurrence_index_columns,
+    )
+
+    def _insert_occ(store_obj: Any, occ_obj: ScheduleOccurrenceV1) -> None:
+        state_col, due_col, admitted_col, finished_col = occurrence_index_columns(occ_obj)
+        with store_obj.worker_records._connect() as conn:
+            ensure_occurrence_schema(conn)
+            conn.execute(
+                "INSERT INTO schedule_occurrences ("
+                "occurrence_id, schedule_id, task_id, team_id, owner_id, agent_id, "
+                "state, due_at, admitted_at, finished_at, payload_json"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    occ_obj.occurrence_id,
+                    occ_obj.schedule_id,
+                    occ_obj.task_id,
+                    occ_obj.team_id,
+                    occ_obj.owner_canonical_user_id or "",
+                    occ_obj.agent_id,
+                    state_col,
+                    due_col,
+                    admitted_col,
+                    finished_col,
+                    occ_obj.model_dump_json(),
+                ),
+            )
+            conn.commit()
+
+    store = ScheduleStore(storage_settings=settings)
+    _insert_occ(
+        store,
+        ScheduleOccurrenceV1(
+            occurrence_id="occ_1",
+            team_id="team_c54",
+            schedule_id="sched_c54",
+            due_at=(NOW - timedelta(minutes=10)).isoformat(),
+            task_id="t_sched_overtaken",
+            agent_id="worker_1",
+            named_agent_type="Researcher",
+            owner_canonical_user_id="alice",
+            execution_digest="a" * 64,
+            claim_token="ct_c54_1",
+            created_at_utc=NOW - timedelta(minutes=10),
+        ),
+    )
+    # Newer occurrence proves the schedule already ran again!
+    _insert_occ(
+        store,
+        ScheduleOccurrenceV1(
+            occurrence_id="occ_2",
+            team_id="team_c54",
+            schedule_id="sched_c54",
+            due_at=(NOW - timedelta(minutes=1)).isoformat(),
+            task_id="t_sched_newer",
+            agent_id="worker_2",
+            named_agent_type="Researcher",
+            owner_canonical_user_id="alice",
+            execution_digest="b" * 64,
+            claim_token="ct_c54_2",
+            state="admitted",
+            created_at_utc=NOW - timedelta(minutes=1),
+            admitted_at_utc=NOW - timedelta(minutes=1),
+        ),
+    )
+
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("worker_winner", "Winner", "team_c54", "Researcher")
+    notice = TaskRedispatchNoticeV1(
+        handback_id="hb_c54",
+        prior_worker_agent_id="worker_1",
+        prior_disposition=HANDBACK_INTERRUPTED,
+        interrupted_at_utc=NOW - timedelta(minutes=5),
+        interruption_count=1,
+    )
+    task = Task(task_id="t_sched_overtaken", task_type=MessageMetaType.REQUEST, problem_statement="run")
+    hdr = MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1", to_routing_path="team_c54_Researcher")
+    meta = MessageMeta(redispatch_notice=notice)
+    tm.add_task(task, hdr, meta, owner_person_id="alice", protocol1_custody=True, awaiting_custody=True)
+
+    closed_tokens: list[int] = []
+
+    async def _send_delegated_result(
+        *,
+        task: Task,
+        requester_agent_id: str,
+        conversation_id: Any = None,
+        custody_version: int = 1,
+        cancel_reason: str = "stopped",
+        **_kwargs: Any,
+    ) -> None:
+        closed_tokens.append(custody_version)
+        res = repo.record_task_result_copy(
+            team_id="team_c54",
+            task_id=task.task_id,
+            sender_agent_id="worker_winner",
+            sender_is_team_services=False,
+            outcome_state="cancelled",
+            outcome_custody_token=custody_version,
+            now=NOW + timedelta(seconds=5),
+        )
+        assert res.refusal_code is None
+
+    closed_locally: list[str] = []
+    fake_coord = SimpleNamespace(
+        _awaiting_meta={},
+        record_task_closed=lambda tid: closed_locally.append(tid),
+    )
+    fake_bridge = SimpleNamespace(
+        send_delegated_task_result=_send_delegated_result,
+        custody_coordinator=fake_coord,
+    )
+    worker = SimpleNamespace(
+        id="worker_winner",
+        team_id="team_c54",
+        task_manager=tm,
+        _schedule_store=store,
+        _worker_launch=None,
+        _protocol1_work_bridge=fake_bridge,
+        _protocol1_custody_coordinator=fake_coord,
+        _logger=logging.getLogger("test.c54"),
+    )
+
+    coord = Protocol1CustodyCoordinator(
+        task_manager=tm,
+        agent_id="worker_winner",
+        on_timeout_handback=AsyncMock(),
+        on_before_confirm=lambda tid: apply_confirmed_redispatch_takeover(worker, tid),
+    )
+    from custom_agents.protocol1_delegation import DecodedCustodyConfirmed
+
+    await coord.register_awaiting_task(
+        task_id="t_sched_overtaken",
+        reply_target="agent",
+        reply_id="lead_1",
+        origin="system_work",
+    )
+    decoded_confirmed = DecodedCustodyConfirmed(
+        task_id="t_sched_overtaken",
+        custody_token=int(claim.record.custody_token),
+        sequence=int(claim.record.custody_sequence),
+        reason="claimed",
+        custody_window={"renewed_by": "host_record", "seconds": 60},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    verified_confirmed = SimpleNamespace(
+        frame=SimpleNamespace(kind="custody.confirmed", message_id="msg_conf_c54"),
+        authority=None,
+    )
+    outcome = await coord.handle_custody_confirmed(
+        decoded_confirmed,
+        verified_confirmed,  # type: ignore[arg-type]
+        host_connection_class="connected",
+    )
+    await coord.close()
+
+    assert outcome == "dropped"
+    assert closed_tokens == [int(claim.record.custody_token)]
+    assert closed_locally == ["t_sched_overtaken"]
+    assert tm.get_task_info("t_sched_overtaken") is None
+    final_row = repo.get("team_c54", "t_sched_overtaken")
+    assert final_row is not None
+    assert final_row.state == STATE_CANCELLED
+    assert final_row.is_terminal is True
+    occ = store.worker_records.for_task("t_sched_overtaken", "team_c54")
+    assert occ is not None and occ.outcome == "superseded" and occ.finished_at_utc is not None
+
+
+# ---------------------------------------------------------------------------
+# C55: Deferred non-request / failed-publish messages never loop holds_work
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_failed_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred non-REQUEST messages are dropped cleanly and never restart wind-down across holds_work polls."""
+    from custom_agents import contract_drain, lease_loss_wind_down
+
+    settings = _sqlite(tmp_path, "c55.db")
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("startup_c55", "SW", "team_c55", "Researcher")
+
+    deferred_result = MessageEnvelope(
+        msg_content=Task(
+            task_id="t_res_1",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="done",
+            answer="ok",
+        ),
+        msg_header=MessageHeader(
+            message_id="msg_deferred_result_1",
+            from_agent_id="worker_other",
+            to_routing_path="startup_c55",
+        ),
+        msg_meta=MessageMeta(),
+    )
+
+    class _StubInbox:
+        def __init__(self, initial: list[MessageEnvelope]) -> None:
+            self.messages = list(initial)
+
+        async def remove_messages(self, ids: set[str]) -> None:
+            self.messages = [m for m in self.messages if m.msg_header.message_id not in ids]
+
+    inbox = _StubInbox([deferred_result])
+    start_calls = 0
+    real_start = lease_loss_wind_down.start_lease_loss_wind_down
+
+    def _counting_start(*args: Any, **kwargs: Any) -> Any:
+        nonlocal start_calls
+        start_calls += 1
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(lease_loss_wind_down, "start_lease_loss_wind_down", _counting_start)
+
+    bridge = SimpleNamespace(
+        stop_pool_receiver=AsyncMock(return_value=True),
+        send_task_handback=AsyncMock(return_value=SimpleNamespace(published=True)),
+    )
+    agent = SimpleNamespace(
+        id="startup_c55",
+        name="SW",
+        team_id="team_c55",
+        named_agent_type="Researcher",
+        is_team_lead=False,
+        _worker_launch=None,
+        _worker_ready=True,
+        _should_exit=asyncio.Event(),
+        _active_turn_registry=None,
+        _active_tasks=set(),
+        _owned_tasks=set(),
+        _running_turns={},
+        schedule_workers={},
+        _execution_lanes=SimpleNamespace(held_lanes=lambda: ()),
+        _protocol1_work_bridge=bridge,
+        _protocol1_custody_coordinator=None,
+        task_manager=tm,
+        deferred_inbox=inbox,
+        _logger=logging.getLogger("test.c55"),
+        _ensure_nats_transport_adapter=lambda: SimpleNamespace(
+            unsubscribe_consumer_role=AsyncMock(return_value=0)
+        ),
+    )
+
+    await contract_drain.drain_agent(agent, "other contract", cause=WIND_DOWN_OTHER_CONTRACT)
+    await asyncio.wait_for(agent._contract_drain.task, timeout=3.0)
+    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    assert start_calls == 1
+    assert inbox.messages == []
+
+    # Even if another deferred result arrives after wind-down finished, repeated holds_work polls
+    # MUST NOT restart start_lease_loss_wind_down and drain completes cleanly (returns False).
+    late_result = MessageEnvelope(
+        msg_content=Task(
+            task_id="t_res_2",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="late",
+            answer="ok",
+        ),
+        msg_header=MessageHeader(
+            message_id="msg_deferred_result_2",
+            from_agent_id="worker_other",
+            to_routing_path="startup_c55",
+        ),
+        msg_meta=MessageMeta(),
+    )
+    inbox.messages.append(late_result)
+    for _ in range(5):
+        assert await contract_drain.holds_work(agent) is False
+    assert start_calls == 1
+
+    # Also test a failed-publish deferred REQUEST: wind-down leaves it once, and repeated holds_work
+    # polls MUST NOT restart start_lease_loss_wind_down for the same failed message_id.
+    monkeypatch.setattr(lease_loss_wind_down, "HANDBACK_PUBLISH_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(
+        lease_loss_wind_down,
+        "_worker_limits",
+        lambda _ag: SimpleNamespace(lease_loss_wait_timeout_seconds=0.05),
+    )
+    bridge.send_task_handback = AsyncMock(side_effect=RuntimeError("nats down"))
+    failed_req = MessageEnvelope(
+        msg_content=Task(
+            task_id="t_req_fail",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="req",
+        ),
+        msg_header=MessageHeader(
+            message_id="msg_deferred_req_fail",
+            from_agent_id="lead_1",
+            to_routing_path="startup_c55",
+        ),
+        msg_meta=MessageMeta(),
+    )
+    inbox.messages = [failed_req]
+    assert await contract_drain.holds_work(agent) is True
+    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    assert start_calls == 2
+    for _ in range(5):
+        assert await contract_drain.holds_work(agent) is True
+    assert start_calls == 2
+
+
+# ---------------------------------------------------------------------------
+# C56: Dead-holder sweep row isolation, paging, and maintain() step isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c56_dead_holder_sweep_isolates_row_errors_pages_and_keeps_maintain_running(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One failing row in sweep_dead_holder_stop_requested never skips other rows, paging, or team_view/pruning."""
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from team_services.work_inbox import TeamWorkInbox
+
+    settings = _sqlite(tmp_path, "c56.db")
+    repo = TeamCustodyRepository(settings)
+    # Seed 4 claimed stop_requested rows in stop_requested_at order:
+    # row 0: live holder (page 1)
+    # row 1: checker raises RuntimeError (page 1)
+    # row 2: live holder (page 2)
+    # row 3: dead holder (page 2 -> proves paging advances past live/failing rows!)
+    specs = [
+        ("t_live_1", "w_live_1", NOW),
+        ("t_err_2", "w_err_2", NOW + timedelta(seconds=1)),
+        ("t_live_3", "w_live_3", NOW + timedelta(seconds=2)),
+        ("t_dead_4", "w_dead_4", NOW + timedelta(seconds=3)),
+    ]
+    for tid, holder, stop_ts in specs:
+        repo.record_task_request_copy(_req(team_id="team_c56", task_id=tid, now=NOW))
+        repo.process_claim(
+            team_id="team_c56",
+            task_id=tid,
+            claimant_agent_id=holder,
+            claimant_runtime_id=f"rt_{holder}",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 60},
+            now=NOW,
+        )
+        repo.record_task_stop_copy(
+            team_id="team_c56",
+            task_id=tid,
+            sender_agent_id="lead_1",
+            sender_is_lead=True,
+            sender_is_team_services=False,
+            now=stop_ts,
+        )
+
+    async def _window_checker(row: Any, now: datetime) -> Optional[datetime]:
+        if row.task_id == "t_err_2":
+            raise RuntimeError("transient NATS KV read error")
+        if row.task_id in ("t_live_1", "t_live_3"):
+            return now + timedelta(seconds=60)
+        return None
+
+    view_syncs: list[str] = []
+
+    class _FakeViewWriter:
+        startup_reconciled = True
+
+        async def write_task(self, rec: Any, *, now: datetime) -> None:
+            view_syncs.append(f"write:{rec.task_id}")
+
+        async def delete_task(self, task_id: str) -> None:
+            view_syncs.append(f"delete:{task_id}")
+
+        async def sync_record(self, rec: Any, *, now: datetime) -> bool:
+            view_syncs.append(f"sync:{rec.task_id}")
+            return True
+
+        async def reconcile_startup(self, *, now: datetime) -> None:
+            self.startup_reconciled = True
+            view_syncs.append("reconcile_startup")
+
+        async def flush_dirty_and_expired(self, *, now: datetime) -> None:
+            view_syncs.append("flush_dirty_and_expired")
+
+    svc = TeamCustodyService(
+        team_id="team_c56",
+        repository=repo,
+        team_view=_FakeViewWriter(),  # type: ignore[arg-type]
+        outbox_fn=lambda: None,
+        installation_fn=lambda: "inst_1",
+        clock=lambda: NOW + timedelta(seconds=10),
+    )
+    svc.set_holder_window_checker(_window_checker)
+
+    with caplog.at_level(logging.WARNING):
+        closed = await svc.sweep_dead_holder_stop_requested(page_size=2)
+
+    assert [r.task_id for r in closed] == ["t_dead_4"]
+    assert repo.get("team_c56", "t_dead_4").state == STATE_CANCELLED
+    assert repo.get("team_c56", "t_live_1").state == STATE_CLAIMED
+    assert repo.get("team_c56", "t_err_2").state == STATE_CLAIMED
+    assert any(
+        "event=team_custody_dead_holder_stop_row_failed" in rec.getMessage()
+        and "team_id=team_c56" in rec.getMessage()
+        and "task_id=t_err_2" in rec.getMessage()
+        and "holder_agent_id=w_err_2" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Verify TeamCustodyService.maintain() isolates step failures so team_view sync still runs,
+    # and TeamWorkInbox.maintain() still runs outbox + replay-ledger pruning.
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope="team_services:team_c56")
+    outbox_prune_called = False
+    replay_prune_called = False
+    orig_outbox_prune = outbox_repo.prune_completed
+    orig_replay_prune = replay_ledger.prune
+
+    def _spy_outbox_prune(*args: Any, **kwargs: Any) -> Any:
+        nonlocal outbox_prune_called
+        outbox_prune_called = True
+        return orig_outbox_prune(*args, **kwargs)
+
+    def _spy_replay_prune(*args: Any, **kwargs: Any) -> Any:
+        nonlocal replay_prune_called
+        replay_prune_called = True
+        return orig_replay_prune(*args, **kwargs)
+
+    outbox_repo.prune_completed = _spy_outbox_prune  # type: ignore[method-assign]
+    replay_ledger.prune = _spy_replay_prune  # type: ignore[method-assign]
+
+    async def _boom_expire(*, now: Optional[datetime] = None) -> list[Any]:
+        raise RuntimeError("expire boom")
+
+    svc.expire_unsent_copies = _boom_expire  # type: ignore[method-assign]
+    view_syncs.clear()
+    inbox = TeamWorkInbox(
+        team_id="team_c56",
+        live_fn=lambda: None,
+        conversations=SimpleNamespace(),
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        custody=svc,
+        clock=lambda: NOW + timedelta(seconds=20),
+    )
+    await inbox.maintain()
+    assert outbox_prune_called is True
+    assert replay_prune_called is True
+    assert "flush_dirty_and_expired" in view_syncs
+
+
+# ---------------------------------------------------------------------------
+# C57(1): CON-2 real asyncio.Event interleaved steer vs _admit_request
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c57_con2_interleaved_task_steer_during_admit_request_is_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the real build_agent_protocol1_work_bridge, a steer racing _admit_request is serialized and applied."""
+    from custom_agents import protocol1_control_work as pcw
+    from custom_agents.protocol1_work import DecodedProtocol1TaskRequest, build_agent_protocol1_work_bridge
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    settings = _sqlite(tmp_path, "c57_con2.db")
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        _req(team_id="team_con2", task_id="t_con2", requester_target="agent", requester_id="lead_1")
+    )
+    repo.process_claim(
+        team_id="team_con2",
+        task_id="t_con2",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id="rt_w1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 60},
+        now=NOW,
+    )
+
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("worker_1", "W1", "team_con2", "Researcher")
+
+    admit_entered = asyncio.Event()
+    release_admit = asyncio.Event()
+    applied_steers: list[str] = []
+
+    async def _slow_handle_request(
+        *,
+        task_request: Task,
+        msg_header: MessageHeader,
+        msg_meta: MessageMeta,
+        owner_person_id: Optional[str] = None,
+        protocol1_custody: bool = False,
+        awaiting_custody: bool = False,
+        **_kwargs: Any,
+    ) -> ReplayStatus:
+        admit_entered.set()
+        await release_admit.wait()
+        tm.add_task(
+            task_request,
+            msg_header,
+            msg_meta,
+            owner_person_id=owner_person_id,
+            protocol1_custody=protocol1_custody,
+            awaiting_custody=awaiting_custody,
+        )
+        return ReplayStatus.NEW
+
+    async def _fake_apply_steer(agent: Any, *, task_info: Any, decoded: Any, **_kwargs: Any) -> str:
+        applied_steers.append(f"{task_info.task.task_id}:{decoded.steer_id}:{decoded.action_type}")
+        return "applied"
+
+    monkeypatch.setattr(pcw, "apply_protocol1_task_steer", _fake_apply_steer)
+
+    worker = SimpleNamespace(
+        id="worker_1",
+        name="W1",
+        team_id="team_con2",
+        is_team_lead=False,
+        named_agent_type="Researcher",
+        task_manager=tm,
+        _handle_task_request=_slow_handle_request,
+        _logger=logging.getLogger("test.c57.con2"),
+    )
+    host_stub = SimpleNamespace(
+        team="team_con2",
+        host=SimpleNamespace(identity=SimpleNamespace(), nc=SimpleNamespace(jetstream=lambda: SimpleNamespace()), js=SimpleNamespace()),
+        profile=SimpleNamespace(runtime="rt_w1"),
+        js=SimpleNamespace(),
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        worker,
+        host_stub,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    worker._protocol1_work_bridge = bridge
+
+    req_env = MessageEnvelope(
+        msg_content=Task(
+            task_id="t_con2",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="do work",
+        ),
+        msg_header=MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
+        msg_meta=MessageMeta(),
+    )
+    decoded_req = DecodedProtocol1TaskRequest(
+        envelope=req_env,
+        task_id="t_con2",
+        root_task_id="root_1",
+        origin="delegation",
+        reply_target="agent",
+        reply_id="lead_1",
+        delivery_ref=None,
+        delivery_mode="direct",
+        conversation_id=None,
+        parallel_thread=False,
+        person_ref=None,
+        canonical_user_id="alice",
+        parent_task_id="root_1",
+        from_pool=False,
+    )
+    req_adm = ReplayAdmission(
+        receiver_scope="agent:team_con2:worker_1",
+        installation="inst_1",
+        runtime="rt_lead",
+        membership_epoch=1,
+        message_id="msg_req_con2",
+        kind="task.request",
+        frame_digest="d_req_con2",
+        idempotency_key="idem_req_con2",
+        admitted_at_utc=NOW,
+        keep_until_utc=NOW + timedelta(hours=1),
+    )
+
+    steer_body = {
+        "task_id": "t_con2",
+        "steer_id": "steer_con2_1",
+        "action": {"type": "hold", "reason": "wait"},
+    }
+    steer_verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            kind="task.steer",
+            message_id="msg_steer_con2",
+            body=steer_body,
+            issuer=SimpleNamespace(agent="lead_1", runtime="rt_lead", session="sess_lead"),
+            expires_at=(NOW + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        ),
+        raw={"body": steer_body},
+        certificate=SimpleNamespace(roles=("lead_host",)),
+        session=SimpleNamespace(agent="lead_1", agent_type="TeamArchitect", role="lead", agent_role="lead"),
+        authority=None,
+    )
+    steer_adm = ReplayAdmission(
+        receiver_scope="agent:team_con2:worker_1",
+        installation="inst_1",
+        runtime="rt_lead",
+        membership_epoch=1,
+        message_id="msg_steer_con2",
+        kind="task.steer",
+        frame_digest="d_steer_con2",
+        idempotency_key="idem_steer_con2",
+        admitted_at_utc=NOW,
+        keep_until_utc=NOW + timedelta(hours=1),
+    )
+    steer_delivery = SimpleNamespace(verified=steer_verified, admission=steer_adm)
+
+    admit_task = asyncio.create_task(bridge._on_task_request(decoded_req, req_adm))
+    await asyncio.wait_for(admit_entered.wait(), timeout=2.0)
+
+    # Launch task.steer while _admit_request is parked mid-commit; shared lock serializes them!
+    steer_task = asyncio.create_task(bridge.handle_control_delivery(steer_delivery))
+    await asyncio.sleep(0.05)
+    assert not steer_task.done()
+
+    release_admit.set()
+    await asyncio.wait_for(admit_task, timeout=2.0)
+    await asyncio.wait_for(steer_task, timeout=2.0)
+    await bridge.custody_coordinator.close()
+
+    assert applied_steers == ["t_con2:steer_con2_1:hold"]
+
+
+# ---------------------------------------------------------------------------
+# C57(2): CON-4 real asyncio.Event interleaved handle_task_stop vs register_awaiting_task
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c57_con4_interleaved_task_stop_races_register_awaiting_no_claim_sent(
+    tmp_path: Path,
+) -> None:
+    """Interleaving handle_task_stop against register_awaiting_task under shared lock prevents claim emission."""
+    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+    from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+
+    register_protocol1_stop_executor_hook()
+
+    settings = _sqlite(tmp_path, "c57_con4.db")
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        _req(team_id="team_con4", task_id="t_con4", requester_target="agent", requester_id="lead_1")
+    )
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("worker_1", "W1", "team_con4", "Researcher")
+    locks = PerTaskLockRegistry()
+
+    control = Protocol1ControlCoordinator(
+        agent_id="worker_1",
+        task_lock_registry=locks,
+    )
+    custody = Protocol1CustodyCoordinator(
+        task_manager=tm,
+        agent_id="worker_1",
+        on_timeout_handback=AsyncMock(),
+        is_task_stopped=control.is_task_stopped,
+        task_lock_registry=locks,
+    )
+
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def _slow_lookup_get(team: str, tid: str) -> Any:
+        stop_entered.set()
+        await release_stop.wait()
+        return repo.get(team, tid)
+
+    # Park handle_task_stop while it holds the shared per-task lock, then race register_awaiting_task!
+    orig_get = repo.get
+    entered_flag = False
+
+    def _blocking_get(team: str, tid: str) -> Any:
+        nonlocal entered_flag
+        if not entered_flag:
+            entered_flag = True
+            stop_entered.set()
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while not release_stop.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+        return orig_get(team, tid)
+
+    repo.get = _blocking_get  # type: ignore[method-assign]
+    agent = SimpleNamespace(
+        id="worker_1",
+        team_id="team_con4",
+        task_manager=tm,
+        _protocol1_work_bridge=None,
+        _protocol1_custody_coordinator=custody,
+        _logger=logging.getLogger("test.c57.con4"),
+    )
+    decoded_stop = DecodedTaskStop(
+        task_id="t_con4",
+        stop_id="stop_con4_1",
+        reason="user cancelled",
+        cascade_to_subtasks=True,
+        sender_agent_id="lead_1",
+        sender_runtime="rt_lead",
+        sender_is_lead=True,
+        sender_is_team_services=False,
+        expires_at=NOW + timedelta(hours=1),
+    )
+    stop_verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            kind="task.stop",
+            message_id="msg_stop_con4",
+            issuer=SimpleNamespace(agent="lead_1", runtime="rt_lead", session="sess_lead"),
+            expires_at=NOW + timedelta(hours=1),
+        ),
+        certificate=SimpleNamespace(roles=("lead_host",)),
+        session=SimpleNamespace(agent="lead_1", role="lead", agent_role="lead"),
+        authority=None,
+    )
+
+    stop_task = asyncio.create_task(
+        control.handle_task_stop(
+            decoded_stop,
+            stop_verified,
+            agent=agent,
+            team_custody_repo=repo,
+            team_id="team_con4",
+        )
+    )
+    await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+
+    # Race admission's register_awaiting_task under the same shared lock!
+    claim_sent = False
+
+    async def _register_under_lock() -> str:
+        nonlocal claim_sent
+        outcome = await custody.register_awaiting_task(
+            task_id="t_con4",
+            reply_target="agent",
+            reply_id="lead_1",
+            origin="delegation",
+        )
+        if outcome == "awaiting":
+            claim_sent = True
+        return outcome
+
+    register_task = asyncio.create_task(_register_under_lock())
+    await asyncio.sleep(0.05)
+    assert not register_task.done()
+
+    release_stop.set()
+    await asyncio.wait_for(stop_task, timeout=2.0)
+    registered = await asyncio.wait_for(register_task, timeout=2.0)
+    await custody.close()
+
+    assert registered == "dropped"
+    assert claim_sent is False
+    assert "t_con4" not in custody._awaiting_meta
+
+
+# ---------------------------------------------------------------------------
+# C57(3): F11 task.request while is_winding_down raises DeferDelivery & inbox_ready False
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c57_f11_task_request_while_winding_down_defers_and_inbox_ready_false(
+    tmp_path: Path,
+) -> None:
+    """While is_winding_down is True, _admit_request raises DeferDelivery and inbox_ready is False."""
+    from custom_agents.lease_loss_wind_down import LeaseLossWindDown, is_winding_down
+    from custom_agents.protocol1_work import DecodedProtocol1TaskRequest, build_agent_protocol1_work_bridge
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    settings = _sqlite(tmp_path, "c57_f11.db")
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("worker_wd", "W", "team_f11_wd", "Researcher")
+
+    worker = SimpleNamespace(
+        id="worker_wd",
+        name="W",
+        team_id="team_f11_wd",
+        is_team_lead=False,
+        named_agent_type="Researcher",
+        task_manager=tm,
+        deferred_inbox=SimpleNamespace(messages=[]),
+        _handle_task_request=AsyncMock(),
+        _lease_loss_wind_down=LeaseLossWindDown(
+            evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="draining"),
+            deadline=NOW + timedelta(minutes=30),
+            exit_on_complete=False,
+        ),
+        _logger=logging.getLogger("test.c57.f11"),
+    )
+    assert is_winding_down(worker) is True
+
+    # Mirror attach_agent's exact inbox_ready gate.
+    from custom_agents.contract_drain_state import is_contract_draining
+
+    def inbox_ready() -> bool:
+        return not is_contract_draining(worker) and not is_winding_down(worker)
+    assert inbox_ready() is False
+
+    host_stub = SimpleNamespace(
+        team="team_f11_wd",
+        host=SimpleNamespace(identity=SimpleNamespace(), nc=SimpleNamespace(jetstream=lambda: SimpleNamespace()), js=SimpleNamespace()),
+        profile=SimpleNamespace(runtime="rt_wd"),
+        js=SimpleNamespace(),
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        worker,
+        host_stub,
+        inbox_ready=inbox_ready,
+        on_admitted=lambda: None,
+    )
+    assert await bridge._check_inbox_ready() is False
+
+    decoded_req = DecodedProtocol1TaskRequest(
+        envelope=MessageEnvelope(
+            msg_content=Task(
+                task_id="t_wd_reject",
+                parent_task_id="root_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="new work",
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
+            msg_meta=MessageMeta(),
+        ),
+        task_id="t_wd_reject",
+        root_task_id="root_1",
+        origin="delegation",
+        reply_target="agent",
+        reply_id="lead_1",
+        delivery_ref=None,
+        delivery_mode="direct",
+        conversation_id=None,
+        parallel_thread=False,
+        person_ref=None,
+        canonical_user_id="alice",
+        parent_task_id="root_1",
+        from_pool=False,
+    )
+    adm = ReplayAdmission(
+        receiver_scope="agent:team_f11_wd:worker_wd",
+        installation="inst_1",
+        runtime="rt_lead",
+        membership_epoch=1,
+        message_id="msg_wd_1",
+        kind="task.request",
+        frame_digest="d_wd_1",
+        idempotency_key="idem_wd_1",
+        admitted_at_utc=NOW,
+        keep_until_utc=NOW + timedelta(hours=1),
+    )
+
+    with pytest.raises(DeferDelivery) as exc_info:
+        await bridge._on_task_request(decoded_req, adm)
+    assert exc_info.value.reason == "agent_draining_or_winding_down"
+    assert tm.get_task_info("t_wd_reject") is None
+    worker._handle_task_request.assert_not_awaited()
+    await bridge.custody_coordinator.close()
+
+
+# ---------------------------------------------------------------------------
+# C57(4): F1 custody_token=2 across lease_loss_wind_down, subtask_watchdog_runtime, runtime_recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lease_loss_wind_down, subtask_watchdog_runtime (both sites), and runtime_recovery preserve custody_token=2."""
+    from custom_agents import subtask_watchdog_runtime
+    from custom_agents.lease_loss_wind_down import LeaseLossWindDown, _send_wind_down_error_response
+    from custom_agents.runtime_recovery import discard_runtime_state_for_team_change
+    from custom_agents.subtask_watchdog_runtime import (
+        _fail_subtask_and_reconcile_parent,
+        _recover_stalled_subtasks,
+    )
+
+    monkeypatch.setattr(subtask_watchdog_runtime, "schedule_pending_work", lambda _ag: None)
+    from custom_messages.contracts.task_v1 import TaskQuery
+    from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
+
+    # 1. lease_loss_wind_down._send_wind_down_error_response with custody_token=2
+    settings = _sqlite(tmp_path, "c57_f1.db")
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("w1", "W1", "team_f1", "Researcher")
+    task1 = Task(task_id="t_wd_f1", parent_task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement="w")
+    tm.add_task(
+        task1,
+        MessageHeader(from_agent_id="lead_1"),
+        MessageMeta(),
+        owner_person_id="alice",
+        protocol1_custody=True,
+    )
+    tm.get_task_info("t_wd_f1").custody_token = 2
+    info1 = tm.get_task_info("t_wd_f1")
+    wd_tokens: list[Optional[int]] = []
+
+    async def _cap_wd(_t: Any, _h: Any, _m: Any, _msg: str, *, custody_token: Optional[int] = None) -> None:
+        wd_tokens.append(custody_token)
+
+    wd_agent = SimpleNamespace(
+        id="w1",
+        _logger=logging.getLogger("test.c57.f1.wd"),
+        _send_task_error_response=_cap_wd,
+    )
+    wd_state = LeaseLossWindDown(
+        evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="lost"),
+        deadline=NOW + timedelta(minutes=1),
+    )
+    tm.fail_task("t_wd_f1", "deadline", NOW.isoformat())
+    assert tm.get_task_info("t_wd_f1") is None
+    await _send_wind_down_error_response(wd_agent, wd_state, info1, "deadline", custody_token=info1.custody_token)
+    assert wd_tokens == [2]
+
+    # 2. subtask_watchdog_runtime._fail_subtask_and_reconcile_parent (site 1) with custody_token=2
+    task2 = Task(task_id="t_parent_f1", task_type=MessageMetaType.REQUEST, problem_statement="parent")
+    tm.add_task(
+        task2,
+        MessageHeader(from_agent_id="gw_1"),
+        MessageMeta(),
+        owner_person_id="alice",
+        protocol1_custody=True,
+    )
+    tm.get_task_info("t_parent_f1").custody_token = 2
+    sub2 = Task(
+        task_id="t_sub_f1",
+        parent_task_id="t_parent_f1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="sub",
+    )
+    tm.add_task(
+        sub2,
+        MessageHeader(from_agent_id="w1"),
+        MessageMeta(),
+        owner_person_id="alice",
+        protocol1_custody=True,
+    )
+    sub_info2 = tm.get_task_info("t_sub_f1")
+    wdog_tokens: list[Optional[int]] = []
+
+    async def _cap_wdog(_t: Any, _h: Any, _m: Any, _msg: str, *, custody_token: Optional[int] = None) -> None:
+        wdog_tokens.append(custody_token)
+
+    wdog_agent = SimpleNamespace(
+        id="w1",
+        name="W1",
+        team_id="team_f1",
+        named_agent_type="Researcher",
+        task_manager=tm,
+        _logger=logging.getLogger("test.c57.f1.wdog"),
+        _conversation_summary_generator=None,
+        _conversation_compactor=None,
+        _conversation_artifact_offloader=None,
+        _notify_context_after_turn=AsyncMock(),
+        _send_task_error_response=_cap_wdog,
+        _finalize_conversation_turn=AsyncMock(),
+        _conversation_store=None,
+    )
+    await _fail_subtask_and_reconcile_parent(
+        wdog_agent,
+        parent_task_id="t_parent_f1",
+        subtask_info=sub_info2,
+        error_message="subtask timed out",
+        resume_parent=False,
+        from_runtime_mailbox=True,
+    )
+    assert wdog_tokens == [2]
+
+    # 3. subtask_watchdog_runtime._recover_stalled_subtasks (site 2, overdue TaskQuery) with custody_token=2
+    task3 = Task(task_id="t_stale_query_f1", task_type=MessageMetaType.REQUEST, problem_statement="stale")
+    tm.add_task(
+        task3,
+        MessageHeader(from_agent_id="gw_1"),
+        MessageMeta(),
+        owner_person_id="alice",
+        protocol1_custody=True,
+    )
+    info3 = tm.get_task_info("t_stale_query_f1")
+    info3.custody_token = 2
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+    tm.update_main_task_state("t_stale_query_f1", ProgressState.WAITING, old_ts)
+    query3 = TaskQuery(
+        task_query_id="tq_stale_f1",
+        parent_task_id="t_stale_query_f1",
+        query_type=MessageMetaType.REQUEST,
+        query="Need clarification?",
+    )
+    tm.task_state.task_to_taskquery_list["t_stale_query_f1"] = [query3]
+    tm.append_history_entry(
+        "t_stale_query_f1",
+        "Asked user",
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.NORMAL,
+        timestamp=old_ts,
+        related_task_id="tq_stale_f1",
+        details={"query_type": MessageMetaType.REQUEST.value},
+    )
+    wdog_agent.paused = False
+    wdog_agent.subtask_timeout_seconds = 60.0
+    wdog_agent.task_query_timeout_seconds = 60.0
+    wdog_agent._task_query_timeout_seconds = 60.0
+    wdog_agent.delegated_subtask_timeout_seconds = 60.0
+    wdog_agent._parse_iso_timestamp = lambda raw: (
+        datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
+    )
+    wdog_agent._active_tasks = set()
+    wdog_agent._owned_tasks = set()
+    wdog_agent._running_turns = {}
+    wdog_agent._active_turn_registry = None
+    wdog_agent._execution_lanes = SimpleNamespace(held_lanes=lambda: ())
+    wdog_agent.schedule_workers = {}
+    wdog_agent._should_exit = asyncio.Event()
+    wdog_agent._pending_work_task = None
+    wdog_agent._pending_work_needed = False
+    wdog_agent._process_pending_work_loop = AsyncMock()
+    wdog_tokens.clear()
+    await _recover_stalled_subtasks(wdog_agent)
+    assert wdog_tokens == [2]
+
+    # 4. runtime_recovery._discard_tasks_from_previous_team with custody_token=2
+    task4 = Task(task_id="t_team_chg_f1", task_type=MessageMetaType.REQUEST, problem_statement="old team")
+    tm.add_task(
+        task4,
+        MessageHeader(from_agent_id="gw_1"),
+        MessageMeta(),
+        owner_person_id="alice",
+        protocol1_custody=True,
+    )
+    tm.get_task_info("t_team_chg_f1").custody_token = 2
+    rec_tokens: list[Optional[int]] = []
+
+    async def _cap_rec(_t: Any, _h: Any, _m: Any, _msg: str, *, custody_token: Optional[int] = None) -> None:
+        rec_tokens.append(custody_token)
+
+    rec_agent = SimpleNamespace(
+        id="w1",
+        team_id="team_new",
+        task_manager=tm,
+        _logger=logging.getLogger("test.c57.f1.rec"),
+        _finalize_conversation_turn=AsyncMock(),
+        _send_task_error_response=_cap_rec,
+        _protocol1_work_bridge=None,
+    )
+    await discard_runtime_state_for_team_change(rec_agent, previous_team_id="team_old")
+    assert rec_tokens == [2]
+
+
+# ---------------------------------------------------------------------------
+# C57(5): F12 parent-pending takeover defers child task.handback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c57_f12_handle_task_handback_defers_when_parent_takeover_pending(
+    tmp_path: Path,
+) -> None:
+    """A child task.handback defers when its parent task has a pending pre-adoption takeover."""
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+
+    settings = _sqlite(tmp_path, "c57_f12_parent.db")
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        _req(
+            team_id="team_f12p",
+            task_id="sub_child_1",
+            parent_task_id="parent_root_1",
+            root_task_id="parent_root_1",
+            requester_target="agent",
+            requester_id="lead_old",
+        )
+    )
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("lead_new", "Lead", "team_f12p", "TeamArchitect")
+    lead_agent = SimpleNamespace(
+        id="lead_new",
+        name="Lead",
+        team_id="team_f12p",
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        task_manager=tm,
+        _logger=logging.getLogger("test.c57.f12p"),
+    )
+    host_stub = SimpleNamespace(
+        team="team_f12p",
+        host=SimpleNamespace(identity=SimpleNamespace(), nc=SimpleNamespace(jetstream=lambda: SimpleNamespace()), js=SimpleNamespace()),
+        profile=SimpleNamespace(runtime="rt_lead"),
+        js=SimpleNamespace(),
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        lead_agent,
+        host_stub,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    assert bridge.custody_coordinator is not None
+    # Pending takeover is on the PARENT task, NOT directly on sub_child_1!
+    bridge.custody_coordinator._pending_takeovers["parent_root_1"] = PendingCustodyTakeover(
+        task_id="parent_root_1",
+        from_holder_agent_id="lead_old",
+        seen_custody_token=1,
+        source_owner_agent_id="lead_old",
+    )
+    hb_body = {
+        "task_id": "sub_child_1",
+        "handback_id": "hb_f12_parent",
+        "launch_id": "launch_f12p",
+        "disposition": "not_started",
+        "reason": "lease_lost",
+        "actions": [],
+    }
+    verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            kind="task.handback",
+            message_id="msg_hb_f12p",
+            body=hb_body,
+            issuer=SimpleNamespace(agent="worker_1", runtime="rt_w1", session="sess_w1"),
+        ),
+        raw={"body": hb_body},
+        certificate=SimpleNamespace(roles=("worker_host",)),
+        session=SimpleNamespace(agent_id="worker_1", agent_type="Researcher", role="worker"),
+    )
+    delivery = SimpleNamespace(verified=verified, admission=SimpleNamespace())
+    with pytest.raises(DeferDelivery) as exc_info:
+        await bridge.handle_control_delivery(delivery)
+    assert exc_info.value.reason == "pending_custody_takeover"
+    await bridge.custody_coordinator.close()
+
+
+# ---------------------------------------------------------------------------
+# C57(6): Production F7 window checker, F16 restarted-lead scheduler branch,
+#         F23 runtime lock overlap, and F6 on PostgreSQL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c57_f7_sweep_with_real_production_custody_window_open_until(
+    tmp_path: Path,
+) -> None:
+    """Exercise TeamCustodyService.sweep_dead_holder_stop_requested with the real custody_window_open_until."""
+    from team_services.custody import custody_window_open_until
+
+    settings = _sqlite(tmp_path, "c57_f7_prod.db")
+    repo = TeamCustodyRepository(settings)
+
+    # Row 1: active holder with fresh host report -> window open -> must stay STATE_CLAIMED.
+    # Row 2: dead holder with expired host report -> window expired -> must close to STATE_CANCELLED.
+    for tid, holder, rt in (("t_prod_live", "w_live", "rt_live"), ("t_prod_dead", "w_dead", "rt_dead")):
+        repo.record_task_request_copy(_req(team_id="team_f7p", task_id=tid, now=NOW))
+        repo.process_claim(
+            team_id="team_f7p",
+            task_id=tid,
+            claimant_agent_id=holder,
+            claimant_runtime_id=rt,
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 60},
+            now=NOW,
+        )
+        repo.record_task_stop_copy(
+            team_id="team_f7p",
+            task_id=tid,
+            sender_agent_id="lead_1",
+            sender_is_lead=True,
+            sender_is_team_services=False,
+            now=NOW + timedelta(seconds=1),
+        )
+
+    sweep_now = NOW + timedelta(minutes=5)
+
+    class _FakeRecords:
+        async def read_report(self, kind: str, key: str, *, now: datetime) -> Any:
+            if kind == "host" and key == "rt_live":
+                return SimpleNamespace(
+                    record=SimpleNamespace(
+                        document=SimpleNamespace(issued_at=(sweep_now - timedelta(seconds=5)).isoformat())
+                    )
+                )
+            return None
+
+    observed_hosts: dict[str, datetime] = {}
+
+    def _observe(rt: str, issued: datetime) -> None:
+        prev = observed_hosts.get(rt)
+        if prev is None or issued > prev:
+            observed_hosts[rt] = issued
+
+    async def _prod_window_checker(row: Any, now: datetime) -> Optional[datetime]:
+        return await custody_window_open_until(
+            row,
+            team_id="team_f7p",
+            installation="inst_1",
+            records=_FakeRecords(),  # type: ignore[arg-type]
+            trust=None,
+            now=now,
+            latest_host_issued_at=lambda rt, claimed_at: max(
+                claimed_at, observed_hosts.get(rt or "", claimed_at)
+            ),
+            observe_host_issued_at=_observe,
+        )
+
+    svc = TeamCustodyService(
+        team_id="team_f7p",
+        repository=repo,
+        team_view=SimpleNamespace(sync_record=AsyncMock(return_value=True)),  # type: ignore[arg-type]
+        outbox_fn=lambda: None,
+        installation_fn=lambda: "inst_1",
+        clock=lambda: sweep_now,
+    )
+    svc.set_holder_window_checker(_prod_window_checker)
+    closed = await svc.sweep_dead_holder_stop_requested()
+    assert [r.task_id for r in closed] == ["t_prod_dead"]
+    assert repo.get("team_f7p", "t_prod_dead").state == STATE_CANCELLED
+    assert repo.get("team_f7p", "t_prod_live").state == STATE_CLAIMED
+
+
+def test_c57_f16_scheduler_restarted_lead_accepts_token_ge_2_when_occurrence_agent_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """team_services/scheduler.py accepts lead_handback_redispatch when custody_token >= 2 even if occurrence.agent_id still names worker_1."""
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from storage.schedule_occurrences import (
+        ScheduleOccurrenceV1,
+        ensure_occurrence_schema,
+        occurrence_index_columns,
+    )
+    from team_services.scheduler import SchedulerOperations
+
+    settings = _sqlite(tmp_path, "c57_sched_f16.db")
+    store = ScheduleStore(storage_settings=settings)
+    schedule = ScheduledMessage(
+        schedule_id="sched_restarted",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="run"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id="alice")),
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        claim_team_id="team_f16s",
+    )
+    store.add(schedule)
+    occ = ScheduleOccurrenceV1(
+        occurrence_id="occ_restarted",
+        team_id="team_f16s",
+        schedule_id="sched_restarted",
+        due_at=NOW.isoformat(),
+        task_id="t_restarted_1",
+        agent_id="worker_1",
+        named_agent_type="Researcher",
+        owner_canonical_user_id="alice",
+        execution_digest="c" * 64,
+        claim_token="ct_restarted",
+        created_at_utc=NOW,
+    )
+    state_col, due_col, admitted_col, finished_col = occurrence_index_columns(occ)
+    with store.worker_records._connect() as conn:
+        ensure_occurrence_schema(conn)
+        conn.execute(
+            "INSERT INTO schedule_occurrences ("
+            "occurrence_id, schedule_id, task_id, team_id, owner_id, agent_id, "
+            "state, due_at, admitted_at, finished_at, payload_json"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                occ.occurrence_id,
+                occ.schedule_id,
+                occ.task_id,
+                occ.team_id,
+                occ.owner_canonical_user_id or "",
+                occ.agent_id,
+                state_col,
+                due_col,
+                admitted_col,
+                finished_col,
+                occ.model_dump_json(),
+            ),
+        )
+        conn.commit()
+
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        _req(
+            team_id="team_f16s",
+            task_id="t_restarted_1",
+            root_task_id="t_restarted_1",
+            requester_target="agent",
+            requester_id="lead_1",
+            origin="schedule_run",
+            person_ref="person_alice",
+            schedule_id="sched_restarted",
+        )
+    )
+    # Attempt 1 by worker_1 -> token 1 -> handed back -> redispatched -> Attempt 2 by worker_2 -> token 2 -> handed back!
+    repo.process_claim(
+        team_id="team_f16s",
+        task_id="t_restarted_1",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id="rt_1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 60},
+        now=NOW,
+    )
+    repo.record_task_handback_copy(
+        team_id="team_f16s",
+        task_id="t_restarted_1",
+        sender_agent_id="worker_1",
+        handback_id="hb_1",
+        disposition=HANDBACK_INTERRUPTED,
+        handback_custody_token=1,
+        now=NOW + timedelta(seconds=1),
+    )
+    repo.record_task_request_copy(
+        replace(
+            _req(
+                team_id="team_f16s",
+                task_id="t_restarted_1",
+                root_task_id="t_restarted_1",
+                requester_target="agent",
+                requester_id="lead_1",
+                origin="schedule_run",
+                person_ref="person_alice",
+                schedule_id="sched_restarted",
+                now=NOW + timedelta(seconds=2),
+            ),
+            dispatch_message_id="msg_redispatch_2",
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_1",
+        )
+    )
+    claim2 = repo.process_claim(
+        team_id="team_f16s",
+        task_id="t_restarted_1",
+        claimant_agent_id="worker_2",
+        claimant_runtime_id="rt_2",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 60},
+        now=NOW + timedelta(seconds=3),
+    )
+    assert claim2.record is not None and claim2.record.custody_token == 2
+    repo.record_task_handback_copy(
+        team_id="team_f16s",
+        task_id="t_restarted_1",
+        sender_agent_id="worker_2",
+        handback_id="hb_2",
+        disposition=HANDBACK_INTERRUPTED,
+        handback_custody_token=2,
+        now=NOW + timedelta(seconds=4),
+    )
+    # Occurrence still says agent_id="worker_1", while custody says prior_holder="worker_2", custody_token=2!
+    from access_control.people import PersonStanding
+    from team_services import scheduler as sched_mod
+
+    monkeypatch.setattr(sched_mod, "is_schedule_vouched", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        sched_mod,
+        "root_task_token",
+        lambda *_a, **kw: {"signed": True, "root_task_id": kw["root_task_id"]},
+    )
+    fake_identity = SimpleNamespace(certificate=SimpleNamespace(roles=("scheduler",)))
+    fake_people = SimpleNamespace(
+        team_id="team_f16s",
+        person=lambda pid: SimpleNamespace(
+            id=pid, active=True, standing=PersonStanding.ACTIVE, roles=("member",)
+        ),
+        store=SimpleNamespace(
+            team_person=lambda _team, _pid: SimpleNamespace(person_ref="person_alice")
+        ),
+    )
+    ops = SchedulerOperations(
+        store=store,
+        people=fake_people,  # type: ignore[arg-type]
+        team_id="team_f16s",
+        identity_fn=lambda: fake_identity,  # type: ignore[arg-type]
+        verifier_fn=lambda: None,
+        heartbeat_store_fn=lambda: SimpleNamespace(),  # type: ignore[arg-type]
+        clock=lambda: NOW + timedelta(seconds=5),
+        logger=logging.getLogger("test.c57.f16s"),
+        custody_repository=repo,
+    )
+    verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            issuer=SimpleNamespace(agent="lead_2", runtime="rt_lead_2", session="sess_lead_2"),
+        ),
+        certificate=SimpleNamespace(roles=("lead_host",)),
+        session=SimpleNamespace(agent="lead_2", agent_role="lead"),
+        raw={
+            "body": {
+                "request_id": "req_sched_restarted",
+                "schedule_id": "sched_restarted",
+                "scheduled_job_id": "sched_restarted",
+                "claim_purpose": "lead_handback_redispatch",
+                "root_task_id": "t_restarted_1",
+            }
+        },
+    )
+    reply = ops.answer(verified)
+    assert reply["outcome"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_c57_f23_runtime_handback_lock_serializes_concurrent_processing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two concurrent _process_safely calls for the same handback_id serialize on _handback_lock and publish only once."""
+    from custom_agents import worker_handback_runtime as whr
+
+    settings = _sqlite(tmp_path, "c57_f23_lock.db")
+    tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
+    tm.set_owner_identity("lead_1", "Lead", "team_f23_lock", "TeamArchitect")
+    repo = WorkerHandbackRepository(settings)
+    hb = WorkerHandbackRecord(
+        handback_id="hb_lock_overlap",
+        team_id="team_f23_lock",
+        worker_agent_id="worker_1",
+        worker_named_agent_type="Researcher",
+        evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="lease lost"),
+        handed_back=HandedBackTaskV1(
+            task_id="t_lock_1",
+            disposition=HANDBACK_NOT_STARTED,
+            prior_state="accepted",
+            task=Task(task_id="t_lock_1", task_type=MessageMetaType.REQUEST, problem_statement="work"),
+            header=MessageHeader(from_agent_id="lead_1"),
+            meta=MessageMeta(),
+        ),
+    )
+    repo.record(hb)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    publish_count = 0
+
+    async def _slow_publish(_agent: Any, _hb: Any, _interruptions: int) -> int:
+        nonlocal publish_count
+        publish_count += 1
+        entered.set()
+        await release.wait()
+        return 1
+
+    monkeypatch.setattr(whr, "_publish_redispatch", _slow_publish)
+    lead = SimpleNamespace(
+        id="lead_1",
+        team_id="team_f23_lock",
+        is_team_lead=True,
+        task_manager=tm,
+        _schedule_store=None,
+        _logger=logging.getLogger("test.c57.f23"),
+    )
+
+    t1 = asyncio.create_task(whr._process_safely(lead, repo, hb))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    t2 = asyncio.create_task(whr._process_safely(lead, repo, hb))
+    await asyncio.sleep(0.05)
+    assert not t2.done()
+    release.set()
+    await asyncio.gather(t1, t2)
+    assert publish_count == 1
+    assert repo.status("hb_lock_overlap", "team_f23_lock") == HANDBACK_STATUS_REDISPATCHED
+
+
+def test_c57_f6_invalid_settled_handback_quarantine_and_retention_dual_storage(
+    dual_storage: StorageSettings,
+) -> None:
+    """F6 quarantine works identically on SQLite and PostgreSQL, and invalid_settled is included in retention (C59(5))."""
+    from storage.manager_retention import TERMINAL_HANDBACK_STATUSES
+    from storage.sql_dialect import POSTGRES
+
+    assert HANDBACK_STATUS_INVALID_SETTLED in TERMINAL_HANDBACK_STATUSES
+
+    suffix = uuid4().hex[:8]
+    team_id = f"team_f6_dual_{suffix}"
+    hb_id = f"hb_bad_dual_{suffix}"
+    repo = WorkerHandbackRepository(dual_storage)
+    dialect = POSTGRES if dual_storage.backend == "postgres" else SQLITE
+    p = dialect.bind
+    now_iso = NOW.isoformat()
+    with repo._connect() as conn:
+        conn.execute(
+            f"INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            f"disposition,status,received_at,updated_at,payload_json) VALUES ({','.join([p]*9)})",
+            (
+                hb_id,
+                team_id,
+                f"t_bad_{suffix}",
+                "worker_old",
+                HANDBACK_INTERRUPTED,
+                HANDBACK_STATUS_REDISPATCHED,
+                now_iso,
+                now_iso,
+                json.dumps({"handback_id": hb_id, "handed_back": {"task_id": f"t_bad_{suffix}"}}),
+            ),
+        )
+        conn.commit()
+    ctx = _UpgradeContext(team_id=team_id, now=NOW, delivery_refs=DeliveryRefs(team=team_id, key=b"k" * 32))
+    with repo._connect() as conn:
+        _convert_worker_task_handbacks(conn, dialect, ctx)
+        conn.commit()
+    assert repo.status(hb_id, team_id) == HANDBACK_STATUS_INVALID_SETTLED
+    assert any(i.category == "invalid_settled_handback" for i in ctx.issues)
+    assert repo.list_redispatched(team_id, updated_before=NOW + timedelta(hours=1)) == ()
+
+
+# ---------------------------------------------------------------------------
+# C58: All legacy_migration shortcuts gated on is_untransferred_legacy_migration
+# ---------------------------------------------------------------------------
+
+
+def test_c58_legacy_migration_shortcuts_disabled_after_010_takeover(tmp_path: Path) -> None:
+    """After a migrated row is taken over in 0.10 (custody_token>=2), view, archive-close, and requeue shortcuts stop."""
+    from storage.team_custody_repository import (
+        CustodyRequestRefused,
+        is_untransferred_legacy_migration,
+    )
+
+    settings = _sqlite(tmp_path, "c58.db")
+    with sqlite3.connect(str(settings.sqlite_path)) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS runtime_task_custody ("
+            "team_id TEXT NOT NULL, task_id TEXT NOT NULL, holder_agent_id TEXT NOT NULL, "
+            "holder_named_agent_type TEXT, claimed_at TEXT NOT NULL, PRIMARY KEY (team_id, task_id))"
+        )
+        conn.execute(
+            "INSERT INTO runtime_task_custody VALUES (?, ?, ?, ?, ?)",
+            ("team_c58", "t_mig_c58", "worker_09", "Researcher", NOW.isoformat()),
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS completed_tasks (team_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO completed_tasks VALUES (?, ?, ?)",
+            ("team_c58", "t_mig_c58", "completed"),
+        )
+        conn.commit()
+
+    repo = TeamCustodyRepository(settings)
+    before = repo.get("team_c58", "t_mig_c58")
+    assert before is not None
+    assert is_untransferred_legacy_migration(before) is True
+    assert before.should_delete_team_view(NOW) is True
+
+    # Take over the migrated row in 0.10 -> custody_token=2, holder_runtime_id & holder_session_id set!
+    from storage.operation_outcomes import CommandOutcome
+
+    outcome_c58 = CommandOutcome(
+        team_id="team_c58",
+        retry_key="idem_c58",
+        person_id="admin",
+        kind="custody.decide",
+        body_digest="digest_c58",
+        now=NOW + timedelta(seconds=10),
+        reply_for=lambda body: body,
+        logger=logging.getLogger("test.c58"),
+    )
+    res = repo.decide_custody_reassign(
+        team_id="team_c58",
+        task_id="t_mig_c58",
+        seen_custody_token=1,
+        target_kind="agent",
+        target_id="worker_10",
+        new_holder_runtime_id="rt_10",
+        new_holder_agent_type="Researcher",
+        new_holder_session_id="sess_10",
+        new_custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=NOW + timedelta(seconds=10),
+        command_outcome=outcome_c58,
+    )
+    after = res.record
+    assert after is not None
+    assert after.custody_token == 2
+    assert is_untransferred_legacy_migration(after) is False
+    # 1. should_delete_team_view keeps open 0.10 taken-over row visible!
+    assert after.should_delete_team_view(NOW + timedelta(seconds=11)) is False
+    # 2. close_finished_legacy_migrated_rows must NOT close the 0.10 taken-over row from archive!
+    assert repo.close_finished_legacy_migrated_rows("team_c58", now=NOW + timedelta(seconds=12)) == []
+    assert repo.get("team_c58", "t_mig_c58").state == STATE_CLAIMED
+
+    # 3. Hand back the taken-over row, then verify _authorize_requeue enforces handback_id + lead/gateway role!
+    hb = repo.record_task_handback_copy(
+        team_id="team_c58",
+        task_id="t_mig_c58",
+        sender_agent_id="worker_10",
+        handback_id="hb_c58_real",
+        disposition=HANDBACK_INTERRUPTED,
+        handback_custody_token=2,
+        now=NOW + timedelta(seconds=13),
+    )
+    assert hb.record is not None and hb.record.state == STATE_HANDED_BACK
+
+    # Wrong handback_id MUST be refused!
+    with pytest.raises(CustodyRequestRefused) as exc_hb:
+        repo.record_task_request_copy(
+            replace(
+                _req(team_id="team_c58", task_id="t_mig_c58", now=NOW + timedelta(seconds=14)),
+                dispatch_message_id="msg_bad_hb",
+                has_reassignment=True,
+                reassignment_prior_holder="worker_10",
+                reassignment_handback_id="hb_wrong",
+            )
+        )
+    assert exc_hb.value.code == "not_holder"
+
+    # Unauthorized worker_host sender (even with right handback_id) MUST be refused!
+    with pytest.raises(CustodyRequestRefused) as exc_role:
+        repo.record_task_request_copy(
+            replace(
+                _req(team_id="team_c58", task_id="t_mig_c58", now=NOW + timedelta(seconds=15)),
+                dispatch_message_id="msg_bad_role",
+                has_reassignment=True,
+                reassignment_prior_holder="worker_10",
+                reassignment_handback_id="hb_c58_real",
+                sender_roles=frozenset({"worker_host"}),
+                sender_agent_id="worker_rogue",
+                sender_session_role="worker",
+                requester_id="worker_rogue",
+            )
+        )
+    assert exc_role.value.code == "edge_not_allowed"
+
+    # Authorized lead_host + lead session with matching handback_id succeeds!
+    _, requeued, _ = repo.record_task_request_copy(
+        replace(
+            _req(team_id="team_c58", task_id="t_mig_c58", now=NOW + timedelta(seconds=16)),
+            dispatch_message_id="msg_good_lead",
+            has_reassignment=True,
+            reassignment_prior_holder="worker_10",
+            reassignment_handback_id="hb_c58_real",
+        )
+    )
+    assert requeued is not None and requeued.state == STATE_QUEUED
+
+
+# ---------------------------------------------------------------------------
+# C59(4) & C59(6): F21 lost seed race + finished/inactive refusals, and F19 warning log
+# ---------------------------------------------------------------------------
+
+
+def test_c59_f21_lost_seed_insert_race_returns_duplicate_not_not_holder(
+    dual_storage: StorageSettings,
+) -> None:
+    """When two concurrent handbacks race to seed a scheduled occurrence, the loser returns DUPLICATE (not not_holder)."""
+    suffix = uuid4().hex[:8]
+    team_id = f"team_f21_race_{suffix}"
+    task_id = f"t_sched_race_{suffix}"
+    repo = TeamCustodyRepository(dual_storage)
+    seed = ScheduleOccurrenceHandbackSeed(
+        schedule_id="sched_race",
+        origin="schedule_run",
+        target_id="Researcher",
+        person_ref="person_alice",
+        created_at=NOW,
+    )
+    first = repo.record_task_handback_copy(
+        team_id=team_id,
+        task_id=task_id,
+        sender_agent_id="worker_1",
+        handback_id="hb_race_1",
+        disposition=HANDBACK_INTERRUPTED,
+        handback_custody_token=1,
+        now=NOW,
+        schedule_occurrence_seed=seed,
+    )
+    assert first.applied is True
+    assert first.record is not None and first.record.state == STATE_HANDED_BACK
+
+    # Simulate a concurrent loser whose initial _select_one saw None and whose INSERT hit ON CONFLICT DO NOTHING!
+    orig_select = repo._select_one
+    calls = 0
+
+    def _race_select(conn: Any, t_id: str, tk_id: str, *, for_update: bool = False) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return orig_select(conn, t_id, tk_id, for_update=for_update)
+
+    repo._select_one = _race_select  # type: ignore[method-assign]
+    loser = repo.record_task_handback_copy(
+        team_id=team_id,
+        task_id=task_id,
+        sender_agent_id="worker_1",
+        handback_id="hb_race_1",
+        disposition=HANDBACK_INTERRUPTED,
+        handback_custody_token=1,
+        now=NOW + timedelta(seconds=1),
+        schedule_occurrence_seed=seed,
+    )
+    assert loser.refusal_code is None
+    assert loser.applied is False
+    assert loser.replay_status is ReplayStatus.DUPLICATE
+
+
+@pytest.mark.asyncio
+async def test_c59_f21_finished_occurrence_and_inactive_owner_seed_refusals(
+    tmp_path: Path,
+) -> None:
+    """TeamCustodyService refuses seeding a scheduled handback when the occurrence is finished or its owner is inactive."""
+    from custom_agents.schedule_store import ScheduleStore
+    from storage.schedule_occurrences import (
+        ScheduleOccurrenceV1,
+        ensure_occurrence_schema,
+        occurrence_index_columns,
+    )
+
+    settings = _sqlite(tmp_path, "c59_f21_refuse.db")
+    store = ScheduleStore(storage_settings=settings)
+    for occ in (
+        ScheduleOccurrenceV1(
+            occurrence_id="occ_fin",
+            team_id="team_f21r",
+            schedule_id="sched_fin",
+            due_at=NOW.isoformat(),
+            task_id="t_finished_occ",
+            agent_id="worker_1",
+            named_agent_type="Researcher",
+            owner_canonical_user_id="alice",
+            execution_digest="d" * 64,
+            claim_token="ct_fin",
+            created_at_utc=NOW,
+            finished_at_utc=NOW + timedelta(seconds=5),
+            outcome="completed",
+        ),
+        ScheduleOccurrenceV1(
+            occurrence_id="occ_inact",
+            team_id="team_f21r",
+            schedule_id="sched_inact",
+            due_at=NOW.isoformat(),
+            task_id="t_inactive_owner",
+            agent_id="worker_1",
+            named_agent_type="Researcher",
+            owner_canonical_user_id="bob_departed",
+            execution_digest="e" * 64,
+            claim_token="ct_inact",
+            created_at_utc=NOW,
+        ),
+    ):
+        state_col, due_col, admitted_col, finished_col = occurrence_index_columns(occ)
+        with store.worker_records._connect() as conn:
+            ensure_occurrence_schema(conn)
+            conn.execute(
+                "INSERT INTO schedule_occurrences ("
+                "occurrence_id, schedule_id, task_id, team_id, owner_id, agent_id, "
+                "state, due_at, admitted_at, finished_at, payload_json"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    occ.occurrence_id,
+                    occ.schedule_id,
+                    occ.task_id,
+                    occ.team_id,
+                    occ.owner_canonical_user_id or "",
+                    occ.agent_id,
+                    state_col,
+                    due_col,
+                    admitted_col,
+                    finished_col,
+                    occ.model_dump_json(),
+                ),
+            )
+            conn.commit()
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+
+    store.add(
+        ScheduledMessage(
+            schedule_id="sched_inact",
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="run"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id="bob_departed")),
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+            claim_team_id="team_f21r",
+        )
+    )
+
+    from access_control.people import PersonStanding
+
+    repo = TeamCustodyRepository(settings)
+    people_stub = SimpleNamespace(
+        person=lambda pid: SimpleNamespace(
+            id=pid, active=False, standing=PersonStanding.DISABLED, person_ref="p_bob"
+        )
+        if pid == "bob_departed"
+        else None,
+        person_by_id=lambda pid: SimpleNamespace(active=False, person_ref="p_bob") if pid == "bob_departed" else None,
+        person_by_ref=lambda pref: SimpleNamespace(active=False, person_ref="p_bob") if pref == "p_bob" else None,
+        store=SimpleNamespace(
+            team_person=lambda _team, pid: SimpleNamespace(
+                active=False, standing=PersonStanding.DISABLED, person_ref="p_bob"
+            )
+            if pid == "bob_departed"
+            else None
+        ),
+    )
+    svc = TeamCustodyService(
+        team_id="team_f21r",
+        repository=repo,
+        team_view=SimpleNamespace(sync_record=AsyncMock(return_value=True)),  # type: ignore[arg-type]
+        outbox_fn=lambda: None,
+        installation_fn=lambda: "inst_1",
+        schedule_store=store,
+        people=people_stub,
+        clock=lambda: NOW + timedelta(seconds=10),
+    )
+
+    assert svc._schedule_occurrence_handback_seed("t_finished_occ", "worker_1") is None
+    assert svc._schedule_occurrence_handback_seed("t_inactive_owner", "worker_1") is None
+
+
+@pytest.mark.asyncio
+async def test_c59_f19_inactive_person_custody_decide_logs_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CustodyOperations.handle emits a structured WARNING when refusing custody.decide for an inactive person."""
+    from team_services.custody_operations import CustodyOperations
+
+    settings = _sqlite(tmp_path, "c59_f19_log.db")
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        _req(
+            team_id="team_f19l",
+            task_id="t_inact_log",
+            person_ref="p_gone",
+        )
+    )
+    repo.process_claim(
+        team_id="team_f19l",
+        task_id="t_inact_log",
+        claimant_agent_id="worker_1",
+        claimant_runtime_id="rt_1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 60},
+        now=NOW,
+    )
+    svc = TeamCustodyService(
+        team_id="team_f19l",
+        repository=repo,
+        team_view=SimpleNamespace(sync_record=AsyncMock(return_value=True)),  # type: ignore[arg-type]
+        outbox_fn=lambda: SimpleNamespace(),
+        installation_fn=lambda: "inst_1",
+        clock=lambda: NOW + timedelta(minutes=10),
+    )
+    people_stub = SimpleNamespace(
+        person_by_ref=lambda pref: SimpleNamespace(active=False, id="bob", person_id="bob", person_ref=pref)
+    )
+    ops = CustodyOperations(
+        team_id="team_f19l",
+        custody_service=svc,
+        records_fn=lambda: None,
+        trust_fn=lambda: None,
+        people=people_stub,
+        clock=lambda: NOW + timedelta(minutes=10),
+    )
+    verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            issuer=SimpleNamespace(agent="lead_1", runtime="rt_lead", session="sess_lead"),
+        ),
+        certificate=SimpleNamespace(roles=("lead_host",)),
+        session=SimpleNamespace(agent="lead_1", role="lead", agent_role="lead"),
+        authority=None,
+        raw={
+            "idempotency_key": "idem_f19_log",
+            "body_digest": "digest_f19_log",
+            "body": {
+                "task_id": "t_inact_log",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "pool", "agent_type": "Researcher"}},
+            },
+        },
+    )
+    with caplog.at_level(logging.WARNING):
+        reply = await ops.handle(verified)
+    assert reply["outcome"] == "request_closed"
+    assert any(
+        "event=custody_decide_owner_inactive" in rec.getMessage()
+        and "team_id=team_f19l" in rec.getMessage()
+        and "task_id=t_inact_log" in rec.getMessage()
+        and "person_ref=p_gone" in rec.getMessage()
+        for rec in caplog.records
+    )

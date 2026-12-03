@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 
+from custom_messages.wire.kinds import KINDS as _WIRE_KINDS
 from storage.config import StorageSettings
 from storage.operation_outcomes import (
     CommandOutcome,
@@ -65,7 +66,9 @@ TEAM_EARLY_STOPS_TABLE = "team_services_early_stops"
 LEGACY_CUSTODY_TABLE = "runtime_task_custody"
 LEGACY_MIGRATION_REQUESTER = "legacy_migration"
 SCHEDULE_OCCURRENCE_REQUESTER = "schedule_occurrence"
-EARLY_STOP_TTL_SECONDS = 60 * 60
+# Match the longest task.request frame lifetime (7 days) so a delayed outbox retry never
+# outlives its early-stop tombstone (F8 / C59).
+EARLY_STOP_TTL_SECONDS = int(_WIRE_KINDS["task.request"].expiry_seconds or (7 * 24 * 60 * 60))
 
 STATE_QUEUED = "queued"
 STATE_CLAIMED = "claimed"
@@ -316,7 +319,7 @@ class TeamTaskCustodyRecord:
     def should_delete_team_view(self, now: datetime) -> bool:
         """Whether this row's ``UA1_TEAM_VIEW_<team>`` entry should be deleted at ``now``."""
 
-        if self.requester_id == LEGACY_MIGRATION_REQUESTER:
+        if is_untransferred_legacy_migration(self):
             return True
         if self.state in (STATE_EXPIRED_UNSENT, STATE_WITHDRAWN):
             return True
@@ -327,6 +330,17 @@ class TeamTaskCustodyRecord:
         if self.team_view_delete_after is None:
             return True
         return self.team_view_delete_after <= _utc(now)
+
+
+def is_untransferred_legacy_migration(row: TeamTaskCustodyRecord) -> bool:
+    """True only for pre-0.10 migrated rows that have never been taken over in 0.10 (F18 / C58)."""
+
+    return (
+        row.requester_id == LEGACY_MIGRATION_REQUESTER
+        and int(row.custody_token) == 1
+        and row.holder_runtime_id is None
+        and row.holder_session_id is None
+    )
 
 
 @dataclass(frozen=True)
@@ -745,8 +759,9 @@ def _authorize_requeue(
             "edge_not_allowed",
             "edge_adapter may not re-queue or retarget internal custody tasks",
         )
-    if existing.requester_id == LEGACY_MIGRATION_REQUESTER:
-        # Pre-upgrade legacy rows hold no authority token and may be superseded once handed back.
+    if is_untransferred_legacy_migration(existing):
+        # Pre-upgrade legacy rows not yet taken over in 0.10 hold no authority token and may be
+        # superseded once handed back (F18 / C58).
         if (
             req.has_reassignment
             and existing.prior_holder_agent_id
@@ -779,6 +794,38 @@ def _authorize_requeue(
             )
 
     if not sender_is_ts:
+        if existing.requester_id == LEGACY_MIGRATION_REQUESTER:
+            # A migrated row already taken over in 0.10 (custody_token >= 2) must satisfy the
+            # reassignment/handback checks above plus gateway or verified lead session authority (C58).
+            if req.sender_roles:
+                lead_requeue = (
+                    "lead_host" in req.sender_roles
+                    and req.sender_session_role == "lead"
+                    and (
+                        req.requester_target == "edge"
+                        or (
+                            req.requester_target == "agent"
+                            and bool(req.sender_agent_id)
+                            and req.requester_id == req.sender_agent_id
+                        )
+                    )
+                )
+                if "gateway" not in req.sender_roles and not lead_requeue:
+                    raise CustodyRequestRefused(
+                        "edge_not_allowed",
+                        "only a gateway host or verified lead_host may re-queue a taken-over legacy task",
+                    )
+            if existing.person_ref is not None and req.person_ref != existing.person_ref:
+                raise CustodyRequestRefused(
+                    "not_holder",
+                    "re-queue person does not match existing taken-over legacy task owner",
+                )
+            if existing.authority_token_json is not None and auth_json is None:
+                raise CustodyRequestRefused(
+                    "not_holder",
+                    "re-queue of a taken-over legacy task with authority requires authority continuity",
+                )
+            return auth_json
         if existing.requester_id == SCHEDULE_OCCURRENCE_REQUESTER and existing.requester_target == "edge":
             # C02: Locally-claimed scheduled worker run seeded on handback may be redispatched
             # to its worker pool by a verified lead_host with scheduler-signed root_task authority.
@@ -2191,6 +2238,35 @@ class TeamCustodyRepository:
                     return CustodyTransitionResult(
                         False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
                     )
+            if (
+                row.state == STATE_HANDED_BACK
+                and bool(sender_agent_id)
+                and row.prior_holder_agent_id == sender_agent_id
+                and (
+                    (normalized_handback_id is not None and row.last_handback_id == normalized_handback_id)
+                    or (
+                        schedule_occurrence_seed is not None
+                        and row.requester_id == SCHEDULE_OCCURRENCE_REQUESTER
+                        and row.last_handback_id == normalized_handback_id
+                    )
+                )
+                and (
+                    handback_custody_token is None
+                    or int(handback_custody_token) == row.custody_token
+                )
+            ):
+                # C59(4) / F21: A lost concurrent seed insert race (ON CONFLICT DO NOTHING) or
+                # retried handback whose prior_holder, handback_id, and custody_token already
+                # match STATE_HANDED_BACK is an idempotent duplicate, never not_holder.
+                status = (
+                    record_replay(conn, self.dialect, replay_admission)
+                    if replay_admission is not None
+                    else ReplayStatus.DUPLICATE
+                )
+                if status is ReplayStatus.NEW:
+                    status = ReplayStatus.DUPLICATE
+                conn.commit()
+                return CustodyTransitionResult(False, row, None, status)
             if row.is_terminal:
                 # C17: Accept idempotent compensating not_started handback from the recorded holder
                 # (or prior holder) when a cancelled result or withdrawal already closed the row.
@@ -3187,6 +3263,9 @@ class TeamCustodyRepository:
                     WHERE team_id = {p}
                       AND requester_id = {p}
                       AND state = {p}
+                      AND custody_token = 1
+                      AND holder_runtime_id IS NULL
+                      AND holder_session_id IS NULL
                     ORDER BY updated_at ASC, task_id ASC{self._lock_clause()}""",
                 (team_id, LEGACY_MIGRATION_REQUESTER, STATE_CLAIMED),
             ).fetchall()
@@ -3197,6 +3276,8 @@ class TeamCustodyRepository:
             has_cancellations = self._has_table(conn, self.dialect, "runtime_task_cancellations")
             for raw in rows:
                 record = _row_to_record(raw)
+                if not is_untransferred_legacy_migration(record):
+                    continue
                 terminal_state: Optional[str] = None
                 if has_archive:
                     archived = conn.execute(
@@ -3287,20 +3368,39 @@ class TeamCustodyRepository:
         team_id: str,
         *,
         limit: int = 100,
+        after_stop_requested_at: Optional[datetime] = None,
+        after_task_id: Optional[str] = None,
     ) -> list[TeamTaskCustodyRecord]:
-        """Return open ``STATE_CLAIMED`` rows with ``stop_requested_at`` set for dead-holder upkeep."""
+        """Return open ``STATE_CLAIMED`` rows with ``stop_requested_at`` set for dead-holder upkeep (paged, C56)."""
 
         p = self.dialect.bind
+        page_limit = max(1, int(limit))
         with self._connect() as conn:
-            rows = conn.execute(
-                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
-                    WHERE team_id = {p}
-                      AND state = {p}
-                      AND stop_requested_at IS NOT NULL
-                    ORDER BY stop_requested_at ASC, task_id ASC
-                    LIMIT {p}""",
-                (team_id, STATE_CLAIMED, max(1, int(limit))),
-            ).fetchall()
+            if after_stop_requested_at is not None and after_task_id is not None:
+                cursor_ts = _iso_utc(after_stop_requested_at)
+                rows = conn.execute(
+                    f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                        WHERE team_id = {p}
+                          AND state = {p}
+                          AND stop_requested_at IS NOT NULL
+                          AND (
+                              stop_requested_at > {p}
+                              OR (stop_requested_at = {p} AND task_id > {p})
+                          )
+                        ORDER BY stop_requested_at ASC, task_id ASC
+                        LIMIT {p}""",
+                    (team_id, STATE_CLAIMED, cursor_ts, cursor_ts, after_task_id, page_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                        WHERE team_id = {p}
+                          AND state = {p}
+                          AND stop_requested_at IS NOT NULL
+                        ORDER BY stop_requested_at ASC, task_id ASC
+                        LIMIT {p}""",
+                    (team_id, STATE_CLAIMED, page_limit),
+                ).fetchall()
         return [_row_to_record(row) for row in rows]
 
     def close_dead_holder_stop_requested(
@@ -3402,6 +3502,7 @@ __all__ = [
     "TeamCustodyRepository",
     "TeamTaskCustodyRecord",
     "ensure_team_custody_schema",
+    "is_untransferred_legacy_migration",
     "migrate_and_drop_legacy_runtime_custody",
     "migrate_legacy_runtime_custody",
 ]

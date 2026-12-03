@@ -928,6 +928,7 @@ class Protocol1CustodyCoordinator:
                 return "stale"
             before_ok = await self._invoke_callback(self._on_before_confirm, task_id)
             if before_ok is False:
+                self._record_last_custody_token(task_id, custody_token)
                 self._cancel_timer(task_id)
                 self._awaiting_meta.pop(task_id, None)
                 self._pending_custody.pop(task_id, None)

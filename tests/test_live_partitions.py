@@ -309,7 +309,7 @@ async def test_live_connected_four_step_handover_with_operator_mode_revocation(t
             held_work = True
             drain_reasons: list[str] = []
 
-            async def drain_agent(_agent: Any, reason: str) -> None:
+            async def drain_agent(_agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
                 nonlocal held_work
                 drain_reasons.append(reason)
                 held_work = False

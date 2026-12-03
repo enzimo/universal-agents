@@ -126,7 +126,27 @@ class LeaseLossWindDown:
     interrupting_task_ids: set[str] = field(default_factory=set)
     exit_on_complete: bool = True
     last_remaining_ids: frozenset[str] = field(default_factory=frozenset)
+    last_remaining_deferred_ids: frozenset[str] = field(default_factory=frozenset)
     task: Optional[asyncio.Task[Any]] = None
+
+
+def deferred_item_id(item: Any) -> str:
+    """Stable identifier for one entry in ``deferred_inbox.messages``."""
+
+    header = getattr(item, "msg_header", None)
+    msg_id = getattr(header, "message_id", None)
+    if isinstance(msg_id, str) and msg_id:
+        return msg_id
+    return f"obj:{id(item)}"
+
+
+def is_deferred_task_request(item: Any) -> bool:
+    """Whether a ``deferred_inbox`` entry is a new ``Task`` request that wind-down can hand back."""
+
+    if not hasattr(item, "msg_content"):
+        return True
+    content = item.msg_content
+    return isinstance(content, Task) and content.task_type == MessageMetaType.REQUEST
 
 
 @dataclass
@@ -299,6 +319,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 await _hand_back_unstarted_task(agent, state, task_info)
             await _hand_back_deferred_requests(agent, state)
             await _wait_for_resumable_tasks(agent, state)
+            await _drop_stale_deferred_non_requests(agent, state)
             if state.exit_on_complete or agent._should_exit.is_set():
                 break
             recheck = await agent.task_manager.operations_runtime.run(
@@ -309,16 +330,25 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 for group in (recheck.running, recheck.not_started, recheck.resumable)
                 for info in group
             ]
-            if not recheck_ids:
+            inbox = getattr(agent, "deferred_inbox", None)
+            recheck_deferred_req_ids = [
+                deferred_item_id(item)
+                for item in (list(inbox.messages) if inbox is not None else ())
+                if is_deferred_task_request(item)
+            ]
+            if not recheck_ids and not recheck_deferred_req_ids:
                 break
             prev_ids = [
                 info.task.task_id
                 for group in (custody.running, custody.not_started, custody.resumable)
                 for info in group
             ]
-            if recheck_ids == prev_ids:
-                # No progress on these tasks in this pass (e.g. missing custody token); stop spinning.
+            if recheck_ids == prev_ids and not (
+                frozenset(recheck_deferred_req_ids) - state.last_remaining_deferred_ids
+            ):
+                # No progress on these tasks/deferred requests in this pass; stop spinning.
                 break
+            state.last_remaining_deferred_ids = frozenset(recheck_deferred_req_ids)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -348,6 +378,11 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 for info in group
             ]
             state.last_remaining_ids = frozenset(remaining_ids)
+            inbox = getattr(agent, "deferred_inbox", None)
+            state.last_remaining_deferred_ids = frozenset(
+                deferred_item_id(item)
+                for item in (list(inbox.messages) if inbox is not None else ())
+            )
             if remaining_ids:
                 agent._logger.warning(
                     "Startup worker wind-down ended while tasks are still held locally (C50). "
@@ -565,6 +600,49 @@ async def _hand_back_deferred_requests(agent: Any, state: LeaseLossWindDown) -> 
         await inbox.remove_messages(handed_back_ids)
 
 
+async def _drop_stale_deferred_non_requests(agent: Any, state: LeaseLossWindDown) -> None:
+    """Discard non-REQUEST deferred messages (results, steering) once no local task needs them (C55)."""
+
+    inbox = getattr(agent, "deferred_inbox", None)
+    if inbox is None:
+        return
+    remove_messages = getattr(inbox, "remove_messages", None)
+    if not callable(remove_messages):
+        return
+    messages = list(inbox.messages)
+    if not messages:
+        return
+    custody = await agent.task_manager.operations_runtime.run(
+        partial(_classify_custody, agent.task_manager)
+    )
+    active_task_ids = {
+        info.task.task_id
+        for group in (custody.running, custody.not_started, custody.resumable)
+        for info in group
+    }
+    to_drop: set[str] = set()
+    for envelope in messages:
+        if is_deferred_task_request(envelope):
+            continue
+        content = getattr(envelope, "msg_content", None)
+        target_task_id = getattr(content, "task_id", None) or getattr(content, "parent_task_id", None)
+        if target_task_id and str(target_task_id) in active_task_ids:
+            continue
+        msg_id = getattr(getattr(envelope, "msg_header", None), "message_id", None)
+        if isinstance(msg_id, str) and msg_id:
+            to_drop.add(msg_id)
+    if to_drop:
+        await remove_messages(to_drop)
+        agent._logger.warning(
+            "Dropped deferred non-request message(s) during wind-down because no local task remains to receive them. "
+            "event=worker_wind_down_dropped_deferred_non_request agent_id=%s cause=%s count=%d message_ids=%s",
+            agent.id,
+            state.evidence.cause,
+            len(to_drop),
+            sorted(to_drop),
+        )
+
+
 def _early_timed_wait_wind_down_message(blocker: Mapping[str, Any]) -> str:
     """Accurate requester message when a timed wait outlasts the worker's shutdown deadline."""
 
@@ -598,20 +676,20 @@ async def _send_wind_down_error_response(
     *,
     custody_token: int | None = None,
 ) -> None:
-    token = (
+    raw_token = (
         custody_token
         if isinstance(custody_token, int) and not isinstance(custody_token, bool) and custody_token >= 1
         else getattr(task_info, "custody_token", None)
     )
+    resolved_token = (
+        raw_token
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token >= 1
+        else None
+    )
     try:
-        if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
-            await agent._send_task_error_response(
-                task_info.task, task_info.header, task_info.meta, message, custody_token=token
-            )
-        else:
-            await agent._send_task_error_response(
-                task_info.task, task_info.header, task_info.meta, message
-            )
+        await agent._send_task_error_response(
+            task_info.task, task_info.header, task_info.meta, message, custody_token=resolved_token
+        )
     except Exception:
         agent._logger.warning(
             "Could not send wind-down failure response to requester. "

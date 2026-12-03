@@ -226,25 +226,39 @@ async def holds_work(agent: Any) -> bool:
     if wind_down_task is not None and not wind_down_task.done():
         return True
 
+    from custom_agents.lease_loss_wind_down import (
+        deferred_item_id,
+        is_deferred_task_request,
+        start_lease_loss_wind_down,
+    )
+
     task_manager = agent.task_manager
     unfinished = await task_manager.operations_runtime.run(partial(_unfinished_task_ids, task_manager))
     inbox = getattr(agent, "deferred_inbox", None)
-    has_deferred = bool(inbox is not None and list(inbox.messages))
-    # CON-3 / FA-5: If a startup worker's wind-down finished while a late task was admitted,
-    # re-arm wind-down once for any newly appeared unfinished task so host drain never wedges.
+    deferred_items = list(inbox.messages) if inbox is not None else []
+    deferred_requests = [item for item in deferred_items if is_deferred_task_request(item)]
+    # Before wind-down runs, any deferred message counts as held work. Once wind-down has
+    # finished, only remaining deferred Task REQUESTs count (non-request entries such as stale
+    # results or steering cannot be handed back and must not wedge drain or trigger re-arm loops, C55).
+    has_deferred = bool(deferred_requests) if wind_down is not None else bool(deferred_items)
+    # CON-3 / FA-5: If a startup worker's wind-down finished while a late task or request was
+    # admitted, re-arm wind-down only for genuinely new IDs not already left by the previous pass.
     if (unfinished or has_deferred) and wind_down is not None and wind_down_task is not None and wind_down_task.done():
         drain_state = getattr(agent, "_contract_drain", None)
         prior_remaining: frozenset[str] = getattr(wind_down, "last_remaining_ids", frozenset())
+        prior_remaining_deferred: frozenset[str] = getattr(
+            wind_down, "last_remaining_deferred_ids", frozenset()
+        )
         has_new_unfinished = bool(frozenset(unfinished) - prior_remaining)
+        deferred_request_ids = frozenset(deferred_item_id(item) for item in deferred_requests)
+        has_new_deferred = bool(deferred_request_ids - prior_remaining_deferred)
         if (
-            (has_new_unfinished or has_deferred)
+            (has_new_unfinished or has_new_deferred)
             and drain_state is not None
             and drain_state.holds_back_unstarted
             and not wind_down.exit_on_complete
             and _can_hand_back_on_drain(agent)
         ):
-            from custom_agents.lease_loss_wind_down import start_lease_loss_wind_down
-
             start_lease_loss_wind_down(
                 agent,
                 reason=drain_state.reason,

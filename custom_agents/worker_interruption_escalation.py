@@ -28,7 +28,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.delivery_v1 import UserNotification
@@ -105,7 +105,7 @@ def _lost_leases(handbacks: tuple[WorkerHandbackRecord, ...]) -> tuple[WorkerHan
 
 async def escalate_interruptions(
     agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
-) -> None:
+) -> str:
     """Stop retrying the interrupted work and give the TeamLead an investigation."""
 
     reason = (
@@ -133,6 +133,7 @@ async def escalate_interruptions(
         streak.limit,
         handback.handed_back.task_id,
     )
+    return reason
 
 
 async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) -> None:
@@ -162,52 +163,96 @@ async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) 
         reason=reason,
         cancelled_at=now,
     )
-    # Close team_services custody cleanly via authorized task.stop (never emit a lead-signed
-    # task.result on a STATE_HANDED_BACK task where TeamLead is not the holder, FA-4).
-    from custom_agents.protocol1_control_work import (
-        can_send_team_stop,
-        deterministic_stop_id,
-        send_protocol1_task_stop,
-    )
-    from storage.worker_handback_repository import HANDBACK_STATUS_ESCALATED
-
-    if can_send_team_stop(agent):
-        await send_protocol1_task_stop(
-            agent,
-            task_id=task_id,
-            stop_id=deterministic_stop_id(
-                f"handback:{handback.handback_id}:{HANDBACK_STATUS_ESCALATED}:{task_id}"
-            ),
-            reason=reason,
-            cascade_to_subtasks=True,
-        )
+    # Custody closure on team_services is performed once by worker_handback_runtime._settle
+    # via _close_handback_custody (which sends the single authoritative task.stop, C59).
     await notify_requester_of_escalation(agent, handback, reason)
+
+
+def _resolve_escalation_notify_target(
+    agent: Any, handback: WorkerHandbackRecord
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the gateway/edge notification route and delivery_ref from custody or task metadata (C59).
+
+    Never addresses a ``UserNotification`` (``person.notify``) to an agent id.
+    """
+
+    from custom_agents.protocol1_work import (
+        _configured_gateway_response_route,
+        _is_gateway_outbound_route,
+    )
+    from storage.team_custody_repository import TeamCustodyRepository
+
+    handed_back = handback.handed_back
+    gateway_context = getattr(handed_back.meta, "gateway_context", None)
+    delivery_ref: Optional[str] = getattr(gateway_context, "delivery_ref", None)
+    has_person = bool(getattr(gateway_context, "canonical_user_id", None))
+
+    row: Any = None
+    storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+    if storage_settings is not None:
+        try:
+            row = TeamCustodyRepository(storage_settings).get(
+                str(getattr(agent, "team_id", "")), handed_back.task_id
+            )
+        except Exception:  # noqa: BLE001 - fall back to header/gateway metadata when store unavailable
+            row = None
+
+    if row is not None:
+        if row.delivery_ref and not delivery_ref:
+            delivery_ref = str(row.delivery_ref)
+        if row.person_ref:
+            has_person = True
+        if row.requester_target == "edge" and row.requester_id:
+            return f"edge:{row.requester_id}", delivery_ref
+        if not has_person:
+            return None, delivery_ref
+
+    header_route = str(getattr(handed_back.header, "response_routing_key", "") or "").strip()
+    if header_route and (
+        header_route == "gateway" or _is_gateway_outbound_route(agent, header_route)
+    ):
+        return header_route, delivery_ref
+
+    if has_person:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        default_edge = str(getattr(bridge, "default_reply_edge", "") or "").strip()
+        if default_edge:
+            return f"edge:{default_edge}", delivery_ref
+        configured = _configured_gateway_response_route(agent)
+        if configured:
+            return configured, delivery_ref
+    return None, delivery_ref
 
 
 async def notify_requester_of_escalation(
     agent: Any, handback: WorkerHandbackRecord, reason: str
 ) -> None:
-    """Tell the person/requester why the handed-back task was stopped without sending a non-holder task.result."""
+    """Tell the person why the handed-back task was stopped without sending a non-holder task.result."""
 
     handed_back = handback.handed_back
-    routing_key = (
-        getattr(handed_back.header, "response_routing_key", None)
-        or getattr(handed_back.header, "from_agent_id", None)
-    )
+    routing_key, resolved_delivery_ref = _resolve_escalation_notify_target(agent, handback)
     if not routing_key:
+        agent._logger.info(
+            "Skipped escalation UserNotification because task has no person/edge route. "
+            "event=worker_interruption_escalation_notify_skipped agent_id=%s task_id=%s handback_id=%s",
+            getattr(agent, "id", ""),
+            handed_back.task_id,
+            handback.handback_id,
+        )
         return
     gateway_context = getattr(handed_back.meta, "gateway_context", None)
     if gateway_context is not None:
-        gateway_context = gateway_context.model_copy(
-            update={
-                "scheduled_job_id": None,
-                "schedule_owner_agent_id": None,
-                "heartbeat_source_id": None,
-                "task_context": None,
-                "schedule_run": None,
-                "delivery_mode": "autonomous",
-            }
-        )
+        ctx_updates: dict[str, Any] = {
+            "scheduled_job_id": None,
+            "schedule_owner_agent_id": None,
+            "heartbeat_source_id": None,
+            "task_context": None,
+            "schedule_run": None,
+            "delivery_mode": "autonomous",
+        }
+        if resolved_delivery_ref and not getattr(gateway_context, "delivery_ref", None):
+            ctx_updates["delivery_ref"] = resolved_delivery_ref
+        gateway_context = gateway_context.model_copy(update=ctx_updates)
     correlation_id = f"interruption_escalation:{handback.handback_id}"
     envelope = MessageEnvelope(
         msg_content=UserNotification(

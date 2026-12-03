@@ -234,22 +234,19 @@ async def discard_runtime_state_for_team_change(
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.fail_task, task_info.task.task_id, error_message, now_ts
         )
+        resolved_token = (
+            captured_token
+            if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1
+            else None
+        )
         try:
-            if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1:
-                await agent._send_task_error_response(
-                    task_info.task,
-                    task_info.header,
-                    task_info.meta,
-                    error_message,
-                    custody_token=captured_token,
-                )
-            else:
-                await agent._send_task_error_response(
-                    task_info.task,
-                    task_info.header,
-                    task_info.meta,
-                    error_message,
-                )
+            await agent._send_task_error_response(
+                task_info.task,
+                task_info.header,
+                task_info.meta,
+                error_message,
+                custody_token=resolved_token,
+            )
         except Exception as exc:
             agent._logger.warning(
                 f"[{agent.id}] Failed to send team-change discard response for task "

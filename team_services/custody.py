@@ -45,13 +45,13 @@ from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableO
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import (
     CustodyRequestRefused,
-    LEGACY_MIGRATION_REQUESTER,
     NewTaskCustodyRequest,
     STATE_CLAIMED,
     STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
+    is_untransferred_legacy_migration,
 )
 from team_services.blobs import BlobService
 from team_services.sessions import AGENT_SESSION, session_key
@@ -169,13 +169,8 @@ async def custody_window_open_until(
     """
 
     now_utc = _utc_moment(now)
-    # Pre-0.10 migrated rows lack protocol 1 holder runtime/session metadata only until first 0.10 takeover.
-    if row.state != STATE_CLAIMED or (
-        row.requester_id == LEGACY_MIGRATION_REQUESTER
-        and row.holder_runtime_id is None
-        and row.holder_session_id is None
-        and int(row.custody_token) == 1
-    ):
+    # Pre-0.10 migrated rows lack protocol 1 holder runtime/session metadata only until first 0.10 takeover (F18 / C58).
+    if row.state != STATE_CLAIMED or is_untransferred_legacy_migration(row):
         return None
 
     if trust is not None and installation:
@@ -1419,101 +1414,140 @@ class TeamCustodyService:
         return closed
 
     async def sweep_dead_holder_stop_requested(
-        self, *, now: Optional[datetime] = None
+        self, *, now: Optional[datetime] = None, page_size: int = 100
     ) -> list[TeamTaskCustodyRecord]:
-        """Close ``STATE_CLAIMED`` + ``stop_requested`` rows whose holder is dead, ended, or window-expired."""
+        """Close ``STATE_CLAIMED`` + ``stop_requested`` rows whose holder is dead, ended, or window-expired (C56)."""
 
         moment = now or self._clock()
-        candidates = await asyncio.to_thread(
-            self._repository.list_claimed_stop_requested,
-            self._team_id,
-        )
-        if not candidates:
-            return []
+        batch_size = max(1, int(page_size))
         outbox = self._outbox_fn()
         installation = self._installation_fn()
         closed: list[TeamTaskCustodyRecord] = []
-        for row in candidates:
-            window_end = await self._holder_custody_window_open_until(row, now=moment)
-            if window_end is not None:
-                continue
-
-            def _build_moved(
-                old_row: TeamTaskCustodyRecord,
-                old_holder: str,
-                old_token: int,
-                moved_seq: int,
-            ) -> NewDurableOutboxEntry:
-                assert outbox is not None and installation
-                return outbox.prepare_entry(
-                    kind="custody.moved",
-                    team=self._team_id,
-                    body={
-                        "task_id": old_row.task_id,
-                        "custody_token": max(1, int(old_token)),
-                        "sequence": int(moved_seq),
-                        "reason": "cancelled",
-                    },
-                    audience={
-                        "installation": installation,
-                        "team": self._team_id,
-                        "target": "agent",
-                        "id": old_holder,
-                    },
-                    correlation={
-                        "task_id": old_row.task_id,
-                        "former_holder": old_holder,
-                        "reason": "cancelled",
-                    },
-                )
-
-            updated, moved_entry = await asyncio.to_thread(
-                self._repository.close_dead_holder_stop_requested,
-                team_id=self._team_id,
-                task_id=row.task_id,
-                expected_custody_token=int(row.custody_token),
-                expected_custody_sequence=int(row.custody_sequence),
-                now=moment,
-                build_moved_outbox=_build_moved if (outbox is not None and installation) else None,
+        after_stop_requested_at: Optional[datetime] = None
+        after_task_id: Optional[str] = None
+        prev_cursor: Optional[tuple[datetime, str]] = None
+        while True:
+            candidates = await asyncio.to_thread(
+                self._repository.list_claimed_stop_requested,
+                self._team_id,
+                limit=batch_size,
+                after_stop_requested_at=after_stop_requested_at,
+                after_task_id=after_task_id,
             )
-            if updated is None:
-                continue
-            closed.append(updated)
-            await self._publish_entry_best_effort(moved_entry)
-            if self._blobs is not None and updated.task_id == updated.root_task_id:
+            if not candidates:
+                break
+            for row in candidates:
                 try:
-                    await self._blobs.mark_request_ended_for_task(
+                    window_end = await self._holder_custody_window_open_until(row, now=moment)
+                    if window_end is not None:
+                        continue
+
+                    def _build_moved(
+                        old_row: TeamTaskCustodyRecord,
+                        old_holder: str,
+                        old_token: int,
+                        moved_seq: int,
+                    ) -> NewDurableOutboxEntry:
+                        assert outbox is not None and installation
+                        return outbox.prepare_entry(
+                            kind="custody.moved",
+                            team=self._team_id,
+                            body={
+                                "task_id": old_row.task_id,
+                                "custody_token": max(1, int(old_token)),
+                                "sequence": int(moved_seq),
+                                "reason": "cancelled",
+                            },
+                            audience={
+                                "installation": installation,
+                                "team": self._team_id,
+                                "target": "agent",
+                                "id": old_holder,
+                            },
+                            correlation={
+                                "task_id": old_row.task_id,
+                                "former_holder": old_holder,
+                                "reason": "cancelled",
+                            },
+                        )
+
+                    updated, moved_entry = await asyncio.to_thread(
+                        self._repository.close_dead_holder_stop_requested,
+                        team_id=self._team_id,
+                        task_id=row.task_id,
+                        expected_custody_token=int(row.custody_token),
+                        expected_custody_sequence=int(row.custody_sequence),
+                        now=moment,
+                        build_moved_outbox=_build_moved if (outbox is not None and installation) else None,
+                    )
+                    if updated is None:
+                        continue
+                    closed.append(updated)
+                    await self._publish_entry_best_effort(moved_entry)
+                    if self._blobs is not None and updated.task_id == updated.root_task_id:
+                        try:
+                            await self._blobs.mark_request_ended_for_task(
+                                updated.task_id,
+                                ended_at=moment,
+                                sender_is_lead=False,
+                                sender_is_team_services=True,
+                            )
+                        except Exception:
+                            self._logger.warning(
+                                "Could not end blob request for dead-holder stopped task. "
+                                "event=team_custody_dead_holder_stop_blob_failed team=%s task_id=%s",
+                                self._team_id,
+                                updated.task_id,
+                                exc_info=True,
+                            )
+                    await self._sync_view_best_effort(updated, moment)
+                    self._logger.info(
+                        "Closed stop_requested custody row whose holder is no longer active. "
+                        "event=team_custody_dead_holder_stop_closed team=%s task_id=%s prior_holder=%s",
+                        self._team_id,
                         updated.task_id,
-                        ended_at=moment,
-                        sender_is_lead=False,
-                        sender_is_team_services=True,
+                        updated.prior_holder_agent_id or "-",
                     )
                 except Exception:
                     self._logger.warning(
-                        "Could not end blob request for dead-holder stopped task. "
-                        "event=team_custody_dead_holder_stop_blob_failed team=%s task_id=%s",
+                        "Could not check or close stop_requested custody row during dead-holder sweep; continuing. "
+                        "event=team_custody_dead_holder_stop_row_failed team_id=%s task_id=%s holder_agent_id=%s",
                         self._team_id,
-                        updated.task_id,
+                        row.task_id,
+                        row.holder_agent_id or "-",
                         exc_info=True,
                     )
-            await self._sync_view_best_effort(updated, moment)
-            self._logger.info(
-                "Closed stop_requested custody row whose holder is no longer active. "
-                "event=team_custody_dead_holder_stop_closed team=%s task_id=%s prior_holder=%s",
-                self._team_id,
-                updated.task_id,
-                updated.prior_holder_agent_id or "-",
-            )
+            last = candidates[-1]
+            if len(candidates) < batch_size or last.stop_requested_at is None:
+                break
+            next_cursor = (last.stop_requested_at, last.task_id)
+            if next_cursor == prev_cursor:
+                break
+            prev_cursor = next_cursor
+            after_stop_requested_at, after_task_id = next_cursor
         return closed
 
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, and flush team view."""
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, and flush team view (C56)."""
 
         now = self._clock()
-        await self.expire_unsent_copies(now=now)
-        await self.sweep_dead_holder_stop_requested(now=now)
-        await self.close_finished_legacy_migrated_rows(now=now)
-        await self.sync_pending_team_view(now=now)
+        steps = (
+            ("expire_unsent_copies", self.expire_unsent_copies),
+            ("sweep_dead_holder_stop_requested", self.sweep_dead_holder_stop_requested),
+            ("close_finished_legacy_migrated_rows", self.close_finished_legacy_migrated_rows),
+            ("sync_pending_team_view", self.sync_pending_team_view),
+        )
+        for step_name, step_fn in steps:
+            try:
+                await step_fn(now=now)
+            except Exception:
+                self._logger.warning(
+                    "Team custody upkeep step failed; continuing remaining steps. "
+                    "event=team_custody_maintain_step_failed team_id=%s step=%s",
+                    self._team_id,
+                    step_name,
+                    exc_info=True,
+                )
 
     async def depart_person(self, person_ref: str, *, now: Optional[datetime] = None) -> int:
         """Cancel open tasks and remove ``UA1_TEAM_VIEW_<team>`` entries for a departed person."""

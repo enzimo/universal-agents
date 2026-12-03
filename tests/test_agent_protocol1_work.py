@@ -1426,7 +1426,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
 
         drain_calls: list[tuple[str, int]] = []
 
-        async def drain_agent(_agent: Any, reason: str) -> None:
+        async def drain_agent(_agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
             drain_calls.append((reason, threading.get_ident()))
 
         host = AgentProcessHost(
@@ -2789,7 +2789,7 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
     from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
     from runtime_settings.instance_layout import InstanceLayout
 
-    async def _noop_drain(_agent: Any, _reason: str) -> None:
+    async def _noop_drain(_agent: Any, _reason: str, *, cause: str = "other_message_contract") -> None:
         return None
 
     host = AgentProcessHost(

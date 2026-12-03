@@ -88,7 +88,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
-import inspect
 import hashlib
 import json
 import logging
@@ -96,7 +95,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional, Protocol
 
 import rfc8785
 from pydantic import TypeAdapter, ValidationError
@@ -106,6 +105,12 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, STATE_RECORDS
 from custom_messages.wire.models import RecordId
 from custom_messages.wire.partitions import agent_partition, agent_record_key
 from custom_agents.contract_drain import drain_agent, holds_work
+from custom_messages.contracts.worker_handback_v1 import (
+    WIND_DOWN_LEASE_LOST,
+    WIND_DOWN_OTHER_CONTRACT,
+    WIND_DOWN_PARTITION_HANDOVER,
+    WindDownCause,
+)
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
@@ -319,6 +324,18 @@ class _HostedAgent:
         return f"{team}.{self.agent.id}"
 
 
+class DrainAgentFn(Protocol):
+    """Typed contract for draining one hosted agent on its own event loop (C59)."""
+
+    def __call__(
+        self,
+        agent: Any,
+        reason: str,
+        *,
+        cause: WindDownCause = WIND_DOWN_OTHER_CONTRACT,
+    ) -> Coroutine[Any, Any, None]: ...
+
+
 @dataclass
 class AgentProcessHost:
     """This process's host and the agents it runs (module docstring)."""
@@ -337,7 +354,7 @@ class AgentProcessHost:
     refused_retry_seconds: tuple[float, float] = REFUSED_RETRY_SECONDS
     # Drains one agent on its own loop, and says whether it still holds work, when this process runs another
     # contract than its installation (module docstring); tests give stand-ins.
-    drain_agent: Callable[[Any, str], Coroutine[Any, Any, None]] = drain_agent
+    drain_agent: DrainAgentFn = drain_agent
     holds_work: Callable[[Any], Coroutine[Any, Any, bool]] = holds_work
     drain_poll_seconds: float = DRAIN_POLL_SECONDS
     _draining: Optional[asyncio.Task[None]] = None
@@ -2466,29 +2483,18 @@ class AgentProcessHost:
         if hosted.draining:
             return
         assert self.host is not None
-        from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
-
         reason = reason or (f"Its process runs another message contract ({self.host.contract_sha256}) than its "
                             f"installation ({self.host.installation_contract}).")
-        drain_cause = cause or WIND_DOWN_OTHER_CONTRACT
-        drain_fn: Any = self.drain_agent
-        inspect_target = getattr(drain_fn, "side_effect", None)
-        if not callable(inspect_target):
-            inspect_target = drain_fn
-        supports_cause = False
-        try:
-            sig = inspect.signature(inspect_target)
-            supports_cause = "cause" in sig.parameters or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-            )
-        except (TypeError, ValueError):
-            supports_cause = False
-        if supports_cause:
-            await self._on_agent_loop_result(
-                hosted, lambda: drain_fn(hosted.agent, reason, cause=drain_cause)
-            )
+        drain_cause: WindDownCause
+        if cause == WIND_DOWN_PARTITION_HANDOVER:
+            drain_cause = WIND_DOWN_PARTITION_HANDOVER
+        elif cause == WIND_DOWN_LEASE_LOST:
+            drain_cause = WIND_DOWN_LEASE_LOST
         else:
-            await self._on_agent_loop_result(hosted, lambda: drain_fn(hosted.agent, reason))
+            drain_cause = WIND_DOWN_OTHER_CONTRACT
+        await self._on_agent_loop_result(
+            hosted, lambda: self.drain_agent(hosted.agent, reason, cause=drain_cause)
+        )
         hosted.draining = True
 
     async def _still_holds(self, hosted: _HostedAgent) -> bool:

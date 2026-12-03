@@ -315,7 +315,7 @@ async def test_readers_keep_an_agent_whose_host_runs_another_contract_and_send_i
         reader = TeamAgents(gateway.host, TEAM, recheck_seconds=0.2, logger=logging.getLogger("test.team_agents"))
         reading = asyncio.create_task(reader.run(stop))
 
-        async def keeps(agent, reason):  # the agent's own drain is tests/test_contract_drain.py's
+        async def keeps(agent, reason, *, cause: str = "other_message_contract"):  # the agent's own drain is tests/test_contract_drain.py's
             return None
 
         async def holds(agent):

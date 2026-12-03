@@ -396,10 +396,11 @@ def _is_legacy_moved_gateway_delivery(
     """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, and 7b).
 
     All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
-    question/answer, and credential/signup escalation kinds (step 7a), and non-operational
-    ``ControlInstruction`` / agent-to-agent ``TaskSteering`` (step 7b) are refused on legacy
-    agent subjects. ``WorkerTaskHandbackV1`` was deleted in step 7b; Step 8 (``.operational``
-    gateway commands and ``ScheduledMessage``) and Step 9 (``AccessRequestResolvedV1``) remain.
+    question/answer, and credential/signup escalation kinds (step 7a), and all
+    ``ControlInstruction`` plus non-operational / agent-to-agent ``TaskSteering`` (step 7b) are
+    refused on legacy agent subjects. ``WorkerTaskHandbackV1`` was deleted in step 7b; Step 8
+    (``.operational`` gateway ``TaskSteering`` and ``ScheduledMessage``) and Step 9
+    (``AccessRequestResolvedV1``) remain.
     """
 
     _ = (msg_meta, msg_header, is_team_lead)

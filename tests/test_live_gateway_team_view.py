@@ -253,7 +253,7 @@ async def test_a_lead_whose_host_runs_another_contract_is_unavailable_and_shown_
         page = StatusPage(config=_config(tmp_path), model_key_status=no_keys, send_notice_once=_Notices(),
                           team_findings=view.team_findings)
 
-        async def keeps(agent, reason):
+        async def keeps(agent, reason, *, cause: str = "other_message_contract"):
             return None
 
         async def holds(agent):

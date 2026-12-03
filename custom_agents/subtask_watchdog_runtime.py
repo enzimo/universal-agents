@@ -348,21 +348,18 @@ async def _fail_subtask_and_reconcile_parent(
     await self.task_manager.operations_runtime.run(
         self.task_manager.fail_task, parent_task_id, error_message, now_ts
     )
-    if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1:
-        await self._send_task_error_response(
-            parent_task_info.task,
-            parent_task_info.header,
-            parent_task_info.meta,
-            error_message,
-            custody_token=captured_token,
-        )
-    else:
-        await self._send_task_error_response(
-            parent_task_info.task,
-            parent_task_info.header,
-            parent_task_info.meta,
-            error_message,
-        )
+    resolved_token = (
+        captured_token
+        if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1
+        else None
+    )
+    await self._send_task_error_response(
+        parent_task_info.task,
+        parent_task_info.header,
+        parent_task_info.meta,
+        error_message,
+        custody_token=resolved_token,
+    )
 
 
 async def _prepare_local_task_finalization_before_dispatch(
@@ -1256,21 +1253,18 @@ async def _recover_stalled_subtasks(self) -> None:
             task_info=task_info,
             task_status=ProgressState.FAILED.value,
         )
-        if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1:
-            await self._send_task_error_response(
-                task_info.task,
-                task_info.header,
-                task_info.meta,
-                error_message,
-                custody_token=captured_token,
-            )
-        else:
-            await self._send_task_error_response(
-                task_info.task,
-                task_info.header,
-                task_info.meta,
-                error_message,
-            )
+        resolved_token = (
+            captured_token
+            if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1
+            else None
+        )
+        await self._send_task_error_response(
+            task_info.task,
+            task_info.header,
+            task_info.meta,
+            error_message,
+            custody_token=resolved_token,
+        )
         recovered_any = True
 
     from custom_agents.delegation_wake import wake_due_check_backs
