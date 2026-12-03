@@ -126,7 +126,7 @@ def _is_valid_unexpired_root_task_token(token: Any, *, task_id: str, now: Option
     return expires_at > (now or datetime.now(timezone.utc))
 
 
-def _can_send_team_stop(agent: Any) -> bool:
+def can_send_team_stop(agent: Any) -> bool:
     """True when ``agent`` has an attached protocol 1 bridge authorized to send ``task.stop`` (lead_host)."""
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
@@ -154,7 +154,7 @@ async def _close_handback_custody(
 ) -> None:
     """Close a handed-back task's ``team_services`` custody row via ``task.stop`` on ``work.team`` (C22, C27)."""
 
-    if not _can_send_team_stop(agent):
+    if not can_send_team_stop(agent):
         agent._logger.warning(
             "Agent is not authorized to send task.stop to close handed-back task custody; "
             "leaving custody closure to the TeamLead or team_services. "
@@ -710,7 +710,7 @@ async def handle_protocol1_task_handback(
     team_id = str(agent.team_id)
     parent_id = await run_tm_op(agent.task_manager, agent.task_manager.get_parent_task_id, task_id)
     if not getattr(agent, "is_team_lead", False) and parent_id is None:
-        if not _can_send_team_stop(agent):
+        if not can_send_team_stop(agent):
             # C27: A worker that cannot send task.stop must refuse a misrouted handback rather than
             # silently recording closed_misrouted while leaving team_services custody in handed_back.
             agent._logger.warning(

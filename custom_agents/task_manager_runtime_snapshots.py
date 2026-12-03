@@ -10,7 +10,10 @@ from custom_agents.runtime_snapshot_codec import (
     SnapshotSource,
     capture_runtime_snapshot,
     capture_task,
+    extract_remaining_snapshot,
+    merge_adopted_workflow_state,
     restore_snapshot_state,
+    shallow_clone_workflow_state,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 
@@ -28,7 +31,7 @@ from storage.runtime_state_repository import RuntimeStateRepository
 from custom_agents.task_runtime_state import WorkflowRuntimeState
 
 import json
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from custom_agents.runtime_state_store import TaskRuntimeSnapshotRow
@@ -385,21 +388,223 @@ class RuntimeSnapshotCoordinator:
                 )
         return taken
 
-    def _reconcile_restored_plans(self) -> None:
+    def _reconcile_restored_plans(self, *, only_task_ids: Optional[Collection[str]] = None) -> None:
         if not self.operations.plans_enabled():
             return
+        scope = set(only_task_ids) if only_task_ids is not None else None
         for task_id, info in self.task_state.tasks.items():
+            if scope is not None and task_id not in scope:
+                continue
             parent_id = self.task_state.subtask_to_parent_map.get(task_id) or info.task.parent_task_id
             self.operations.ensure_task_plan_link(
                 info, parent_task_info=self.task_state.tasks.get(parent_id) if parent_id else None, create=False,
             )
         if self.operations.objectives_enabled():
             for task_id, plan_id in self.plan_state.task_to_plan_id.items():
+                if scope is not None and task_id not in scope:
+                    continue
                 objective_id = self.objective_state.plan_to_objective_id.get(plan_id)
                 if objective_id:
                     self.objective_state.task_to_objective_id.setdefault(task_id, objective_id)
         for task_id in list(self.task_state.tasks):
+            if scope is not None and task_id not in scope:
+                continue
             self.operations.sync_plan_from_task(task_id, create=False)
+
+    def adopt_tasks_from_owner(
+        self,
+        source_owner_agent_id: str,
+        task_ids: Sequence[str],
+        *,
+        protocol1_awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        takeover_from_agent_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Incrementally adopt only ``task_ids`` from ``source_owner_agent_id`` onto a live agent (C31).
+
+        Never calls ``state.restore`` and never replaces or mutates any existing live ``TaskInfo``,
+        ``current_in_progress_task_id``, or ``task_queue`` entries on this agent. Commits the DB
+        transfer before mutating in-memory state so a conflict or DB error leaves live state untouched.
+        """
+
+        if not self.identity.owner_agent_id:
+            self._logger.warning("Cannot adopt tasks before owner identity is configured.")
+            return None
+        requested = {str(tid).strip() for tid in task_ids if str(tid).strip()}
+        if not requested or source_owner_agent_id == self.identity.owner_agent_id:
+            return None
+        source_rows = self.runtime_state_store.load_task_runtime_by_owner(source_owner_agent_id)
+        if not source_rows:
+            return None
+        source_row = source_rows[0]
+        source_snapshot = decode_runtime_snapshot(source_row.runtime_state_json)
+        source_task_ids = {item.task_id for item in source_snapshot.tasks}
+        adopt_roots = {
+            tid
+            for tid in requested
+            if tid in source_task_ids
+            and tid not in source_snapshot.subtask_to_parent_map
+            and tid not in self.task_state.tasks
+        }
+        if not adopt_roots:
+            return None
+
+        adopt_tree: set[str] = set(adopt_roots)
+        changed = True
+        while changed:
+            changed = False
+            for child, parent in source_snapshot.subtask_to_parent_map.items():
+                if parent in adopt_tree and child not in adopt_tree and child not in self.task_state.tasks:
+                    adopt_tree.add(child)
+                    changed = True
+
+        source = SnapshotSource(source_row.owner_agent_id, source_row.updated_at, source_snapshot)
+        cancelled = {
+            item.task_id
+            for item in source_snapshot.tasks
+            if item.task_id in adopt_tree and self.operations.is_execution_cancelled(item.task_id)
+        }
+        taken_elsewhere = self._taken_by_other_agents([source], {source_row.owner_agent_id})
+        excluded: dict[str, str] = {
+            tid: reason for tid, reason in taken_elsewhere.items() if tid in adopt_tree
+        }
+        for tid in source_task_ids - adopt_tree:
+            excluded[tid] = "not_in_adoption_batch"
+
+        left_out: list[LeftOutDelegation] = []
+        plans_enabled = self.operations.plans_enabled()
+        objectives_enabled = self.operations.objectives_enabled()
+        adopted_workflow = restore_snapshot_state(
+            [source],
+            cancelled=cancelled,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+            logger=self._logger,
+            taken_elsewhere=excluded,
+            left_out_delegations=left_out,
+        )
+        if not adopted_workflow.task_state.tasks:
+            return None
+
+        if protocol1_awaiting_custody:
+            for tid, info in adopted_workflow.task_state.tasks.items():
+                if tid in adopted_workflow.task_state.subtask_to_parent_map:
+                    continue
+                if info.state.value in {"completed", "failed", "cancelled", "abandoned"}:
+                    continue
+                info.protocol1_custody = True
+                info.awaiting_custody = True
+                info.awaiting_custody_since = awaiting_custody_since
+                if custody_token is not None and custody_token >= 1:
+                    info.custody_token = int(custody_token)
+                info.takeover_from_agent_id = takeover_from_agent_id
+
+        adopted_ids = sorted(adopted_workflow.task_state.tasks)
+        adopted_executed_ids = sorted(
+            tid for tid in adopted_ids if tid not in adopted_workflow.task_state.subtask_to_parent_map
+        )
+        # Build merged snapshot JSON on a shallow clone first so live self.state stays untouched if DB commit fails.
+        preview_state = shallow_clone_workflow_state(self.state)
+        merge_adopted_workflow_state(
+            preview_state,
+            adopted_workflow,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+        )
+        merged_json = json.dumps(
+            capture_runtime_snapshot(
+                preview_state,
+                plans_enabled=plans_enabled,
+                objectives_enabled=objectives_enabled,
+            ).model_dump(mode="json")
+        )
+        remaining_snap = extract_remaining_snapshot(
+            source_snapshot,
+            removed_task_ids=set(adopted_ids),
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+        )
+        remaining_row = (
+            TaskRuntimeSnapshotRow(
+                owner_agent_id=source_row.owner_agent_id,
+                owner_agent_name=source_row.owner_agent_name,
+                team_id=source_row.team_id,
+                owner_named_agent_type=source_row.owner_named_agent_type,
+                runtime_state_json=json.dumps(remaining_snap.model_dump(mode="json")),
+                updated_at=None,
+            )
+            if remaining_snap is not None
+            else None
+        )
+        replacement_row = TaskRuntimeSnapshotRow(
+            owner_agent_id=self.identity.owner_agent_id,
+            owner_agent_name=self.identity.owner_agent_name,
+            team_id=self.identity.team_id,
+            owner_named_agent_type=self.identity.owner_named_agent_type,
+            runtime_state_json=merged_json,
+            updated_at=None,
+        )
+        try:
+            self.runtime_state_store.commit_incremental_task_adoption(
+                source=source_row,
+                remaining_source=remaining_row,
+                replacement=replacement_row,
+                adopted_task_ids=adopted_ids,
+                expect_replacement_existing=self._holds_custody,
+            )
+        except RuntimeCustodyLost as lost:
+            if lost.store is CustodyStore.TASK_RUNTIME:
+                self._release_lost_custody(lost)
+            raise
+
+        merge_adopted_workflow_state(
+            self.state,
+            adopted_workflow,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+        )
+        self._holds_custody = True
+        self._saved_task_ids = frozenset(self.task_state.tasks)
+        self._reconcile_restored_plans(only_task_ids=adopted_ids)
+        if plans_enabled:
+            self._persist_runtime_state()
+        top_level_ids = sorted(
+            tid
+            for tid in adopted_ids
+            if self.task_state.tasks[tid].task.parent_task_id is None
+        )
+        for tid in top_level_ids:
+            self.operations.emit_activity(
+                activity_type=TaskActivityType.WORKER_RECLAIMED,
+                stage=TaskActivityStage.RUNNING,
+                task_id=tid,
+                summary="Recovered work from stale worker runtime state.",
+                detail="This worker incrementally adopted approved task state from another worker id.",
+                details={
+                    "source_owner_agent_ids": [source_owner_agent_id],
+                    "adopted_task_ids": adopted_ids,
+                },
+            )
+        self._logger.info(
+            "Incrementally adopted %d task(s) from %s into %s. event=runtime_tasks_incrementally_adopted "
+            "source_owner_agent_id=%s owner_agent_id=%s adopted_task_ids=%s remaining_source=%s",
+            len(adopted_ids),
+            source_owner_agent_id,
+            self.identity.owner_agent_id,
+            source_owner_agent_id,
+            self.identity.owner_agent_id,
+            adopted_ids,
+            remaining_row is not None,
+        )
+        return {
+            "source_owner_agent_id": source_owner_agent_id,
+            "adopted_task_ids": adopted_executed_ids,
+            "all_adopted_task_ids": adopted_ids,
+            "top_level_task_ids": top_level_ids,
+            "left_out_delegations": left_out,
+            "remaining_source_present": remaining_row is not None,
+        }
 
     def restore_runtime_state(self) -> Optional[Dict[str, Any]]:
         if not self.identity.owner_agent_id:

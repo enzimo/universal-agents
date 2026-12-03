@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence
 
 from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
@@ -18,15 +17,11 @@ from custom_agents.task_records import TaskInfo
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType, TaskQueryDecision
-from custom_messages.wire.frame import FrameRefused
-from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
-from custom_messages.wire.values import parse_timestamp
 from storage.runtime_custody import CustodyStore, RuntimeRecoveryConflict
 from storage.team_custody_repository import (
-    LEGACY_MIGRATION_REQUESTER,
     STATE_CLAIMED,
     STATE_HANDED_BACK,
-    TeamTaskCustodyRecord,
+    STATE_QUEUED,
 )
 
 _TERMINAL_PROGRESS_STATES = frozenset(
@@ -37,7 +32,6 @@ _TERMINAL_PROGRESS_STATES = frozenset(
         ProgressState.ABANDONED,
     }
 )
-_CONNECTED_CUSTODY_WINDOW_SECONDS = 300
 
 
 def should_fail_stale_executing_recovery(
@@ -251,9 +245,9 @@ async def discard_runtime_state_for_team_change(
                 f"{task_info.task.task_id}: {exc}"
             )
         if getattr(task_info, "protocol1_custody", False):
-            from custom_agents.worker_handback_runtime import _can_send_team_stop
+            from custom_agents.worker_handback_runtime import can_send_team_stop
 
-            if _can_send_team_stop(agent):
+            if can_send_team_stop(agent):
                 from custom_agents.protocol1_control_work import (
                     deterministic_stop_id,
                     send_protocol1_task_stop,
@@ -279,6 +273,16 @@ async def discard_runtime_state_for_team_change(
                         task_info.task.task_id,
                         exc,
                     )
+            else:
+                agent._logger.warning(
+                    "Agent is not authorized to send task.stop while discarding a task after team change; "
+                    "leaving custody closure to the TeamLead or team_services. "
+                    "event=team_change_custody_stop_not_authorized agent_id=%s task_id=%s previous_team_id=%s current_team_id=%s",
+                    agent.id,
+                    task_info.task.task_id,
+                    previous_team_id or "-",
+                    agent.team_id or "-",
+                )
 
 
 def _has_delayed_retry_decision(manager: Any, task_id: str) -> bool:
@@ -433,261 +437,298 @@ def _recovery_now(agent: Any) -> datetime:
     return now.astimezone(timezone.utc)
 
 
-def _protocol1_state_handles(agent: Any) -> tuple[Optional[str], Any, Any]:
-    """Return ``(installation, records, trust)`` from the agent's protocol 1 host when available."""
+def _owner_snapshot_has_task(agent: Any, owner_id: str, task_id: str, by_owner: Mapping[str, Any]) -> bool:
+    """Return True when ``owner_id`` already holds ``task_id`` in ``active_task_runtime``."""
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    host = getattr(agent, "_protocol1_host", None)
-    msg_host = getattr(host, "host", None)
-    records = getattr(msg_host, "records", None) or getattr(host, "records", None)
-    trust = getattr(msg_host, "trust", None) or getattr(host, "trust", None)
-    installation: Optional[str] = None
-    identity_provider = getattr(bridge, "identity_provider", None)
-    if callable(identity_provider):
-        with contextlib.suppress(Exception):
-            ident = identity_provider()
-            installation = getattr(ident, "installation", None)
-    if not installation and msg_host is not None:
-        installation = getattr(getattr(msg_host, "identity", None), "installation", None)
-    return installation, records, trust
-
-
-async def _custody_window_open_until(
-    agent: Any,
-    row: TeamTaskCustodyRecord,
-    *,
-    now: datetime,
-) -> Optional[datetime]:
-    """Return when ``row``'s current holder custody window closes, or ``None`` if already closed (C03/C26).
-
-    Mirrors ``team_services.custody_operations.CustodyOperations._check_custody_window_open``
-    so startup recovery never overwrites or deletes a live holder's ``active_task_runtime`` row
-    while ``team_services`` would still refuse ``custody.decide`` with ``custody_window_open``.
-    """
-
-    if row.state != STATE_CLAIMED or row.requester_id == LEGACY_MIGRATION_REQUESTER:
-        return None
-
-    installation, records, trust = _protocol1_state_handles(agent)
-    if trust is not None and installation:
-        # 1. Retired/revoked host -> window immediately closed.
-        runtime = row.holder_runtime_id
-        if runtime:
-            if records is not None:
-                with contextlib.suppress(FrameRefused, Exception):
-                    await records.take_trust_record("revocations", f"revocations.{installation}", now=now)
-            with trust.lock:
-                certs = trust.store.certificates_of_runtime(installation, runtime)
-                if certs and trust.store.revoked(certs[-1]):
-                    return None
-        # 2. Ended holder session -> window immediately closed.
-        sess_id = row.holder_session_id
-        if sess_id:
-            if records is not None:
-                from team_services.sessions import AGENT_SESSION, session_key
-
-                with contextlib.suppress(FrameRefused, Exception):
-                    await records.take_trust_record(
-                        AGENT_SESSION,
-                        session_key(installation, str(row.team_id), sess_id),
-                        now=now,
-                    )
-            with trust.lock:
-                sess = trust.store.agent_session(installation, str(row.team_id), sess_id)
-            if sess is not None and sess.ends_at <= now:
-                return None
-
-    window = row.custody_window or {
-        "renewed_by": "host_record",
-        "seconds": _CONNECTED_CUSTODY_WINDOW_SECONDS,
-    }
-    if window.get("renewed_by") == "reconnection":
-        try:
-            ends_at = parse_timestamp(str(window["ends_at"]))
-        except (KeyError, ValueError):
-            return None
-        window_end = ends_at + timedelta(seconds=CLOCK_SKEW_SECONDS)
-        return window_end if now < window_end else None
-
-    seconds = int(window.get("seconds") or _CONNECTED_CUSTODY_WINDOW_SECONDS)
-    latest_issued = row.claimed_at or row.updated_at
-    if latest_issued.tzinfo is None:
-        latest_issued = latest_issued.replace(tzinfo=timezone.utc)
-    holder_runtime = row.holder_runtime_id
-    if holder_runtime and records is not None:
-        try:
-            stored_host = await records.read_report("host", holder_runtime, now=now)
-        except FrameRefused as refused:
-            if refused.code == "revoked":
-                return None
-            stored_host = None
-        except Exception:  # noqa: BLE001 - best-effort host record read; keep floor from claimed_at
-            stored_host = None
-        if stored_host is not None:
-            with contextlib.suppress(ValueError):
-                host_issued = parse_timestamp(stored_host.record.document.issued_at)
-                if host_issued > latest_issued:
-                    latest_issued = host_issued
-
-    window_end = latest_issued + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
-    return window_end if now < window_end else None
+    row = by_owner.get(owner_id)
+    if row is None:
+        rows = agent.task_manager.runtime_state_store.load_task_runtime_by_owner(owner_id)
+        row = rows[0] if rows else None
+    if row is None:
+        return False
+    try:
+        snap = decode_runtime_snapshot(row.runtime_state_json)
+    except Exception:  # noqa: BLE001
+        return False
+    return any(
+        item.task_id == task_id and item.task_id not in snap.subtask_to_parent_map
+        for item in snap.tasks
+    )
 
 
-async def _partition_owners_by_custody_window(
+async def _queue_protocol1_pre_adoption_takeovers(
     agent: Any,
     candidates: Sequence[Any],
     owner_ids: Sequence[str],
-    *,
-    now: datetime,
-) -> tuple[list[str], dict[str, datetime]]:
-    """C03 gate: split gone-owner candidates into immediately eligible vs custody-window-open deferred owners."""
+) -> list[str]:
+    """Keep gone-holder snapshots untouched until ``team_services`` ``custody.decide`` approves takeover (C03, C30).
+
+    Returns only the ``owner_ids`` that have no task requiring ``custody.decide`` approval (for
+    example locally-started scheduled runs, tasks already claimed by ``agent.id``, or non-protocol-1
+    snapshots). For every task still ``claimed`` by a gone holder in ``team_services_task_custody``,
+    registers a pre-adoption ``PendingCustodyTakeover`` on ``Protocol1CustodyCoordinator`` so
+    ``team_services`` (the single source of truth for custody windows and session/host liveness)
+    decides before any ``active_task_runtime`` row is touched.
+    """
 
     if not owner_ids:
-        return [], {}
+        return []
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
     team_id = str(getattr(agent, "team_id", "") or "")
-    if not team_id:
-        return list(owner_ids), {}
+    if bridge is None or not team_id:
+        return list(owner_ids)
     from custom_agents.protocol1_control_work import get_team_custody_repository
 
     custody_repo = get_team_custody_repository(agent)
     if custody_repo is None:
-        return list(owner_ids), {}
+        return list(owner_ids)
 
+    coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
     by_owner = {row.owner_agent_id: row for row in candidates}
-    eligible: list[str] = []
-    deferred: dict[str, datetime] = {}
+    own_id = str(getattr(agent, "id", "") or "")
+    immediate_owner_ids: list[str] = []
 
     for owner_id in owner_ids:
         snap_row = by_owner.get(owner_id)
         if snap_row is None:
-            eligible.append(owner_id)
+            immediate_owner_ids.append(owner_id)
             continue
         try:
             snap = decode_runtime_snapshot(snap_row.runtime_state_json)
         except Exception:  # noqa: BLE001 - let normal recovery handle unreadable snapshots
-            eligible.append(owner_id)
+            immediate_owner_ids.append(owner_id)
             continue
+
         executed_ids = [
             item.task_id
             for item in snap.tasks
             if item.task_id not in snap.subtask_to_parent_map
             and item.state not in _TERMINAL_PROGRESS_STATES
         ]
-        open_until: Optional[datetime] = None
-        open_task_ids: list[str] = []
+        pending_for_owner: list[tuple[str, str, int]] = []
+        live_holder_conflict = False
         for task_id in executed_ids:
             custody_row = await asyncio.to_thread(custody_repo.get, team_id, task_id)
+            if custody_row is None:
+                continue
             if (
-                custody_row is None
-                or custody_row.state != STATE_CLAIMED
-                or custody_row.holder_agent_id != owner_id
+                custody_row.is_terminal
+                or custody_row.stop_requested
+                or custody_row.state in {STATE_HANDED_BACK, STATE_QUEUED}
             ):
                 continue
-            window_end = await _custody_window_open_until(agent, custody_row, now=now)
-            if window_end is not None:
-                open_task_ids.append(task_id)
-                if open_until is None or window_end > open_until:
-                    open_until = window_end
-        if open_until is not None:
-            deferred[owner_id] = open_until
-            agent._logger.warning(
-                "Deferred startup takeover of saved work because the holder's protocol 1 custody window is "
-                "still open; leaving holder's active_task_runtime intact (C03 gate). "
-                "event=takeover_deferred_custody_window_open agent_id=%s owner_agent_id=%s "
-                "task_ids=%s window_ends_at=%s",
-                agent.id,
-                owner_id,
-                open_task_ids,
-                open_until.isoformat(),
+            if custody_row.state != STATE_CLAIMED or not custody_row.holder_agent_id:
+                continue
+            holder = str(custody_row.holder_agent_id)
+            if holder == own_id:
+                continue
+            if holder == owner_id:
+                pending_for_owner.append((task_id, holder, max(1, int(custody_row.custody_token or 1))))
+                continue
+            # Custody names another holder H != owner_id. If H already has the task in its own
+            # snapshot, it is taken_elsewhere. Otherwise H may have crashed between custody.decide(ok)
+            # and committing the snapshot move; check whether H is also gone before touching anything.
+            if _owner_snapshot_has_task(agent, holder, task_id, by_owner):
+                continue
+            gone_holders = await gone_owner_ids(
+                agent, [holder], purpose=LivenessPurpose.STARTUP_TAKEOVER
             )
-        else:
-            eligible.append(owner_id)
+            if holder in gone_holders:
+                pending_for_owner.append((task_id, holder, max(1, int(custody_row.custody_token or 1))))
+            else:
+                live_holder_conflict = True
 
-    return eligible, deferred
+        if pending_for_owner or live_holder_conflict:
+            for task_id, holder, seen_token in pending_for_owner:
+                if coordinator is not None:
+                    coordinator.register_pending_takeover(
+                        task_id,
+                        from_holder_agent_id=holder,
+                        seen_custody_token=seen_token,
+                        source_owner_agent_id=owner_id,
+                    )
+                    agent._logger.info(
+                        "Queued pre-adoption gone-holder takeover behind team_services custody.decide; "
+                        "leaving former owner's active_task_runtime intact until approved (C03, C30). "
+                        "event=protocol1_takeover_queued agent_id=%s task_id=%s source_owner=%s "
+                        "from_holder=%s seen_custody_token=%d",
+                        agent.id,
+                        task_id,
+                        owner_id,
+                        holder,
+                        seen_token,
+                    )
+                else:
+                    agent._logger.warning(
+                        "Cannot schedule protocol 1 gone-holder takeover because no custody coordinator is attached; "
+                        "leaving former owner's active_task_runtime intact. "
+                        "event=protocol1_takeover_no_coordinator agent_id=%s task_id=%s source_owner=%s from_holder=%s",
+                        agent.id,
+                        task_id,
+                        owner_id,
+                        holder,
+                    )
+            continue
+
+        immediate_owner_ids.append(owner_id)
+
+    return immediate_owner_ids
 
 
-def _schedule_deferred_owner_takeovers(
+async def _adopt_remaining_untracked_owner_tasks(
     agent: Any,
-    deferred: Mapping[str, datetime],
     *,
-    now: datetime,
+    source_owner_agent_id: str,
 ) -> None:
-    """Schedule deferred C03 re-checks so a truly dead holder is adopted once its custody window closes."""
+    """After an approved takeover removes a protocol 1 task, adopt any remaining non-custody-gated tasks if safe."""
 
-    if not deferred:
+    team_id = str(getattr(agent, "team_id", "") or "")
+    if not team_id:
         return
+    rows = agent.task_manager.runtime_state_store.load_task_runtime_by_owner(source_owner_agent_id)
+    if not rows:
+        return
+    try:
+        snap = decode_runtime_snapshot(rows[0].runtime_state_json)
+    except Exception:  # noqa: BLE001
+        return
+    executed_ids = [
+        item.task_id
+        for item in snap.tasks
+        if item.task_id not in snap.subtask_to_parent_map
+        and item.state not in _TERMINAL_PROGRESS_STATES
+    ]
+    if not executed_ids:
+        return
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    custody_repo = get_team_custody_repository(agent)
+    if custody_repo is None:
+        return
+    own_id = str(getattr(agent, "id", "") or "")
+    adoptable_ids: list[str] = []
+    for tid in executed_ids:
+        row = await asyncio.to_thread(custody_repo.get, team_id, tid)
+        if row is not None and row.state == STATE_CLAIMED and row.holder_agent_id and row.holder_agent_id != own_id:
+            # Another protocol 1 task on source_owner_agent_id still awaits custody.decide; leave source row alone.
+            return
+        if row is None:
+            adoptable_ids.append(tid)
+    if not adoptable_ids:
+        return
+    try:
+        adopted = await agent.task_manager.operations_runtime.run(
+            partial(
+                agent.task_manager.adopt_tasks_from_owner,
+                source_owner_agent_id,
+                adoptable_ids,
+                protocol1_awaiting_custody=False,
+            )
+        )
+    except RuntimeRecoveryConflict:
+        return
+    if not adopted:
+        return
+    await stop_left_out_delegations(agent, adopted.get("left_out_delegations") or [])
+    await _transition_recovered_tasks(agent, task_ids=adopted.get("adopted_task_ids") or ())
+
+
+async def adopt_approved_protocol1_task(
+    agent: Any,
+    *,
+    source_owner_agent_id: str,
+    task_id: str,
+    from_holder_agent_id: str,
+    custody_token: int,
+    already_ours: bool = False,
+    send_recovered_claim: Optional[Any] = None,
+) -> str:
+    """Incrementally adopt one ``team_services``-approved task onto a live agent (C30, C31).
+
+    Holds ``coordinator._task_lock(task_id)`` across snapshot adoption, per-task restart
+    transitions (including ``fail_stale_on_custody_confirmed``), and awaiting-task registration
+    so an arriving ``custody.confirmed(reassigned)`` frame cannot interleave before transitions
+    finish. Returns ``"adopted"`` or ``"gone"``.
+    """
+
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
         agent, "_protocol1_custody_coordinator", None
     )
-    if coordinator is None or not hasattr(coordinator, "schedule_deferred_owner_takeover"):
-        return
+    now_ts = _recovery_now(agent).isoformat()
+    remaining_present = False
 
-    async def _retry_owner(owner_id: str) -> Optional[float]:
-        from custom_agents.contract_drain_state import is_contract_draining
-
-        if is_contract_draining(agent) or not agent.team_id or not agent.named_agent_type:
-            return None
-        candidates = [
-            row
-            for row in agent.task_manager.runtime_state_store.peek_task_runtime_by_role(
-                agent.team_id, agent.named_agent_type
+    async def _do_adopt_locked() -> str:
+        nonlocal remaining_present
+        existing = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task_id
+        )
+        adopted: Optional[Dict[str, Any]] = None
+        if existing is None:
+            for attempt in range(3):
+                try:
+                    adopted = await agent.task_manager.operations_runtime.run(
+                        partial(
+                            agent.task_manager.adopt_tasks_from_owner,
+                            source_owner_agent_id,
+                            [task_id],
+                            protocol1_awaiting_custody=True,
+                            awaiting_custody_since=now_ts,
+                            custody_token=custody_token,
+                            takeover_from_agent_id=from_holder_agent_id,
+                        )
+                    )
+                    break
+                except RuntimeRecoveryConflict:
+                    if attempt == 2:
+                        raise
+            if not adopted or task_id not in (adopted.get("adopted_task_ids") or ()):
+                current_info = await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.get_task_info, task_id
+                )
+                if current_info is None:
+                    return "gone"
+            else:
+                remaining_present = bool(adopted.get("remaining_source_present", False))
+                _record_recovered_previous_agent_ids(agent, [source_owner_agent_id])
+                await stop_left_out_delegations(agent, adopted.get("left_out_delegations") or [])
+                await _transition_recovered_tasks(agent, task_ids=adopted.get("adopted_task_ids") or (task_id,))
+        if coordinator is not None:
+            await coordinator.register_adopted_awaiting_task_locked(
+                task_id,
+                send_recovered_claim=send_recovered_claim,
+                already_ours=already_ours,
             )
-            if row.owner_agent_id == owner_id
-        ]
-        if not candidates:
-            return None
-        still_gone = await gone_owner_ids(
-            agent, [owner_id], purpose=LivenessPurpose.STARTUP_TAKEOVER
-        )
-        if owner_id not in still_gone:
-            return None
-        check_now = _recovery_now(agent)
-        eligible, still_deferred = await _partition_owners_by_custody_window(
-            agent, candidates, [owner_id], now=check_now
-        )
-        if owner_id in still_deferred:
-            next_end = still_deferred[owner_id]
-            return max(0.05, (next_end - check_now).total_seconds() + 0.1)
-        if not eligible:
-            return None
-        try:
-            restored: Optional[Dict[str, Any]] = await agent.task_manager.operations_runtime.run(
-                agent.task_manager.restore_runtime_state_for_owner_ids, eligible
-            )
-        except RuntimeRecoveryConflict:
-            return None
-        if not restored:
-            return None
-        _record_recovered_previous_agent_ids(agent, eligible)
-        await stop_left_out_delegations(agent, restored.get("left_out_delegations") or [])
-        await prepare_protocol1_takeover_tasks(agent, restored.get("taken_over_from_owner") or {})
-        await _transition_recovered_tasks(agent)
-        if bridge is not None and callable(getattr(bridge, "rearm_awaiting_tasks_if_ready", None)):
-            await bridge.rearm_awaiting_tasks_if_ready()
-        return None
+        return "adopted"
 
-    for owner_id, window_ends_at in sorted(deferred.items()):
-        delay = max(0.05, (window_ends_at - now).total_seconds() + 0.1)
-        coordinator.schedule_deferred_owner_takeover(
-            owner_id,
-            delay_seconds=delay,
-            retry_callback=_retry_owner,
+    if coordinator is not None:
+        async with coordinator._task_lock(task_id):
+            result = await _do_adopt_locked()
+    else:
+        result = await _do_adopt_locked()
+
+    if result == "adopted" and remaining_present:
+        await _adopt_remaining_untracked_owner_tasks(
+            agent, source_owner_agent_id=source_owner_agent_id
         )
+    return result
 
 
 async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> Optional[Dict[str, Any]]:
-    """Adopt the saved tasks of gone agents of this type (``agent_liveness`` + C03 custody-window gate).
+    """Adopt the saved tasks of gone agents of this type (``agent_liveness`` + ``team_services`` custody gate).
 
     Two agents of one type can start together, for example two startup agents
     or a startup agent and a pool worker, and decide the same owner is gone.
     The custody transfer lets only one of them commit; the other gets
     ``RuntimeRecoveryConflict``, and ``_restore_with_one_retry`` reads again:
     the work has its new holder, so the second read adopts only what is left.
-    Before committing any snapshot transfer, the C03 gate checks whether a
-    candidate owner's ``team_services`` custody window is still open and leaves
-    that owner's ``active_task_runtime`` row untouched until the window closes,
-    so a live holder wrongly judged gone never gets ``RuntimeCustodyLost``.
+    For protocol 1 tasks tracked as ``claimed`` in ``team_services_task_custody``,
+    ``_queue_protocol1_pre_adoption_takeovers`` leaves the former owner's
+    ``active_task_runtime`` row untouched until ``team_services`` approves
+    ``custody.decide``, so a live holder whose custody window is open never
+    suffers ``RuntimeCustodyLost`` and same-runtime restarts transfer at once (C03, C30).
     """
     from custom_agents.contract_drain_state import is_contract_draining
 
@@ -701,17 +742,14 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
     )
     if is_contract_draining(agent):
         return None
-    now = _recovery_now(agent)
-    eligible_owner_ids, deferred_owners = await _partition_owners_by_custody_window(
-        agent, candidates, owner_ids, now=now
+    immediate_owner_ids = await _queue_protocol1_pre_adoption_takeovers(
+        agent, candidates, owner_ids
     )
-    if deferred_owners:
-        _schedule_deferred_owner_takeovers(agent, deferred_owners, now=now)
-    if not eligible_owner_ids:
+    if not immediate_owner_ids:
         return None
     try:
         restored: Optional[Dict[str, Any]] = await agent.task_manager.operations_runtime.run(
-            agent.task_manager.restore_runtime_state_for_owner_ids, eligible_owner_ids
+            agent.task_manager.restore_runtime_state_for_owner_ids, immediate_owner_ids
         )
     except RuntimeRecoveryConflict as conflict:
         if not last_attempt:
@@ -721,12 +759,12 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
             "event=role_takeover_lost_race agent_id=%s team_id=%s owner_agent_ids=%s error=%s",
             agent.id,
             agent.team_id,
-            eligible_owner_ids,
+            immediate_owner_ids,
             conflict,
         )
         return None
-    if eligible_owner_ids:
-        _record_recovered_previous_agent_ids(agent, eligible_owner_ids)
+    if immediate_owner_ids:
+        _record_recovered_previous_agent_ids(agent, immediate_owner_ids)
     return restored
 
 
@@ -931,6 +969,18 @@ async def prepare_protocol1_takeover_tasks(
             continue
 
         if custody_row is not None and custody_row.state == STATE_CLAIMED and custody_row.holder_agent_id == str(agent.id):
+            # Custody already moved to this agent id before a restart prior to snapshot commit;
+            # gate behind awaiting_custody so rearm sends recovered task.claimed and gets custody.confirmed.
+            await agent.task_manager.operations_runtime.run(
+                partial(
+                    mark_protocol1_awaiting_custody,
+                    agent.task_manager,
+                    task_id,
+                    awaiting_since=now_ts,
+                    custody_token=max(1, int(custody_row.custody_token or 1)),
+                    takeover_from_agent_id=source_owner_id,
+                )
+            )
             continue
 
         seen_token = (
@@ -1016,16 +1066,23 @@ async def recover_runtime_after_restart(agent: Any) -> None:
     await _transition_recovered_tasks(agent)
 
 
-async def _transition_recovered_tasks(agent: Any) -> None:
-    """Apply post-restore state transitions to locally executable tasks (shared by startup and deferred C03 recovery)."""
+async def _transition_recovered_tasks(
+    agent: Any,
+    *,
+    task_ids: Optional[Collection[str]] = None,
+) -> None:
+    """Apply post-restore state transitions to recovered tasks (all at startup, or only ``task_ids`` on live adoption)."""
 
     from custom_agents.task_manager import mark_protocol1_stale_on_confirm
 
+    scope = set(task_ids) if task_ids is not None else None
     now_ts = _recovery_now(agent).isoformat()
     for task_info in await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_locally_executable_task_infos,
     ):
         task_id = task_info.task.task_id
+        if scope is not None and task_id not in scope:
+            continue
         # The supervisor can stop us after another tool has moved this task
         # into a wait, or after recovery has re-queued it. Its saved state
         # does not tell us whether it asked for a restart.
@@ -1193,14 +1250,19 @@ async def _transition_recovered_tasks(agent: Any) -> None:
                 agent.task_manager.enqueue_task, task_id
             )
 
-    # No paused turn survives a restart: clear all held-answer marks once before
-    # recovering setup runs and due timed waits.
-    await _clear_stale_wait_answer_marks(agent)
-    await _resume_ended_setup_runs(agent)
-    await _resume_due_timed_waits(agent)
+    # No paused turn survives a restart: clear held-answer marks (all at startup, or only the
+    # newly adopted task_ids on a running agent so live paused turns stay untouched).
+    await _clear_stale_wait_answer_marks(agent, task_ids=scope)
+    if scope is None:
+        await _resume_ended_setup_runs(agent)
+        await _resume_due_timed_waits(agent)
 
 
-async def _clear_stale_wait_answer_marks(agent: Any) -> None:
+async def _clear_stale_wait_answer_marks(
+    agent: Any,
+    *,
+    task_ids: Optional[Collection[str]] = None,
+) -> None:
     """Clear held-answer marks left on setup-run or timed-wait blockers from before a restart.
 
     No paused turn survives a restart, so every held-answer mark is stale,
@@ -1210,7 +1272,7 @@ async def _clear_stale_wait_answer_marks(agent: Any) -> None:
     """
     try:
         cleared = await agent.task_manager.operations_runtime.run(
-            partial(clear_answer_marks, agent.task_manager)
+            partial(clear_answer_marks, agent.task_manager, task_ids=task_ids)
         )
         if cleared:
             agent._logger.info(

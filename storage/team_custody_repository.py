@@ -471,11 +471,25 @@ def migrate_legacy_runtime_custody(conn: Any, dialect: SqlDialect) -> int:
     """Idempotently copy existing ``runtime_task_custody`` rows into ``team_services_task_custody``.
 
     Safe to re-run on every start (``ON CONFLICT (team_id, task_id) DO NOTHING``) without
-    mutating already-tracked protocol 1 custody rows.
+    mutating already-tracked protocol 1 custody rows. When a 0.9 row has a NULL or blank
+    ``holder_named_agent_type``, backfills it from ``active_task_runtime.owner_named_agent_type``
+    when that table exists so worker self-takeover can verify the agent type.
     """
 
     if not _legacy_table_exists(conn, dialect):
         return 0
+    has_active_runtime = TeamCustodyRepository._has_table(conn, dialect, "active_task_runtime")
+    holder_type_expr = (
+        """COALESCE(
+                NULLIF(TRIM(rtc.holder_named_agent_type), ''),
+                (SELECT NULLIF(TRIM(atr.owner_named_agent_type), '')
+                   FROM active_task_runtime atr
+                  WHERE atr.owner_agent_id = rtc.holder_agent_id
+                  LIMIT 1)
+            )"""
+        if has_active_runtime
+        else "NULLIF(TRIM(rtc.holder_named_agent_type), '')"
+    )
     cursor = conn.execute(
         f"""INSERT INTO {TEAM_CUSTODY_TABLE} (
                 team_id,
@@ -515,23 +529,23 @@ def migrate_legacy_runtime_custody(conn: Any, dialect: SqlDialect) -> int:
                 ended_at
             )
             SELECT
-                team_id,
-                task_id,
-                task_id,
+                rtc.team_id,
+                rtc.task_id,
+                rtc.task_id,
                 NULL,
-                task_id,
+                rtc.task_id,
                 1,
                 'person_request',
                 '{LEGACY_MIGRATION_REQUESTER}',
                 'edge',
                 'agent',
-                holder_agent_id,
-                'legacy_' || task_id,
+                rtc.holder_agent_id,
+                'legacy_' || rtc.task_id,
                 '{STATE_CLAIMED}',
                 'in_progress',
-                holder_agent_id,
+                rtc.holder_agent_id,
                 NULL,
-                holder_named_agent_type,
+                {holder_type_expr},
                 NULL,
                 1,
                 1,
@@ -546,11 +560,11 @@ def migrate_legacy_runtime_custody(conn: Any, dialect: SqlDialect) -> int:
                 0,
                 NULL,
                 NULL,
-                claimed_at,
-                claimed_at,
-                claimed_at,
+                rtc.claimed_at,
+                rtc.claimed_at,
+                rtc.claimed_at,
                 NULL
-            FROM {LEGACY_CUSTODY_TABLE}
+            FROM {LEGACY_CUSTODY_TABLE} rtc
             WHERE 1=1
             ON CONFLICT (team_id, task_id) DO NOTHING"""
     )
@@ -3044,13 +3058,14 @@ class TeamCustodyRepository:
         *,
         now: datetime,
     ) -> list[TeamTaskCustodyRecord]:
-        """Close migrated pre-0.10 custody rows whose task ended without a protocol 1 ``task.result`` (C28).
+        """Close migrated pre-0.10 custody rows only on positive evidence that the task ended (C28, C32).
 
         Records migrated from ``runtime_task_custody`` (``requester_id == LEGACY_MIGRATION_REQUESTER``)
         may belong to background/no-reply runs that never publish a protocol 1 ``task.result``.
-        During ``team_services`` upkeep, any such open ``claimed`` row whose task is either archived
-        in ``completed_tasks`` or no longer present in ``active_task_runtime_records`` for its holder
-        is transitioned to a terminal state cleanly.
+        During ``team_services`` upkeep, an open ``claimed`` migrated row is closed ONLY when
+        positive terminal evidence exists in ``completed_tasks`` or ``runtime_task_cancellations``
+        (never inferred from missing ``active_task_runtime_records`` under the old holder id,
+        which also happens while a replacement is taking the work over).
         """
 
         now_text = _iso_utc(now)
@@ -3070,7 +3085,7 @@ class TeamCustodyRepository:
                 conn.commit()
                 return []
             has_archive = self._has_table(conn, self.dialect, "completed_tasks")
-            has_runtime_records = self._has_table(conn, self.dialect, "active_task_runtime_records")
+            has_cancellations = self._has_table(conn, self.dialect, "runtime_task_cancellations")
             for raw in rows:
                 record = _row_to_record(raw)
                 terminal_state: Optional[str] = None
@@ -3087,14 +3102,13 @@ class TeamCustodyRepository:
                             terminal_state = STATE_CANCELLED
                         else:
                             terminal_state = STATE_COMPLETED
-                if terminal_state is None and has_runtime_records and record.holder_agent_id:
-                    still_saved = conn.execute(
-                        f"""SELECT 1 FROM active_task_runtime_records
-                            WHERE owner_agent_id = {p} AND section = {p} AND record_id = {p} LIMIT 1""",
-                        (record.holder_agent_id, "tasks", record.task_id),
+                if terminal_state is None and has_cancellations:
+                    cancelled = conn.execute(
+                        f"SELECT 1 FROM runtime_task_cancellations WHERE team_id = {p} AND task_id = {p} LIMIT 1",
+                        (team_id, record.task_id),
                     ).fetchone()
-                    if still_saved is None:
-                        terminal_state = STATE_COMPLETED
+                    if cancelled is not None:
+                        terminal_state = STATE_CANCELLED
                 if terminal_state is None:
                     continue
                 progress_state = _PROGRESS_FOR_OUTCOME.get(terminal_state, "completed")

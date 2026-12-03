@@ -30,7 +30,7 @@ import logging
 from collections import deque
 from functools import partial
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
@@ -1726,6 +1726,25 @@ class TaskManager(
     ) -> Optional[Dict[str, Any]]:
         return self.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(
             owner_agent_ids
+        )
+
+    def adopt_tasks_from_owner(
+        self,
+        source_owner_agent_id: str,
+        task_ids: Sequence[str],
+        *,
+        protocol1_awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        takeover_from_agent_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        return self.runtime_snapshot_coordinator.adopt_tasks_from_owner(
+            source_owner_agent_id,
+            task_ids,
+            protocol1_awaiting_custody=protocol1_awaiting_custody,
+            awaiting_custody_since=awaiting_custody_since,
+            custody_token=custody_token,
+            takeover_from_agent_id=takeover_from_agent_id,
         )
 
     def _save_completed_task(self, task_id: str, status: str):

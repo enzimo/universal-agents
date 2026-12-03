@@ -1611,6 +1611,7 @@ class AgentProtocol1WorkBridge:
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
         custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
+        adopt_approved_takeover: Optional[Callable[[Any, int, bool, Any], Awaitable[str]]] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
         gone_agent_ids: Sequence[str] = (),
@@ -1663,6 +1664,7 @@ class AgentProtocol1WorkBridge:
         self._on_control_delivery = on_control_delivery
         self._custody_decide_sender = custody_decide_sender
         self._custody_row_lookup = custody_row_lookup
+        self._adopt_approved_takeover = adopt_approved_takeover
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
         self._gone_agent_ids = tuple(
@@ -3714,11 +3716,30 @@ class AgentProtocol1WorkBridge:
 
             send_decide = _send_decide
 
+        adopt_on_approved = None
+        if self._adopt_approved_takeover is not None:
+            adopt_cb = self._adopt_approved_takeover
+
+            async def _adopt_on_approved(
+                takeover: Any,
+                new_custody_token: int,
+                already_ours: bool,
+            ) -> str:
+                return await adopt_cb(
+                    takeover,
+                    int(new_custody_token),
+                    bool(already_ours),
+                    _send_recovered_claim,
+                )
+
+            adopt_on_approved = _adopt_on_approved
+
         return await self._invoke_on_agent_loop(
             lambda: coordinator.rearm_awaiting_tasks_on_startup(
                 send_recovered_claim=_send_recovered_claim,
                 send_custody_decide=send_decide,
                 lookup_custody_row=self._custody_row_lookup,
+                adopt_on_approved=adopt_on_approved,
             )
         )
 
@@ -4840,6 +4861,7 @@ def create_agent_protocol1_work_bridge(
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
     custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
+    adopt_approved_takeover: Optional[Callable[[Any, int, bool, Any], Awaitable[str]]] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
     gone_agent_ids: Sequence[str] = (),
@@ -4919,6 +4941,7 @@ def create_agent_protocol1_work_bridge(
         on_control_delivery=on_control_delivery,
         custody_decide_sender=custody_decide_sender,
         custody_row_lookup=custody_row_lookup,
+        adopt_approved_takeover=adopt_approved_takeover,
         inbox_ready=inbox_ready,
         person_resolver=person_resolver,
         gone_agent_ids=gone_agent_ids,
@@ -7076,6 +7099,24 @@ def build_agent_protocol1_work_bridge(
     def _lookup_custody_row(tid: str) -> Optional[Any]:
         return team_custody_repo.get(team_id, tid)
 
+    async def _adopt_approved_takeover(
+        takeover: Any,
+        new_custody_token: int,
+        already_ours: bool,
+        send_recovered_claim: Any,
+    ) -> str:
+        from custom_agents.runtime_recovery import adopt_approved_protocol1_task
+
+        return await adopt_approved_protocol1_task(
+            agent,
+            source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
+            task_id=str(takeover.task_id),
+            from_holder_agent_id=str(takeover.from_holder_agent_id),
+            custody_token=int(new_custody_token),
+            already_ours=bool(already_ours),
+            send_recovered_claim=send_recovered_claim,
+        )
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -7107,6 +7148,7 @@ def build_agent_protocol1_work_bridge(
         on_task_steer=_handle_task_steer,
         custody_decide_sender=_send_custody_decide_body,
         custody_row_lookup=_lookup_custody_row,
+        adopt_approved_takeover=_adopt_approved_takeover,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,

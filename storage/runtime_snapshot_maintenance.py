@@ -12,7 +12,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Iterator
 from uuid import uuid4
 
 from storage.backends import STORAGE_BACKEND_POSTGRES
@@ -178,16 +178,14 @@ def retire_runtime_snapshots(
     team_id: str,
     owner_agent_ids: list[str],
     reason: str,
-    stop_task_fn: Optional[Callable[[str, str], None]] = None,
 ) -> list[str]:
     """Archive and retire exact unsupported owners while affected runtimes are stopped.
 
     This is operator maintenance, never a startup fallback or an agent tool.
     Fully recoverable owners and owners outside the selected team are rejected.
     Any open ``team_services_task_custody`` rows claimed by the retired owners
-    are closed either via ``stop_task_fn`` (``task.stop`` through ``team_services``
-    when online) or atomically in the retirement transaction (when run offline
-    with runtimes stopped) so retired work never leaves stranded custody (C28).
+    are closed atomically in the retirement transaction so retired work never
+    leaves stranded custody (C28, C34).
     """
     if (
         not team_id.strip()
@@ -201,7 +199,6 @@ def retire_runtime_snapshots(
     postgres = storage.backend == STORAGE_BACKEND_POSTGRES
     now = datetime.now(timezone.utc)
     custody_reason = f"runtime_snapshot_retired:{reason.strip()}"
-    online_stop_task_ids: list[str] = []
     closed_offline_task_ids: list[str] = []
     with _connection(storage) as conn:
         if not postgres:
@@ -236,27 +233,19 @@ def retire_runtime_snapshots(
             )
             for owner in selected
         ]
-        if stop_task_fn is not None:
-            online_stop_task_ids = TeamCustodyRepository.list_open_claimed_tasks_for_owners(
-                conn, conn.dialect, team_id=team_id, owner_agent_ids=selected
-            )
-        else:
-            closed_offline_task_ids = TeamCustodyRepository.close_retired_holders_in_tx(
-                conn,
-                conn.dialect,
-                team_id=team_id,
-                owner_agent_ids=selected,
-                reason=custody_reason,
-                now=now,
-            )
-    if stop_task_fn is not None:
-        for task_id in online_stop_task_ids:
-            stop_task_fn(task_id, custody_reason)
+        closed_offline_task_ids = TeamCustodyRepository.close_retired_holders_in_tx(
+            conn,
+            conn.dialect,
+            team_id=team_id,
+            owner_agent_ids=selected,
+            reason=custody_reason,
+            now=now,
+        )
     LOGGER.warning(
         "event=runtime_snapshots_retired team_id=%s owner_count=%d archive_ids=%s closed_custody_tasks=%d",
         team_id,
         len(archive_ids),
         ",".join(archive_ids),
-        len(closed_offline_task_ids) + len(online_stop_task_ids),
+        len(closed_offline_task_ids),
     )
     return archive_ids

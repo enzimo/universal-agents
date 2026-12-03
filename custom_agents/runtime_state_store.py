@@ -145,6 +145,23 @@ class RuntimeStateStore:
     ) -> None:
         self._repository.commit_task_runtime_recovery(sources=sources, replacement=replacement)
 
+    def commit_incremental_task_adoption(
+        self,
+        *,
+        source: TaskRuntimeSnapshotRow,
+        remaining_source: Optional[TaskRuntimeSnapshotRow],
+        replacement: TaskRuntimeSnapshotRow,
+        adopted_task_ids: Sequence[str],
+        expect_replacement_existing: bool,
+    ) -> None:
+        self._repository.commit_incremental_task_adoption(
+            source=source,
+            remaining_source=remaining_source,
+            replacement=replacement,
+            adopted_task_ids=adopted_task_ids,
+            expect_replacement_existing=expect_replacement_existing,
+        )
+
     def commit_deferred_messages_recovery(
         self, *, sources: Sequence[DeferredMessageSnapshotRow], replacement: DeferredMessageSnapshotRow,
     ) -> None:
