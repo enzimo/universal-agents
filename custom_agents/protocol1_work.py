@@ -1704,6 +1704,12 @@ class AgentProtocol1WorkBridge:
         return self._custody_coordinator
 
     @property
+    def outbox(self) -> Any:
+        """Public accessor for the bridge's protocol 1 durable outbox (C50.4)."""
+
+        return self._outbox
+
+    @property
     def clock(self) -> Callable[[], datetime]:
         """Public accessor for the bridge's UTC clock."""
 
@@ -6885,8 +6891,16 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        # C43: Defer direct task.question durably while target task or parent has a pending takeover.
-        if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id):
+        # C43 / C50.3: Defer direct task.question durably while target task, parent, or root has
+        # a pending pre-adoption takeover (matching _admit_delegated_result).
+        envelope_parent_id = getattr(
+            getattr(decoded.task_query_envelope, "msg_content", None), "parent_task_id", None
+        )
+        if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id) or (
+            isinstance(envelope_parent_id, str)
+            and envelope_parent_id
+            and custody_coordinator.has_pending_pre_adoption_takeover(envelope_parent_id)
+        ):
             from custom_transport.protocol1.durable_receiver import DeferDelivery
 
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
@@ -6920,6 +6934,16 @@ def build_agent_protocol1_work_bridge(
             require_lead_receiver=not (is_setup_question or is_direct_task_query),
             logger=agent_logger,
         )
+        if (
+            provenance.parent_task_id
+            and custody_coordinator.has_pending_pre_adoption_takeover(provenance.parent_task_id)
+        ) or (
+            provenance.root_task_id
+            and custody_coordinator.has_pending_pre_adoption_takeover(provenance.root_task_id)
+        ):
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+            raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # Worker credential/signup setup requests are refused directly per message_routing.py
         # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL instead of admitting a lead turn (C32).
         if is_setup_question:

@@ -739,7 +739,6 @@ async def _adopt_remaining_untracked_owner_tasks(
     if not adopted:
         return
     adopted_ids = list(adopted.get("adopted_task_ids") or ())
-    adopted_executed_ids = list(adopted.get("adopted_executed_task_ids") or ())
     retired_ids = list(adopted.get("retired_task_ids") or ())
     if retired_ids and not adopted_ids:
         agent._logger.info(
@@ -753,29 +752,39 @@ async def _adopt_remaining_untracked_owner_tasks(
         return
     if adopted_ids:
         await stop_left_out_delegations(agent, adopted.get("left_out_delegations") or [])
-        await _transition_recovered_tasks(agent, task_ids=adopted_ids)
+        # C47 (Probe W): Match startup order — gate/drop adopted tasks against team_services
+        # custody BEFORE running restart transitions, then re-arm awaiting tasks so queued/ours
+        # leftovers immediately send task.claimed and arm their confirmation timers!
+        await prepare_protocol1_takeover_tasks(
+            agent,
+            {tid: source_owner_agent_id for tid in adopted_ids},
+        )
+        surviving_ids: list[str] = []
         for tid in adopted_ids:
-            await agent.task_manager.operations_runtime.run(
-                partial(_clear_needs_takeover_transition, agent.task_manager), tid
+            info = await agent.task_manager.operations_runtime.run(
+                agent.task_manager.get_task_info, tid
             )
-        if adopted_executed_ids:
-            await prepare_protocol1_takeover_tasks(
-                agent,
-                {tid: source_owner_agent_id for tid in adopted_executed_ids},
-            )
-            bridge = getattr(agent, "_protocol1_work_bridge", None)
-            rearm = getattr(bridge, "rearm_awaiting_tasks_if_ready", None)
-            if callable(rearm):
-                try:
-                    await rearm()
-                except Exception as exc:  # noqa: BLE001
-                    agent._logger.warning(
-                        "Failed rearming remaining adopted tasks after owner settlement. "
-                        "event=protocol1_takeover_remaining_rearm_failed agent_id=%s source_owner=%s error=%s",
-                        agent.id,
-                        source_owner_agent_id,
-                        exc,
-                    )
+            if info is not None:
+                surviving_ids.append(tid)
+        if surviving_ids:
+            await _transition_recovered_tasks(agent, task_ids=surviving_ids)
+            for tid in surviving_ids:
+                await agent.task_manager.operations_runtime.run(
+                    partial(_clear_needs_takeover_transition, agent.task_manager), tid
+                )
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        rearm = getattr(bridge, "rearm_awaiting_tasks_if_ready", None)
+        if callable(rearm):
+            try:
+                await rearm()
+            except Exception as exc:  # noqa: BLE001
+                agent._logger.warning(
+                    "Failed rearming remaining adopted tasks after owner settlement. "
+                    "event=protocol1_takeover_remaining_rearm_failed agent_id=%s source_owner=%s error=%s",
+                    agent.id,
+                    source_owner_agent_id,
+                    exc,
+                )
 
 
 async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
@@ -848,19 +857,53 @@ async def handle_takeover_settled(agent: Any, takeover: Any, outcome: str) -> No
     if not source_owner or source_owner in pending_takeover_source_owners(agent):
         return
 
-    # Last pending takeover for source_owner has settled: clean up leftovers, take deferred messages,
-    # and start gone-lead inbox drain now that source_owner's tasks have been decided.
-    await _adopt_remaining_untracked_owner_tasks(agent, source_owner_agent_id=source_owner)
+    # Last pending takeover for source_owner has settled: run each follow-up step independently
+    # so a failure in leftover adoption can never skip the former lead's inbox drain or deferred
+    # messages (C47).
+    try:
+        await _adopt_remaining_untracked_owner_tasks(agent, source_owner_agent_id=source_owner)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - isolate leftover adoption from inbox/deferred follow-ups
+        agent._logger.warning(
+            "Leftover untracked task adoption failed after owner settlement; continuing with inbox drain and deferred messages (C47). "
+            "event=protocol1_takeover_leftover_adoption_failed agent_id=%s source_owner=%s error=%s",
+            agent.id,
+            source_owner,
+            exc,
+        )
     same_role = bool(getattr(agent, "same_role_runtime_takeover_enabled", True))
     if same_role and getattr(agent, "is_team_lead", False):
-        _record_recovered_previous_agent_ids(agent, [source_owner])
-        _trigger_gone_lead_protocol1_drains(agent, only_owner_ids=[source_owner])
+        try:
+            _record_recovered_previous_agent_ids(agent, [source_owner])
+            _trigger_gone_lead_protocol1_drains(agent, only_owner_ids=[source_owner])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate gone-lead inbox drain from deferred messages
+            agent._logger.warning(
+                "Gone-lead protocol 1 inbox drain trigger failed after owner settlement (C47). "
+                "event=protocol1_takeover_gone_lead_drain_failed agent_id=%s source_owner=%s error=%s",
+                agent.id,
+                source_owner,
+                exc,
+            )
     if same_role and getattr(agent, "deferred_inbox", None) is not None:
-        restored_deferred = await _take_over_deferred_messages(agent)
-        if restored_deferred and hasattr(agent, "paused") and hasattr(agent, "_should_exit"):
-            from custom_agents.pending_work_runtime import schedule_pending_work
+        try:
+            restored_deferred = await _take_over_deferred_messages(agent)
+            if restored_deferred and hasattr(agent, "paused") and hasattr(agent, "_should_exit"):
+                from custom_agents.pending_work_runtime import schedule_pending_work
 
-            schedule_pending_work(agent)
+                schedule_pending_work(agent)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate deferred message takeover
+            agent._logger.warning(
+                "Deferred-message takeover failed after owner settlement (C47). "
+                "event=protocol1_takeover_deferred_takeover_failed agent_id=%s source_owner=%s error=%s",
+                agent.id,
+                source_owner,
+                exc,
+            )
 
 
 async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token: int) -> None:
@@ -1012,6 +1055,15 @@ async def adopt_approved_protocol1_task(
 
     async def _do_adopt_locked() -> str:
         nonlocal adopted_now
+        if is_contract_draining(agent) and not allow_while_draining:
+            agent._logger.warning(
+                "Refused incremental protocol 1 task adoption inside task lock because agent began contract drain (C46). "
+                "event=protocol1_takeover_refused_draining agent_id=%s task_id=%s source_owner=%s",
+                agent.id,
+                task_id,
+                source_owner_agent_id,
+            )
+            return "draining"
         existing = await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task_id
         )

@@ -2398,12 +2398,30 @@ class AgentProcessHost:
         # Stop taking work even when publishing the host's status fails.
         if joined:
             await self.host.drain()
+        last_holding_warn_at: Optional[float] = None
+        last_holding_agents: Optional[tuple[str, ...]] = None
         while not self._stop.is_set():
             holding = [str(hosted.agent.id) for hosted in list(self.agents.values()) if await self._still_holds(hosted)]
             if not holding:
                 break
-            self.logger.debug("Agents still hold work while the process drains. runtime=%s agents=%s",
-                              self.profile.runtime, ",".join(holding))
+            now_mono = asyncio.get_running_loop().time()
+            holding_key = tuple(sorted(holding))
+            if (
+                last_holding_warn_at is None
+                or holding_key != last_holding_agents
+                or (now_mono - last_holding_warn_at) >= 30.0
+            ):
+                last_holding_warn_at = now_mono
+                last_holding_agents = holding_key
+                self.logger.warning(
+                    "Agents still hold work while the process drains; waiting before closing sessions (C50). "
+                    "event=agent_host_drain_waiting_on_agents runtime=%s agents=%s",
+                    self.profile.runtime,
+                    ",".join(holding),
+                )
+            else:
+                self.logger.debug("Agents still hold work while the process drains. runtime=%s agents=%s",
+                                  self.profile.runtime, ",".join(holding))
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.drain_poll_seconds)
             except asyncio.TimeoutError:

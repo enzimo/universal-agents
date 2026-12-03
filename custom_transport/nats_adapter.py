@@ -1320,12 +1320,11 @@ class NatsTransportAdapter:
         if msg_class == "TaskSteering":
             raw_type = getattr(envelope.msg_content, "steering_type", None)
             steering_val = str(getattr(raw_type, "value", raw_type) or "").strip().lower()
-            is_gateway_reply = (
-                steering_val in _GATEWAY_REPLY_STEERING_TYPES
-                and ".gateway." in subject
-                and subject.endswith(".response")
-            )
-            if not is_gateway_reply:
+            # C48: Decide by message type — refuse moved steering commands (guidance, hold, release)
+            # on non-operational legacy subjects, while allowing status / interrupt_request replies
+            # to travel back to whichever reply route the caller provided (including custom gateway
+            # response queue names in tests or operator config).
+            if steering_val not in _GATEWAY_REPLY_STEERING_TYPES:
                 raise RuntimeError(
                     f"Non-operational agent-to-agent TaskSteering ({steering_val or 'unknown'}) moved to "
                     f"protocol 1 and cannot be published to legacy NATS subject {subject!r}."

@@ -30,11 +30,13 @@ HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
 # Why a worker winds down and hands work back (``WorkerLeaseLossEvidenceV1.cause``).
 WIND_DOWN_LEASE_LOST: Final = "launch_lease_lost"
 WIND_DOWN_OTHER_CONTRACT: Final = "other_message_contract"
+WIND_DOWN_PARTITION_HANDOVER: Final = "partition_handover"
 WIND_DOWN_CONFIRMATION_TIMEOUT: Final = "custody_confirmation_timeout"
 WIND_DOWN_UNKNOWN: Final = "unknown"
 WindDownCause = Literal[
     "launch_lease_lost",
     "other_message_contract",
+    "partition_handover",
     "custody_confirmation_timeout",
     "unknown",
 ]
@@ -54,6 +56,7 @@ __all__ = [
     "WIND_DOWN_CONFIRMATION_TIMEOUT",
     "WIND_DOWN_LEASE_LOST",
     "WIND_DOWN_OTHER_CONTRACT",
+    "WIND_DOWN_PARTITION_HANDOVER",
     "WIND_DOWN_UNKNOWN",
     "WindDownCause",
     "WorkerHandbackRecord",
@@ -124,7 +127,12 @@ def encode_handback_wire_reason(cause: WindDownCause, reason: str) -> str:
     """Encode wind-down ``cause`` into protocol 1 ``task.handback`` ``body.reason`` (``short_text``)."""
 
     cleaned = str(reason or "").strip() or cause
-    if cause in (WIND_DOWN_OTHER_CONTRACT, WIND_DOWN_LEASE_LOST, WIND_DOWN_CONFIRMATION_TIMEOUT):
+    if cause in (
+        WIND_DOWN_OTHER_CONTRACT,
+        WIND_DOWN_PARTITION_HANDOVER,
+        WIND_DOWN_LEASE_LOST,
+        WIND_DOWN_CONFIRMATION_TIMEOUT,
+    ):
         prefix = f"{cause}: "
         if cleaned == cause or cleaned.startswith(prefix):
             return cleaned[:MAX_HANDBACK_TEXT]
@@ -138,7 +146,12 @@ def parse_handback_wire_reason(wire_reason: str) -> tuple[WindDownCause, str]:
     cleaned = str(wire_reason or "").strip()
     if not cleaned:
         return WIND_DOWN_UNKNOWN, WIND_DOWN_UNKNOWN
-    for cause in (WIND_DOWN_OTHER_CONTRACT, WIND_DOWN_LEASE_LOST, WIND_DOWN_CONFIRMATION_TIMEOUT):
+    for cause in (
+        WIND_DOWN_OTHER_CONTRACT,
+        WIND_DOWN_PARTITION_HANDOVER,
+        WIND_DOWN_LEASE_LOST,
+        WIND_DOWN_CONFIRMATION_TIMEOUT,
+    ):
         if cleaned == cause:
             return cause, cleaned
         prefix = f"{cause}:"
@@ -148,8 +161,17 @@ def parse_handback_wire_reason(wire_reason: str) -> tuple[WindDownCause, str]:
     return WIND_DOWN_UNKNOWN, cleaned[:MAX_HANDBACK_TEXT]
 
 
-def handback_identity(*, worker_agent_id: str, launch_id: str | None, task_id: str) -> str:
-    """Deterministic handback id: one handback per worker launch and task."""
+def handback_identity(
+    *,
+    worker_agent_id: str,
+    launch_id: str | None,
+    task_id: str,
+    attempt_token: str | None = None,
+) -> str:
+    """Deterministic handback id: one handback per worker launch (or startup session/attempt) and task."""
 
-    material = "\x1f".join((worker_agent_id, launch_id or "", task_id))
+    parts = [worker_agent_id, launch_id or "", task_id]
+    if attempt_token:
+        parts.append(str(attempt_token))
+    material = "\x1f".join(parts)
     return "handback_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]

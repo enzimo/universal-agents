@@ -601,7 +601,7 @@ class RuntimeSnapshotCoordinator:
                 "task_count": 0,
                 "source_owner_agent_ids": [source_owner_agent_id],
                 "adopted_task_ids": [],
-                "adopted_executed_task_ids": [],
+                "all_adopted_task_ids": [],
                 "retired_task_ids": sorted(removed_from_source),
                 "remaining_source_present": remaining_row is not None,
                 "left_out_delegations": left_out,

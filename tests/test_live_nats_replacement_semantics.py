@@ -596,28 +596,28 @@ async def test_live_task_steering_routes_to_active_agent(
     adapter = _adapter(team_id)
     try:
         await adapter.connect(reconcile_topology=True)
-        if steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-            # A lead's guidance passed on to an agent goes to its control mailbox, which it reads
-            # while it works (plan decision 59).
-            queue = await _subscribe_queue(
+        # Step 7b: non-operational agent-to-agent TaskSteering commands moved to protocol 1
+        # (task.steer) and are refused on legacy NATS subjects.
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await _publish(
                 adapter,
-                name="steering-target",
-                subject=adapter.mapper.agent_control_subject(route),
-                durable_name=adapter.mapper.durable_name(f"agent_{route}_control"),
+                route,
+                _steering(route, steering_type, text=guidance),
+                idempotency_key=f"steering_refused_{steering_type.value}_{uuid.uuid4().hex}",
             )
-        else:
-            # Every other steering message sent to an agent keeps its work mailbox.
-            queue = await _subscribe_queue(
-                adapter,
-                name="steering-target",
-                routing_key=route,
-                durable_name=adapter.mapper.durable_name(f"agent_{route}"),
-            )
+        # Gateway-to-lead operational steering stays active on the .operational subject until Step 8.
+        queue = await _subscribe_queue(
+            adapter,
+            name="steering-target",
+            subject=adapter.mapper.operational_subject(),
+            durable=False,
+        )
         await _publish(
             adapter,
             route,
             _steering(route, steering_type, text=guidance),
-            idempotency_key=f"steering_{steering_type.value}_{uuid.uuid4().hex}",
+            durable=False,
+            operational=True,
         )
         delivered = await asyncio.wait_for(queue.get(), timeout=5)
         await delivered.ack()

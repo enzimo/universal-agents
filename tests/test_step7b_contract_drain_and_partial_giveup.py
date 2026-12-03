@@ -720,16 +720,27 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
         agent_steer, steer_env.msg_meta, steer_env.msg_header, transport_subject=f"{TEAM}.agent.worker_1.control"
     ) is True
 
-    # Even STATUS TaskSteering to an agent subject (not gateway response) is refused!
-    agent_status_steer = TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="sub_1")
-    agent_status_env = MessageEnvelope(
-        msg_content=agent_status_steer,
-        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1"),
+    # 2b. Moved steering commands (PROACTIVE_GUIDANCE, INTERRUPT_RESPONSE) refused on non-operational
+    # legacy subjects, while STATUS and INTERRUPT_REQUEST replies are allowed on any reply route
+    # (C48: including custom test/operator response queue names without '.gateway.').
+    for moved_type in (TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE):
+        moved_env = MessageEnvelope(
+            msg_content=TaskSteering(steering_type=moved_type, target_task_id="sub_1"),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        )
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=moved_env, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 0
+
+    custom_reply_status_env = MessageEnvelope(
+        msg_content=TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="root_1"),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_test_responses"),
         msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=agent_status_env, routing_key="lead_1")
-    assert adapter.publish_subject.await_count == 0
+    await adapter.publish(envelope=custom_reply_status_env, routing_key=f"{TEAM}_test_responses")
+    assert adapter.publish_subject.await_count == 1
+    adapter.publish_subject.reset_mock()
 
     # 3. Step 8 (.operational ControlInstruction & TaskSteering) allowed!
     assert _is_legacy_moved_gateway_delivery(
@@ -776,3 +787,195 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
     await adapter.publish(envelope=sched_env, routing_key="worker_1")
     await adapter.publish(envelope=access_env, routing_key="lead_1")
     assert adapter.publish_subject.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_c49_probe_z_partial_give_up_checks_launchers_expected_hosts_while_full_give_up_allows(
+    tmp_path: Path,
+) -> None:
+    """C49 (Probe Z): Partial give-up from another contract retains agent types, session limits,
+    and remaining partitions for a new 30-day certificate, so it MUST run _renewal_refusal:
+    - Host removed from launcher list -> not_allowed for partial give-up, ok for full give-up.
+    - Host with fewer grants listed -> not_allowed for partial give-up, ok for full give-up."""
+
+    from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
+
+    async def _run_case(case_name: str, expected_override: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        authority, host_pub, expected, _revoked = _make_authority_env(tmp_path / case_name)
+        k1 = NatsSigningKey.generate("user").public_key
+        k_partial = NatsSigningKey.generate("user").public_key
+        k_full = NatsSigningKey.generate("user").public_key
+        digest = HostProfile("worker-host-1", (TEAM,), ("worker_host",), ("Researcher",), 4, "connected").digest()
+        cert = certificate(
+            installation=authority.installation,
+            runtime="worker-host-1",
+            expires_at=NOW + timedelta(days=30),
+            key_id="wh1.key1",
+            public_key=host_pub,
+            roles=frozenset({"worker_host"}),
+            teams=frozenset({TEAM}),
+            agent_types=frozenset({"Researcher"}),
+            session_limit=4,
+            certificate_id="cert.wh1.z",
+            membership_epoch=1,
+            nats_public_key=k1,
+            profile_sha256=digest,
+        )
+        authority._ledger.record_certificate_partitions("cert.wh1.z", {3: 1, 7: 2})
+
+        async def _read_ownership(_runtime: str, _teams: Any, _now: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+            return {TEAM: {7: 11}}, {TEAM: {3: (1, "handover")}}
+
+        authority._read_host_partition_ownership = _read_ownership  # type: ignore[method-assign]
+        if expected_override == "removed":
+            write_expected_hosts(authority.layout.trust_expected_hosts_path, {})
+        elif expected_override == "fewer_grants":
+            fewer = ExpectedHost(
+                runtime=expected.runtime,
+                key_id=expected.key_id,
+                public_key=expected.public_key,
+                roles=frozenset({"worker_host"}),
+                teams=frozenset({TEAM}),
+                agent_types=frozenset(),
+                session_limit=1,
+            )
+            write_expected_hosts(authority.layout.trust_expected_hosts_path, {fewer.runtime: fewer})
+
+        partial_res = await authority.answer_other_contract(
+            _verified_other_contract_renew(
+                cert,
+                {
+                    "renew_id": f"r-partial-{case_name}",
+                    "certificate_id": cert.certificate_id,
+                    "membership_epoch": cert.membership_epoch,
+                    "profile_sha256": cert.profile_sha256,
+                    "contract_sha256": OTHER_CONTRACT,
+                    "partitions": [7],
+                    "new_nats_public_key": k_partial,
+                },
+            )
+        )
+        giving_up_digest = HostProfile(
+            "worker-host-1", (TEAM,), ("worker_host",), ("Researcher",), 4, "connected"
+        ).giving_up().digest()
+        full_res = await authority.answer_other_contract(
+            _verified_other_contract_renew(
+                cert,
+                {
+                    "renew_id": f"r-full-{case_name}",
+                    "certificate_id": cert.certificate_id,
+                    "membership_epoch": cert.membership_epoch,
+                    "profile_sha256": giving_up_digest,
+                    "contract_sha256": OTHER_CONTRACT,
+                    "new_nats_public_key": k_full,
+                },
+            )
+        )
+        return partial_res, full_res
+
+    partial_removed, full_removed = await _run_case("removed", "removed")
+    assert partial_removed["outcome"] == "not_allowed"
+    assert "no longer lists" in str(partial_removed.get("message", "")).lower()
+    assert full_removed["outcome"] == "ok"
+    assert full_removed["certificate"]["body"]["agent_types"] == []
+    assert full_removed["certificate"]["body"]["session_limit"] == 0
+
+    partial_fewer, full_fewer = await _run_case("fewer_grants", "fewer_grants")
+    assert partial_fewer["outcome"] == "not_allowed"
+    assert "fewer grants" in str(partial_fewer.get("message", "")).lower()
+    assert full_fewer["outcome"] == "ok"
+    assert full_fewer["certificate"]["body"]["agent_types"] == []
+    assert full_fewer["certificate"]["body"]["session_limit"] == 0
+
+
+@pytest.mark.asyncio
+async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_deadline_and_handover_cause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C50 (Probes X1, X2 + cleanups 1, 2, 7, 8):
+    1. Runs the REAL start_lease_loss_wind_down (no spy!) for a startup worker (launch_id=None):
+       sends real protocol 1 task.handback, does not exit, and holds_work becomes False.
+    2. A second handback of the same task on the same startup worker produces a FRESH handback_id.
+    3. When handback publish fails past the wind-down deadline on a non-exiting startup worker,
+       it logs worker_task_handback_retry_past_deadline and keeps retrying until NATS recovers,
+       then publishes and releases the task cleanly.
+    4. Partition handover drain encodes WIND_DOWN_PARTITION_HANDOVER (distinct from other_message_contract)."""
+
+    import logging
+    from custom_agents import contract_drain, lease_loss_wind_down as wind_down, turn_registry
+    from custom_messages.contracts.worker_handback_v1 import (
+        WIND_DOWN_PARTITION_HANDOVER,
+        handback_identity,
+        parse_handback_wire_reason,
+    )
+    from tests.test_lease_loss_wind_down import _add, _worker
+    from custom_agents.task_manager import TaskManager
+
+    monkeypatch.setattr(wind_down, "WIND_DOWN_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(wind_down, "HANDBACK_PUBLISH_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(contract_drain, "TURN_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(turn_registry, "executing_task_ids", lambda _a: set())
+
+    def _make_real_startup_worker(sub: str, *, wait_seconds: float) -> tuple[Any, TaskManager]:
+        tm = TaskManager(db_path=str(tmp_path / f"{sub}.sqlite"))
+        ag = _worker(tm, wait_seconds=wait_seconds, monkeypatch=monkeypatch)
+        ag._worker_launch = None
+        ag._worker_ready = True
+        ag.is_team_lead = False
+        ag._contract_drain = None
+        ag._protocol1_work_bridge.stop_pool_receiver = AsyncMock(return_value=False)
+        return ag, tm
+
+    # 1. Real wind-down for startup worker on partition handover -> real task.handback, no exit!
+    ag1, tm1 = _make_real_startup_worker("x1", wait_seconds=1800.0)
+    _add(tm1, "unstarted_x1")
+    await drain_agent(ag1, "Partition(s) [3] are being handed over away from host worker-host-1.")
+    await asyncio.wait_for(ag1._contract_drain.task, timeout=5)
+    await asyncio.wait_for(ag1._lease_loss_wind_down.task, timeout=5)
+    sent1 = ag1._protocol1_work_bridge.handbacks()
+    assert len(sent1) == 1
+    assert sent1[0]["task_id"] == "unstarted_x1"
+    assert sent1[0]["launch_id"] is None
+    assert sent1[0]["handback_id"] != handback_identity(
+        worker_agent_id=ag1.id, launch_id=None, task_id="unstarted_x1"
+    )
+    parsed_cause, _parsed_reason = parse_handback_wire_reason(str(sent1[0]["reason"]))
+    assert parsed_cause == WIND_DOWN_PARTITION_HANDOVER
+    assert ag1.exited is False
+    assert await holds_work(ag1) is False
+    assert list(tm1.task_state.tasks) == []
+
+    # 2. Second handback of the same task on the startup worker gets a fresh handback_id!
+    ag1._contract_drain = None
+    ag1._lease_loss_wind_down = None
+    await asyncio.sleep(0.01)
+    _add(tm1, "unstarted_x1")
+    await drain_agent(ag1, "Partition(s) [3] are being handed over away from host worker-host-1.")
+    await asyncio.wait_for(ag1._contract_drain.task, timeout=5)
+    await asyncio.wait_for(ag1._lease_loss_wind_down.task, timeout=5)
+    sent_all = ag1._protocol1_work_bridge.handbacks()
+    assert len(sent_all) == 2
+    assert sent_all[0]["handback_id"] != sent_all[1]["handback_id"]
+
+    # 3. Probe X2: Startup worker handback publish fails past deadline -> keeps retrying, never
+    # drops silently, and succeeds as soon as NATS recovers!
+    ag2, tm2 = _make_real_startup_worker("x2", wait_seconds=0.05)
+    ag2._protocol1_work_bridge.failures = 10_000
+    _add(tm2, "unstarted_x2")
+    with caplog.at_level(logging.WARNING):
+        await drain_agent(ag2, "its process runs another contract")
+        await asyncio.wait_for(ag2._contract_drain.task, timeout=5)
+        # Wait past the 0.05s deadline; task must STILL be retrying (not done, not drained)!
+        await asyncio.sleep(0.15)
+        assert not ag2._lease_loss_wind_down.task.done()
+        assert "event=worker_task_handback_retry_past_deadline" in caplog.text
+        assert "event=worker_wind_down_drained" not in caplog.text
+        # NATS recovers -> handback publishes immediately and startup worker drains cleanly!
+        ag2._protocol1_work_bridge.failures = 0
+        await asyncio.wait_for(ag2._lease_loss_wind_down.task, timeout=5)
+    assert len(ag2._protocol1_work_bridge.handbacks()) == 1
+    assert ag2.exited is False
+    assert await holds_work(ag2) is False
+    assert list(tm2.task_state.tasks) == []

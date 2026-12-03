@@ -1441,7 +1441,13 @@ def test_c26_c03_gate_live_holder_with_open_custody_window_keeps_active_runtime_
         async def _decide_once(t: str, tok: int) -> dict[str, Any]:
             return await w2_bridge.request_custody_decide(task_id=t, seen_custody_token=tok)
 
-        async def _adopt_once(takeover: PendingCustodyTakeover, new_tok: int, already_ours: bool) -> str:
+        async def _adopt_once(
+            takeover: PendingCustodyTakeover,
+            new_tok: int,
+            already_ours: bool,
+            *,
+            allow_while_draining: bool = False,
+        ) -> str:
             return await runtime_recovery.adopt_approved_protocol1_task(
                 worker_2,
                 source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
@@ -1449,6 +1455,7 @@ def test_c26_c03_gate_live_holder_with_open_custody_window_keeps_active_runtime_
                 from_holder_agent_id=takeover.from_holder_agent_id,
                 custody_token=new_tok,
                 already_ours=already_ours,
+                allow_while_draining=allow_while_draining,
             )
 
         # First attempt while window is open -> team_services answers custody_window_open!
@@ -2070,7 +2077,11 @@ def test_c31_probe_e_delayed_takeover_on_running_agent_never_clobbers_executing_
         adopt_attempts = 0
 
         async def _adopt_with_one_transient_failure(
-            takeover: PendingCustodyTakeover, new_tok: int, already_ours: bool
+            takeover: PendingCustodyTakeover,
+            new_tok: int,
+            already_ours: bool,
+            *,
+            allow_while_draining: bool = False,
         ) -> str:
             nonlocal adopt_attempts
             adopt_attempts += 1
@@ -2083,6 +2094,7 @@ def test_c31_probe_e_delayed_takeover_on_running_agent_never_clobbers_executing_
                 from_holder_agent_id=takeover.from_holder_agent_id,
                 custody_token=new_tok,
                 already_ours=already_ours,
+                allow_while_draining=allow_while_draining,
             )
 
         # Window still open -> deferred, worker_1 snapshot untouched.
@@ -3025,7 +3037,13 @@ def test_c38_probe_k_and_l_gone_saved_task_hands_back_custody_and_post_commit_re
         async def _decide(t: str, tok: int) -> dict[str, Any]:
             return await bridge.request_custody_decide(task_id=t, seen_custody_token=tok)
 
-        async def _adopt(takeover: Any, new_tok: int, already_ours: bool) -> str:
+        async def _adopt(
+            takeover: Any,
+            new_tok: int,
+            already_ours: bool,
+            *,
+            allow_while_draining: bool = False,
+        ) -> str:
             return await runtime_recovery.adopt_approved_protocol1_task(
                 worker_2,
                 source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
@@ -3033,6 +3051,7 @@ def test_c38_probe_k_and_l_gone_saved_task_hands_back_custody_and_post_commit_re
                 from_holder_agent_id=takeover.from_holder_agent_id,
                 custody_token=new_tok,
                 already_ours=already_ours,
+                allow_while_draining=allow_while_draining,
             )
 
         lookup = lambda t: env["custody_repo"].get(TEAM, t)  # noqa: E731
@@ -3122,7 +3141,13 @@ def test_c39_probe_m_partial_move_rejects_former_holder_save_and_drops_only_move
         async def _decide(t: str, tok: int) -> dict[str, Any]:
             return await bridge.request_custody_decide(task_id=t, seen_custody_token=tok)
 
-        async def _adopt(takeover: Any, new_tok: int, already_ours: bool) -> str:
+        async def _adopt(
+            takeover: Any,
+            new_tok: int,
+            already_ours: bool,
+            *,
+            allow_while_draining: bool = False,
+        ) -> str:
             return await runtime_recovery.adopt_approved_protocol1_task(
                 worker_2,
                 source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
@@ -3130,6 +3155,7 @@ def test_c39_probe_m_partial_move_rejects_former_holder_save_and_drops_only_move
                 from_holder_agent_id=takeover.from_holder_agent_id,
                 custody_token=new_tok,
                 already_ours=already_ours,
+                allow_while_draining=allow_while_draining,
             )
 
         with caplog.at_level(logging.WARNING):
@@ -3697,7 +3723,13 @@ def test_c45_probe_v_refused_save_drops_moved_task_and_retries_kept_task_complet
         async def _decide(t: str, tok: int) -> dict[str, Any]:
             return await bridge.request_custody_decide(task_id=t, seen_custody_token=tok)
 
-        async def _adopt(takeover: Any, new_tok: int, already_ours: bool) -> str:
+        async def _adopt(
+            takeover: Any,
+            new_tok: int,
+            already_ours: bool,
+            *,
+            allow_while_draining: bool = False,
+        ) -> str:
             return await runtime_recovery.adopt_approved_protocol1_task(
                 worker_2,
                 source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
@@ -3705,6 +3737,7 @@ def test_c45_probe_v_refused_save_drops_moved_task_and_retries_kept_task_complet
                 from_holder_agent_id=takeover.from_holder_agent_id,
                 custody_token=new_tok,
                 already_ours=already_ours,
+                allow_while_draining=allow_while_draining,
             )
 
         st, _d, _tk = await coord.run_custody_takeover_once(
@@ -3743,6 +3776,250 @@ def test_c45_probe_v_refused_save_drops_moved_task_and_retries_kept_task_complet
             )
             is True
         )
+        await coord.close()
+
+    asyncio.run(_run())
+
+
+def test_c46_probes_n2a_and_n2b_drain_cancel_after_answer_and_during_adoption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C46 (Probes N2a & N2b):
+    - N2a: Drain mark is set when custody.decide answers ok, and cancel_pending_takeovers runs one
+      loop step later while hand-back is in flight -> cancel returns 0, task.handback(token=2) is
+      sent cleanly, zero stranded custody.
+    - N2b: Drain starts inside adopt_approved_protocol1_task (at _task_lock) after custody.decide
+      answered ok -> cancel returns 0, adoption refuses draining without touching worker_1's row,
+      and the loop immediately hands back custody with token=2."""
+
+    import inspect
+    from custom_agents.contract_drain_state import ContractDrain
+
+    clock_a = _FakeClock(NOW)
+    env_a = _make_full_trust_env(tmp_path / "c46_n2a", clock_a)
+    clock_b = _FakeClock(NOW)
+    env_b = _make_full_trust_env(tmp_path / "c46_n2b", clock_b)
+
+    async def _run_n2a() -> None:
+        clock, env = clock_a, env_a
+        tid = "task_c46_n2a"
+        worker_1, worker_2, bridge, _calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[tid]
+        )
+        _add_confirmed_task(worker_1, tid, "work of gone holder n2a")
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        handbacks: list[dict[str, Any]] = []
+        bridge.send_task_handback = AsyncMock(side_effect=lambda **kw: handbacks.append(kw))
+        inner = bridge._custody_decide_sender
+        cancelled: dict[str, Any] = {"n": None}
+        loop = asyncio.get_running_loop()
+
+        async def _send_then_drain(body: dict[str, Any], timeout: float) -> dict[str, Any]:
+            answer = await inner(body, timeout)
+            worker_2._contract_drain = ContractDrain(reason="other_contract", started_at=clock.now)
+            loop.call_soon(
+                lambda: cancelled.__setitem__(
+                    "n", bridge.custody_coordinator.cancel_pending_takeovers(reason="contract_drain")
+                )
+            )
+            return answer
+
+        bridge._custody_decide_sender = _send_then_drain
+        await bridge.rearm_awaiting_tasks_if_ready()
+        coord = bridge.custody_coordinator
+        for task in list(coord._takeover_tasks.values()):
+            await asyncio.wait_for(task, timeout=10)
+        assert cancelled["n"] == 0
+        assert len(handbacks) == 1
+        assert handbacks[0]["task_id"] == tid
+        assert handbacks[0]["custody_token"] == 2
+        assert worker_2.task_manager.get_task_info(tid) is None
+        assert coord.has_pending_takeovers() is False
+        assert coord.has_in_flight_takeovers() is False
+        await coord.close()
+
+    async def _run_n2b() -> None:
+        clock, env = clock_b, env_b
+        tid = "task_c46_n2b"
+        worker_1, worker_2, bridge, _calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[tid]
+        )
+        _add_confirmed_task(worker_1, tid, "work of gone holder n2b")
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        handbacks: list[dict[str, Any]] = []
+        bridge.send_task_handback = AsyncMock(side_effect=lambda **kw: handbacks.append(kw))
+        cancelled: dict[str, Any] = {"n": None}
+        coord = bridge.custody_coordinator
+        real_lock = coord._task_lock
+
+        def _lock_then_drain(task_id: str) -> Any:
+            if worker_2.__dict__.get("_contract_drain") is None and task_id == tid and cancelled["n"] is None:
+                if any(f.function == "adopt_approved_protocol1_task" for f in inspect.stack()):
+                    worker_2._contract_drain = ContractDrain(reason="other_contract", started_at=clock.now)
+                    asyncio.get_running_loop().call_soon(
+                        lambda: cancelled.__setitem__(
+                            "n", coord.cancel_pending_takeovers(reason="contract_drain")
+                        )
+                    )
+            return real_lock(task_id)
+
+        coord._task_lock = _lock_then_drain
+        await bridge.rearm_awaiting_tasks_if_ready()
+        for task in list(coord._takeover_tasks.values()):
+            await asyncio.wait_for(task, timeout=10)
+        assert cancelled["n"] == 0
+        assert len(handbacks) == 1
+        assert handbacks[0]["task_id"] == tid
+        assert handbacks[0]["custody_token"] == 2
+        assert worker_2.task_manager.get_task_info(tid) is None
+        assert coord.has_pending_takeovers() is False
+        assert coord.has_in_flight_takeovers() is False
+        await coord.close()
+
+    asyncio.run(_run_n2a())
+    asyncio.run(_run_n2b())
+
+
+def test_c47_probe_w_leftover_queued_without_waiting_mark_is_prepared_rearmed_and_isolated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C47 (Probe W + settlement isolation):
+    1. A leftover queued task saved WITHOUT awaiting_custody=True is adopted after the last pending
+       takeover settles, passed through prepare_protocol1_takeover_tasks BEFORE transitions, and
+       rearmed so send_task_claimed is called and its confirmation timer runs.
+    2. An error in _adopt_remaining_untracked_owner_tasks in handle_takeover_settled never skips
+       gone-lead inbox drains or deferred-message takeover."""
+
+    from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+    from storage.team_custody_repository import STATE_QUEUED
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c47_probe_w", clock)
+    claimed, closed, queued_no_mark = "task_c47_claimed", "task_c47_closed", "task_c47_queued_nomark"
+
+    def _row_ids(agent: Any, owner: str) -> list[str]:
+        rows = agent.task_manager.runtime_state_store.load_task_runtime_by_owner(owner)
+        if not rows:
+            return []
+        return sorted(item.task_id for item in decode_runtime_snapshot(rows[0].runtime_state_json).tasks)
+
+    async def _run() -> None:
+        worker_1, worker_2, bridge, _calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[claimed, closed]
+        )
+        _add_confirmed_task(worker_1, claimed, "claimed work")
+        _add_confirmed_task(worker_1, closed, "closed work")
+        env["custody_repo"].record_task_result_copy(
+            team_id=TEAM,
+            task_id=closed,
+            sender_agent_id="worker_1",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=clock.now,
+        )
+        env["custody_repo"].record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=queued_no_mark,
+                root_task_id=queued_no_mark,
+                parent_task_id=None,
+                request_id=f"req_{queued_no_mark}",
+                task_number=3,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Researcher",
+                dispatch_message_id=f"msg_{queued_no_mark}",
+                authority_token=None,
+                person_ref=env["alice_ref"],
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=clock.now + timedelta(hours=2),
+                now=clock.now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
+        )
+        # Saved WITHOUT awaiting_custody=True!
+        worker_1.task_manager.add_task(
+            Task(task_id=queued_no_mark, task_type=MessageMetaType.REQUEST, problem_statement="queued without waiting mark"),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
+            MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher"),
+            owner_person_id="usr_alice",
+            protocol1_custody=True,
+            protocol1_root_task_id=queued_no_mark,
+            protocol1_origin="delegation",
+            awaiting_custody=False,
+        )
+
+        order: list[str] = []
+        real_prepare = runtime_recovery.prepare_protocol1_takeover_tasks
+        real_transition = runtime_recovery._transition_recovered_tasks
+
+        async def _spy_prepare(agent: Any, mapping: Any) -> None:
+            order.append(f"prepare:{sorted(mapping)}")
+            await real_prepare(agent, mapping)
+
+        async def _spy_transition(agent: Any, *, task_ids: Any = None) -> None:
+            order.append(f"transition:{sorted(task_ids or ())}")
+            await real_transition(agent, task_ids=task_ids)
+
+        monkeypatch.setattr(runtime_recovery, "prepare_protocol1_takeover_tasks", _spy_prepare)
+        monkeypatch.setattr(runtime_recovery, "_transition_recovered_tasks", _spy_transition)
+
+        claims_sent: list[str] = []
+        real_claim = bridge.send_task_claimed
+
+        async def _spy_claim(**kw: Any) -> Any:
+            claims_sent.append(str(kw.get("task_id")))
+            return await real_claim(**kw)
+
+        bridge.send_task_claimed = _spy_claim
+
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        await bridge.rearm_awaiting_tasks_if_ready()
+        coord = bridge.custody_coordinator
+        for task in list(coord._takeover_tasks.values()):
+            await asyncio.wait_for(task, timeout=10)
+        await asyncio.sleep(0.05)
+
+        assert worker_2.task_manager.get_task_info(closed) is None
+        q_info = worker_2.task_manager.get_task_info(queued_no_mark)
+        assert q_info is not None and q_info.awaiting_custody is True
+        assert queued_no_mark in claims_sent
+        assert queued_no_mark in coord._awaiting_meta
+        assert _row_ids(worker_2, "worker_1") == []
+        assert _row_ids(worker_2, "worker_2") == sorted([claimed, queued_no_mark])
+        assert env["custody_repo"].get(TEAM, queued_no_mark).state == STATE_QUEUED
+        prep_idx = next(i for i, e in enumerate(order) if e == f"prepare:['{queued_no_mark}']")
+        trans_idx = next(i for i, e in enumerate(order) if e == f"transition:['{queued_no_mark}']")
+        assert prep_idx < trans_idx
+
+        # Settlement isolation: failure in leftover adoption MUST NOT skip gone-lead drain or deferred takeover!
+        drains_triggered: list[tuple[str, ...]] = []
+        deferred_called = {"n": 0}
+        worker_2.is_team_lead = True
+        worker_2.deferred_inbox = SimpleNamespace(messages=[])
+        bridge.request_gone_agent_drains = lambda ids: drains_triggered.append(tuple(ids))
+
+        async def _boom(*_a: Any, **_kw: Any) -> None:
+            raise RuntimeError("leftover store transient error")
+
+        async def _fake_deferred(_agent: Any) -> int:
+            deferred_called["n"] += 1
+            return 0
+
+        monkeypatch.setattr(runtime_recovery, "_adopt_remaining_untracked_owner_tasks", _boom)
+        monkeypatch.setattr(runtime_recovery, "_take_over_deferred_messages", _fake_deferred)
+        fake_tk = SimpleNamespace(task_id="t_iso", source_owner_agent_id="lead_old_1")
+        await runtime_recovery.handle_takeover_settled(worker_2, fake_tk, "adopted")
+        assert drains_triggered == [("lead_old_1",)]
+        assert deferred_called["n"] == 1
         await coord.close()
 
     asyncio.run(_run())

@@ -2396,9 +2396,8 @@ class InstallationAuthority:
 
         key = rotation["key"] if rotation else {"key_id": certificate.key_id, "public_key": _public_text(certificate)}
         known_teams = self._known_teams()
-        if full_give_up or partial_give_up:
-            # A renewal that gives up agents or partitions keeps its teams, so it too is refused for a
-            # certificate that breaks the one-team rule or names a team without streams (FA-6).
+        if full_give_up:
+            # A full give-up retains zero grants, so only the one-team rule and known-teams check apply (FA-6).
             if _serves_too_many_teams(certificate.roles, certificate.teams):
                 refusal: Optional[str] = _MULTI_TEAM_RENEWAL
             elif known_teams is not None and not certificate.teams <= known_teams:
@@ -2406,6 +2405,9 @@ class InstallationAuthority:
             else:
                 refusal = None
         else:
+            # Ordinary renewals AND partial give-ups retain agent types, session limits, roles,
+            # and remaining partitions for a full 30-day certificate lifetime + new NATS credential,
+            # so the launcher's expected-hosts list must still cover them (C49).
             refusal = _renewal_refusal(
                 expected,
                 certificate,

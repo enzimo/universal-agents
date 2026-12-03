@@ -21,6 +21,7 @@ class ContractDrain:
     holds_back_unstarted: bool = False
     left_queues: int = 0
     announced: bool = False
+    cause: str = "other_message_contract"
     task: Optional[asyncio.Task[Any]] = field(default=None, repr=False)
 
 

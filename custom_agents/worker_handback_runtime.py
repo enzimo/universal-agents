@@ -45,6 +45,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     WIND_DOWN_CONFIRMATION_TIMEOUT,
     WIND_DOWN_LEASE_LOST,
     WIND_DOWN_OTHER_CONTRACT,
+    WIND_DOWN_PARTITION_HANDOVER,
     WIND_DOWN_UNKNOWN,
     WorkerHandbackRecord,
     WorkerLeaseLossEvidenceV1,
@@ -98,6 +99,7 @@ class _PermanentScheduledAuthorityRefusal(RuntimeError):
 _WHY_RETURNED: dict[str, str] = {
     WIND_DOWN_LEASE_LOST: "after losing its launch lease",
     WIND_DOWN_OTHER_CONTRACT: "because its process runs another message contract than its installation",
+    WIND_DOWN_PARTITION_HANDOVER: "because its partition is being handed over to another host",
     WIND_DOWN_CONFIRMATION_TIMEOUT: "after timing out waiting for custody confirmation",
     WIND_DOWN_UNKNOWN: "for an unspecified reason",
 }

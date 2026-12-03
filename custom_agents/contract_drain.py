@@ -1,42 +1,38 @@
-"""An agent whose process runs another message contract than its installation stops taking new work.
+"""An agent draining for another message contract or partition handover stops taking new work.
 
 While the protocol label is a pre-release, hosts of one installation refuse a peer whose
 contract digest differs (contract README "Versions"). The process's host
 (``custom_agents.agent_host``) learns that its process runs another contract, from the team
-services' host record or from ``protocol_mismatch``, and drains each agent it runs here, on
-the agent's own loop. Queued task work still runs on today's queues in this phase, so
-draining an agent means:
+services' host record or from ``protocol_mismatch`` (or that a partition is being handed over
+to another host), and drains each affected agent on the agent's own loop:
 
-1. **No new work.** The agent leaves the queues every agent of a type shares: its type's
-   queue and, for the team lead, the team's. Their messages stay there, unread by this
-   agent, for another agent of the type (the team lead's worker pools start one when tasks
-   wait) or for the next team lead; the team lead's process starts no pool or scheduled
-   worker while it drains (``custom_agents.worker_pool_controller``,
+1. **No new work.** The agent leaves shared work queues and stops its protocol 1 pool
+   receiver (``UA1_POOL_WORK_<team>``) and new inbox task pulls while keeping
+   ``control~<agent>`` open for stops, steers, and custody updates. The team lead's process
+   starts no pool or scheduled worker while it drains (``custom_agents.worker_pool_controller``,
    ``custom_agents.schedule_worker_controller``), and no draining agent claims a due
-   schedule, whose run it would admit as a task of its own
-   (``scheduled_runtime._schedule_claim_scope``): the schedule stays due for the next team
-   lead on the installation's contract, which fires it once. Its own route, which carries
-   the replies to what it holds, and its controls are still read.
+   schedule (``scheduled_runtime._schedule_claim_scope``). Unstarted pre-adoption gone-holder
+   takeovers are cancelled while in-flight ``custody.decide`` attempts finish and hand back
+   cleanly so zero custody rows are stranded.
 2. **The turns in progress finish.** A running turn is not stopped.
-3. **What it has not finished goes back where this release has a way.** A pool worker (one
-   started with a launch record) starts no task it has not started yet and, once startup
-   recovery and its running turns ended, winds down as after a lost launch lease
-   (``custom_agents.lease_loss_wind_down``), naming its own cause in its logs and texts and
-   counted as no interruption, nor as a lost worker by a delegated task's requester
-   (``custom_agents.delegated_work_runtime``): the tasks it has not started go back to the
-   team lead, which sends them out again on the type's queue; tasks that wait on a person,
-   a subtask or a timed wait that can end before that wind-down's deadline finish here until
-   the deadline, because their replies or paused turns live on this agent, while any
-   ``WAITING`` timed wait whose ``resume_at`` outlasts the wind-down deadline (with no held
-   answer) fails at once once that wind-down starts; then the worker exits. Pool workers run
-   in the team lead's process, so the lead drains with them: what they return waits in the
-   lead's queue for a team lead on the installation's contract. The team lead and startup
-   agents have no way to hand a task back in this phase (``task.handback`` comes with the
-   queued work of protocol 1) and have no wind-down deadline: they finish here what they
-   already admitted (including timed waits) and take nothing new.
+3. **What it has not finished goes back over protocol 1 ``task.handback``.** Both pool
+   workers (launch-record workers) and non-lead startup workers with a protocol 1 work bridge
+   start no unstarted task and, once startup recovery, running turns, and in-flight takeovers
+   finish, wind down through ``custom_agents.lease_loss_wind_down`` using the drain's cause
+   (``other_message_contract`` or ``partition_handover``, neither counted toward the lost-lease
+   interruption streak). Unstarted and queued tasks are handed back via signed protocol 1
+   ``task.handback`` so the requester redispatches them with ``body.reassignment``. Started
+   tasks waiting on a person, a subtask, or a timed wait that finishes before
+   ``agent.schedule_workers.lease_loss_wait_timeout_seconds`` (30 minutes by default) finish
+   here until that deadline, while timed waits outlasting the deadline fail immediately; pool
+   workers exit when done, whereas startup workers stay attached (retrying handback delivery
+   if NATS is temporarily unavailable) until the host flushes outboxes, closes their session,
+   and completes ``finish_drain`` / handover. TeamLead finishes already-admitted edge-bound
+   person requests instead of handing them back (the gateway does not receive ``task.handback``).
 
-``holds_work`` tells the host whether an agent still holds an unfinished task or a request
-waiting to be admitted, so the host gives an agent up only once it holds nothing.
+``holds_work`` tells the host whether an agent still holds an unfinished task, an in-flight
+custody takeover, an active wind-down, or a request waiting to be admitted, so the host gives
+an agent up only once it holds nothing.
 
 **No agent starts in a draining process.** Every start goes through
 ``AgentInstantiationService.launch``, which refuses while the agent that asks drains (reason
@@ -53,9 +49,23 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
 from custom_agents.contract_drain_state import ContractDrain, is_pool_worker
+from custom_messages.contracts.worker_handback_v1 import (
+    WIND_DOWN_OTHER_CONTRACT,
+    WIND_DOWN_PARTITION_HANDOVER,
+    WindDownCause,
+)
+
+
+def _drain_cause_for_reason(reason: str) -> WindDownCause:
+    """Distinguish partition handover drains from other-message-contract drains (C50.7)."""
+
+    lowered = str(reason or "").lower()
+    if "partition" in lowered and ("handover" in lowered or "handed over" in lowered):
+        return WIND_DOWN_PARTITION_HANDOVER
+    return WIND_DOWN_OTHER_CONTRACT
 
 # How often a pool worker checks whether its running turns ended before it winds down.
 TURN_POLL_SECONDS = 1.0
@@ -81,17 +91,24 @@ def _can_hand_back_on_drain(agent: Any) -> bool:
     return bridge is not None and callable(getattr(bridge, "send_task_handback", None))
 
 
-async def drain_agent(agent: Any, reason: str) -> None:
+async def drain_agent(
+    agent: Any,
+    reason: str,
+    *,
+    cause: Optional[WindDownCause] = None,
+) -> None:
     """Drain one agent (module docstring); on its own loop, once. Returns when it took no more new work."""
 
     state = getattr(agent, "_contract_drain", None)
     worker = is_pool_worker(agent)
     can_hand_back = _can_hand_back_on_drain(agent)
+    resolved_cause: WindDownCause = cause or _drain_cause_for_reason(reason)
     if state is None:
         state = ContractDrain(
             reason=reason,
             started_at=datetime.now(timezone.utc),
             holds_back_unstarted=can_hand_back,
+            cause=resolved_cause,
         )
         agent._contract_drain = state
         report = getattr(agent, "_report_record_state", None)
@@ -106,8 +123,8 @@ async def drain_agent(agent: Any, reason: str) -> None:
     if callable(stop_pool):
         if await stop_pool():
             state.left_queues += 1
-    # C37 / C44: Cancel unstarted pre-adoption takeovers while letting in-flight custody.decide RPCs
-    # and already-adopted in-memory task takeovers finish cleanly.
+    # C37 / C44 / C46: Cancel unstarted pre-adoption takeovers while letting in-flight custody.decide
+    # attempts and already-adopted in-memory task takeovers settle cleanly.
     custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
         agent, "_protocol1_custody_coordinator", None
     )
@@ -115,16 +132,26 @@ async def drain_agent(agent: Any, reason: str) -> None:
     if callable(cancel_takeovers):
         cancel_takeovers(reason=reason)
     if not state.announced:
-        agent._logger.warning(
-            "This agent's process runs another message contract than its installation: it takes no new work and "
-            "finishes or hands back what it holds. event=agent_contract_drain_started agent_id=%s pool_worker=%s "
-            "handback_enabled=%s queues_left=%s reason=%s",
-            agent.id,
-            worker,
-            can_hand_back,
-            state.left_queues,
-            reason,
+        headline = (
+            "This agent's partition is being handed over to another host: it takes no new work and "
+            "finishes or hands back what it holds."
+            if state.cause == WIND_DOWN_PARTITION_HANDOVER
+            else "This agent's process runs another message contract than its installation: it takes no new work and "
+            "finishes or hands back what it holds."
         )
+        logger_obj = getattr(agent, "_logger", None)
+        if logger_obj is not None:
+            logger_obj.warning(
+                "%s event=agent_contract_drain_started agent_id=%s cause=%s pool_worker=%s "
+                "handback_enabled=%s queues_left=%s reason=%s",
+                headline,
+                agent.id,
+                state.cause,
+                worker,
+                can_hand_back,
+                state.left_queues,
+                reason,
+            )
         state.announced = True
     if can_hand_back and state.task is None:
         from custom_agents.pending_work_runtime import start_owned_task
@@ -139,7 +166,12 @@ async def drain_agent(agent: Any, reason: str) -> None:
 async def _leave_shared_queues(agent: Any) -> int:
     from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE
 
-    adapter = agent._ensure_nats_transport_adapter()
+    ensure_adapter = getattr(agent, "_ensure_nats_transport_adapter", None)
+    if not callable(ensure_adapter):
+        return 0
+    adapter = ensure_adapter()
+    if adapter is None:
+        return 0
     return int(await adapter.unsubscribe_consumer_role(NAMED_WORKER_CONSUMER_ROLE))
 
 
@@ -153,18 +185,34 @@ async def _wind_down_after_running_turns(
 
     from custom_agents.lease_loss_wind_down import start_lease_loss_wind_down
     from custom_agents.turn_registry import executing_task_ids
-    from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
 
-    while (not getattr(agent, "_worker_ready", False) or executing_task_ids(agent)) and not agent._should_exit.is_set():
+    def _has_in_flight_takeovers() -> bool:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        coord = getattr(bridge, "custody_coordinator", None) or getattr(
+            agent, "_protocol1_custody_coordinator", None
+        )
+        checker = getattr(coord, "has_in_flight_takeovers", None)
+        return bool(callable(checker) and checker())
+
+    while (
+        not getattr(agent, "_worker_ready", False)
+        or executing_task_ids(agent)
+        or _has_in_flight_takeovers()
+    ) and not agent._should_exit.is_set():
         await asyncio.sleep(TURN_POLL_SECONDS)
     if not agent._should_exit.is_set():
+        wind_down_cause: WindDownCause = (
+            WIND_DOWN_PARTITION_HANDOVER
+            if state.cause == WIND_DOWN_PARTITION_HANDOVER
+            else WIND_DOWN_OTHER_CONTRACT
+        )
         if exit_on_complete:
-            start_lease_loss_wind_down(agent, reason=state.reason, cause=WIND_DOWN_OTHER_CONTRACT)
+            start_lease_loss_wind_down(agent, reason=state.reason, cause=wind_down_cause)
         else:
             start_lease_loss_wind_down(
                 agent,
                 reason=state.reason,
-                cause=WIND_DOWN_OTHER_CONTRACT,
+                cause=wind_down_cause,
                 exit_on_complete=False,
             )
 

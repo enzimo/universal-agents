@@ -79,6 +79,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     MAX_HANDBACK_TEXT,
     WIND_DOWN_LEASE_LOST,
     WIND_DOWN_OTHER_CONTRACT,
+    WIND_DOWN_PARTITION_HANDOVER,
     WindDownCause,
     WorkerLeaseLossEvidenceV1,
     encode_handback_wire_reason,
@@ -105,6 +106,9 @@ _WHAT_HAPPENED: dict[str, str] = {
     WIND_DOWN_LEASE_LOST: "lost its launch lease",
     WIND_DOWN_OTHER_CONTRACT: (
         "stopped taking work because its process runs another message contract than its installation"
+    ),
+    WIND_DOWN_PARTITION_HANDOVER: (
+        "stopped taking work because its partition is being handed over to another host"
     ),
 }
 
@@ -307,12 +311,29 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             )
             await agent.exit_agent()
         else:
-            agent._logger.info(
-                "Startup worker finished contract-drain handbacks; awaiting host session close and finish_drain. "
-                "event=worker_wind_down_drained agent_id=%s cause=%s",
-                agent.id,
-                state.evidence.cause,
+            remaining_custody = await agent.task_manager.operations_runtime.run(
+                partial(_classify_custody, agent.task_manager)
             )
+            remaining_ids = [
+                info.task.task_id
+                for group in (remaining_custody.running, remaining_custody.not_started, remaining_custody.resumable)
+                for info in group
+            ]
+            if remaining_ids:
+                agent._logger.warning(
+                    "Startup worker wind-down ended while tasks are still held locally (C50). "
+                    "event=worker_wind_down_incomplete agent_id=%s cause=%s remaining_task_ids=%s",
+                    agent.id,
+                    state.evidence.cause,
+                    remaining_ids,
+                )
+            else:
+                agent._logger.info(
+                    "Startup worker finished contract-drain handbacks; awaiting host session close and finish_drain. "
+                    "event=worker_wind_down_drained agent_id=%s cause=%s",
+                    agent.id,
+                    state.evidence.cause,
+                )
 
 
 async def _leave_shared_queue(agent: Any) -> None:
@@ -909,11 +930,6 @@ async def _publish_handback(
 ) -> bool:
     """Publish signed protocol 1 ``task.handback`` until NATS stores it or the wait deadline passes (A3)."""
 
-    hb_id = handback_identity(
-        worker_agent_id=agent.id,
-        launch_id=state.evidence.launch_id,
-        task_id=handed_back.task_id,
-    )
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     send_p1_handback = getattr(bridge, "send_task_handback", None)
     ops_runtime = getattr(agent.task_manager, "operations_runtime", None)
@@ -935,6 +951,22 @@ async def _publish_handback(
         else:
             custody_token = _lookup_handback_custody_token_from_repo(agent, handed_back.task_id)
 
+    # C50.2: A startup worker has launch_id=None, so include a per-session/per-attempt token
+    # (session_id + custody_token + wind-down start timestamp) so a second handback of the same
+    # task (e.g. across two partition handovers) gets a fresh handback_id while retries within
+    # the same handback attempt remain deterministic and deduplicated.
+    attempt_token: Optional[str] = None
+    if not state.evidence.launch_id:
+        session_id = str(getattr(bridge, "session_id", "") or getattr(agent, "_session_id", "") or "")
+        tok_part = str(custody_token) if custody_token is not None else ""
+        attempt_token = f"{session_id}:{tok_part}:{state.evidence.lease_lost_at_utc}"
+    hb_id = handback_identity(
+        worker_agent_id=agent.id,
+        launch_id=state.evidence.launch_id,
+        task_id=handed_back.task_id,
+        attempt_token=attempt_token,
+    )
+
     if handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
         # C21 (Choice A): Locally-started scheduled worker runs have no team_services custody row
         # and no custody_token on TaskInfo; send custody_token=1 matching the C02 seed's first holding.
@@ -952,6 +984,7 @@ async def _publish_handback(
             return False
 
     wire_reason = encode_handback_wire_reason(state.evidence.cause, state.evidence.reason)
+    past_deadline_warned = False
     while True:
         try:
             if not callable(send_p1_handback):
@@ -990,17 +1023,43 @@ async def _publish_handback(
             raise
         except Exception:
             if datetime.now(timezone.utc) >= state.deadline:
-                agent._logger.error(
-                    "Task handback could not be delivered via protocol 1; the "
-                    "task stays in this worker's saved state for same-role "
-                    "recovery. event=worker_task_handback_undelivered agent_id=%s "
-                    "task_id=%s handback_id=%s",
-                    agent.id,
-                    handed_back.task_id,
-                    hb_id,
-                    exc_info=True,
-                )
-                return False
+                if state.exit_on_complete:
+                    agent._logger.error(
+                        "Task handback could not be delivered via protocol 1; the "
+                        "task stays in this worker's saved state for same-role "
+                        "recovery. event=worker_task_handback_undelivered agent_id=%s "
+                        "task_id=%s handback_id=%s",
+                        agent.id,
+                        handed_back.task_id,
+                        hb_id,
+                        exc_info=True,
+                    )
+                    return False
+                # C50.1 (Probe X2): A non-exiting startup worker stays alive while it holds the
+                # task, so giving up at deadline would strand the task silently while holds_work=True.
+                # Keep retrying until publish succeeds, the task leaves local custody, or shutdown begins.
+                should_exit = getattr(agent, "_should_exit", None)
+                if should_exit is not None and should_exit.is_set():
+                    return False
+                if ops_runtime is not None:
+                    still_held = await ops_runtime.run(agent.task_manager.get_task_info, handed_back.task_id)
+                else:
+                    still_held = agent.task_manager.get_task_info(handed_back.task_id)
+                if still_held is None or agent.task_manager.is_terminal_state(still_held.state):
+                    return False
+                if not past_deadline_warned:
+                    past_deadline_warned = True
+                    agent._logger.warning(
+                        "Startup worker handback publish still failing past wind-down deadline; "
+                        "continuing to retry while task remains held locally (C50). "
+                        "event=worker_task_handback_retry_past_deadline agent_id=%s task_id=%s handback_id=%s",
+                        agent.id,
+                        handed_back.task_id,
+                        hb_id,
+                        exc_info=True,
+                    )
+                await asyncio.sleep(HANDBACK_PUBLISH_RETRY_SECONDS)
+                continue
             agent._logger.warning(
                 "Task handback publish failed; retrying. "
                 "event=worker_task_handback_retry agent_id=%s task_id=%s",

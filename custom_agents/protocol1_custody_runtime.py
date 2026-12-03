@@ -34,7 +34,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Protocol
 
 from custom_agents.task_manager import (
     advance_protocol1_custody_sequence,
@@ -166,7 +166,16 @@ BeforeConfirmCallback = Callable[[str], Any]
 RecoveredClaimCallback = Callable[[str, str, str, Optional[str]], Awaitable[None]]
 CustodyDecideCallback = Callable[[str, int], Awaitable[dict[str, Any]]]
 CustodyRowLookup = Callable[[str], Optional[TeamTaskCustodyRecord]]
-AdoptOnApprovedCallback = Callable[[PendingCustodyTakeover, int, bool], Awaitable[str]]
+class AdoptOnApprovedCallback(Protocol):
+    async def __call__(
+        self,
+        takeover: PendingCustodyTakeover,
+        custody_token: int,
+        already_ours: bool,
+        /,
+        *,
+        allow_while_draining: bool = False,
+    ) -> str: ...
 
 
 async def run_tm_op(
@@ -326,6 +335,8 @@ class Protocol1CustodyCoordinator:
         self._pending_takeover_messages: dict[str, list[tuple[str, Callable[[], Any]]]] = {}
         self._takeover_tasks: dict[str, asyncio.Task[None]] = {}
         self._in_flight_decide_task_ids: set[str] = set()
+        self._approved_unsettled_takeover_task_ids: set[str] = set()
+        self._settlement_tasks: set[asyncio.Task[Any]] = set()
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._task_lock_refs: dict[str, int] = {}
         self._closed = False
@@ -449,10 +460,12 @@ class Protocol1CustodyCoordinator:
             except RuntimeError:
                 loop = None
             if loop is not None:
-                loop.create_task(
+                settlement_task = loop.create_task(
                     self._notify_takeover_settled(popped_takeover, "dropped"),
                     name=f"p1_takeover_settled_closed_{self._agent_id}_{task_id}",
                 )
+                self._settlement_tasks.add(settlement_task)
+                settlement_task.add_done_callback(self._settlement_tasks.discard)
         if sequence is not None:
             self._record_high_water_sequence(task_id, sequence)
         else:
@@ -537,13 +550,18 @@ class Protocol1CustodyCoordinator:
             if tk.source_owner_agent_id
         )
 
+    def has_in_flight_takeovers(self) -> bool:
+        """True while any takeover attempt has sent ``custody.decide`` or is settling approved custody (C46)."""
+
+        return bool(self._in_flight_decide_task_ids or self._approved_unsettled_takeover_task_ids)
+
     def has_pending_takeovers(self) -> bool:
-        """True while any gone-holder custody takeover is pending or in flight (C37, C44)."""
+        """True while any gone-holder custody takeover is pending or in flight (C37, C44, C46)."""
 
         if self._draining_now():
-            # While draining, keep reporting work for any in-flight custody.decide RPC (which must
-            # finish and hand back custody cleanly on ok) or already-adopted in-memory takeover.
-            if self._in_flight_decide_task_ids:
+            # While draining, keep reporting work for any in-flight custody.decide RPC, any approved
+            # takeover still settling (handback/adoption), or already-adopted in-memory takeover.
+            if self._in_flight_decide_task_ids or self._approved_unsettled_takeover_task_ids:
                 return True
             for tid, tk in self._pending_takeovers.items():
                 if tk.source_owner_agent_id is None:
@@ -637,9 +655,13 @@ class Protocol1CustodyCoordinator:
             if tk is not None and tk.source_owner_agent_id is None:
                 # Task is already adopted in memory; leave its custody takeover loop running (C44).
                 continue
-            if tid in self._in_flight_decide_task_ids:
-                # An RPC is already on its way to team_services; let it finish receiving its reply
-                # so an 'ok' outcome hands back custody cleanly instead of stranding a claimed row (C44).
+            if (
+                tid in self._in_flight_decide_task_ids
+                or tid in self._approved_unsettled_takeover_task_ids
+            ):
+                # An attempt is already in flight or settling approved custody (handback/adoption);
+                # never cancel it mid-attempt so an 'ok' outcome hands back or adopts cleanly without
+                # stranding a claimed custody row (C44, C46).
                 deferred_in_flight.append(tid)
                 continue
             self._pending_takeovers.pop(tid, None)
@@ -1461,10 +1483,11 @@ class Protocol1CustodyCoordinator:
         """Finalize an approved takeover: hand back if draining, incrementally adopt if pre-adoption, else arm timer."""
 
         task_id = takeover.task_id
+        self._approved_unsettled_takeover_task_ids.add(task_id)
         if takeover.source_owner_agent_id is not None:
             allow_while_draining = False
             if self._draining_now():
-                # C44 (Probe N): team_services already moved custody to us; NEVER drop custody silently!
+                # C44 / C46 (Probes N, N2a, N2b): team_services already moved custody to us; NEVER drop custody silently!
                 # Hand back custody with the new token (or adopt if an edge-bound lead request).
                 if self._on_adopted_task_draining is not None:
                     try:
@@ -1497,6 +1520,7 @@ class Protocol1CustodyCoordinator:
                             takeover=takeover,
                             notify_settlement=False,
                         )
+                        self._approved_unsettled_takeover_task_ids.discard(task_id)
                         return "dropped", None, takeover
                 else:
                     # Fallback when no drain callback is wired (lightweight unit test): adopt so drain can hand back.
@@ -1512,16 +1536,12 @@ class Protocol1CustodyCoordinator:
                 )
                 return "retry_transient", delay, takeover
             try:
-                if allow_while_draining:
-                    sig = inspect.signature(adopt_on_approved)
-                    if "allow_while_draining" in sig.parameters:
-                        adopt_status = await adopt_on_approved(
-                            takeover, new_custody_token, already_ours, allow_while_draining=True  # type: ignore[call-arg]
-                        )
-                    else:
-                        adopt_status = await adopt_on_approved(takeover, new_custody_token, already_ours)
-                else:
-                    adopt_status = await adopt_on_approved(takeover, new_custody_token, already_ours)
+                adopt_status = await adopt_on_approved(
+                    takeover,
+                    new_custody_token,
+                    already_ours,
+                    allow_while_draining=allow_while_draining,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1539,10 +1559,10 @@ class Protocol1CustodyCoordinator:
                 )
                 return "retry_transient", delay, takeover
             if adopt_status == "draining":
-                # Race: contract drain began inside adopt_on_approved after custody moved to us; retry so
-                # the drain-handback branch above runs with new_custody_token instead of stranding custody!
-                delay = self._transient_backoff(transient_retry_attempt)
-                return "retry_transient", delay, takeover
+                # Race (Probe N2b): contract drain began inside adopt_on_approved after custody moved to us;
+                # retry immediately (0s delay) while keeping task_id protected in _approved_unsettled_takeover_task_ids
+                # so the drain-handback branch above runs with new_custody_token instead of stranding custody!
+                return "retry_transient", 0.0, takeover
             if adopt_status == "gone":
                 self._logger.warning(
                     "team_services approved custody takeover, but saved task was already gone from the former "
@@ -1574,6 +1594,7 @@ class Protocol1CustodyCoordinator:
                         )
                         return "retry_transient", delay, takeover
                 await self._finish_pending_takeover(task_id, outcome="gone", takeover=takeover)
+                self._approved_unsettled_takeover_task_ids.discard(task_id)
                 return "dropped", None, takeover
             self._logger.info(
                 "team_services approved gone-holder custody takeover and task was incrementally adopted. "
@@ -1587,6 +1608,7 @@ class Protocol1CustodyCoordinator:
                 already_ours,
             )
             await self._finish_pending_takeover(task_id, outcome="adopted", takeover=takeover)
+            self._approved_unsettled_takeover_task_ids.discard(task_id)
             return "ok", None, takeover
 
         await self._finish_pending_takeover(task_id, outcome="adopted", takeover=takeover)
@@ -1601,6 +1623,7 @@ class Protocol1CustodyCoordinator:
             new_custody_token,
             already_ours,
         )
+        self._approved_unsettled_takeover_task_ids.discard(task_id)
         return "ok", None, takeover
 
     async def _drop_pending_takeover(
@@ -1756,197 +1779,200 @@ class Protocol1CustodyCoordinator:
                         return "dropped", None, takeover
 
         attempt_index = transient_retry_attempt + stale_retry_attempt
+        # C46: Keep task_id protected from cancel_pending_takeovers across the ENTIRE attempt —
+        # from sending custody.decide through post-answer settlement (hand-back, adoption, or drop).
         self._in_flight_decide_task_ids.add(task_id)
         try:
-            reply = await send_custody_decide(task_id, takeover.seen_custody_token)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if self._draining_now() and takeover.source_owner_agent_id is not None:
-                # If the RPC timed out after team_services committed ok while draining, check custody row!
-                if lookup_custody_row is not None:
-                    post_settled = await self._check_custody_row_settled(
-                        takeover, lookup_custody_row=lookup_custody_row
+            try:
+                reply = await send_custody_decide(task_id, takeover.seen_custody_token)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._draining_now() and takeover.source_owner_agent_id is not None:
+                    # If the RPC timed out after team_services committed ok while draining, check custody row!
+                    if lookup_custody_row is not None:
+                        post_settled = await self._check_custody_row_settled(
+                            takeover, lookup_custody_row=lookup_custody_row
+                        )
+                        if post_settled is not None and post_settled[0] == "already_ours":
+                            post_row = post_settled[1]
+                            new_tok = (
+                                int(post_row.custody_token)
+                                if post_row is not None and post_row.custody_token >= 1
+                                else takeover.seen_custody_token
+                            )
+                            return await self._complete_approved_takeover(
+                                takeover,
+                                new_custody_token=new_tok,
+                                already_ours=True,
+                                adopt_on_approved=adopt_on_approved,
+                                transient_retry_attempt=attempt_index,
+                            )
+                    await self._finish_pending_takeover(
+                        task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
                     )
-                    if post_settled is not None and post_settled[0] == "already_ours":
-                        post_row = post_settled[1]
-                        new_tok = (
-                            int(post_row.custody_token)
-                            if post_row is not None and post_row.custody_token >= 1
-                            else takeover.seen_custody_token
+                    return "dropped", None, takeover
+                delay = self._transient_backoff(attempt_index)
+                sig = ("exception", type(exc).__name__)
+                if should_log_refusal is None or should_log_refusal(sig):
+                    self._logger.warning(
+                        "Transient custody.decide error during gone-holder takeover; keeping saved work intact and retrying. "
+                        "event=protocol1_takeover_retry_transient agent_id=%s task_id=%s attempt=%d delay_seconds=%.2f error=%s",
+                        self._agent_id,
+                        task_id,
+                        attempt_index + 1,
+                        delay,
+                        exc,
+                    )
+                return "retry_transient", delay, takeover
+
+            outcome = str(reply.get("outcome") or "")
+            message = str(reply.get("message") or "-")
+            if outcome == "ok":
+                raw_tok = reply.get("custody_token")
+                new_tok = int(raw_tok) if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok >= 1 else takeover.seen_custody_token
+                return await self._complete_approved_takeover(
+                    takeover,
+                    new_custody_token=new_tok,
+                    already_ours=False,
+                    adopt_on_approved=adopt_on_approved,
+                    transient_retry_attempt=attempt_index,
+                )
+
+            if outcome == "custody_window_open":
+                if self._draining_now() and takeover.source_owner_agent_id is not None:
+                    await self._finish_pending_takeover(
+                        task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
+                    )
+                    return "dropped", None, takeover
+                now = self._clock()
+                if now.tzinfo is None:
+                    now = now.replace(tzinfo=timezone.utc)
+                raw_ends = reply.get("window_ends_at")
+                delay = DEFAULT_TAKEOVER_RETRY_MAX_SECONDS
+                if isinstance(raw_ends, str) and raw_ends.strip():
+                    try:
+                        ends_at = parse_timestamp(raw_ends)
+                        delay = min(
+                            DEFAULT_TAKEOVER_WINDOW_RETRY_MAX_SECONDS,
+                            max(0.05, (ends_at - now).total_seconds() + 0.1),
                         )
-                        return await self._complete_approved_takeover(
-                            takeover,
-                            new_custody_token=new_tok,
-                            already_ours=True,
-                            adopt_on_approved=adopt_on_approved,
-                            transient_retry_attempt=attempt_index,
-                        )
+                    except ValueError:
+                        delay = DEFAULT_TAKEOVER_RETRY_MAX_SECONDS
+                self._logger.info(
+                    "Former holder's custody window is still open; leaving saved work intact and scheduling custody.decide retry. "
+                    "event=protocol1_takeover_window_open agent_id=%s task_id=%s from_holder=%s "
+                    "window_ends_at=%s delay_seconds=%.2f attempt=%d",
+                    self._agent_id,
+                    task_id,
+                    takeover.from_holder_agent_id,
+                    raw_ends or "-",
+                    delay,
+                    window_retry_attempt + 1,
+                )
+                return "retry_window", delay, takeover
+
+            if outcome == "request_closed":
+                self._logger.warning(
+                    "team_services reported task is closed; dropping pending takeover without sending a result. "
+                    "event=protocol1_takeover_refused agent_id=%s task_id=%s from_holder=%s outcome=%s message=%s",
+                    self._agent_id,
+                    task_id,
+                    takeover.from_holder_agent_id,
+                    outcome,
+                    message,
+                )
+                await self._drop_pending_takeover(takeover, reason=outcome)
+                return "dropped", None, takeover
+
+            settled = await self._check_custody_row_settled(takeover, lookup_custody_row=lookup_custody_row)
+            if settled is not None:
+                state_kind, row = settled
+                if state_kind == "already_ours":
+                    new_tok = int(row.custody_token) if row is not None and row.custody_token >= 1 else takeover.seen_custody_token
+                    return await self._complete_approved_takeover(
+                        takeover,
+                        new_custody_token=new_tok,
+                        already_ours=True,
+                        adopt_on_approved=adopt_on_approved,
+                        transient_retry_attempt=attempt_index,
+                    )
+                if state_kind == "settled_elsewhere":
+                    self._logger.warning(
+                        "Task custody settled elsewhere in team_services; dropping pending takeover without sending a result. "
+                        "event=protocol1_takeover_refused agent_id=%s task_id=%s from_holder=%s outcome=%s "
+                        "authoritative_state=%s authoritative_holder=%s",
+                        self._agent_id,
+                        task_id,
+                        takeover.from_holder_agent_id,
+                        outcome or "settled_elsewhere",
+                        row.state if row is not None else "-",
+                        (row.holder_agent_id or "-") if row is not None else "-",
+                    )
+                    await self._drop_pending_takeover(takeover, reason=outcome or "settled_elsewhere")
+                    return "dropped", None, takeover
+
+            # C33: Authoritative custody row is STILL claimed by from_holder_agent_id (or missing during a
+            # transient race / lookup unavailable). Never delete work based on refusal wording or non-settling
+            # outcomes; retry at capped backoff and throttle repeated identical refusal warnings.
+            if self._draining_now() and takeover.source_owner_agent_id is not None:
                 await self._finish_pending_takeover(
                     task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
                 )
                 return "dropped", None, takeover
+            if outcome == "stale_custody":
+                raw_current = reply.get("current_custody_token")
+                updated_takeover = takeover
+                if isinstance(raw_current, int) and not isinstance(raw_current, bool) and raw_current >= 1:
+                    updated_takeover = replace(takeover, seen_custody_token=int(raw_current))
+                    self._pending_takeovers[task_id] = updated_takeover
+                delay = 0.0 if stale_retry_attempt == 0 else self._transient_backoff(attempt_index)
+                sig = ("stale_custody", str(updated_takeover.seen_custody_token))
+                if stale_retry_attempt == 0 or should_log_refusal is None or should_log_refusal(sig):
+                    self._logger.info(
+                        "Retrying custody.decide with updated custody_token while former holder still holds task. "
+                        "event=protocol1_takeover_stale_retry agent_id=%s task_id=%s current_custody_token=%d "
+                        "stale_attempt=%d delay_seconds=%.2f",
+                        self._agent_id,
+                        task_id,
+                        updated_takeover.seen_custody_token,
+                        stale_retry_attempt + 1,
+                        delay,
+                    )
+                return "retry_stale", delay, updated_takeover
+
             delay = self._transient_backoff(attempt_index)
-            sig = ("exception", type(exc).__name__)
+            row_obj = settled[1] if settled is not None else None
+            sig = (outcome or "unknown", message)
             if should_log_refusal is None or should_log_refusal(sig):
                 self._logger.warning(
-                    "Transient custody.decide error during gone-holder takeover; keeping saved work intact and retrying. "
-                    "event=protocol1_takeover_retry_transient agent_id=%s task_id=%s attempt=%d delay_seconds=%.2f error=%s",
+                    "team_services refused custody.decide while custody has not settled elsewhere; "
+                    "keeping saved work intact and retrying at capped backoff. "
+                    "event=protocol1_takeover_retry_refused agent_id=%s task_id=%s from_holder=%s "
+                    "outcome=%s attempt=%d delay_seconds=%.2f authoritative_state=%s authoritative_holder=%s message=%s",
                     self._agent_id,
                     task_id,
+                    takeover.from_holder_agent_id,
+                    outcome or "unknown",
                     attempt_index + 1,
                     delay,
-                    exc,
+                    row_obj.state if row_obj is not None else "-",
+                    (row_obj.holder_agent_id or "-") if row_obj is not None else "-",
+                    message,
+                )
+            else:
+                self._logger.debug(
+                    "Repeated custody.decide refusal while custody remains with former holder (throttled). "
+                    "event=protocol1_takeover_retry_refused agent_id=%s task_id=%s outcome=%s attempt=%d delay_seconds=%.2f",
+                    self._agent_id,
+                    task_id,
+                    outcome or "unknown",
+                    attempt_index + 1,
+                    delay,
                 )
             return "retry_transient", delay, takeover
         finally:
             self._in_flight_decide_task_ids.discard(task_id)
-
-        outcome = str(reply.get("outcome") or "")
-        message = str(reply.get("message") or "-")
-        if outcome == "ok":
-            raw_tok = reply.get("custody_token")
-            new_tok = int(raw_tok) if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok >= 1 else takeover.seen_custody_token
-            return await self._complete_approved_takeover(
-                takeover,
-                new_custody_token=new_tok,
-                already_ours=False,
-                adopt_on_approved=adopt_on_approved,
-                transient_retry_attempt=attempt_index,
-            )
-
-        if outcome == "custody_window_open":
-            if self._draining_now() and takeover.source_owner_agent_id is not None:
-                await self._finish_pending_takeover(
-                    task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
-                )
-                return "dropped", None, takeover
-            now = self._clock()
-            if now.tzinfo is None:
-                now = now.replace(tzinfo=timezone.utc)
-            raw_ends = reply.get("window_ends_at")
-            delay = DEFAULT_TAKEOVER_RETRY_MAX_SECONDS
-            if isinstance(raw_ends, str) and raw_ends.strip():
-                try:
-                    ends_at = parse_timestamp(raw_ends)
-                    delay = min(
-                        DEFAULT_TAKEOVER_WINDOW_RETRY_MAX_SECONDS,
-                        max(0.05, (ends_at - now).total_seconds() + 0.1),
-                    )
-                except ValueError:
-                    delay = DEFAULT_TAKEOVER_RETRY_MAX_SECONDS
-            self._logger.info(
-                "Former holder's custody window is still open; leaving saved work intact and scheduling custody.decide retry. "
-                "event=protocol1_takeover_window_open agent_id=%s task_id=%s from_holder=%s "
-                "window_ends_at=%s delay_seconds=%.2f attempt=%d",
-                self._agent_id,
-                task_id,
-                takeover.from_holder_agent_id,
-                raw_ends or "-",
-                delay,
-                window_retry_attempt + 1,
-            )
-            return "retry_window", delay, takeover
-
-        if outcome == "request_closed":
-            self._logger.warning(
-                "team_services reported task is closed; dropping pending takeover without sending a result. "
-                "event=protocol1_takeover_refused agent_id=%s task_id=%s from_holder=%s outcome=%s message=%s",
-                self._agent_id,
-                task_id,
-                takeover.from_holder_agent_id,
-                outcome,
-                message,
-            )
-            await self._drop_pending_takeover(takeover, reason=outcome)
-            return "dropped", None, takeover
-
-        settled = await self._check_custody_row_settled(takeover, lookup_custody_row=lookup_custody_row)
-        if settled is not None:
-            state_kind, row = settled
-            if state_kind == "already_ours":
-                new_tok = int(row.custody_token) if row is not None and row.custody_token >= 1 else takeover.seen_custody_token
-                return await self._complete_approved_takeover(
-                    takeover,
-                    new_custody_token=new_tok,
-                    already_ours=True,
-                    adopt_on_approved=adopt_on_approved,
-                    transient_retry_attempt=attempt_index,
-                )
-            if state_kind == "settled_elsewhere":
-                self._logger.warning(
-                    "Task custody settled elsewhere in team_services; dropping pending takeover without sending a result. "
-                    "event=protocol1_takeover_refused agent_id=%s task_id=%s from_holder=%s outcome=%s "
-                    "authoritative_state=%s authoritative_holder=%s",
-                    self._agent_id,
-                    task_id,
-                    takeover.from_holder_agent_id,
-                    outcome or "settled_elsewhere",
-                    row.state if row is not None else "-",
-                    (row.holder_agent_id or "-") if row is not None else "-",
-                )
-                await self._drop_pending_takeover(takeover, reason=outcome or "settled_elsewhere")
-                return "dropped", None, takeover
-
-        # C33: Authoritative custody row is STILL claimed by from_holder_agent_id (or missing during a
-        # transient race / lookup unavailable). Never delete work based on refusal wording or non-settling
-        # outcomes; retry at capped backoff and throttle repeated identical refusal warnings.
-        if self._draining_now() and takeover.source_owner_agent_id is not None:
-            await self._finish_pending_takeover(
-                task_id, outcome="contract_drain", takeover=takeover, notify_settlement=False
-            )
-            return "dropped", None, takeover
-        if outcome == "stale_custody":
-            raw_current = reply.get("current_custody_token")
-            updated_takeover = takeover
-            if isinstance(raw_current, int) and not isinstance(raw_current, bool) and raw_current >= 1:
-                updated_takeover = replace(takeover, seen_custody_token=int(raw_current))
-                self._pending_takeovers[task_id] = updated_takeover
-            delay = 0.0 if stale_retry_attempt == 0 else self._transient_backoff(attempt_index)
-            sig = ("stale_custody", str(updated_takeover.seen_custody_token))
-            if stale_retry_attempt == 0 or should_log_refusal is None or should_log_refusal(sig):
-                self._logger.info(
-                    "Retrying custody.decide with updated custody_token while former holder still holds task. "
-                    "event=protocol1_takeover_stale_retry agent_id=%s task_id=%s current_custody_token=%d "
-                    "stale_attempt=%d delay_seconds=%.2f",
-                    self._agent_id,
-                    task_id,
-                    updated_takeover.seen_custody_token,
-                    stale_retry_attempt + 1,
-                    delay,
-                )
-            return "retry_stale", delay, updated_takeover
-
-        delay = self._transient_backoff(attempt_index)
-        row_obj = settled[1] if settled is not None else None
-        sig = (outcome or "unknown", message)
-        if should_log_refusal is None or should_log_refusal(sig):
-            self._logger.warning(
-                "team_services refused custody.decide while custody has not settled elsewhere; "
-                "keeping saved work intact and retrying at capped backoff. "
-                "event=protocol1_takeover_retry_refused agent_id=%s task_id=%s from_holder=%s "
-                "outcome=%s attempt=%d delay_seconds=%.2f authoritative_state=%s authoritative_holder=%s message=%s",
-                self._agent_id,
-                task_id,
-                takeover.from_holder_agent_id,
-                outcome or "unknown",
-                attempt_index + 1,
-                delay,
-                row_obj.state if row_obj is not None else "-",
-                (row_obj.holder_agent_id or "-") if row_obj is not None else "-",
-                message,
-            )
-        else:
-            self._logger.debug(
-                "Repeated custody.decide refusal while custody remains with former holder (throttled). "
-                "event=protocol1_takeover_retry_refused agent_id=%s task_id=%s outcome=%s attempt=%d delay_seconds=%.2f",
-                self._agent_id,
-                task_id,
-                outcome or "unknown",
-                attempt_index + 1,
-                delay,
-            )
-        return "retry_transient", delay, takeover
 
     async def _run_takeover_loop(
         self,
@@ -2050,6 +2076,8 @@ class Protocol1CustodyCoordinator:
         except asyncio.CancelledError:
             return
         finally:
+            self._in_flight_decide_task_ids.discard(takeover.task_id)
+            self._approved_unsettled_takeover_task_ids.discard(takeover.task_id)
             current_task = asyncio.current_task()
             if self._takeover_tasks.get(takeover.task_id) is current_task:
                 self._takeover_tasks.pop(takeover.task_id, None)
@@ -2289,11 +2317,15 @@ class Protocol1CustodyCoordinator:
 
         self._closed = True
         self._pending_takeover_messages.clear()
+        self._in_flight_decide_task_ids.clear()
+        self._approved_unsettled_takeover_task_ids.clear()
         timers = list(self._awaiting_timers.values())
         self._awaiting_timers.clear()
         takeover_tasks = list(self._takeover_tasks.values())
         self._takeover_tasks.clear()
-        all_tasks = [*timers, *takeover_tasks]
+        settlement_tasks = list(self._settlement_tasks)
+        self._settlement_tasks.clear()
+        all_tasks = [*timers, *takeover_tasks, *settlement_tasks]
         for task in all_tasks:
             if not task.done():
                 task.cancel()
