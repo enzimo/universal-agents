@@ -13,13 +13,16 @@ so recovery tries again without duplicating notes or stranding the task.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
+from custom_agents.custody_loss import custody_moved
 from custom_agents.pending_work_runtime import schedule_pending_work
+from custom_agents.provider_error_runtime import iter_exception_chain
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     get_human_interaction_blocker,
@@ -94,6 +97,113 @@ async def resume_from_note(
     return True
 
 
+def saved_as_failed(manager: Any, task_id: str) -> bool:
+    """Whether this agent's own records show ``task_id`` FAILED (in memory, or archived once it left memory)."""
+
+    task_info = manager.get_task_info(task_id)
+    if task_info is not None:
+        return bool(task_info.state == ProgressState.FAILED)
+    archived = manager.get_task_from_db(task_id)
+    return archived is not None and archived.get("status") == ProgressState.FAILED
+
+
+def _is_task_runtime_custody_lost(error: BaseException) -> bool:
+    return any(
+        isinstance(cause, RuntimeCustodyLost) and cause.store is CustodyStore.TASK_RUNTIME
+        for cause in iter_exception_chain(error)
+    )
+
+
+async def failed_despite_error(
+    agent: Any,
+    manager: Any,
+    task_id: str,
+    error: Exception,
+    *,
+    post_write_event: str,
+    custody_moved_event: str,
+) -> bool:
+    """Decide whether a ``fail_task`` that raised still failed the task; re-raise when it did not."""
+
+    run_ops = manager.operations_runtime.run
+    if await run_ops(partial(saved_as_failed, manager), task_id):
+        logger.warning(
+            "Waiting task moved to FAILED, but a post-transition write failed; "
+            "continuing cleanup and requester notification. "
+            "event=%s task_id=%s agent_id=%s error_type=%s",
+            post_write_event,
+            task_id,
+            getattr(agent, "id", "-"),
+            type(error).__name__,
+            exc_info=True,
+        )
+        return True
+    if custody_moved(agent, task_id, error) or _is_task_runtime_custody_lost(error):
+        logger.warning(
+            "Another agent took over a waiting task this agent tried to fail; "
+            "leaving it to that agent without answering. "
+            "event=%s task_id=%s agent_id=%s error_type=%s",
+            custody_moved_event,
+            task_id,
+            getattr(agent, "id", "-"),
+            type(error).__name__,
+        )
+        return False
+    raise error
+
+
+def _withdraw_waiting_requests_for_agent_type(agent: Any, task_id: str, *, why: str) -> None:
+    """Withdraw still-waiting access requests of ``task_id`` for this agent type, including prior agent ids.
+
+    The task-ended callback inside ``fail_task`` withdraws only requests whose
+    ``requester_agent_id`` matches the current ``agent.id``. After an upgrade
+    restart the agent has a new id, so waiting requests created by the previous
+    process would linger in the Inbox unless withdrawn by ``agent_type`` here.
+    """
+
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+    if not team_id or not agent_type or storage is None:
+        return
+
+    from access_control.decisions import HandDownRefused
+    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+
+    try:
+        requests = runtime_requests(agent)
+        waiting = requests.service.store.waiting_for_task(team_id, task_id, agent_type=agent_type)
+    except AuthorizationOff:
+        return
+    except Exception as exc:  # noqa: BLE001 - task is already FAILED; log without undoing task end
+        logger.warning(
+            "Task failed for unreadable wait record, but looking up waiting access requests raised. "
+            "event=unreadable_wait_withdraw_requests_lookup_failed task_id=%s agent_id=%s "
+            "agent_type=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            agent_type,
+            type(exc).__name__,
+        )
+        return
+
+    for request in waiting:
+        try:
+            requests.withdraw(request.request_id, why=why)
+        except HandDownRefused:
+            continue  # decided meanwhile
+        except Exception as exc:  # noqa: BLE001 - task is already FAILED; log without undoing task end
+            logger.warning(
+                "Task failed for unreadable wait record, but withdrawing a waiting access request raised. "
+                "event=unreadable_wait_withdraw_request_failed task_id=%s agent_id=%s "
+                "request_id=%s error_type=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                request.request_id,
+                type(exc).__name__,
+            )
+
+
 async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id: str, message: str, log_event: str) -> None:
     """Best-effort post-failure cleanup and requester notification after ``fail_task`` succeeded."""
 
@@ -122,6 +232,8 @@ async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id
             getattr(agent, "id", "-"),
             type(exc).__name__,
         )
+
+    await asyncio.to_thread(_withdraw_waiting_requests_for_agent_type, agent, task_id, why=message)
 
     if getattr(agent, "_conversation_store", None) is not None:
         try:
@@ -191,8 +303,11 @@ async def fail_unreadable_wait_task(
 
     Calls ``manager.fail_task`` before clearing any remaining blocker so an
     ordinary database error leaves the blocker intact and retries on the next
-    pass. When another agent already took custody (``RuntimeCustodyLost`` on
-    ``TASK_RUNTIME``), returns ``False`` without notifying the requester.
+    pass. When ``fail_task`` raises after the ``FAILED`` state was already
+    saved, ``failed_despite_error`` continues cleanup and requester notification
+    so the task never ends silently. When another agent already took custody
+    (``RuntimeCustodyLost`` on ``TASK_RUNTIME``), returns ``False`` without
+    notifying the requester.
     """
 
     manager = agent.task_manager
@@ -211,17 +326,15 @@ async def fail_unreadable_wait_task(
     now_iso = utc_now_iso()
     try:
         failed = bool(await run_ops(manager.fail_task, task_id, message, now_iso))
-    except RuntimeCustodyLost as lost:
-        if lost.store is not CustodyStore.TASK_RUNTIME:
-            raise
-        logger.warning(
-            "Another agent took over a task with an unreadable wait record; leaving it to that agent. "
-            "event=unreadable_wait_custody_moved task_id=%s agent_id=%s log_event=%s",
+    except Exception as exc:
+        failed = await failed_despite_error(
+            agent,
+            manager,
             task_id,
-            getattr(agent, "id", "-"),
-            log_event,
+            exc,
+            post_write_event="unreadable_wait_fail_post_write_error",
+            custody_moved_event="unreadable_wait_custody_moved",
         )
-        return False
     if not failed:
         return False
 
@@ -241,7 +354,9 @@ async def fail_unreadable_wait_task(
 __all__ = [
     "append_wait_history",
     "fail_unreadable_wait_task",
+    "failed_despite_error",
     "resume_from_note",
+    "saved_as_failed",
     "schedule_pending_work",
     "utc_now_iso",
 ]

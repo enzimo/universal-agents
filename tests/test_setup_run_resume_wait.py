@@ -1324,3 +1324,290 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     lead_term.task_manager.fail_task(TASK, "earlier failure", _now())
     applied_term = await tool_setup_run_runtime.apply_page_result(lead_term, page_result)
     assert applied_term.outcome is tool_setup_run_runtime.PageResultOutcome.NO_RUN
+
+
+@pytest.mark.asyncio
+async def test_c01_unreadable_historical_row_does_not_block_matching_decision_or_page_result_for_valid_run(
+    lead: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C01: an unreadable finished setup row on a task does not stop a decision or page result reaching a readable run."""
+
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
+
+    lead._send_task_error_response = AsyncMock()
+    _insert_legacy_setup_run(lead, "run-old-finished")
+    run_repository(lead).create(
+        ToolSetupRunV1(
+            run_id="run-new-readable",
+            team_id="team",
+            person_id="user-1",
+            task_id=TASK,
+            agent_id=AGENT_ID,
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            level="write",
+            pieces=(
+                RunPieceV1(
+                    piece_id="access:cli:github",
+                    tool_id="cli:github",
+                    kind="access",
+                    status="waiting",
+                    request_id="req-new-readable",
+                ),
+                RunPieceV1(
+                    piece_id="sign_in:cli:github",
+                    tool_id="cli:github",
+                    kind="sign_in",
+                    status="waiting",
+                    setup_request_id="setup-req-new-readable",
+                ),
+            ),
+        )
+    )
+    record_human_interaction_blocker(
+        lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-new-readable"}
+    )
+    # Keep advance from opening external pages during the decision check.
+    monkeypatch.setattr(tool_setup_run_runtime, "advance", AsyncMock(return_value=False))
+
+    matching_decision = AccessRequestV1(
+        request_id="req-new-readable",
+        team_id="team",
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id=AGENT_ID,
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.WRITE,
+        reason="Need GitHub",
+        task_id=TASK,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    info = lead.task_manager.get_task_info(TASK)
+    assert await tool_setup_run_runtime.on_access_decided(lead, matching_decision, info.header, info.meta) is True
+    after_decision = run_repository(lead).get("run-new-readable")
+    assert after_decision is not None
+    assert after_decision.pieces[0].status == DONE
+    assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
+    lead._send_task_error_response.assert_not_awaited()
+
+    matching_page = ToolSetupResultV1(
+        setup_request_id="setup-req-new-readable",
+        parent_task_id=TASK,
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        status="completed",
+    )
+    applied = await tool_setup_run_runtime.apply_page_result(lead, matching_page)
+    assert applied.outcome is tool_setup_run_runtime.PageResultOutcome.APPLIED
+    after_page = run_repository(lead).get("run-new-readable")
+    assert after_page is not None
+    assert after_page.pieces[1].status == DONE
+    assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
+    lead._send_task_error_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_hook", ["_emit_activity", "review_objective_after_task_terminal"])
+async def test_c02_c14_unreadable_setup_run_fail_post_write_error_still_notifies_and_clears_blocker(
+    lead: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_hook: str,
+) -> None:
+    """C02/C14: fail_task raising after FAILED was saved still clears blocker, notifies once, and logs one warning."""
+
+    import sqlite3
+
+    lead._send_task_error_response = AsyncMock()
+    record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-post"})
+    _insert_legacy_setup_run(lead, "run-old-post")
+
+    orig = getattr(lead.task_manager, failing_hook)
+    raised = [False]
+
+    def _fail_once(*args: object, **kwargs: object) -> object:
+        if not raised[0]:
+            raised[0] = True
+            raise sqlite3.OperationalError(f"sqlite busy in {failing_hook}")
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(lead.task_manager, failing_hook, _fail_once)
+
+    with caplog.at_level(logging.WARNING):
+        for step in range(4):
+            assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=100.0 + step * 100.0) == 0
+
+    assert raised[0] is True
+    assert get_human_interaction_blocker(lead.task_manager, TASK) is None
+    assert paused_wait_resume.saved_as_failed(lead.task_manager, TASK) is True
+    lead._send_task_error_response.assert_awaited_once()
+    assert lead._send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+    assert "event=unreadable_wait_fail_post_write_error" in caplog.text
+    assert "event=tool_setup_run_recovery_failed" not in caplog.text
+    unreadable_warnings = [r for r in caplog.records if "event=tool_setup_run_unreadable_failed" in r.getMessage()]
+    assert len(unreadable_warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_c02_c14_unreadable_setup_run_withdraws_waiting_requests_from_earlier_agent_id(
+    lead: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C02/C14: failing an unreadable setup run withdraws waiting requests created under an earlier agent id."""
+
+    from custom_agents.access_runtime import register_task_access_cleanup, runtime_requests
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    lead._send_task_error_response = AsyncMock()
+    register_task_access_cleanup(lead)
+    store = AccessRepository(lead.task_manager.storage_settings)
+    old_req = AccessRequestV1(
+        request_id="req-old-agent-id",
+        team_id="team",
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="earlier-agent-before-upgrade",
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.WRITE,
+        reason="Need GitHub",
+        task_id=TASK,
+        status=AccessRequestStatus.WAITING,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    other_task_req = old_req.model_copy(
+        update={"request_id": "req-other-task", "task_id": "other-task-still-running"}
+    )
+    store.create_request(old_req)
+    store.create_request(other_task_req)
+
+    record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-req"})
+    _insert_legacy_setup_run(lead, "run-old-req")
+
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=100.0) == 0
+
+    assert lead.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
+    lead._send_task_error_response.assert_awaited_once()
+    reloaded = store.get_request("req-old-agent-id")
+    assert reloaded is not None
+    assert reloaded.status is AccessRequestStatus.WITHDRAWN
+    assert reloaded.decision_note == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+    other = store.get_request("req-other-task")
+    assert other is not None and other.status is AccessRequestStatus.WAITING
+
+    # Fault isolation: a withdraw failure logs a warning without undoing the task's FAILED state or notification.
+    task2 = "task-withdraw-error"
+    assert lead.task_manager.add_task(
+        Task(task_id=task2, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    assert lead.task_manager.get_next_task_to_process() == task2
+    lead.task_manager.update_main_task_state(task2, ProgressState.IN_PROGRESS, _now())
+    lead.task_manager.update_main_task_state(task2, ProgressState.WAITING, _now())
+    store.create_request(old_req.model_copy(update={"request_id": "req-boom", "task_id": task2}))
+    record_human_interaction_blocker(lead.task_manager, task2, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-boom"})
+    _insert_legacy_setup_run(lead, "run-old-boom", task_id=task2)
+
+    real_requests = runtime_requests(lead)
+
+    class _FailingWithdrawRequests:
+        service = real_requests.service
+
+        def withdraw(self, request_id: str, *, why: str) -> object:
+            raise RuntimeError("transient withdraw error")
+
+    monkeypatch.setattr("custom_agents.access_runtime.runtime_requests", lambda _agent: _FailingWithdrawRequests())
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=200.0) == 0
+    assert lead.task_manager.get_task_from_db(task2)["status"] == ProgressState.FAILED
+    assert lead._send_task_error_response.await_count == 2
+    assert "event=unreadable_wait_withdraw_request_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_c02_c14_unreadable_setup_run_custody_lost_sends_no_message_and_keeps_record(
+    lead: SimpleNamespace,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C02/C14: RuntimeCustodyLost on TASK_RUNTIME sends no error response and leaves the new owner's wait intact."""
+
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    lead._send_task_error_response = AsyncMock()
+    store = AccessRepository(lead.task_manager.storage_settings)
+    waiting_req = AccessRequestV1(
+        request_id="req-custody-kept",
+        team_id="team",
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="earlier-agent-id",
+        requester_agent_type="TeamArchitect",
+        person_id="user-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.WRITE,
+        reason="Need GitHub",
+        task_id=TASK,
+        status=AccessRequestStatus.WAITING,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    store.create_request(waiting_req)
+    record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-custody"})
+    _insert_legacy_setup_run(lead, "run-old-custody")
+
+    # A replacement agent takes over custody of the saved runtime row.
+    new_owner = TaskManager(db_path=str(tmp_path / "manager.db"))
+    new_owner.set_owner_identity("agent-lead-replacement", "TeamArchitect", "team", "TeamArchitect")
+    assert new_owner.restore_runtime_state_for_owner_ids([AGENT_ID])
+
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead) == 0
+
+    lead._send_task_error_response.assert_not_awaited()
+    assert "event=unreadable_wait_custody_moved" in caplog.text
+    assert "event=tool_setup_run_unreadable_failed" not in caplog.text
+    assert new_owner.get_task_info(TASK) is not None
+    assert new_owner.get_task_info(TASK).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(new_owner, TASK) == {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-custody"}
+    kept = store.get_request("req-custody-kept")
+    assert kept is not None and kept.status is AccessRequestStatus.WAITING

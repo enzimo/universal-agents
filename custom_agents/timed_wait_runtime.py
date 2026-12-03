@@ -42,9 +42,12 @@ from typing import Any, Literal
 
 from access_control.identity import ISSUER_SCHEDULER
 from custom_agents import timed_waits as timed_waits_rules
-from custom_agents.custody_loss import custody_moved
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
-from custom_agents.paused_wait_resume import fail_unreadable_wait_task, resume_from_note
+from custom_agents.paused_wait_resume import (
+    fail_unreadable_wait_task,
+    failed_despite_error,
+    resume_from_note,
+)
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
     TIMED_WAIT_BLOCKER,
@@ -786,44 +789,6 @@ def _hopeless_timed_wait_snapshot(
     return task_info, blocker, pending_subtasks
 
 
-def _saved_as_failed(manager: Any, task_id: str) -> bool:
-    """Whether this agent's own records show ``task_id`` FAILED (in memory, or archived once it left memory)."""
-
-    task_info = manager.get_task_info(task_id)
-    if task_info is not None:
-        return bool(task_info.state == ProgressState.FAILED)
-    archived = manager.get_task_from_db(task_id)
-    return archived is not None and archived.get("status") == ProgressState.FAILED
-
-
-async def _failed_despite_error(agent: Any, manager: Any, task_id: str, error: Exception) -> bool:
-    """Decide whether a ``fail_task`` that raised still failed the task; re-raise when it did not."""
-
-    run_ops = manager.operations_runtime.run
-    if await run_ops(partial(_saved_as_failed, manager), task_id):
-        logger.warning(
-            "Timed wait moved to FAILED during wind-down, but a post-transition write failed; "
-            "continuing subtask stop and requester notification. "
-            "event=timed_wait_wind_down_fail_post_write_error task_id=%s agent_id=%s error_type=%s",
-            task_id,
-            getattr(agent, "id", "-"),
-            type(error).__name__,
-            exc_info=True,
-        )
-        return True
-    if custody_moved(agent, task_id, error):
-        logger.warning(
-            "Another agent took over a timed wait this winding-down worker tried to fail; "
-            "leaving it to that agent without answering or stopping its subtasks. "
-            "event=timed_wait_wind_down_custody_moved task_id=%s agent_id=%s error_type=%s",
-            task_id,
-            getattr(agent, "id", "-"),
-            type(error).__name__,
-        )
-        return False
-    raise error
-
-
 async def fail_timed_wait_outlasting_deadline(
     agent: Any,
     task_id: str,
@@ -849,7 +814,14 @@ async def fail_timed_wait_outlasting_deadline(
         try:
             failed = bool(await run_ops(manager.fail_task, task_id, message, now_iso))
         except Exception as exc:
-            failed = await _failed_despite_error(agent, manager, task_id, exc)
+            failed = await failed_despite_error(
+                agent,
+                manager,
+                task_id,
+                exc,
+                post_write_event="timed_wait_wind_down_fail_post_write_error",
+                custody_moved_event="timed_wait_wind_down_custody_moved",
+            )
         if not failed:
             return None
         try:
