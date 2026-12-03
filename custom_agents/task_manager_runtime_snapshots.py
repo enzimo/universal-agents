@@ -32,7 +32,11 @@ from typing import Any, Callable, Dict, List, Optional
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from custom_agents.runtime_state_store import TaskRuntimeSnapshotRow
-from storage.task_custody_repository import TaskCustodyTakenOver, TaskCustodyTakeover
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    STATE_HANDED_BACK,
+    TERMINAL_CUSTODY_STATES,
+)
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 
 
@@ -52,12 +56,6 @@ class RuntimeSnapshotCoordinator:
     the last saved row. A task added by the refused save itself was never
     saved here; its caller rolls the admission back and its delivery is
     retried as a new one.
-
-    A save refused because another agent took over some of this agent's
-    tasks (``TaskCustodyTakenOver``) drops those tasks from memory, saves the
-    rest and tells the custody listener (``custom_agents.custody_loss``),
-    which stops a running turn of them without a reply: their new holder runs
-    them and answers.
     """
 
     def __init__(
@@ -134,7 +132,6 @@ class RuntimeSnapshotCoordinator:
     def _persist_runtime_state(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         replay_admission: Optional[ReplayAdmission] = None,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
@@ -151,18 +148,13 @@ class RuntimeSnapshotCoordinator:
         try:
             if handoff is not None and isinstance(handoff.failure, RuntimeCustodyLost):
                 raise handoff.failure
-            while True:
-                try:
-                    return self._write_runtime_state(
-                        owner_agent_id,
-                        schedule_admission,
-                        handoff,
-                        deferred_admission_task_id,
-                        custody_takeover,
-                        replay_admission=replay_admission,
-                    )
-                except TaskCustodyTakenOver as taken:
-                    self._release_taken_tasks(taken)
+            return self._write_runtime_state(
+                owner_agent_id,
+                schedule_admission,
+                handoff,
+                deferred_admission_task_id,
+                replay_admission=replay_admission,
+            )
         except Exception as error:
             self._note_failed_save(error, handoff)
             raise
@@ -170,7 +162,6 @@ class RuntimeSnapshotCoordinator:
     def _write_runtime_state(
         self, owner_agent_id: str, schedule_admission: "ScheduleOccurrenceV1 | None",
         handoff: Optional[DeferredHandoff], deferred_admission_task_id: Optional[str],
-        custody_takeover: TaskCustodyTakeover | None,
         *,
         replay_admission: Optional[ReplayAdmission] = None,
     ) -> Optional[ReplayStatus]:
@@ -194,7 +185,6 @@ class RuntimeSnapshotCoordinator:
                 replay_admission=replay_admission,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 consume_deferred_message=consume_message,
-                custody_takeover=custody_takeover,
                 **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
             )
             if status is not ReplayStatus.NEW:
@@ -209,7 +199,6 @@ class RuntimeSnapshotCoordinator:
                 expect_existing=self._holds_custody,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 consume_deferred_message=consume_message,
-                custody_takeover=custody_takeover,
                 **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
             )
         self._holds_custody = True
@@ -228,69 +217,8 @@ class RuntimeSnapshotCoordinator:
         # A refused deferred row leaves this agent's task row and tasks alone;
         # the inbox drops its messages (deferred_message_runtime).
 
-    def _release_taken_tasks(self, taken: TaskCustodyTakenOver) -> None:
-        """Drop tasks this agent no longer holds, without saving, ending or replying.
-
-        Another agent judged this one gone and admitted a copy (2026-10-17);
-        it runs the task again from the start and answers, or already gave it
-        up again (``taken.released``, 2026-10-18): finished by that agent, or
-        given up unfinished, for example handed back after a lost lease, when
-        the lead sends it again. Either way the task is not this agent's to
-        run, and claiming it afresh would run it beside its other copy, so it
-        is dropped the same way and logged. Before each task is dropped, the
-        release callbacks stop the work it delegated and withdraw the access
-        requests it waited on (``TaskManager.add_task_release_callback``). Each
-        pass drops at least one task, so the save that follows ends.
-        """
-        refused = {**taken.holders, **taken.released}
-        dropped = tuple(sorted(task_id for task_id in refused if task_id in self.task_state.tasks))
-        if not dropped:
-            raise RuntimeError(f"A save was refused for tasks this agent does not hold: {sorted(refused)}")
-        for task_id in dropped:
-            self.operations.notify_task_released(task_id)
-            self.operations.forget_task(task_id)
-        self._log_released(taken, dropped)
-        if self._custody_lost_listener is None:
-            return
-        try:
-            self._custody_lost_listener(dropped)
-        except Exception:
-            # The tasks are already dropped; the save must still go ahead.
-            self._logger.exception(
-                "Could not tell the agent about released tasks. event=custody_listener_failed "
-                "owner_agent_id=%s task_ids=%s",
-                taken.owner_agent_id,
-                list(dropped),
-            )
-
-    def _log_released(self, taken: TaskCustodyTakenOver, dropped: tuple[str, ...]) -> None:
-        held = {task_id: taken.holders[task_id] for task_id in dropped if task_id in taken.holders}
-        finished = {task_id: taken.released[task_id] for task_id in dropped if taken.released.get(task_id)}
-        given_up = [task_id for task_id in dropped if task_id in taken.released and not taken.released[task_id]]
-        if held:
-            self._logger.warning(
-                "Another agent took over tasks of this agent's saved work; dropped them from memory "
-                "without ending or answering them. event=task_custody_taken_over owner_agent_id=%s "
-                "task_ids=%s holders=%s",
-                taken.owner_agent_id, sorted(held), held,
-            )
-        if finished:
-            self._logger.warning(
-                "Another agent took over tasks of this agent's saved work and already finished them; "
-                "dropped them from memory without ending or answering them. "
-                "event=task_custody_finished_elsewhere owner_agent_id=%s task_ids=%s finished_by=%s",
-                taken.owner_agent_id, sorted(finished), finished,
-            )
-        if given_up:
-            self._logger.warning(
-                "Another agent took over tasks of this agent's saved work and gave them up unfinished; "
-                "dropped them from memory instead of claiming them again (whoever sends them again runs "
-                "them). event=task_custody_released_elsewhere owner_agent_id=%s task_ids=%s",
-                taken.owner_agent_id, given_up,
-            )
-
     def persist_task_history(self, task_id: str) -> bool:
-        """Save this task's mutation; False means it moved elsewhere and was released."""
+        """Save this task's mutation; raises ``RuntimeCustodyLost`` if another agent took the row."""
         if not self.identity.owner_agent_id:
             return True
         handoff = pending_deferred_handoff()
@@ -306,10 +234,6 @@ class RuntimeSnapshotCoordinator:
                 deferred_message_id=None if handoff is None else handoff.message_id,
             )
             return True
-        except TaskCustodyTakenOver as taken:
-            self._release_taken_tasks(taken)
-            self._persist_runtime_state()
-            return False
         except RuntimeCustodyLost as lost:
             if handoff is not None:
                 handoff.failure = lost
@@ -428,31 +352,29 @@ class RuntimeSnapshotCoordinator:
             item.task_id for source in sources for item in source.snapshot.tasks
             if item.task_id not in source.snapshot.subtask_to_parent_map
         })
+        pending_takeover_holder: dict[str, str] = {}
+        for source in sources:
+            for item in source.snapshot.tasks:
+                if (
+                    item.task_id not in source.snapshot.subtask_to_parent_map
+                    and item.awaiting_custody
+                    and item.takeover_from_agent_id
+                ):
+                    pending_takeover_holder[item.task_id] = item.takeover_from_agent_id
         allowed = source_owner_ids | {self.identity.owner_agent_id}
         taken: dict[str, str] = {}
-        get_states = getattr(self.runtime_state_store, "get_team_custody_states", None)
-        if callable(get_states):
-            for task_id, (state, holder, stop_requested) in get_states(team_id, executed).items():
-                if state == "claimed" and holder is not None and holder not in allowed:
-                    taken[task_id] = HELD_BY_ANOTHER_AGENT
-                elif state == "handed_back":
-                    taken[task_id] = HELD_BY_ANOTHER_AGENT
-                elif stop_requested or state in {
-                    "completed",
-                    "partial",
-                    "failed",
-                    "cancelled",
-                    "rejected",
-                    "withdrawn",
-                    "expired_unsent",
-                }:
-                    taken[task_id] = ALREADY_FINISHED
-        else:
-            taken = {
-                task_id: HELD_BY_ANOTHER_AGENT
-                for task_id, row in self.runtime_state_store.get_task_custody(team_id, executed).items()
-                if row.holder_agent_id not in allowed
-            }
+        for task_id, (state, holder, stop_requested) in self.runtime_state_store.get_team_custody_states(
+            team_id, executed
+        ).items():
+            task_allowed = allowed | (
+                {pending_takeover_holder[task_id]} if task_id in pending_takeover_holder else set()
+            )
+            if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
+                taken[task_id] = HELD_BY_ANOTHER_AGENT
+            elif state == STATE_HANDED_BACK:
+                taken[task_id] = HELD_BY_ANOTHER_AGENT
+            elif stop_requested or state in TERMINAL_CUSTODY_STATES:
+                taken[task_id] = ALREADY_FINISHED
         for task_id in executed:
             if task_id in taken:
                 continue

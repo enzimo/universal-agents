@@ -38,8 +38,17 @@ HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE = "closed_schedule_inactive"
 HANDBACK_STATUS_ESCALATED = "escalated"
 # Handback reached an agent that is neither TeamLead nor the task's requester.
 HANDBACK_STATUS_CLOSED_MISROUTED = "closed_misrouted"
+HANDBACK_STATUS_CLOSING_MISROUTED = "closing_misrouted"
 # Handback task payload or target worker type could not be reconstructed.
 HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE = "closed_unreconstructable"
+HANDBACK_STATUS_CLOSING_UNRECONSTRUCTABLE = "closing_unreconstructable"
+PENDING_CLOSE_TO_CLOSED: dict[str, str] = {
+    HANDBACK_STATUS_CLOSING_MISROUTED: HANDBACK_STATUS_CLOSED_MISROUTED,
+    HANDBACK_STATUS_CLOSING_UNRECONSTRUCTABLE: HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE,
+}
+CLOSED_TO_PENDING_CLOSE: dict[str, str] = {
+    closed: pending for pending, closed in PENDING_CLOSE_TO_CLOSED.items()
+}
 HANDBACK_STATUSES = frozenset(
     {
         HANDBACK_STATUS_RECEIVED,
@@ -50,7 +59,9 @@ HANDBACK_STATUSES = frozenset(
         HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
         HANDBACK_STATUS_ESCALATED,
         HANDBACK_STATUS_CLOSED_MISROUTED,
+        HANDBACK_STATUS_CLOSING_MISROUTED,
         HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE,
+        HANDBACK_STATUS_CLOSING_UNRECONSTRUCTABLE,
     }
 )
 
@@ -86,9 +97,16 @@ class WorkerHandbackRepository:
             return connect_postgres(self.settings.postgres_dsn)
         return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
-    def record(self, handback: WorkerHandbackRecord) -> bool:
-        """Save a received handback; return False if it was already saved."""
+    def record(
+        self,
+        handback: WorkerHandbackRecord,
+        *,
+        status: str = HANDBACK_STATUS_RECEIVED,
+    ) -> bool:
+        """Save a handback with its initial status; return False if it was already saved."""
 
+        if status not in HANDBACK_STATUSES:
+            raise ValueError(f"unknown handback status: {status}")
         p = self.dialect.bind
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
@@ -102,7 +120,7 @@ class WorkerHandbackRepository:
                     handback.handed_back.task_id,
                     handback.worker_agent_id,
                     handback.handed_back.disposition,
-                    HANDBACK_STATUS_RECEIVED,
+                    status,
                     now,
                     now,
                     handback.model_dump_json(),
@@ -135,6 +153,23 @@ class WorkerHandbackRepository:
                 (team_id, HANDBACK_STATUS_RECEIVED, updated_before.isoformat()),
             ).fetchall()
         return tuple(decode_worker_handback_record(row[0]) for row in rows)
+
+    def list_pending_close(
+        self, team_id: str, *, updated_before: datetime
+    ) -> tuple[tuple[WorkerHandbackRecord, str], ...]:
+        """Closing handbacks whose custody-close ``task.stop`` still needs to complete (C27)."""
+
+        pending_statuses = tuple(sorted(PENDING_CLOSE_TO_CLOSED))
+        p = self.dialect.bind
+        placeholders = ",".join([p] * len(pending_statuses))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json, status FROM worker_task_handbacks "
+                f"WHERE team_id={p} AND status IN ({placeholders}) AND updated_at<={p} "
+                "ORDER BY received_at,handback_id",
+                (team_id, *pending_statuses, updated_before.isoformat()),
+            ).fetchall()
+        return tuple((decode_worker_handback_record(row[0]), str(row[1])) for row in rows)
 
     def list_redispatched(
         self, team_id: str, *, updated_before: datetime

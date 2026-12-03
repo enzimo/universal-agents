@@ -22,8 +22,11 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 from storage import task_custody_repository as custody
-from storage.task_custody_repository import (
-    TaskCustodyConflict, TaskCustodyFinished, TaskCustodyRow, TaskCustodyTakenOver, TaskCustodyTakeover,
+from storage.task_custody_repository import TaskCustodyFinished, TaskCustodyRow
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    STATE_HANDED_BACK,
+    TERMINAL_CUSTODY_STATES,
 )
 from storage.runtime_snapshot_layout import (
     assemble_snapshot, canonical_json, parse_storage_header,
@@ -52,9 +55,7 @@ from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
-_CLOSED_TEAM_CUSTODY_STATES = frozenset(
-    {"completed", "partial", "failed", "cancelled", "rejected", "withdrawn", "expired_unsent", "handed_back"}
-)
+_CLOSED_TEAM_CUSTODY_STATES = TERMINAL_CUSTODY_STATES | frozenset({STATE_HANDED_BACK})
 
 
 @dataclass
@@ -118,7 +119,6 @@ class RuntimeStateRepository(Protocol):
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
-        custody_takeover: TaskCustodyTakeover | None = None,
     ) -> None: ...
 
     def admit_protocol1_task_runtime(
@@ -134,7 +134,6 @@ class RuntimeStateRepository(Protocol):
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
-        custody_takeover: TaskCustodyTakeover | None = None,
     ) -> ReplayStatus: ...
 
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
@@ -351,6 +350,25 @@ class _RelationalRuntimeStateRepository:
             p = self._dialect.bind
             placeholders = ",".join(p for _ in adopted)
             allowed = set(sources) | {replacement.owner_agent_id}
+            # C26: When a replacement restarts while its takeover of a gone holder's task is
+            # still pending custody.decide, the snapshot record remembers takeover_from_agent_id;
+            # keep that former holder in the allowed set for that awaiting task.
+            pending_takeover_holder: dict[str, str] = {}
+            for tid in adopted:
+                raw_task_json = records.get(("tasks", tid))
+                if not raw_task_json:
+                    continue
+                try:
+                    parsed = json.loads(raw_task_json)
+                except (ValueError, TypeError):
+                    continue
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("awaiting_custody") is True
+                    and isinstance(parsed.get("takeover_from_agent_id"), str)
+                    and parsed["takeover_from_agent_id"].strip()
+                ):
+                    pending_takeover_holder[tid] = parsed["takeover_from_agent_id"].strip()
             rows = conn.execute(
                 f"""SELECT task_id, state, holder_agent_id, stop_requested_at
                     FROM team_services_task_custody
@@ -362,7 +380,8 @@ class _RelationalRuntimeStateRepository:
                 state = str(row[1])
                 holder = None if row[2] is None else str(row[2])
                 stop_requested = row[3] is not None
-                if state == "claimed" and holder is not None and holder not in allowed:
+                task_allowed = allowed | ({pending_takeover_holder[tid]} if tid in pending_takeover_holder else set())
+                if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
                     raise RuntimeRecoveryConflict(
                         f"Task {tid} is held by agent {holder}. (during recovery)"
                     )
@@ -489,12 +508,10 @@ class _RelationalRuntimeStateRepository:
         parts: Any,
         expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None,
-        custody_takeover: TaskCustodyTakeover | None,
         deferred_message_id: Optional[str],
         consume_deferred_message: bool,
     ) -> None:
         bind = self._dialect.bind
-        _ = custody_takeover
         previous = conn.execute(
             f"SELECT runtime_state_json FROM active_task_runtime WHERE owner_agent_id = {bind}{self._recovery_lock_clause}",
             (owner_agent_id,),
@@ -537,7 +554,6 @@ class _RelationalRuntimeStateRepository:
         runtime_state_json: str,
         expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None,
-        custody_takeover: TaskCustodyTakeover | None,
         deferred_message_id: Optional[str],
         consume_deferred_message: bool,
         replay_admission: Optional[ReplayAdmission] = None,
@@ -566,7 +582,6 @@ class _RelationalRuntimeStateRepository:
                         parts=parts,
                         expect_existing=expect_existing,
                         schedule_admission=schedule_admission,
-                        custody_takeover=custody_takeover,
                         deferred_message_id=deferred_message_id,
                         consume_deferred_message=consume_deferred_message,
                     )
@@ -582,8 +597,8 @@ class _RelationalRuntimeStateRepository:
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)
             raise
-        except (TaskCustodyConflict, TaskCustodyTakenOver):
-            raise  # expected refusals; the admitting caller or the snapshot coordinator logs them
+        except TaskCustodyFinished:
+            raise  # expected refusal; the admitting caller logs it
         except Exception:
             self._logger.exception("Failed to persist active runtime state", extra={"owner_agent_id": owner_agent_id})
             raise
@@ -592,7 +607,6 @@ class _RelationalRuntimeStateRepository:
         self, *, owner_agent_id: str, owner_agent_name: Optional[str], team_id: Optional[str],
         owner_named_agent_type: Optional[str], runtime_state_json: str, expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> None:
@@ -610,12 +624,8 @@ class _RelationalRuntimeStateRepository:
         so restart can replay unfinished handling. A recreated row without the
         message cannot authorize a stale dispatch.
 
-        Tasks entering or leaving the snapshot claim or release custody.
-        ``custody_takeover`` lets the save replace that holder's row for that
-        task (``custom_agents.task_custody``); any other held row refuses the
-        save with ``TaskCustodyConflict``. A task this owner executed in its
-        previous save whose row another agent now holds refuses the save with
-        ``TaskCustodyTakenOver`` before anything is written.
+        Entering tasks are checked against ``completed_tasks`` in the same
+        transaction and raise ``TaskCustodyFinished`` if already archived.
         """
         self._validate_and_save_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -625,7 +635,6 @@ class _RelationalRuntimeStateRepository:
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
         )
@@ -641,7 +650,6 @@ class _RelationalRuntimeStateRepository:
         expect_existing: bool,
         replay_admission: ReplayAdmission,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> ReplayStatus:
@@ -655,7 +663,6 @@ class _RelationalRuntimeStateRepository:
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
             replay_admission=replay_admission,
@@ -707,8 +714,6 @@ class _RelationalRuntimeStateRepository:
                 conn.execute(f"UPDATE active_task_runtime SET updated_at = {bind} WHERE owner_agent_id = {bind}",
                              (datetime.now(timezone.utc).isoformat(), owner_agent_id))
                 conn.commit()
-        except TaskCustodyTakenOver:
-            raise  # the coordinator releases this task and logs the refusal
         except RuntimeCustodyLost as lost:
             # The coordinator knows whether this owner ever saved and logs which case it is.
             self._logger.warning(
@@ -856,7 +861,7 @@ class _RelationalRuntimeStateRepository:
                 ).fetchall()
                 for row in rows:
                     tid = str(row[1])
-                    if str(row[2]) == "claimed" and row[3] is not None:
+                    if str(row[2]) == STATE_CLAIMED and row[3] is not None:
                         found[tid] = TaskCustodyRow(
                             team_id=str(row[0]),
                             task_id=tid,

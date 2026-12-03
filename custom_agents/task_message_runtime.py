@@ -21,14 +21,11 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_custody import (
     CUSTODY_FINISHED_MEANWHILE,
-    CUSTODY_HANDED_BACK,
-    CUSTODY_RELEASED_MEANWHILE,
-    CUSTODY_TAKEN_MEANWHILE,
     CustodyDecision,
     log_dropped_copy,
 )
 from custom_agents.task_custody import check_admission as check_task_custody
-from storage.task_custody_repository import TaskCustodyConflict, TaskCustodyFinished, TaskCustodyReleased
+from storage.task_custody_repository import TaskCustodyFinished
 from custom_agents.worker_handback_runtime import apply_redispatch_notice
 from custom_agents.conversation_attachments import (
     QUESTION_ANSWER_MESSAGE_TYPE,
@@ -1559,60 +1556,15 @@ async def _finished_by_team(
 
 async def _admit_with_custody(
     self: Any,
-    custody: CustodyDecision,
-    admit: Callable[[Optional[str]], Awaitable[bool]],
-    task_id: str,
+    admit: Callable[[], Awaitable[bool]],
     msg_header: MessageHeader,
     source_queue_name: Optional[str],
 ) -> Optional[bool]:
-    """Run the admission save with the custody decision; None when the copy was dropped (logged)."""
+    """Run the admission save; return None when the copy was dropped because the task was already archived."""
     try:
-        return await admit(custody.takeover_from)
+        return await admit()
     except TaskCustodyFinished as finished:
         await _drop_finished_copy(self, finished, msg_header, source_queue_name)
-        return None
-    except TaskCustodyReleased as released:
-        return await _admit_after_holder_released(
-            self, custody, released, admit, msg_header, source_queue_name
-        )
-    except TaskCustodyConflict as conflict:
-        # Another agent claimed it between the check and the save.
-        log_dropped_copy(self, task_id, CUSTODY_TAKEN_MEANWHILE, conflict.holder_agent_id)
-        return None
-
-
-async def _admit_after_holder_released(
-    self: Any,
-    custody: CustodyDecision,
-    released: TaskCustodyReleased,
-    admit: Callable[[Optional[str]], Awaitable[bool]],
-    msg_header: MessageHeader,
-    source_queue_name: Optional[str],
-) -> Optional[bool]:
-    """Admit or drop a copy whose holder released the task before the takeover's save.
-
-    The holder named by the takeover was alive after all (2026-10-17). A
-    task it finished is in the team's archive: the copy is dropped. A task it
-    handed back after losing its lease is free, and this copy is the one the
-    lead re-sent for it: it is admitted without a takeover. A holder judged
-    gone that released the task otherwise (it handed it back, or dropped it
-    because another agent holds it) left it to someone else: the copy is
-    dropped, never claimed afresh. Returns the admission result, or None when
-    the copy was dropped.
-    """
-    task_id = released.task_id
-    if await _finished_by_team(self, task_id, msg_header, source_queue_name):
-        return None
-    if custody.reason != CUSTODY_HANDED_BACK:
-        log_dropped_copy(self, task_id, CUSTODY_RELEASED_MEANWHILE, released.holder_agent_id)
-        return None
-    try:
-        return await admit(None)
-    except TaskCustodyFinished as finished:
-        await _drop_finished_copy(self, finished, msg_header, source_queue_name)
-        return None
-    except TaskCustodyConflict as conflict:
-        log_dropped_copy(self, task_id, CUSTODY_TAKEN_MEANWHILE, conflict.holder_agent_id)
         return None
 
 
@@ -1767,7 +1719,7 @@ async def _handle_task_request(
     else:
         awaiting_since = None
 
-    async def admit(takeover_from: Optional[str]) -> bool:
+    async def admit() -> bool:
         if replay_admission is not None:
             from custom_agents.task_manager import admit_task_with_replay
 
@@ -1779,7 +1731,6 @@ async def _handle_task_request(
                 owner_person_id=owner_person_id,
                 handled_at=message_handled_at,
                 handled_queue_name=source_queue_name,
-                custody_takeover_from=takeover_from,
                 replay_admission=replay_admission,
                 protocol1_custody=protocol1_custody,
                 awaiting_custody=awaiting_custody if protocol1_custody else False,
@@ -1797,7 +1748,6 @@ async def _handle_task_request(
             owner_person_id=owner_person_id,
             handled_at=message_handled_at,
             handled_queue_name=source_queue_name,
-            custody_takeover_from=takeover_from,
             protocol1_custody=protocol1_custody,
             awaiting_custody=awaiting_custody if protocol1_custody else False,
             awaiting_custody_since=awaiting_since,
@@ -1806,7 +1756,7 @@ async def _handle_task_request(
         )
 
     admitted = await _admit_with_custody(
-        self, custody, admit, task_request.task_id, msg_header, source_queue_name
+        self, admit, msg_header, source_queue_name
     )
     if replay_admission is not None and replay_status_box:
         from storage.protocol1_replay_ledger import ReplayStatus

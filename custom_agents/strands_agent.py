@@ -2745,6 +2745,8 @@ class UniversalAgent(BaseModel):
         msg_header: MessageHeader,
         msg_meta: MessageMeta,
         error_message: str,
+        *,
+        custody_token: Optional[int] = None,
     ) -> None:
         failed_at = datetime.now(timezone.utc).isoformat()
         error_list = task_message_runtime._task_error_response_errors(
@@ -2815,6 +2817,7 @@ class UniversalAgent(BaseModel):
             team_id=publish_team_id
             if publish_team_id and publish_team_id != self.team_id
             else None,
+            custody_token=custody_token,
         )
 
     def _ensure_schedule_store(self) -> ScheduleStore:

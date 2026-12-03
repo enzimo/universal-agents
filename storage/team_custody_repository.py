@@ -28,7 +28,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable, Literal, Mapping, Optional
+from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 
 from storage.config import StorageSettings
 from storage.operation_outcomes import (
@@ -2938,6 +2938,193 @@ class TeamCustodyRepository:
                 record=updated,
                 outbox_entries=tuple(outbox_entries),
             )
+
+    @staticmethod
+    def _has_table(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
+        if dialect == POSTGRES:
+            row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
+            return row is not None and row[0] is not None
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        )
+
+    @classmethod
+    def list_open_claimed_tasks_for_owners(
+        cls,
+        conn: Any,
+        dialect: SqlDialect,
+        *,
+        team_id: str,
+        owner_agent_ids: Sequence[str],
+    ) -> list[str]:
+        """Return task ids currently claimed by any of ``owner_agent_ids`` in ``team_services_task_custody``."""
+
+        owners = sorted({str(owner).strip() for owner in owner_agent_ids if str(owner).strip()})
+        if not owners or not cls._has_table(conn, dialect, TEAM_CUSTODY_TABLE):
+            return []
+        p = dialect.bind
+        placeholders = ",".join(p for _ in owners)
+        rows = conn.execute(
+            f"""SELECT task_id FROM {TEAM_CUSTODY_TABLE}
+                WHERE team_id = {p}
+                  AND state = {p}
+                  AND holder_agent_id IN ({placeholders})
+                ORDER BY task_id""",
+            (team_id, STATE_CLAIMED, *owners),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    @classmethod
+    def close_retired_holders_in_tx(
+        cls,
+        conn: Any,
+        dialect: SqlDialect,
+        *,
+        team_id: str,
+        owner_agent_ids: Sequence[str],
+        reason: str,
+        now: datetime,
+    ) -> list[str]:
+        """Close open ``claimed`` custody rows held by retired snapshot owners in the caller's transaction (C28).
+
+        Used by offline snapshot retirement (``storage.runtime_snapshot_maintenance.retire_runtime_snapshots``)
+        while runtimes are stopped. Marks ``team_view_dirty = 1`` so ``team_services`` reconciles
+        ``UA1_TEAM_VIEW_<team>`` on next startup.
+        """
+
+        task_ids = cls.list_open_claimed_tasks_for_owners(
+            conn, dialect, team_id=team_id, owner_agent_ids=owner_agent_ids
+        )
+        if not task_ids:
+            return []
+        p = dialect.bind
+        placeholders = ",".join(p for _ in task_ids)
+        now_text = _iso_utc(now)
+        conn.execute(
+            f"""UPDATE {TEAM_CUSTODY_TABLE}
+                SET state = {p},
+                    progress_state = 'cancelled',
+                    stop_requested_at = COALESCE(stop_requested_at, {p}),
+                    ended_at = COALESCE(ended_at, {p}),
+                    authority_token_json = NULL,
+                    team_view_sequence = team_view_sequence + 1,
+                    team_view_dirty = 1,
+                    team_view_delete_after = COALESCE(team_view_delete_after, {p}),
+                    updated_at = {p}
+                WHERE team_id = {p}
+                  AND state = {p}
+                  AND task_id IN ({placeholders})""",
+            (
+                STATE_CANCELLED,
+                now_text,
+                now_text,
+                now_text,
+                now_text,
+                team_id,
+                STATE_CLAIMED,
+                *task_ids,
+            ),
+        )
+        _LOGGER.info(
+            "Closed %d open claimed custody row(s) for retired snapshot owner(s). "
+            "event=custody_retired_holders_closed team_id=%s reason=%s",
+            len(task_ids),
+            team_id,
+            reason,
+        )
+        return task_ids
+
+    def close_finished_legacy_migrated_rows(
+        self,
+        team_id: str,
+        *,
+        now: datetime,
+    ) -> list[TeamTaskCustodyRecord]:
+        """Close migrated pre-0.10 custody rows whose task ended without a protocol 1 ``task.result`` (C28).
+
+        Records migrated from ``runtime_task_custody`` (``requester_id == LEGACY_MIGRATION_REQUESTER``)
+        may belong to background/no-reply runs that never publish a protocol 1 ``task.result``.
+        During ``team_services`` upkeep, any such open ``claimed`` row whose task is either archived
+        in ``completed_tasks`` or no longer present in ``active_task_runtime_records`` for its holder
+        is transitioned to a terminal state cleanly.
+        """
+
+        now_text = _iso_utc(now)
+        p = self.dialect.bind
+        closed: list[TeamTaskCustodyRecord] = []
+        with self._connect() as conn:
+            conn.begin_write()
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND requester_id = {p}
+                      AND state = {p}
+                    ORDER BY updated_at ASC, task_id ASC{self._lock_clause()}""",
+                (team_id, LEGACY_MIGRATION_REQUESTER, STATE_CLAIMED),
+            ).fetchall()
+            if not rows:
+                conn.commit()
+                return []
+            has_archive = self._has_table(conn, self.dialect, "completed_tasks")
+            has_runtime_records = self._has_table(conn, self.dialect, "active_task_runtime_records")
+            for raw in rows:
+                record = _row_to_record(raw)
+                terminal_state: Optional[str] = None
+                if has_archive:
+                    archived = conn.execute(
+                        f"SELECT status FROM completed_tasks WHERE team_id = {p} AND task_id = {p} LIMIT 1",
+                        (team_id, record.task_id),
+                    ).fetchone()
+                    if archived is not None:
+                        raw_status = str(archived[0] or "").lower()
+                        if raw_status == STATE_FAILED:
+                            terminal_state = STATE_FAILED
+                        elif raw_status == STATE_CANCELLED:
+                            terminal_state = STATE_CANCELLED
+                        else:
+                            terminal_state = STATE_COMPLETED
+                if terminal_state is None and has_runtime_records and record.holder_agent_id:
+                    still_saved = conn.execute(
+                        f"""SELECT 1 FROM active_task_runtime_records
+                            WHERE owner_agent_id = {p} AND section = {p} AND record_id = {p} LIMIT 1""",
+                        (record.holder_agent_id, "tasks", record.task_id),
+                    ).fetchone()
+                    if still_saved is None:
+                        terminal_state = STATE_COMPLETED
+                if terminal_state is None:
+                    continue
+                progress_state = _PROGRESS_FOR_OUTCOME.get(terminal_state, "completed")
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = {p},
+                            ended_at = COALESCE(ended_at, {p}),
+                            authority_token_json = NULL,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = COALESCE(team_view_delete_after, {p}),
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p} AND state = {p}""",
+                    (
+                        terminal_state,
+                        progress_state,
+                        now_text,
+                        now_text,
+                        now_text,
+                        team_id,
+                        record.task_id,
+                        STATE_CLAIMED,
+                    ),
+                )
+                updated = self._select_one(conn, team_id, record.task_id)
+                if updated is not None:
+                    closed.append(updated)
+            conn.commit()
+        return closed
 
 
 __all__ = [

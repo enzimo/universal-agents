@@ -1307,19 +1307,19 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     await rx._dispatch_with_wpi(delivery)
     assert held == [("invalid_body", TEAM, "/body/custody_window")]
 
-    # _task_custody_version_for prefers confirmed protocol 1 custody_token over legacy custody_version.
+    # _task_custody_version_for reads confirmed protocol 1 custody_token and defaults to 1 (no legacy custody_version fallback).
     fake_agent = SimpleNamespace(
         task_manager=SimpleNamespace(
-            get_task_info=lambda _tid: SimpleNamespace(custody_token=3, custody_version=1)
+            get_task_info=lambda _tid: SimpleNamespace(custody_token=3)
         )
     )
     assert _task_custody_version_for(fake_agent, "t_dlq") == 3
-    legacy_agent = SimpleNamespace(
+    unconfirmed_agent = SimpleNamespace(
         task_manager=SimpleNamespace(
-            get_task_info=lambda _tid: SimpleNamespace(custody_token=None, custody_version=2)
+            get_task_info=lambda _tid: SimpleNamespace(custody_token=None)
         )
     )
-    assert _task_custody_version_for(legacy_agent, "t_legacy") == 2
+    assert _task_custody_version_for(unconfirmed_agent, "t_unconfirmed") == 1
 
 
 @pytest.mark.asyncio

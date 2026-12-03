@@ -565,17 +565,16 @@ async def test_lead_rejects_handbacks_it_cannot_attribute(lead):
         )
     assert exc_info.value.reason == "not_holder"
 
-    # (2) Non-lead agent that is not the task's requester -> closes handback as misrouted (C22).
+    # (2) Non-lead agent that is not the task's requester and cannot close custody -> DeliveryRefused("not_holder") (C27).
     lead.is_team_lead = False
-    saved = await handle_protocol1_task_handback(
-        lead,
-        decoded=_decoded_handback(worker="worker_1", launch="launch_1"),
-    )
-    assert saved is False
+    with pytest.raises(DeliveryRefused) as exc_info_misrouted:
+        await handle_protocol1_task_handback(
+            lead,
+            decoded=_decoded_handback(worker="worker_1", launch="launch_1"),
+        )
+    assert exc_info_misrouted.value.reason == "not_holder"
     hb_repo = WorkerHandbackRepository(lead.task_manager.storage_settings)
-    rows = hb_repo.list_for_task("team", "t1")
-    assert len(rows) == 1
-    assert hb_repo.status(rows[0].handback_id, "team") == "closed_misrouted"
+    assert hb_repo.list_for_task("team", "t1") == ()
 
 
 # --- access requests of failed waiting tasks ---------------------------------

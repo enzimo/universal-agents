@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.protocol1_custody_runtime import _run_tm_op
+from custom_agents.protocol1_custody_runtime import run_tm_op
 from custom_agents.worker_interruption_escalation import (
     escalate_interruptions,
     interruption_limit,
@@ -55,8 +55,9 @@ from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from id_generation import new_id
 from storage.agent_launch_repository import AgentLaunchRepository
-from storage.team_custody_repository import SCHEDULE_OCCURRENCE_REQUESTER
+from storage.team_custody_repository import SCHEDULE_OCCURRENCE_REQUESTER, STATE_HANDED_BACK
 from storage.worker_handback_repository import (
+    CLOSED_TO_PENDING_CLOSE,
     HANDBACK_STATUS_CLOSED_CANCELLED,
     HANDBACK_STATUS_CLOSED_FINISHED,
     HANDBACK_STATUS_CLOSED_MISROUTED,
@@ -66,12 +67,32 @@ from storage.worker_handback_repository import (
     HANDBACK_STATUS_RECEIVED,
     HANDBACK_STATUS_REDISPATCHED,
     HANDBACK_STATUS_SUPERSEDED,
+    PENDING_CLOSE_TO_CLOSED,
     WorkerHandbackRepository,
 )
 
 # Pending handbacks retried by the scheduler pass wait this long between
 # attempts, so one handback that keeps failing cannot flood the log.
 HANDBACK_RETRY_INTERVAL_SECONDS = 30.0
+# Scheduler outcomes for top-level scheduled handback signing that cannot change on retry (C25).
+_PERMANENT_SCHEDULED_SIGN_REASONS = frozenset(
+    {
+        "owner_inactive",
+        "not_found",
+        "heartbeat_item_not_found",
+        "schedule_stopped",
+        "scheduled_job_mismatch",
+    }
+)
+
+
+class _PermanentScheduledAuthorityRefusal(RuntimeError):
+    """Scheduler refusal for a top-level scheduled handback that will never succeed on retry (C25)."""
+
+    def __init__(self, message: str, *, reason: str, closing_status: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.closing_status = closing_status
 # Why a worker returned a task, by its evidence's cause (module docstring).
 _WHY_RETURNED: dict[str, str] = {
     WIND_DOWN_LEASE_LOST: "after losing its launch lease",
@@ -113,7 +134,7 @@ def _can_send_team_stop(agent: Any) -> bool:
         return False
     if getattr(agent, "is_team_lead", False):
         return True
-    identity_provider = getattr(bridge, "_identity_provider", None)
+    identity_provider = getattr(bridge, "identity_provider", None)
     if callable(identity_provider):
         try:
             identity = identity_provider()
@@ -131,9 +152,18 @@ async def _close_handback_custody(
     handback_id: str,
     status: str,
 ) -> None:
-    """Close a handed-back task's ``team_services`` custody row via ``task.stop`` on ``work.team`` (C22)."""
+    """Close a handed-back task's ``team_services`` custody row via ``task.stop`` on ``work.team`` (C22, C27)."""
 
     if not _can_send_team_stop(agent):
+        agent._logger.warning(
+            "Agent is not authorized to send task.stop to close handed-back task custody; "
+            "leaving custody closure to the TeamLead or team_services. "
+            "event=worker_handback_custody_close_not_authorized agent_id=%s task_id=%s handback_id=%s status=%s",
+            agent.id,
+            task_id,
+            handback_id,
+            status,
+        )
         return
     from custom_agents.protocol1_control_work import deterministic_stop_id, send_protocol1_task_stop
 
@@ -431,12 +461,13 @@ async def _ensure_scheduled_redispatch_authority(
     schedule_id: str,
     meta: MessageMeta,
 ) -> MessageMeta:
-    """Require a valid scheduler-signed ``root_task`` token for a scheduled pool redispatch (C21 Choice A).
+    """Require a valid scheduler-signed ``root_task`` token for a top-level scheduled pool redispatch (C21, C25).
 
     Reuses an existing unexpired ``root_task`` token bound to ``task_id`` when present; otherwise
     asks ``svc.scheduler`` via ``run_context.sign(claim_purpose='lead_handback_redispatch')``.
-    Raises ``RuntimeError`` (with a warning naming the cause) if no valid token can be obtained so
-    the lead never publishes an unsigned scheduled redispatch.
+    Raises ``_PermanentScheduledAuthorityRefusal`` on permanent scheduler refusals so the caller
+    settles the handback and closes custody; raises ``RuntimeError`` on transient failures so the
+    handback stays ``received`` for retry and never publishes unsigned.
     """
 
     gw_ctx = getattr(meta, "gateway_context", None)
@@ -457,18 +488,23 @@ async def _ensure_scheduled_redispatch_authority(
         )
         raise RuntimeError(f"Scheduled handback redispatch cannot be signed ({reason})")
 
-    row = await _run_tm_op(agent.task_manager, store.get_row, schedule_id)
+    row = await run_tm_op(agent.task_manager, store.get_row, schedule_id)
     if row is None:
         reason = "schedule_row_missing"
         agent._logger.warning(
-            "Cannot redispatch scheduled task without a signed authority token because its schedule row is gone. "
-            "event=worker_handback_scheduled_authority_failed agent_id=%s task_id=%s schedule_id=%s reason=%s",
+            "Cannot redispatch scheduled task without a signed authority token because its schedule row is gone; "
+            "closing handback. event=worker_handback_scheduled_authority_failed "
+            "agent_id=%s task_id=%s schedule_id=%s reason=%s",
             agent.id,
             task_id,
             schedule_id,
             reason,
         )
-        raise RuntimeError(f"Scheduled handback redispatch cannot be signed ({reason})")
+        raise _PermanentScheduledAuthorityRefusal(
+            f"Scheduled handback redispatch cannot be signed ({reason})",
+            reason=reason,
+            closing_status=HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
+        )
 
     from custom_agents.scheduled_run_contexts import sign_handback_redispatch_for_protocol1
     from custom_agents.task_context_runtime import run_owner
@@ -493,6 +529,35 @@ async def _ensure_scheduled_redispatch_authority(
             schedule_id,
             reason,
         )
+        if reason in _PERMANENT_SCHEDULED_SIGN_REASONS:
+            raise _PermanentScheduledAuthorityRefusal(
+                f"Scheduled handback redispatch for task {task_id} (schedule {schedule_id}) permanently refused: {reason}",
+                reason=reason,
+                closing_status=HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
+            )
+        if reason == "claim_not_held":
+            from custom_agents.protocol1_control_work import get_team_custody_repository
+
+            custody_repo = get_team_custody_repository(agent)
+            custody_row = (
+                await asyncio.to_thread(custody_repo.get, str(agent.team_id), task_id)
+                if custody_repo is not None
+                else None
+            )
+            if custody_row is not None:
+                if custody_row.is_terminal:
+                    raise _PermanentScheduledAuthorityRefusal(
+                        f"Scheduled handback redispatch for task {task_id} refused ({reason}); custody already terminal.",
+                        reason=reason,
+                        closing_status=HANDBACK_STATUS_CLOSED_FINISHED,
+                    )
+                if custody_row.state == STATE_HANDED_BACK:
+                    raise _PermanentScheduledAuthorityRefusal(
+                        f"Scheduled handback redispatch for task {task_id} permanently refused ({reason}) "
+                        "while custody is confirmed handed_back.",
+                        reason=reason,
+                        closing_status=HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
+                    )
         raise RuntimeError(
             f"Scheduled handback redispatch for task {task_id} (schedule {schedule_id}) failed signing: {reason}"
         )
@@ -508,7 +573,7 @@ async def _record_and_close_unhandled_handback(
     closing_status: str,
     summary_note: str,
 ) -> None:
-    """Persist a closing ``WorkerHandbackRecord`` and close ``team_services`` custody (C22(3))."""
+    """Persist a closing ``WorkerHandbackRecord`` under a non-redispatchable closing status and close custody (C22, C27)."""
 
     task_id = str(decoded.task_id)
     team_id = str(agent.team_id)
@@ -570,8 +635,15 @@ async def _record_and_close_unhandled_handback(
     storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
     if storage_settings is not None:
         repository = _handback_repository(agent)
-        await _run_tm_op(agent.task_manager, repository.record, record)
-        await _settle(agent, repository, record, closing_status)
+        # C27: Save directly under a non-redispatchable closing-pending status (NEVER 'received')
+        # so a failed custody close can be retried to close custody without ever publishing a task.request.
+        initial_status = CLOSED_TO_PENDING_CLOSE.get(closing_status, closing_status)
+        await run_tm_op(agent.task_manager, partial(repository.record, record, status=initial_status))
+        try:
+            await _settle(agent, repository, record, closing_status)
+        except Exception:
+            await run_tm_op(agent.task_manager, repository.touch, record.handback_id, agent.team_id)
+            raise
     else:
         await _close_handback_custody(
             agent,
@@ -590,7 +662,7 @@ async def record_and_process_handback(
     """Persist one verified ``WorkerHandbackRecord`` and run escalation/redispatch; True when newly saved."""
 
     repository = _handback_repository(agent)
-    saved: bool = await _run_tm_op(agent.task_manager, repository.record, handback)
+    saved: bool = await run_tm_op(agent.task_manager, repository.record, handback)
     agent._logger.warning(
         "Worker returned a task %s. "
         "event=worker_task_handback_received agent_id=%s handback_id=%s "
@@ -607,13 +679,20 @@ async def record_and_process_handback(
         handback.evidence.cause,
         not saved,
     )
-    status = await _run_tm_op(agent.task_manager, repository.status, handback.handback_id, agent.team_id)
+    status = await run_tm_op(agent.task_manager, repository.status, handback.handback_id, agent.team_id)
     if status == HANDBACK_STATUS_RECEIVED:
         await _process_safely(
             agent,
             repository,
             handback,
             delegated_already_requeued=delegated_already_requeued,
+        )
+    elif status in PENDING_CLOSE_TO_CLOSED:
+        await _retry_closing_handback_safely(
+            agent,
+            repository,
+            handback,
+            PENDING_CLOSE_TO_CLOSED[status],
         )
     return saved
 
@@ -629,8 +708,20 @@ async def handle_protocol1_task_handback(
 
     task_id = str(decoded.task_id)
     team_id = str(agent.team_id)
-    parent_id = await _run_tm_op(agent.task_manager, agent.task_manager.get_parent_task_id, task_id)
+    parent_id = await run_tm_op(agent.task_manager, agent.task_manager.get_parent_task_id, task_id)
     if not getattr(agent, "is_team_lead", False) and parent_id is None:
+        if not _can_send_team_stop(agent):
+            # C27: A worker that cannot send task.stop must refuse a misrouted handback rather than
+            # silently recording closed_misrouted while leaving team_services custody in handed_back.
+            agent._logger.warning(
+                "Refused misrouted protocol 1 task.handback on an agent that is neither the TeamLead "
+                "nor the task's requester and cannot close custody. "
+                "event=worker_handback_misrouted_refused agent_id=%s handback_id=%s task_id=%s",
+                agent.id,
+                decoded.handback_id,
+                task_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id)
         agent._logger.warning(
             "A protocol 1 task.handback reached an agent that is neither the TeamLead nor the task's requester; closing. "
             "event=worker_handback_misrouted agent_id=%s handback_id=%s task_id=%s",
@@ -651,7 +742,7 @@ async def handle_protocol1_task_handback(
     launch: Any = None
     storage_settings = getattr(agent.task_manager, "storage_settings", None)
     if decoded.launch_id and storage_settings is not None:
-        launch = await _run_tm_op(
+        launch = await run_tm_op(
             agent.task_manager,
             lambda: AgentLaunchRepository(storage_settings).get(decoded.launch_id, team_id),
         )
@@ -678,7 +769,7 @@ async def handle_protocol1_task_handback(
             )
         )
 
-    reconstructed = await _run_tm_op(agent.task_manager, _reconstruct)
+    reconstructed = await run_tm_op(agent.task_manager, _reconstruct)
     if reconstructed is None:
         agent._logger.warning(
             "Could not reconstruct original task payload for protocol 1 task.handback; closing handback and custody. "
@@ -733,8 +824,30 @@ async def handle_protocol1_task_handback(
     )
 
 
+async def _retry_closing_handback_safely(
+    agent: Any,
+    repository: WorkerHandbackRepository,
+    handback: WorkerHandbackRecord,
+    closing_status: str,
+) -> None:
+    """Retry closing custody for a pending-close handback without ever publishing task.request (C27)."""
+
+    try:
+        await _settle(agent, repository, handback, closing_status)
+    except Exception:
+        await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
+        agent._logger.exception(
+            "Closing handback custody stop failed; the lead will retry closing custody without redispatching. "
+            "event=worker_handback_close_retry_failed agent_id=%s handback_id=%s task_id=%s target_status=%s",
+            agent.id,
+            handback.handback_id,
+            handback.handed_back.task_id,
+            closing_status,
+        )
+
+
 async def process_pending_handbacks(agent: Any) -> None:
-    """Retry handbacks not yet settled; called on each lead scheduler pass."""
+    """Retry handbacks not yet settled (and pending custody closes); called on each lead scheduler pass."""
 
     if not getattr(agent, "is_team_lead", False):
         return
@@ -745,8 +858,15 @@ async def process_pending_handbacks(agent: Any) -> None:
         retry_before = datetime.now(timezone.utc) - timedelta(
             seconds=HANDBACK_RETRY_INTERVAL_SECONDS
         )
-        pending = await agent.task_manager.operations_runtime.run(
-            partial(repository.list_pending, agent.team_id), updated_before=retry_before
+        pending = await run_tm_op(
+            agent.task_manager,
+            partial(repository.list_pending, agent.team_id),
+            updated_before=retry_before,
+        )
+        pending_close = await run_tm_op(
+            agent.task_manager,
+            partial(repository.list_pending_close, agent.team_id),
+            updated_before=retry_before,
         )
     except Exception:
         agent._logger.exception(
@@ -757,6 +877,10 @@ async def process_pending_handbacks(agent: Any) -> None:
         return
     for handback in pending:
         await _process_safely(agent, repository, handback)
+    for handback, pending_status in pending_close:
+        target_status = PENDING_CLOSE_TO_CLOSED.get(pending_status)
+        if target_status is not None:
+            await _retry_closing_handback_safely(agent, repository, handback, target_status)
 
 
 async def _process_safely(
@@ -774,7 +898,7 @@ async def _process_safely(
             delegated_already_requeued=delegated_already_requeued,
         )
     except Exception:
-        await _run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
+        await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
         agent._logger.exception(
             "Returned task could not be sent out again; the lead will retry. "
             "event=worker_handback_redispatch_failed agent_id=%s handback_id=%s "
@@ -792,8 +916,17 @@ async def _process_handback(
     *,
     delegated_already_requeued: bool = False,
 ) -> None:
+    current_status = await run_tm_op(
+        agent.task_manager, repository.status, handback.handback_id, agent.team_id
+    )
+    if current_status in PENDING_CLOSE_TO_CLOSED:
+        await _settle(agent, repository, handback, PENDING_CLOSE_TO_CLOSED[current_status])
+        return
+    if current_status is not None and current_status != HANDBACK_STATUS_RECEIVED:
+        return
+
     task_id = handback.handed_back.task_id
-    skip_status = await _run_tm_op(
+    skip_status = await run_tm_op(
         agent.task_manager, partial(_settled_status, agent.task_manager), task_id
     )
     if (
@@ -809,7 +942,7 @@ async def _process_handback(
     ):
         # Counted before the schedule rules: a run that is not rerun still
         # belongs to the streak of interruptions.
-        streak = await _run_tm_op(
+        streak = await run_tm_op(
             agent.task_manager,
             partial(interruption_streak, agent, repository),
             handback,
@@ -824,16 +957,36 @@ async def _process_handback(
         await _settle(agent, repository, handback, skip_status)
         return
 
-    # C21 (Choice A): Scheduled runs must carry a valid scheduler-signed root_task token before
-    # publishing task.request; failure raises so the handback stays 'received' for retry.
+    # C21 (Choice A) + C25: Ask svc.scheduler ONLY for top-level scheduled runs (no parent task).
+    # Subtasks delegated inside a scheduled run keep the root-bound token they were delegated with.
     effective_handback = handback
-    if handback.handed_back.schedule_id is not None:
-        signed_meta = await _ensure_scheduled_redispatch_authority(
-            agent,
-            task_id=task_id,
-            schedule_id=handback.handed_back.schedule_id,
-            meta=handback.handed_back.meta,
-        )
+    is_subtask = bool(handback.handed_back.task.parent_task_id) or (
+        await run_tm_op(agent.task_manager, agent.task_manager.get_parent_task_id, task_id) is not None
+    )
+    if handback.handed_back.schedule_id is not None and not is_subtask:
+        try:
+            signed_meta = await _ensure_scheduled_redispatch_authority(
+                agent,
+                task_id=task_id,
+                schedule_id=handback.handed_back.schedule_id,
+                meta=handback.handed_back.meta,
+            )
+        except _PermanentScheduledAuthorityRefusal as refusal:
+            records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
+            if records is not None:
+                occ = await run_tm_op(agent.task_manager, records.for_task, task_id, agent.team_id)
+                if occ is not None and occ.finished_at_utc is None:
+                    await run_tm_op(
+                        agent.task_manager,
+                        partial(
+                            records.supersede_run,
+                            task_id,
+                            agent.team_id,
+                            reason=f"scheduler_refused:{refusal.reason}",
+                        ),
+                    )
+            await _settle(agent, repository, handback, refusal.closing_status)
+            return
         if signed_meta is not handback.handed_back.meta:
             effective_handback = handback.model_copy(
                 update={
@@ -843,7 +996,7 @@ async def _process_handback(
                 }
             )
 
-    interruptions = await _run_tm_op(
+    interruptions = await run_tm_op(
         agent.task_manager, repository.interruption_count, agent.team_id, task_id
     )
     # Requeue before publishing, as delegated tasks are recorded before they
@@ -853,7 +1006,7 @@ async def _process_handback(
         requeued = True
         update_state_fn = getattr(agent.task_manager, "update_main_task_state", None)
         if callable(update_state_fn):
-            await _run_tm_op(
+            await run_tm_op(
                 agent.task_manager,
                 update_state_fn,
                 task_id,
@@ -861,14 +1014,14 @@ async def _process_handback(
                 datetime.now(timezone.utc).isoformat(),
             )
     else:
-        requeued = await _run_tm_op(
+        requeued = await run_tm_op(
             agent.task_manager, partial(_requeue_lead_subtask, agent, handback.worker_agent_id), task_id
         )
     sequence = await _publish_redispatch(agent, effective_handback, interruptions)
     if requeued:
         from custom_agents.delegated_work_runtime import record_publish_sequence
 
-        await _run_tm_op(
+        await run_tm_op(
             agent.task_manager,
             partial(record_publish_sequence, agent, subtask_id=task_id, publish_sequence=sequence),
         )
@@ -900,21 +1053,21 @@ async def _scheduled_run_status(agent: Any, task_id: str) -> str | None:
     records = getattr(store, "worker_records", None)
     if records is None:
         return None
-    occurrence = await _run_tm_op(
+    occurrence = await run_tm_op(
         agent.task_manager, records.for_task, task_id, agent.team_id
     )
     if occurrence is None:
         return None
     if occurrence.finished_at_utc is not None:
         return HANDBACK_STATUS_CLOSED_FINISHED
-    blocked = await _run_tm_op(
+    blocked = await run_tm_op(
         agent.task_manager, partial(_rerun_blocker, agent, store), occurrence
     )
     if blocked is None:
         return None
     status: str = blocked[0]
     reason: str = blocked[1]
-    await _run_tm_op(
+    await run_tm_op(
         agent.task_manager, partial(records.supersede_run, task_id, agent.team_id, reason=reason)
     )
     agent._logger.warning(
@@ -1085,7 +1238,7 @@ async def _settle(
             handback_id=handback.handback_id,
             status=status,
         )
-    await _run_tm_op(
+    await run_tm_op(
         agent.task_manager, repository.set_status, handback.handback_id, agent.team_id, status
     )
     if status != HANDBACK_STATUS_REDISPATCHED:
@@ -1223,15 +1376,15 @@ async def handle_protocol1_confirmation_timeout_handback(
     from storage.delegated_task_repository import DELEGATED_FAILED
 
     task_manager = agent.task_manager
-    parent_task_id = await _run_tm_op(task_manager, task_manager.get_parent_task_id, task_id)
+    parent_task_id = await run_tm_op(task_manager, task_manager.get_parent_task_id, task_id)
     if not parent_task_id:
         return "ignored"
-    info = await _run_tm_op(task_manager, task_manager.get_task_info, task_id)
+    info = await run_tm_op(task_manager, task_manager.get_task_info, task_id)
     if info is None or task_manager.is_terminal_state(info.state):
         return "ignored"
 
     if already_requeued:
-        await _run_tm_op(
+        await run_tm_op(
             task_manager,
             task_manager.update_main_task_state,
             task_id,
@@ -1239,7 +1392,7 @@ async def handle_protocol1_confirmation_timeout_handback(
             datetime.now(timezone.utc).isoformat(),
         )
     else:
-        requeued = await _run_tm_op(
+        requeued = await run_tm_op(
             task_manager, _requeue_lead_subtask, agent, prior_holder_agent_id, task_id
         )
         if not requeued:
@@ -1298,7 +1451,7 @@ async def handle_protocol1_confirmation_timeout_handback(
                 },
             )
 
-        await _run_tm_op(task_manager, _fail_subtask)
+        await run_tm_op(task_manager, _fail_subtask)
         await _close_handback_custody(
             agent,
             task_id=task_id,
@@ -1375,7 +1528,7 @@ async def handle_protocol1_confirmation_timeout_handback(
         ),
     )
     await send_agent_outbound(agent, message=envelope, routing_key=route)
-    await _run_tm_op(
+    await run_tm_op(
         task_manager,
         partial(
             task_manager.append_history_entry,

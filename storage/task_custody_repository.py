@@ -1,9 +1,9 @@
-"""Read-only task custody types, exceptions, and finished-task archive lookup.
+"""Read-only task custody row type, finished-task archive guard, and snapshot task helper.
 
 Host-side custody tables (``runtime_task_custody``) were retired and dropped in Step 7b (A4);
 authoritative task custody lives exclusively in ``team_services_task_custody`` managed by
-``team_services``. This module retains only the shared read-only row/takeover dataclasses,
-conflict exception types, ``executed_task_ids`` snapshot helper, and transactional
+``team_services``. This module retains only the read-only ``TaskCustodyRow`` view, the
+``TaskCustodyFinished`` archive-guard exception, ``executed_task_ids``, and the transactional
 ``finished_by_team`` archive check.
 """
 
@@ -18,45 +18,14 @@ from storage.sql_dialect import POSTGRES, SqlDialect
 _LOGGER = logging.getLogger(__name__)
 
 
-class TaskCustodyConflict(RuntimeError):
-    """Another agent holds this task; the save that would claim it was refused."""
-
-    def __init__(self, task_id: str, holder_agent_id: str, message: Optional[str] = None) -> None:
-        super().__init__(message or f"Task {task_id} is held by agent {holder_agent_id}.")
-        self.task_id = task_id
-        self.holder_agent_id = holder_agent_id
-
-
-class TaskCustodyReleased(TaskCustodyConflict):
-    """The holder a takeover named released or finished the task before the takeover's save."""
-
-    def __init__(self, task_id: str, holder_agent_id: str) -> None:
-        super().__init__(
-            task_id, holder_agent_id, f"Task {task_id} was released by agent {holder_agent_id} before the takeover."
-        )
-
-
-class TaskCustodyFinished(TaskCustodyConflict):
-    """The task is in the team's finished-task archive, so no agent may hold it again."""
+class TaskCustodyFinished(RuntimeError):
+    """The task is in the team's finished-task archive, so no agent may admit it again."""
 
     def __init__(self, task_id: str, finished_by: str) -> None:
-        super().__init__(task_id, finished_by, f"Task {task_id} was already finished by agent {finished_by}.")
+        super().__init__(f"Task {task_id} was already finished by agent {finished_by}.")
+        self.task_id = task_id
+        self.holder_agent_id = finished_by
         self.finished_by = finished_by
-
-
-class TaskCustodyTakenOver(RuntimeError):
-    """Tasks of this owner's saved work that it no longer holds."""
-
-    def __init__(
-        self, owner_agent_id: str, holders: dict[str, str], released: Optional[dict[str, Optional[str]]] = None,
-    ) -> None:
-        released = dict(released or {})
-        super().__init__(
-            f"Tasks {sorted(holders) + sorted(released)} of {owner_agent_id} are no longer held by it."
-        )
-        self.owner_agent_id = owner_agent_id
-        self.holders = dict(holders)
-        self.released = released
 
 
 @dataclass(frozen=True)
@@ -66,14 +35,6 @@ class TaskCustodyRow:
     holder_agent_id: str
     holder_named_agent_type: Optional[str]
     claimed_at: str
-
-
-@dataclass(frozen=True)
-class TaskCustodyTakeover:
-    """Metadata naming the prior holder an admission replaces."""
-
-    task_id: str
-    from_holder_agent_id: str
 
 
 def executed_task_ids(records: Iterable[tuple[str, str]]) -> set[str]:
@@ -128,12 +89,8 @@ def finished_by_team(conn: Any, dialect: SqlDialect, *, team_id: str, task_id: s
 
 __all__ = [
     "ARCHIVE_TABLE",
-    "TaskCustodyConflict",
     "TaskCustodyFinished",
-    "TaskCustodyReleased",
     "TaskCustodyRow",
-    "TaskCustodyTakenOver",
-    "TaskCustodyTakeover",
     "UNKNOWN_FINISHER",
     "executed_task_ids",
     "finished_by_team",

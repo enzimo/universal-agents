@@ -289,6 +289,26 @@ async def test_a_live_task_with_no_progress_tells_only_its_person(lead):
 
 
 @pytest.mark.asyncio
+async def test_a_task_stuck_awaiting_custody_confirmation_is_reported_as_no_progress(lead):
+    """C26 (Lead Ruling #22): An adopted task stuck in awaiting_custody=True past the
+    no-progress threshold surfaces through stuck_tasks instead of staying silent."""
+    long_ago = datetime.now(timezone.utc) - timedelta(hours=3)
+    waiting_rec = record("root", state=ProgressState.ACCEPTED, at=long_ago).model_copy(
+        update={
+            "protocol1_custody": True,
+            "awaiting_custody": True,
+            "awaiting_custody_since": iso(long_ago),
+        }
+    )
+    save(lead, "worker-2", "WebResearchAgent", [waiting_rec])
+    seen(lead, "worker-2")
+    await report_stuck_tasks(lead, now=datetime.now(timezone.utc))
+    (notice,) = notices(lead)
+    assert notice.title.endswith("has made no progress")
+    assert open_incidents(lead)[0].reason == TASK_NO_PROGRESS
+
+
+@pytest.mark.asyncio
 async def test_an_unanswered_question_reminds_the_person_after_a_day(lead):
     now = datetime.now(timezone.utc)
     pause = RecoverablePauseRecord(

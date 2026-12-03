@@ -17,7 +17,7 @@ from storage.runtime_state_repository import (
     TaskRuntimeSnapshotRow,
     create_runtime_state_repository,
 )
-from storage.task_custody_repository import TaskCustodyRow, TaskCustodyTakeover
+from storage.task_custody_repository import TaskCustodyRow
 
 
 class RuntimeStateStore:
@@ -58,7 +58,6 @@ class RuntimeStateStore:
         runtime_state_json: str,
         expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> None:
@@ -70,7 +69,6 @@ class RuntimeStateStore:
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
         )
@@ -86,7 +84,6 @@ class RuntimeStateStore:
         expect_existing: bool,
         replay_admission: ReplayAdmission,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> ReplayStatus:
@@ -101,7 +98,6 @@ class RuntimeStateStore:
             expect_existing=expect_existing,
             replay_admission=replay_admission,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
         )

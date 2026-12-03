@@ -20,7 +20,6 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_transport.protocol1.authority_tokens import root_task_token
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.task_custody_repository import TaskCustodyConflict
 from tests.broker_access_support import (
     broker_gateway_identity,
     broker_people_store,
@@ -339,7 +338,7 @@ def test_an_admitted_request_cannot_lose_or_replace_its_identity(storage, change
 @pytest.mark.postgres
 @pytest.mark.integration
 def test_competing_admissions_lock_requests_in_the_same_order_before_custody_decides(tmp_path, monkeypatch):
-    """Opposite task orders must produce one custody refusal, never a deadlock."""
+    """Opposite task orders must lock change_requests in the same order and never deadlock."""
 
     from psycopg.conninfo import make_conninfo
     from storage.config import resolve_storage_settings
@@ -395,7 +394,6 @@ def test_competing_admissions_lock_requests_in_the_same_order_before_custody_dec
             finally:
                 release.set()
             first.result(timeout=10)
-            with pytest.raises(TaskCustodyConflict):
-                second.result(timeout=10)
+            second.result(timeout=10)
         assert len(first_repo.load_task_runtime_by_owner("first")) == 1
-        assert second_repo.load_task_runtime_by_owner("second") == []
+        assert len(second_repo.load_task_runtime_by_owner("second")) == 1

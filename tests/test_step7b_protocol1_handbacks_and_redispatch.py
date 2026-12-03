@@ -1469,3 +1469,676 @@ def test_c22_and_c24_missing_target_retries_and_wire_reasons_distinguished(tmp_p
         assert env["js"].published == []
 
     asyncio.run(_run())
+
+
+def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_second_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C25 (Probe A end-to-end): A subtask delegated inside a scheduled run carries its parent's
+    schedule_id and root-bound authority token. When worker_1 hands it back, TeamLead must NOT ask
+    svc.scheduler to re-sign it with root_task_id=subtask_id; it keeps the root-bound token,
+    redispatches to the pool, and worker_2's claim receives custody.confirmed from team_services."""
+
+    import logging
+    from access_control.authority_verifier import AuthorityTokenVerifier
+    from access_control.people_directory import PersonNow, PersonStanding
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from storage.team_custody_repository import STATE_QUEUED
+    from team_services.scheduler import SchedulerOperations
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c25_subtask", clock)
+    storage_settings = env["custody_repo"].settings
+    delegated_repo = DelegatedTaskRepository(storage_settings)
+    store = env["schedule_store"]
+    people = env["people"]
+    verifier = AuthorityTokenVerifier(trust=env["store"], people=people.store, clock=lambda: clock.now)
+    sched_id = "sched_lead_daily_c25"
+    store.add(
+        ScheduledMessage(
+            schedule_id=sched_id,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Lead daily review"),
+            payload_meta=MessageMeta(
+                gateway_context=GatewayContext(canonical_user_id="usr_alice", scheduled_job_id=sched_id),
+            ),
+            interval_ms=3_600_000,
+            repeat_count=None,
+            next_fire_at=(datetime.now(timezone.utc) + timedelta(hours=6)).isoformat(),
+        )
+    )
+    scheduler_ops = SchedulerOperations(
+        store,
+        people,
+        TEAM,
+        identity_fn=lambda: env["ts_id"],
+        verifier_fn=lambda: verifier,
+        heartbeat_store_fn=lambda: None,  # type: ignore[arg-type,return-value]
+        clock=lambda: clock.now,
+        logger=logging.getLogger("test.c25.scheduler"),
+        custody_repository=env["custody_repo"],
+    )
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+
+        lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
+        lead._delegated_task_repository = delegated_repo
+        lead._schedule_store = store
+        lead.schedule_workers = {}
+        lead._context_verifier = verifier
+        lead._people_directory = SimpleNamespace(
+            person=lambda pid: (
+                PersonNow(person_id="usr_alice", standing=PersonStanding.ACTIVE, roles=frozenset(), display_name="Alice")
+                if pid == "usr_alice"
+                else None
+            )
+        )
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now
+        )
+        lead._protocol1_work_bridge = lead_bridge
+
+        sign_calls: list[dict[str, Any]] = []
+
+        async def _spy_ask_scheduler(_agent: Any, kind: str, body: dict[str, Any], *, timeout: float = 20.0) -> dict[str, Any]:
+            sign_calls.append(dict(body))
+            verified_req = SimpleNamespace(
+                frame=SimpleNamespace(kind=kind, issuer=SimpleNamespace(agent="lead_1")),
+                certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
+                session=SimpleNamespace(agent_role="lead"),
+                raw={"body": body},
+            )
+            return scheduler_ops.answer(verified_req)
+
+        monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _spy_ask_scheduler)
+        monkeypatch.setattr("custom_agents.scheduled_run_contexts.context_verifier", lambda _a: verifier)
+        monkeypatch.setattr("custom_agents.task_context_runtime.people_directory", lambda _a: lead._people_directory)
+
+        worker_1 = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker_1.named_agent_type = "Researcher"
+        worker_1.known_agents = SimpleNamespace(
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        )
+        w1_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        worker_1._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+            worker_1, w1_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
+        )
+
+        auth = root_task_token(
+            env["ts_id"],
+            team=TEAM,
+            root_task_id="root_c25",
+            request_id="schedule_run_c25",
+            person_ref=env["alice_ref"],
+            schedule_id=sched_id,
+            issued=clock.now,
+        )
+        gw_ctx = GatewayContext(
+            task_context=AuthorityTokenRecord.model_validate(auth),
+            canonical_user_id="usr_alice",
+            scheduled_job_id=sched_id,
+        )
+        lead.task_manager.add_task("root_c25", gateway_context=gw_ctx)
+        sub_info = lead.task_manager.add_task(
+            "sub_c25",
+            parent_task_id="root_c25",
+            root_task_id="root_c25",
+            gateway_context=gw_ctx.model_copy(deep=True),
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+        )
+        sub_info.meta = sub_info.meta.model_copy(update={"to_named_agent_type": "Researcher"})
+        delegated_repo.record_published(
+            team_id=TEAM,
+            task_id="sub_c25",
+            parent_task_id="root_c25",
+            root_task_id="root_c25",
+            requester_agent_id="lead_1",
+            named_agent_type="Researcher",
+            target_agent_name=None,
+            publish_sequence=None,
+        )
+        delegated_repo.record_claim(
+            team_id=TEAM, task_id="sub_c25", worker_agent_id="worker_1", worker_agent_name="Researcher-1", claimed_at=NOW
+        )
+
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c25",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c25",
+                        "parent_task_id": "root_c25",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Collect numbers for daily review",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=auth,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c25_1", "task_id": "sub_c25", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+
+        worker_1.task_manager.add_task(
+            "sub_c25",
+            parent_task_id="root_c25",
+            root_task_id="root_c25",
+            custody_token=1,
+            awaiting_custody=False,
+            gateway_context=gw_ctx.model_copy(deep=True),
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+        )
+        w_info = worker_1.task_manager.get_task_info("sub_c25")
+        handed = _handed_back(
+            w_info.task, w_info.header, w_info.meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
+        )
+        state = LeaseLossWindDown(
+            evidence=WorkerLeaseLossEvidenceV1(
+                launch_id="launch_c25", cause=WIND_DOWN_LEASE_LOST, reason="stale_launch_lease", lease_lost_at_utc=clock.now
+            ),
+            deadline=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        env["js"].published.clear()
+        assert await _publish_handback(worker_1, state, handed) is True
+        hb_frames = [(s, json.loads(d.decode("utf-8")), d) for s, d, _h in env["js"].published]
+        assert len(hb_frames) == 2
+
+        ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+        await env["work_inbox"].handle_delivery(
+            _delivery_from_raw(env, hb_frames[0][0], hb_frames[0][2], receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now)
+        )
+        assert env["custody_repo"].get(TEAM, "sub_c25").state == STATE_HANDED_BACK
+
+        lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime, agent_role="lead")
+        env["js"].published.clear()
+        await lead_bridge.handle_control_delivery(
+            _delivery_from_raw(env, hb_frames[1][0], hb_frames[1][2], receiver=lead_receiver, scope=f"agent:{TEAM}:lead_1", now=clock.now)
+        )
+        hb_id = handback_identity(worker_agent_id="worker_1", launch_id="launch_c25", task_id="sub_c25")
+        assert WorkerHandbackRepository(storage_settings).status(hb_id, TEAM) == HANDBACK_STATUS_REDISPATCHED
+        assert sign_calls == []
+
+        redispatched = [(s, json.loads(d.decode("utf-8")), d) for s, d, _h in env["js"].published]
+        assert len(redispatched) == 2
+        assert redispatched[0][0].endswith(".work.team") and redispatched[0][1]["kind"] == "task.request"
+        assert redispatched[0][1]["authority"]["bound_to"]["id"] == "root_c25"
+        assert redispatched[1][1]["kind"] == "task.request"
+
+        # Feed redispatched task.request copy to team_services -> re-queues subtask cleanly!
+        await env["work_inbox"].handle_delivery(
+            _delivery_from_raw(env, redispatched[0][0], redispatched[0][2], receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now)
+        )
+        requeued_row = env["custody_repo"].get(TEAM, "sub_c25")
+        assert requeued_row is not None and requeued_row.state == STATE_QUEUED
+
+        # worker_2 claims sub_c25 -> team_services confirms custody (token=2) with the root-bound authority token!
+        env["js"].published.clear()
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w2_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c25_2", "task_id": "sub_c25", "recovered": False},
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        claimed_row = env["custody_repo"].get(TEAM, "sub_c25")
+        assert claimed_row is not None and claimed_row.state == STATE_CLAIMED and claimed_row.holder_agent_id == "worker_2"
+        assert claimed_row.custody_token == 2
+        confirmed_frames = [
+            json.loads(d.decode("utf-8"))
+            for s, d, _h in env["js"].published
+            if ".work.control.worker_2" in s
+        ]
+        assert len(confirmed_frames) == 1
+        assert confirmed_frames[0]["kind"] == "custody.confirmed"
+        assert confirmed_frames[0]["body"]["custody_token"] == 2
+        assert confirmed_frames[0]["authority"]["bound_to"]["id"] == "root_c25"
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("outcome", "is_permanent"),
+    [
+        ("owner_inactive", True),
+        ("not_found", True),
+        ("scheduled_job_mismatch", True),
+        ("claim_not_held", True),
+        ("no_answer", False),
+        ("signer_missing", False),
+        ("check_failed", False),
+    ],
+)
+def test_c25_permanent_vs_transient_scheduler_refusals_on_top_level_scheduled_handback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    is_permanent: bool,
+) -> None:
+    """C25: Permanent scheduler refusals settle the handback closed and send task.stop to close custody;
+    transient failures leave the handback 'received' for retry and publish nothing."""
+
+    from custom_agents.protocol1_delegation import DecodedTaskHandback
+    from custom_agents.worker_handback_runtime import handle_protocol1_task_handback
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from storage.team_custody_repository import ScheduleOccurrenceHandbackSeed
+    from storage.worker_handback_repository import (
+        HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
+        HANDBACK_STATUS_RECEIVED,
+    )
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / f"c25_refusal_{outcome}", clock)
+    storage_settings = env["custody_repo"].settings
+    store = env["schedule_store"]
+    sched_id = f"sched_c25_{outcome}"
+    task_id = f"task_c25_{outcome}"
+    hb_id = f"hb_c25_{outcome}"
+
+    store.add(
+        ScheduledMessage(
+            schedule_id=sched_id,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Scheduled work"),
+            payload_meta=MessageMeta(
+                gateway_context=GatewayContext(canonical_user_id="usr_alice", scheduled_job_id=sched_id),
+                to_named_agent_type="Researcher",
+            ),
+            interval_ms=3_600_000,
+            repeat_count=None,
+            next_fire_at=(datetime.now(timezone.utc) + timedelta(hours=6)).isoformat(),
+            claim_team_id=TEAM,
+            claim_named_agent_type="Researcher",
+        )
+    )
+    occ = ScheduleOccurrenceV1(
+        occurrence_id=f"occ_{outcome}",
+        schedule_id=sched_id,
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        agent_id="worker_1",
+        task_id=task_id,
+        owner_canonical_user_id="usr_alice",
+        execution_digest="a" * 64,
+        claim_token=f"clm_{outcome}",
+        state="admitted",
+        due_at=(NOW - timedelta(minutes=5)).isoformat(),
+        admitted_at_utc=NOW - timedelta(minutes=5),
+    )
+    with store.worker_records._connect() as conn:
+        s_col, d_col, a_col, f_col = occurrence_index_columns(occ)
+        conn.execute(
+            "INSERT INTO schedule_occurrences("
+            "occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+            "state,due_at,admitted_at,finished_at,payload_json"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                occ.occurrence_id, occ.schedule_id, occ.task_id, occ.team_id,
+                occ.owner_canonical_user_id, occ.agent_id, s_col, d_col, a_col, f_col,
+                occ.model_dump_json(),
+            ),
+        )
+        conn.commit()
+
+    # Seed team_services custody in STATE_HANDED_BACK (needed for claim_not_held permanent check + task.stop close).
+    env["custody_repo"].record_task_handback_copy(
+        team_id=TEAM,
+        task_id=task_id,
+        sender_agent_id="worker_1",
+        sender_agent_type="Researcher",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset({"Researcher"}),
+        sender_session_role="worker",
+        disposition="interrupted",
+        handback_custody_token=1,
+        handback_id=hb_id,
+        now=clock.now,
+        schedule_occurrence_seed=ScheduleOccurrenceHandbackSeed(
+            schedule_id=sched_id,
+            origin="schedule_run",
+            target_id="Researcher",
+            person_ref=env["alice_ref"],
+            created_at=clock.now - timedelta(minutes=5),
+        ),
+    )
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
+        lead.schedule_workers = {}
+        lead._schedule_store = store
+        lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
+        lead._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+            lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now
+        )
+
+        async def _refuse(*_a: Any, **_kw: Any) -> tuple[bool, str]:
+            return False, outcome
+
+        monkeypatch.setattr("custom_agents.scheduled_run_contexts.sign_handback_redispatch_for_protocol1", _refuse)
+        monkeypatch.setattr("custom_agents.task_context_runtime.run_owner", lambda *_a, **_kw: None)
+
+        env["js"].published.clear()
+        await handle_protocol1_task_handback(
+            lead,
+            decoded=DecodedTaskHandback(
+                handback_id=hb_id,
+                task_id=task_id,
+                custody_token=1,
+                disposition="interrupted",
+                reason=encode_handback_wire_reason(WIND_DOWN_LEASE_LOST, "stale_launch_lease"),
+                launch_id=f"launch_{outcome}",
+                interrupted_at=clock.now,
+                scheduler_errors=(),
+                actions=(),
+                sender_agent_id="worker_1",
+                sender_runtime_id=env["w1_id"].runtime,
+                sender_agent_type="Researcher",
+            ),
+        )
+        hb_repo = WorkerHandbackRepository(storage_settings)
+        if is_permanent:
+            assert hb_repo.status(hb_id, TEAM) == HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE
+            assert len(env["js"].published) == 1
+            stop_subj, stop_raw, _ = env["js"].published[0]
+            stop_doc = json.loads(stop_raw.decode("utf-8"))
+            assert stop_subj.endswith(".work.team") and stop_doc["kind"] == "task.stop"
+            ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+            await env["work_inbox"].handle_delivery(
+                _delivery_from_raw(env, stop_subj, stop_raw, receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now)
+            )
+            closed_row = env["custody_repo"].get(TEAM, task_id)
+            assert closed_row is not None and closed_row.is_terminal
+        else:
+            assert hb_repo.status(hb_id, TEAM) == HANDBACK_STATUS_RECEIVED
+            assert env["js"].published == []
+
+    asyncio.run(_run())
+
+
+def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_closes_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C27(1) (Probe D): An unreconstructable handback is written under 'closing_unreconstructable'
+    (NEVER 'received'). If custody-close fails once, the lead's retry pass publishes ZERO task.request
+    frames, retries task.stop to close custody, and settles to 'closed_unreconstructable'."""
+
+    from custom_agents import worker_handback_runtime as whr
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from storage.worker_handback_repository import (
+        HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE,
+        HANDBACK_STATUS_CLOSING_UNRECONSTRUCTABLE,
+    )
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c27_probe_d", clock)
+    storage_settings = env["custody_repo"].settings
+    delegated_repo = DelegatedTaskRepository(storage_settings)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+
+        lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
+        lead._delegated_task_repository = delegated_repo
+        lead.schedule_workers = {}
+        lead._schedule_store = None
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now
+        )
+        lead._protocol1_work_bridge = lead_bridge
+
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        worker.named_agent_type = "Researcher"
+        worker.known_agents = SimpleNamespace(
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        )
+        worker_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        worker._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+            worker, worker_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
+        )
+
+        auth = root_task_token(
+            env["gw_id"], team=TEAM, root_task_id="root_d1", request_id="req_d1", person_ref=env["alice_ref"], issued=clock.now
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_d1",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_d1",
+                        "parent_task_id": "root_d1",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Collect numbers",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=auth,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_d1", "task_id": "sub_d1", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        worker.task_manager.add_task(
+            "sub_d1",
+            parent_task_id="root_d1",
+            root_task_id="root_d1",
+            custody_token=1,
+            awaiting_custody=False,
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+        )
+        w_info = worker.task_manager.get_task_info("sub_d1")
+        handed = _handed_back(
+            w_info.task, w_info.header, w_info.meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
+        )
+        state = LeaseLossWindDown(
+            evidence=WorkerLeaseLossEvidenceV1(
+                launch_id="launch_d1", cause=WIND_DOWN_LEASE_LOST, reason="stale_launch_lease", lease_lost_at_utc=clock.now
+            ),
+            deadline=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        env["js"].published.clear()
+        assert await _publish_handback(worker, state, handed) is True
+        frames = [(s, json.loads(d.decode("utf-8")), d) for s, d, _h in env["js"].published]
+        ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
+        await env["work_inbox"].handle_delivery(
+            _delivery_from_raw(env, frames[0][0], frames[0][2], receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now)
+        )
+
+        # Fail custody-close once on first delivery.
+        real_close = whr._close_handback_custody
+        calls = {"n": 0}
+
+        async def _flaky_close(agent: Any, **kw: Any) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("publish failed")
+            await real_close(agent, **kw)
+
+        monkeypatch.setattr(whr, "_close_handback_custody", _flaky_close)
+        lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime, agent_role="lead")
+        env["js"].published.clear()
+        with pytest.raises(RuntimeError, match="publish failed"):
+            await lead_bridge.handle_control_delivery(
+                _delivery_from_raw(env, frames[1][0], frames[1][2], receiver=lead_receiver, scope=f"agent:{TEAM}:lead_1", now=clock.now)
+            )
+
+        repo = WorkerHandbackRepository(storage_settings)
+        hb_id = handback_identity(worker_agent_id="worker_1", launch_id="launch_d1", task_id="sub_d1")
+        assert repo.status(hb_id, TEAM) == HANDBACK_STATUS_CLOSING_UNRECONSTRUCTABLE
+        # NEVER appears in list_pending (cannot be redispatched as a task!).
+        assert repo.list_pending(TEAM, updated_before=datetime.now(timezone.utc) + timedelta(minutes=1)) == ()
+        # Appears in list_pending_close; backdate updated_at so process_pending_handbacks picks it up.
+        with repo._connect() as conn:
+            conn.execute(
+                "UPDATE worker_task_handbacks SET updated_at = ? WHERE handback_id = ?",
+                ((datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(), hb_id),
+            )
+            conn.commit()
+
+        env["js"].published.clear()
+        await whr.process_pending_handbacks(lead)
+        published_kinds = [json.loads(d.decode("utf-8"))["kind"] for _s, d, _h in env["js"].published]
+        assert published_kinds == ["task.stop"]
+        assert repo.status(hb_id, TEAM) == HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE
+
+        # Feed task.stop to team_services -> custody closes!
+        stop_subj, stop_raw, _ = env["js"].published[0]
+        await env["work_inbox"].handle_delivery(
+            _delivery_from_raw(env, stop_subj, stop_raw, receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now)
+        )
+        closed = env["custody_repo"].get(TEAM, "sub_d1")
+        assert closed is not None and closed.is_terminal
+
+    asyncio.run(_run())
+
+
+def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_close_logs_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C27(2): A misrouted handback delivered to a worker that cannot send task.stop refuses the
+    delivery (DeliveryRefused) instead of marking it closed_misrouted, and _close_handback_custody
+    logs a WARNING naming task_id and handback_id when the agent may not send task.stop."""
+
+    import logging
+    from custom_agents.protocol1_delegation import DecodedTaskHandback
+    from custom_agents.worker_handback_runtime import _close_handback_custody, handle_protocol1_task_handback
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c27_misrouted", clock)
+    storage_settings = env["custody_repo"].settings
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
+        worker_2 = _make_agent(agent_id="worker_2", is_lead=False, storage_settings=storage_settings)
+        worker_2.named_agent_type = "Researcher"
+        w2_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w2_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w2_id"].runtime),
+            js=env["js"],
+        )
+        worker_2._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+            worker_2, w2_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
+        )
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING), pytest.raises(DeliveryRefused):
+            await handle_protocol1_task_handback(
+                worker_2,
+                decoded=DecodedTaskHandback(
+                    handback_id="hb_misrouted_w2",
+                    task_id="task_misrouted_w2",
+                    custody_token=1,
+                    disposition="interrupted",
+                    reason=encode_handback_wire_reason(WIND_DOWN_LEASE_LOST, "stale_launch_lease"),
+                    launch_id="launch_misrouted",
+                    interrupted_at=clock.now,
+                    scheduler_errors=(),
+                    actions=(),
+                    sender_agent_id="worker_1",
+                    sender_runtime_id=env["w1_id"].runtime,
+                    sender_agent_type="Researcher",
+                ),
+            )
+        assert "worker_handback_misrouted_refused" in caplog.text
+        assert WorkerHandbackRepository(storage_settings).status("hb_misrouted_w2", TEAM) is None
+
+        # Direct _close_handback_custody on an unauthorized worker logs a WARNING naming task_id + handback_id.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            await _close_handback_custody(
+                worker_2,
+                task_id="task_unauth_close",
+                handback_id="hb_unauth_close",
+                status="closed_cancelled",
+            )
+        assert "worker_handback_custody_close_not_authorized" in caplog.text
+        assert "task_unauth_close" in caplog.text
+        assert "hb_unauth_close" in caplog.text
+
+    asyncio.run(_run())

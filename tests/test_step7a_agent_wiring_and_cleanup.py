@@ -195,7 +195,7 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
         send_agent_task_question=AsyncMock(),
         send_task_answer=AsyncMock(),
         send_task_claimed=AsyncMock(),
-        _custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
     )
     storage = _sqlite(tmp_path, "outbound_4c.db")
     manager = TaskManager(storage_settings=storage)

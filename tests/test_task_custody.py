@@ -254,11 +254,10 @@ def _manager(tmp_path, owner: str) -> TaskManager:
     return manager
 
 
-def _admit(manager: TaskManager, task_id: str, *, takeover_from: str | None = None) -> bool:
+def _admit(manager: TaskManager, task_id: str) -> bool:
     return manager.add_task(
         Task(task_id=task_id, parent_task_id="parent", task_type=MessageMetaType.REQUEST, problem_statement="w"),
         MessageHeader(from_agent_id="requester"), MessageMeta(), owner_person_id=None,
-        custody_takeover_from=takeover_from,
     )
 
 
@@ -284,11 +283,11 @@ async def test_a_copy_admitted_after_another_worker_finished_the_task_is_dropped
     _admit(first, "t")
     first.complete_task("t", _iso())
 
-    async def admit(takeover_from):
-        return _admit(second, "t", takeover_from=takeover_from)
+    async def admit():
+        return _admit(second, "t")
 
     with caplog.at_level(logging.WARNING):
-        outcome = await task_message_runtime._admit_with_custody(agent, decision, admit, "t", header, "queue")
+        outcome = await task_message_runtime._admit_with_custody(agent, admit, header, "queue")
     assert outcome is None
     assert second.get_task_info("t") is None and not second.task_state.task_queue
     assert second.runtime_state_store.get_task_custody("team", ["t"]) == {}

@@ -1689,6 +1689,24 @@ class AgentProtocol1WorkBridge:
         self._clock = clock
         self._logger = logger
 
+    @property
+    def identity_provider(self) -> Callable[[], HostIdentity]:
+        """Public accessor for the bridge's host identity provider (C29)."""
+
+        return self._identity_provider
+
+    @property
+    def custody_coordinator(self) -> Optional[Protocol1CustodyCoordinator]:
+        """Public accessor for the bridge's ``Protocol1CustodyCoordinator`` (C29)."""
+
+        return self._custody_coordinator
+
+    @property
+    def clock(self) -> Callable[[], datetime]:
+        """Public accessor for the bridge's UTC clock."""
+
+        return self._clock
+
     def active_gone_agent_drains(self) -> frozenset[str]:
         """Prior lead IDs whose gone-agent consumer drains are still pending or in progress (F16)."""
 
@@ -5108,7 +5126,7 @@ async def dispatch_gateway_protocol1_outbound(
             person_id=getattr(gw_ctx, "canonical_user_id", None),
         )
         coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
-            bridge, "_custody_coordinator", None
+            bridge, "custody_coordinator", None
         )
         if coordinator is not None:
             coordinator.record_task_closed(content.task_id)
@@ -5679,7 +5697,7 @@ async def dispatch_agent_protocol1_outbound(
             person_id=person_id,
         )
         coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
-            bridge, "_custody_coordinator", None
+            bridge, "custody_coordinator", None
         )
         if coordinator is not None:
             coordinator.record_task_closed(content.task_id)
@@ -6065,20 +6083,27 @@ def build_agent_protocol1_work_bridge(
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
+        from custom_agents.runtime_recovery import fail_stale_task_after_custody_confirmed
+
         deferred_pool_root_tasks.discard(tid)
+        failed_stale = await fail_stale_task_after_custody_confirmed(agent, tid)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
-        on_admitted()
+        if not failed_stale:
+            on_admitted()
 
-    async def _on_custody_dropped(tid: str, reason: str) -> None:
+    async def _on_confirmed_custody_released(tid: str, reason: str) -> None:
+        from custom_agents.protocol1_custody_runtime import CUSTODY_MOVED_RELEASE_REASONS
+
+        if reason in CUSTODY_MOVED_RELEASE_REASONS and getattr(agent, "_custody_release", None) is not None:
+            from custom_agents.custody_loss import release_tasks
+
+            release_tasks(agent, (tid,))
+
+    async def _on_custody_dropped(tid: str, _reason: str) -> None:
         deferred_pool_root_tasks.discard(tid)
-        if reason in {"adopted_elsewhere", "reassigned", "claimed_elsewhere", "withdrawn", "cancelled"}:
-            if getattr(agent, "_custody_release", None) is not None:
-                from custom_agents.custody_loss import _release_tasks
-
-                _release_tasks(agent, (tid,))
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
@@ -6093,7 +6118,9 @@ def build_agent_protocol1_work_bridge(
         on_before_confirm=_on_before_custody_confirmed,
         on_confirmed=_on_custody_confirmed,
         on_dropped=_on_custody_dropped,
+        on_confirmed_released=_on_confirmed_custody_released,
         ack_wait_seconds=ack_wait,
+        clock=clock,
         logger=agent_logger,
     )
     control_coordinator = Protocol1ControlCoordinator(

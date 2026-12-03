@@ -1143,11 +1143,35 @@ class TeamCustodyService:
             await self._team_view.reconcile_startup(now=moment)
         await self._team_view.flush_dirty_and_expired(now=moment)
 
+    async def close_finished_legacy_migrated_rows(
+        self, *, now: Optional[datetime] = None
+    ) -> list[TeamTaskCustodyRecord]:
+        """Close migrated pre-0.10 custody rows whose tasks ended without a protocol 1 ``task.result`` (C28)."""
+
+        moment = now or self._clock()
+        closed = await asyncio.to_thread(
+            self._repository.close_finished_legacy_migrated_rows,
+            self._team_id,
+            now=moment,
+        )
+        for record in closed:
+            self._logger.info(
+                "Closed migrated legacy custody row whose work ended without a protocol 1 result. "
+                "event=team_custody_legacy_migrated_closed team=%s task_id=%s state=%s progress_state=%s",
+                self._team_id,
+                record.task_id,
+                record.state,
+                record.progress_state,
+            )
+            await self._sync_view_best_effort(record, moment)
+        return closed
+
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired unsent copies, retry startup reconcile if needed, and flush team view."""
+        """Upkeep pass: sweep expired unsent copies, close ended legacy migrated rows, and flush team view."""
 
         now = self._clock()
         await self.expire_unsent_copies(now=now)
+        await self.close_finished_legacy_migrated_rows(now=now)
         await self.sync_pending_team_view(now=now)
 
     async def depart_person(self, person_ref: str, *, now: Optional[datetime] = None) -> int:
