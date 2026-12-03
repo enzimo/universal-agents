@@ -180,13 +180,12 @@ class LiveNatsClient:
         routing_key: str,
         envelope: MessageEnvelope,
         *,
-        operational: bool = False,
         durable: bool = True,
     ) -> None:
         await self.adapter.publish(
             envelope=envelope,
             routing_key=routing_key,
-            options=TransportPublishOptions(operational=operational, durable=durable),
+            options=TransportPublishOptions(durable=durable),
         )
 
 

@@ -225,49 +225,60 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             (ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
         ],
     )
-    from storage.team_custody_repository import TeamCustodyRepository
-    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-    from storage.access_repository import AccessRepository
+    from datetime import timedelta
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 
     now_utc = datetime.now(timezone.utc)
-    access_repo = AccessRepository(config.manager_storage_settings)
-    person_ref = "p_live_admin_01"
-    access_repo.replace_people(
-        team_id,
-        [
-            TeamPersonV1(
-                person_ref=person_ref,
-                team_id=team_id,
-                person_id=config.user.canonical_user_id,
-                standing=PersonStanding.ACTIVE,
-                roles=("owner", "admin"),
-                changed_at_utc=now_utc,
-            )
-        ],
-        at=now_utc,
+    person_ref = await gateway._operational_controls._team_commands.resolve_person_ref(
+        config.user.canonical_user_id, kind="tasks.progress"
     )
     custody_repo = TeamCustodyRepository(config.manager_storage_settings)
     custody_repo.record_task_request_copy(
-        team_id=team_id,
-        task_id=root_task.task_id,
-        root_task_id=root_task.task_id,
-        parent_task_id=None,
-        person_ref=person_ref,
-        conversation_id=session.conversation_id,
-        delivery_ref=session_ref,
-        target_kind="agent",
-        target_id=manager_id,
-        now=now_utc,
-        message_id="msg_live_decoupled_req",
+        NewTaskCustodyRequest(
+            team_id=team_id,
+            task_id=root_task.task_id,
+            root_task_id=root_task.task_id,
+            parent_task_id=None,
+            request_id="req_live_decoupled",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id=manager_id,
+            dispatch_message_id="msg_live_decoupled_req",
+            authority_token=None,
+            person_ref=person_ref,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=None,
+            now=now_utc,
+            delivery_ref=session_ref,
+            conversation_id=session.conversation_id,
+        )
     )
-    custody_repo.claim_task(
+    claim_res = custody_repo.process_claim(
         team_id=team_id,
         task_id=root_task.task_id,
-        holder_agent_id=manager_id,
-        holder_agent_type="TeamArchitect",
-        holder_role="lead",
+        claimant_agent_id=manager_id,
+        claimant_runtime_id="rt_live_manager",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead"}),
+        claimant_agent_types=frozenset({"TeamArchitect"}),
+        claimant_session_role="lead",
+        custody_window={
+            "started_at": now_utc.isoformat(),
+            "expires_at": (now_utc + timedelta(minutes=5)).isoformat(),
+        },
         now=now_utc,
-        message_id="msg_live_decoupled_claim",
+    )
+    custody_repo.record_task_progress_or_account_copy(
+        team_id=team_id,
+        task_id=root_task.task_id,
+        sender_agent_id=manager_id,
+        custody_token=claim_res.record.custody_token if claim_res.record is not None else 1,
+        progress_state="working",
+        now=now_utc,
     )
 
     async with LiveNatsClient(team_id, transport=live_transport) as manager_client:

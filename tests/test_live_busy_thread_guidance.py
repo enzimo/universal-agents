@@ -578,7 +578,13 @@ async def test_message_after_a_guidance_status_timeout_is_guidance(tmp_path: Pat
         )
         await team.release_held_statuses()
         await team.gateway._thread_guidance.retry_held()
-        await _wait_until(lambda: bool(team.steering_with("BRAVO-MORE-GUIDANCE")))
+        await _wait_until(
+            lambda: bool(team.steering_with("BRAVO-MORE-GUIDANCE"))
+            and any(
+                "BRAVO-MORE-GUIDANCE" in str(getattr(item, "guidance_text", "") or "")
+                for item in (getattr(team.lead, "_pending_proactive_task_steering", {}) or {}).get(task_b, ())
+            )
+        )
         hold_b.set()
         await _settle(bravo)
 
@@ -647,7 +653,13 @@ async def test_late_guidance_acknowledgment_is_recorded_and_next_message_is_guid
         )
         second = team.send("BRAVO-MORE-GUIDANCE", session_key=session)
         await _wait_until(
-            lambda: bool(team.steering_with("BRAVO-MORE-GUIDANCE"))
+            lambda: (
+                bool(team.steering_with("BRAVO-MORE-GUIDANCE"))
+                and any(
+                    "BRAVO-MORE-GUIDANCE" in str(getattr(item, "guidance_text", "") or "")
+                    for item in (getattr(team.lead, "_pending_proactive_task_steering", {}) or {}).get(task_b, ())
+                )
+            )
             or bool(team.root_tasks_named("BRAVO-MORE-GUIDANCE"))
         )
         logger.warning(
