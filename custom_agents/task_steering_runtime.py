@@ -13,9 +13,12 @@ gateway vouches that it sent that exact message (key, text, replied message and
 files) for this task, in this conversation, for this person
 (``access_control.ownership.task_guidance_access``, checked by
 ``task_guidance_check``). Refused top-level guidance receives a ``REJECTED``
-reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON`` (which ends the held copy
-at the gateway), logs ``event=task_steering_guidance_rejected``, and never
-reaches the model, task history, attachments, or subtasks; because it is
+reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON`` and
+``TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED`` (so the gateway does not
+let a forged copy settle its held guidance), logs
+``event=task_steering_guidance_rejected`` (plus kept-files refusal logs via
+``_refuse_steering`` if files from an earlier delivery were already kept), and
+never reaches the model, task history, attachments, or subtasks; because it is
 refused before files are considered, it keeps no files and logs no per-file
 ``sent_file_refused`` lines. Guidance forwarded by the team lead to delegated
 workers (``parent_task_id is not None``) stays unsigned and is accepted as
@@ -367,6 +370,7 @@ async def _record_guidance_history(
             "event": GUIDANCE_APPLIED_EVENT
             if applied
             else GUIDANCE_ACCEPTED_EVENT,
+            "target_task_id": task_id,
             "steering_id": steering.steering_id,
             "conversation_id": steering.conversation_id,
             "dedupe_key": steering.idempotency_key or steering.steering_id,
@@ -740,20 +744,23 @@ async def handle_task_steering_message(
                 reason=guidance_decision.reason,
                 verify_error=verify_error,
             )
-            await _send_steering_status_response(
+            await _refuse_steering(
                 agent,
                 steering,
                 msg_header,
                 msg_meta,
                 status=TaskSteeringStatus.REJECTED,
                 reason=GUIDANCE_CONTEXT_REJECTED_REASON,
+                status_code=TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED,
+                task_info=task_info,
             )
             return
 
     seen = agent._processed_task_steering_ids
     dedupe_key = steering.idempotency_key or steering.steering_id
+    seen_key = (task_id, dedupe_key)
     _saved_guidance, saved_keys = _saved_proactive_guidance(task_info)
-    if dedupe_key in seen or dedupe_key in saved_keys:
+    if seen_key in seen or dedupe_key in saved_keys:
         await _send_steering_status_response(
             agent,
             steering,
@@ -790,7 +797,7 @@ async def handle_task_steering_message(
             kept_now=kept_now,
         )
         return
-    seen.add(dedupe_key)
+    seen.add(seen_key)
     agent._pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
     forwarded_count = await _forward_proactive_guidance_to_pending_subtasks(
         agent,
@@ -837,7 +844,9 @@ def _saved_proactive_guidance(
     pending: dict[str, TaskSteering] = {}
     seen: set[str] = set()
     read_by_turn: set[str] = set()
-    for entry in getattr(getattr(task_info, "task", None), "execution_history", []) or []:
+    task = getattr(task_info, "task", None)
+    task_id = getattr(task, "task_id", None)
+    for entry in getattr(task, "execution_history", []) or []:
         details = getattr(entry, "details", None) or {}
         if not written_by_this_task(entry, details):
             continue
@@ -851,6 +860,9 @@ def _saved_proactive_guidance(
             read_by_turn.clear()
             continue
         if event not in {GUIDANCE_ACCEPTED_EVENT, GUIDANCE_APPLIED_EVENT}:
+            continue
+        entry_target_task_id = details.get("target_task_id")
+        if entry_target_task_id and task_id and entry_target_task_id != task_id:
             continue
         key = str(details.get("dedupe_key") or details.get("steering_id") or "")
         if not key:

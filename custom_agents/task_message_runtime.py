@@ -1365,6 +1365,27 @@ async def _handle_task_request(
         return
     # Files entries are this runtime's own records (conversation_attachments).
     task_request = without_incoming_files_entries(task_request)
+    # Incoming task requests carry no runtime history; drop any remaining
+    # entries so a sender cannot forge guidance, turn-work, wait, or safety events.
+    if task_request.execution_history:
+        dropped_events = sorted(
+            {
+                str(
+                    (getattr(entry, "details", None) or {}).get("event")
+                    or getattr(entry, "entry_type", "unknown")
+                )
+                for entry in task_request.execution_history
+            }
+        )
+        self._logger.warning(
+            "[%s] A task request arrived with execution_history entries; they were dropped at admission. "
+            "event=incoming_task_history_entries_dropped task_id=%s count=%d events=%s",
+            self.id,
+            task_request.task_id,
+            len(task_request.execution_history),
+            ",".join(dropped_events),
+        )
+        task_request = task_request.model_copy(update={"execution_history": []})
 
     if (
         await self.task_manager.operations_runtime.run(

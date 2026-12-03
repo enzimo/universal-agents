@@ -45,7 +45,11 @@ from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.model_keys import ModelKeyError, tell_administrators_about_key_problem
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.objective_work_completion import ObjectiveWorkCompletionError
-from custom_agents.provider_error_runtime import ProviderTimeoutError, iter_exception_chain
+from custom_agents.provider_error_runtime import (
+    ProviderConnectivityError,
+    ProviderTimeoutError,
+    iter_exception_chain,
+)
 from custom_agents.provider_limits import ProviderLimitExhausted
 from custom_agents.runtime_recovery import fail_recovered_executing_task
 from custom_agents.task_wait_limit import TaskWaitLimitReached
@@ -114,7 +118,16 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
         return str(key_error)
     if isinstance(error, TurnActionRefused):
         return error.requester_message
-    if isinstance(error, (ProviderTimeoutError, ObjectiveWorkCompletionError, ProviderLimitExhausted, TaskWaitLimitReached)):
+    if isinstance(
+        error,
+        (
+            ProviderConnectivityError,
+            ProviderTimeoutError,
+            ObjectiveWorkCompletionError,
+            ProviderLimitExhausted,
+            TaskWaitLimitReached,
+        ),
+    ):
         return str(error)
     if isinstance(error, UnexpectedStrandsInterruptError):
         return UNEXPECTED_STRANDS_INTERRUPT_MESSAGE

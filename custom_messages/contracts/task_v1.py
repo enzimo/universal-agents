@@ -49,7 +49,8 @@ class TaskAnswer(BaseModel):
 # History entry ``details`` key set by ``TaskManager._bubble_subtask_entries``
 # on copies of a child task's entries bubbled into its parent's history.
 # Readers that count a task's own events (turn notes, kept files, wait budgets,
-# proactive guidance) skip entries carrying this key or marked SUBTASK_EVENT.
+# proactive guidance, queue safety, provider cooldowns, outside-result waits)
+# skip entries carrying this key or marked SUBTASK_EVENT.
 BUBBLED_ENTRY_ID_KEY = "bubbled_entry_id"
 
 
@@ -60,12 +61,15 @@ def written_by_this_task(
 ) -> bool:
     """Whether ``entry`` was written by this task's own runtime rather than bubbled from a subtask.
 
-    ``TaskManager._bubble_subtask_entries`` keeps the child entry's ``details``
-    unchanged and marks the copy with ``TaskHistoryType.SUBTASK_EVENT`` and
-    ``BUBBLED_ENTRY_ID_KEY``. Readers that reconstruct a task's own state
-    (kept files, proactive guidance, turn notes, wait budgets) reject those
-    copies so a worker cannot forge parent-task events or echo forwarded
-    guidance back into its lead.
+    Task admission drops any ``execution_history`` entries arriving on an
+    incoming request (``custom_agents.task_message_runtime._handle_task_request``),
+    and ``TaskManager._bubble_subtask_entries`` keeps child entry ``details``
+    unchanged while marking each bubbled copy with ``TaskHistoryType.SUBTASK_EVENT``
+    and ``BUBBLED_ENTRY_ID_KEY``. Readers that reconstruct a task's own state
+    (kept files, proactive guidance, turn notes, wait budgets, queue safety,
+    provider cooldowns, outside-result waits) reject those copies so neither an
+    incoming request nor a worker's returned history can forge parent-task events
+    or echo forwarded guidance back into its lead.
 
     When ``events`` is given (one event name or a collection of event names),
     ``details["event"]`` must also match.

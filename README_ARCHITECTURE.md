@@ -142,11 +142,19 @@ sides of every action: **the agent side and the person the task works for.**
   gateway-signed task context or a manager-signed schedule permit—never from
   unsigned message fields or model text. Proactive guidance sent to a person's
   top-level task—with or without attachments—requires a gateway-signed context
-  bound to that task, conversation, and message (`task_guidance_access`),
-  `get_proposal_status` reports only proposals belonging to the task's verified
-  person (or system work's own), and unmapped turn faults return a fixed plain
-  message naming only the fault type and task id while keeping full tracebacks
-  in logs.
+  bound to that task, conversation, and message (`task_guidance_access` and
+  `steering_context_id`); because `steering_context_id` binds the guidance key,
+  text, replied message, and files on both sides, the gateway and every
+  team-lead runtime must run the same build (upgrade them together rather than
+  running mixed builds). Incoming task requests arrive with no trusted
+  `execution_history` (any entries present are dropped at admission), and
+  `written_by_this_task` keeps a task's own runtime events separate from
+  bubbled subtask copies. `get_proposal_status` reports only proposals
+  belonging to the task's verified person (or system work's own), and unmapped
+  turn faults return a fixed plain message naming only the fault type and task
+  id to both people and agent requesters (preserving trusted setup/limit
+  messages such as `ProviderConnectivityError` and keeping full tracebacks in
+  logs).
 - **Access follows the work:** Every callable operation has an explicit access
   level in the tool catalog. Grants apply per tool and per person's work (or to
   a `SubjectKind.SCHEDULE` for a recurring worker job—workers never keep lasting

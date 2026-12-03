@@ -8545,7 +8545,8 @@
       "description": "Machine-readable reason for a task-steering status.",
       "enum": [
         "target_task_not_found",
-        "target_task_terminal"
+        "target_task_terminal",
+        "guidance_context_rejected"
       ],
       "title": "TaskSteeringStatusCode",
       "type": "string"

@@ -150,3 +150,74 @@ async def test_queue_safety_notice_reaches_requester_through_jetstream(manager):
         assert not manager.task_state.task_queue
     finally:
         await adapter.close()
+
+
+def test_bubbled_subtask_entries_do_not_trigger_parent_safety_notices_or_suppress_final_review(
+    manager,
+) -> None:
+    """F8: bubbled worker safety/final-review history entries never count as the parent's own."""
+    from custom_agents.task_queue_safety import (
+        FINAL_REVIEW_STALLED_EVENT,
+        QUEUE_REPAIR_EVENT,
+        _inspect_final_review,
+        pending_safety_notices,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
+    from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+    from custom_messages.records.task_results import TaskResultUpdate
+
+    parent = add_task(manager)
+    assert manager.add_subtask(
+        parent.task_id,
+        Task(
+            task_id="sub_safety_1",
+            parent_task_id=parent.task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="worker step",
+        ),
+        MessageHeader(from_agent_id="manager", to_routing_path="team_Worker"),
+        MessageMeta(msg_correlation_id="corr_sub", conversation_id="conv-1", to_named_agent_type="Worker"),
+    )
+    worker_entries = [
+        TaskHistoryEntry(
+            summary="worker queue repair",
+            entry_type=TaskHistoryType.ERROR_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            details={"event": QUEUE_REPAIR_EVENT},
+        ),
+        TaskHistoryEntry(
+            summary="worker final review stalled",
+            entry_type=TaskHistoryType.ERROR_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            details={"event": FINAL_REVIEW_STALLED_EVENT},
+        ),
+    ]
+    assert manager.update_task_result("sub_safety_1", TaskResultUpdate(execution_history=worker_entries)) is not None
+    manager.bubble_subtask_result(parent.task_id, "sub_safety_1")
+    manager.update_main_task_state(
+        "sub_safety_1", ProgressState.COMPLETED, datetime.now(timezone.utc).isoformat()
+    )
+
+    # Bubbled worker entries do not produce safety notices under the parent task.
+    notices = pending_safety_notices(manager)
+    assert notices == []
+
+    # Nor does a bubbled worker final_review_stalled entry suppress the parent's own check.
+    manager.plan_state.final_review_pending_task_ids.add(parent.task_id)
+    manager.update_main_task_state(
+        parent.task_id, ProgressState.WAITING, datetime.now(timezone.utc).isoformat()
+    )
+    parent_info = manager.get_task_info(parent.task_id)
+    assert parent_info is not None
+    _inspect_final_review(manager, parent_info)
+    updated_parent = manager.get_task_info(parent.task_id)
+    assert updated_parent is not None
+    assert updated_parent.state == ProgressState.PAUSED
+    own_stalled = [
+        entry
+        for entry in updated_parent.task.execution_history
+        if entry.entry_type != TaskHistoryType.SUBTASK_EVENT
+        and (entry.details or {}).get("event") == FINAL_REVIEW_STALLED_EVENT
+    ]
+    assert len(own_stalled) == 1
