@@ -159,7 +159,6 @@ class _Team:
         )
         client = gateway._manager_client
         publish_durable = client.publish_durable
-        publish_operational = client.publish_operational
         handle_response = client.handle_response
         held: list[MessageEnvelope] = []
 
@@ -190,28 +189,13 @@ class _Team:
                 )
             )
 
-        async def record_operational(envelope: MessageEnvelope) -> None:
-            if isinstance(envelope.msg_content, TaskSteering):
-                self.published_steering.append(envelope)
-            await publish_operational(envelope)
-
         async def hold_statuses(envelope: MessageEnvelope) -> None:
             content = envelope.msg_content
             if isinstance(content, Task) and content.task_type == MessageMetaType.RESPONSE:
                 self.final_replies.append(content.task_id)
-            if isinstance(content, TaskSteering) and content.steering_type == TaskSteeringType.STATUS:
-                self.steering_statuses.append(envelope)
-            if (
-                self.hold_steering_status
-                and isinstance(content, TaskSteering)
-                and content.steering_type == TaskSteeringType.STATUS
-            ):
-                held.append(envelope)
-                return
             await handle_response(envelope)
 
         client.publish_durable = record_durable
-        client.publish_operational = record_operational
         client.handle_response = hold_statuses
         await gateway.connect(start_services=False)
         p1_handle = await start_live_gateway_protocol1_work(
@@ -220,6 +204,75 @@ class _Team:
             edge_id="web",
             on_task_request_enqueued=record_p1_request,
         )
+        orig_request = gateway._team_commands.request
+
+        async def _recording_team_request(
+            kind: str,
+            body: dict[str, object],
+            *,
+            person_id: str,
+            request_id: str | None = None,
+            person_ref: str | None = None,
+            attempts: int | None = None,
+        ) -> dict[str, object]:
+            if kind == "tasks.steer":
+                from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+
+                held_rec = gateway.request_repository.get_held_guidance(request_id) if request_id else None
+                target_corr = held_rec.target_correlation_id if held_rec is not None else None
+                steering_env = MessageEnvelope(
+                    msg_content=TaskSteering(
+                        steering_id=request_id or "",
+                        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+                        target_task_id=str(body.get("task_id") or ""),
+                        target_correlation_id=target_corr,
+                        guidance_text=str(body.get("text") or ""),
+                    ),
+                    msg_header=MessageHeader(
+                        from_agent_id="gateway",
+                        to_routing_path=self.config.manager.manager_agent_id,
+                    ),
+                    msg_meta=MessageMeta(msg_correlation_id=request_id),
+                )
+                self.published_steering.append(steering_env)
+                reply = await orig_request(
+                    kind,
+                    body,
+                    person_id=person_id,
+                    request_id=request_id,
+                    person_ref=person_ref,
+                    attempts=attempts,
+                )
+                if self.hold_steering_status:
+                    raise TeamServicesNoAnswer("Simulated steering confirmation timeout.")
+                if reply.get("outcome") == "ok" and reply.get("state") == "accepted":
+                    self.steering_statuses.append(
+                        MessageEnvelope(
+                            msg_content=TaskSteering(
+                                steering_id=request_id or "",
+                                steering_type=TaskSteeringType.STATUS,
+                                target_task_id=str(body.get("task_id") or ""),
+                                target_correlation_id=target_corr,
+                                status=TaskSteeringStatus.ACCEPTED,
+                            ),
+                            msg_header=MessageHeader(
+                                from_agent_id="team_services",
+                                to_routing_path="gateway",
+                            ),
+                            msg_meta=MessageMeta(msg_correlation_id=request_id),
+                        )
+                    )
+                return reply
+            return await orig_request(
+                kind,
+                body,
+                person_id=person_id,
+                request_id=request_id,
+                person_ref=person_ref,
+                attempts=attempts,
+            )
+
+        gateway._team_commands.request = _recording_team_request  # type: ignore[method-assign]
         self.current = _Gateway(gateway, held, handle_response, p1_handle=p1_handle)
         return gateway
 
@@ -237,6 +290,7 @@ class _Team:
         self.current.held_statuses.clear()
         for envelope in held:
             await self.current.deliver_inbound(envelope)
+        await self.current.gateway._thread_guidance.retry_held()
 
     def send(self, text: str, *, session_key: str) -> asyncio.Task:
         return asyncio.create_task(
@@ -273,8 +327,10 @@ async def _team(
     request_timeout_seconds: float | None = None,
     configure: Callable[[GatewayInstanceConfig], None] | None = None,
     pool_types: tuple[str, ...] = (),
-    enable_custody: bool = False,
+    enable_custody: bool = True,
 ) -> AsyncIterator[_Team]:
+    from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+    from tests.broker_access_support import broker_people_store, broker_trust_store
     from tests.live_protocol1_work_support import (
         delete_live_protocol1_streams,
         ensure_live_protocol1_streams,
@@ -301,6 +357,9 @@ async def _team(
     if configure is not None:
         configure(config)
     with (
+        use_process_verifier(
+            AuthorityTokenVerifier(trust=broker_trust_store, people=broker_people_store())
+        ),
         patch("custom_agents.strands_agent.Agent", return_value=lead_model),
         patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
     ):
