@@ -153,6 +153,8 @@ def custody_moved(agent: Any, task_id: str, error: BaseException) -> bool:
     if state is not None and task_id in state.released_task_ids:
         return True
     return any(
-        isinstance(cause, RuntimeCustodyLost) and cause.store is CustodyStore.TASK_RUNTIME
+        isinstance(cause, RuntimeCustodyLost)
+        and cause.store is CustodyStore.TASK_RUNTIME
+        and (not cause.lost_task_ids or task_id in cause.lost_task_ids)
         for cause in iter_exception_chain(error)
     )

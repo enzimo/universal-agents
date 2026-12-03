@@ -339,7 +339,8 @@ async def test_contract_drain_team_lead_keeps_long_timed_wait_without_early_fail
 
     lead = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
     lead.id = "lead_1"
-    lead._worker_launch = None  # TeamLead / startup agent: not a pool worker
+    lead.is_team_lead = True
+    lead._worker_launch = None  # TeamLead: not a pool worker and finishes already-admitted person requests
     lead._worker_ready = True
     lead.deferred_inbox = SimpleNamespace(messages=[], remove_messages=AsyncMock())
 

@@ -108,7 +108,7 @@ class RuntimeStateRepository(Protocol):
         *,
         source: TaskRuntimeSnapshotRow,
         remaining_source: Optional[TaskRuntimeSnapshotRow],
-        replacement: TaskRuntimeSnapshotRow,
+        replacement: Optional[TaskRuntimeSnapshotRow],
         adopted_task_ids: Sequence[str],
         expect_replacement_existing: bool,
     ) -> None: ...
@@ -269,24 +269,32 @@ class _RelationalRuntimeStateRepository:
         *,
         source: TaskRuntimeSnapshotRow,
         remaining_source: Optional[TaskRuntimeSnapshotRow],
-        replacement: TaskRuntimeSnapshotRow,
+        replacement: Optional[TaskRuntimeSnapshotRow],
         adopted_task_ids: Sequence[str],
         expect_replacement_existing: bool,
     ) -> None:
-        """Atomically move only ``adopted_task_ids`` from ``source`` to ``replacement`` without disturbing live tasks (C31)."""
+        """Atomically move ``adopted_task_ids`` from ``source`` to ``replacement`` or retire excluded tasks from ``source`` (C31, C42)."""
 
         adopted_ids = tuple(dict.fromkeys(str(tid) for tid in adopted_task_ids if str(tid).strip()))
-        if not adopted_ids:
-            raise ValueError("Incremental task adoption requires at least one adopted task id.")
-        if source.owner_agent_id == replacement.owner_agent_id:
-            raise ValueError("Incremental task adoption requires distinct source and replacement owners.")
+        if replacement is not None:
+            if not adopted_ids:
+                raise ValueError("Incremental task adoption requires at least one adopted task id.")
+            if source.owner_agent_id == replacement.owner_agent_id:
+                raise ValueError("Incremental task adoption requires distinct source and replacement owners.")
         if remaining_source is not None and remaining_source.owner_agent_id != source.owner_agent_id:
             raise ValueError("remaining_source must keep the source owner_agent_id.")
 
-        owners = sorted({source.owner_agent_id, replacement.owner_agent_id})
+        owners = sorted(
+            {source.owner_agent_id}
+            | ({replacement.owner_agent_id} if replacement is not None else set())
+        )
         placeholders = ",".join(f"{self._dialect.bind}" for _ in owners)
         columns = "owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at"
-        replacement_parts = split_snapshot(decode_runtime_snapshot(replacement.runtime_state_json))
+        replacement_parts = (
+            split_snapshot(decode_runtime_snapshot(replacement.runtime_state_json))
+            if replacement is not None
+            else None
+        )
         remaining_parts = (
             split_snapshot(decode_runtime_snapshot(remaining_source.runtime_state_json))
             if remaining_source is not None
@@ -311,19 +319,20 @@ class _RelationalRuntimeStateRepository:
                 current = {row.owner_agent_id: self._snapshot_values(row) for row in read_rows}
                 if current.get(source.owner_agent_id) != expected_source:
                     raise RuntimeRecoveryConflict("Incremental adoption source snapshot changed.")
-                replacement_exists = replacement.owner_agent_id in current
-                if expect_replacement_existing and not replacement_exists:
-                    raise RuntimeCustodyLost(replacement.owner_agent_id, CustodyStore.TASK_RUNTIME)
-                if not expect_replacement_existing and replacement_exists:
-                    raise RuntimeRecoveryConflict("Incremental adoption destination row appeared concurrently.")
+                if replacement is not None and replacement_parts is not None:
+                    replacement_exists = replacement.owner_agent_id in current
+                    if expect_replacement_existing and not replacement_exists:
+                        raise RuntimeCustodyLost(replacement.owner_agent_id, CustodyStore.TASK_RUNTIME)
+                    if not expect_replacement_existing and replacement_exists:
+                        raise RuntimeRecoveryConflict("Incremental adoption destination row appeared concurrently.")
 
-                self._transfer_task_custody(
-                    conn,
-                    sources=[source.owner_agent_id],
-                    replacement=replacement,
-                    records=replacement_parts.records,
-                    only_task_ids=set(adopted_ids),
-                )
+                    self._transfer_task_custody(
+                        conn,
+                        sources=[source.owner_agent_id],
+                        replacement=replacement,
+                        records=replacement_parts.records,
+                        only_task_ids=set(adopted_ids),
+                    )
 
                 if remaining_source is None or remaining_parts is None:
                     self._delete_rows_with_connection(conn, "active_task_runtime", [source.owner_agent_id])
@@ -353,50 +362,51 @@ class _RelationalRuntimeStateRepository:
                         team_id=remaining_source.team_id,
                     )
 
-                conn.execute(
-                    f"""INSERT INTO active_task_runtime
-                        (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
-                    VALUES ({bind}, {bind}, {bind}, {bind}, {bind}, {bind})
-                    ON CONFLICT(owner_agent_id) DO UPDATE SET
-                        owner_agent_name = excluded.owner_agent_name,
-                        team_id = excluded.team_id,
-                        owner_named_agent_type = excluded.owner_named_agent_type,
-                        runtime_state_json = excluded.runtime_state_json,
-                        updated_at = excluded.updated_at""",
-                    (
+                if replacement is not None and replacement_parts is not None:
+                    conn.execute(
+                        f"""INSERT INTO active_task_runtime
+                            (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
+                        VALUES ({bind}, {bind}, {bind}, {bind}, {bind}, {bind})
+                        ON CONFLICT(owner_agent_id) DO UPDATE SET
+                            owner_agent_name = excluded.owner_agent_name,
+                            team_id = excluded.team_id,
+                            owner_named_agent_type = excluded.owner_named_agent_type,
+                            runtime_state_json = excluded.runtime_state_json,
+                            updated_at = excluded.updated_at""",
+                        (
+                            replacement.owner_agent_id,
+                            replacement.owner_agent_name,
+                            replacement.team_id,
+                            replacement.owner_named_agent_type,
+                            replacement_parts.header_json,
+                            now_iso,
+                        ),
+                    )
+                    self._write_task_records(
+                        conn,
                         replacement.owner_agent_id,
-                        replacement.owner_agent_name,
-                        replacement.team_id,
-                        replacement.owner_named_agent_type,
-                        replacement_parts.header_json,
-                        now_iso,
-                    ),
-                )
-                self._write_task_records(
-                    conn,
-                    replacement.owner_agent_id,
-                    replacement_parts.records,
-                    replace_all=True,
-                    team_id=replacement.team_id,
-                )
-                ScheduleWorkerRepository.transfer_custody(
-                    conn,
-                    self._dialect,
-                    sources=(source.owner_agent_id,),
-                    replacement_agent_id=replacement.owner_agent_id,
-                    team_id=replacement.team_id,
-                    task_ids=adopted_ids,
-                )
-                from storage.schedule_repository import transfer_task_timer_claims
+                        replacement_parts.records,
+                        replace_all=True,
+                        team_id=replacement.team_id,
+                    )
+                    ScheduleWorkerRepository.transfer_custody(
+                        conn,
+                        self._dialect,
+                        sources=(source.owner_agent_id,),
+                        replacement_agent_id=replacement.owner_agent_id,
+                        team_id=replacement.team_id,
+                        task_ids=adopted_ids,
+                    )
+                    from storage.schedule_repository import transfer_task_timer_claims
 
-                transfer_task_timer_claims(
-                    conn,
-                    self._dialect,
-                    sources=(source.owner_agent_id,),
-                    replacement_agent_id=replacement.owner_agent_id,
-                    team_id=replacement.team_id,
-                    task_ids=adopted_ids,
-                )
+                    transfer_task_timer_claims(
+                        conn,
+                        self._dialect,
+                        sources=(source.owner_agent_id,),
+                        replacement_agent_id=replacement.owner_agent_id,
+                        team_id=replacement.team_id,
+                        task_ids=adopted_ids,
+                    )
                 conn.commit()
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)
@@ -407,7 +417,9 @@ class _RelationalRuntimeStateRepository:
                 extra={
                     "event": "runtime_incremental_adoption_failed",
                     "source_owner_id": source.owner_agent_id,
-                    "destination_owner_id": replacement.owner_agent_id,
+                    "destination_owner_id": (
+                        replacement.owner_agent_id if replacement is not None else None
+                    ),
                     "adopted_task_ids": list(adopted_ids),
                 },
             )

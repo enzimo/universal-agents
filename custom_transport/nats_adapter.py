@@ -106,15 +106,16 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
 # Legacy message classes moved to protocol 1 in steps 6a, 6b, 7a, and 7b: refused on
-# every non-operational legacy NATS subject (gateway, agent, or pool). Remaining
-# Step 7b legacy refusals (non-operational TaskSteering / ControlInstruction stops),
-# Step 8 (.operational, ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+# every non-operational legacy NATS subject (gateway, agent, or pool). Step 8 (.operational
+# gateway commands, lead->gateway TaskSteering STATUS/INTERRUPT_REQUEST replies on gateway
+# response routes, ScheduledMessage) and Step 9 (AccessRequestResolvedV1) remain allowed.
 _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "Task",
     "TaskQuery",
     "AfterActionReport",
     "DelegatedTaskClaimedV1",
     "WorkerTaskHandbackV1",
+    "ControlInstruction",
     "UserNotification",
     "SecureCredentialCollectionRequest",
     "SecureCredentialCollectionResult",
@@ -123,6 +124,7 @@ _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "ToolSetupRequestV1",
     "ToolSetupResultV1",
 })
+_GATEWAY_REPLY_STEERING_TYPES = frozenset({"status", "interrupt_request"})
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
 # Longest text taken from an unreadable message into a log line.
@@ -1315,6 +1317,19 @@ class NatsTransportAdapter:
                 f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
                 f"published to legacy NATS subject {subject!r}."
             )
+        if msg_class == "TaskSteering":
+            raw_type = getattr(envelope.msg_content, "steering_type", None)
+            steering_val = str(getattr(raw_type, "value", raw_type) or "").strip().lower()
+            is_gateway_reply = (
+                steering_val in _GATEWAY_REPLY_STEERING_TYPES
+                and ".gateway." in subject
+                and subject.endswith(".response")
+            )
+            if not is_gateway_reply:
+                raise RuntimeError(
+                    f"Non-operational agent-to-agent TaskSteering ({steering_val or 'unknown'}) moved to "
+                    f"protocol 1 and cannot be published to legacy NATS subject {subject!r}."
+                )
 
     async def publish_subject(
         self,

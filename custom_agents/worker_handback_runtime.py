@@ -1553,9 +1553,3 @@ def register_confirmation_timeout_handback_hook() -> None:
     register_confirmation_timeout_handback_handler(handle_protocol1_confirmation_timeout_handback)
     register_protocol1_task_handback_handler(handle_protocol1_task_handback)
 
-
-import sys as _sys  # noqa: E402
-
-if "custom_agents.protocol1_work" in _sys.modules:
-    register_confirmation_timeout_handback_hook()
-

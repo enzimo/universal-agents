@@ -2221,12 +2221,22 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    # Step 7b/9 wrappers remain allowed on legacy agent subjects.
+    # Step 7b refuses non-operational agent-to-agent TaskSteering; Step 8 (.operational) and Step 9 remain allowed.
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
 
+    assert _is_legacy_moved_gateway_delivery(
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
     assert not _is_legacy_moved_gateway_delivery(
-        TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="root_1"),
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        transport_subject=f"{TEAM}.operational",
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
 

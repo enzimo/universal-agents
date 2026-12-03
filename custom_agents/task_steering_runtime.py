@@ -2121,7 +2121,7 @@ async def _guidance_block(
 
 
 def register_protocol1_steering_hooks() -> None:
-    """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36)."""
+    """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36, C45)."""
 
     from custom_agents.protocol1_control_work import register_task_steering_hooks
 
@@ -2130,7 +2130,3 @@ def register_protocol1_steering_hooks() -> None:
         saved_proactive_guidance=_saved_proactive_guidance,
         mid_turn_steering_enabled=mid_turn_steering_enabled,
     )
-
-
-if "custom_agents.protocol1_control_work" in __import__("sys").modules:
-    register_protocol1_steering_hooks()

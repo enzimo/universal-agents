@@ -1693,11 +1693,13 @@ class TaskManager(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
         replay_admission: Any = None,
+        task_id: Optional[str] = None,
     ) -> Any:
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
             deferred_admission_task_id=deferred_admission_task_id,
             replay_admission=replay_admission,
+            task_id=task_id,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2213,7 +2215,7 @@ class TaskManager(
                 },
             )
         else:
-            self._persist_runtime_state()
+            self._persist_runtime_state(task_id=task_id)
         self._sync_plan_from_task(task_id, create=True)
         self._emit_activity(
             activity_type=TaskActivityType.PLAN_UPDATED,
@@ -2717,7 +2719,7 @@ class TaskManager(
             self.task_state.task_queue.appendleft(task_id)
         else:
             self.task_state.task_queue.append(task_id)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return True
 
     def is_waiting_on_task_query(self, parent_task_id: str) -> bool:
@@ -2789,7 +2791,7 @@ class TaskManager(
                 "pause_count_for_task": record.pause_count_for_task,
             },
         )
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return record
 
     def get_pending_recoverable_pause(
@@ -2849,7 +2851,7 @@ class TaskManager(
                 "decision": decision,
             },
         )
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return record
 
     def record_partial_tool_call_limit(
@@ -2859,7 +2861,7 @@ class TaskManager(
             self.task_state.partial_tool_call_limit_overrides.pop(task_id, None)
         else:
             self.task_state.partial_tool_call_limit_overrides[task_id] = int(limit)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
 
     def read_partial_tool_call_limit(self, task_id: Optional[str]) -> Optional[int]:
         """The limit the task's next turn uses; released with the turn's note (``TurnStartNotes``)."""
@@ -2880,7 +2882,7 @@ class TaskManager(
         """
         if not add_runtime_resume_directive(self.task_state, task_id, directive):
             return
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
 
     def read_runtime_resume_directive(self, task_id: Optional[str]) -> Optional[str]:
         """The note for the task's next turn; released once the turn's decision is recorded.
@@ -3019,6 +3021,7 @@ class TaskManager(
                 schedule_admission=schedule_admission,
                 deferred_admission_task_id=task.task_id,
                 replay_admission=replay_admission,
+                task_id=task.task_id,
             )
             if _replay_status_out is not None:
                 _replay_status_out.append(replay_status)
@@ -3129,7 +3132,7 @@ class TaskManager(
         )
         self._check_queue_backlog_warning()
         self._sync_plan_from_task(task.task_id, create=False)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task.task_id)
         return True
 
     @staticmethod
@@ -3268,7 +3271,7 @@ class TaskManager(
                 detail=task_query.message,
                 details={"task_query_id": task_query.task_query_id},
             )
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=parent_task_id)
 
     def get_task_queries(self, parent_task_id: str) -> list:
         """Returns the list of TaskQuery objects for a given parent task."""
@@ -3366,7 +3369,7 @@ class TaskManager(
         try:
             # Subtasks have their own admission boundary before history or
             # Plan/Objective side effects can describe them as accepted work.
-            self._persist_runtime_state()
+            self._persist_runtime_state(task_id=parent_task_id)
         except Exception as error:
             if _task_row_taken_over(error):
                 # The snapshot coordinator already dropped every task, the parent too.
@@ -3440,7 +3443,7 @@ class TaskManager(
         )
         self._sync_plan_from_task(parent_task_id, create=False)
         self._sync_plan_from_task(subtask.task_id, create=False)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=parent_task_id)
         return task_info
 
     def _bubble_subtask_entries(self, parent_task_id: str, subtask_task: Task):
@@ -3555,7 +3558,7 @@ class TaskManager(
                         details={"errors": cancellation_errors},
                     )
                 self._bubble_subtask_entries(parent_task_id, updated_subtask_info.task)
-            self._persist_runtime_state()
+            self._persist_runtime_state(task_id=parent_task_id)
             break
 
     def get_subtasks(self, parent_task_id: str) -> List[TaskInfo]:
@@ -3702,7 +3705,7 @@ class TaskManager(
         apply_task_state_tracking(self, task_info, new_state, timestamp)
 
         self._sync_plan_from_task(task_id, create=False)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         # Saving may release just this task while successfully saving the rest.
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
@@ -3922,7 +3925,7 @@ class TaskManager(
         """
         if not self._forget_task(task_id):
             return False
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return True
 
     def _forget_task(self, task_id: str) -> bool:
@@ -4276,7 +4279,7 @@ def confirm_protocol1_custody(
             if update:
                 info.meta.gateway_context = gw.model_copy(update=update)
     try:
-        task_manager._persist_runtime_state()
+        task_manager._persist_runtime_state(task_id=task_id)
     except Exception:
         (
             info.awaiting_custody,
@@ -4309,7 +4312,7 @@ def advance_protocol1_custody_sequence(
         return False
     info.custody_sequence = seq
     try:
-        task_manager._persist_runtime_state()
+        task_manager._persist_runtime_state(task_id=task_id)
     except Exception:
         info.custody_sequence = prev_seq
         raise
@@ -4361,8 +4364,9 @@ def adopt_tasks_from_owner(
     awaiting_custody_since: Optional[str] = None,
     custody_token: Optional[int] = None,
     takeover_from_agent_id: Optional[str] = None,
+    retire_excluded_from_source: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Incrementally adopt approved tasks from ``source_owner_agent_id`` (C31, C36)."""
+    """Incrementally adopt approved tasks from ``source_owner_agent_id`` (C31, C36, C42)."""
 
     return task_manager.runtime_snapshot_coordinator.adopt_tasks_from_owner(
         source_owner_agent_id,
@@ -4371,6 +4375,7 @@ def adopt_tasks_from_owner(
         awaiting_custody_since=awaiting_custody_since,
         custody_token=custody_token,
         takeover_from_agent_id=takeover_from_agent_id,
+        retire_excluded_from_source=retire_excluded_from_source,
     )
 
 
@@ -4402,7 +4407,7 @@ def mark_protocol1_awaiting_custody(
     if takeover_from_agent_id is not None:
         info.takeover_from_agent_id = str(takeover_from_agent_id).strip() or None
     try:
-        task_manager._persist_runtime_state()
+        task_manager._persist_runtime_state(task_id=task_id)
     except Exception:
         (
             info.protocol1_custody,
@@ -4429,7 +4434,7 @@ def mark_protocol1_stale_on_confirm(
     prev = info.fail_stale_on_custody_confirmed
     info.fail_stale_on_custody_confirmed = bool(enabled)
     try:
-        task_manager._persist_runtime_state()
+        task_manager._persist_runtime_state(task_id=task_id)
     except Exception:
         info.fail_stale_on_custody_confirmed = prev
         raise

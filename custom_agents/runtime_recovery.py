@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import sys
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
@@ -447,21 +446,17 @@ def buffer_message_for_pending_takeover(
 
 
 _REPORT_RESTORED_WORK_HOOK: Optional[Callable[[Any], Any]] = None
-_REPORT_HELD_DELEGATED_TASKS_HOOK: Optional[Callable[[Any], Any]] = None
 
 
 def register_post_adoption_hooks(
     *,
     report_restored_work: Optional[Callable[[Any], Any]] = None,
-    report_held_delegated_tasks: Optional[Callable[[Any], Any]] = None,
 ) -> None:
-    """Register post-adoption hooks without introducing module import cycles (C35, C36)."""
+    """Register post-adoption hooks without introducing module import cycles (C35, C36, C45)."""
 
-    global _REPORT_RESTORED_WORK_HOOK, _REPORT_HELD_DELEGATED_TASKS_HOOK
+    global _REPORT_RESTORED_WORK_HOOK
     if report_restored_work is not None:
         _REPORT_RESTORED_WORK_HOOK = report_restored_work
-    if report_held_delegated_tasks is not None:
-        _REPORT_HELD_DELEGATED_TASKS_HOOK = report_held_delegated_tasks
 
 
 def _trigger_gone_lead_protocol1_drains(
@@ -669,7 +664,13 @@ async def _adopt_remaining_untracked_owner_tasks(
     *,
     source_owner_agent_id: str,
 ) -> None:
-    """After the last pending takeover for ``source_owner_agent_id`` settles, adopt untracked tasks and retire closed leftovers (C40)."""
+    """After the last pending takeover for ``source_owner_agent_id`` settles, adopt remaining tasks via one rule set (C40, C42).
+
+    Uses ``adopt_tasks_from_owner(..., retire_excluded_from_source=True)`` and
+    ``prepare_protocol1_takeover_tasks`` so closed/stopping/handed-back tasks are removed
+    while ``queued``/unclaimed tasks and untracked local runs are adopted and kept waiting
+    for custody instead of deleted.
+    """
 
     from custom_agents.contract_drain_state import is_contract_draining
 
@@ -691,96 +692,94 @@ async def _adopt_remaining_untracked_owner_tasks(
         snap = decode_runtime_snapshot(source_row.runtime_state_json)
     except Exception:  # noqa: BLE001
         return
-    executed_ids = [
+    all_top_level_ids = [
         item.task_id
         for item in snap.tasks
         if item.task_id not in snap.subtask_to_parent_map
-        and item.state not in _TERMINAL_PROGRESS_STATES
     ]
+    if not all_top_level_ids:
+        return
+
     from custom_agents.protocol1_control_work import get_team_custody_repository
 
     custody_repo = get_team_custody_repository(agent)
-    if custody_repo is None:
-        return
     own_id = str(getattr(agent, "id", "") or "")
-    adoptable_ids: list[str] = []
-    retirable_ids: list[str] = []
-    for tid in executed_ids:
-        row = await asyncio.to_thread(custody_repo.get, team_id, tid)
-        if row is not None and row.state == STATE_CLAIMED and row.holder_agent_id and row.holder_agent_id != own_id:
-            # Another protocol 1 task on source_owner_agent_id still belongs to another holder; leave source row alone.
-            return
-        if row is None:
-            adoptable_ids.append(tid)
-        elif row.is_terminal or row.stop_requested or row.state in {STATE_HANDED_BACK, STATE_QUEUED}:
-            retirable_ids.append(tid)
-        else:
-            # Claimed by own_id or another active state; do not drop blindly.
-            return
+    candidate_ids: list[str] = []
+    for tid in all_top_level_ids:
+        row = await asyncio.to_thread(custody_repo.get, team_id, tid) if custody_repo is not None else None
+        if (
+            row is not None
+            and row.state == STATE_CLAIMED
+            and not row.stop_requested
+            and row.holder_agent_id
+            and row.holder_agent_id != own_id
+        ):
+            # Another holder still holds active custody of this task; leave it in source_owner_agent_id's row.
+            continue
+        candidate_ids.append(tid)
+
+    if not candidate_ids:
+        return
 
     from custom_agents.task_manager import adopt_tasks_from_owner
 
-    if adoptable_ids:
-        try:
-            adopted = await agent.task_manager.operations_runtime.run(
-                partial(
-                    adopt_tasks_from_owner,
-                    agent.task_manager,
-                    source_owner_agent_id,
-                    adoptable_ids,
-                    protocol1_awaiting_custody=False,
-                )
+    try:
+        adopted = await agent.task_manager.operations_runtime.run(
+            partial(
+                adopt_tasks_from_owner,
+                agent.task_manager,
+                source_owner_agent_id,
+                candidate_ids,
+                protocol1_awaiting_custody=False,
+                retire_excluded_from_source=True,
             )
-        except RuntimeRecoveryConflict:
-            return
-        if adopted:
-            await stop_left_out_delegations(agent, adopted.get("left_out_delegations") or [])
-            await _transition_recovered_tasks(agent, task_ids=adopted.get("adopted_task_ids") or ())
-            # Clear transition flag on adopted untracked tasks inside the task lane
-            for tid in adopted.get("adopted_task_ids") or ():
-                await agent.task_manager.operations_runtime.run(
-                    partial(_clear_needs_takeover_transition, agent.task_manager), tid
-                )
-            if not adopted.get("remaining_source_present", False):
-                return
-
-    # If only closed/handed-back/stopping or terminal tasks remain in source_owner_agent_id's row,
-    # retire the leftover row safely (only if its updated_at has not changed).
-    if retirable_ids or not executed_ids:
-        fresh_rows = await agent.task_manager.operations_runtime.run(
-            agent.task_manager.runtime_state_store.load_task_runtime_by_owner,
-            source_owner_agent_id,
         )
-        if not fresh_rows:
-            return
-        if fresh_rows[0].updated_at != source_row.updated_at and not adoptable_ids:
-            return
-        # Re-verify no live claimed task entered the row before retiring.
-        try:
-            fresh_snap = decode_runtime_snapshot(fresh_rows[0].runtime_state_json)
-        except Exception:  # noqa: BLE001
-            return
-        for item in fresh_snap.tasks:
-            if item.task_id in fresh_snap.subtask_to_parent_map or item.state in _TERMINAL_PROGRESS_STATES:
-                continue
-            row = await asyncio.to_thread(custody_repo.get, team_id, item.task_id)
-            if row is None or (row.state == STATE_CLAIMED and not row.stop_requested):
-                return
-        await agent.task_manager.operations_runtime.run(
-            agent.task_manager.runtime_state_store.clear_task_runtime,
-            source_owner_agent_id,
-        )
+    except RuntimeRecoveryConflict:
+        return
+    if not adopted:
+        return
+    adopted_ids = list(adopted.get("adopted_task_ids") or ())
+    adopted_executed_ids = list(adopted.get("adopted_executed_task_ids") or ())
+    retired_ids = list(adopted.get("retired_task_ids") or ())
+    if retired_ids and not adopted_ids:
         agent._logger.info(
-            "Retired leftover closed/settled runtime snapshot row for gone owner after last pending takeover ended (C40). "
-            "event=protocol1_takeover_source_row_retired agent_id=%s source_owner=%s retired_task_ids=%s",
+            "Retired leftover closed/settled tasks from gone owner snapshot after last pending takeover ended (C40, C42). "
+            "event=protocol1_takeover_source_row_retired agent_id=%s source_owner=%s retired_task_ids=%s remaining=%s",
             agent.id,
             source_owner_agent_id,
-            retirable_ids,
+            retired_ids,
+            bool(adopted.get("remaining_source_present", False)),
         )
+        return
+    if adopted_ids:
+        await stop_left_out_delegations(agent, adopted.get("left_out_delegations") or [])
+        await _transition_recovered_tasks(agent, task_ids=adopted_ids)
+        for tid in adopted_ids:
+            await agent.task_manager.operations_runtime.run(
+                partial(_clear_needs_takeover_transition, agent.task_manager), tid
+            )
+        if adopted_executed_ids:
+            await prepare_protocol1_takeover_tasks(
+                agent,
+                {tid: source_owner_agent_id for tid in adopted_executed_ids},
+            )
+            bridge = getattr(agent, "_protocol1_work_bridge", None)
+            rearm = getattr(bridge, "rearm_awaiting_tasks_if_ready", None)
+            if callable(rearm):
+                try:
+                    await rearm()
+                except Exception as exc:  # noqa: BLE001
+                    agent._logger.warning(
+                        "Failed rearming remaining adopted tasks after owner settlement. "
+                        "event=protocol1_takeover_remaining_rearm_failed agent_id=%s source_owner=%s error=%s",
+                        agent.id,
+                        source_owner_agent_id,
+                        exc,
+                    )
 
 
 async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
-    """Replay any results, answers, steers, or early control frames buffered before ``task_id`` was adopted (C35)."""
+    """Replay any non-durable guidance or early control frames buffered before ``task_id`` was adopted (C35, C41, C43)."""
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     control_coord = getattr(bridge, "control_coordinator", None)
@@ -804,6 +803,17 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
                         )
                     except DeliveryRefused:
                         pass
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - one bad steer replay must not abort adoption/settlement (C41)
+                        agent._logger.warning(
+                            "Failed replaying early task.steer buffered before adoption. "
+                            "event=protocol1_takeover_early_steer_replay_failed agent_id=%s task_id=%s steer_id=%s error=%s",
+                            agent.id,
+                            task_id,
+                            getattr(buffered_steer, "steer_id", "-"),
+                            exc,
+                        )
 
     coordinator = _custody_coordinator(agent)
     consume = getattr(coordinator, "consume_pre_adoption_messages", None)
@@ -898,6 +908,73 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
     )
 
 
+async def handle_adopted_task_draining(agent: Any, takeover: Any, new_custody_token: int) -> str:
+    """Release custody cleanly when contract drain begins while ``custody.decide`` answered ``ok`` (C44 Probe N).
+
+    For an edge-bound person request on a TeamLead, returns ``"adopt"`` so the lead completes the
+    adoption and finishes the person request during drain (per C08, the gateway never receives
+    ``task.handback``). For all other tasks (worker tasks, delegated subtasks, scheduled worker runs),
+    sends protocol 1 ``task.handback`` with ``new_custody_token`` and returns ``"handed_back"`` so
+    zero ``claimed`` custody rows are stranded on the leaving agent.
+    """
+
+    from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
+
+    task_id = str(getattr(takeover, "task_id", "") or "")
+    team_id = str(getattr(agent, "team_id", "") or "")
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if not task_id or not team_id or bridge is None or not callable(getattr(bridge, "send_task_handback", None)):
+        return "handed_back"
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    custody_repo = get_team_custody_repository(agent)
+    row = await asyncio.to_thread(custody_repo.get, team_id, task_id) if custody_repo is not None else None
+    own_id = str(getattr(agent, "id", "") or "")
+    if row is not None and (
+        row.is_terminal
+        or row.state != STATE_CLAIMED
+        or (row.holder_agent_id and row.holder_agent_id != own_id)
+    ):
+        return "handed_back"
+    if row is not None and row.requester_target == "edge" and getattr(agent, "is_team_lead", False):
+        return "adopt"
+
+    reply_target = "team_services"
+    reply_id = ""
+    if row is not None and row.requester_target == "agent" and row.requester_id:
+        reply_target = "agent"
+        reply_id = str(row.requester_id)
+    elif row is not None and row.requester_target == "edge" and not getattr(agent, "is_team_lead", False):
+        from custom_agents.protocol1_work import _resolve_team_lead_agent_id
+
+        lead_id = _resolve_team_lead_agent_id(agent, routing_key=None, fallback_task_id=task_id)
+        if lead_id:
+            reply_target = "agent"
+            reply_id = lead_id
+
+    await bridge.send_task_handback(
+        task_id=task_id,
+        disposition="interrupted",
+        reason=f"{WIND_DOWN_OTHER_CONTRACT}: Agent began contract drain during custody takeover.",
+        reply_target=reply_target,
+        reply_id=reply_id,
+        custody_token=max(1, int(new_custody_token)),
+        interrupted_at=_recovery_now(agent),
+        deduplicate_unsent=True,
+    )
+    agent._logger.info(
+        "Sent protocol 1 task.handback to release custody acquired during contract drain (C44). "
+        "event=protocol1_takeover_drain_handed_back agent_id=%s task_id=%s custody_token=%d "
+        "reply_target=%s reply_id=%s",
+        agent.id,
+        task_id,
+        int(new_custody_token),
+        reply_target,
+        reply_id or "-",
+    )
+    return "handed_back"
+
+
 async def adopt_approved_protocol1_task(
     agent: Any,
     *,
@@ -907,8 +984,9 @@ async def adopt_approved_protocol1_task(
     custody_token: int,
     already_ours: bool = False,
     send_recovered_claim: Optional[Any] = None,
+    allow_while_draining: bool = False,
 ) -> str:
-    """Incrementally adopt one ``team_services``-approved task onto a live agent (C30, C31, C35, C37, C38).
+    """Incrementally adopt one ``team_services``-approved task onto a live agent (C30, C31, C35, C37, C38, C44).
 
     Holds ``coordinator._task_lock(task_id)`` across snapshot adoption, per-task restart
     transitions (including ``fail_stale_on_custody_confirmed``), and awaiting-task registration
@@ -918,7 +996,7 @@ async def adopt_approved_protocol1_task(
 
     from custom_agents.contract_drain_state import is_contract_draining
 
-    if is_contract_draining(agent):
+    if is_contract_draining(agent) and not allow_while_draining:
         agent._logger.warning(
             "Refused incremental protocol 1 task adoption because agent is draining for another contract (C37). "
             "event=protocol1_takeover_refused_draining agent_id=%s task_id=%s source_owner=%s",
@@ -1009,22 +1087,20 @@ async def adopt_approved_protocol1_task(
         result = await _do_adopt_locked()
 
     if result == "adopted":
-        # C35b: Replay any early messages/steers that arrived before adoption committed.
+        # C35b: Replay any non-durable guidance / early steers that arrived before adoption committed.
         await _replay_deferred_takeover_messages(agent, task_id)
-        # C35c: Run departed-targets and held-delegations checks for tasks adopted after start.
-        if adopted_now:
-            if callable(_REPORT_RESTORED_WORK_HOOK):
-                try:
-                    _REPORT_RESTORED_WORK_HOOK(agent)
-                except Exception:  # noqa: BLE001 - best-effort check (may have no running host)
-                    pass
-            if callable(_REPORT_HELD_DELEGATED_TASKS_HOOK):
-                try:
-                    res = _REPORT_HELD_DELEGATED_TASKS_HOOK(agent)
-                    if inspect.isawaitable(res):
-                        await res
-                except Exception:  # noqa: BLE001 - best-effort claim report
-                    pass
+        # C35c / C45(4): Run departed-targets check only for tasks adopted after start; log hook failures.
+        if adopted_now and callable(_REPORT_RESTORED_WORK_HOOK):
+            try:
+                _REPORT_RESTORED_WORK_HOOK(agent)
+            except Exception as exc:  # noqa: BLE001 - best-effort departed-target check
+                agent._logger.warning(
+                    "Post-adoption departed-target check failed. "
+                    "event=protocol1_post_adoption_restored_work_failed agent_id=%s task_id=%s error=%s",
+                    agent.id,
+                    task_id,
+                    exc,
+                )
     return result
 
 
@@ -1280,6 +1356,29 @@ async def prepare_protocol1_takeover_tasks(
                 task_id,
                 custody_row.state,
                 custody_row.stop_requested,
+            )
+            continue
+
+        if custody_row is not None and custody_row.state == STATE_QUEUED:
+            # C42 (Probe T / T2): Unclaimed admitted task whose task.claimed was never recorded yet.
+            # Keep it awaiting custody with takeover_from_agent_id=None so rearm sends task.claimed
+            # and receives custody.confirmed from team_services instead of calling custody.decide.
+            await agent.task_manager.operations_runtime.run(
+                partial(
+                    mark_protocol1_awaiting_custody,
+                    agent.task_manager,
+                    task_id,
+                    awaiting_since=now_ts,
+                    custody_token=None,
+                    takeover_from_agent_id=None,
+                )
+            )
+            agent._logger.info(
+                "Adopted unclaimed queued task gated behind awaiting_custody for task.claimed confirmation (C42). "
+                "event=protocol1_takeover_queued_unclaimed agent_id=%s task_id=%s from_owner=%s",
+                agent.id,
+                task_id,
+                source_owner_id,
             )
             continue
 
@@ -1647,7 +1746,7 @@ async def _resume_due_timed_waits(agent: Any) -> None:
 
 
 def register_protocol1_recovery_hooks() -> None:
-    """Register recovery callbacks on ``protocol1_work`` without an import cycle (C36)."""
+    """Register recovery callbacks on ``protocol1_work`` without an import cycle (C36, C44, C45)."""
 
     from custom_agents.protocol1_work import register_protocol1_recovery_handlers
 
@@ -1656,8 +1755,5 @@ def register_protocol1_recovery_hooks() -> None:
         adopt_approved_takeover=adopt_approved_protocol1_task,
         on_takeover_settled=handle_takeover_settled,
         on_adopted_task_gone=handle_adopted_task_gone,
+        on_adopted_task_draining=handle_adopted_task_draining,
     )
-
-
-if "custom_agents.protocol1_work" in sys.modules:
-    register_protocol1_recovery_hooks()

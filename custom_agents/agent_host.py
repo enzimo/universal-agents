@@ -2066,11 +2066,19 @@ class AgentProcessHost:
             completed = await self._execute_handover(pending_releases)
             return not completed
 
-        if not getattr(host, "credentials_issued", False) or self._draining is not None:
+        if not getattr(host, "credentials_issued", False):
             return False
 
         desired = tracker.owned_by_host - tracker.rejected_partitions
         current = frozenset(getattr(host, "credential_partitions", frozenset()))
+        if self._draining is not None:
+            # A5 / C05: While draining on another contract, allow ONLY partition-shrinking
+            # renewals (partial give-ups dropping partitions); never add partitions while draining.
+            desired = current & desired
+            if desired == current:
+                return False
+            ok = await self._renew_for_partitions(desired, rotate_nats_key=True)
+            return not ok
         if desired == current:
             tracker.refresh_usable()
             return False
@@ -2193,6 +2201,11 @@ class AgentProcessHost:
                 return True
             still_released = frozenset(still_pending)
 
+            # A5 / C08: Flush protocol 1 durable outboxes before closing handed-over sessions
+            # so any task.handback / task.result emitted during step 2 is stored in JetStream.
+            remaining_sec = max(0.5, (deadline - self.host.clock()).total_seconds())
+            await self._drain_protocol1_outboxes(timeout_seconds=min(30.0, remaining_sec))
+
             # Close sessions of every agent in the still-released partition(s) as handed_over so placements survive step 4.
             closing_sessions: set[str] = set()
             for hosted in self._agents_in_partitions(still_released):
@@ -2216,9 +2229,14 @@ class AgentProcessHost:
                 return False
 
             # Step 3: under issued credentials, renew with a new NATS key omitting released partitions
-            # (taking up any partitions gained during step 2). Under shared NATS login, step 3 renews nothing.
+            # (taking up any partitions gained during step 2, unless draining on another contract where
+            # only partition-shrinking partial give-ups are allowed per C05). Under shared NATS login,
+            # step 3 renews nothing.
             if getattr(self.host, "credentials_issued", False):
                 desired = self.partitions.owned_by_host - self.partitions.rejected_partitions
+                if self._draining is not None:
+                    current = frozenset(getattr(self.host, "credential_partitions", frozenset()))
+                    desired = current & desired
                 ok = await self._renew_for_partitions(desired, rotate_nats_key=True)
                 if not ok:
                     return False
@@ -2277,6 +2295,88 @@ class AgentProcessHost:
             return False
         return False
 
+    def _collect_protocol1_outboxes(self) -> list[Any]:
+        """Collect all protocol 1 durable outboxes owned by this host and its hosted agents."""
+
+        outboxes: list[Any] = []
+        seen: set[int] = set()
+        if self._work_outbox is not None:
+            seen.add(id(self._work_outbox))
+            outboxes.append(self._work_outbox)
+        for hosted in list(self.agents.values()):
+            bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+            outbox = getattr(bridge, "outbox", None)
+            if outbox is not None and id(outbox) not in seen:
+                seen.add(id(outbox))
+                outboxes.append(outbox)
+        return outboxes
+
+    async def _drain_protocol1_outboxes(self, *, timeout_seconds: float = 30.0) -> bool:
+        """Flush all protocol 1 durable outboxes in a bounded loop until empty or timeout (A5, C08).
+
+        Returns ``True`` when every outbox reached zero pending entries (confirmed stored in
+        JetStream), ``False`` if stopped or timed out with entries still pending.
+        """
+
+        outboxes = self._collect_protocol1_outboxes()
+        if not outboxes:
+            return True
+        deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout_seconds))
+        stop_event = self._stop
+        while True:
+            for outbox in outboxes:
+                drain_once = getattr(outbox, "drain_once", None)
+                if callable(drain_once):
+                    try:
+                        await drain_once()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - transient NATS error; retry until deadline
+                        self.logger.warning(
+                            "Protocol 1 outbox drain_once failed during contract drain; retrying until deadline. "
+                            "event=agent_host_outbox_drain_retry runtime=%s error=%s",
+                            self.profile.runtime,
+                            exc,
+                        )
+                wait_in_flight = getattr(outbox, "wait_in_flight", None)
+                if callable(wait_in_flight):
+                    try:
+                        await wait_in_flight(timeout=5.0)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            pending_total = 0
+            for outbox in outboxes:
+                backlog_fn = getattr(outbox, "pending_backlog", None)
+                if callable(backlog_fn):
+                    try:
+                        backlog = backlog_fn()
+                        pending_total += int(getattr(backlog, "count", 0) or 0)
+                    except Exception:  # noqa: BLE001
+                        pending_total += 1
+            if pending_total == 0:
+                return True
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0 or (stop_event is not None and stop_event.is_set()):
+                self.logger.warning(
+                    "Protocol 1 durable outbox still has %d unsent entry/entries after drain wait; "
+                    "proceeding with session close. event=agent_host_outbox_drain_timeout runtime=%s pending=%d",
+                    pending_total,
+                    self.profile.runtime,
+                    pending_total,
+                )
+                return False
+            wait_step = min(self.drain_poll_seconds, remaining, 0.25)
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_step)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(wait_step)
+
     # -- another contract (module docstring) ---------------------------------------------
 
     def _other_contract(self, theirs: str) -> None:
@@ -2314,6 +2414,9 @@ class AgentProcessHost:
             self.logger.warning("The process drained; it never joined, so it holds no session. "
                                 "event=agent_host_drained runtime=%s", self.profile.runtime)
             return
+        # A5 / C08: Drain every protocol 1 durable outbox until empty (bounded) so all task.handback
+        # and task.result frames are confirmed stored in JetStream before sessions close!
+        await self._drain_protocol1_outboxes(timeout_seconds=30.0)
         for agent_id in list(self.agents):
             await self._close(agent_id, "exited")
         for session in list(self._pending_closes):
@@ -2520,7 +2623,6 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 default_reply_edge_for_team,
                 dispatch_protocol1_outbound,
             )
-            from custom_agents.delegated_work_runtime import report_held_delegated_tasks
             from custom_agents.runtime_recovery import (
                 register_post_adoption_hooks,
                 register_protocol1_recovery_hooks,
@@ -2535,10 +2637,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             register_protocol1_stop_executor_hook()
             register_protocol1_steering_hooks()
             register_protocol1_recovery_hooks()
-            register_post_adoption_hooks(
-                report_restored_work=report_restored_work,
-                report_held_delegated_tasks=report_held_delegated_tasks,
-            )
+            register_post_adoption_hooks(report_restored_work=report_restored_work)
             register_outbox_expiry_hook()
             register_expired_delegation_hook()
             register_pool_root_finalizer_hook()

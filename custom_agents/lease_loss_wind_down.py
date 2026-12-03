@@ -120,6 +120,7 @@ class LeaseLossWindDown:
     # Tasks whose running turn this wind-down cancels; handle_interrupted_turn
     # treats their cancellation as a handback, not a stop.
     interrupting_task_ids: set[str] = field(default_factory=set)
+    exit_on_complete: bool = True
     task: Optional[asyncio.Task[Any]] = None
 
 
@@ -140,6 +141,7 @@ def start_lease_loss_wind_down(
     reason: str,
     cause: WindDownCause = WIND_DOWN_LEASE_LOST,
     recent_scheduler_errors: Sequence[str] = (),
+    exit_on_complete: bool = True,
 ) -> Optional[LeaseLossWindDown]:
     """Begin winding down once; the returned state owns the background task.
 
@@ -166,6 +168,7 @@ def start_lease_loss_wind_down(
     state = LeaseLossWindDown(
         evidence=evidence,
         deadline=now + timedelta(seconds=limits.lease_loss_wait_timeout_seconds),
+        exit_on_complete=exit_on_complete,
     )
     agent._lease_loss_wind_down = state
     # Its record says at once that it takes no more work (UniversalAgent._report_record_state,
@@ -295,13 +298,21 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             state.evidence.launch_id,
         )
     finally:
-        agent._logger.info(
-            "Worker finished winding down and is exiting. "
-            "event=worker_wind_down_exit agent_id=%s launch_id=%s",
-            agent.id,
-            state.evidence.launch_id,
-        )
-        await agent.exit_agent()
+        if state.exit_on_complete:
+            agent._logger.info(
+                "Worker finished winding down and is exiting. "
+                "event=worker_wind_down_exit agent_id=%s launch_id=%s",
+                agent.id,
+                state.evidence.launch_id,
+            )
+            await agent.exit_agent()
+        else:
+            agent._logger.info(
+                "Startup worker finished contract-drain handbacks; awaiting host session close and finish_drain. "
+                "event=worker_wind_down_drained agent_id=%s cause=%s",
+                agent.id,
+                state.evidence.cause,
+            )
 
 
 async def _leave_shared_queue(agent: Any) -> None:
@@ -1023,7 +1034,7 @@ async def _release_task(agent: Any, task_id: str) -> None:
         partial(agent.task_manager.remove_task, task_id)
     )
     bridge = getattr(agent, "_protocol1_work_bridge", None)
-    coordinator = getattr(bridge, "_custody_coordinator", None)
+    coordinator = getattr(bridge, "custody_coordinator", None) or getattr(bridge, "_custody_coordinator", None)
     if coordinator is not None:
         coordinator.record_task_closed(task_id)
 

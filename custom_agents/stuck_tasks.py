@@ -435,7 +435,6 @@ class StuckTasks:
                 )
 
         live_owners = self._owners_gone(owners, held, now, add)
-        self._pending_takeovers(held, now, add)
         self._handbacks(now, held, agent_ids, found)
         waiting_requests = AccessRepository(self.agent.task_manager.storage_settings).list_requests(
             self.team_id, status=AccessRequestStatus.WAITING
@@ -464,32 +463,6 @@ class StuckTasks:
                 if record.state not in TERMINAL_STATES:
                     add(held[record.task_id], TASK_OWNER_GONE, gone_since)
         return live
-
-    def _pending_takeovers(self, held: dict[str, HeldTask], now: datetime, add: Any) -> None:
-        """Surface delayed or refused pre-adoption custody takeovers to stuck-work notices (C37)."""
-        bridge = getattr(self.agent, "_protocol1_work_bridge", None)
-        coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
-            self.agent, "_protocol1_custody_coordinator", None
-        )
-        get_pending = getattr(coordinator, "pending_takeovers", None)
-        if not callable(get_pending):
-            return
-        threshold = timedelta(seconds=self.settings.owner_gone_after_seconds)
-        for takeover in get_pending():
-            task_id = getattr(takeover, "task_id", None)
-            queued_at = getattr(takeover, "queued_at", None)
-            if not task_id or task_id not in held or not isinstance(queued_at, datetime):
-                continue
-            since = queued_at.replace(tzinfo=timezone.utc) if queued_at.tzinfo is None else queued_at.astimezone(timezone.utc)
-            if now - since >= threshold:
-                add(
-                    held[task_id],
-                    TASK_OWNER_GONE,
-                    since,
-                    log_detail=(
-                        f"task_id={task_id} pending_takeover_from={getattr(takeover, 'from_holder_agent_id', '-')}"
-                    ),
-                )
 
     def _live_owner_waits(self, owner: OwnerWork, held: dict[str, HeldTask], now: datetime, add: Any) -> None:
         """Unanswered questions and work without progress on a live owner."""

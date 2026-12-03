@@ -29,7 +29,6 @@ import inspect
 import json
 import logging
 import re
-import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -1612,7 +1611,7 @@ class AgentProtocol1WorkBridge:
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
         custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
-        adopt_approved_takeover: Optional[Callable[[Any, int, bool, Any], Awaitable[str]]] = None,
+        adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
         gone_agent_ids: Sequence[str] = (),
@@ -3725,12 +3724,15 @@ class AgentProtocol1WorkBridge:
                 takeover: Any,
                 new_custody_token: int,
                 already_ours: bool,
+                *,
+                allow_while_draining: bool = False,
             ) -> str:
                 return await adopt_cb(
                     takeover,
                     int(new_custody_token),
                     bool(already_ours),
                     _send_recovered_claim,
+                    allow_while_draining=allow_while_draining,
                 )
 
             adopt_on_approved = _adopt_on_approved
@@ -4179,6 +4181,7 @@ _FAIL_STALE_AFTER_CONFIRM_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]
 _ADOPT_APPROVED_TAKEOVER_HANDLER: Optional[Callable[..., Awaitable[str]]] = None
 _TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None
 _ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
+_ADOPTED_TASK_DRAINING_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None
 _MISSING_RUNTIME_LOOP = object()
 
 
@@ -4234,15 +4237,17 @@ def register_protocol1_recovery_handlers(
     adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]],
     on_takeover_settled: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None,
     on_adopted_task_gone: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None,
+    on_adopted_task_draining: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None,
 ) -> None:
-    """Register higher-layer ``runtime_recovery`` callbacks for custody confirmation and pre-adoption takeover (C36)."""
+    """Register higher-layer ``runtime_recovery`` callbacks for custody confirmation and pre-adoption takeover (C36, C44)."""
 
     global _FAIL_STALE_AFTER_CONFIRM_HANDLER, _ADOPT_APPROVED_TAKEOVER_HANDLER
-    global _TAKEOVER_SETTLED_HANDLER, _ADOPTED_TASK_GONE_HANDLER
+    global _TAKEOVER_SETTLED_HANDLER, _ADOPTED_TASK_GONE_HANDLER, _ADOPTED_TASK_DRAINING_HANDLER
     _FAIL_STALE_AFTER_CONFIRM_HANDLER = fail_stale_after_confirm
     _ADOPT_APPROVED_TAKEOVER_HANDLER = adopt_approved_takeover
     _TAKEOVER_SETTLED_HANDLER = on_takeover_settled
     _ADOPTED_TASK_GONE_HANDLER = on_adopted_task_gone
+    _ADOPTED_TASK_DRAINING_HANDLER = on_adopted_task_draining
 
 
 def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
@@ -4276,27 +4281,9 @@ def _resolve_pool_root_finalizer() -> PoolRootFinalizer:
     return handler
 
 
-def _ensure_loaded_recovery_hooks() -> None:
-    if (
-        _FAIL_STALE_AFTER_CONFIRM_HANDLER is None
-        or _ADOPT_APPROVED_TAKEOVER_HANDLER is None
-        or _TAKEOVER_SETTLED_HANDLER is None
-        or _ADOPTED_TASK_GONE_HANDLER is None
-    ):
-        mod = sys.modules.get("custom_agents.runtime_recovery")
-        reg = getattr(mod, "register_protocol1_recovery_hooks", None)
-        if callable(reg):
-            reg()
-
-
 def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandbackHandler:
     """Return the registered protocol 1 confirmation-timeout handback handler."""
 
-    if _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER is None:
-        mod = sys.modules.get("custom_agents.worker_handback_runtime")
-        reg = getattr(mod, "register_confirmation_timeout_handback_hook", None)
-        if callable(reg):
-            reg()
     handler = _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
     if handler is None:
         raise RuntimeError("Protocol 1 confirmation-timeout handback handler is not registered yet.")
@@ -4306,11 +4293,6 @@ def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandb
 def _resolve_protocol1_task_handback_handler() -> Protocol1TaskHandbackHandler:
     """Return the registered protocol 1 lease-loss / drain ``task.handback`` handler."""
 
-    if _PROTOCOL1_TASK_HANDBACK_HANDLER is None:
-        mod = sys.modules.get("custom_agents.worker_handback_runtime")
-        reg = getattr(mod, "register_confirmation_timeout_handback_hook", None)
-        if callable(reg):
-            reg()
     handler = _PROTOCOL1_TASK_HANDBACK_HANDLER
     if handler is None:
         raise RuntimeError("Protocol 1 task.handback handler is not registered yet.")
@@ -4318,7 +4300,6 @@ def _resolve_protocol1_task_handback_handler() -> Protocol1TaskHandbackHandler:
 
 
 def _resolve_fail_stale_after_confirm_handler() -> Callable[[Any, str], Awaitable[bool]]:
-    _ensure_loaded_recovery_hooks()
     handler = _FAIL_STALE_AFTER_CONFIRM_HANDLER
     if handler is None:
         raise RuntimeError("Protocol 1 fail-stale-after-confirm handler is not registered yet.")
@@ -4326,7 +4307,6 @@ def _resolve_fail_stale_after_confirm_handler() -> Callable[[Any, str], Awaitabl
 
 
 def _resolve_adopt_approved_takeover_handler() -> Callable[..., Awaitable[str]]:
-    _ensure_loaded_recovery_hooks()
     handler = _ADOPT_APPROVED_TAKEOVER_HANDLER
     if handler is None:
         raise RuntimeError("Protocol 1 adopt-approved-takeover handler is not registered yet.")
@@ -4918,7 +4898,7 @@ def create_agent_protocol1_work_bridge(
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
     custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
-    adopt_approved_takeover: Optional[Callable[[Any, int, bool, Any], Awaitable[str]]] = None,
+    adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
     gone_agent_ids: Sequence[str] = (),
@@ -6189,16 +6169,20 @@ def build_agent_protocol1_work_bridge(
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
 
     async def _on_takeover_settled_cb(takeover: Any, outcome: str) -> None:
-        _ensure_loaded_recovery_hooks()
         handler = _TAKEOVER_SETTLED_HANDLER
         if handler is not None:
             await handler(agent, takeover, outcome)
 
     async def _on_adopted_task_gone_cb(takeover: Any, new_custody_token: int) -> None:
-        _ensure_loaded_recovery_hooks()
         handler = _ADOPTED_TASK_GONE_HANDLER
         if handler is not None:
             await handler(agent, takeover, new_custody_token)
+
+    async def _on_adopted_task_draining_cb(takeover: Any, new_custody_token: int) -> str:
+        handler = _ADOPTED_TASK_DRAINING_HANDLER
+        if handler is not None:
+            return await handler(agent, takeover, new_custody_token)
+        return "handed_back"
 
     ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
     custody_coordinator = Protocol1CustodyCoordinator(
@@ -6213,6 +6197,7 @@ def build_agent_protocol1_work_bridge(
         is_draining=lambda: is_contract_draining(agent),
         on_takeover_settled=_on_takeover_settled_cb,
         on_adopted_task_gone=_on_adopted_task_gone_cb,
+        on_adopted_task_draining=_on_adopted_task_draining_cb,
         ack_wait_seconds=ack_wait,
         clock=clock,
         logger=agent_logger,
@@ -6379,6 +6364,14 @@ def build_agent_protocol1_work_bridge(
             authority_root = str(getattr(bound_to, "id", "") or "").strip()
             if authority is None or getattr(bound_to, "type", None) != "root_task" or not authority_root:
                 raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            if parent_task_info is None and (
+                custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id)
+                or custody_coordinator.has_pending_pre_adoption_takeover(authority_root)
+            ):
+                # C43 (Probe Q): Keep gateway task.answer durable in JetStream while takeover is pending!
+                from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
             if parent_task_info is not None:
                 if parent_task_info.owner_person_id and decoded.canonical_user_id != parent_task_info.owner_person_id:
                     agent_logger.warning(
@@ -6530,6 +6523,12 @@ def build_agent_protocol1_work_bridge(
         decoded: DecodedProtocol1TaskAnswer,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
+        # C43 (Probe Q): Never acknowledge/admit a protocol 1 task.answer while its target task has
+        # a pending pre-adoption takeover; keep it durable in JetStream until adoption completes.
+        if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id):
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+            raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # Resolve pending blocking manager_escalation subtask first (C03), else TaskQuery wait.
         escalation_sub = _open_blocking_escalation_subtask(decoded.task_id, decoded.question_id)
         if escalation_sub is not None:
@@ -6631,26 +6630,45 @@ def build_agent_protocol1_work_bridge(
             if local_info is None or local_cancelled or agent.task_manager.is_terminal_state(local_info.state):
                 return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         envelope = decoded.envelope
-        if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
+        parent_task_id: Optional[str] = (
+            str(envelope.msg_content.parent_task_id)
+            if isinstance(envelope.msg_content, Task) and envelope.msg_content.parent_task_id
+            else None
+        )
+        root_task_id: Optional[str] = None
+        if not parent_task_id:
             parent_task_id = await _run_task_manager_op(
                 agent.task_manager, agent.task_manager.get_parent_task_id, decoded.task_id
             )
-            if not parent_task_id and delegated_repo is not None:
-                delegated_rec = await asyncio.to_thread(delegated_repo.get, team_id, decoded.task_id)
-                if delegated_rec is not None and delegated_rec.parent_task_id:
-                    parent_task_id = delegated_rec.parent_task_id
-            if not parent_task_id and team_custody_repo is not None:
-                custody_rec = await asyncio.to_thread(team_custody_repo.get, team_id, decoded.task_id)
-                if custody_rec is not None and custody_rec.parent_task_id:
+        if not parent_task_id and delegated_repo is not None:
+            delegated_rec = await asyncio.to_thread(delegated_repo.get, team_id, decoded.task_id)
+            if delegated_rec is not None and delegated_rec.parent_task_id:
+                parent_task_id = delegated_rec.parent_task_id
+        if team_custody_repo is not None:
+            custody_rec = await asyncio.to_thread(team_custody_repo.get, team_id, decoded.task_id)
+            if custody_rec is not None:
+                if not parent_task_id and custody_rec.parent_task_id:
                     parent_task_id = custody_rec.parent_task_id
-            if parent_task_id:
-                envelope = envelope.model_copy(
-                    update={
-                        "msg_content": envelope.msg_content.model_copy(
-                            update={"parent_task_id": parent_task_id}
-                        )
-                    }
-                )
+                if custody_rec.root_task_id:
+                    root_task_id = custody_rec.root_task_id
+        # C43: Keep protocol 1 task.result durable in JetStream while the task or its parent/root
+        # has a pending pre-adoption takeover instead of acknowledging into an in-memory buffer.
+        if (
+            custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id)
+            or (parent_task_id and custody_coordinator.has_pending_pre_adoption_takeover(parent_task_id))
+            or (root_task_id and custody_coordinator.has_pending_pre_adoption_takeover(root_task_id))
+        ):
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+            raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+        if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id and parent_task_id:
+            envelope = envelope.model_copy(
+                update={
+                    "msg_content": envelope.msg_content.model_copy(
+                        update={"parent_task_id": parent_task_id}
+                    )
+                }
+            )
         status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
             envelope,
             replay_admission=replay_admission,
@@ -6784,6 +6802,13 @@ def build_agent_protocol1_work_bridge(
                         lessons_content = lessons_content.model_copy(
                             update={"parent_task_id": parent_id}
                         )
+                if (
+                    lessons_content.parent_task_id
+                    and custody_coordinator.has_pending_pre_adoption_takeover(lessons_content.parent_task_id)
+                ):
+                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                    raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
                 enriched_lessons_meta = _derive_escalation_provenance_meta(
                     agent,
                     team_id=team_id,
@@ -6860,6 +6885,11 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
+        # C43: Defer direct task.question durably while target task or parent has a pending takeover.
+        if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id):
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+            raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # TaskQuery clarification / runtime_pause / recovery_checkpoint from a delegated worker:
         # Real TaskQuery ids default to 'task_query_id_<hex>' (plus 'query_' in tests, C32).
         task_info_for_query = (
@@ -7184,6 +7214,8 @@ def build_agent_protocol1_work_bridge(
         new_custody_token: int,
         already_ours: bool,
         send_recovered_claim: Any,
+        *,
+        allow_while_draining: bool = False,
     ) -> str:
         adopt_approved = _resolve_adopt_approved_takeover_handler()
         return await adopt_approved(
@@ -7194,6 +7226,7 @@ def build_agent_protocol1_work_bridge(
             custody_token=int(new_custody_token),
             already_ours=bool(already_ours),
             send_recovered_claim=send_recovered_claim,
+            allow_while_draining=allow_while_draining,
         )
 
     bridge = create_agent_protocol1_work_bridge(

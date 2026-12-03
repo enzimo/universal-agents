@@ -150,7 +150,7 @@ class RuntimeStateStore:
         *,
         source: TaskRuntimeSnapshotRow,
         remaining_source: Optional[TaskRuntimeSnapshotRow],
-        replacement: TaskRuntimeSnapshotRow,
+        replacement: Optional[TaskRuntimeSnapshotRow],
         adopted_task_ids: Sequence[str],
         expect_replacement_existing: bool,
     ) -> None:

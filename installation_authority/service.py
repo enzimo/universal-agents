@@ -1863,27 +1863,26 @@ class InstallationAuthority:
         *,
         deferred: Optional[list[Callable[[], Awaitable[None]]]] = None,
     ) -> dict[str, Any]:
-        """A join or renewal from a host on another contract: ``protocol_mismatch``, unless it only gives up agents."""
+        """A join or renewal from a host on another contract: ``protocol_mismatch``, unless it is a full or partial give-up (A5, C05)."""
 
         runtime = verified.frame.issuer.runtime
         if verified.frame.kind == "host.renew" and self._readable_give_up(verified):
-            self.logger.warning("A host on another contract gave up its agents; its renewal is answered. "
-                                "event=host_renewal_gave_up_agents runtime=%s their_contract_sha256=%s "
-                                "contract_sha256=%s", runtime, verified.their_contract_sha256, self.contract_sha256)
-            return await self._renew(verified, give_up=True, deferred=deferred)
+            return await self._renew(verified, give_up=False, other_contract=True, deferred=deferred)
         self.logger.warning("A host on another contract was turned away. event=host_protocol_mismatch runtime=%s kind=%s "
                             "their_contract_sha256=%s contract_sha256=%s", runtime, verified.frame.kind,
                             verified.their_contract_sha256, self.contract_sha256)
         return self._protocol_mismatch()
 
     def _readable_give_up(self, verified: VerifiedFrame) -> bool:
-        """Whether a renewal of another contract is one this revision reads and that only gives up agents.
+        """Whether a renewal of another contract is readable and a full or partial give-up candidate (A5, C05).
 
         Its body was not read when it was verified, so it is read here: it fits this
-        contract's renewal (schema and retry key), names the certificate that signs it, asks
-        for no partitions, does not rotate the application key, and asks for the profile that
-        gives up every agent. ``new_nats_public_key`` is allowed (and checked/required by
-        ``_renew`` when giving up partitions/pools or after NATS key revocation, C05).
+        contract's renewal (schema and retry key), names the certificate that signs it,
+        does not rotate the application key, and either:
+        - asks for no partitions and the profile that gives up every agent (full give-up), OR
+        - belongs to a partition-owning host keeping its current profile to drop previously
+          granted/released partitions (partial give-up, further verified against ownership
+          and recorded partitions under ``self._issue_lock``).
         """
 
         certificate = verified.certificate
@@ -1893,12 +1892,21 @@ class InstallationAuthority:
             body_model("host.renew")[0].validate_python(body)
         except ValidationError:
             return False
-        return (verified.frame.idempotency_key == expected_idempotency_key(verified.raw, KINDS["host.renew"], False, None)
-                and body["certificate_id"] == certificate.certificate_id
-                and body["membership_epoch"] == certificate.membership_epoch
-                and "application_key_rotation" not in body
-                and not body.get("partitions")
-                and _gives_up(certificate, body))
+        if not (
+            verified.frame.idempotency_key == expected_idempotency_key(verified.raw, KINDS["host.renew"], False, None)
+            and body["certificate_id"] == certificate.certificate_id
+            and body["membership_epoch"] == certificate.membership_epoch
+            and "application_key_rotation" not in body
+        ):
+            return False
+        if not body.get("partitions") and _gives_up(certificate, body):
+            return True
+        if (
+            certificate.roles & _PARTITION_OWNING_ROLES
+            and body.get("profile_sha256") == _granted_profile(certificate).digest()
+        ):
+            return True
+        return False
 
     async def answer_join(
         self,
@@ -2293,6 +2301,7 @@ class InstallationAuthority:
         verified: VerifiedFrame,
         *,
         give_up: bool,
+        other_contract: bool = False,
         deferred: Optional[list[Callable[[], Awaitable[None]]]] = None,
     ) -> dict[str, Any]:
         """The renewed certificate: the grants of the one that signed the renewal, or none of its agents when it gives
@@ -2338,6 +2347,8 @@ class InstallationAuthority:
                     retry_key=retry_key,
                     body_sha256=body_sha256,
                     give_up=give_up,
+                    other_contract=other_contract,
+                    their_contract_sha256=getattr(verified, "their_contract_sha256", None),
                     now=now,
                     deferred=deferred,
                     immediate=immediate_revocations,
@@ -2357,11 +2368,18 @@ class InstallationAuthority:
         retry_key: str,
         body_sha256: str,
         give_up: bool,
+        other_contract: bool = False,
+        their_contract_sha256: Optional[str] = None,
         now: datetime,
         deferred: Optional[list[Callable[[], Awaitable[None]]]],
         immediate: list[tuple[str, int]],
     ) -> dict[str, Any]:
-        """Issue a new renewal certificate while holding ``self._issue_lock`` (F1, F4, F5, F7, F15)."""
+        """Issue a new renewal certificate while holding ``self._issue_lock`` (F1, F4, F5, F7, F15, A5/C05)."""
+
+        full_give_up = give_up or (
+            other_contract and not body.get("partitions") and _gives_up(certificate, body)
+        )
+        partial_give_up = other_contract and not full_give_up
 
         rotation = body.get("application_key_rotation")
         if rotation:
@@ -2378,8 +2396,8 @@ class InstallationAuthority:
 
         key = rotation["key"] if rotation else {"key_id": certificate.key_id, "public_key": _public_text(certificate)}
         known_teams = self._known_teams()
-        if give_up:
-            # A renewal that gives its agents up keeps its teams, so it too is refused for a
+        if full_give_up or partial_give_up:
+            # A renewal that gives up agents or partitions keeps its teams, so it too is refused for a
             # certificate that breaks the one-team rule or names a team without streams (FA-6).
             if _serves_too_many_teams(certificate.roles, certificate.teams):
                 refusal: Optional[str] = _MULTI_TEAM_RENEWAL
@@ -2412,10 +2430,50 @@ class InstallationAuthority:
             )
         else:
             owned_by_team, released_by_team = {}, {}
+
+        # F1 / C05: Compare previously granted partitions against requested/released partitions BEFORE
+        # accepting a partial give-up from another contract, so routine renewals or partition additions
+        # from another contract are rejected with protocol_mismatch.
+        prev_recorded = self._ledger.certificate_partitions(certificate.certificate_id)
+        released_matching = {
+            p
+            for team_rel in released_by_team.values()
+            for p, (rel_host_epoch, _rel_reason) in team_rel.items()
+            if certificate.membership_epoch <= rel_host_epoch
+            or prev_recorded is None
+            or p in prev_recorded
+        }
+        dropped_partitions: frozenset[int] = frozenset()
+        if partial_give_up:
+            raw_asked = body.get("partitions")
+            if raw_asked is not None and not isinstance(raw_asked, list):
+                return self._protocol_mismatch()
+            req_set = frozenset(raw_asked or ())
+            if prev_recorded is not None:
+                prev_set = frozenset(prev_recorded)
+                added_partitions = req_set - prev_set
+                dropped_partitions = prev_set - req_set
+                valid_partial = (not added_partitions) and (
+                    bool(dropped_partitions) or bool(released_matching)
+                )
+            else:
+                dropped_partitions = frozenset(released_matching)
+                valid_partial = bool(released_matching)
+            if not valid_partial:
+                self.logger.warning(
+                    "A host on another contract sent a renewal that did not drop any partition or pool; turning away. "
+                    "event=host_protocol_mismatch runtime=%s kind=host.renew their_contract_sha256=%s "
+                    "contract_sha256=%s requested_partitions=%s",
+                    certificate.runtime,
+                    their_contract_sha256,
+                    self.contract_sha256,
+                    sorted(req_set),
+                )
+                return self._protocol_mismatch()
         granted_partitions = self._validate_requested_partitions(
             certificate,
             body.get("partitions"),
-            give_up=give_up,
+            give_up=full_give_up,
             owned_by_team=owned_by_team,
             released_by_team=released_by_team,
         )
@@ -2430,24 +2488,11 @@ class InstallationAuthority:
                     at="/body/new_nats_public_key",
                 )
 
-        # F1: Compare the signing certificate's previously granted partitions against requested/released partitions.
-        # Once step 3 completes at a newer epoch without the released partition, routine and partition-add
-        # renewals succeed while step 4 waits (e.g. LifetimeWaitRevoker); dropping any previously granted
-        # partition without a released record still requires rotating the NATS user key.
-        prev_recorded = self._ledger.certificate_partitions(certificate.certificate_id)
-        released_matching = {
-            p
-            for team_rel in released_by_team.values()
-            for p, (rel_host_epoch, _rel_reason) in team_rel.items()
-            if certificate.membership_epoch <= rel_host_epoch
-            or prev_recorded is None
-            or p in prev_recorded
-        }
         if prev_recorded is None:
             dropping_partition = bool(released_matching)
         else:
             dropping_partition = bool(frozenset(prev_recorded) - frozenset(granted_partitions)) or bool(released_matching)
-        dropping_pool = give_up and bool(certificate.agent_types)
+        dropping_pool = full_give_up and bool(certificate.agent_types)
         current_key_unusable = (
             self._ledger.is_nats_key_revoked(certificate.nats_public_key)
             or self._ledger.is_bootstrap_nats_key(certificate.nats_public_key)
@@ -2465,7 +2510,27 @@ class InstallationAuthority:
             at="/body/new_nats_public_key" if supplied_new_nats else "/body/certificate_id",
         )
 
-        agent_types = () if give_up else tuple(sorted(certificate.agent_types))
+        if full_give_up:
+            self.logger.warning(
+                "A host on another contract gave up its agents; its renewal is answered. "
+                "event=host_renewal_gave_up_agents runtime=%s their_contract_sha256=%s contract_sha256=%s",
+                certificate.runtime,
+                their_contract_sha256,
+                self.contract_sha256,
+            )
+        elif partial_give_up:
+            self.logger.warning(
+                "A host on another contract gave up released partition(s); its partial give-up renewal is answered (C05). "
+                "event=host_renewal_partial_give_up runtime=%s their_contract_sha256=%s contract_sha256=%s "
+                "remaining_partitions=%s dropped_partitions=%s",
+                certificate.runtime,
+                their_contract_sha256,
+                self.contract_sha256,
+                list(granted_partitions),
+                sorted(dropped_partitions),
+            )
+
+        agent_types = () if full_give_up else tuple(sorted(certificate.agent_types))
         connection, size_bytes, limit = self._prepare_connection_credential(
             runtime=certificate.runtime,
             teams=tuple(sorted(certificate.teams)),
@@ -2494,7 +2559,7 @@ class InstallationAuthority:
                 ),
             }
 
-        if not give_up:
+        if not full_give_up and not partial_give_up:
             await self._ensure_gateway_edges(expected, tuple(sorted(certificate.teams)))
             renew_pool_types = set(agent_types)
             if expected is not None and expected.agent_types_from_catalog:
@@ -2507,7 +2572,7 @@ class InstallationAuthority:
 
         request = CertificateRequest(runtime=certificate.runtime, teams=tuple(sorted(certificate.teams)),
                                      roles=tuple(sorted(certificate.roles)), agent_types=agent_types,
-                                     session_limit=0 if give_up else certificate.session_limit,
+                                     session_limit=0 if full_give_up else certificate.session_limit,
                                      connection_class=certificate.connection_class,
                                      key_id=key["key_id"], public_key=key["public_key"],
                                      nats_public_key=target_nats_key,
@@ -2690,12 +2755,21 @@ def _body_sha256(body: Mapping[str, Any]) -> str:
     return b64url(hashlib.sha256(rfc8785.dumps(dict(body))).digest())
 
 
+def _granted_profile(certificate: HostCertificate) -> HostProfile:
+    return HostProfile(
+        certificate.runtime,
+        tuple(certificate.teams),
+        tuple(certificate.roles),
+        tuple(certificate.agent_types),
+        certificate.session_limit,
+        certificate.connection_class,
+    )
+
+
 def _gives_up(certificate: HostCertificate, body: Mapping[str, Any]) -> bool:
     """Whether a renewal asks for the certificate's profile without any agent (``HostProfile.giving_up``)."""
 
-    granted = HostProfile(certificate.runtime, tuple(certificate.teams), tuple(certificate.roles),
-                          tuple(certificate.agent_types), certificate.session_limit, certificate.connection_class)
-    return body.get("profile_sha256") == granted.giving_up().digest()
+    return body.get("profile_sha256") == _granted_profile(certificate).giving_up().digest()
 
 
 def _public_text(certificate: HostCertificate) -> str:

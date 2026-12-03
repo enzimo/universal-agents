@@ -1062,21 +1062,6 @@ async def _handle_task_query_for_parent(
         self.task_manager.get_task_info, parent_task_id
     )
     if not parent_task_info:
-        from custom_agents.runtime_recovery import buffer_message_for_pending_takeover
-
-        if buffer_message_for_pending_takeover(
-            self,
-            parent_task_id,
-            kind="task_query",
-            replay=lambda: _handle_task_query_message(
-                self,
-                task_query_msg,
-                incoming_msg_header,
-                incoming_msg_meta,
-                from_runtime_mailbox=from_runtime_mailbox,
-            ),
-        ):
-            return
         from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 
         # An answer for a task this agent no longer holds keeps none of its files.
@@ -2279,21 +2264,6 @@ async def _handle_task_response(
     if not await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     ):
-        from custom_agents.runtime_recovery import buffer_message_for_pending_takeover
-
-        if buffer_message_for_pending_takeover(
-            self,
-            parent_task_id,
-            kind="task_response",
-            replay=lambda: _handle_task_response(
-                self,
-                sub_task_response,
-                msg_header,
-                msg_meta,
-                from_runtime_mailbox=from_runtime_mailbox,
-            ),
-        ):
-            return
         from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 
         # A worker still reporting progress on work whose request ended is told

@@ -2594,9 +2594,9 @@ async def test_f7_custody_coordinator_routes_task_manager_mutations_through_oper
     inside_flags: list[bool] = []
     orig_persist = manager._persist_runtime_state
 
-    def _spy_persist() -> None:
+    def _spy_persist(*args: Any, **kwargs: Any) -> None:
         inside_flags.append(manager.operations_runtime.inside_operation())
-        orig_persist()
+        orig_persist(*args, **kwargs)
 
     manager._persist_runtime_state = _spy_persist  # type: ignore[method-assign]
 

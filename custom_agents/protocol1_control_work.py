@@ -46,11 +46,10 @@ import contextlib
 import hashlib
 import logging
 import re
-import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from custom_agents.conversation_attachments import task_files_details
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
@@ -818,7 +817,16 @@ async def verify_and_keep_protocol1_steer_attachments(
 
 TaskStopExecutor = Callable[..., Any]
 RecordGuidanceHistoryFn = Callable[..., Any]
-SavedProactiveGuidanceFn = Callable[[Any], tuple[list[Any], set[str]]]
+
+
+class SavedProactiveGuidanceFn(Protocol):
+    def __call__(
+        self,
+        task_info: Any,
+        batch_exists: Callable[[str], bool] = ...,
+    ) -> tuple[Mapping[str, Any], set[str]]: ...
+
+
 MidTurnSteeringEnabledFn = Callable[[Any], bool]
 
 _TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
@@ -849,11 +857,6 @@ def register_task_steering_hooks(
 
 
 def _resolve_task_stop_executor() -> TaskStopExecutor:
-    if _TASK_STOP_EXECUTOR is None:
-        mod = sys.modules.get("custom_agents.control_runtime")
-        reg = getattr(mod, "register_protocol1_stop_executor_hook", None)
-        if callable(reg):
-            reg()
     handler = _TASK_STOP_EXECUTOR
     if handler is None:
         raise RuntimeError(
@@ -865,15 +868,6 @@ def _resolve_task_stop_executor() -> TaskStopExecutor:
 def _resolve_task_steering_hooks() -> tuple[
     RecordGuidanceHistoryFn, SavedProactiveGuidanceFn, MidTurnSteeringEnabledFn
 ]:
-    if (
-        _RECORD_GUIDANCE_HISTORY_FN is None
-        or _SAVED_PROACTIVE_GUIDANCE_FN is None
-        or _MID_TURN_STEERING_ENABLED_FN is None
-    ):
-        mod = sys.modules.get("custom_agents.task_steering_runtime")
-        reg = getattr(mod, "register_protocol1_steering_hooks", None)
-        if callable(reg):
-            reg()
     if (
         _RECORD_GUIDANCE_HISTORY_FN is None
         or _SAVED_PROACTIVE_GUIDANCE_FN is None
@@ -1350,6 +1344,11 @@ class Protocol1ControlCoordinator:
                 raise DeliveryRefused("task_closed", task_id=decoded.task_id)
 
             if task_info is None:
+                if pending_from_holder is not None:
+                    # C43: Keep protocol 1 task.steer durable in JetStream until pre-adoption takeover settles!
+                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                    raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
                 archived = await _run_tm_op(
                     agent.task_manager,
                     agent.task_manager.get_task_from_db,

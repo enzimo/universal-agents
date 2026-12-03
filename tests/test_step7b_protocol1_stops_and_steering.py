@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.delegated_work_runtime import stop_delegated_task
 from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 from custom_agents.protocol1_control_work import (
@@ -36,12 +37,15 @@ from custom_agents.protocol1_work import (
     build_agent_protocol1_work_bridge,
     create_agent_protocol1_work_bridge,
 )
+from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_agents.task_queue_safety import next_ready_task
 from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
     handle_task_steering_message,
+    register_protocol1_steering_hooks,
     send_task_steer,
 )
+from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 from custom_agents.team_directory import _still_waiting
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
@@ -70,6 +74,11 @@ from team_services.custody import forwarded_stop_id
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 from tests.test_step7b_team_services_withdrawal_and_custody_decide import _make_full_trust_env
+
+register_protocol1_stop_executor_hook()
+register_protocol1_steering_hooks()
+register_protocol1_recovery_hooks()
+register_confirmation_timeout_handback_hook()
 
 NOW = FIXTURE_NOW
 PARTITIONS = DEFAULT_PARTITION_COUNT

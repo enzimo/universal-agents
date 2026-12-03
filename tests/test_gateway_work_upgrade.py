@@ -949,12 +949,19 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
                 "parent_task_id": "t_sub_1",
             },
         }).encode()),
+        # Stage 4 (Step 7b): non-operational TaskSteering & ControlInstruction on agent subjects move to protocol 1.
+        (1_000_011, f"{prefix}.agent.lead_1.control", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
+        }).encode()),
+        (1_000_012, f"{prefix}.agent.worker_1.control", json.dumps({
+            "msg_content": {"message_class": "ControlInstruction", "type": "control"},
+        }).encode()),
     ]
 
     kept_payloads = [
-        # 10. TaskSteering stays untouched
-        (10, f"{prefix}.agent.lead_1.control", json.dumps({
-            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
+        # 10. Step 8 gateway response TaskSteering(STATUS) stays untouched
+        (10, f"{prefix}.gateway.user_queue.response", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "status"},
         }).encode()),
         # 13. Delegated worker task on type.<worker>.work stays untouched until step 10 cleanup
         (13, f"{prefix}.type.researcher.work", json.dumps({
@@ -1005,24 +1012,20 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         subject_prefix=prefix,
         now=NOW,
     )
-    assert set_aside == 18
+    assert set_aside == len(moved_payloads)
     assert deleted_consumers == 3
-    assert len(issues) == 18
+    assert len(issues) == len(moved_payloads)
     assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
     assert set(roomy_js.streams[work_stream]) == {10, 13}
-    assert [seq for _s, seq in roomy_js.deleted_seqs] == [
-        1, 2, 3, 4, 5, 6, 7, 1_000_000,
-        1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
-        1_000_008, 1_000_009, 1_000_010,
-    ]
+    assert [seq for _s, seq in roomy_js.deleted_seqs] == [seq for seq, _subj, _raw in moved_payloads]
     # C68: O(existing_messages) RPCs via next=True despite the 1,000,000-sequence gap!
     assert roomy_js.get_msg_calls == len(moved_payloads) + len(kept_payloads)
 
-    # Check dlq.notice frames: 17 raw copies + 18 notices (oversized #7 has raw.stored=False).
+    # Check dlq.notice frames: 19 raw copies + 20 notices (oversized #7 has raw.stored=False).
     raw_pubs = [p for p in roomy_js.published if ".dlq.raw." in p[0]]
     notice_pubs = [p for p in roomy_js.published if ".dlq.notice." in p[0]]
-    assert len(raw_pubs) == 17
-    assert len(notice_pubs) == 18
+    assert len(raw_pubs) == len(moved_payloads) - 1
+    assert len(notice_pubs) == len(moved_payloads)
     notices_by_seq = {
         json.loads(payload)["body"]["original"]["stream_sequence"]: json.loads(payload)["body"]
         for _subj, payload, _hdrs in notice_pubs

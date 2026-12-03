@@ -391,17 +391,19 @@ def _is_legacy_moved_gateway_delivery(
     msg_header: Any = None,
     *,
     is_team_lead: bool = False,
+    transport_subject: str = "",
 ) -> bool:
-    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, and 7a).
+    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, and 7b).
 
-    All gateway<->agent kinds (steps 6a + 6b) and all agent-to-agent delegation, claim,
-    report, question/answer, and credential/signup escalation kinds (step 7a) are refused
-    on legacy agent subjects. WorkerTaskHandbackV1 was deleted in step 7b; Step 8
-    (.operational / ScheduledMessage) and Step 9 (AccessRequestResolvedV1) remain.
+    All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
+    question/answer, and credential/signup escalation kinds (step 7a), and non-operational
+    ``ControlInstruction`` / agent-to-agent ``TaskSteering`` (step 7b) are refused on legacy
+    agent subjects. ``WorkerTaskHandbackV1`` was deleted in step 7b; Step 8 (``.operational``
+    gateway commands and ``ScheduledMessage``) and Step 9 (``AccessRequestResolvedV1``) remain.
     """
 
     _ = (msg_meta, msg_header, is_team_lead)
-    return isinstance(
+    if isinstance(
         msg_content,
         (
             Task,
@@ -416,7 +418,12 @@ def _is_legacy_moved_gateway_delivery(
             SignupAutomationRequest,
             SignupAutomationResult,
         ),
-    )
+    ):
+        return True
+    is_operational = str(transport_subject or "").endswith(".operational")
+    if not is_operational and isinstance(msg_content, (ControlInstruction, TaskSteering)):
+        return True
+    return False
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -5193,10 +5200,7 @@ class UniversalAgent(BaseModel):
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
         from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-        from custom_agents.delegated_work_runtime import (
-            register_expired_delegation_hook,
-            report_held_delegated_tasks,
-        )
+        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
         from custom_agents.pool_intake import register_pool_ready_hook
         from custom_agents.runtime_recovery import (
             register_post_adoption_hooks,
@@ -5209,10 +5213,7 @@ class UniversalAgent(BaseModel):
         register_protocol1_stop_executor_hook()
         register_protocol1_steering_hooks()
         register_protocol1_recovery_hooks()
-        register_post_adoption_hooks(
-            report_restored_work=report_restored_work,
-            report_held_delegated_tasks=report_held_delegated_tasks,
-        )
+        register_post_adoption_hooks(report_restored_work=report_restored_work)
         register_expired_delegation_hook()
         register_pool_ready_hook()
         register_pool_root_finalizer_hook()
@@ -5248,6 +5249,7 @@ class UniversalAgent(BaseModel):
             msg_meta,
             msg_header,
             is_team_lead=bool(getattr(self, "is_team_lead", False)),
+            transport_subject=str(getattr(delivery, "transport_subject", "") or ""),
         ):
             self._logger.warning(
                 "Refused an obsolete gateway wrapper message on the legacy agent queue; "

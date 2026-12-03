@@ -1488,6 +1488,10 @@ def classify_legacy_work_message(
         if msg_class in _MOVED_GATEWAY_CLASSES:
             return True, msg_class
         return False, msg_class
+    # Stage 4 (Step 7b, C09): non-operational ControlInstruction and agent-to-agent TaskSteering
+    # sitting in <prefix>_WORK moved to protocol 1 (task.stop / task.steer).
+    if msg_class in ("ControlInstruction", "TaskSteering"):
+        return True, msg_class
     if msg_class in ("Task", "TaskQuery") and _is_gateway_user_requester_envelope(raw_bytes, msg_class):
         return True, msg_class
     return False, msg_class
