@@ -42,6 +42,17 @@ code:
   marking it handled) reads it again under the run's lock, and the resume
   paths change only the task's record, so recovery never overwrites the
   marks.
+- **Reuse and shared requests** (``on_access_decided``): crash-window reuse
+  (``custom_tools.providers.tool_setup`` and ``access_control.requests``) can
+  leave an orphaned or stopped setup run holding a request id that a later
+  ``request_access`` call on the same task reuses and waits on directly.
+  ``on_access_decided`` prefers the run named by the task's active setup-run
+  blocker (then the newest ``WAITING`` run), records the decision on the run,
+  and claims the notice (returning ``True``) only when the task actually waits
+  on that setup run (or has not yet saved a blocker while that run is
+  ``WAITING``). When the task waits on an ``access_request`` blocker instead,
+  it returns ``False`` so ``access_request_runtime.handle_access_request_resolved``
+  resumes the task immediately.
 - **Resume** (``_resume``): once every piece is done, or the run stopped, the
   task resumes onto a fresh turn via the single durable ``resume_from_note``
   path with a continuation note stating the compact per-tool result (matching
@@ -680,25 +691,41 @@ async def _run_for_access_decision(agent: Any, task_id: str, request_id: str) ->
 
 
 async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, meta: Any) -> bool:
-    """Apply a decision on one of a run's access requests; False when no run waits for it."""
+    """Apply a decision on one of a run's access requests.
+
+    Returns ``True`` only when this setup run owns the task's active wait (its
+    ``setup_run`` blocker names this run, it just resumed the task, or no
+    blocker is saved yet while the run is ``WAITING``). When the task waits on
+    another blocker (such as an ``access_request`` wait that reused the same
+    request id), records the decision on the run and returns ``False`` so
+    ``access_request_runtime.handle_access_request_resolved`` resumes the task
+    immediately.
+    """
 
     if not request.task_id:
         return False
-    run = await _run_for_access_decision(agent, str(request.task_id), request.request_id)
+    task_id = str(request.task_id)
+    run = await _run_for_access_decision(agent, task_id, request.request_id)
     if run is None:
         return False
+    was_waiting = run.status == RUN_WAITING
     async with _lock(agent, run.run_id):
         current = await _load(agent, run.run_id)
         if current is None:
-            return True
+            return False
+        was_waiting = current.status == RUN_WAITING
         changed = record_access_decision(current, request.request_id, request.status.value)
         if changed != current:
             current = await _save(agent, changed)
         piece = piece_for_request(current, request.request_id)
     if piece is not None and request.status.value == "denied":
         await asyncio.to_thread(_record_denial, agent, current, request)
-    await advance(agent, run.run_id, header, meta)
-    return True
+    resumed = await advance(agent, run.run_id, header, meta)
+    if resumed:
+        return True
+    manager = agent.task_manager
+    blocker = await manager.operations_runtime.run(partial(get_human_interaction_blocker, manager), task_id)
+    return is_setup_run_blocker(blocker, run.run_id) or (blocker is None and was_waiting)
 
 
 # -- resume --------------------------------------------------------------------------------

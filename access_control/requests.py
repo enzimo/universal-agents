@@ -33,6 +33,16 @@ Grants that agents give are recorded under the giver's agent type, because
 access goes to agent types and an agent's instance id changes on restart. The
 team lead acts under its configured agent type.
 
+Crash-window retry reuse (``find_waiting_access_request``, ``rebind_waiting_request``):
+when a worker crashes after ``submit`` stores a request and before the task's
+durable wait blocker is saved, a retried call for the same task, person,
+requester agent type, target, and level reuses the existing ``WAITING`` request
+(re-binding ``requester_agent_id`` if the process id changed) instead of opening
+a second Inbox card. Only ``WAITING`` requests are ever reused, never decided or
+withdrawn ones. Because both ``request_access`` and ``set_up_tools`` call
+``submit``, ``request_access`` may reuse and wait on a still-``WAITING`` request
+first created by an orphaned or stopped ``set_up_tools`` run of the same task.
+
 The Inbox is reached through ``AccessInbox`` so this module stays free of
 gateway and messaging code. Trusted code that shows requests elsewhere (the
 access workflows of ``custom_agents.access_workflows``) watches them through

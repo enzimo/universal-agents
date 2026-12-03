@@ -103,6 +103,7 @@ WORK_STEP_ID = "do_the_work"
 ACCESS_REQUESTED_CODE = "access_requested"
 ACCESS_APPROVED_CODE = "access_approved"
 SETUP_SUPERSEDED_CODE = "setup_superseded"
+STOP_REASON_SUPERSEDED = "superseded"
 
 
 class RunPieceV1(BaseModel):
@@ -601,6 +602,8 @@ __all__ = [
     "RUN_STOPPED",
     "RUN_WAITING",
     "RunPieceV1",
+    "SETUP_SUPERSEDED_CODE",
+    "STOP_REASON_SUPERSEDED",
     "TOOL_SETUP_RUN_KIND",
     "ToolSetupRunV1",
     "WORK_STEP_ID",

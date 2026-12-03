@@ -167,69 +167,72 @@ def proposal_digest(proposal: AccessProposalV1) -> str:
     return contract_digest(payload)
 
 
+# Prose fields excluded from ``proposal_content_digest`` so retried calls after
+# a crash reuse the existing WAITING Inbox card even when the model rewords
+# descriptions, labels, or explanations. Every other field of every typed item
+# model is kept automatically by ``model_dump(mode="json", exclude=...)``, so
+# fields added to proposal item models in the future count by default.
+_HTTP_TOOL_PROSE_EXCLUDE: dict[str, Any] = {
+    "display_name": True,
+    "description": True,
+    "routes": {"__all__": {"name": True}},
+    "setup": {
+        "external_steps": {"__all__": {"title": True, "instructions": True, "verify": True}},
+    },
+}
+_PROPOSAL_DEDUPE_EXCLUDE: dict[str, Any] = {
+    "title": True,
+    "reason": True,
+    "tools": {"__all__": _HTTP_TOOL_PROSE_EXCLUDE},
+    "tool_changes": {"__all__": _HTTP_TOOL_PROSE_EXCLUDE},
+    "clis": {
+        "__all__": {
+            "display_name": True,
+            "description": True,
+            "setup": {
+                "external_steps": {"__all__": {"title": True, "instructions": True, "verify": True}},
+            },
+        }
+    },
+    "grants": {"__all__": {"reason": True}},
+    "blocks": {"__all__": {"reason": True}},
+    "account_links": {"__all__": {"purpose": True}},
+}
+
+
 def proposal_content_digest(proposal: AccessProposalV1) -> str:
     """SHA-256 of a proposal's structured content for crash-window deduplication.
 
-    Omits model-written prose so a retried call after a crash reuses the
-    existing WAITING Inbox card even when the model rewords its text:
-    - omits top-level ``title`` and ``reason``;
-    - omits per-item ``reason`` on ``grants`` and ``blocks``;
-    - omits per-item ``purpose`` on ``account_links``.
+    Derived directly from ``AccessProposalV1.model_dump(mode="json", exclude=...)``
+    so any structured field added to a proposal item model in the future is
+    included automatically. Omits only model-written prose so a retried call
+    after a crash reuses the existing WAITING Inbox card even when wording
+    differs:
+    - top-level ``title`` and ``reason``;
+    - ``tools`` and ``tool_changes``: ``display_name``, ``description``,
+      ``routes[*].name``, and ``setup.external_steps[*].(title, instructions, verify)``
+      (keeps ``tool_id``, ``hosts``, route ``method``/``path``/``level``,
+      ``uses_credential``, ``credential_injections``, ``gate_injections``,
+      ``previous_definition_digest``, and structured setup fields
+      ``prerequisites``, ``step_id``, ``url``, ``who``);
+    - ``clis``: ``display_name``, ``description``, ``installed_cli.blocked_commands``
+      explanation values (keeps sorted blocked command keys), and
+      ``setup.external_steps[*].(title, instructions, verify)``;
+    - ``grants`` and ``blocks``: ``reason``;
+    - ``account_links``: ``purpose``.
 
-    Hashes every structured item field that determines what will be applied:
-    - ``schema_version``;
-    - ``tools`` (tool_id, display_name, description, hosts, routes,
-      uses_credential, credential_injections, gate_injections, setup);
-    - ``tool_changes`` (same HTTP tool fields plus previous_definition_digest);
-    - ``tool_removals`` (tool_id, expected_sha256);
-    - ``clis`` (tool_id, display_name, description, installed_cli,
-      credential_injections, link_owners, setup);
-    - ``mcp_servers`` (connection_id, record_digest);
-    - ``grants`` (agent_type, target, level, lifetime, delegation_depth);
-    - ``blocks`` (agent_type, target);
-    - ``account_links`` (tool_id, owner, link_purpose);
-    - ``data_folders`` (name, path, writable);
-    - ``revoke_grant_ids``.
-
-    The approved plan digest on ``ChangeProposalV1`` remains ``proposal_digest``
-    so the reviewer's Inbox card keeps its original title, reason, and digest.
+    Every item kind in ``AccessProposalV1`` has a stable structured identity
+    (``tool_removals``, ``mcp_servers``, ``data_folders``, and
+    ``revoke_grant_ids`` contain no prose fields and are hashed whole). The
+    approved plan digest on ``ChangeProposalV1`` remains ``proposal_digest`` so
+    the reviewer's Inbox card keeps its original wording and approved digest.
     """
 
-    payload = {
-        "schema_version": proposal.schema_version,
-        "tools": [item.model_dump(mode="json") for item in proposal.tools],
-        "tool_changes": [item.model_dump(mode="json") for item in proposal.tool_changes],
-        "tool_removals": [item.model_dump(mode="json") for item in proposal.tool_removals],
-        "clis": [item.model_dump(mode="json") for item in proposal.clis],
-        "mcp_servers": [item.model_dump(mode="json") for item in proposal.mcp_servers],
-        "grants": [
-            {
-                "agent_type": item.agent_type,
-                "target": item.target.model_dump(mode="json"),
-                "level": item.level.value,
-                "lifetime": item.lifetime,
-                "delegation_depth": item.delegation_depth,
-            }
-            for item in proposal.grants
-        ],
-        "blocks": [
-            {
-                "agent_type": item.agent_type,
-                "target": item.target.model_dump(mode="json"),
-            }
-            for item in proposal.blocks
-        ],
-        "account_links": [
-            {
-                "tool_id": item.tool_id,
-                "owner": item.owner,
-                "link_purpose": item.link_purpose.value,
-            }
-            for item in proposal.account_links
-        ],
-        "data_folders": [item.model_dump(mode="json") for item in proposal.data_folders],
-        "revoke_grant_ids": list(proposal.revoke_grant_ids),
-    }
+    payload = proposal.model_dump(mode="json", exclude=_PROPOSAL_DEDUPE_EXCLUDE)
+    for cli in payload.get("clis") or ():
+        installed = cli.get("installed_cli")
+        if isinstance(installed, dict) and isinstance(installed.get("blocked_commands"), dict):
+            installed["blocked_commands"] = sorted(installed["blocked_commands"].keys())
     return contract_digest(payload)
 
 

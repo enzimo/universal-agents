@@ -366,41 +366,71 @@ class AccessWorkflowService:
 
         return self._progress(record, update, code=f"agent_reported_{update.state.value}")
 
-    def trusted_progress(
-        self,
-        record: AccessWorkflowV2,
-        update: WorkflowProgressV2,
-        *,
-        code: str,
-        allow_omit_required: bool = False,
-    ) -> AccessWorkflowV2:
+    def trusted_progress(self, record: AccessWorkflowV2, update: WorkflowProgressV2, *, code: str) -> AccessWorkflowV2:
         """A step's progress trusted code decided from evidence, under its own event code.
 
         ``set_up_tools`` runs mark access steps running when they ask
-        (``access_requested``), complete when the access is approved
-        (``access_approved``), and omitted when superseded by a newer setup run
-        (``setup_superseded`` with ``allow_omit_required=True``); the page and
-        the diagnostics must never show that as the agent's report. The same
-        transition rules apply otherwise.
+        (``access_requested``) and complete when the access is approved
+        (``access_approved``); the page and the diagnostics must never show
+        that as the agent's report. The same transition rules apply.
         """
 
-        return self._progress(record, update, code=code, allow_omit_required=allow_omit_required)
+        return self._progress(record, update, code=code)
 
-    def _progress(
+    def supersede_step(
         self,
         record: AccessWorkflowV2,
-        update: WorkflowProgressV2,
+        step_id: str,
         *,
+        summary: str,
         code: str,
-        allow_omit_required: bool = False,
     ) -> AccessWorkflowV2:
+        """Close one setup step superseded by a newer ``set_up_tools`` run.
+
+        Marks the step ``omitted`` with ``superseded=True`` so downstream steps
+        stop waiting on it without changing the dependency rule for any other
+        workflow or mutating the immutable proposal. A step the person already
+        denied or closed is never superseded.
+        """
+
+        if record.terminal:
+            raise WorkflowConflict("This workflow is closed.")
+        step = record.step(step_id)
+        if step is None:
+            raise ValueError("Unknown workflow step.")
+        self._check_denials(record, step)
+        if step.state == WorkflowStepState.OMITTED:
+            raise WorkflowConflict("A step that was left out cannot resume automatically. Agree a new goal with the person.")
+        changed = step.model_copy(
+            update={
+                "state": WorkflowStepState.OMITTED,
+                "superseded": True,
+                "summary": summary,
+                "updated_at_utc": utc_now(),
+            }
+        )
+        steps = tuple(changed if item.step_id == step.step_id else item for item in record.steps)
+        return self._save(
+            record,
+            steps=steps,
+            phase=self._phase(steps),
+            event=WorkflowEventV2(
+                workflow_id=record.workflow_id,
+                step_id=step.step_id,
+                kind="progress",
+                code=code,
+                message=summary,
+            ),
+        )
+
+    def _progress(self, record: AccessWorkflowV2, update: WorkflowProgressV2, *, code: str) -> AccessWorkflowV2:
         if record.terminal:
             raise WorkflowConflict("This workflow is closed.")
         step = record.step(update.step_id)
         if step is None:
             raise ValueError("Unknown workflow step.")
         self._check_denials(record, step)
-        self._check_transition(record, step, update, allow_omit_required=allow_omit_required)
+        self._check_transition(record, step, update)
         changed = step.model_copy(update={**update.model_dump(exclude={"step_id"}), "updated_at_utc": utc_now()})
         steps = tuple(changed if item.step_id == step.step_id else item for item in record.steps)
         phase = self._phase(steps)
@@ -417,19 +447,12 @@ class AccessWorkflowService:
             ),
         )
 
-    def _check_transition(
-        self,
-        record: AccessWorkflowV2,
-        step: WorkflowStepV2,
-        update: WorkflowProgressV2,
-        *,
-        allow_omit_required: bool = False,
-    ) -> None:
+    def _check_transition(self, record: AccessWorkflowV2, step: WorkflowStepV2, update: WorkflowProgressV2) -> None:
         """Dependencies first, no silent reopening, and completion only after the step's requests are done."""
 
         if step.state == WorkflowStepState.OMITTED:
             raise WorkflowConflict("A step that was left out cannot resume automatically. Agree a new goal with the person.")
-        if update.state == WorkflowStepState.OMITTED and not step.optional and not allow_omit_required:
+        if update.state == WorkflowStepState.OMITTED and not step.optional:
             raise ValueError("A required step cannot be left out.")
         if update.state == WorkflowStepState.COMPLETE and step.request_ids:
             self._require_requests_done(step)

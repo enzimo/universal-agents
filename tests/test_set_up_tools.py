@@ -1217,7 +1217,13 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
     """A1 + C04: a mismatched retry after crash reuses shared cards, supersedes run A, and leaves no open access steps."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, RUN_WAITING, WORK_STEP_ID
+    from custom_agents.tool_setup_runs import (
+        PIECE_ACCESS,
+        RUN_STOPPED,
+        RUN_WAITING,
+        STOP_REASON_SUPERSEDED,
+        WORK_STEP_ID,
+    )
     from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowStepState
 
     lead = lead_agent(tmp_path)
@@ -1253,7 +1259,7 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
     assert len(runs) == 2
     refreshed_a = next(r for r in runs if r.run_id == run_a.run_id)
     run_b = next(r for r in runs if r.run_id != run_a.run_id)
-    assert refreshed_a.status == RUN_STOPPED and refreshed_a.stop_reason == "superseded"
+    assert refreshed_a.status == RUN_STOPPED and refreshed_a.stop_reason == STOP_REASON_SUPERSEDED
     assert run_b.status == RUN_WAITING and wait_b.wait_id == run_b.run_id
     assert run_b.workflow_id == run_a.workflow_id
 
@@ -1263,11 +1269,12 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
     assert store(lead).get_request(gh_req_id).status is AccessRequestStatus.WAITING
     assert store(lead).get_request(google_req_id).status is AccessRequestStatus.WITHDRAWN
 
-    # The dropped Google workflow step is already closed as OMITTED; GitHub's step transferred onto run_b.
+    # The dropped Google workflow step is already closed as OMITTED (superseded); GitHub's step transferred onto run_b.
     wf_service = workflow_service_for(lead)
     wf_before = wf_service.repository.get(run_a.workflow_id)
     assert wf_before is not None
     assert wf_before.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf_before.step("access_google").superseded is True
     gh_piece_b = next(p for p in run_b.pieces if p.kind == PIECE_ACCESS and p.tool_id == GITHUB)
     assert gh_piece_b.workflow_step_id == "access_github"
 
@@ -1290,3 +1297,200 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
         if step.step_id != WORK_STEP_ID
     )
     assert wf_after.incomplete_dependencies(wf_after.step(WORK_STEP_ID)) == []
+
+
+@pytest.mark.asyncio
+async def test_c06_reused_setup_request_resumes_immediately_after_crash_when_waiting_via_request_access(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C06(a): request_access reusing a WAITING request from a crashed set_up_tools run resumes immediately on notice."""
+
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+    from custom_tools.providers.access import request_access
+
+    lead = lead_agent(tmp_path)
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state(
+        "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
+    )
+    broker_states(
+        monkeypatch,
+        {GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"}},
+    )
+
+    # First turn: set_up_tools creates WAITING run A and request R1, then crashes before saving the blocker.
+    _tc1, _wait1 = start(lead, [GITHUB], purpose="list your GitHub repositories")
+    assert get_human_interaction_blocker(lead.task_manager, "task-lead") is None
+    [req1] = store(lead).list_requests(TEAM)
+    assert req1.status is AccessRequestStatus.WAITING
+
+    # Retried turn calls request_access instead of set_up_tools, reuses R1, and pauses on ACCESS_REQUEST_BLOCKER.
+    lead.id = "agent-TeamArchitect-restarted"
+    tc_req = ToolCall("tu-c06-a", "request_access")
+    result = run_tool(
+        lead, request_access, "read", "Need GitHub read access", tc_req, tool_id=GITHUB
+    )
+    assert result["status"] == "waiting", result
+    assert result["request_id"] == req1.request_id
+    assert len(store(lead).list_requests(TEAM)) == 1
+    [wait_req] = tc_req.waits
+    await pause_turn(lead, wait_req)
+    blocker = get_human_interaction_blocker(lead.task_manager, "task-lead")
+    assert blocker is not None and blocker["kind"] == ACCESS_REQUEST_BLOCKER
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING
+
+    # Approving R1 must resume the task IMMEDIATELY inside handle_access_request_resolved (no recovery pass).
+    await decide(lead, req1.request_id, AccessReviewChoice.APPROVE)
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(lead.task_manager, "task-lead") is None
+
+
+@pytest.mark.asyncio
+async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via_request_access(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C06(b): request_access reusing a still-WAITING request from a stopped setup run resumes immediately on notice."""
+
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+    from custom_agents.tool_setup_runs import RUN_STOPPED
+    from custom_tools.providers.access import request_access
+
+    lead = lead_agent(tmp_path)
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state(
+        "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
+    )
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {
+                "sign_in": {"state": "signed_in", "account": "me@example.test"},
+                "team_sign_in_app": "configured",
+            },
+        },
+    )
+
+    # Setup run for two tools pauses on SETUP_RUN_BLOCKER; person denies GitHub, stopping the run while Google waits.
+    _tc1, wait1 = start(lead, [GITHUB, "cli:google"], purpose="check GitHub and Google")
+    reqs = {r.target.id: r for r in store(lead).list_requests(TEAM)}
+    await pause_turn(lead, wait1)
+    await decide(lead, reqs[GITHUB].request_id, AccessReviewChoice.DENY)
+    assert the_run(lead).status == RUN_STOPPED
+    assert store(lead).get_request(reqs["cli:google"].request_id).status is AccessRequestStatus.WAITING
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+
+    # Resumed turn begins executing and calls request_access for Google, reusing its WAITING request R2.
+    lead.task_manager.update_main_task_state(
+        "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
+    )
+    tc_req = ToolCall("tu-c06-b", "request_access")
+    result = run_tool(
+        lead, request_access, "read", "Need Google read", tc_req, tool_id="cli:google"
+    )
+    assert result["status"] == "waiting", result
+    assert result["request_id"] == reqs["cli:google"].request_id
+    assert len(store(lead).list_requests(TEAM)) == 2
+    [wait_req] = tc_req.waits
+    await pause_turn(lead, wait_req)
+    blocker = get_human_interaction_blocker(lead.task_manager, "task-lead")
+    assert blocker is not None and blocker["kind"] == ACCESS_REQUEST_BLOCKER
+
+    # Approving R2 must resume the task IMMEDIATELY inside handle_access_request_resolved (no recovery pass).
+    await decide(lead, reqs["cli:google"].request_id, AccessReviewChoice.APPROVE)
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(lead.task_manager, "task-lead") is None
+
+
+@pytest.mark.asyncio
+async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C10: a crash during _supersede_orphaned_runs leaves the orphan WAITING and a retry finishes cleanly."""
+
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import (
+        PIECE_ACCESS,
+        RUN_STOPPED,
+        RUN_WAITING,
+        STOP_REASON_SUPERSEDED,
+        WORK_STEP_ID,
+    )
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from custom_tools.providers import tool_setup as tool_setup_mod
+
+    lead = lead_agent(tmp_path)
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state(
+        "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
+    )
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {
+                "sign_in": {"state": "signed_in", "account": "me@example.test"},
+                "team_sign_in_app": "configured",
+            },
+        },
+    )
+
+    # First call: creates run A (GitHub + Google) with workflow, then crashes before blocker save.
+    _tc1, _wait1 = start(lead, [GITHUB, "cli:google"], purpose="check GitHub and Google")
+    run_a = the_run(lead)
+    reqs_a = {r.target.id: r for r in store(lead).list_requests(TEAM)}
+    gh_req_id = reqs_a[GITHUB].request_id
+    google_req_id = reqs_a["cli:google"].request_id
+
+    # Second call (mismatched retry for GitHub only) crashes AFTER saving run B with moved step links,
+    # right when omitting run A's leftover workflow step.
+    original_omit = tool_setup_mod._Start._omit_superseded_steps
+    crashed_once = False
+
+    def _crash_once(self, workflow_id, step_ids, *, run_id):
+        nonlocal crashed_once
+        if not crashed_once:
+            crashed_once = True
+            raise RuntimeError("simulated second crash mid-supersede")
+        return original_omit(self, workflow_id, step_ids, run_id=run_id)
+
+    monkeypatch.setattr(tool_setup_mod._Start, "_omit_superseded_steps", _crash_once)
+    res_crash = call(lead, [GITHUB], ToolCall("tu-c10-crash", "set_up_tools"), purpose="check GitHub only")
+    assert res_crash["status"] == "refused" and crashed_once
+
+    # Verify post-crash state: run B is saved with moved link, run A is STILL WAITING so the next retry finishes it.
+    runs_mid = run_repository(lead).for_task(team_id=TEAM, task_id="task-lead")
+    assert len(runs_mid) == 2
+    mid_a = next(r for r in runs_mid if r.run_id == run_a.run_id)
+    mid_b = next(r for r in runs_mid if r.run_id != run_a.run_id)
+    assert mid_a.status == RUN_WAITING
+    assert mid_b.status == RUN_WAITING
+    assert next(p for p in mid_b.pieces if p.kind == PIECE_ACCESS).workflow_step_id == "access_github"
+
+    # Third call (retry after the second crash): reuses run B, preserves access_github, omits access_google,
+    # withdraws Google's request, and marks run A stopped.
+    _tc3, wait_b = start(lead, [GITHUB], purpose="check GitHub only after second crash")
+    assert wait_b.wait_id == mid_b.run_id
+
+    runs_after = run_repository(lead).for_task(team_id=TEAM, task_id="task-lead")
+    assert len(runs_after) == 2
+    final_a = next(r for r in runs_after if r.run_id == run_a.run_id)
+    final_b = next(r for r in runs_after if r.run_id == mid_b.run_id)
+    assert final_a.status == RUN_STOPPED and final_a.stop_reason == STOP_REASON_SUPERSEDED
+    assert final_b.status == RUN_WAITING
+    assert next(p for p in final_b.pieces if p.kind == PIECE_ACCESS).workflow_step_id == "access_github"
+
+    wf_service = workflow_service_for(lead)
+    wf = wf_service.repository.get(run_a.workflow_id)
+    assert wf is not None
+    assert wf.step("access_github").state is WorkflowStepState.WAITING
+    assert wf.step("access_google").state is WorkflowStepState.OMITTED and wf.step("access_google").superseded is True
+    assert store(lead).get_request(google_req_id).status is AccessRequestStatus.WITHDRAWN
+    assert store(lead).get_request(gh_req_id).status is AccessRequestStatus.WAITING
+
+    # Approving GitHub resumes the task and unblocks do_the_work cleanly.
+    await pause_turn(lead, wait_b)
+    await decide(lead, gh_req_id, AccessReviewChoice.APPROVE)
+    assert resumed_outcome(lead)["status"] == "ready"
+    wf_done = wf_service.repository.get(run_a.workflow_id)
+    assert wf_done is not None and wf_done.incomplete_dependencies(wf_done.step(WORK_STEP_ID)) == []

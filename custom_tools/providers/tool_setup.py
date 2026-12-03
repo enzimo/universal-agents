@@ -25,6 +25,18 @@ are where the person agrees. Trusted code does the whole routine:
    ``status: "waiting"`` and the resumed turn receives the compact per-tool
    result in its continuation note.
 
+Crash-window retry reuse and superseding: if the worker crashes after creating
+a run or submitting access requests and before the task's durable wait blocker
+is saved, the retried call reuses an existing ``WAITING`` run of the same task
+when the planned pieces match (keeping its workflow, step links, and open
+cards). If the retry asks for a different tool set or level, it reuses any
+shared ``WAITING`` access requests through ``AccessRequests.submit`` and
+supersedes the orphaned ``WAITING`` run in a crash-safe order: it moves
+matching workflow step links onto the replacement run and saves it first,
+closes leftover setup steps as superseded (``setup_superseded``), withdraws
+unreferenced ``WAITING`` requests, and marks the orphaned run ``stopped``
+(``STOP_REASON_SUPERSEDED``) last.
+
 The person is always the one in the task's signed context. Only the team
 lead holds the tool (``fn:tool_setup`` in ``team_lead_runtime``), because only
 it may ask the person; specialists escalate to it. Nothing here grants access.
@@ -319,25 +331,40 @@ class _Start:
         return run
 
     def _supersede_orphaned_runs(self, repository: Any, active_run: Any, orphaned_runs: list[Any]) -> Any:
-        """Stop superseded orphaned runs, transfer matching workflow step links, and settle leftovers."""
+        """Stop superseded orphaned runs in crash-safe order.
 
-        from custom_agents.tool_setup_runs import RUN_STOPPED
+        Moves matching workflow step links onto ``active_run`` and saves
+        ``active_run`` first (including its ``workflow_id`` and ``request_id``s),
+        then closes leftover orphan workflow steps (excluding any step linked
+        by ``active_run``) and withdraws unreferenced ``WAITING`` requests, and
+        marks each orphan ``RUN_STOPPED`` (``STOP_REASON_SUPERSEDED``) last. A
+        crash at any step leaves the orphan ``WAITING`` so the next retry
+        reuses ``active_run`` and finishes cleanup without omitting active steps.
+        """
+
+        from custom_agents.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
 
         active_request_ids = {piece.request_id for piece in active_run.pieces if piece.request_id}
         for orphan in orphaned_runs:
             transferred_steps: set[str] = set()
             if orphan.workflow_id and active_run.workflow_id == orphan.workflow_id:
                 active_run, transferred_steps = _transfer_workflow_steps(active_run, orphan)
-            repository.save(orphan.model_copy(update={"status": RUN_STOPPED, "stop_reason": "superseded"}))
-            self._withdraw_superseded_requests(orphan, keep_request_ids=active_request_ids)
+            active_run = repository.save(active_run)
+            active_step_ids = {piece.workflow_step_id for piece in active_run.pieces if piece.workflow_step_id}
             if orphan.workflow_id:
                 remaining_steps = {
                     piece.workflow_step_id
                     for piece in orphan.pieces
-                    if piece.workflow_step_id and piece.workflow_step_id not in transferred_steps
+                    if piece.workflow_step_id
+                    and piece.workflow_step_id not in transferred_steps
+                    and piece.workflow_step_id not in active_step_ids
                 }
                 if remaining_steps:
                     self._omit_superseded_steps(orphan.workflow_id, remaining_steps, run_id=orphan.run_id)
+            self._withdraw_superseded_requests(orphan, keep_request_ids=active_request_ids)
+            repository.save(
+                orphan.model_copy(update={"status": RUN_STOPPED, "stop_reason": STOP_REASON_SUPERSEDED})
+            )
             logger.info(
                 "Superseded orphaned tool setup run. event=tool_setup_run_superseded "
                 "superseded_run_id=%s active_run_id=%s task_id=%s transferred_steps=%s",
@@ -377,7 +404,7 @@ class _Start:
 
         from custom_agents.access_workflows import workflow_service_for
         from custom_agents.tool_setup_runs import SETUP_SUPERSEDED_CODE
-        from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowProgressV2
+        from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES
 
         service = workflow_service_for(self.agent)
         for step_id in sorted(step_ids):
@@ -386,15 +413,11 @@ class _Start:
                 step = record.step(step_id) if record is not None else None
                 if record is None or step is None or step.state in CLOSED_STEP_STATES or step.blocked_by_person:
                     continue
-                service.trusted_progress(
+                service.supersede_step(
                     record,
-                    WorkflowProgressV2(
-                        step_id=step_id,
-                        state="omitted",
-                        summary="Superseded by a newer setup run.",
-                    ),
+                    step_id,
+                    summary="Superseded by a newer setup run.",
                     code=SETUP_SUPERSEDED_CODE,
-                    allow_omit_required=True,
                 )
             except Exception as exc:  # noqa: BLE001 - superseded run cleanup must not break the replacement run
                 logger.warning(

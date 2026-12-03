@@ -168,7 +168,18 @@ grant nothing.
    long as no request is linked to it.
 
 A step is reported complete only after its requests were approved and its
-changes applied. A task cannot finish while its plan has unfinished steps. Its
+changes applied. A step cannot start until every step it depends on is complete:
+leaving an optional prerequisite out, denying its request, or closing its setup
+page still keeps dependent steps blocked. The one exception is crash-recovery
+superseding in `set_up_tools`: if a worker crashes before pausing and a retried
+`set_up_tools` call replaces an earlier waiting setup run with a different tool
+set or level, trusted code moves matching step links onto the replacement run,
+withdraws unreferenced waiting requests, and closes leftover setup steps as
+omitted with `setup_superseded` so the final work step is not blocked by steps
+the replacement run no longer asks for. If the retried call matches the waiting
+setup run, it reuses that run and its open cards directly.
+
+A task cannot finish while its plan has unfinished steps. Its
 first answer for each saved state of the plan is held back, and the task runs
 again at once to finish or report the steps; a message you send meanwhile is
 read on that turn. If it answers again without progress on the steps, the

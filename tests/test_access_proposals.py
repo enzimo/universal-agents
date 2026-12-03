@@ -1303,3 +1303,220 @@ def test_a1_mcp_connections_propose_crash_window_reuses_waiting_proposal(world) 
     assert second["request_id"] == first["request_id"]
     assert len(service.store.list_requests(TEAM)) == 1
     assert len(list(mcp_store.list_records())) == 1
+
+
+@pytest.mark.asyncio
+async def test_c09_proposal_dedupe_ignores_tool_and_cli_prose_and_tracks_structured_fields(world) -> None:
+    """C09: rewording HTTP/CLI tool prose still reuses the WAITING card, while structured field changes do not."""
+
+    from access_control.proposals import proposal_content_digest
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessProposalV1,
+        CredentialInjectionV1,
+        HttpRouteV1,
+        InjectionPlacement,
+        ProposedCliToolV1,
+        ProposedHttpToolV1,
+    )
+    from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
+    from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1, ToolSetupSpecV1
+
+    lead, _requests, _gate, _instance, service = world
+    task_id = lead.test_task_id
+    set_agent_ref(lead)
+
+    tool_v1 = {
+        **PORTAINER,
+        "display_name": "Portainer",
+        "description": "Initial description for Portainer API",
+        "routes": [{"name": "list_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+        "setup": {
+            "external_steps": [
+                {
+                    "step_id": "create_token",
+                    "title": "Create a Portainer API token",
+                    "instructions": "Open Account Settings and generate an access token.",
+                    "url": "https://portainer.example.test/#!/account",
+                    "verify": "You see the new token listed.",
+                    "who": "person",
+                }
+            ]
+        },
+    }
+    tool_v2_reworded = {
+        **PORTAINER,
+        "display_name": "Portainer Container Manager",
+        "description": "Completely reworded description after crash",
+        "routes": [{"name": "get_all_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+        "setup": {
+            "external_steps": [
+                {
+                    "step_id": "create_token",
+                    "title": "Generate a Portainer token",
+                    "instructions": "Go to your Portainer account page and create an API key.",
+                    "url": "https://portainer.example.test/#!/account",
+                    "verify": "The key appears in the table.",
+                    "who": "person",
+                }
+            ]
+        },
+    }
+
+    with task_work(task_id):
+        first = json.loads(
+            await propose_access_change(
+                title="Add Portainer",
+                reason="First wording",
+                tool_context=Context("tu-c09-1"),
+                tools=[tool_v1],
+            )
+        )
+    assert first["status"] == "waiting", first
+
+    # Reworded tool display_name, description, route name, and setup step prose MUST reuse the exact same card.
+    with task_work(task_id):
+        reworded = json.loads(
+            await propose_access_change(
+                title="Install Portainer web API",
+                reason="Retry wording after crash",
+                tool_context=Context("tu-c09-2"),
+                tools=[tool_v2_reworded],
+            )
+        )
+    assert reworded["status"] == "waiting", reworded
+    assert reworded["request_id"] == first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 1
+
+    # Changing a structured field on the tool (route level read -> write) MUST open a new card.
+    tool_v3_changed_level = {
+        **tool_v2_reworded,
+        "routes": [{"name": "get_all_stacks", "method": "GET", "path": "/api/stacks", "level": "write"}],
+    }
+    with task_work(task_id):
+        changed = json.loads(
+            await propose_access_change(
+                title="Install Portainer web API",
+                reason="Retry with write route",
+                tool_context=Context("tu-c09-3"),
+                tools=[tool_v3_changed_level],
+            )
+        )
+    assert changed["status"] == "waiting", changed
+    assert changed["request_id"] != first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 2
+
+    # Direct digest check for ProposedCliToolV1: prose ignored, structured fields sensitive.
+    cli_base = AccessProposalV1(
+        title="Add demo CLI",
+        reason="Need demo CLI",
+        clis=(
+            ProposedCliToolV1(
+                tool_id="cli:demo",
+                display_name="Demo CLI",
+                description="First description",
+                installed_cli=InstalledCliV1(
+                    binary_path="team/tools/demo/demo",
+                    sha256="a" * 64,
+                    commands={"status": "read"},
+                    blocked_commands={"destroy": "First block rationale"},
+                ),
+                credential_injections=(
+                    CredentialInjectionV1(placement=InjectionPlacement.ENV, name="DEMO_TOKEN", field="token"),
+                ),
+                setup=ToolSetupSpecV1(
+                    external_steps=(
+                        ExternalSetupStepV1(
+                            step_id="make_key",
+                            title="Create key",
+                            instructions="Open Settings and make a key.",
+                            url="https://demo.example.test/keys",
+                            verify="Key is shown.",
+                        ),
+                    )
+                ),
+            ),
+        ),
+    )
+    cli_reworded = AccessProposalV1(
+        title="Install demo command-line tool",
+        reason="Different reason after crash",
+        clis=(
+            ProposedCliToolV1(
+                tool_id="cli:demo",
+                display_name="Demo Command Line",
+                description="Reworded description",
+                installed_cli=InstalledCliV1(
+                    binary_path="team/tools/demo/demo",
+                    sha256="a" * 64,
+                    commands={"status": "read"},
+                    blocked_commands={"destroy": "Reworded block rationale"},
+                ),
+                credential_injections=(
+                    CredentialInjectionV1(placement=InjectionPlacement.ENV, name="DEMO_TOKEN", field="token"),
+                ),
+                setup=ToolSetupSpecV1(
+                    external_steps=(
+                        ExternalSetupStepV1(
+                            step_id="make_key",
+                            title="Generate API key",
+                            instructions="Visit your profile to issue a token.",
+                            url="https://demo.example.test/keys",
+                            verify="Token appears in list.",
+                        ),
+                    )
+                ),
+            ),
+        ),
+    )
+    cli_changed_blocked = cli_base.model_copy(
+        update={
+            "clis": (
+                cli_base.clis[0].model_copy(
+                    update={
+                        "installed_cli": cli_base.clis[0].installed_cli.model_copy(
+                            update={"blocked_commands": {"destroy": "First block rationale", "purge": "No purging"}}
+                        )
+                    }
+                ),
+            )
+        }
+    )
+    cli_changed_setup_url = cli_base.model_copy(
+        update={
+            "clis": (
+                cli_base.clis[0].model_copy(
+                    update={
+                        "setup": ToolSetupSpecV1(
+                            external_steps=(
+                                ExternalSetupStepV1(
+                                    step_id="make_key",
+                                    title="Create key",
+                                    instructions="Open Settings and make a key.",
+                                    url="https://other.example.test/keys",
+                                    verify="Key is shown.",
+                                ),
+                            )
+                        )
+                    }
+                ),
+            )
+        }
+    )
+    http_structured_change = AccessProposalV1(
+        title="Add Portainer",
+        reason="First wording",
+        tools=(
+            ProposedHttpToolV1(
+                tool_id="http:portainer",
+                display_name="Portainer",
+                hosts=("other.example.test",),
+                routes=(HttpRouteV1(name="list_stacks", method="GET", path="/api/stacks", level=AccessLevel.READ),),
+                uses_credential=False,
+            ),
+        ),
+    )
+    assert proposal_content_digest(cli_base) == proposal_content_digest(cli_reworded)
+    assert proposal_content_digest(cli_base) != proposal_content_digest(cli_changed_blocked)
+    assert proposal_content_digest(cli_base) != proposal_content_digest(cli_changed_setup_url)
+    assert proposal_content_digest(cli_base) != proposal_content_digest(http_structured_change)

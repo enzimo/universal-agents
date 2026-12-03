@@ -448,3 +448,106 @@ def test_a_folder_request_is_shown_off_the_steps_without_an_error(lead) -> None:
     [event] = [event for event in events if event.code == "folder_request_not_on_step"]
     assert event.kind == "progress"
     assert not any(event.code == "request_not_on_step" for event in events)
+
+
+def test_c07_omitted_optional_prerequisites_still_block_dependent_steps(tmp_path: Path) -> None:
+    """C07: base dependency rule stays intact for all ordinary workflows (denied, closed setup, or agent-omitted)."""
+
+    from custom_agents.access_workflow_setup_hooks import link_setup_request, record_setup_result
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
+
+    def _plan_with_optional_prereq(*, with_setup: bool = False) -> dict:
+        prereq: dict = {
+            "step_id": "research",
+            "title": "Optional prerequisite step",
+            "reason": "Gather context first",
+            "kind": "account" if with_setup else "work",
+            "optional": True,
+            "success_criterion": "Done",
+        }
+        if with_setup:
+            prereq["tool_setup"] = [{"tool_id": "cli:github", "kind": "sign_in", "owner": "person"}]
+        else:
+            prereq["tool_access"] = [{"tool_id": SCHEDULES, "level": "read"}]
+        return {
+            "title": "Optional prereq workflow",
+            "goal": "Verify dependent steps stay blocked when an optional prerequisite is omitted",
+            "target_agent_type": "TeamArchitect",
+            "steps": [
+                prereq,
+                {
+                    "step_id": "verify",
+                    "title": "Verify result",
+                    "reason": "Depends on research",
+                    "kind": "review",
+                    "depends_on": ["research"],
+                    "success_criterion": "Verified",
+                },
+            ],
+        }
+
+    # 1. Denied optional prerequisite (becomes OMITTED + blocked_by_person, superseded=False) blocks verify.
+    lead_denied = make_agent(tmp_path / "denied", task_id="task-c07-denied")
+    flow_denied = publish(lead_denied, _plan_with_optional_prereq(), key="c07-denied")
+    assert "workflow_id" in progress(lead_denied, flow_denied["workflow_id"], "research", "running")
+    req = ask_tool(lead_denied, SCHEDULES, AccessLevel.READ)
+    people_side(lead_denied).decide(req.request_id, OWNER, AccessReviewChoice.DENY)
+    workflow_service_for(lead_denied).record_denial(flow_denied["workflow_id"], req.request_id)
+    rec_denied = workflow(lead_denied, flow_denied["workflow_id"])
+    assert rec_denied.step("research").state is WorkflowStepState.OMITTED
+    assert rec_denied.step("research").blocked_by_person is True
+    assert rec_denied.step("research").superseded is False
+    assert rec_denied.incomplete_dependencies(rec_denied.step("verify")) == ["research"]
+    refused_denied = progress(lead_denied, flow_denied["workflow_id"], "verify", "running")
+    assert "prerequisites" in refused_denied["reason"]
+
+    # 2. Agent-omitted optional prerequisite (state=OMITTED, blocked_by_person=False, superseded=False) blocks verify.
+    lead_omitted = make_agent(tmp_path / "omitted", task_id="task-c07-omitted")
+    flow_omitted = publish(lead_omitted, _plan_with_optional_prereq(), key="c07-omitted")
+    assert "workflow_id" in progress(lead_omitted, flow_omitted["workflow_id"], "research", "omitted", "Skipped by agent")
+    rec_omitted = workflow(lead_omitted, flow_omitted["workflow_id"])
+    assert rec_omitted.step("research").state is WorkflowStepState.OMITTED
+    assert rec_omitted.step("research").blocked_by_person is False
+    assert rec_omitted.step("research").superseded is False
+    assert rec_omitted.incomplete_dependencies(rec_omitted.step("verify")) == ["research"]
+    refused_omitted = progress(lead_omitted, flow_omitted["workflow_id"], "verify", "running")
+    assert "prerequisites" in refused_omitted["reason"]
+
+    # 3. Closed setup page on an optional prerequisite (OMITTED + blocked_by_person, superseded=False) blocks verify.
+    lead_setup = make_agent(tmp_path / "setup", task_id="task-c07-setup")
+    flow_setup = publish(lead_setup, _plan_with_optional_prereq(with_setup=True), key="c07-setup-declined")
+    setup_req = ToolSetupRequestV1(
+        setup_request_id="setup-c07-1",
+        team_id=TEAM,
+        person_id=OWNER.person_id,
+        parent_task_id="task-c07-setup",
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        reason="Sign in to GitHub",
+        requester_agent_id=lead_setup.id,
+        requester_agent_type="TeamArchitect",
+    )
+    meta = lead_setup.task_manager.get_task_info("task-c07-setup").meta
+    link_setup_request(lead_setup, setup_req, meta)
+    setup_res = ToolSetupResultV1(
+        setup_request_id="setup-c07-1",
+        team_id=TEAM,
+        person_id=OWNER.person_id,
+        parent_task_id="task-c07-setup",
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        status="declined",
+        source="task_request",
+        message="Closed without signing in.",
+    )
+    record_setup_result(lead_setup, setup_res, meta)
+    rec_setup = workflow(lead_setup, flow_setup["workflow_id"])
+    assert rec_setup.step("research").state is WorkflowStepState.OMITTED
+    assert rec_setup.step("research").blocked_by_person is True
+    assert rec_setup.step("research").superseded is False
+    assert rec_setup.incomplete_dependencies(rec_setup.step("verify")) == ["research"]
+    refused_setup = progress(lead_setup, flow_setup["workflow_id"], "verify", "running")
+    assert "prerequisites" in refused_setup["reason"]

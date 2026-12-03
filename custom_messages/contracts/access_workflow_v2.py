@@ -233,6 +233,9 @@ class WorkflowStepV2(WorkflowStepProposalV2):
     # The person denied a request, or closed a setup page, for this step; it is
     # closed to new requests.
     blocked_by_person: bool = False
+    # Trusted code closed this setup step because a newer set_up_tools run replaced it;
+    # only superseded setup steps stop blocking downstream prerequisites while omitted.
+    superseded: bool = False
     updated_at_utc: datetime = Field(default_factory=utc_now)
 
 
@@ -287,10 +290,15 @@ class AccessWorkflowV2(WorkflowModel):
         return any(link.setup_request_id == setup_request_id for link in (*linked, *self.unassigned_setups))
 
     def incomplete_dependencies(self, step: WorkflowStepV2) -> list[str]:
-        """The step's prerequisites that are not closed yet (complete or omitted)."""
+        """The step's prerequisites that are not complete yet (superseded setup steps excepted)."""
 
-        states = {item.step_id: item.state for item in self.steps}
-        return [key for key in step.depends_on if states.get(key) not in CLOSED_STEP_STATES]
+        by_id = {item.step_id: item for item in self.steps}
+        return [
+            key
+            for key in step.depends_on
+            if (dep := by_id.get(key)) is None
+            or (dep.state != WorkflowStepState.COMPLETE and not (dep.state == WorkflowStepState.OMITTED and dep.superseded))
+        ]
 
 
 class WorkflowEventV2(WorkflowModel):
