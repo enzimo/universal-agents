@@ -15,21 +15,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
 from custom_agents.custody_loss import custody_moved
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.provider_error_runtime import iter_exception_chain
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     get_human_interaction_blocker,
 )
 from custom_agents.task_state_transitions import resume_wait_from_note
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
-from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
 
@@ -107,13 +105,6 @@ def saved_as_failed(manager: Any, task_id: str) -> bool:
     return archived is not None and archived.get("status") == ProgressState.FAILED
 
 
-def _is_task_runtime_custody_lost(error: BaseException) -> bool:
-    return any(
-        isinstance(cause, RuntimeCustodyLost) and cause.store is CustodyStore.TASK_RUNTIME
-        for cause in iter_exception_chain(error)
-    )
-
-
 async def failed_despite_error(
     agent: Any,
     manager: Any,
@@ -138,7 +129,7 @@ async def failed_despite_error(
             exc_info=True,
         )
         return True
-    if custody_moved(agent, task_id, error) or _is_task_runtime_custody_lost(error):
+    if custody_moved(agent, task_id, error):
         logger.warning(
             "Another agent took over a waiting task this agent tried to fail; "
             "leaving it to that agent without answering. "
@@ -152,54 +143,105 @@ async def failed_despite_error(
     raise error
 
 
-def _withdraw_waiting_requests_for_agent_type(agent: Any, task_id: str, *, why: str) -> None:
-    """Withdraw still-waiting access requests of ``task_id`` for this agent type, including prior agent ids.
+async def _uncancelled_subtasks(
+    agent: Any, manager: Any, pending_subtasks: Sequence[Any], *, task_id: str
+) -> list[Any]:
+    run_ops = manager.operations_runtime.run
+    is_cancelled = getattr(manager, "is_execution_cancelled", None)
+    if not callable(is_cancelled):
+        return list(pending_subtasks)
+    uncancelled: list[Any] = []
+    for subtask_info in pending_subtasks:
+        subtask_id = subtask_info.task.task_id
+        try:
+            if await run_ops(is_cancelled, subtask_id):
+                continue
+        except Exception as exc:  # noqa: BLE001 - best-effort check; still ask worker to stop
+            logger.warning(
+                "Could not check cancellation state for a subtask of a failed unreadable wait; "
+                "sending stop anyway. event=unreadable_wait_subtask_cancel_check_failed "
+                "task_id=%s subtask_id=%s agent_id=%s error_type=%s",
+                task_id,
+                subtask_id,
+                getattr(agent, "id", "-"),
+                type(exc).__name__,
+            )
+        uncancelled.append(subtask_info)
+    return uncancelled
 
-    The task-ended callback inside ``fail_task`` withdraws only requests whose
-    ``requester_agent_id`` matches the current ``agent.id``. After an upgrade
-    restart the agent has a new id, so waiting requests created by the previous
-    process would linger in the Inbox unless withdrawn by ``agent_type`` here.
-    """
 
-    team_id = str(getattr(agent, "team_id", "") or "").strip()
-    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
-    storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
-    if not team_id or not agent_type or storage is None:
+async def _record_subtask_barriers(
+    agent: Any,
+    manager: Any,
+    task_info: Any,
+    subtasks: Sequence[Any],
+    *,
+    task_id: str,
+    message: str,
+    now_iso: str,
+) -> None:
+    record_barrier = getattr(manager, "record_execution_graph_cancelled", None)
+    if not callable(record_barrier):
         return
-
-    from access_control.decisions import HandDownRefused
-    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
-
+    child_ids = [info.task.task_id for info in subtasks]
+    context = getattr(getattr(task_info, "meta", None), "gateway_context", None)
     try:
-        requests = runtime_requests(agent)
-        waiting = requests.service.store.waiting_for_task(team_id, task_id, agent_type=agent_type)
-    except AuthorizationOff:
-        return
-    except Exception as exc:  # noqa: BLE001 - task is already FAILED; log without undoing task end
+        await manager.operations_runtime.run(
+            partial(
+                record_barrier,
+                root_task_id=task_id,
+                task_ids=child_ids,
+                canonical_user_id=getattr(context, "canonical_user_id", None),
+                command_id=f"parent_ended:{task_id}",
+                reason=message,
+                cancelled_at=now_iso,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - task is already FAILED; still try sending stop messages
         logger.warning(
-            "Task failed for unreadable wait record, but looking up waiting access requests raised. "
-            "event=unreadable_wait_withdraw_requests_lookup_failed task_id=%s agent_id=%s "
-            "agent_type=%s error_type=%s",
+            "Task failed for unreadable wait record, but recording subtask cancellation barriers raised. "
+            "event=unreadable_wait_subtask_barrier_failed task_id=%s agent_id=%s subtask_ids=%s error_type=%s",
             task_id,
             getattr(agent, "id", "-"),
-            agent_type,
+            ",".join(child_ids),
             type(exc).__name__,
         )
-        return
 
-    for request in waiting:
+
+async def _stop_uncancelled_subtasks(
+    agent: Any,
+    manager: Any,
+    task_info: Any,
+    pending_subtasks: Sequence[Any],
+    *,
+    task_id: str,
+    message: str,
+    now_iso: str,
+) -> None:
+    """Stop pending subtasks that missed the task-ended callback when ``fail_task`` raised mid-transition."""
+
+    uncancelled = await _uncancelled_subtasks(agent, manager, pending_subtasks, task_id=task_id)
+    if not uncancelled:
+        return
+    await _record_subtask_barriers(
+        agent, manager, task_info, uncancelled, task_id=task_id, message=message, now_iso=now_iso
+    )
+    stop_method = getattr(agent, "_request_subtask_stop", None)
+    for subtask_info in uncancelled:
         try:
-            requests.withdraw(request.request_id, why=why)
-        except HandDownRefused:
-            continue  # decided meanwhile
-        except Exception as exc:  # noqa: BLE001 - task is already FAILED; log without undoing task end
+            if callable(stop_method):
+                await stop_method(parent_task_id=task_id, subtask_info=subtask_info, reason=message)
+            else:
+                from custom_agents.control_runtime import request_subtask_stop
+
+                await request_subtask_stop(agent, parent_task_id=task_id, subtask_info=subtask_info, reason=message)
+        except Exception as exc:  # noqa: BLE001 - task is already FAILED
             logger.warning(
-                "Task failed for unreadable wait record, but withdrawing a waiting access request raised. "
-                "event=unreadable_wait_withdraw_request_failed task_id=%s agent_id=%s "
-                "request_id=%s error_type=%s",
+                "Task failed for unreadable wait record, but asking a pending subtask to stop raised. "
+                "event=unreadable_wait_subtask_stop_failed task_id=%s subtask_id=%s agent_id=%s error_type=%s",
                 task_id,
+                subtask_info.task.task_id,
                 getattr(agent, "id", "-"),
-                request.request_id,
                 type(exc).__name__,
             )
 
@@ -233,7 +275,13 @@ async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id
             type(exc).__name__,
         )
 
-    await asyncio.to_thread(_withdraw_waiting_requests_for_agent_type, agent, task_id, why=message)
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    if agent_type:
+        from custom_agents.access_runtime import withdraw_waiting_requests
+
+        # After an upgrade restart the agent has a new id; the task-ended callback
+        # withdraws only the current agent id, so withdraw by agent_type here too.
+        await asyncio.to_thread(withdraw_waiting_requests, agent, task_id, why=message, agent_type=agent_type)
 
     if getattr(agent, "_conversation_store", None) is not None:
         try:
@@ -290,6 +338,13 @@ async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id
             )
 
 
+async def _pending_subtasks(manager: Any, task_id: str) -> tuple[Any, ...]:
+    get_pending = getattr(manager, "get_pending_subtasks", None)
+    if not callable(get_pending):
+        return ()
+    return tuple(await manager.operations_runtime.run(get_pending, task_id))
+
+
 async def fail_unreadable_wait_task(
     agent: Any,
     *,
@@ -323,10 +378,13 @@ async def fail_unreadable_wait_task(
     if await run_ops(manager.is_executing_state, task_info.state):
         return False
 
+    pending_subtasks = await _pending_subtasks(manager, task_id)
     now_iso = utc_now_iso()
+    fail_raised = False
     try:
         failed = bool(await run_ops(manager.fail_task, task_id, message, now_iso))
     except Exception as exc:
+        fail_raised = True
         failed = await failed_despite_error(
             agent,
             manager,
@@ -338,15 +396,25 @@ async def fail_unreadable_wait_task(
     if not failed:
         return False
 
+    if fail_raised and pending_subtasks:
+        await _stop_uncancelled_subtasks(
+            agent,
+            manager,
+            task_info,
+            pending_subtasks,
+            task_id=task_id,
+            message=message,
+            now_iso=now_iso,
+        )
+
     await _cleanup_failed_unreadable_wait(agent, task_info, task_id=task_id, message=message, log_event=log_event)
     extra = " ".join(f"{key}={value}" for key, value in (log_fields or {}).items())
-    suffix = f" {extra}" if extra else ""
     logger.warning(
         "Failed task waiting on an unreadable wait record. event=%s task_id=%s agent_id=%s%s",
         log_event,
         task_id,
         getattr(agent, "id", "-"),
-        suffix,
+        f" {extra}" if extra else "",
     )
     return True
 

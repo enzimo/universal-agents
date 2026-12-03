@@ -2445,14 +2445,14 @@ def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_fli
     )
     from custom_agents import access_request_runtime as arr_mod
 
-    orig_read = arr_mod._read_requests
-    arr_mod._read_requests = lambda _a, ids: [r for r in batch_reqs if r.request_id in ids]
+    orig_read = arr_mod._read_requests_with_missing
+    arr_mod._read_requests_with_missing = lambda _a, ids: ([r for r in batch_reqs if r.request_id in ids], [])
     try:
         real_batch_note = _resume_directive(
             fake_agent, batch_reqs[-1], [r.request_id for r in batch_reqs]
         )
     finally:
-        arr_mod._read_requests = orig_read
+        arr_mod._read_requests_with_missing = orig_read
     assert len(real_batch_note) > 900
 
     with caplog.at_level(logging.WARNING):

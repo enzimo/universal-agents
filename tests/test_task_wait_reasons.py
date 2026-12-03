@@ -154,9 +154,9 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
     "recoverable pause": (
         WaitReason.RECOVERABLE_PAUSE, lambda: work(record(state=ProgressState.PAUSED), recoverable_pause_records=pause("pending"))
     ),
-    "access request": (
+    "other person decision": (
         WaitReason.PERSON_DECISION,
-        lambda: work(record(), human_interaction_blockers={"t": {"kind": "access_request", "access_request_id": "req-1"}}),
+        lambda: work(record(), human_interaction_blockers={"t": {"kind": "human_decision"}}),
     ),
     "timed wait in the future": (
         WaitReason.TIMED_WAIT,
@@ -215,7 +215,10 @@ ENDED: dict[str, Callable[[], SavedWork]] = {
         record(), runtime_mailbox_events=event("received")
     ),
     "a merged recovery": lambda: work(record(), record("rec", ProgressState.IN_PROGRESS), recovery_links=recovery("resumed")),
-    # Saved work alone cannot tell whether a setup run still waits (the store decides).
+    # Saved work alone cannot tell whether an access request or setup run still waits (the store decides).
+    "an access-request record": lambda: work(
+        record(), human_interaction_blockers={"t": {"kind": "access_request", "access_request_id": "req-1"}}
+    ),
     "a setup-run record": lambda: work(record(), human_interaction_blockers=setup_record()),
     "an overdue timed wait past grace": lambda: work(
         record(), human_interaction_blockers=timed_record(-6)
@@ -338,9 +341,10 @@ class Readers:
         self.calls = {"schedules": 0, "runs": 0, "plans": 0}
         self.schedules, self.runs, self.plans, self.failing = list(schedules), runs or {}, plans or {}, failing
 
-    def records(self, waiting_access=()) -> OutsideRecords:
+    def records(self, waiting_access=(), *, waiting_access_request_ids=()) -> OutsideRecords:
         return OutsideRecords(
             waiting_access_task_ids=frozenset(waiting_access),
+            waiting_access_request_ids=frozenset(waiting_access_request_ids),
             schedule_rows=self.schedule_rows,
             setup_runs_for_task=self.setup_runs,
             plan=self.plan,
@@ -518,3 +522,70 @@ def test_a2_schema_unreadable_setup_run_and_missing_wait_id_timer_do_not_excuse_
         now=now,
     )
     assert wait_reason(saved_timer, saved_timer.tasks["t"], Readers().records(), plan_scope=SCOPE) is None
+
+
+def test_a3_access_request_blocker_requires_waiting_row_in_access_store() -> None:
+    """A3: an access_request blocker excuses a wait only while a waited request id is still WAITING in the store."""
+
+    single_blocker = {"t": {"kind": "access_request", "access_request_id": "req-1"}}
+    saved_single = work(record(), human_interaction_blockers=single_blocker)
+    # Row exists and is WAITING -> valid wait.
+    assert (
+        wait_reason(
+            saved_single,
+            saved_single.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-1"}),
+            plan_scope=SCOPE,
+        )
+        is WaitReason.ACCESS_REQUEST
+    )
+    # Row deleted (or decided) -> NOT excused even if another request id or task id is listed.
+    assert (
+        wait_reason(
+            saved_single,
+            saved_single.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-other"}),
+            plan_scope=SCOPE,
+        )
+        is None
+    )
+    assert (
+        wait_reason(saved_single, saved_single.tasks["t"], Readers().records(), plan_scope=SCOPE)
+        is None
+    )
+
+    # Batch blocker: waits while at least one waited request id still waits; None once all are gone/decided.
+    batch_blocker = {
+        "t": {
+            "kind": "access_request",
+            "access_request_id": "req-1",
+            "access_request_ids": ["req-1", "req-2"],
+        }
+    }
+    saved_batch = work(record(), human_interaction_blockers=batch_blocker)
+    assert (
+        wait_reason(
+            saved_batch,
+            saved_batch.tasks["t"],
+            Readers().records(waiting_access_request_ids={"req-2"}),
+            plan_scope=SCOPE,
+        )
+        is WaitReason.ACCESS_REQUEST
+    )
+    assert (
+        wait_reason(saved_batch, saved_batch.tasks["t"], Readers().records(), plan_scope=SCOPE)
+        is None
+    )
+
+    # Blocker with no request ids does not excuse the wait.
+    empty_blocker = {"t": {"kind": "access_request"}}
+    saved_empty = work(record(), human_interaction_blockers=empty_blocker)
+    assert (
+        wait_reason(
+            saved_empty,
+            saved_empty.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-1"}),
+            plan_scope=SCOPE,
+        )
+        is None
+    )

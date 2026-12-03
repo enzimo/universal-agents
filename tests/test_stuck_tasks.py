@@ -913,7 +913,10 @@ LEGITIMATE_WAITS = {
         lambda: [record("root", state=ProgressState.PAUSED)],
         recoverable_pause_records={"p1": RecoverablePauseRecord(task_id="root", pause_id="p1", trigger="tool_call_budget")},
     ),
-    "access request blocker": saved_only(lambda: [record("root", state=W)], **blocker("access_request", access_request_id="req-1")),
+    "access request blocker": lambda lead: (
+        waiting_access_request(lead)[0],
+        blocker("access_request", access_request_id="req-1"),
+    ),
     "secure credential form": lambda lead: outside_wait("SecureCredentialCollectionRequest"),
     "signup automation": lambda lead: outside_wait("SignupAutomationRequest"),
     "running action batch": saved_only(
@@ -1148,3 +1151,56 @@ async def test_a2_unreadable_old_setup_run_and_missing_wait_id_timed_wait_report
     assert "event=stuck_task_wait_reason_unreadable" not in caplog.text
     waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
     assert waiting_nothing == {"task-old-setup", "task-old-timer"}
+
+
+@pytest.mark.asyncio
+async def test_a3_missing_access_request_row_is_reported_as_waiting_on_nothing(lead):
+    """A3: a WAITING task whose access_request blocker points to a deleted row is reported, while a live WAITING row is not."""
+
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+
+    now = datetime.now(timezone.utc)
+    access_repo = AccessRepository(lead.task_manager.storage_settings)
+    access_repo.create_request(
+        AccessRequestV1(
+            request_id="req-live",
+            team_id="team",
+            requester_agent_id="lead",
+            requester_agent_type="TeamArchitect",
+            person_id="jordan",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="http:registrar"),
+            level=AccessLevel.READ,
+            reason="Check prices",
+            task_id="task-live-access",
+            created_at_utc=now,
+            status=AccessRequestStatus.WAITING,
+        )
+    )
+    save(
+        lead,
+        "lead",
+        "TeamArchitect",
+        [
+            record("task-missing-access", state=ProgressState.WAITING),
+            record("task-live-access", state=ProgressState.WAITING),
+        ],
+        human_interaction_blockers={
+            "task-missing-access": {
+                "kind": ACCESS_REQUEST_BLOCKER,
+                "wait_id": "req-deleted",
+                "access_request_id": "req-deleted",
+            },
+            "task-live-access": {
+                "kind": ACCESS_REQUEST_BLOCKER,
+                "wait_id": "req-live",
+                "access_request_id": "req-live",
+            },
+        },
+    )
+
+    await report_stuck_tasks(lead, now=now)
+    await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
+
+    waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
+    assert waiting_nothing == {"task-missing-access"}

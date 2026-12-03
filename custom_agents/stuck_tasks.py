@@ -381,6 +381,7 @@ class StuckTasks:
         plans = self.agent.task_manager.plan_repository
         return OutsideRecords(
             waiting_access_task_ids=frozenset(request.task_id for request in waiting_requests if request.task_id),
+            waiting_access_request_ids=frozenset(request.request_id for request in waiting_requests if request.request_id),
             # all_rows raises on a storage error: an unreadable store must not look empty.
             schedule_rows=self.agent._schedule_store.all_rows,
             setup_runs_for_task=_readable_setup_runs,

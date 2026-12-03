@@ -436,3 +436,256 @@ def test_c06_requeue_task_with_note_is_atomic_and_rolls_back_on_error(
     assert mgr.get_task_info(TASK).state == ProgressState.ACCEPTED
     assert list(mgr.task_state.task_queue) == [TASK]
     assert mgr.read_runtime_resume_directive(TASK) == "Wait refused at start."
+
+
+# -- A3: missing access-request rows resume from note and log a warning -----------------------
+
+
+def _access_agent(tmp_path: Path, name: str, *, task_id: str = TASK):
+    from storage.access_repository import AccessRepository
+
+    mgr = TaskManager(db_path=str(tmp_path / f"{name}.db"))
+    mgr.set_owner_identity(AGENT_ID, "Worker", "team", "Worker")
+    assert mgr.add_task(
+        Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run tool"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id="person-1",
+    )
+    assert mgr.get_next_task_to_process() == task_id
+    mgr.update_main_task_state(task_id, ProgressState.WAITING, _now())
+    store = AccessRepository(mgr.storage_settings)
+    agent = SimpleNamespace(
+        id=AGENT_ID,
+        team_id="team",
+        named_agent_type="Worker",
+        task_manager=mgr,
+        authorization_config={"enabled": True},
+    )
+    return agent, mgr, store
+
+
+def _make_access_request(request_id: str, *, task_id: str = TASK, status: str = "waiting"):
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestStatus,
+        AccessRequestV1,
+        AccessReviewChoice,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    st = AccessRequestStatus(status)
+    decision = AccessReviewChoice.APPROVE if st is AccessRequestStatus.GRANTED else None
+    return AccessRequestV1(
+        request_id=request_id,
+        team_id="team",
+        requester_agent_id=AGENT_ID,
+        requester_agent_type="Worker",
+        person_id="person-1",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="Worker"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.READ,
+        reason="Need github read",
+        task_id=task_id,
+        created_at_utc=datetime.now(timezone.utc),
+        status=st,
+        decision=decision,
+    )
+
+
+def _delete_access_request_row(store, request_id: str) -> None:
+    with store._connect() as conn:
+        conn.begin_write()
+        conn.execute("DELETE FROM access_requests WHERE request_id = ?", (request_id,))
+        conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a3_missing_access_request_row_resumes_on_poll_and_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A3: a WAITING task whose access request row was deleted resumes from a note on poll and logs a warning."""
+
+    from custom_agents import access_request_runtime, access_runtime
+
+    agent, mgr, store = _access_agent(tmp_path, "a3_poll")
+    req = _make_access_request("req-deleted-1")
+    store.create_request(req)
+    record_human_interaction_blocker(
+        mgr,
+        TASK,
+        {"kind": ACCESS_REQUEST_BLOCKER, "wait_id": "req-deleted-1", "access_request_id": "req-deleted-1"},
+    )
+    _delete_access_request_row(store, "req-deleted-1")
+
+    woken: list = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+    monkeypatch.setattr(
+        access_runtime,
+        "runtime_requests",
+        lambda _agent: SimpleNamespace(service=SimpleNamespace(store=store)),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        resumed = await access_request_runtime.resume_decided_access_waits(agent, now=100.0)
+
+    assert resumed == 1
+    assert get_human_interaction_blocker(mgr, TASK) is None
+    assert mgr.get_task_info(TASK).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [TASK]
+    assert woken == [agent]
+    note = mgr.read_runtime_resume_directive(TASK) or ""
+    assert "req-deleted-1" in note
+    assert "no longer exist" in note
+    warnings = [r for r in caplog.records if "event=access_request_missing_row" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "missing_request_ids=req-deleted-1" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a3_missing_access_request_row_resumes_in_resume_if_all_decided(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A3: resume_if_all_decided immediately resumes when the waited access request row is already gone."""
+
+    from custom_agents import access_request_runtime, access_runtime
+
+    agent, mgr, store = _access_agent(tmp_path, "a3_immediate")
+    record_human_interaction_blocker(
+        mgr,
+        TASK,
+        {"kind": ACCESS_REQUEST_BLOCKER, "wait_id": "req-gone-now", "access_request_id": "req-gone-now"},
+    )
+
+    woken: list = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+    monkeypatch.setattr(
+        access_runtime,
+        "runtime_requests",
+        lambda _agent: SimpleNamespace(service=SimpleNamespace(store=store)),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        resumed = await access_request_runtime.resume_if_all_decided(
+            agent, task_id=TASK, request_ids=["req-gone-now"]
+        )
+
+    assert resumed is True
+    assert get_human_interaction_blocker(mgr, TASK) is None
+    assert mgr.get_task_info(TASK).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [TASK]
+    assert woken == [agent]
+    note = mgr.read_runtime_resume_directive(TASK) or ""
+    assert "req-gone-now" in note
+    assert "no longer exist" in note
+    assert "event=access_request_missing_row" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via", ["poll", "event"])
+async def test_a3_batch_with_missing_row_waits_while_sibling_waiting_then_resumes_with_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, via: str
+) -> None:
+    """A3: in a batch wait, a missing sibling does not interrupt a still-WAITING sibling; once decided, both are reported."""
+
+    from custom_agents import access_request_runtime, access_runtime, tool_setup_run_runtime
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+
+    agent, mgr, store = _access_agent(tmp_path, f"a3_batch_{via}")
+    req1 = _make_access_request("req-b1", status="waiting")
+    req2 = _make_access_request("req-b2", status="waiting")
+    store.create_request(req1)
+    store.create_request(req2)
+    record_human_interaction_blocker(
+        mgr,
+        TASK,
+        {
+            "kind": ACCESS_REQUEST_BLOCKER,
+            "wait_id": "batch-w1",
+            "access_request_id": "req-b1",
+            "access_request_ids": ["req-b1", "req-b2"],
+        },
+    )
+    _delete_access_request_row(store, "req-b2")
+
+    woken: list = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+    monkeypatch.setattr(
+        access_runtime,
+        "runtime_requests",
+        lambda _agent: SimpleNamespace(service=SimpleNamespace(store=store)),
+    )
+
+    # While req-b1 is still WAITING, the task must stay paused.
+    assert await access_request_runtime.resume_decided_access_waits(agent, now=100.0) == 0
+    assert await access_request_runtime.resume_if_all_decided(
+        agent, task_id=TASK, request_ids=["req-b1", "req-b2"]
+    ) is False
+    assert mgr.get_task_info(TASK).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(mgr, TASK) is not None
+
+    # Once req-b1 is decided, the task resumes with req-b1's decision AND req-b2 reported as missing.
+    store.finish_request(_make_access_request("req-b1", status="granted"))
+
+    async def _not_setup(*_a, **_k) -> bool:
+        return False
+
+    monkeypatch.setattr(tool_setup_run_runtime, "on_access_decided", _not_setup)
+
+    with caplog.at_level(logging.WARNING):
+        if via == "poll":
+            assert await access_request_runtime.resume_decided_access_waits(agent, now=200.0) == 1
+        else:
+            await access_request_runtime.handle_access_request_resolved(
+                agent,
+                message=AccessRequestResolvedV1(message_id="msg-b1", request_id="req-b1", team_id="team"),
+                msg_header=MessageHeader(from_agent_id="gateway"),
+                msg_meta=MessageMeta(),
+            )
+
+    assert get_human_interaction_blocker(mgr, TASK) is None
+    assert mgr.get_task_info(TASK).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [TASK]
+    assert woken == [agent]
+    note = mgr.read_runtime_resume_directive(TASK) or ""
+    assert "req-b1" in note and '"status": "granted"' in note
+    assert "req-b2" in note and '"status": "missing"' in note
+    assert "no longer exist" in note
+    warnings = [r for r in caplog.records if "event=access_request_missing_row" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "missing_request_ids=req-b2" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a3_db_error_reading_request_is_not_treated_as_missing_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A3: an ordinary database error reading a request propagates instead of resuming as a missing row."""
+
+    import sqlite3
+    from custom_agents import access_request_runtime, access_runtime
+
+    agent, mgr, store = _access_agent(tmp_path, "a3_dberr")
+    record_human_interaction_blocker(
+        mgr,
+        TASK,
+        {"kind": ACCESS_REQUEST_BLOCKER, "wait_id": "req-err", "access_request_id": "req-err"},
+    )
+    monkeypatch.setattr(
+        store,
+        "get_request",
+        lambda _rid: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    monkeypatch.setattr(
+        access_runtime,
+        "runtime_requests",
+        lambda _agent: SimpleNamespace(service=SimpleNamespace(store=store)),
+    )
+
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        await access_request_runtime.resume_if_all_decided(agent, task_id=TASK, request_ids=["req-err"])
+    assert mgr.get_task_info(TASK).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(mgr, TASK) is not None

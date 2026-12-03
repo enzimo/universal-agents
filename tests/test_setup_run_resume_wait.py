@@ -1551,7 +1551,7 @@ async def test_c02_c14_unreadable_setup_run_withdraws_waiting_requests_from_earl
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=200.0) == 0
     assert lead.task_manager.get_task_from_db(task2)["status"] == ProgressState.FAILED
     assert lead._send_task_error_response.await_count == 2
-    assert "event=unreadable_wait_withdraw_request_failed" in caplog.text
+    assert "event=access_request_withdraw_failed" in caplog.text
 
 
 @pytest.mark.asyncio

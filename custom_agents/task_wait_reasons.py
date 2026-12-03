@@ -25,8 +25,9 @@ Read from the agent's saved work (``RuntimeSnapshotV3``):
   question to its parent.
 - ``RECOVERABLE_PAUSE``: a pause still waits for the person's choice
   (``get_pending_recoverable_pause``).
-- ``PERSON_DECISION``: an access, change or proposal request's record
-  (``task_human_interaction_blockers``).
+- ``PERSON_DECISION``: any other saved person-decision record
+  (``task_human_interaction_blockers``, excluding ``access_request``,
+  ``tool_setup_run``, and ``timed_wait`` records which have their own rules).
 - ``TIMED_WAIT``: a ``wait`` or ``long_wait`` record
   (``task_human_interaction_blockers``, kind ``timed_wait``) whose timer is
   still running (``timed_waits.timer_running``: its saved ``resume_at`` plus
@@ -47,7 +48,9 @@ Read from the agent's saved work (``RuntimeSnapshotV3``):
 Read from team stores, only for a task with no reason above (``OutsideRecords``):
 
 - ``ACCESS_REQUEST``: an access, change or proposal request for the task still
-  waits in the access store.
+  waits in the access store. When the task holds an ``access_request`` blocker,
+  at least one of the blocker's waited request ids must still be ``WAITING`` in
+  the access store; a deleted or already-decided row does not excuse the wait.
 - ``PLAN_EXECUTION``: the task is its plan's active execution with a step
   planned or in progress (``plan_execution_active``). Plans live in the plan
   store, and only the team lead has them. A plan step task is not excused by
@@ -86,6 +89,7 @@ from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
 from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUEST_BLOCKER,
     is_setup_run_blocker,
     is_timed_wait_blocker,
 )
@@ -96,7 +100,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
 )
-from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.task_v1 import Task, access_interrupt_request_ids
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
@@ -177,8 +181,10 @@ class SavedWork:
     roots_with_active_lease: frozenset[str]
     roots_with_pending_event: frozenset[str]
     tasks_in_isolated_recovery: frozenset[str]
-    # Records of waits for people (every kind but setup runs and timed waits).
+    # Records of waits for people (every kind except access requests, setup runs, and timed waits).
     tasks_waiting_on_person: frozenset[str]
+    # Waited access-request ids per task; the access store decides whether any row still waits.
+    access_request_waited: Mapping[str, tuple[str, ...]]
     # Timed-wait records whose timer (plus overdue grace) is still running.
     tasks_with_running_timer: frozenset[str]
     # The run each setup-run record names; the run store decides those.
@@ -194,6 +200,11 @@ class SavedWork:
         moment = (now or utc_now()).astimezone(timezone.utc)
         tasks = {record.task_id: record for record in snapshot.tasks}
         blockers = snapshot.human_interaction_blockers
+        access_records = {
+            task_id: blocker
+            for task_id, blocker in blockers.items()
+            if blocker.get("kind") == ACCESS_REQUEST_BLOCKER
+        }
         setup_records = {task_id: blocker for task_id, blocker in blockers.items() if is_setup_run_blocker(blocker)}
         timed_records = {task_id: blocker for task_id, blocker in blockers.items() if is_timed_wait_blocker(blocker)}
         running_timers = frozenset(
@@ -237,7 +248,13 @@ class SavedWork:
                 for link in snapshot.recovery_links.values()
                 if link.merge_status == UNMERGED_RECOVERY and is_open(link.recovery_task_id)
             ),
-            tasks_waiting_on_person=frozenset(set(blockers) - set(setup_records) - set(timed_records)),
+            tasks_waiting_on_person=frozenset(
+                set(blockers) - set(access_records) - set(setup_records) - set(timed_records)
+            ),
+            access_request_waited={
+                task_id: tuple(access_interrupt_request_ids(blocker))
+                for task_id, blocker in access_records.items()
+            },
             tasks_with_running_timer=running_timers,
             setup_run_waited={
                 task_id: str(blocker.get("run_id") or "")
@@ -365,6 +382,7 @@ class OutsideRecords:
     schedule_rows: Callable[[], Iterable[Mapping[str, Any]]]
     setup_runs_for_task: Callable[[str], Iterable[ToolSetupRunV1]]
     plan: Callable[[str, str], PlanRecord | None]
+    waiting_access_request_ids: frozenset[str] = frozenset()
     _retry_names: tuple[str, ...] | None = field(default=None, init=False, repr=False)
 
     def has_retry_timer(self, task_id: str) -> bool:
@@ -388,7 +406,11 @@ class OutsideRecords:
         steps run, never makes the pass read every schedule.
         """
         task_id = record.task_id
-        if task_id in self.waiting_access_task_ids:
+        waited_requests = work.access_request_waited.get(task_id)
+        if waited_requests is not None:
+            if any(request_id in self.waiting_access_request_ids for request_id in waited_requests):
+                return WaitReason.ACCESS_REQUEST
+        elif task_id in self.waiting_access_task_ids:
             return WaitReason.ACCESS_REQUEST
         plan_id = work.snapshot.task_to_plan_id.get(task_id)
         if plan_id and plan_scope and plan_execution_active(self._plan(plan_id, plan_scope, task_id), task_id):
