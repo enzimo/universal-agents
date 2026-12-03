@@ -63,6 +63,7 @@ from storage.durable_owner_scope_repository import create_durable_owner_scope_re
 from storage.knowledge_repository import create_knowledge_repository
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
+from storage.person_departure_repository import PersonDepartureRepository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.plan_repository import create_plan_repository
 from default_values import TRANSPORT_DEFAULTS
@@ -91,6 +92,7 @@ from team_services.partitions import PartitionService
 from team_services.relays import Relays
 from team_services.scheduler import SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
+from team_services.person_standing import PersonStandingOperations
 from team_services.person_steering import PersonSteeringService
 from team_services.task_activity import TaskActivityReader
 from team_services.tasks import MidTurnSteeringFor, TaskOperations, TeamTaskStopper
@@ -660,6 +662,24 @@ def team_operations(
                 logger=_LOGGER,
             ).family()
         )
+        person_standing_operations = PersonStandingOperations(
+            team_id=team_id,
+            people=people,
+            custody_repository=custody_repo,
+            stopper=task_stopper,
+            objectives=objective_operations,
+            objective_repository=objective_repository,
+            departure_repository=PersonDepartureRepository(storage),
+            schedule_store=schedule_store,
+            heartbeat_store=heartbeat_store,
+            departure_service=departure,
+            access_repository=access_repo,
+            layout=config.layout,
+            security_layer_mode=config.security_layer.mode,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(person_standing_operations.family())
     return families
 
 

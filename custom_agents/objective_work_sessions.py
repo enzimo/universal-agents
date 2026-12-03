@@ -810,15 +810,16 @@ class ObjectiveWorkSessionCoordinator:
         return policy
 
     def set_schedule(self, objective_id: str, *, schedule_id: str, next_run_at: Optional[str] = None) -> ObjectiveWorkPolicy:
-        owner = self._require_owner()
-        policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
-        if policy is None:
-            raise ValueError(f"No bounded execution policy exists for Objective {objective_id!r}.")
-        policy.schedule_id = schedule_id
-        policy.next_run_at = next_run_at
-        policy.updated_at = datetime.now(timezone.utc).isoformat()
-        self.objective_work_repository.save_policy(policy)
-        return cast(ObjectiveWorkPolicy, policy)
+        with self._lifecycle_lock(objective_id):
+            owner = self._require_owner()
+            policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
+            if policy is None:
+                raise ValueError(f"No bounded execution policy exists for Objective {objective_id!r}.")
+            policy.schedule_id = schedule_id
+            policy.next_run_at = next_run_at
+            policy.updated_at = datetime.now(timezone.utc).isoformat()
+            self.objective_work_repository.save_policy(policy)
+            return cast(ObjectiveWorkPolicy, policy)
 
     def disable_policy(
         self,
@@ -925,6 +926,20 @@ class ObjectiveWorkSessionCoordinator:
         owner_canonical_user_id: Optional[str] = None,
     ) -> ObjectiveWorkSession:
         self._require_enabled()
+        with self._lifecycle_lock(objective_id):
+            return self._start_session_locked(
+                objective_id,
+                task_id=task_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
+
+    def _start_session_locked(
+        self,
+        objective_id: str,
+        *,
+        task_id: str,
+        owner_canonical_user_id: Optional[str] = None,
+    ) -> ObjectiveWorkSession:
         owner = self._require_owner()
         policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
         if policy is None or policy.status != ObjectiveWorkPolicyStatus.ACTIVE:

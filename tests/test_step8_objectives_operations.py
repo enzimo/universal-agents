@@ -143,6 +143,9 @@ def _seed_objective(
     schedule_links: Optional[list[ObjectiveScheduleLink]] = None,
     heartbeat_links: Optional[list[ObjectiveHeartbeatLink]] = None,
     success_criteria: Optional[list[ObjectiveSuccessCriterion]] = None,
+    promoted_from_task_id: Optional[str] = None,
+    related_task_ids: Optional[list[str]] = None,
+    recovery_task_ids: Optional[list[str]] = None,
     updated_at: Optional[datetime] = None,
 ) -> ObjectiveRecord:
     ts = (updated_at or NOW).isoformat()
@@ -160,6 +163,9 @@ def _seed_objective(
         horizon=horizon,
         priority=priority,
         current_plan_id=current_plan_id,
+        promoted_from_task_id=promoted_from_task_id,
+        related_task_ids=list(related_task_ids or ()),
+        recovery_task_ids=list(recovery_task_ids or ()),
         schedule_links=list(schedule_links or ()),
         heartbeat_links=list(heartbeat_links or ()),
         success_criteria=list(success_criteria or ()),
@@ -350,10 +356,26 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
         )
 
         async def _run() -> None:
-            # 1. Alice lists open objectives (limit=1) -> page 1 has obj_a2_big (newest) with details_file!
+            # 1. C18: Gateway omitting include_closed defaults to True (sees open + closed: 3 total),
+            #    while explicit include_closed=False excludes obj_a3_closed (2 total).
+            f_default = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_default", "offset": 0, "limit": 10},
+                person_ref=env["alice_ref"],
+            )
+            r_default = await ops.handle(f_default)
+            assert r_default["outcome"] == "ok"
+            assert r_default["total"] == 3
+            assert [o["objective_id"] for o in r_default["objectives"]] == [
+                "obj_a2_big",
+                "obj_a1",
+                "obj_a3_closed",
+            ]
+
+            # 2. Alice lists open objectives explicitly (include_closed=False, limit=1) -> page 1 has obj_a2_big with details_file!
             f1 = env["verify_cmd"](
                 "objectives.list",
-                {"request_id": "olist_1", "offset": 0, "limit": 1},
+                {"request_id": "olist_1", "offset": 0, "limit": 1, "include_closed": False},
                 person_ref=env["alice_ref"],
             )
             r1 = await ops.handle(f1)
@@ -371,10 +393,10 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
             assert blob_doc["desired_outcome"] == huge_outcome
             assert blob_doc["schedule_ids"] == ["sched_big"]
 
-            # 2. Page 2 has obj_a1 with full inline subgoals, criteria, links, policy status, and digests.
+            # 3. Page 2 has obj_a1 with full inline subgoals, criteria, links, policy status, and digests.
             f2 = env["verify_cmd"](
                 "objectives.list",
-                {"request_id": "olist_2", "offset": 1, "limit": 1},
+                {"request_id": "olist_2", "offset": 1, "limit": 1, "include_closed": False},
                 person_ref=env["alice_ref"],
             )
             r2 = await ops.handle(f2)
@@ -392,7 +414,7 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
             assert row1["success_criteria"][0]["criterion_id"] == "crit_1"
             assert "details_file" not in row1
 
-            # 3. Filtering by statuses=["abandoned"] includes closed objectives.
+            # 4. Filtering by statuses=["abandoned"] includes closed objectives.
             f_closed = env["verify_cmd"](
                 "objectives.list",
                 {"request_id": "olist_3", "offset": 0, "limit": 10, "statuses": ["abandoned"]},
@@ -402,7 +424,7 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
             assert [o["objective_id"] for o in r_closed["objectives"]] == ["obj_a3_closed"]
             assert r_closed["objectives"][0]["available_actions"] == ["delete"]
 
-            # 4. Admin never sees Alice's or Bob's private objectives.
+            # 5. Admin never sees Alice's, Bob's, or unowned team objectives via gateway.
             f_admin = env["verify_cmd"](
                 "objectives.list",
                 {"request_id": "olist_admin", "offset": 0, "limit": 10, "include_closed": True},
@@ -411,7 +433,7 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
             r_admin = await ops.handle(f_admin)
             assert r_admin["outcome"] == "ok" and r_admin["objectives"] == [] and r_admin["total"] == 0
 
-            # 5. Disabled person refused with runtime_error; wrong signer raises FrameRefused(bad_authority).
+            # 6. Disabled person refused with runtime_error; wrong signer raises FrameRefused(bad_authority).
             f_dis = env["verify_cmd"](
                 "objectives.list",
                 {"request_id": "olist_dis", "offset": 0, "limit": 10},
@@ -430,32 +452,72 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
                 await ops.handle(f_spoof)
             assert exc_bad.value.code == "bad_authority"
 
-            # 6. lead_host root_task token lists only its authenticated person's objectives.
-            lead_verified = SimpleNamespace(
-                frame=SimpleNamespace(
-                    kind="objectives.list",
-                    issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
-                ),
-                raw={
-                    "body": {
-                        "request_id": "olist_lead",
+            # 7. C18: lead_host root_task token defaults include_closed to False and sees team + person's open objectives.
+            def _lead_list_frame(body: dict[str, Any], *, person_ref: Optional[str]) -> Any:
+                return SimpleNamespace(
+                    frame=SimpleNamespace(
+                        kind="objectives.list",
+                        issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
+                    ),
+                    raw={"body": body},
+                    certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
+                    authority=SimpleNamespace(
+                        token=SimpleNamespace(
+                            bound_to=SimpleNamespace(type="root_task", id="root_obj_1"),
+                            person=person_ref,
+                        ),
+                        certificate=SimpleNamespace(runtime="gateway-1", roles=("gateway",)),
+                    ),
+                )
+
+            r_lead_default = await ops.handle(
+                _lead_list_frame(
+                    {"request_id": "olist_lead_def", "offset": 0, "limit": 10},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert r_lead_default["outcome"] == "ok"
+            assert [o["objective_id"] for o in r_lead_default["objectives"]] == [
+                "obj_team",
+                "obj_a2_big",
+                "obj_a1",
+            ]
+
+            r_lead_closed = await ops.handle(
+                _lead_list_frame(
+                    {"request_id": "olist_lead_closed", "offset": 0, "limit": 10, "include_closed": True},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert [o["objective_id"] for o in r_lead_closed["objectives"]] == [
+                "obj_team",
+                "obj_a2_big",
+                "obj_a1",
+                "obj_a3_closed",
+            ]
+
+            r_lead_filtered = await ops.handle(
+                _lead_list_frame(
+                    {
+                        "request_id": "olist_lead_h",
                         "offset": 0,
                         "limit": 10,
                         "horizons": ["long_horizon"],
-                    }
-                },
-                certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
-                authority=SimpleNamespace(
-                    token=SimpleNamespace(
-                        bound_to=SimpleNamespace(type="root_task", id="root_obj_1"),
-                        person=env["alice_ref"],
-                    ),
-                    certificate=SimpleNamespace(runtime="gateway-1", roles=("gateway",)),
-                ),
+                    },
+                    person_ref=env["alice_ref"],
+                )
             )
-            r_lead = await ops.handle(lead_verified)  # type: ignore[arg-type]
-            assert r_lead["outcome"] == "ok"
-            assert [o["objective_id"] for o in r_lead["objectives"]] == ["obj_a1"]
+            assert [o["objective_id"] for o in r_lead_filtered["objectives"]] == ["obj_team", "obj_a1"]
+
+            # 8. C18: lead_host system root task (person=None) sees team Objectives only.
+            r_lead_system = await ops.handle(
+                _lead_list_frame(
+                    {"request_id": "olist_lead_sys", "offset": 0, "limit": 10},
+                    person_ref=None,
+                )
+            )
+            assert r_lead_system["outcome"] == "ok"
+            assert [o["objective_id"] for o in r_lead_system["objectives"]] == ["obj_team"]
 
         asyncio.run(_run())
 
@@ -1037,3 +1099,374 @@ def test_team_operations_registers_all_step8_objective_kinds(tmp_path: Path) -> 
     families = team_operations(cfg, lambda: NOW, host=fake_host)  # type: ignore[arg-type]
     registered = {kind for family in families for kind in family.handlers}
     assert set(OBJECTIVE_KINDS) <= registered
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_stop_and_delete_stop_promoted_tasks_with_null_custody_objective_id(
+    backend: str, tmp_path: Path
+) -> None:
+    """C17: stop and delete discover and stop promoted tasks whose custody rows have objective_id=None."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        custody_repo: TeamCustodyRepository = env["custody_repo"]
+        outbox_repo = env["outbox_repo"]
+        clock: _FakeClock = env["clock"]
+
+        # Promoted Objective: root task and its delegated subtasks have objective_id=None in custody.
+        obj = _seed_objective(
+            obj_repo,
+            objective_id="obj_promoted",
+            owner_canonical_user_id="usr_alice",
+            promoted_from_task_id="root_promoted",
+            related_task_ids=["root_promoted"],
+            recovery_task_ids=["root_recovery"],
+        )
+        _seed_task(
+            custody_repo,
+            task_id="root_promoted",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            objective_id=None,
+            claim_by=("lead_1", LEAD_TYPE, "lead"),
+        )
+        _seed_task(
+            custody_repo,
+            task_id="child_promoted_claimed",
+            root_task_id="root_promoted",
+            parent_task_id="root_promoted",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+            objective_id=None,
+            target_kind="pool",
+            target_id="Researcher",
+            claim_by=("worker_1", "Researcher", "worker"),
+        )
+        _seed_task(
+            custody_repo,
+            task_id="child_promoted_queued",
+            root_task_id="root_promoted",
+            parent_task_id="root_promoted",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=2),
+            objective_id=None,
+            target_kind="pool",
+            target_id="Writer",
+        )
+        # Bob's task linked somehow must NEVER be stopped by Alice's control.
+        _seed_task(
+            custody_repo,
+            task_id="root_recovery",
+            person_ref=env["bob_ref"],
+            now=clock.now + timedelta(seconds=3),
+            objective_id=None,
+            claim_by=("lead_1", LEAD_TYPE, "lead"),
+        )
+
+        async def _run() -> None:
+            v0 = contract_sha256(obj.model_dump(mode="json"))
+            f_stop = env["verify_cmd"](
+                "objectives.stop",
+                {
+                    "request_id": "req_stop_promoted",
+                    "objective_id": "obj_promoted",
+                    "seen_version": v0,
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_stop = await ops.handle(f_stop)
+            assert r_stop["outcome"] == "ok" and r_stop["status"] == "paused"
+            assert r_stop["receipts"] == [
+                {
+                    "root_task_id": "root_promoted",
+                    "cancelled_task_count": 1,
+                    "stop_signals_sent": 2,
+                    "unconfirmed_worker_count": 2,
+                    "state": "confirmed",
+                }
+            ]
+            assert custody_repo.get(TEAM, "child_promoted_queued").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+            assert custody_repo.get(TEAM, "root_promoted").stop_requested is True  # type: ignore[union-attr]
+            assert custody_repo.get(TEAM, "child_promoted_claimed").stop_requested is True  # type: ignore[union-attr]
+            # Bob's task untouched.
+            assert custody_repo.get(TEAM, "root_recovery").stop_requested is False  # type: ignore[union-attr]
+            stops = _list_outbox_stops(outbox_repo, f"team_services:{TEAM}")
+            assert {s["body"]["task_id"] for s in stops} == {"root_promoted", "child_promoted_claimed"}
+
+            # Delete also discovers a newly queued promoted child with objective_id=None.
+            _seed_task(
+                custody_repo,
+                task_id="child_promoted_del_queued",
+                root_task_id="root_promoted",
+                parent_task_id="root_promoted",
+                person_ref=env["alice_ref"],
+                now=clock.now + timedelta(seconds=4),
+                objective_id=None,
+                target_kind="pool",
+                target_id="Writer",
+            )
+            f_del = env["verify_cmd"](
+                "objectives.delete",
+                {
+                    "request_id": "req_del_promoted",
+                    "objective_id": "obj_promoted",
+                    "seen_version": r_stop["seen_version"],
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_del = await ops.handle(f_del)
+            assert r_del["outcome"] == "ok" and r_del["status"] == "deleted"
+            assert custody_repo.get(TEAM, "child_promoted_del_queued").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+            assert any(
+                rec["root_task_id"] == "root_promoted" and rec["cancelled_task_count"] == 1
+                for rec in r_del["receipts"]
+            )
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_delete_same_operation_retry_after_save_failure(
+    backend: str, tmp_path: Path
+) -> None:
+    """C19: retrying identical objectives.delete after ObjectiveSaveFailed resumes from DELETING and merges prior barriers."""
+
+    from custom_agents.task_manager_objectives import ObjectiveSaveFailed
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        custody_repo: TeamCustodyRepository = env["custody_repo"]
+        clock: _FakeClock = env["clock"]
+        scope = _durable_scope()
+
+        obj = _seed_objective(
+            obj_repo,
+            objective_id="obj_del_retry",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveStatus.ACTIVE,
+        )
+        _seed_task(
+            custody_repo,
+            task_id="root_del_retry",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            objective_id="obj_del_retry",
+            claim_by=("lead_1", LEAD_TYPE, "lead"),
+        )
+        _seed_task(
+            custody_repo,
+            task_id="child_del_retry_queued",
+            root_task_id="root_del_retry",
+            parent_task_id="root_del_retry",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+            objective_id="obj_del_retry",
+            target_kind="pool",
+            target_id="Researcher",
+        )
+
+        orig_finish = ops._finish_deletion_locked
+        attempts = {"count": 0}
+
+        def _flaky_finish(*args: Any, **kwargs: Any) -> ObjectiveRecord:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise ObjectiveSaveFailed("obj_del_retry")
+            return orig_finish(*args, **kwargs)
+
+        ops._finish_deletion_locked = _flaky_finish  # type: ignore[method-assign]
+
+        async def _run() -> None:
+            v0 = contract_sha256(obj.model_dump(mode="json"))
+            f_del = env["verify_cmd"](
+                "objectives.delete",
+                {
+                    "request_id": "req_del_retry_1",
+                    "objective_id": "obj_del_retry",
+                    "seen_version": v0,
+                },
+                person_ref=env["alice_ref"],
+            )
+            # Attempt 1: transitions to DELETING, withdraws child, fails _finish_deletion_locked -> retryable runtime_error.
+            r1 = await ops.handle(f_del)
+            assert r1["outcome"] == "runtime_error"
+            mid = obj_repo.get_objective("obj_del_retry", owner_agent_id=scope)
+            assert mid is not None
+            assert mid.status == ObjectiveStatus.DELETING
+            assert mid.deletion_operation_id == "req_del_retry_1"
+            assert custody_repo.get(TEAM, "child_del_retry_queued").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+
+            # A different delete request with the stale digest MUST still get changed_since_read!
+            f_other = env["verify_cmd"](
+                "objectives.delete",
+                {
+                    "request_id": "req_del_other",
+                    "objective_id": "obj_del_retry",
+                    "seen_version": v0,
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_other = await ops.handle(f_other)
+            assert r_other["outcome"] == "changed_since_read"
+
+            # Attempt 2 (identical frame, same request_id + original seen_version): resumes and finishes DELETED
+            # while preserving the already-withdrawn child count via prior-barrier merge (C16/C19)!
+            r2 = await ops.handle(f_del)
+            assert r2["outcome"] == "ok"
+            assert r2["status"] == "deleted"
+            assert r2["receipts"] == [
+                {
+                    "root_task_id": "root_del_retry",
+                    "cancelled_task_count": 1,
+                    "stop_signals_sent": 1,
+                    "unconfirmed_worker_count": 1,
+                    "state": "confirmed",
+                }
+            ]
+            done = obj_repo.get_objective("obj_del_retry", owner_agent_id=scope)
+            assert done is not None and done.status == ObjectiveStatus.DELETED
+
+            # Attempt 3: cached ok reply served directly from CommandOnce.
+            assert await ops.handle(f_del) == r2
+
+        asyncio.run(_run())
+
+
+def test_objective_work_session_set_schedule_and_start_session_serialize_with_pause(
+    tmp_path: Path,
+) -> None:
+    """C20: set_schedule and start_session acquire objective_lifecycle_lock and never clobber a concurrent pause."""
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        work_repo = env["work_repo"]
+        plan_repo = env["plan_repo"]
+        scope_repo = env["scope_repo"]
+        schedule_store: ScheduleStore = env["schedule_store"]
+        scope = _durable_scope()
+
+        _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_c20",
+            owner_id="usr_alice",
+            objective_id="obj_c20",
+        )
+        obj = _seed_objective(
+            obj_repo,
+            objective_id="obj_c20",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveStatus.ACTIVE,
+            schedule_links=[ObjectiveScheduleLink(schedule_id="sched_c20", managed_by_objective=True)],
+        )
+        _seed_policy(work_repo, objective_id="obj_c20", owner_canonical_user_id="usr_alice", schedule_id="sched_c20")
+
+        lead_manager = _TeamObjectiveManager(
+            team_id=TEAM,
+            lead_agent_type=LEAD_TYPE,
+            objective_repository=obj_repo,
+            durable_owner_scope_repository=scope_repo,
+            plan_repository=plan_repo,
+            objective_work_repository=work_repo,
+            logger=ops._logger,
+        )
+        import dataclasses
+
+        fake_task_info = SimpleNamespace(meta=SimpleNamespace(objective_id=None, objective_work_session_id=None))
+        work_coord = lead_manager.objective_work_coordinator
+        work_coord.operations = dataclasses.replace(
+            work_coord.operations,
+            get_task_info=lambda tid: fake_task_info if tid == "task_ws_1" else None,
+        )
+
+        # Hold the lifecycle lock while team_services pauses, and fire set_schedule + start_session concurrently.
+        pause_entered = threading.Event()
+        release_pause = threading.Event()
+        orig_set_enabled = schedule_store.set_enabled
+
+        def _slow_set_enabled(*args: Any, **kwargs: Any) -> bool:
+            pause_entered.set()
+            release_pause.wait(timeout=5.0)
+            return orig_set_enabled(*args, **kwargs)
+
+        schedule_store.set_enabled = _slow_set_enabled  # type: ignore[method-assign]
+        set_sched_done = threading.Event()
+        start_sess_err: list[Exception] = []
+
+        def _run_set_schedule() -> None:
+            work_coord.set_schedule("obj_c20", schedule_id="sched_c20", next_run_at="2026-12-04T00:00:00+00:00")
+            set_sched_done.set()
+
+        def _run_start_session() -> None:
+            try:
+                work_coord.start_session("obj_c20", task_id="task_ws_1", owner_canonical_user_id="usr_alice")
+            except Exception as exc:  # noqa: BLE001
+                start_sess_err.append(exc)
+
+        async def _run() -> dict[str, Any]:
+            f_pause = env["verify_cmd"](
+                "objectives.pause",
+                {
+                    "request_id": "req_pause_c20",
+                    "objective_id": "obj_c20",
+                    "seen_version": contract_sha256(obj.model_dump(mode="json")),
+                },
+                person_ref=env["alice_ref"],
+            )
+            pause_task = asyncio.create_task(ops.handle(f_pause))
+            assert await asyncio.to_thread(pause_entered.wait, 5.0)
+            t1 = threading.Thread(target=_run_set_schedule)
+            t2 = threading.Thread(target=_run_start_session)
+            t1.start()
+            t2.start()
+            await asyncio.sleep(0.15)
+            # Both must wait for the lifecycle lock held by objectives.pause!
+            assert not set_sched_done.is_set()
+            assert start_sess_err == []
+            release_pause.set()
+            res = await pause_task
+            await asyncio.to_thread(t1.join, 5.0)
+            await asyncio.to_thread(t2.join, 5.0)
+            return res
+
+        try:
+            r_pause = asyncio.run(_run())
+        finally:
+            schedule_store.set_enabled = orig_set_enabled  # type: ignore[method-assign]
+
+        assert r_pause["outcome"] == "ok" and r_pause["status"] == "paused"
+        # set_schedule ran AFTER pause and preserved status=DISABLED + disabled_by_objective_control=True!
+        pol = work_repo.get_policy("obj_c20", owner_agent_id=scope)
+        assert pol is not None
+        assert pol.status == ObjectiveWorkPolicyStatus.DISABLED
+        assert pol.disabled_by_objective_control is True
+        assert pol.next_run_at == "2026-12-04T00:00:00+00:00"
+        # start_session ran AFTER pause and refused to start a session!
+        assert len(start_sess_err) == 1 and isinstance(start_sess_err[0], ValueError)
+        assert work_repo.get_session_by_task("task_ws_1", owner_agent_id=scope) is None
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_postgres_objective_lifecycle_lock_commits_and_never_stays_idle_in_transaction(tmp_path: Path) -> None:
+    """C21: PostgresObjectiveRepository.objective_lifecycle_lock commits after acquire/unlock so no connection stays idle in transaction."""
+
+    from storage.postgres_connection import connect_postgres
+
+    with backend_storage("postgres", tmp_path) as storage:
+        obj_repo = create_objective_repository(storage_settings=storage)
+        assert storage.postgres_dsn is not None
+        with obj_repo.objective_lifecycle_lock(TEAM, "obj_c21_tx"):
+            with connect_postgres(storage.postgres_dsn) as observer:
+                rows = observer.execute(
+                    "SELECT state, query FROM pg_stat_activity "
+                    "WHERE pid <> pg_backend_pid() AND state = 'idle in transaction' "
+                    "AND query LIKE '%pg_try_advisory_lock%'"
+                ).fetchall()
+                assert rows == []

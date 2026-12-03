@@ -3058,6 +3058,40 @@ def stop_external_processes(
 MESSAGE_SERVICES_START_ERRORS = (OSError, RuntimeError, ValueError)
 
 
+def build_team_services_env(
+    config: GatewayInstanceConfig,
+    inherited_env: Mapping[str, str],
+    *,
+    renamed: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment for ``PROCESS_TEAM_SERVICES``: filtered secrets plus OpenShell sandbox config (C05)."""
+
+    env = environment_for(PROCESS_TEAM_SERVICES, inherited_env, renamed=renamed)
+    env["SECURITY_LAYER_MODE"] = config.security_layer.mode
+    if config.security_layer.mode == "openshell":
+        _ensure_instance_scoped_openshell_env(config, env)
+        sandbox_prefix = resolve_openshell_sandbox_name(config, inherited_env)
+        if sandbox_prefix:
+            env.setdefault(openshell_sandboxes.ENV_SANDBOX_NAME, sandbox_prefix)
+        gateway_name = resolve_openshell_gateway_name(config, inherited_env)
+        if gateway_name:
+            env.setdefault("OPENSHELL_GATEWAY", gateway_name)
+        gateway_endpoint = resolve_openshell_gateway_endpoint(config, inherited_env)
+        if gateway_endpoint:
+            env.setdefault("OPENSHELL_GATEWAY_ENDPOINT", gateway_endpoint)
+        env.setdefault(
+            openshell_sandboxes.ENV_WORKSPACE_MOUNT,
+            str(
+                inherited_env.get(openshell_sandboxes.ENV_WORKSPACE_MOUNT)
+                or config.security_layer.openshell.workspace_mount
+            ),
+        )
+        openshell_bin = str(inherited_env.get("OPENSHELL_BIN") or "").strip()
+        if openshell_bin:
+            env.setdefault("OPENSHELL_BIN", openshell_bin)
+    return env
+
+
 def start_message_services_before_services(
     services: MessageServices,
     *,
@@ -3463,7 +3497,7 @@ def main() -> int:
         build_installation_authority_command(config_path, repo_root=REPO_ROOT),
         environment_for(PROCESS_INSTALLATION_AUTHORITY, inherited_env, renamed=renamed_secrets),
         build_team_services_command(config_path, repo_root=REPO_ROOT),
-        environment_for(PROCESS_TEAM_SERVICES, inherited_env, renamed=renamed_secrets),
+        build_team_services_env(config, inherited_env, renamed=renamed_secrets),
         cwd=REPO_ROOT,
         after_authority_ready=after_authority_hook,
     )

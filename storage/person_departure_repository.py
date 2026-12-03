@@ -35,13 +35,17 @@ this database. Identifiers come only from the constants below.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import re
 import sqlite3
+import time
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from id_generation import new_id
 from storage.knowledge_repository import (
@@ -72,6 +76,39 @@ logger = logging.getLogger(__name__)
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
 _BYTES_KEY = "$bytes"
+_DEPARTURE_LOCK_POLL_SECONDS = 0.02
+_DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS = 15.0
+_DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS = 60.0
+
+
+class PersonDepartureLockTimeout(TimeoutError):
+    """Raised when a cross-process per-person departure lease cannot be acquired in time."""
+
+
+@dataclass(frozen=True)
+class PersonDepartureLease:
+    """One active cross-process per-person departure lease held in the shared database."""
+
+    lock_key: str
+    owner_token: str
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class DepartureSweepRecord:
+    """Latest departure sweep summary recorded by ``team_services`` for read-only consumers (C05)."""
+
+    team_id: str
+    last_swept_at: datetime
+    people_count: int
+    purged_count: int
+    problems: tuple[str, ...] = ()
+    skipped_reason: str | None = None
+
+
+def _departure_lock_key(team_id: str, person_id: str) -> str:
+    team = str(team_id or "").strip() or "default"
+    return f"{team}::{person_id}"
 
 
 @dataclass(frozen=True)
@@ -152,6 +189,20 @@ class PersonDepartureRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_person_held_rows_person ON person_held_rows(team_id, person_id, position)"
             )
+            conn.execute("""CREATE TABLE IF NOT EXISTS person_departure_locks (
+                lock_key TEXT PRIMARY KEY,
+                owner_token TEXT NOT NULL,
+                acquired_at DOUBLE PRECISION NOT NULL,
+                expires_at DOUBLE PRECISION NOT NULL
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS person_departure_sweeps (
+                team_id TEXT PRIMARY KEY,
+                last_swept_at TEXT NOT NULL,
+                people_count INTEGER NOT NULL,
+                purged_count INTEGER NOT NULL,
+                problems_json TEXT NOT NULL,
+                skipped_reason TEXT
+            )""")
             conn.commit()
 
     def _connect(self) -> Any:
@@ -487,6 +538,170 @@ class PersonDepartureRepository:
             ).fetchall()
         return [str(path) for row in rows if (path := json.loads(row[0]).get("storage_path"))]
 
+    def list_objective_ids_for_person(self, person_id: str) -> list[str]:
+        """Sorted Objective IDs currently owned by ``person_id`` (for locking before removal deletion)."""
+
+        with self._connect() as conn:
+            return list(self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id))
+
+    # -- per-person lease & sweep status (C05) ------------------------------------------
+
+    def acquire_person_departure_lease(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS,
+    ) -> PersonDepartureLease:
+        """Acquire a cross-process DB lease for ``(team_id, person_id)`` so commands and sweeps never race."""
+
+        lock_key = _departure_lock_key(team_id, person_id)
+        owner_token = uuid4().hex
+        p = self.dialect.bind
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        ttl = max(1.0, float(lease_seconds))
+
+        while True:
+            now_epoch = time.time()
+            expires_at = now_epoch + ttl
+            with self._connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    f"DELETE FROM person_departure_locks WHERE lock_key={p} AND expires_at <= {p}",
+                    (lock_key, now_epoch),
+                )
+                cursor = conn.execute(
+                    "INSERT INTO person_departure_locks (lock_key, owner_token, acquired_at, expires_at) "
+                    f"VALUES ({p}, {p}, {p}, {p}) ON CONFLICT (lock_key) DO NOTHING",
+                    (lock_key, owner_token, now_epoch, expires_at),
+                )
+                acquired = bool(cursor.rowcount)
+                conn.commit()
+            if acquired:
+                return PersonDepartureLease(
+                    lock_key=lock_key,
+                    owner_token=owner_token,
+                    expires_at=expires_at,
+                )
+            if time.monotonic() >= deadline:
+                raise PersonDepartureLockTimeout(
+                    f"Timed out waiting for person departure lease on {person_id}."
+                )
+            time.sleep(_DEPARTURE_LOCK_POLL_SECONDS)
+
+    def release_person_departure_lease(self, lease: PersonDepartureLease) -> None:
+        """Release a previously acquired per-person departure lease."""
+
+        p = self.dialect.bind
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    f"DELETE FROM person_departure_locks WHERE lock_key={p} AND owner_token={p}",
+                    (lease.lock_key, lease.owner_token),
+                )
+                conn.commit()
+        except Exception:
+            logger.warning(
+                "Could not release person departure lease; lease will expire. "
+                "event=person_departure_lease_release_failed lock_key=%s",
+                lease.lock_key,
+                exc_info=True,
+            )
+
+    @contextlib.contextmanager
+    def person_departure_lock(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS,
+    ) -> Iterator[PersonDepartureLease]:
+        """Acquire and release the cross-process DB lease for ``(team_id, person_id)``."""
+
+        lease = self.acquire_person_departure_lease(
+            team_id,
+            person_id,
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+        )
+        try:
+            yield lease
+        finally:
+            self.release_person_departure_lease(lease)
+
+    def record_sweep(
+        self,
+        team_id: str,
+        *,
+        at: datetime,
+        people_count: int,
+        purged_count: int,
+        problems: Sequence[str] = (),
+        skipped_reason: str | None = None,
+    ) -> DepartureSweepRecord:
+        """Store the latest team departure sweep summary (single-owner ``team_services`` sweep, C05)."""
+
+        p = self.dialect.bind
+        cleaned_problems = tuple(str(item) for item in problems if str(item))
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "INSERT INTO person_departure_sweeps "
+                "(team_id, last_swept_at, people_count, purged_count, problems_json, skipped_reason) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}) "
+                "ON CONFLICT (team_id) DO UPDATE SET "
+                "last_swept_at = EXCLUDED.last_swept_at, "
+                "people_count = EXCLUDED.people_count, "
+                "purged_count = EXCLUDED.purged_count, "
+                "problems_json = EXCLUDED.problems_json, "
+                "skipped_reason = EXCLUDED.skipped_reason",
+                (
+                    team_id,
+                    _utc(at),
+                    int(people_count),
+                    int(purged_count),
+                    json.dumps(list(cleaned_problems)),
+                    skipped_reason,
+                ),
+            )
+            conn.commit()
+        return DepartureSweepRecord(
+            team_id=team_id,
+            last_swept_at=at.astimezone(timezone.utc),
+            people_count=int(people_count),
+            purged_count=int(purged_count),
+            problems=cleaned_problems,
+            skipped_reason=skipped_reason,
+        )
+
+    def latest_sweep(self, team_id: str) -> DepartureSweepRecord | None:
+        """Read the latest recorded departure sweep summary for ``team_id`` (read-only)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT team_id, last_swept_at, people_count, purged_count, problems_json, skipped_reason "
+                f"FROM person_departure_sweeps WHERE team_id={p}",
+                (team_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            raw_problems = json.loads(row["problems_json"] or "[]")
+        except (TypeError, ValueError):
+            raw_problems = []
+        return DepartureSweepRecord(
+            team_id=str(row["team_id"]),
+            last_swept_at=_parse(row["last_swept_at"]) or datetime.now(timezone.utc),
+            people_count=int(row["people_count"] or 0),
+            purged_count=int(row["purged_count"] or 0),
+            problems=tuple(str(item) for item in raw_problems if str(item)),
+            skipped_reason=str(row["skipped_reason"]) if row["skipped_reason"] else None,
+        )
+
 
 def _payload_person(payload: Any) -> str | None:
     try:
@@ -497,4 +712,10 @@ def _payload_person(payload: Any) -> str | None:
     return str(person) if person else None
 
 
-__all__ = ["PersonDepartureRepository", "PersonHold"]
+__all__ = [
+    "DepartureSweepRecord",
+    "PersonDepartureLease",
+    "PersonDepartureLockTimeout",
+    "PersonDepartureRepository",
+    "PersonHold",
+]

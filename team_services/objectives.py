@@ -92,7 +92,7 @@ from custom_messages.records.objectives import (
 )
 from custom_messages.records.plans import PlanRecord
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import COMMAND_BINDING, VerifiedFrame, body_model
+from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import (
     INLINE_TEXT_MAX_CHARS,
@@ -108,7 +108,7 @@ from custom_agents.schedule_management import (
     build_schedule_mutation_permit,
 )
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
-from storage.objective_repository import ObjectiveRepository
+from storage.objective_repository import ObjectiveRepository, ObjectiveView
 from storage.objective_work_repository import ObjectiveWorkRepository
 from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
 from storage.plan_repository import PlanRepository
@@ -116,7 +116,6 @@ from storage.team_custody_repository import TeamCustodyRepository
 from team_services.outcomes import CommandOnce
 from team_services.people import (
     CommandPerson,
-    PersonCheck,
     ROOT_TASK_BINDING,
     command_person,
 )
@@ -254,6 +253,39 @@ def _parse_incomplete_items(raw_items: Sequence[str]) -> list[dict[str, str]]:
     return parsed
 
 
+def _objective_linked_task_ids(objective: ObjectiveRecord) -> tuple[str, ...]:
+    """Task IDs linked on the Objective record, including promoted tasks with objective_id=None in custody (C17)."""
+
+    ids: list[str] = []
+    seen: set[str] = set()
+    candidates: list[Optional[str]] = [
+        *list(objective.related_task_ids or ()),
+        *list(objective.recovery_task_ids or ()),
+        objective.promoted_from_task_id,
+    ]
+    for candidate in candidates:
+        cleaned = str(candidate or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ids.append(cleaned)
+    return tuple(ids)
+
+
+_RUNNING_DEPARTURE_OBJECTIVE_STATES = frozenset(
+    {ObjectiveStatus.PROPOSED, ObjectiveStatus.ACTIVE, ObjectiveStatus.BLOCKED}
+)
+
+
+@dataclass(frozen=True)
+class _ListCaller:
+    """Resolved caller for ``objectives.list``: gateway command vs ``lead_host`` root task (C18)."""
+
+    from_lead_host: bool
+    person: Optional[CommandPerson]
+    reason: str
+    person_id: Optional[str] = None
+
+
 @dataclass
 class _TeamPersonLinkSwitch:
     """Turns an Objective's managed schedules and heartbeats on/off for ``person``."""
@@ -262,6 +294,8 @@ class _TeamPersonLinkSwitch:
     schedule_store: Optional[ScheduleStore]
     heartbeat_store: Optional[HeartbeatStore]
     logger: logging.Logger
+    authority_mode: ScheduleMutationAuthorityMode = ScheduleMutationAuthorityMode.AUTHENTICATED_GATEWAY_USER
+    actor_principal_id: Optional[str] = None
 
     def switch_schedule(
         self, objective_id: str, link: ObjectiveScheduleLink, enabled: bool
@@ -279,8 +313,8 @@ class _TeamPersonLinkSwitch:
         permit = build_schedule_mutation_permit(
             schedule=schedule,
             operation=operation,
-            authority_mode=ScheduleMutationAuthorityMode.AUTHENTICATED_GATEWAY_USER,
-            actor_principal_id=self.person.person_id,
+            authority_mode=self.authority_mode,
+            actor_principal_id=self.actor_principal_id or self.person.person_id,
             owner_canonical_user_id=self.person.person_id,
             team_id=self.person.team_id,
             candidate=candidate,
@@ -633,8 +667,8 @@ class ObjectiveOperations:
 
     # -- Caller resolution ------------------------------------------------------------
 
-    def _list_person(self, verified: VerifiedFrame) -> PersonCheck:
-        """Resolve caller for ``objectives.list`` (gateway ``command`` or ``lead_host`` ``root_task``)."""
+    def _list_person(self, verified: VerifiedFrame) -> _ListCaller:
+        """Resolve caller for ``objectives.list`` (gateway ``command`` or ``lead_host`` ``root_task``; C18)."""
 
         authority = verified.authority
         certificate = verified.certificate
@@ -645,17 +679,37 @@ class ObjectiveOperations:
             and authority.token.bound_to.type == ROOT_TASK_BINDING
         ):
             person_ref = authority.token.person
-            if not isinstance(person_ref, str) or not person_ref.strip():
-                return PersonCheck(None, "Root-task Objectives listing requires an authenticated person.", None)
-            now = self._people.person_by_ref(person_ref)
+            if person_ref is None or not str(person_ref).strip():
+                # System root tasks on lead_host carry person=None and see team Objectives only.
+                return _ListCaller(from_lead_host=True, person=None, reason="", person_id=None)
+            now = self._people.person_by_ref(str(person_ref))
             if now is None:
-                return PersonCheck(None, "The root task names a person this team does not know.", None)
+                return _ListCaller(
+                    from_lead_host=True,
+                    person=None,
+                    reason="The root task names a person this team does not know.",
+                    person_id=None,
+                )
             if not now.active or not now.roles:
-                return PersonCheck(None, f"The person is {now.describe()} in this team.", now.person_id)
-            return PersonCheck(CommandPerson(now.person_id, self._people.team_id, now.roles), "", now.person_id)
-        if authority is not None and authority.token.bound_to.type == COMMAND_BINDING:
-            return command_person(verified, self._people, self._logger)
-        return command_person(verified, self._people, self._logger)
+                return _ListCaller(
+                    from_lead_host=True,
+                    person=None,
+                    reason=f"The person is {now.describe()} in this team.",
+                    person_id=now.person_id,
+                )
+            return _ListCaller(
+                from_lead_host=True,
+                person=CommandPerson(now.person_id, self._people.team_id, now.roles),
+                reason="",
+                person_id=now.person_id,
+            )
+        check = command_person(verified, self._people, self._logger)
+        return _ListCaller(
+            from_lead_host=False,
+            person=check.person,
+            reason=check.reason,
+            person_id=check.person_id,
+        )
 
     def _command_once(
         self,
@@ -687,9 +741,9 @@ class ObjectiveOperations:
     # -- objectives.list --------------------------------------------------------------
 
     async def _handle_list(self, verified: VerifiedFrame) -> dict[str, Any]:
-        check = await asyncio.to_thread(self._list_person, verified)
-        if check.person is None:
-            return _message_reply("runtime_error", check.reason)
+        caller = await asyncio.to_thread(self._list_person, verified)
+        if caller.reason or (not caller.from_lead_host and caller.person is None):
+            return _message_reply("runtime_error", caller.reason or "Authenticated person required.")
 
         body = verified.raw["body"]
         request_id = str(body["request_id"])
@@ -697,14 +751,20 @@ class ObjectiveOperations:
         limit = max(1, min(int(body.get("limit", 100)), 100))
         statuses = {str(s) for s in body.get("statuses") or () if str(s)}
         horizons = {str(h) for h in body.get("horizons") or () if str(h)}
-        include_closed = bool(body.get("include_closed", False)) or bool(
+        # C18: Contract defaults include_closed to True for gateway callers and False for lead_host callers.
+        raw_include_closed = body.get("include_closed")
+        default_include_closed = not caller.from_lead_host
+        explicit_include_closed = (
+            default_include_closed if raw_include_closed is None else bool(raw_include_closed)
+        )
+        include_closed = explicit_include_closed or bool(
             statuses and (statuses & _TERMINAL_STATUS_VALUES)
         )
 
         try:
             page_records, total = await asyncio.to_thread(
                 self._load_list_page,
-                check.person,
+                caller,
                 offset=offset,
                 limit=limit,
                 statuses=statuses,
@@ -712,7 +772,7 @@ class ObjectiveOperations:
                 include_closed=include_closed,
             )
             reply = await self._build_list_reply(
-                check.person,
+                caller.person,
                 page_records,
                 total=total,
                 offset=offset,
@@ -722,7 +782,7 @@ class ObjectiveOperations:
             self._logger.exception(
                 "Objectives list failed. event=team_objectives_list_failed team=%s person=%s request_id=%s",
                 self._team_id,
-                check.person.person_id,
+                caller.person.person_id if caller.person is not None else None,
                 request_id,
             )
             return _message_reply("runtime_error", "Objectives could not be loaded.")
@@ -732,7 +792,7 @@ class ObjectiveOperations:
 
     def _load_list_page(
         self,
-        person: CommandPerson,
+        caller: _ListCaller,
         *,
         offset: int,
         limit: int,
@@ -740,6 +800,34 @@ class ObjectiveOperations:
         horizons: set[str],
         include_closed: bool,
     ) -> tuple[list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]], int]:
+        if caller.from_lead_host:
+            view = ObjectiveView(
+                person_id=caller.person.person_id if caller.person is not None else None
+            )
+            listed = self._manager.objective_coordinator.list_objectives(
+                view=view,
+                limit=100,
+                statuses=sorted(statuses) if statuses else None,
+                horizons=sorted(horizons) if horizons else None,
+                include_closed=include_closed,
+            )
+            total = len(listed)
+            page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
+            for entry in listed[offset : offset + limit]:
+                record = self._manager.get_objective(entry.objective_id)
+                if record is None:
+                    continue
+                plan = (
+                    self._manager.get_plan(record.current_plan_id)
+                    if record.current_plan_id
+                    else None
+                )
+                policy_status = self._read_work_policy_status(record)
+                page.append((record, plan, policy_status))
+            return page, total
+
+        assert caller.person is not None
+        person = caller.person
         discovered = self._manager.list_user_owned_objectives(
             owner_canonical_user_id=person.person_id,
             team_id=self._team_id,
@@ -764,7 +852,7 @@ class ObjectiveOperations:
             filtered.append(item)
 
         total = len(filtered)
-        page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
+        page = []
         for candidate in filtered[offset : offset + limit]:
             adopted = self._manager.get_user_owned_objective(
                 candidate.objective_id,
@@ -803,7 +891,7 @@ class ObjectiveOperations:
 
     async def _build_list_reply(
         self,
-        person: CommandPerson,
+        person: Optional[CommandPerson],
         page_records: Sequence[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]],
         *,
         total: int,
@@ -813,7 +901,7 @@ class ObjectiveOperations:
         shown: list[dict[str, Any]] = []
         base_size = encoded_size({"outcome": "ok", "objectives": [], "total": total, "next_offset": total})
         current_size = base_size
-        person_ref = self._people.person_ref(person.person_id)
+        person_ref = self._people.person_ref(person.person_id) if person is not None else None
 
         for objective, plan, policy_status in page_records:
             wire_item, full_payload, inline_overflowed = self._encode_objective_item(
@@ -1176,6 +1264,7 @@ class ObjectiveOperations:
                 person=check.person,
                 command_id=request_id,
                 reason=reason or default_summary,
+                linked_task_ids=_objective_linked_task_ids(outcome.objective),
             )
 
         incomplete = _parse_incomplete_items(outcome.incomplete)
@@ -1246,7 +1335,12 @@ class ObjectiveOperations:
                     reply=_message_reply("not_allowed", decision.reason or "You cannot change this Objective.")
                 )
             current_version = _whole_record_digest(objective)
-            if seen_version != current_version:
+            same_delete_retry = (
+                action == "delete"
+                and objective.status == ObjectiveStatus.DELETING
+                and objective.deletion_operation_id == request_id
+            )
+            if seen_version != current_version and not same_delete_retry:
                 return _PreparedControl(
                     reply=_message_reply(
                         "changed_since_read",
@@ -1373,6 +1467,110 @@ class ObjectiveOperations:
             return once.outcome.answer_from(stored)
         except OutcomeKeyTaken as taken:
             return _message_reply("runtime_error", str(taken))
+
+    # -- Person departure support (A5) ------------------------------------------------
+
+    async def stop_person_objectives(
+        self,
+        person_id: str,
+        *,
+        reason: str,
+        command_id: str,
+        actor_principal_id: str = "team_services",
+    ) -> tuple[int, list[str]]:
+        """Pause/stop all running personal Objectives owned by ``person_id`` under ``objective_lifecycle_lock``."""
+
+        objectives = await asyncio.to_thread(
+            self._manager.list_user_owned_objectives,
+            owner_canonical_user_id=person_id,
+            team_id=self._team_id,
+            limit=1000,
+            include_closed=False,
+        )
+        owner = CommandPerson(person_id, self._team_id, ())
+        stopped_count = 0
+        problems: list[str] = []
+
+        for candidate in objectives:
+            if candidate.status not in _RUNNING_DEPARTURE_OBJECTIVE_STATES:
+                continue
+            obj_command_id = f"{command_id}:{candidate.objective_id}"[:200]
+            try:
+                outcome = await asyncio.to_thread(
+                    self._pause_for_departure_locked,
+                    candidate.objective_id,
+                    owner=owner,
+                    reason=reason,
+                    actor_principal_id=actor_principal_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - reported; remaining objectives still stop
+                self._logger.exception(
+                    "Could not stop a departed person's Objective. "
+                    "event=person_departure_objective_stop_failed team=%s person_id=%s objective_id=%s",
+                    self._team_id,
+                    person_id,
+                    candidate.objective_id,
+                )
+                problems.append(f"Objective {candidate.objective_id} could not be stopped ({exc}).")
+                continue
+
+            if outcome is None:
+                continue
+
+            receipts = await self._stopper.stop_by_objective(
+                outcome.objective.objective_id,
+                person=owner,
+                command_id=obj_command_id,
+                reason=reason,
+                linked_task_ids=_objective_linked_task_ids(outcome.objective),
+            )
+            incomplete = list(outcome.incomplete)
+            for receipt in receipts:
+                if receipt["state"] != "confirmed":
+                    incomplete.append(f"{OBJECTIVE_PART_TASK}:{receipt['root_task_id']}")
+            if incomplete:
+                problems.append(
+                    f"Objective {candidate.objective_id} could not be fully stopped ({', '.join(incomplete)})."
+                )
+            else:
+                stopped_count += 1
+
+        return stopped_count, problems
+
+    def _pause_for_departure_locked(
+        self,
+        objective_id: str,
+        *,
+        owner: CommandPerson,
+        reason: str,
+        actor_principal_id: str,
+    ) -> Optional[ObjectiveLifecycleOutcome]:
+        with self._objective_repository.objective_lifecycle_lock(self._team_id, objective_id):
+            objective = self._manager.get_user_owned_objective(
+                objective_id,
+                owner_canonical_user_id=owner.person_id,
+                team_id=self._team_id,
+                adopt_live_custody=True,
+            )
+            if objective is None or objective.status not in _RUNNING_DEPARTURE_OBJECTIVE_STATES:
+                return None
+            return apply_objective_lifecycle(
+                self._manager,
+                objective.objective_id,
+                ObjectiveStatusChange(
+                    status=ObjectiveStatus.PAUSED,
+                    summary=reason,
+                    policy_person_id=owner.person_id,
+                ),
+                _TeamPersonLinkSwitch(
+                    person=owner,
+                    schedule_store=self._schedule_store,
+                    heartbeat_store=self._heartbeat_store,
+                    logger=self._logger,
+                    authority_mode=ScheduleMutationAuthorityMode.TRUSTED_RUNTIME,
+                    actor_principal_id=actor_principal_id,
+                ),
+            )
 
 
 __all__ = [

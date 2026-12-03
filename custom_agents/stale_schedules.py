@@ -319,16 +319,17 @@ def _tell_administrators(agent: Any, report: StaleScheduleReport) -> None:
 
 
 async def check_schedules(agent: Any) -> str:
-    """Before each maintenance run: end departed people's work, then check the rest; a sentence of counts.
+    """Before each maintenance run: read team_services' latest departure sweep status, then check schedules.
 
-    The departure step deletes disabled and removed people's schedules and
-    moves the team's schedules they owned (module docstring).
+    ``team_services`` owns mutating departed-person sweeps and expired-hold
+    purges (Step 8 C05), so maintenance reads its recorded sweep summary
+    read-only instead of mutating departed people concurrently with ``team_services``.
     """
 
     from custom_agents.history_cleanup import resume_history_cleanups
-    from custom_agents.person_departure_runtime import settle_departed_people_safely
+    from custom_agents.person_departure_runtime import read_latest_departure_sweep_summary
 
-    departures = await settle_departed_people_safely(agent, when="maintenance")
+    departures = await read_latest_departure_sweep_summary(agent, when="maintenance")
     # History clean-ups a stopped run left part way (custom_agents.history_cleanup).
     await resume_history_cleanups(agent)
     report = await asyncio.to_thread(check_stale_schedules, agent)

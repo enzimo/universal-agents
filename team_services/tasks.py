@@ -400,13 +400,29 @@ class TeamTaskStopper:
         *,
         objective_id: str,
         person: CommandPerson,
+        linked_task_ids: Sequence[str] = (),
     ) -> dict[str, list[TeamTaskCustodyRecord]]:
         person_ref = self._people.person_ref(person.person_id)
         if not person_ref:
             return {}
-        matched = self._custody_repository.list_open_by_objective(
-            self._team_id, objective_id, person_ref=person_ref
+        matched_by_id: dict[str, TeamTaskCustodyRecord] = {
+            row.task_id: row
+            for row in self._custody_repository.list_open_by_objective(
+                self._team_id, objective_id, person_ref=person_ref
+            )
+        }
+        cleaned_linked = sorted(
+            {str(task_id).strip() for task_id in linked_task_ids if str(task_id or "").strip()}
         )
+        if cleaned_linked:
+            # C17: Tasks promoted into an Objective keep objective_id=None on their
+            # custody row; include open person-owned rows linked on ObjectiveRecord.
+            for row in self._custody_repository.get_many(self._team_id, cleaned_linked).values():
+                if row.is_open and _person_owns_row(
+                    person, row, self._people, action=PRIVATE_UPDATE
+                ):
+                    matched_by_id.setdefault(row.task_id, row)
+        matched = list(matched_by_id.values())
         if not matched:
             return {}
         root_ids = sorted({row.root_task_id for row in matched})
@@ -623,19 +639,37 @@ class TeamTaskStopper:
         person: CommandPerson,
         command_id: str,
         reason: str,
+        linked_task_ids: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
+        """Stop all open task trees for an Objective (including promoted tasks) and merge prior retry barriers (C16, C17, C19)."""
+
+        prior_by_root = await asyncio.to_thread(
+            self._barriers_by_root, command_id=command_id, person_id=person.person_id
+        )
         trees = await asyncio.to_thread(
             self._discover_objective_open_trees,
             objective_id=objective_id,
             person=person,
+            linked_task_ids=linked_task_ids,
         )
-        if not trees:
-            return []
-        return await self._stop_trees(
-            trees,
-            canonical_user_id=person.person_id,
-            command_id=command_id,
-            reason=reason,
+        live = (
+            await self._stop_trees(
+                trees,
+                canonical_user_id=person.person_id,
+                command_id=command_id,
+                reason=reason,
+            )
+            if trees
+            else []
+        )
+        if not prior_by_root:
+            return live
+        acted_by_root = {root_id: {row.task_id for row in rows} for root_id, rows in trees.items()}
+        return await asyncio.to_thread(
+            self._merge_prior_barriers,
+            live,
+            prior_by_root=prior_by_root,
+            acted_by_root=acted_by_root,
         )
 
     async def stop_for_person(

@@ -894,8 +894,13 @@ class PostgresObjectiveRepository(_RelationalObjectiveRepository):
                         (advisory_key,),
                     ).fetchone()
                     if row and bool(row[0]):
+                        # C21: Commit immediately so the lock-holder connection never stays
+                        # idle-in-transaction during the yielded critical section; session-level
+                        # advisory locks persist across transaction boundaries until unlock/close.
+                        conn.commit()
                         acquired = True
                         break
+                    conn.rollback()
                     if time.monotonic() >= deadline:
                         raise ObjectiveLifecycleLockTimeout(
                             f"Timed out waiting for PostgreSQL Objective lifecycle lock on {objective_id}."
@@ -907,6 +912,7 @@ class PostgresObjectiveRepository(_RelationalObjectiveRepository):
                     if acquired:
                         with contextlib.suppress(Exception):
                             conn.execute("SELECT pg_advisory_unlock(%s)", (advisory_key,))
+                            conn.commit()
 
 
 def create_objective_repository(

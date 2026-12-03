@@ -98,6 +98,8 @@ def _notices(world, *, person_id: str, roles: tuple[str, ...] = ()):
 
 
 def test_departed_owners_are_handled_first_and_unused_schedules_reported_once(world) -> None:
+    from custom_agents.person_departure_runtime import settle_departed_people
+
     _people(world, **{ANN: PersonStanding.REMOVED, BEN: PersonStanding.DISABLED, CAROL: PersonStanding.ACTIVE})
     world.store.add(_schedule("sched_ann", ANN))
     world.store.add(_schedule("sched_ann_system", ANN, system=True))
@@ -108,6 +110,9 @@ def test_departed_owners_are_handled_first_and_unused_schedules_reported_once(wo
     gone.payload_meta.to_named_agent_type = "GoneAgent"
     world.store.add(gone)
 
+    # C05: team_services owns mutating departure sweeps and records the summary;
+    # lead maintenance check_schedules reads that summary read-only before checking stale schedules.
+    asyncio.run(settle_departed_people(world.agent, now=NOW))
     sentence = asyncio.run(check_schedules(world.agent))
 
     # Ann was removed and Ben disabled: their own schedules are deleted, and
@@ -160,9 +165,12 @@ def test_nothing_is_deleted_or_reported_before_the_gateway_records_the_people(wo
 
 
 def test_the_maintenance_run_is_told_the_counts(world) -> None:
+    from custom_agents.person_departure_runtime import settle_departed_people
+
     _people(world, **{ANN: PersonStanding.REMOVED})
     world.store.add(_schedule("sched_ann", ANN))
 
+    asyncio.run(settle_departed_people(world.agent, now=NOW))
     sentence = asyncio.run(check_schedules_for_maintenance(world.agent, "maintenance_schedule"))
 
     assert world.store.get_scheduled_message("sched_ann") is None

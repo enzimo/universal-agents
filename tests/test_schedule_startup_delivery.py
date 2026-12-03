@@ -222,7 +222,7 @@ async def test_startup_finishes_manager_data_cleanups_after_recovery_before_read
     monkeypatch.setattr(orphaned_subtasks, "register_parent_end_stops", Mock())
     monkeypatch.setattr(delegated_work_runtime, "register_delegated_task_endings", Mock())
     monkeypatch.setattr(delegated_work_runtime, "report_held_delegated_tasks", AsyncMock())
-    monkeypatch.setattr(person_departure_runtime, "settle_departed_people_safely", settle)
+    monkeypatch.setattr(person_departure_runtime, "read_latest_departure_sweep_summary", settle)
     monkeypatch.setattr(history_cleanup, "resume_history_cleanups", resume)
     monkeypatch.setattr(agent_instantiation_service, "update_runtime_launch", mark_ready)
     with pytest.raises(SubscriptionProbeComplete):
