@@ -21,6 +21,15 @@ refused before files are considered, it keeps no files and logs no per-file
 workers (``parent_task_id is not None``) stays unsigned and is accepted as
 text.
 
+When saved guidance is reconstructed from task history
+(``_saved_proactive_guidance``), only entries written by this task's own
+runtime count (``custom_messages.contracts.task_v1.written_by_this_task``):
+subtask entries bubbled into a parent's history keep their ``details``
+unchanged, so accepted, applied, and wait-boundary events on bubbled copies are
+skipped alike. That prevents a worker's returned history from injecting
+unsigned guidance, claiming a deduplication key, echoing forwarded guidance
+back to the lead, or clearing unread parent guidance.
+
 Files sent with accepted guidance (``TaskSteering.attachments``) are recorded
 before the message is acknowledged (``_accept_sent_files``, which records them
 with ``custom_agents.sent_files_runtime``). Top-level guidance reuses the
@@ -79,7 +88,7 @@ from custom_agents.timed_waits import (
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import TaskSteering
+from custom_messages.contracts.task_v1 import TaskSteering, written_by_this_task
 from custom_messages.enums import (
     ProgressState,
     RequesterType,
@@ -818,13 +827,20 @@ def _saved_proactive_guidance(
     task_info: Any,
     batch_exists: Callable[[str], bool] = lambda _batch_id: False,
 ) -> tuple[dict[str, TaskSteering], set[str]]:
-    """Keep guidance until the turn that read it records a durable decision or durable wait."""
+    """Keep this task's own guidance until the turn that read it records a durable decision or wait.
+
+    Subtask history copies bubbled into the parent keep their ``details``
+    unchanged and are skipped via ``written_by_this_task`` for accepted,
+    applied, and wait-boundary events alike.
+    """
 
     pending: dict[str, TaskSteering] = {}
     seen: set[str] = set()
     read_by_turn: set[str] = set()
     for entry in getattr(getattr(task_info, "task", None), "execution_history", []) or []:
-        details = entry.details or {}
+        details = getattr(entry, "details", None) or {}
+        if not written_by_this_task(entry, details):
+            continue
         event = details.get("event")
         if (
             (event == "turn_action_batch_prepared" and batch_exists(details.get("batch_id", "")))

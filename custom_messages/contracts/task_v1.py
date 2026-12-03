@@ -22,9 +22,11 @@ from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import Field
 from typing import Any
+from typing import Collection
 from typing import Dict
 from typing import List
 from typing import Literal
+from typing import Mapping
 from typing import Optional
 from typing import Tuple
 from typing import Union
@@ -46,9 +48,48 @@ class TaskAnswer(BaseModel):
 
 # History entry ``details`` key set by ``TaskManager._bubble_subtask_entries``
 # on copies of a child task's entries bubbled into its parent's history.
-# Readers that count a task's own events (turn notes, kept files, wait budgets)
-# skip entries carrying this key.
+# Readers that count a task's own events (turn notes, kept files, wait budgets,
+# proactive guidance) skip entries carrying this key or marked SUBTASK_EVENT.
 BUBBLED_ENTRY_ID_KEY = "bubbled_entry_id"
+
+
+def written_by_this_task(
+    entry: Any,
+    details: Optional[Mapping[str, Any]] = None,
+    events: Optional[Union[str, Collection[str]]] = None,
+) -> bool:
+    """Whether ``entry`` was written by this task's own runtime rather than bubbled from a subtask.
+
+    ``TaskManager._bubble_subtask_entries`` keeps the child entry's ``details``
+    unchanged and marks the copy with ``TaskHistoryType.SUBTASK_EVENT`` and
+    ``BUBBLED_ENTRY_ID_KEY``. Readers that reconstruct a task's own state
+    (kept files, proactive guidance, turn notes, wait budgets) reject those
+    copies so a worker cannot forge parent-task events or echo forwarded
+    guidance back into its lead.
+
+    When ``events`` is given (one event name or a collection of event names),
+    ``details["event"]`` must also match.
+    """
+
+    entry_type = (
+        entry.get("entry_type") if isinstance(entry, Mapping) else getattr(entry, "entry_type", None)
+    )
+    if entry_type == TaskHistoryType.SUBTASK_EVENT:
+        return False
+    raw_details = (
+        (entry.get("details") if isinstance(entry, Mapping) else getattr(entry, "details", None))
+        if details is None
+        else details
+    )
+    entry_details = raw_details if isinstance(raw_details, Mapping) else {}
+    if BUBBLED_ENTRY_ID_KEY in entry_details:
+        return False
+    if events is None:
+        return True
+    event = entry_details.get("event")
+    if isinstance(events, str):
+        return event == events
+    return event in events
 
 
 class TaskHistoryEntry(BaseModel):

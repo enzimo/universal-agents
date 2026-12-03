@@ -157,8 +157,8 @@ from access_control.ownership import (
 )
 from custom_agents.task_context_runtime import verified_message_context
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
-from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, written_by_this_task
+from custom_messages.enums import MessageMetaType, TaskHistoryImportance
 from runtime_settings.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
@@ -700,7 +700,7 @@ def _own_files(task: Any) -> tuple[UserTaskAttachment, ...]:
     collected = [item for item in list(task.attachments or []) if isinstance(item, UserTaskAttachment)]
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if _written_by_this_task(entry, details):
+        if written_by_this_task(entry, details, TASK_FILES_EVENT):
             collected.extend(_recorded_files(task.task_id, details.get(TASK_FILES_KEY)))
     return _unique(collected)
 
@@ -726,7 +726,7 @@ def kept_message_files(task: Any, message_id: str) -> tuple[UserTaskAttachment, 
     unique: dict[str, UserTaskAttachment] = {}
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if _written_by_this_task(entry, details) and details.get("message_id") == message_id:
+        if written_by_this_task(entry, details, TASK_FILES_EVENT) and details.get("message_id") == message_id:
             for attachment in _recorded_files(task.task_id, details.get(TASK_FILES_KEY)):
                 unique.setdefault(attachment.attachment_id, attachment)
     return tuple(unique.values())
@@ -744,25 +744,13 @@ def answer_files(task: Any) -> tuple[UserTaskAttachment, ...]:
     unique: dict[str, UserTaskAttachment] = {}
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if _written_by_this_task(entry, details) and details.get("message_type") == QUESTION_ANSWER_MESSAGE_TYPE:
+        if (
+            written_by_this_task(entry, details, TASK_FILES_EVENT)
+            and details.get("message_type") == QUESTION_ANSWER_MESSAGE_TYPE
+        ):
             for attachment in _recorded_files(task.task_id, details.get(TASK_FILES_KEY)):
                 unique.setdefault(attachment.attachment_id, attachment)
     return tuple(unique.values())
-
-
-def _written_by_this_task(entry: Any, details: dict[str, Any], event: str = TASK_FILES_EVENT) -> bool:
-    """An ``event`` entry this task's runtime wrote (``task_files_details``, ``admit_request_files``).
-
-    A lead's copies of its workers' entries keep their details but are
-    subtask events marked with the copied entry's id; they never count, so a
-    worker cannot add files, or a count of files not kept, to its lead's task.
-    """
-
-    return (
-        details.get("event") == event
-        and getattr(entry, "entry_type", None) != TaskHistoryType.SUBTASK_EVENT
-        and BUBBLED_ENTRY_ID_KEY not in details
-    )
 
 
 def _request_files_not_kept(task: Any) -> int:
@@ -775,7 +763,7 @@ def _request_files_not_kept(task: Any) -> int:
     total = 0
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if not _written_by_this_task(entry, details, REQUEST_FILES_NOT_KEPT_EVENT):
+        if not written_by_this_task(entry, details, REQUEST_FILES_NOT_KEPT_EVENT):
             continue
         count = details.get(REQUEST_FILES_NOT_KEPT_KEY)
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
