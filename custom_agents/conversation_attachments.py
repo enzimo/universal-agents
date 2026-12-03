@@ -144,7 +144,6 @@ from typing import Any, BinaryIO, Optional
 from pydantic import ValidationError
 
 from access_control import safe_open
-from access_control.identity import IdentityRejected
 from access_control.ownership import (
     CONTEXT_NAMES_NO_TASK,
     OwnershipDecision,
@@ -155,8 +154,7 @@ from access_control.ownership import (
     sent_files_access,
     steering_context_id,
 )
-from custom_agents.task_context_runtime import context_verifier
-from custom_messages.contracts.access_v2 import TaskContextV1
+from custom_agents.task_context_runtime import verified_message_context
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
@@ -1086,7 +1084,7 @@ def _vouched_request_files(
     """The request's files when the gateway vouches it sent them for this request; none (logged) otherwise."""
 
     decision = sent_files_access(
-        sender=_verified_sender(meta, team_id),
+        sender=verified_message_context(meta, team_id=team_id, event="sent_files_context_rejected").context,
         task_id=task.task_id,
         conversation_id=conversation_id,
         person_id=person_id,
@@ -1134,7 +1132,7 @@ def answer_files_check(task_info: Any, answer: TaskQuery, meta: Any, *, team_id:
 def _sent_to_task_check(task_info: Any, meta: Any, team_id: str, message_context_id: str) -> OwnershipDecision:
     task = task_info.task
     return sent_files_access(
-        sender=_verified_sender(meta, team_id),
+        sender=verified_message_context(meta, team_id=team_id, event="sent_files_context_rejected").context,
         task_id=task.task_id,
         conversation_id=_text(getattr(task_info.meta, "conversation_id", None)),
         person_id=getattr(task_info, "owner_person_id", None),
@@ -1196,19 +1194,6 @@ def without_incoming_files_entries(task: Task) -> Task:
         len(history) - len(kept),
     )
     return task.model_copy(update={"execution_history": kept})
-
-
-def _verified_sender(meta: Any, team_id: str) -> Optional[TaskContextV1]:
-    """The message's own signed context, verified with this process's keys; None when missing or invalid."""
-
-    signed = getattr(getattr(meta, "gateway_context", None), "task_context", None)
-    if signed is None:
-        return None
-    try:
-        return context_verifier().verify(signed, team_id=team_id or None)
-    except (IdentityRejected, ValueError) as exc:
-        logger.info("A message's signed context was not accepted. event=sent_files_context_rejected error=%s", exc)
-        return None
 
 
 def _text(value: Any) -> Optional[str]:
