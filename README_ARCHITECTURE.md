@@ -140,7 +140,13 @@ sides of every action: **the agent side and the person the task works for.**
 
 - **Verified identity:** Who a task works for comes strictly from a
   gateway-signed task context or a manager-signed schedule permit—never from
-  unsigned message fields or model text.
+  unsigned message fields or model text. Proactive guidance sent to a person's
+  top-level task—with or without attachments—requires a gateway-signed context
+  bound to that task, conversation, and message (`task_guidance_access`),
+  `get_proposal_status` reports only proposals belonging to the task's verified
+  person (or system work's own), and unmapped turn faults return a fixed plain
+  message naming only the fault type and task id while keeping full tracebacks
+  in logs.
 - **Access follows the work:** Every callable operation has an explicit access
   level in the tool catalog. Grants apply per tool and per person's work (or to
   a `SubjectKind.SCHEDULE` for a recurring worker job—workers never keep lasting

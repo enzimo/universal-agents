@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from strands.types.exceptions import MaxTokensReachedException
+from strands.types.exceptions import EventLoopException, MaxTokensReachedException
 
 from custom_agents.provider_error_runtime import (
     PROVIDER_TIMEOUT_USER_MESSAGE,
@@ -77,6 +77,38 @@ def test_unmapped_exception_returns_plain_message_without_secret_details() -> No
         assert secret_url not in rendered
         assert "sk-secret-999" not in rendered
         assert secret_sql not in rendered
+
+
+def test_event_loop_wrapper_reports_inner_error_type_without_leaking_text() -> None:
+    secret_path = "/var/lib/ua/private/runtime.db"
+    secret_sql = "SELECT token FROM credentials WHERE id = 1"
+    inner = sqlite3.OperationalError(f"failed opening {secret_path}: {secret_sql}")
+    wrapped = EventLoopException(inner)
+
+    rendered = task_runtime_error_message(wrapped, task_id="task-wrap-1")
+
+    assert rendered == INTERNAL_FAULT_MESSAGE_WITH_TASK.format(
+        error_type="OperationalError",
+        task_id="task-wrap-1",
+    )
+    assert "EventLoopException" not in rendered
+    assert secret_path not in rendered
+    assert secret_sql not in rendered
+
+    # Unrelated __context__ on non-EventLoopException errors is never unwrapped.
+    try:
+        try:
+            raise KeyError("earlier unrelated error")
+        except KeyError:
+            raise RuntimeError("outer failure text")
+    except RuntimeError as contextual:
+        contextual_rendered = task_runtime_error_message(contextual, task_id="task-ctx-1")
+    assert contextual_rendered == INTERNAL_FAULT_MESSAGE_WITH_TASK.format(
+        error_type="RuntimeError",
+        task_id="task-ctx-1",
+    )
+    assert "KeyError" not in contextual_rendered
+    assert "outer failure text" not in contextual_rendered
 
 
 @pytest.mark.asyncio

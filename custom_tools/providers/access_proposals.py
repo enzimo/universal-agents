@@ -1041,7 +1041,7 @@ def get_proposal_status(proposal_id: str) -> str:
                 owner_id=request.person_id,
                 proposal_id=clean_id,
             ).allowed:
-                break
+                continue
             return _json(_result(request, requests.service.store, requests.service.catalog))
     return _json({"status": "unknown", "reason": f"There is no proposal {proposal_id}."})
 

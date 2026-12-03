@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
-from strands.types.exceptions import MaxTokensReachedException
+from strands.types.exceptions import EventLoopException, MaxTokensReachedException
 
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents.custody_loss import custody_moved
@@ -92,6 +92,20 @@ def _model_key_error(error: BaseException) -> ModelKeyError | None:
     return next((item for item in iter_exception_chain(error) if isinstance(item, ModelKeyError)), None)
 
 
+def _reported_error_type(error: BaseException) -> str:
+    """The fault type named in a plain failure message, unwrapping SDK loop wrappers."""
+
+    current: BaseException = error
+    seen: set[int] = set()
+    while isinstance(current, EventLoopException) and id(current) not in seen:
+        seen.add(id(current))
+        wrapped = getattr(current, "original_exception", None)
+        if not isinstance(wrapped, BaseException):
+            break
+        current = wrapped
+    return type(current).__name__
+
+
 def task_runtime_error_message(error: Exception, *, task_id: str | None = None) -> str:
     """The error text the requester sees for a failed turn."""
 
@@ -106,13 +120,14 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
         return UNEXPECTED_STRANDS_INTERRUPT_MESSAGE
     if isinstance(error, MaxTokensReachedException):
         return f"Runtime error: {MODEL_OUTPUT_LIMIT_MESSAGE}"
+    error_type = _reported_error_type(error)
     clean_task_id = str(task_id or "").strip()
     if clean_task_id:
         return INTERNAL_FAULT_MESSAGE_WITH_TASK.format(
-            error_type=type(error).__name__,
+            error_type=error_type,
             task_id=clean_task_id,
         )
-    return INTERNAL_FAULT_MESSAGE.format(error_type=type(error).__name__)
+    return INTERNAL_FAULT_MESSAGE.format(error_type=error_type)
 
 
 def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
