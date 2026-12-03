@@ -687,7 +687,30 @@ class _RelationalRuntimeStateRepository:
                 consume=consume_deferred_message, logger=self._logger,
             )
         if team_id:
-            entering = custody.executed_task_ids(parts.records) - previous_task_ids
+            saved_executed = custody.executed_task_ids(parts.records)
+            entering = saved_executed - previous_task_ids
+            # C39: Refuse saving any confirmed task (awaiting_custody=False) entering this row
+            # whose authoritative team_services custody row already names a different active holder
+            # (e.g. a former holder trying to re-save a task after partial incremental takeover).
+            # Unconfirmed tasks (awaiting_custody=True) may still be racing a claim and are settled
+            # by custody.confirmed / custody.moved.
+            entering_confirmed = {
+                tid
+                for tid in entering
+                if not json.loads(parts.records[("tasks", tid)]).get("awaiting_custody", False)
+            }
+            moved_elsewhere = self._tasks_claimed_by_other_holder(
+                conn,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_ids=entering_confirmed,
+            )
+            if moved_elsewhere:
+                raise RuntimeCustodyLost(
+                    owner_agent_id,
+                    CustodyStore.TASK_RUNTIME,
+                    lost_task_ids=moved_elsewhere,
+                )
             for task_id in sorted(entering):
                 finished_by = custody.finished_by_team(conn, self._dialect, team_id=team_id, task_id=task_id)
                 if finished_by is not None:
@@ -866,6 +889,28 @@ class _RelationalRuntimeStateRepository:
                 if row is None:
                     raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
                 if task.task_id not in parse_storage_header(row[0])["task_order"]:
+                    row_team_id = row[1]
+                    is_delegated_subtask = (
+                        conn.execute(
+                            f"SELECT 1 FROM active_task_runtime_records "
+                            f"WHERE owner_agent_id = {bind} AND section = 'subtask_to_parent_map' AND record_id = {bind}",
+                            (owner_agent_id, task.task_id),
+                        ).fetchone()
+                        is not None
+                    )
+                    if row_team_id and not task.awaiting_custody and not is_delegated_subtask:
+                        moved = self._tasks_claimed_by_other_holder(
+                            conn,
+                            team_id=str(row_team_id),
+                            owner_agent_id=owner_agent_id,
+                            task_ids=(task.task_id,),
+                        )
+                        if moved:
+                            raise RuntimeCustodyLost(
+                                owner_agent_id,
+                                CustodyStore.TASK_RUNTIME,
+                                lost_task_ids=moved,
+                            )
                     raise RuntimeRecoveryConflict("Task history requires existing durable task custody")
                 if deferred_message_id is not None:
                     check_deferred_message(
@@ -981,7 +1026,8 @@ class _RelationalRuntimeStateRepository:
     @staticmethod
     def _table_exists_on_conn(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
         if dialect == POSTGRES:
-            return conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()[0] is not None
+            row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
+            return row is not None and row[0] is not None
         return (
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -994,14 +1040,33 @@ class _RelationalRuntimeStateRepository:
         self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")
 
     def _team_custody_table_exists(self, conn: Any) -> bool:
-        if self._dialect == POSTGRES:
-            return conn.execute("SELECT to_regclass(%s)", ("team_services_task_custody",)).fetchone()[0] is not None
-        return (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_services_task_custody'"
-            ).fetchone()
-            is not None
-        )
+        return self._table_exists_on_conn(conn, self._dialect, "team_services_task_custody")
+
+    def _tasks_claimed_by_other_holder(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_ids: Sequence[str] | set[str] | frozenset[str],
+    ) -> tuple[str, ...]:
+        """Return any ``task_ids`` whose ``team_services_task_custody`` row names another active holder (C39)."""
+
+        ids = sorted({str(tid) for tid in task_ids if tid})
+        if not ids or not self._team_custody_table_exists(conn):
+            return ()
+        p = self._dialect.bind
+        placeholders = ",".join(p for _ in ids)
+        rows = conn.execute(
+            f"""SELECT task_id FROM team_services_task_custody
+                WHERE team_id = {p}
+                  AND state = {p}
+                  AND holder_agent_id IS NOT NULL
+                  AND holder_agent_id != {p}
+                  AND task_id IN ({placeholders})""",
+            (team_id, STATE_CLAIMED, owner_agent_id, *ids),
+        ).fetchall()
+        return tuple(sorted(str(row[0]) for row in rows))
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
         """Who holds each of these tasks in ``team_services_task_custody`` (A4)."""

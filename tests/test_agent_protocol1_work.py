@@ -1985,7 +1985,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         user_queue_postfix="user_queue",
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
-        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=3)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=3)),
     )
     dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
     gw_ctx = GatewayContext(
@@ -2328,7 +2328,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
         _logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
-        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=2)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=2)),
         team_comms=SimpleNamespace(send_message=legacy_send),
     )
 

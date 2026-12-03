@@ -119,6 +119,7 @@ class PendingCustodyTakeover:
     from_holder_agent_id: str
     seen_custody_token: int
     source_owner_agent_id: Optional[str] = None
+    queued_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -287,6 +288,9 @@ class Protocol1CustodyCoordinator:
         on_confirmed: Optional[Callable[[str], Any]] = None,
         on_dropped: Optional[Callable[[str, str], Any]] = None,
         on_confirmed_released: Optional[Callable[[str, str], Any]] = None,
+        is_draining: Optional[Callable[[], bool]] = None,
+        on_takeover_settled: Optional[Callable[[PendingCustodyTakeover, str], Any]] = None,
+        on_adopted_task_gone: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
         ack_wait_seconds: float = DEFAULT_CUSTODY_ACK_WAIT_SECONDS,
         takeover_stuck_warning_after_seconds: float = DEFAULT_TAKEOVER_STUCK_WARNING_AFTER_SECONDS,
         max_buffered_events: int = DEFAULT_MAX_BUFFERED_CUSTODY_EVENTS,
@@ -301,6 +305,9 @@ class Protocol1CustodyCoordinator:
         self._on_confirmed = on_confirmed
         self._on_dropped = on_dropped
         self._on_confirmed_released = on_confirmed_released
+        self._is_draining = is_draining
+        self._on_takeover_settled = on_takeover_settled
+        self._on_adopted_task_gone = on_adopted_task_gone
         self._ack_wait_seconds = max(0.01, float(ack_wait_seconds))
         self._takeover_stuck_warning_after_seconds = max(0.0, float(takeover_stuck_warning_after_seconds))
         self._max_buffered_events = max(16, int(max_buffered_events))
@@ -315,6 +322,7 @@ class Protocol1CustodyCoordinator:
         self._awaiting_meta: dict[str, _AwaitingTaskMeta] = {}
         self._awaiting_timers: dict[str, asyncio.Task[None]] = {}
         self._pending_takeovers: dict[str, PendingCustodyTakeover] = {}
+        self._pending_takeover_messages: dict[str, list[tuple[str, Callable[[], Any]]]] = {}
         self._takeover_tasks: dict[str, asyncio.Task[None]] = {}
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._task_lock_refs: dict[str, int] = {}
@@ -487,15 +495,148 @@ class Protocol1CustodyCoordinator:
         from_holder_agent_id: str,
         seen_custody_token: int,
         source_owner_agent_id: Optional[str] = None,
+        queued_at: Optional[datetime] = None,
     ) -> None:
         """Record a gone-holder task that must transfer custody via ``custody.decide`` (A4, C30)."""
 
+        now = queued_at or self._clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        existing = self._pending_takeovers.get(task_id)
         self._pending_takeovers[task_id] = PendingCustodyTakeover(
             task_id=task_id,
             from_holder_agent_id=from_holder_agent_id,
             seen_custody_token=max(1, int(seen_custody_token)),
             source_owner_agent_id=source_owner_agent_id,
+            queued_at=(existing.queued_at if existing is not None and existing.queued_at is not None else now),
         )
+
+    def pending_takeovers(self) -> tuple[PendingCustodyTakeover, ...]:
+        """Snapshot of currently pending gone-holder takeovers (C37)."""
+
+        return tuple(self._pending_takeovers.values())
+
+    def pending_takeover_source_owners(self) -> frozenset[str]:
+        """Source owner ids that still have at least one pending pre-adoption takeover (C35)."""
+
+        return frozenset(
+            tk.source_owner_agent_id
+            for tk in self._pending_takeovers.values()
+            if tk.source_owner_agent_id
+        )
+
+    def has_pending_takeovers(self) -> bool:
+        """True while any gone-holder custody takeover is pending or in flight (C37)."""
+
+        if self._draining_now():
+            return False
+        if self._pending_takeovers:
+            return True
+        return any(not task.done() for task in self._takeover_tasks.values())
+
+    def has_pending_pre_adoption_takeover(self, task_id: str) -> bool:
+        """True while ``task_id`` is waiting on ``custody.decide`` before being adopted into memory (C35)."""
+
+        tk = self._pending_takeovers.get(task_id)
+        return tk is not None and tk.source_owner_agent_id is not None
+
+    def pending_takeover_from_holder(self, task_id: str) -> Optional[str]:
+        """Former holder id for a pending pre-adoption takeover, if any (C35)."""
+
+        tk = self._pending_takeovers.get(task_id)
+        if tk is None or tk.source_owner_agent_id is None:
+            return None
+        return tk.from_holder_agent_id
+
+    def buffer_pre_adoption_message(
+        self,
+        task_id: str,
+        *,
+        kind: str,
+        replay: Callable[[], Any],
+    ) -> bool:
+        """Buffer an incoming result, answer, or steer for a task pending pre-adoption takeover (C35)."""
+
+        if not self.has_pending_pre_adoption_takeover(task_id):
+            return False
+        bucket = self._pending_takeover_messages.setdefault(task_id, [])
+        if len(bucket) >= 64:
+            bucket.pop(0)
+        bucket.append((kind, replay))
+        self._logger.info(
+            "Deferred incoming %s targeting task pending pre-adoption takeover; will replay after adoption. "
+            "event=protocol1_takeover_message_deferred agent_id=%s task_id=%s kind=%s buffered=%d",
+            kind,
+            self._agent_id,
+            task_id,
+            kind,
+            len(bucket),
+        )
+        return True
+
+    def consume_pre_adoption_messages(self, task_id: str) -> list[tuple[str, Callable[[], Any]]]:
+        """Pop all buffered pre-adoption messages for ``task_id`` in FIFO order (C35)."""
+
+        return self._pending_takeover_messages.pop(task_id, [])
+
+    def _discard_pre_adoption_messages(self, task_id: str, *, reason: str) -> int:
+        dropped = self._pending_takeover_messages.pop(task_id, [])
+        if dropped:
+            self._logger.info(
+                "Discarded %d deferred message(s) because pending takeover ended without adoption. "
+                "event=protocol1_takeover_messages_discarded agent_id=%s task_id=%s reason=%s count=%d",
+                len(dropped),
+                self._agent_id,
+                task_id,
+                reason,
+                len(dropped),
+            )
+        return len(dropped)
+
+    def _draining_now(self) -> bool:
+        return bool(self._is_draining is not None and self._is_draining())
+
+    def cancel_pending_takeovers(self, *, reason: str = "contract_drain") -> int:
+        """Cancel all pending takeover loops and drop queued pre-adoption takeovers (C37)."""
+
+        cancelled_ids = sorted(set(self._pending_takeovers) | set(self._takeover_tasks))
+        self._pending_takeovers.clear()
+        for tid in cancelled_ids:
+            self._discard_pre_adoption_messages(tid, reason=reason)
+        tasks = list(self._takeover_tasks.values())
+        self._takeover_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if cancelled_ids:
+            self._logger.info(
+                "Cancelled %d pending gone-holder takeover(s) because agent is draining. "
+                "event=protocol1_takeover_cancelled_for_drain agent_id=%s reason=%s task_ids=%s",
+                len(cancelled_ids),
+                self._agent_id,
+                reason,
+                cancelled_ids,
+            )
+        return len(cancelled_ids)
+
+    async def _notify_takeover_settled(self, takeover: PendingCustodyTakeover, outcome: str) -> None:
+        if takeover.source_owner_agent_id is None or self._on_takeover_settled is None:
+            return
+        try:
+            await self._invoke_callback(self._on_takeover_settled, takeover, outcome)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - settlement follow-up must not crash takeover loop
+            self._logger.warning(
+                "Post-takeover owner settlement follow-up failed. "
+                "event=protocol1_takeover_settlement_followup_failed agent_id=%s task_id=%s "
+                "source_owner=%s outcome=%s error=%s",
+                self._agent_id,
+                takeover.task_id,
+                takeover.source_owner_agent_id,
+                outcome,
+                exc,
+            )
 
     async def _invoke_callback(self, callback: Optional[Callable[..., Any]], *args: Any) -> Any:
         if callback is None:
@@ -1252,6 +1393,17 @@ class Protocol1CustodyCoordinator:
 
         task_id = takeover.task_id
         if takeover.source_owner_agent_id is not None:
+            if self._draining_now():
+                self._pending_takeovers.pop(task_id, None)
+                self._discard_pre_adoption_messages(task_id, reason="contract_drain")
+                self._logger.warning(
+                    "Refused pre-adoption takeover completion because agent began contract drain. "
+                    "event=protocol1_takeover_cancelled_for_drain agent_id=%s task_id=%s source_owner=%s",
+                    self._agent_id,
+                    task_id,
+                    takeover.source_owner_agent_id,
+                )
+                return "dropped", None, takeover
             if adopt_on_approved is None:
                 delay = self._transient_backoff(transient_retry_attempt)
                 self._logger.warning(
@@ -1280,9 +1432,45 @@ class Protocol1CustodyCoordinator:
                     exc,
                 )
                 return "retry_transient", delay, takeover
-            self._pending_takeovers.pop(task_id, None)
-            if adopt_status == "gone":
+            if adopt_status == "draining":
+                self._pending_takeovers.pop(task_id, None)
+                self._discard_pre_adoption_messages(task_id, reason="contract_drain")
                 return "dropped", None, takeover
+            if adopt_status == "gone":
+                self._logger.warning(
+                    "team_services approved custody takeover, but saved task was already gone from the former "
+                    "holder's runtime snapshot; handing back/closing custody so the requester is not stranded (C38). "
+                    "event=protocol1_takeover_saved_task_gone agent_id=%s task_id=%s from_holder=%s "
+                    "source_owner=%s custody_token=%d",
+                    self._agent_id,
+                    task_id,
+                    takeover.from_holder_agent_id,
+                    takeover.source_owner_agent_id,
+                    new_custody_token,
+                )
+                if self._on_adopted_task_gone is not None:
+                    try:
+                        await self._invoke_callback(self._on_adopted_task_gone, takeover, new_custody_token)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        delay = self._transient_backoff(transient_retry_attempt)
+                        self._logger.warning(
+                            "Failed to hand back custody for gone saved task after takeover approval; retrying. "
+                            "event=protocol1_takeover_gone_handback_retry agent_id=%s task_id=%s "
+                            "from_holder=%s delay_seconds=%.2f error=%s",
+                            self._agent_id,
+                            task_id,
+                            takeover.from_holder_agent_id,
+                            delay,
+                            exc,
+                        )
+                        return "retry_transient", delay, takeover
+                self._pending_takeovers.pop(task_id, None)
+                self._discard_pre_adoption_messages(task_id, reason="saved_task_gone")
+                await self._notify_takeover_settled(takeover, "gone")
+                return "dropped", None, takeover
+            self._pending_takeovers.pop(task_id, None)
             self._logger.info(
                 "team_services approved gone-holder custody takeover and task was incrementally adopted. "
                 "event=protocol1_takeover_approved agent_id=%s task_id=%s from_holder=%s "
@@ -1294,6 +1482,7 @@ class Protocol1CustodyCoordinator:
                 new_custody_token,
                 already_ours,
             )
+            await self._notify_takeover_settled(takeover, "adopted")
             return "ok", None, takeover
 
         self._pending_takeovers.pop(task_id, None)
@@ -1318,6 +1507,8 @@ class Protocol1CustodyCoordinator:
     ) -> None:
         if takeover.source_owner_agent_id is not None:
             self._pending_takeovers.pop(takeover.task_id, None)
+            self._discard_pre_adoption_messages(takeover.task_id, reason=reason)
+            await self._notify_takeover_settled(takeover, "dropped")
             return
         await self._drop_adopted_task(takeover.task_id, reason=reason)
 
@@ -1349,7 +1540,19 @@ class Protocol1CustodyCoordinator:
         task_id = takeover.task_id
         if self._closed:
             self._pending_takeovers.pop(task_id, None)
+            self._discard_pre_adoption_messages(task_id, reason="closed")
             return "already_confirmed", None, takeover
+        if self._draining_now() and takeover.source_owner_agent_id is not None:
+            self._pending_takeovers.pop(task_id, None)
+            self._discard_pre_adoption_messages(task_id, reason="contract_drain")
+            self._logger.info(
+                "Skipped pending pre-adoption takeover because agent is draining for another contract. "
+                "event=protocol1_takeover_cancelled_for_drain agent_id=%s task_id=%s source_owner=%s",
+                self._agent_id,
+                task_id,
+                takeover.source_owner_agent_id,
+            )
+            return "dropped", None, takeover
 
         if takeover.source_owner_agent_id is None:
             if not await self._is_still_awaiting_custody(task_id):
@@ -1358,9 +1561,24 @@ class Protocol1CustodyCoordinator:
         else:
             existing_info = await run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
             if existing_info is not None:
-                if not getattr(existing_info, "awaiting_custody", False):
+                if (
+                    not getattr(existing_info, "awaiting_custody", False)
+                    and not getattr(existing_info, "needs_takeover_transition", False)
+                ):
                     self._pending_takeovers.pop(task_id, None)
+                    await self._notify_takeover_settled(takeover, "already_confirmed")
                     return "already_confirmed", None, takeover
+                if getattr(existing_info, "needs_takeover_transition", False):
+                    # C38 Probe L: DB adoption committed on an earlier attempt, but post-commit
+                    # transitions raised before completing; finish adoption idempotently!
+                    tok = int(getattr(existing_info, "custody_token", None) or takeover.seen_custody_token)
+                    return await self._complete_approved_takeover(
+                        takeover,
+                        new_custody_token=max(1, tok),
+                        already_ours=True,
+                        adopt_on_approved=adopt_on_approved,
+                        transient_retry_attempt=transient_retry_attempt,
+                    )
                 takeover = replace(takeover, source_owner_agent_id=None)
             elif lookup_custody_row is not None:
                 pre_settled = await self._check_custody_row_settled(
@@ -1866,8 +2084,11 @@ class Protocol1CustodyCoordinator:
                 if send_recovered_claim is not None:
                     await send_recovered_claim(task_id, reply_target, reply_id, parent_task_id)
 
-        # C30: Start pre-adoption custody.decide takeover loops for tasks still untouched in a gone owner's snapshot.
-        if send_custody_decide is not None:
+        # C30 / C37: Start pre-adoption custody.decide takeover loops for tasks still untouched in a gone owner's
+        # snapshot, unless this agent is draining for another contract (in which case cancel them).
+        if self._draining_now():
+            self.cancel_pending_takeovers(reason="contract_drain")
+        elif send_custody_decide is not None:
             for task_id, takeover in list(self._pending_takeovers.items()):
                 if task_id in handled_task_ids or takeover.source_owner_agent_id is None:
                     continue
@@ -1884,6 +2105,7 @@ class Protocol1CustodyCoordinator:
         """Cancel all active confirmation-wait and takeover tasks cleanly on shutdown."""
 
         self._closed = True
+        self._pending_takeover_messages.clear()
         timers = list(self._awaiting_timers.values())
         self._awaiting_timers.clear()
         takeover_tasks = list(self._takeover_tasks.values())

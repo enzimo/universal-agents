@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from custom_agents.runtime_snapshot_codec import (
     ALREADY_FINISHED,
     FINISHED_BY_ANOTHER_AGENT,
     HELD_BY_ANOTHER_AGENT,
+    NOT_IN_ADOPTION_BATCH,
     LeftOutDelegation,
     SnapshotSource,
     capture_runtime_snapshot,
@@ -18,17 +20,20 @@ from custom_agents.runtime_snapshot_codec import (
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 
 from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
-from custom_agents.task_runtime_state import ExecutionRuntimeState
-from custom_agents.task_runtime_state import RuntimeOwnerIdentity
-from custom_agents.task_runtime_state import ObjectiveRuntimeState
-from custom_agents.task_runtime_state import PlanRuntimeState
-from custom_agents.task_runtime_state import TaskRuntimeState
+from custom_agents.task_runtime_state import (
+    ExecutionRuntimeState,
+    ObjectiveRuntimeState,
+    PlanRuntimeState,
+    RuntimeOwnerIdentity,
+    TaskRuntimeState,
+    WorkflowRuntimeState,
+    forget_task_records,
+)
 import logging
 from custom_agents.deferred_message_runtime import DeferredHandoff, pending_deferred_handoff
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost, RuntimeRecoveryConflict
 from storage.runtime_state_repository import RuntimeStateRepository
-from custom_agents.task_runtime_state import WorkflowRuntimeState
 
 import json
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
@@ -93,7 +98,61 @@ class RuntimeSnapshotCoordinator:
         self._custody_lost_listener = listener
 
     def _release_lost_custody(self, lost: RuntimeCustodyLost) -> None:
-        """Forget all work in memory: its saved row now belongs to another agent."""
+        """Forget lost work in memory: either specific moved tasks (C39) or the whole row."""
+        if lost.lost_task_ids:
+            drop_tree: set[str] = set(lost.lost_task_ids)
+            changed = True
+            while changed:
+                changed = False
+                for child, parent in list(self.task_state.subtask_to_parent_map.items()):
+                    if parent in drop_tree and child not in drop_tree:
+                        drop_tree.add(child)
+                        changed = True
+            released = tuple(sorted(tid for tid in drop_tree if tid in self.task_state.tasks))
+            for tid in released:
+                forget_task_records(self.state, tid)
+                self.task_state.tasks.pop(tid, None)
+                parent = (
+                    self.task_state.subtask_to_parent_map.pop(tid)
+                    if tid in self.task_state.subtask_to_parent_map
+                    else None
+                )
+                if parent and parent in self.task_state.task_to_subtask_list:
+                    self.task_state.task_to_subtask_list[parent] = [
+                        sub for sub in self.task_state.task_to_subtask_list[parent] if sub.task.task_id != tid
+                    ]
+                self.task_state.task_to_subtask_list.pop(tid, None)
+                self.task_state.waiting_top_level_task_ids.discard(tid)
+                if self.task_state.current_in_progress_task_id == tid:
+                    self.task_state.current_in_progress_task_id = None
+                if tid in self.task_state.task_queue:
+                    self.task_state.task_queue = deque(q for q in self.task_state.task_queue if q != tid)
+            self._saved_task_ids = frozenset(self.task_state.tasks)
+            if not self.task_state.tasks:
+                self._holds_custody = False
+            notify_ids = released or tuple(sorted(lost.lost_task_ids))
+            self._logger.warning(
+                "Another agent holds custody of moved task(s); dropped only those task(s) from memory without "
+                "saving or replying (C39). event=runtime_custody_lost owner_agent_id=%s store=%s "
+                "task_ids=%s remaining_task_ids=%s partial=True",
+                lost.owner_agent_id,
+                lost.store.value,
+                list(notify_ids),
+                sorted(self.task_state.tasks),
+            )
+            if self._custody_lost_listener is None:
+                return
+            try:
+                self._custody_lost_listener(notify_ids)
+            except Exception:
+                self._logger.exception(
+                    "Could not tell the agent about released work. event=custody_listener_failed "
+                    "owner_agent_id=%s store=%s",
+                    lost.owner_agent_id,
+                    lost.store.value,
+                )
+            return
+
         released = tuple(sorted(self._saved_task_ids))
         never_saved = sorted(set(self.task_state.tasks) - self._saved_task_ids)
         self.state.restore(
@@ -470,7 +529,7 @@ class RuntimeSnapshotCoordinator:
             tid: reason for tid, reason in taken_elsewhere.items() if tid in adopt_tree
         }
         for tid in source_task_ids - adopt_tree:
-            excluded[tid] = "not_in_adoption_batch"
+            excluded[tid] = NOT_IN_ADOPTION_BATCH
 
         left_out: list[LeftOutDelegation] = []
         plans_enabled = self.operations.plans_enabled()
@@ -487,10 +546,11 @@ class RuntimeSnapshotCoordinator:
         if not adopted_workflow.task_state.tasks:
             return None
 
-        if protocol1_awaiting_custody:
-            for tid, info in adopted_workflow.task_state.tasks.items():
-                if tid in adopted_workflow.task_state.subtask_to_parent_map:
-                    continue
+        for tid, info in adopted_workflow.task_state.tasks.items():
+            if tid in adopted_workflow.task_state.subtask_to_parent_map:
+                continue
+            info.needs_takeover_transition = True
+            if protocol1_awaiting_custody:
                 if info.state.value in {"completed", "failed", "cancelled", "abandoned"}:
                     continue
                 info.protocol1_custody = True

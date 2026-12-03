@@ -142,6 +142,65 @@ async def test_only_holder_can_complete_subtask(tmp_path, sender):
         agent._resume_parent_task_if_ready.assert_not_awaited()
 
 
+def _seed_team_custody(
+    db_path: str,
+    *,
+    team_id: str,
+    task_id: str,
+    holder_agent_id: str,
+    holder_agent_type: str = "Worker",
+) -> None:
+    """Record active worker custody in ``team_services_task_custody`` (Step 7b A4)."""
+    from datetime import timedelta
+
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    now = datetime.now(timezone.utc)
+    repo = TeamCustodyRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    )
+    if repo.get(team_id, task_id) is None:
+        repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=team_id,
+                task_id=task_id,
+                root_task_id="parent",
+                parent_task_id="parent",
+                request_id=f"req_{task_id}",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="pool",
+                target_id=holder_agent_type,
+                dispatch_message_id=f"msg_{task_id}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead",
+                sender_session_role="lead",
+            )
+        )
+    repo.process_claim(
+        team_id=team_id,
+        task_id=task_id,
+        claimant_agent_id=holder_agent_id,
+        claimant_runtime_id=f"rt_{holder_agent_id}",
+        claimant_agent_type=holder_agent_type,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({holder_agent_type}),
+        claimant_session_role="worker",
+        claimant_session_id=f"sess_{holder_agent_id}",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_finished", [False, True])
 async def test_result_survives_lost_claim_with_real_worker_custody(tmp_path, worker_finished, caplog):
@@ -160,6 +219,7 @@ async def test_result_survives_lost_claim_with_real_worker_custody(tmp_path, wor
     worker = TaskManager(db_path=path)
     worker.set_owner_identity("worker", "Worker", "team", "Worker")
     assert worker.add_task(child.model_copy(deep=True), MessageHeader(from_agent_id="lead"), MessageMeta(), owner_person_id=None)
+    _seed_team_custody(path, team_id="team", task_id="child", holder_agent_id="worker")
     if worker_finished:
         worker.complete_task("child", datetime.now(timezone.utc).isoformat())
         assert worker.get_task_from_db("child") is not None
@@ -192,6 +252,7 @@ async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path,
     worker = TaskManager(db_path=manager._db_path)
     worker.set_owner_identity("current_worker", "Current worker", "team", "Worker")
     assert worker.add_task(child.model_copy(deep=True), MessageHeader(), MessageMeta(), owner_person_id=None)
+    _seed_team_custody(manager._db_path, team_id="team", task_id="child", holder_agent_id="current_worker")
     if worker_finished:
         worker.complete_task("child", datetime.now(timezone.utc).isoformat())
     await handle_delegated_task_claimed(
@@ -271,6 +332,7 @@ async def test_admitted_error_needs_no_claim_to_reach_requester(tmp_path, finish
     header = MessageHeader(from_agent_id="lead", response_routing_key="lead")
     meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True)
     assert manager.add_task(task, header, meta, owner_person_id=None)
+    _seed_team_custody(manager._db_path, team_id="team", task_id="child", holder_agent_id="worker")
     if finished:
         manager.fail_task("child", "The model failed.", datetime.now(timezone.utc).isoformat())
         assert manager.get_task_from_db("child")["status"] == "failed"

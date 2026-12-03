@@ -46,6 +46,7 @@ import contextlib
 import hashlib
 import logging
 import re
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -549,6 +550,7 @@ def verify_task_steer_sender_and_holder(
     task_id: str,
     receiver_agent_id: str,
     task_info: Any = None,
+    pending_takeover_from_holder: Optional[str] = None,
     logger: logging.Logger = _LOGGER,
 ) -> Any:
     """Verify ``task.steer`` sender, authority binding, and that ``receiver_agent_id`` holds ``task_id``."""
@@ -574,7 +576,14 @@ def verify_task_steer_sender_and_holder(
     if row is not None:
         if row.is_terminal:
             raise DeliveryRefused("task_closed", task_id=task_id)
-        if row.holder_agent_id is not None and row.holder_agent_id != receiver_agent_id:
+        if (
+            row.holder_agent_id is not None
+            and row.holder_agent_id != receiver_agent_id
+            and (
+                not pending_takeover_from_holder
+                or row.holder_agent_id != pending_takeover_from_holder
+            )
+        ):
             logger.warning(
                 "Refused task.steer because another agent holds the task in team custody. "
                 "event=holder_task_steer_not_holder team_id=%s task_id=%s receiver=%s holder=%s",
@@ -805,6 +814,96 @@ async def verify_and_keep_protocol1_steer_attachments(
     return verified_attachments
 
 
+# -- higher-layer hook registries (keeps protocol1_control_work acyclic, C36) -------
+
+TaskStopExecutor = Callable[..., Any]
+RecordGuidanceHistoryFn = Callable[..., Any]
+SavedProactiveGuidanceFn = Callable[[Any], tuple[list[Any], set[str]]]
+MidTurnSteeringEnabledFn = Callable[[Any], bool]
+
+_TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
+_RECORD_GUIDANCE_HISTORY_FN: Optional[RecordGuidanceHistoryFn] = None
+_SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
+_MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
+
+
+def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
+    """Register the higher-layer ``stop_task_execution`` handler invoked by ``handle_task_stop``."""
+
+    global _TASK_STOP_EXECUTOR
+    _TASK_STOP_EXECUTOR = handler
+
+
+def register_task_steering_hooks(
+    *,
+    record_guidance_history: Optional[RecordGuidanceHistoryFn],
+    saved_proactive_guidance: Optional[SavedProactiveGuidanceFn],
+    mid_turn_steering_enabled: Optional[MidTurnSteeringEnabledFn],
+) -> None:
+    """Register higher-layer steering hooks invoked by ``apply_protocol1_task_steer``."""
+
+    global _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
+    _RECORD_GUIDANCE_HISTORY_FN = record_guidance_history
+    _SAVED_PROACTIVE_GUIDANCE_FN = saved_proactive_guidance
+    _MID_TURN_STEERING_ENABLED_FN = mid_turn_steering_enabled
+
+
+def _resolve_task_stop_executor() -> TaskStopExecutor:
+    if _TASK_STOP_EXECUTOR is None:
+        mod = sys.modules.get("custom_agents.control_runtime")
+        reg = getattr(mod, "register_protocol1_stop_executor_hook", None)
+        if callable(reg):
+            reg()
+    handler = _TASK_STOP_EXECUTOR
+    if handler is None:
+        raise RuntimeError(
+            "Protocol 1 task.stop executor is not registered yet; deferring stop execution for retry."
+        )
+    return handler
+
+
+def _resolve_task_steering_hooks() -> tuple[
+    RecordGuidanceHistoryFn, SavedProactiveGuidanceFn, MidTurnSteeringEnabledFn
+]:
+    if (
+        _RECORD_GUIDANCE_HISTORY_FN is None
+        or _SAVED_PROACTIVE_GUIDANCE_FN is None
+        or _MID_TURN_STEERING_ENABLED_FN is None
+    ):
+        mod = sys.modules.get("custom_agents.task_steering_runtime")
+        reg = getattr(mod, "register_protocol1_steering_hooks", None)
+        if callable(reg):
+            reg()
+    if (
+        _RECORD_GUIDANCE_HISTORY_FN is None
+        or _SAVED_PROACTIVE_GUIDANCE_FN is None
+        or _MID_TURN_STEERING_ENABLED_FN is None
+    ):
+        raise RuntimeError(
+            "Protocol 1 task.steer hooks are not registered yet; deferring steer application for retry."
+        )
+    return _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
+
+
+def can_send_team_stop(agent: Any) -> bool:
+    """True when ``agent`` has an attached protocol 1 bridge authorized to send ``task.stop`` (lead_host)."""
+
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is None or not callable(getattr(bridge, "send_task_stop", None)):
+        return False
+    if getattr(agent, "is_team_lead", False):
+        return True
+    identity_provider = getattr(bridge, "identity_provider", None)
+    if callable(identity_provider):
+        try:
+            identity = identity_provider()
+            roles = getattr(getattr(identity, "certificate", None), "roles", ()) or ()
+            return "lead_host" in roles or "team_services" in roles
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 async def apply_protocol1_task_steer(
     agent: Any,
     *,
@@ -823,10 +922,9 @@ async def apply_protocol1_task_steer(
     """
 
     from custom_agents.pending_work_runtime import schedule_pending_work
-    from custom_agents.task_steering_runtime import (
-        _record_guidance_history,
-        _saved_proactive_guidance,
-        mid_turn_steering_enabled,
+
+    _record_guidance_history, _saved_proactive_guidance, mid_turn_steering_enabled = (
+        _resolve_task_steering_hooks()
     )
 
     task_id = task_info.task.task_id
@@ -1049,7 +1147,7 @@ class Protocol1ControlCoordinator:
     ) -> str:
         """Handle one verified protocol 1 ``task.stop`` on ``work.control.<agent>`` (C16(1)/C17/C20(2))."""
 
-        from custom_agents.control_runtime import stop_task_execution
+        stop_task_execution = _resolve_task_stop_executor()
 
         async with self._task_lock(decoded.task_id):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
@@ -1228,6 +1326,15 @@ class Protocol1ControlCoordinator:
 
         async with self._task_lock(decoded.task_id):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
+            bridge = getattr(agent, "_protocol1_work_bridge", None)
+            custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
+                agent, "_protocol1_custody_coordinator", None
+            )
+            pending_from_holder = (
+                custody_coord.pending_takeover_from_holder(decoded.task_id)
+                if custody_coord is not None and callable(getattr(custody_coord, "pending_takeover_from_holder", None))
+                else None
+            )
             await asyncio.to_thread(
                 verify_task_steer_sender_and_holder,
                 verified,
@@ -1236,6 +1343,7 @@ class Protocol1ControlCoordinator:
                 task_id=decoded.task_id,
                 receiver_agent_id=self._agent_id,
                 task_info=task_info,
+                pending_takeover_from_holder=pending_from_holder,
                 logger=self._logger,
             )
             if decoded.task_id in self._stopped_tasks or decoded.task_id in self._early_stops:

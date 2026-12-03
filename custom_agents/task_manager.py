@@ -1728,25 +1728,6 @@ class TaskManager(
             owner_agent_ids
         )
 
-    def adopt_tasks_from_owner(
-        self,
-        source_owner_agent_id: str,
-        task_ids: Sequence[str],
-        *,
-        protocol1_awaiting_custody: bool = False,
-        awaiting_custody_since: Optional[str] = None,
-        custody_token: Optional[int] = None,
-        takeover_from_agent_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        return self.runtime_snapshot_coordinator.adopt_tasks_from_owner(
-            source_owner_agent_id,
-            task_ids,
-            protocol1_awaiting_custody=protocol1_awaiting_custody,
-            awaiting_custody_since=awaiting_custody_since,
-            custody_token=custody_token,
-            takeover_from_agent_id=takeover_from_agent_id,
-        )
-
     def _save_completed_task(self, task_id: str, status: str):
         """Archives a task and removes it from active memory."""
         task_info = self.get_task_info(task_id)
@@ -3800,11 +3781,6 @@ class TaskManager(
         if callback not in self._task_release_callbacks:
             self._task_release_callbacks.append(callback)
 
-    def notify_task_released(self, task_id: str) -> None:
-        """Run registered task-release callbacks before dropping a released task (C28)."""
-
-        self._run_task_release_callbacks(task_id)
-
     def _run_task_release_callbacks(self, task_id: str) -> None:
         for callback in tuple(self._task_release_callbacks):
             try:
@@ -4366,8 +4342,36 @@ def drop_unconfirmed_protocol1_task(
     if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
         return False
     if not require_unconfirmed and not info.awaiting_custody and notify_released:
-        task_manager.notify_task_released(task_id)
+        notify_task_released(task_manager, task_id)
     return task_manager.remove_task(task_id)
+
+
+def notify_task_released(task_manager: TaskManager, task_id: str) -> None:
+    """Run registered task-release callbacks before dropping a released task (C28, C36)."""
+
+    task_manager._run_task_release_callbacks(task_id)
+
+
+def adopt_tasks_from_owner(
+    task_manager: TaskManager,
+    source_owner_agent_id: str,
+    task_ids: Sequence[str],
+    *,
+    protocol1_awaiting_custody: bool = False,
+    awaiting_custody_since: Optional[str] = None,
+    custody_token: Optional[int] = None,
+    takeover_from_agent_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Incrementally adopt approved tasks from ``source_owner_agent_id`` (C31, C36)."""
+
+    return task_manager.runtime_snapshot_coordinator.adopt_tasks_from_owner(
+        source_owner_agent_id,
+        task_ids,
+        protocol1_awaiting_custody=protocol1_awaiting_custody,
+        awaiting_custody_since=awaiting_custody_since,
+        custody_token=custody_token,
+        takeover_from_agent_id=takeover_from_agent_id,
+    )
 
 
 def mark_protocol1_awaiting_custody(

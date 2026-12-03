@@ -38,6 +38,7 @@ FINISHED_BY_ANOTHER_AGENT = "finished_by_another_agent"
 # Archived by the snapshot's own owner (it stopped between archiving and saving).
 ALREADY_FINISHED = "already_finished"
 PARENT_LEFT_OUT = "parent_left_out"
+NOT_IN_ADOPTION_BATCH = "not_in_adoption_batch"
 
 
 @dataclass(frozen=True)
@@ -128,11 +129,18 @@ def _restore_tasks(
         for item in source.snapshot.tasks:
             reason = excluded.get(item.task_id) or (DUPLICATE if item.task_id in tasks else None)
             if reason is not None:
-                logger.warning(
-                    "Snapshot task excluded by recovery policy",
-                    extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
-                           "reason": reason},
-                )
+                if reason == NOT_IN_ADOPTION_BATCH:
+                    logger.debug(
+                        "Snapshot task left in source row for later adoption",
+                        extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": reason},
+                    )
+                else:
+                    logger.warning(
+                        "Snapshot task excluded by recovery policy",
+                        extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": reason},
+                    )
                 continue
             tasks[item.task_id] = TaskInfo.from_snapshot(
                 task=item.task, header=item.header, meta=item.meta, state=item.state,
@@ -271,7 +279,7 @@ def _put(collection: object, key: object, value: object) -> None:
 
 def _restore_entries(
     scoped: TaskScopedField, workflow: WorkflowRuntimeState, snapshot: RuntimeSnapshotV3,
-    *, held: set[str], mine: set[str],
+    *, held: set[str], mine: set[str], deferred_batch: set[str] = frozenset(),  # type: ignore[assignment]
 ) -> int:
     """Copy one source's entries of one field that a task restored from it owns; return how many were dropped."""
     collection = scoped.collection(workflow)
@@ -279,7 +287,8 @@ def _restore_entries(
     dropped = 0
     for key, value in _saved_entries(scoped, snapshot):
         if not scoped.is_kept(key, value, workflow, held=held, active=mine):
-            dropped += 1
+            if not (deferred_batch and scoped.is_kept(key, value, workflow, held=held, active=mine | deferred_batch)):
+                dropped += 1
             continue
         restored = policy(key, value, workflow) if policy is not None else value
         # A set's saved members carry no value (None): keep them anyway. Before
@@ -293,13 +302,15 @@ def _restore_entries(
 def _restore_scoped_records(
     workflow: WorkflowRuntimeState, sources: Sequence[SnapshotSource], kept_from: dict[str, int],
     *, enabled_states: set[str], logger: logging.Logger,
+    deferred_batch: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Copy each task-scoped entry from the snapshot whose task record was kept.
 
     A takeover merges several snapshots that may each hold entries for one
     task id; only the snapshot that supplied the task record decides, and the
     keep rule is the one remove_task uses. Entries no restored task owns are
-    dropped and counted, one warning per source.
+    dropped and counted, one warning per source (excluding entries belonging
+    to tasks intentionally left in the source row for later adoption, C40).
     """
     origins = [
         ({item.task_id for item in source.snapshot.tasks}, _from_source(kept_from, index))
@@ -311,7 +322,9 @@ def _restore_scoped_records(
             continue
         for index, source in enumerate(sources):
             held, mine = origins[index]
-            dropped[index][scoped.name] += _restore_entries(scoped, workflow, source.snapshot, held=held, mine=mine)
+            dropped[index][scoped.name] += _restore_entries(
+                scoped, workflow, source.snapshot, held=held, mine=mine, deferred_batch=set(deferred_batch),
+            )
     _warn_dropped_orphans(sources, dropped, logger)
 
 
@@ -390,7 +403,10 @@ def restore_snapshot_state(
         enabled_states.add("plan_state")
     if objectives_enabled:
         enabled_states.add("objective_state")
-    _restore_scoped_records(workflow, sources, kept_from, enabled_states=enabled_states, logger=logger)
+    deferred_batch = frozenset(tid for tid, reason in excluded.items() if reason == NOT_IN_ADOPTION_BATCH)
+    _restore_scoped_records(
+        workflow, sources, kept_from, enabled_states=enabled_states, logger=logger, deferred_batch=deferred_batch,
+    )
     for task_id in tasks:
         workflow.task_state.task_to_taskquery_list.setdefault(task_id, [])
     if plans_enabled:

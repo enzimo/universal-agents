@@ -2512,6 +2512,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
             from custom_agents.contract_drain_state import is_contract_draining
             from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+            from custom_agents.control_runtime import register_protocol1_stop_executor_hook
             from custom_agents.pending_work_runtime import schedule_pending_work
             from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
             from custom_agents.protocol1_work import (
@@ -2519,12 +2520,25 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 default_reply_edge_for_team,
                 dispatch_protocol1_outbound,
             )
+            from custom_agents.delegated_work_runtime import report_held_delegated_tasks
+            from custom_agents.runtime_recovery import (
+                register_post_adoption_hooks,
+                register_protocol1_recovery_hooks,
+            )
             from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+            from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
             from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
             from custom_agents.worker_handback_runtime import (
                 register_confirmation_timeout_handback_hook,
             )
 
+            register_protocol1_stop_executor_hook()
+            register_protocol1_steering_hooks()
+            register_protocol1_recovery_hooks()
+            register_post_adoption_hooks(
+                report_restored_work=report_restored_work,
+                report_held_delegated_tasks=report_held_delegated_tasks,
+            )
             register_outbox_expiry_hook()
             register_expired_delegation_hook()
             register_pool_root_finalizer_hook()

@@ -161,12 +161,56 @@ def _claim_recorded(publisher: Any, worker_id: str) -> None:
 
 
 def _admitted_by(storage, worker_id: str, subtask_id: str = CHILD) -> None:
-    """The worker's own saved work holds the subtask: its team-wide custody row."""
+    """The worker's own saved work holds the subtask: its team-wide custody row (``team_services_task_custody``)."""
+    from datetime import timedelta
+
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 
     worker = TaskManager(storage_settings=storage)
     worker.set_owner_identity(worker_id, worker_id, TEAM, WORKER_TYPE)
     assert worker.add_task(Task(task_id=subtask_id, parent_task_id=PARENT, task_type=MessageMetaType.REQUEST),
                            MessageHeader(from_agent_id=LEAD), MessageMeta(), owner_person_id=None)
+    now = datetime.now(timezone.utc)
+    repo = TeamCustodyRepository(storage)
+    if repo.get(TEAM, subtask_id) is None:
+        repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=subtask_id,
+                root_task_id=PARENT,
+                parent_task_id=PARENT,
+                request_id=f"req_{subtask_id}",
+                task_number=1,
+                origin="delegation",
+                requester_id=LEAD,
+                requester_target="agent",
+                target_kind="pool",
+                target_id=WORKER_TYPE,
+                dispatch_message_id=f"msg_{subtask_id}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id=LEAD,
+                sender_session_role="lead",
+            )
+        )
+    repo.process_claim(
+        team_id=TEAM,
+        task_id=subtask_id,
+        claimant_agent_id=worker_id,
+        claimant_runtime_id=f"rt_{worker_id}",
+        claimant_agent_type=WORKER_TYPE,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({WORKER_TYPE}),
+        claimant_session_role="worker",
+        claimant_session_id=f"sess_{worker_id}",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
 
 
 def _held_by(storage, lead: Any, worker_id: str) -> None:

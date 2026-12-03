@@ -29,6 +29,7 @@ import inspect
 import json
 import logging
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -4174,6 +4175,10 @@ _POOL_ROOT_FINALIZER: Optional[PoolRootFinalizer] = None
 _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER: Optional[ConfirmationTimeoutHandbackHandler] = None
 _PROTOCOL1_TASK_HANDBACK_HANDLER: Optional[Protocol1TaskHandbackHandler] = None
 _POOL_READY_CHECKER: Optional[PoolReadyChecker] = None
+_FAIL_STALE_AFTER_CONFIRM_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
+_ADOPT_APPROVED_TAKEOVER_HANDLER: Optional[Callable[..., Awaitable[str]]] = None
+_TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None
+_ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
 _MISSING_RUNTIME_LOOP = object()
 
 
@@ -4223,6 +4228,23 @@ def register_pool_ready_checker(checker: Optional[PoolReadyChecker]) -> None:
     _POOL_READY_CHECKER = checker
 
 
+def register_protocol1_recovery_handlers(
+    *,
+    fail_stale_after_confirm: Optional[Callable[[Any, str], Awaitable[bool]]],
+    adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]],
+    on_takeover_settled: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None,
+    on_adopted_task_gone: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None,
+) -> None:
+    """Register higher-layer ``runtime_recovery`` callbacks for custody confirmation and pre-adoption takeover (C36)."""
+
+    global _FAIL_STALE_AFTER_CONFIRM_HANDLER, _ADOPT_APPROVED_TAKEOVER_HANDLER
+    global _TAKEOVER_SETTLED_HANDLER, _ADOPTED_TASK_GONE_HANDLER
+    _FAIL_STALE_AFTER_CONFIRM_HANDLER = fail_stale_after_confirm
+    _ADOPT_APPROVED_TAKEOVER_HANDLER = adopt_approved_takeover
+    _TAKEOVER_SETTLED_HANDLER = on_takeover_settled
+    _ADOPTED_TASK_GONE_HANDLER = on_adopted_task_gone
+
+
 def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
     """Return the registered setup-run expiry handler, raising a retryable error if unregistered (F7)."""
 
@@ -4254,25 +4276,60 @@ def _resolve_pool_root_finalizer() -> PoolRootFinalizer:
     return handler
 
 
+def _ensure_loaded_recovery_hooks() -> None:
+    if (
+        _FAIL_STALE_AFTER_CONFIRM_HANDLER is None
+        or _ADOPT_APPROVED_TAKEOVER_HANDLER is None
+        or _TAKEOVER_SETTLED_HANDLER is None
+        or _ADOPTED_TASK_GONE_HANDLER is None
+    ):
+        mod = sys.modules.get("custom_agents.runtime_recovery")
+        reg = getattr(mod, "register_protocol1_recovery_hooks", None)
+        if callable(reg):
+            reg()
+
+
 def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandbackHandler:
     """Return the registered protocol 1 confirmation-timeout handback handler."""
 
+    if _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER is None:
+        mod = sys.modules.get("custom_agents.worker_handback_runtime")
+        reg = getattr(mod, "register_confirmation_timeout_handback_hook", None)
+        if callable(reg):
+            reg()
     handler = _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
     if handler is None:
-        from custom_agents.worker_handback_runtime import handle_protocol1_confirmation_timeout_handback
-
-        return handle_protocol1_confirmation_timeout_handback
+        raise RuntimeError("Protocol 1 confirmation-timeout handback handler is not registered yet.")
     return handler
 
 
 def _resolve_protocol1_task_handback_handler() -> Protocol1TaskHandbackHandler:
     """Return the registered protocol 1 lease-loss / drain ``task.handback`` handler."""
 
+    if _PROTOCOL1_TASK_HANDBACK_HANDLER is None:
+        mod = sys.modules.get("custom_agents.worker_handback_runtime")
+        reg = getattr(mod, "register_confirmation_timeout_handback_hook", None)
+        if callable(reg):
+            reg()
     handler = _PROTOCOL1_TASK_HANDBACK_HANDLER
     if handler is None:
-        from custom_agents.worker_handback_runtime import handle_protocol1_task_handback
+        raise RuntimeError("Protocol 1 task.handback handler is not registered yet.")
+    return handler
 
-        return handle_protocol1_task_handback
+
+def _resolve_fail_stale_after_confirm_handler() -> Callable[[Any, str], Awaitable[bool]]:
+    _ensure_loaded_recovery_hooks()
+    handler = _FAIL_STALE_AFTER_CONFIRM_HANDLER
+    if handler is None:
+        raise RuntimeError("Protocol 1 fail-stale-after-confirm handler is not registered yet.")
+    return handler
+
+
+def _resolve_adopt_approved_takeover_handler() -> Callable[..., Awaitable[str]]:
+    _ensure_loaded_recovery_hooks()
+    handler = _ADOPT_APPROVED_TAKEOVER_HANDLER
+    if handler is None:
+        raise RuntimeError("Protocol 1 adopt-approved-takeover handler is not registered yet.")
     return handler
 
 
@@ -6106,10 +6163,9 @@ def build_agent_protocol1_work_bridge(
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
-        from custom_agents.runtime_recovery import fail_stale_task_after_custody_confirmed
-
         deferred_pool_root_tasks.discard(tid)
-        failed_stale = await fail_stale_task_after_custody_confirmed(agent, tid)
+        fail_stale = _resolve_fail_stale_after_confirm_handler()
+        failed_stale = await fail_stale(agent, tid)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
@@ -6132,6 +6188,18 @@ def build_agent_protocol1_work_bridge(
             should_exit = getattr(agent, "_should_exit", None)
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
 
+    async def _on_takeover_settled_cb(takeover: Any, outcome: str) -> None:
+        _ensure_loaded_recovery_hooks()
+        handler = _TAKEOVER_SETTLED_HANDLER
+        if handler is not None:
+            await handler(agent, takeover, outcome)
+
+    async def _on_adopted_task_gone_cb(takeover: Any, new_custody_token: int) -> None:
+        _ensure_loaded_recovery_hooks()
+        handler = _ADOPTED_TASK_GONE_HANDLER
+        if handler is not None:
+            await handler(agent, takeover, new_custody_token)
+
     ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
     custody_coordinator = Protocol1CustodyCoordinator(
         agent_id=agent_id,
@@ -6142,6 +6210,9 @@ def build_agent_protocol1_work_bridge(
         on_confirmed=_on_custody_confirmed,
         on_dropped=_on_custody_dropped,
         on_confirmed_released=_on_confirmed_custody_released,
+        is_draining=lambda: is_contract_draining(agent),
+        on_takeover_settled=_on_takeover_settled_cb,
+        on_adopted_task_gone=_on_adopted_task_gone_cb,
         ack_wait_seconds=ack_wait,
         clock=clock,
         logger=agent_logger,
@@ -6342,6 +6413,15 @@ def build_agent_protocol1_work_bridge(
             return
 
         if not issuer_agent or parent_task_info is None or issuer_agent == agent_id:
+            if (
+                parent_task_info is None
+                and issuer_agent
+                and issuer_agent != agent_id
+                and custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id)
+            ):
+                from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
             agent_logger.warning(
                 "Agent refused non-gateway task.answer for unknown task or invalid issuer. "
                 "event=agent_task_answer_not_holder agent_id=%s task_id=%s issuer_agent=%s message_id=%s",
@@ -7105,9 +7185,8 @@ def build_agent_protocol1_work_bridge(
         already_ours: bool,
         send_recovered_claim: Any,
     ) -> str:
-        from custom_agents.runtime_recovery import adopt_approved_protocol1_task
-
-        return await adopt_approved_protocol1_task(
+        adopt_approved = _resolve_adopt_approved_takeover_handler()
+        return await adopt_approved(
             agent,
             source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
             task_id=str(takeover.task_id),

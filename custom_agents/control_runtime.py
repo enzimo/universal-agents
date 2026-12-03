@@ -718,3 +718,15 @@ async def stop_task_execution(
     )
     result["active_execution_cancelled"] = False
     return result
+
+
+def register_protocol1_stop_executor_hook() -> None:
+    """Register ``stop_task_execution`` for protocol 1 ``task.stop`` handling without a module cycle (C36)."""
+
+    from custom_agents.protocol1_control_work import register_task_stop_executor
+
+    register_task_stop_executor(stop_task_execution)
+
+
+if "custom_agents.protocol1_control_work" in __import__("sys").modules:
+    register_protocol1_stop_executor_hook()

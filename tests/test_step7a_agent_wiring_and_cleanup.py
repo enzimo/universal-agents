@@ -1644,12 +1644,11 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         owner_person_id="usr_alice",
         protocol1_custody=True,
     )
-    lead_tm.add_task(
+    lead_tm.add_subtask(
+        "root_c32",
         Task(task_id="sub_c32", parent_task_id="root_c32", task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
         MessageHeader(from_agent_id=lead_agent_id, to_routing_path="worker_1"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        owner_person_id="usr_alice",
-        protocol1_custody=True,
     )
     lead_inbox_msgs: list[MessageEnvelope] = []
 

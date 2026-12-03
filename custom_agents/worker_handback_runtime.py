@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Optional
 
+from custom_agents.protocol1_control_work import can_send_team_stop  # noqa: F401 - re-exported for callers/tests
 from custom_agents.protocol1_custody_runtime import run_tm_op
 from custom_agents.worker_interruption_escalation import (
     escalate_interruptions,
@@ -124,25 +125,6 @@ def _is_valid_unexpired_root_task_token(token: Any, *, task_id: str, now: Option
     except Exception:  # noqa: BLE001
         return False
     return expires_at > (now or datetime.now(timezone.utc))
-
-
-def can_send_team_stop(agent: Any) -> bool:
-    """True when ``agent`` has an attached protocol 1 bridge authorized to send ``task.stop`` (lead_host)."""
-
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    if bridge is None or not callable(getattr(bridge, "send_task_stop", None)):
-        return False
-    if getattr(agent, "is_team_lead", False):
-        return True
-    identity_provider = getattr(bridge, "identity_provider", None)
-    if callable(identity_provider):
-        try:
-            identity = identity_provider()
-            roles = getattr(getattr(identity, "certificate", None), "roles", ()) or ()
-            return "lead_host" in roles or "team_services" in roles
-        except Exception:  # noqa: BLE001
-            return False
-    return False
 
 
 async def _close_handback_custody(

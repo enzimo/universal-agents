@@ -30,7 +30,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Sequence
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -701,25 +701,13 @@ def test_a4_locally_started_scheduled_run_under_takeover_stays_runnable_without_
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize(
-    "backend",
-    ["sqlite", pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres])],
-)
-def test_a4_runtime_task_custody_migrates_and_drops_idempotently(backend: str, tmp_path: Path) -> None:
+def _run_a4_runtime_task_custody_migration(storage: StorageSettings) -> None:
     """A4: Legacy runtime_task_custody rows migrate into team_services_task_custody and the
     retired table + index are dropped idempotently on both SQLite and PostgreSQL."""
 
     run = uuid4().hex[:8]
     team_id = f"team_a4_{run}"
     task_id = f"task_legacy_{run}"
-    if backend == "postgres":
-        dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
-        if not dsn:
-            pytest.skip("LIVE_TEST_POSTGRES_DSN is required for real PostgreSQL retirement test")
-        storage = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": dsn}})
-    else:
-        storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "retire.db")))
-
     from storage.sql_dialect import POSTGRES
 
     runtime_repo = create_runtime_state_repository(storage)
@@ -778,6 +766,21 @@ def test_a4_runtime_task_custody_migrates_and_drops_idempotently(backend: str, t
     assert custody_repo_2.get(team_id, task_id) is not None
     with runtime_repo_2._connect() as conn:  # type: ignore[attr-defined]
         assert _legacy_table_exists(conn) is False
+
+
+def test_a4_runtime_task_custody_migrates_and_drops_idempotently_sqlite(tmp_path: Path) -> None:
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "retire.db")))
+    _run_a4_runtime_task_custody_migration(storage)
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_a4_runtime_task_custody_migrates_and_drops_idempotently_postgres() -> None:
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is required for real PostgreSQL retirement test")
+    storage = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": dsn}})
+    _run_a4_runtime_task_custody_migration(storage)
 
 
 def test_a4_09_sqlite_fixture_retires_runtime_task_custody_cleanly(tmp_path: Path) -> None:
@@ -2441,30 +2444,13 @@ def test_c34_discard_team_change_logs_warning_when_worker_cannot_send_team_stop(
     assert "event=team_change_custody_stop_not_authorized" in caplog.text
 
 
-@pytest.mark.parametrize(
-    "backend",
-    ["sqlite", pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres])],
-)
-def test_c31_incremental_task_adoption_partial_source_and_live_target_sqlite_and_postgres(
-    tmp_path: Path,
-    backend: str,
-) -> None:
+def _run_c31_incremental_task_adoption(storage: StorageSettings) -> None:
     """C31 + C30: Atomic incremental adoption moves ONLY the approved task from source_owner to
     replacement while leaving remaining tasks intact on source_owner and keeping live executing
     tasks untouched on replacement, across both SQLite and live PostgreSQL."""
 
+    from custom_agents.task_manager import adopt_tasks_from_owner
     from custom_messages.enums import ProgressState
-
-    if backend == "postgres":
-        dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
-        if not dsn:
-            pytest.skip("Set LIVE_TEST_POSTGRES_DSN to run live PostgreSQL incremental adoption test")
-        storage = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": dsn}})
-    else:
-        storage = StorageSettings(
-            backend="sqlite",
-            sqlite=SqliteStorageSettings(path=str(tmp_path / "inc_adopt.db")),
-        )
 
     suffix = uuid4().hex[:8]
     src_id = f"worker_src_{suffix}"
@@ -2497,7 +2483,8 @@ def test_c31_incremental_task_adoption_partial_source_and_live_target_sqlite_and
     before_live = dst_tm.get_task_info(tid_live)
     assert before_live is not None
 
-    adopted = dst_tm.adopt_tasks_from_owner(
+    adopted = adopt_tasks_from_owner(
+        dst_tm,
         src_id,
         [tid_move],
         protocol1_awaiting_custody=True,
@@ -2528,3 +2515,633 @@ def test_c31_incremental_task_adoption_partial_source_and_live_target_sqlite_and
     # Clean up rows for PostgreSQL hygiene.
     src_tm.runtime_state_store.clear_task_runtime(src_id)
     dst_tm.runtime_state_store.clear_task_runtime(dst_id)
+
+
+def test_c31_incremental_task_adoption_partial_source_and_live_target_sqlite(tmp_path: Path) -> None:
+    storage = StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(tmp_path / "inc_adopt.db")),
+    )
+    _run_c31_incremental_task_adoption(storage)
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_c31_incremental_task_adoption_partial_source_and_live_target_postgres() -> None:
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("Set LIVE_TEST_POSTGRES_DSN to run live PostgreSQL incremental adoption test")
+    storage = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": dsn}})
+    _run_c31_incremental_task_adoption(storage)
+
+
+def _add_confirmed_task(agent: Any, tid: str, text: str) -> None:
+    agent.task_manager.add_task(
+        Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=text),
+        MessageHeader(from_agent_id="lead_1", to_routing_path=agent.id, agent_signature=""),
+        MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        protocol1_root_task_id=tid,
+        protocol1_origin="delegation",
+        awaiting_custody=False,
+        custody_token=1,
+        custody_sequence=1,
+    )
+
+
+async def _prepare_same_runtime_takeover_pair(
+    env: dict[str, Any],
+    clock: _FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    task_ids: Sequence[str],
+    is_team_lead: bool = False,
+) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+    storage_settings = env["custody_repo"].settings
+    await env["place_and_open_session"](
+        "worker_1",
+        host_identity=env["w1_id"],
+        agent_type="Researcher",
+        agent_role="worker",
+        sess_id="s-w1",
+        ends_at=clock.now + timedelta(seconds=60),
+    )
+    await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+    for tid in task_ids:
+        auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            person_ref=env["alice_ref"],
+            root_task_id=tid,
+            request_id=f"req_{tid}",
+            issued=clock.now,
+            lifetime_seconds=7200,
+        )
+        _seed_claimed_task(
+            env,
+            task_id=tid,
+            holder_agent_id="worker_1",
+            holder_host_id=env["w1_id"],
+            holder_session_id="s-w1",
+            claimed_at=clock.now,
+            authority_token=auth,
+        )
+    worker_1 = _real_agent(storage_settings, agent_id="worker_1", is_team_lead=is_team_lead)
+    clock.advance(120)
+    await env["place_and_open_session"](
+        "worker_2",
+        host_identity=env["w1_id"],
+        agent_type="Researcher",
+        agent_role="worker",
+        sess_id="s-w2",
+    )
+    await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+    w2_identity = env["w1_id"].with_session("worker_2", "s-w2")
+    w2_host = SimpleNamespace(
+        team=TEAM,
+        host=SimpleNamespace(identity=w2_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+        profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+        js=env["js"],
+    )
+    monkeypatch.setattr(runtime_recovery, "gone_owner_ids", AsyncMock(return_value=["worker_1"]))
+    worker_2 = _real_agent(storage_settings, agent_id="worker_2", is_team_lead=is_team_lead)
+    _attach_authority_verifier(worker_2, env, clock)
+    bridge = build_agent_protocol1_work_bridge(
+        worker_2,
+        w2_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+        clock=lambda: clock.now,
+    )
+    decide_calls: list[dict[str, Any]] = []
+
+    async def _send(body: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        decide_calls.append(dict(body))
+        verified = env["verify_svc_team_frame"](
+            env["w1_id"], kind="custody.decide", body=body, agent="worker_2", session="s-w2"
+        )
+        return await env["custody_ops"].handle(verified)
+
+    bridge._custody_decide_sender = _send
+    bridge._session_ready = True
+    worker_2._protocol1_work_bridge = bridge
+    worker_2._protocol1_host = w2_host
+    return worker_1, worker_2, bridge, decide_calls
+
+
+def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answer_and_steer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C35 (Probe H): While pre-adoption takeover is pending, deferred messages and gone-lead inbox
+    drains wait until the owner settles, and early subtask results, person answers, and steering
+    frames are buffered and applied automatically after adoption (plus post-adoption hooks run)."""
+
+    from custom_agents.task_message_runtime import _handle_task_query_message, _handle_task_response
+    from custom_agents.task_steering_runtime import handle_task_steering_message
+    from custom_messages.contracts.task_v1 import TaskAnswer, TaskQuery, TaskSteering
+    from custom_messages.enums import ProgressState, RequesterType, TaskSteeringType
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c35_probe_h", clock)
+    parent = "task_c35_parent"
+    child = "task_c35_child"
+    q_parent = "task_c35_q_parent"
+    q_id = "tq_c35_1"
+
+    async def _run() -> None:
+        worker_1, worker_2, bridge, decide_calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[parent, q_parent], is_team_lead=True
+        )
+        _add_confirmed_task(worker_1, parent, "parent waiting on delegated child")
+        tm1 = worker_1.task_manager
+        assert tm1.get_next_task_to_process() == parent
+        tm1.update_main_task_state(parent, ProgressState.IN_PROGRESS, clock.now.isoformat())
+        assert tm1.add_subtask(
+            parent,
+            Task(task_id=child, parent_task_id=parent, task_type=MessageMetaType.REQUEST, problem_statement="part"),
+            MessageHeader(from_agent_id="worker_1", to_routing_path="helper_1", agent_signature=""),
+            MessageMeta(from_agent_name="worker_1", to_named_agent_type="Researcher"),
+        ) is not None
+        tm1.update_main_task_state(parent, ProgressState.WAITING, clock.now.isoformat())
+        # Seed authoritative custody for helper_1 holding child so task_response_matches_holder verifies it.
+        _seed_claimed_task(
+            env,
+            task_id=child,
+            holder_agent_id="helper_1",
+            holder_host_id=env["w1_id"],
+            holder_session_id="s-helper1",
+            claimed_at=clock.now,
+        )
+
+        # Second task waiting on a person's answer (TaskQuery) + steering.
+        _add_confirmed_task(worker_1, q_parent, "task waiting on person's answer")
+        tm1.update_main_task_state(q_parent, ProgressState.WAITING, clock.now.isoformat())
+        tm1.add_task_query(
+            q_parent,
+            TaskQuery(task_query_id=q_id, parent_task_id=q_parent, query_type=MessageMetaType.REQUEST, message="Confirm?"),
+        )
+
+        worker_2._agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
+        worker_2._conversation_store = None
+        worker_2._resume_parent_task_if_ready = AsyncMock()
+        worker_2._runtime_coordinator = lambda: SimpleNamespace(
+            defer_envelope_if_blocked=lambda **_kw: False,
+            replay_event_id=None,
+        )
+        worker_2.mid_turn_steering = {"enabled": True}
+        worker_2._pending_proactive_task_steering = {}
+        worker_2._processed_task_steering_ids = set()
+        worker_2._send_steering_status_response = AsyncMock()
+        worker_2.team_comms = SimpleNamespace(send_message=AsyncMock())
+
+        taken_deferred_from: list[str] = []
+
+        async def _restore_role(*, stale_owner_filter: Any) -> bool:
+            eligible = await stale_owner_filter(["worker_1"])
+            taken_deferred_from.extend(eligible)
+            return bool(eligible)
+
+        worker_2.deferred_inbox.restore_role = _restore_role
+        drains: list[tuple[str, ...]] = []
+        original_request = bridge.request_gone_agent_drains
+
+        def _spy_drains(ids: Any) -> Any:
+            drains.append(tuple(ids))
+            return original_request(ids)
+
+        bridge.request_gone_agent_drains = _spy_drains
+
+        restored_work_calls: list[str] = []
+        held_report_calls: list[str] = []
+        monkeypatch.setattr(
+            runtime_recovery,
+            "_REPORT_RESTORED_WORK_HOOK",
+            lambda ag: restored_work_calls.append(ag.id),
+        )
+        monkeypatch.setattr(
+            runtime_recovery,
+            "_REPORT_HELD_DELEGATED_TASKS_HOOK",
+            AsyncMock(side_effect=lambda ag: held_report_calls.append(ag.id)),
+        )
+
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        assert worker_2.task_manager.get_task_info(parent) is None
+        assert worker_2.task_manager.get_task_info(q_parent) is None
+        # Deferred messages and gone-lead inbox drains must NOT run while worker_1 has pending takeovers!
+        assert taken_deferred_from == []
+        assert drains == []
+        assert decide_calls == []
+
+        # Deliver a subtask result, a person's answer, AND a steering message BEFORE custody.decide runs.
+        with caplog.at_level(logging.ERROR):
+            await _handle_task_response(
+                worker_2,
+                Task(
+                    task_id=child,
+                    parent_task_id=parent,
+                    task_type=MessageMetaType.RESPONSE,
+                    answer=TaskAnswer(answer="delegated part completed"),
+                    task_state=[(ProgressState.COMPLETED, clock.now.isoformat())],
+                ),
+                MessageHeader(from_agent_id="helper_1", to_routing_path="worker_1", agent_signature=""),
+                MessageMeta(from_agent_name="helper_1", to_named_agent_type="Researcher"),
+            )
+            await _handle_task_query_message(
+                worker_2,
+                TaskQuery(
+                    task_query_id=q_id,
+                    parent_task_id=q_parent,
+                    query_type=MessageMetaType.RESPONSE,
+                    message="Yes, proceed.",
+                ),
+                MessageHeader(from_agent_id="gateway", to_routing_path="worker_1", agent_signature=""),
+                MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+            )
+            await handle_task_steering_message(
+                worker_2,
+                TaskSteering(
+                    steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+                    target_task_id=q_parent,
+                    guidance_text="Keep it concise.",
+                    idempotency_key="steer_c35_early",
+                ),
+                MessageHeader(from_agent_id="gateway", to_routing_path="worker_1", agent_signature=""),
+                MessageMeta(requester_type=RequesterType.USER_REQUESTER, is_response_requested=False),
+            )
+        assert not [r for r in caplog.records if "not found" in r.getMessage()]
+
+        # Now run the takeovers; all buffered messages replay and owner settlement triggers drains + deferred takeover.
+        await bridge.rearm_awaiting_tasks_if_ready()
+        coord = bridge.custody_coordinator
+        for tid in (parent, q_parent):
+            tk = coord._takeover_tasks.get(tid)
+            if tk is not None:
+                await tk
+
+        # Subtask result applied cleanly!
+        child_info = worker_2.task_manager.get_task_info(child)
+        assert child_info is not None and child_info.state == ProgressState.COMPLETED
+        assert worker_2.task_manager.has_pending_subtasks(parent) is False
+        worker_2._resume_parent_task_if_ready.assert_awaited_with(parent)
+
+        # Person's answer AND steering applied cleanly!
+        q_info = worker_2.task_manager.get_task_info(q_parent)
+        assert q_info is not None
+        assert any("Yes, proceed." in h.summary for h in (q_info.task.execution_history or []))
+        assert any(
+            s.guidance_text == "Keep it concise."
+            for s in worker_2._pending_proactive_task_steering.get(q_parent, [])
+        )
+
+        # Post-adoption hooks ran AND deferred messages + gone-lead inbox drain ran after owner settled!
+        assert len(restored_work_calls) >= 2
+        assert len(held_report_calls) >= 2
+        assert taken_deferred_from == ["worker_1"]
+        assert drains == [("worker_1",)]
+        await coord.close()
+
+    asyncio.run(_run())
+
+
+def test_c37_probe_i_draining_refuses_takeover_idle_sees_pending_and_stuck_tasks_notices_delayed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C37 (Probe I): Pending takeovers keep worker_holds_work True, contract drain stops/refuses
+    pending takeovers without calling custody.decide or adopting, and delayed pending takeovers
+    surface as TASK_OWNER_GONE in StuckTasks."""
+
+    from custom_agents.contract_drain_state import ContractDrain, is_contract_draining
+    from custom_agents.strands_team import worker_holds_work
+    from custom_agents.stuck_tasks import TASK_OWNER_GONE, StuckTasks
+    from runtime_settings.stuck_tasks import StuckTaskSettings
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c37_probe_i", clock)
+    tid = "task_c37_gone"
+
+    async def _run() -> None:
+        worker_1, worker_2, bridge, decide_calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[tid], is_team_lead=False
+        )
+        _add_confirmed_task(worker_1, tid, "work of gone holder")
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        coord = bridge.custody_coordinator
+        assert tid in coord._pending_takeovers
+
+        # 1. Idle check counts pending takeovers so worker does not exit early.
+        worker_2.deferred_inbox = []
+        assert await worker_holds_work(worker_2) is True
+
+        # 2. Delayed pending takeover surfaces as TASK_OWNER_GONE in StuckTasks after threshold.
+        stuck_settings = StuckTaskSettings(owner_gone_after_seconds=600, no_progress_after_seconds=600)
+        checker = StuckTasks(worker_2, stuck_settings)
+        # Even if owner_liveness doesn't fire yet, _pending_takeovers catches the delayed takeover!
+        monkeypatch.setattr(checker, "owner_gone_since", lambda _o, _now: None)
+        monkeypatch.setattr(checker, "_handbacks", lambda *_a, **_k: None)
+        monkeypatch.setattr(checker, "_waiting_for_access", lambda *_a, **_k: None)
+        monkeypatch.setattr(checker, "_files_sent_before_upgrade", lambda *_a, **_k: None)
+        monkeypatch.setattr(checker, "_outside_records", lambda *_a, **_k: None)
+        monkeypatch.setattr(checker, "_waiting_on_nothing", lambda *_a, **_k: None)
+        monkeypatch.setattr(checker, "_live_owner_waits", lambda *_a, **_k: None)
+        from storage.access_repository import AccessRepository
+
+        monkeypatch.setattr(AccessRepository, "list_requests", lambda *_a, **_k: [])
+        findings = checker.findings(clock.now + timedelta(seconds=700))
+        assert any(f.subject_id == tid and f.reason == TASK_OWNER_GONE for f in findings)
+
+        # 3. Contract drain stops/refuses pending takeovers: no custody.decide, no adoption.
+        worker_2._contract_drain = ContractDrain(reason="other_contract", started_at=clock.now)
+        assert is_contract_draining(worker_2) is True
+        assert await worker_holds_work(worker_2) is False
+        await bridge.rearm_awaiting_tasks_if_ready()
+        assert decide_calls == []
+        assert worker_2.task_manager.get_task_info(tid) is None
+        row = env["custody_repo"].get(TEAM, tid)
+        assert row is not None and row.holder_agent_id == "worker_1" and row.custody_token == 1
+
+        # Direct adopt_approved_protocol1_task call also refuses while draining.
+        status = await runtime_recovery.adopt_approved_protocol1_task(
+            worker_2,
+            source_owner_agent_id="worker_1",
+            task_id=tid,
+            from_holder_agent_id="worker_1",
+            custody_token=2,
+        )
+        assert status == "draining"
+        assert worker_2.task_manager.get_task_info(tid) is None
+        await coord.close()
+
+    asyncio.run(_run())
+
+
+def test_c38_probe_k_and_l_gone_saved_task_hands_back_custody_and_post_commit_retry_runs_transitions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C38 (Probes K and L):
+    - Probe K: When custody.decide returns ok but the saved task disappeared, log a WARNING
+      and send protocol 1 task.handback so team_services releases custody instead of stranding requester.
+    - Probe L: When restart transitions raise after DB adoption commits, retry still runs restart
+      rules and queues the executing task cleanly."""
+
+    from custom_messages.enums import ProgressState
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c38_kl", clock)
+    tid_k = "task_c38_k_gone"
+    tid_l = "task_c38_l_exec"
+
+    async def _run() -> None:
+        worker_1, worker_2, bridge, _decide_calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[tid_k, tid_l]
+        )
+        _add_confirmed_task(worker_1, tid_k, "gone before adoption")
+        _add_confirmed_task(worker_1, tid_l, "executing when holder died")
+        tm1 = worker_1.task_manager
+        assert tm1.get_next_task_to_process() == tid_k
+        tm1.update_main_task_state(tid_l, ProgressState.IN_PROGRESS, clock.now.isoformat())
+
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        coord = bridge.custody_coordinator
+
+        # Probe L: Fail _transition_recovered_tasks once AFTER DB adoption commits.
+        real_transition = runtime_recovery._transition_recovered_tasks
+        calls = {"n": 0}
+
+        async def _fail_once(agent: Any, *, task_ids: Any = None) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient post-commit failure")
+            await real_transition(agent, task_ids=task_ids)
+
+        monkeypatch.setattr(runtime_recovery, "_transition_recovered_tasks", _fail_once)
+
+        async def _decide(t: str, tok: int) -> dict[str, Any]:
+            return await bridge.request_custody_decide(task_id=t, seen_custody_token=tok)
+
+        async def _adopt(takeover: Any, new_tok: int, already_ours: bool) -> str:
+            return await runtime_recovery.adopt_approved_protocol1_task(
+                worker_2,
+                source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
+                task_id=takeover.task_id,
+                from_holder_agent_id=takeover.from_holder_agent_id,
+                custody_token=new_tok,
+                already_ours=already_ours,
+            )
+
+        lookup = lambda t: env["custody_repo"].get(TEAM, t)  # noqa: E731
+        tk_l = coord._pending_takeovers[tid_l]
+        st1, _d1, tk_l = await coord.run_custody_takeover_once(
+            tk_l, send_custody_decide=_decide, lookup_custody_row=lookup, adopt_on_approved=_adopt
+        )
+        assert st1 == "retry_transient"
+        st2, _d2, tk_l = await coord.run_custody_takeover_once(
+            tk_l,
+            send_custody_decide=_decide,
+            lookup_custody_row=lookup,
+            adopt_on_approved=_adopt,
+            transient_retry_attempt=1,
+        )
+        assert st2 == "ok"
+        assert calls["n"] == 2
+        info_l = worker_2.task_manager.get_task_info(tid_l)
+        assert info_l is not None
+        assert info_l.needs_takeover_transition is False
+        assert tid_l in worker_2.task_manager.task_state.task_queue
+        assert worker_2.task_manager.task_state.current_in_progress_task_id is None
+        assert any("re-queued" in h.summary.lower() for h in (info_l.task.execution_history or []))
+
+        # Probe K: Remove tid_k's saved row before takeover runs.
+        worker_1.task_manager.runtime_state_store.clear_task_runtime("worker_1")
+        caplog.clear()
+        tk_k = coord._pending_takeovers[tid_k]
+        with caplog.at_level(logging.WARNING):
+            st_k, _dk, _tk_k = await coord.run_custody_takeover_once(
+                tk_k, send_custody_decide=_decide, lookup_custody_row=lookup, adopt_on_approved=_adopt
+            )
+        assert st_k == "dropped"
+        assert "event=protocol1_takeover_saved_task_gone" in caplog.text
+        assert tid_k in caplog.text
+        assert "worker_1" in caplog.text
+        # Verify task.handback was published to work.team (and work.control.lead_1) to release custody!
+        handbacks = [
+            (subj, json.loads(raw.decode("utf-8")))
+            for subj, raw, _hdrs in env["js"].published
+            if json.loads(raw.decode("utf-8")).get("kind") == "task.handback"
+            and json.loads(raw.decode("utf-8")).get("body", {}).get("task_id") == tid_k
+        ]
+        assert any(".work.team" in subj for subj, _f in handbacks)
+        assert handbacks[0][1]["body"]["custody_token"] == 2
+        await coord.close()
+
+    asyncio.run(_run())
+
+
+def test_c39_probe_m_partial_move_rejects_former_holder_save_and_drops_only_moved_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C39 (Probe M) + C40: After one of two tasks moves via incremental adoption, the former holder's
+    next save raises RuntimeCustodyLost for the moved task only, releases it from memory while keeping
+    the unmoved task intact, and incremental adoption emits zero warnings for the task left behind."""
+
+    from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+    from storage.runtime_custody import RuntimeCustodyLost
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c39_probe_m", clock)
+    moved, kept = "task_c39_moved", "task_c39_kept"
+
+    def _row_task_ids(agent: Any, owner: str) -> list[str]:
+        rows = agent.task_manager.runtime_state_store.load_task_runtime_by_owner(owner)
+        if not rows:
+            return []
+        return sorted(item.task_id for item in decode_runtime_snapshot(rows[0].runtime_state_json).tasks)
+
+    async def _run() -> None:
+        worker_1, worker_2, bridge, _decide_calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[moved, kept]
+        )
+        _add_confirmed_task(worker_1, moved, "moved task")
+        _add_confirmed_task(worker_1, kept, "kept task")
+
+        released_notifications: list[tuple[str, ...]] = []
+        worker_1.task_manager.set_custody_lost_listener(lambda tids: released_notifications.append(tids))
+
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        coord = bridge.custody_coordinator
+        tk = coord._pending_takeovers[moved]
+
+        async def _decide(t: str, tok: int) -> dict[str, Any]:
+            return await bridge.request_custody_decide(task_id=t, seen_custody_token=tok)
+
+        async def _adopt(takeover: Any, new_tok: int, already_ours: bool) -> str:
+            return await runtime_recovery.adopt_approved_protocol1_task(
+                worker_2,
+                source_owner_agent_id=str(takeover.source_owner_agent_id or ""),
+                task_id=takeover.task_id,
+                from_holder_agent_id=takeover.from_holder_agent_id,
+                custody_token=new_tok,
+                already_ours=already_ours,
+            )
+
+        with caplog.at_level(logging.WARNING):
+            st, _d, _tk = await coord.run_custody_takeover_once(
+                tk,
+                send_custody_decide=_decide,
+                lookup_custody_row=lambda t: env["custody_repo"].get(TEAM, t),
+                adopt_on_approved=_adopt,
+            )
+        assert st == "ok"
+        # C40(1): Zero WARNINGs for the task intentionally left in source row for later adoption!
+        assert [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno >= logging.WARNING
+            and ("excluded by recovery policy" in r.getMessage() or "orphans_dropped" in r.getMessage())
+        ] == []
+        assert _row_task_ids(worker_2, "worker_1") == [kept]
+        assert _row_task_ids(worker_2, "worker_2") == [moved]
+
+        # Former holder attempts a full save while still holding both tasks in memory.
+        with pytest.raises(RuntimeCustodyLost) as exc_info:
+            worker_1.task_manager._persist_runtime_state()
+        assert exc_info.value.lost_task_ids == (moved,)
+        assert released_notifications == [(moved,)]
+        assert _row_task_ids(worker_2, "worker_1") == [kept]
+        assert sorted(worker_1.task_manager.task_state.tasks) == [kept]
+        # Subsequent save by former holder for the remaining unmoved task succeeds cleanly!
+        worker_1.task_manager._persist_runtime_state()
+        assert _row_task_ids(worker_2, "worker_1") == [kept]
+        await coord.close()
+
+    asyncio.run(_run())
+
+
+def test_c40_closed_leftover_retired_on_dropped_takeover_and_live_holder_skip_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C40(2) + C40(3): When the last pending takeover for a gone owner finishes (even if dropped),
+    leftover closed/handed-back tasks in that owner's row are retired cleanly; and skipping an owner
+    because another live agent holds custody logs an explicit info line."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path / "c40_cleanup", clock)
+    tid_pending = "task_c40_pending"
+    tid_closed = "task_c40_closed"
+
+    async def _run() -> None:
+        worker_1, worker_2, bridge, _decide_calls = await _prepare_same_runtime_takeover_pair(
+            env, clock, monkeypatch, task_ids=[tid_pending, tid_closed]
+        )
+        _add_confirmed_task(worker_1, tid_pending, "pending takeover")
+        _add_confirmed_task(worker_1, tid_closed, "already closed task")
+        # Close tid_closed in team_services_task_custody.
+        env["custody_repo"].record_task_result_copy(
+            team_id=TEAM,
+            task_id=tid_closed,
+            sender_agent_id="worker_1",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=clock.now,
+        )
+
+        await runtime_recovery.recover_runtime_after_restart(worker_2)
+        coord = bridge.custody_coordinator
+        assert tid_pending in coord._pending_takeovers
+        assert tid_closed not in coord._pending_takeovers
+        assert len(worker_2.task_manager.runtime_state_store.load_task_runtime_by_owner("worker_1")) == 1
+
+        # Now close tid_pending as well so custody.decide drops the pending takeover.
+        env["custody_repo"].record_task_result_copy(
+            team_id=TEAM,
+            task_id=tid_pending,
+            sender_agent_id="worker_1",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=clock.now,
+        )
+        await bridge.rearm_awaiting_tasks_if_ready()
+        tk = coord._takeover_tasks.get(tid_pending)
+        if tk is not None:
+            await tk
+        # Source row for worker_1 is now completely retired even though the takeover ended as 'dropped'!
+        assert worker_2.task_manager.runtime_state_store.load_task_runtime_by_owner("worker_1") == []
+
+        # C40(3): Live holder conflict logs event=protocol1_takeover_skipped_live_holder.
+        # Save worker_3's snapshot first while worker_3 holds it, then move custody to worker_live_other
+        # (simulating worker_live_other having taken custody before saving its own snapshot).
+        tid_live = "task_c40_live_other"
+        worker_3 = _real_agent(env["custody_repo"].settings, agent_id="worker_3")
+        _add_confirmed_task(worker_3, tid_live, "stale copy while worker_live_other holds custody")
+        _seed_claimed_task(
+            env,
+            task_id=tid_live,
+            holder_agent_id="worker_live_other",
+            holder_host_id=env["w1_id"],
+            holder_session_id="s-live",
+            claimed_at=clock.now,
+        )
+
+        async def _gone_only_w3(_agent: Any, owner_ids: Sequence[str], **_kw: Any) -> list[str]:
+            return [oid for oid in owner_ids if oid == "worker_3"]
+
+        monkeypatch.setattr(runtime_recovery, "gone_owner_ids", _gone_only_w3)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await runtime_recovery.recover_runtime_after_restart(worker_2)
+        assert "event=protocol1_takeover_skipped_live_holder" in caplog.text
+        assert "worker_live_other" in caplog.text
+        await coord.close()
+
+    asyncio.run(_run())

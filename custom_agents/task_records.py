@@ -80,6 +80,7 @@ class TaskInfo:
             str(takeover_from_agent_id).strip() or None if takeover_from_agent_id is not None else None
         )
         self.fail_stale_on_custody_confirmed: bool = bool(fail_stale_on_custody_confirmed)
+        self.needs_takeover_transition: bool = False
         if not self.task.task_state:
             self.task.task_state = []
         self.task.task_state.append((self.state, datetime.now(timezone.utc).isoformat()))
@@ -136,6 +137,7 @@ class TaskInfo:
             str(takeover_from_agent_id).strip() or None if takeover_from_agent_id is not None else None
         )
         instance.fail_stale_on_custody_confirmed = bool(fail_stale_on_custody_confirmed)
+        instance.needs_takeover_transition = False
         if not instance.task.task_state:
             instance.task.task_state = []
         if not instance.task.execution_history:

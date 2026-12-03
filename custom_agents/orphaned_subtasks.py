@@ -259,13 +259,13 @@ async def stop_report_for_ended_parent(
         partial(_parent_ended, agent.task_manager, parent_task_id=parent_task_id, child_task_id=child_task_id)
     ):
         return False
-    from custom_agents.delegated_work_runtime import send_worker_stop
+    from custom_agents.protocol1_control_work import send_protocol1_task_stop
 
-    await send_worker_stop(
+    await send_protocol1_task_stop(
         agent,
-        worker_agent_id=worker_id,
         task_id=child_task_id,
         reason=PARENT_ENDED_REASON,
+        holder_agent_id=worker_id,
     )
     logger.warning(
         "A worker reported on work whose request already ended; told it to stop. "

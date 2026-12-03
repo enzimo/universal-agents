@@ -993,6 +993,15 @@ async def handle_task_steering_message(
     if task_info is None:
         if steering.steering_type == TaskSteeringType.STATUS:
             return
+        from custom_agents.runtime_recovery import buffer_message_for_pending_takeover
+
+        if buffer_message_for_pending_takeover(
+            agent,
+            steering.target_task_id,
+            kind="task_steering",
+            replay=lambda: handle_task_steering_message(agent, steering, msg_header, msg_meta),
+        ):
+            return
         await _send_steering_status_response(
             agent,
             steering,
@@ -2109,3 +2118,19 @@ async def _guidance_block(
                 )
             )
     return "\n".join(lines)
+
+
+def register_protocol1_steering_hooks() -> None:
+    """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36)."""
+
+    from custom_agents.protocol1_control_work import register_task_steering_hooks
+
+    register_task_steering_hooks(
+        record_guidance_history=_record_guidance_history,
+        saved_proactive_guidance=_saved_proactive_guidance,
+        mid_turn_steering_enabled=mid_turn_steering_enabled,
+    )
+
+
+if "custom_agents.protocol1_control_work" in __import__("sys").modules:
+    register_protocol1_steering_hooks()

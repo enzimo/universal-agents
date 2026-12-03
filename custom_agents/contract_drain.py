@@ -75,6 +75,14 @@ async def drain_agent(agent: Any, reason: str) -> None:
             report()
     # Startup may have been subscribing when the drain began; a repeat leaves those queues too.
     state.left_queues += await _leave_shared_queues(agent)
+    # C37: Stop and clear any pending gone-holder custody takeovers so a draining agent never adopts work.
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
+    cancel_takeovers = getattr(custody_coord, "cancel_pending_takeovers", None)
+    if callable(cancel_takeovers):
+        cancel_takeovers(reason=reason)
     if not state.announced:
         agent._logger.warning(
             "This agent's process runs another message contract than its installation: it takes no new work and "
