@@ -46,7 +46,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerHandbackRecord,
     WorkerLeaseLossEvidenceV1,
 )
-from custom_messages.enums import ControlType, MessageMetaType
+from custom_messages.enums import ControlType, MessageMetaType, ProgressState
 from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.durable_receiver import DeferDelivery
@@ -1802,25 +1802,64 @@ async def test_c54_overtaken_scheduled_rerun_closes_claimed_custody_terminal(
 
 
 # ---------------------------------------------------------------------------
-# C55: Deferred non-request / failed-publish messages never loop holds_work
+# C55 / C60: Deferred non-request preservation & slow backoff retry for failed deferred requests
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_failed_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Deferred non-REQUEST messages are dropped cleanly and never restart wind-down across holds_work polls."""
+    """Deferred non-REQUEST results stay while their local parent is held, drop once unneeded, and
+    failed deferred Task REQUESTs retry on slow bounded backoff without hot-looping (C55/C60)."""
     from custom_agents import contract_drain, lease_loss_wind_down
 
     settings = _sqlite(tmp_path, "c55.db")
     tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
     tm.set_owner_identity("startup_c55", "SW", "team_c55", "Researcher")
 
-    deferred_result = MessageEnvelope(
+    class _StubInbox:
+        def __init__(self, initial: list[MessageEnvelope]) -> None:
+            self.messages = list(initial)
+
+        async def remove_messages(self, ids: set[str]) -> None:
+            self.messages = [m for m in self.messages if m.msg_header.message_id not in ids]
+
+    # (a) Deferred non-REQUEST subtask result (task_id=subtask, parent_task_id=local parent) MUST be
+    # preserved while the local parent task is still held, and dropped once no parent needs it.
+    parent_task = Task(
+        task_id="t_parent_held",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="parent",
+    )
+    tm.add_task(
+        parent_task,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="startup_c55"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    tm.update_main_task_state("t_parent_held", ProgressState.IN_PROGRESS, NOW.isoformat())
+    tm.update_main_task_state("t_parent_held", ProgressState.WAITING, NOW.isoformat())
+
+    subtask_result_for_held_parent = MessageEnvelope(
+        msg_content=Task(
+            task_id="t_sub_1",
+            parent_task_id="t_parent_held",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="subtask done",
+            answer="subtask ok",
+        ),
+        msg_header=MessageHeader(
+            message_id="msg_deferred_subtask_result",
+            from_agent_id="worker_sub",
+            to_routing_path="startup_c55",
+        ),
+        msg_meta=MessageMeta(),
+    )
+    stale_orphan_result = MessageEnvelope(
         msg_content=Task(
             task_id="t_res_1",
-            parent_task_id="root_1",
+            parent_task_id="root_gone",
             task_type=MessageMetaType.RESPONSE,
             problem_statement="done",
             answer="ok",
@@ -1833,14 +1872,7 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
         msg_meta=MessageMeta(),
     )
 
-    class _StubInbox:
-        def __init__(self, initial: list[MessageEnvelope]) -> None:
-            self.messages = list(initial)
-
-        async def remove_messages(self, ids: set[str]) -> None:
-            self.messages = [m for m in self.messages if m.msg_header.message_id not in ids]
-
-    inbox = _StubInbox([deferred_result])
+    inbox = _StubInbox([subtask_result_for_held_parent, stale_orphan_result])
     start_calls = 0
     real_start = lease_loss_wind_down.start_lease_loss_wind_down
 
@@ -1880,6 +1912,22 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
         ),
     )
 
+    dummy_state = lease_loss_wind_down.LeaseLossWindDown(
+        evidence=WorkerLeaseLossEvidenceV1(
+            launch_id=None,
+            lease_lost_at_utc=NOW,
+            reason="other contract",
+            cause=WIND_DOWN_OTHER_CONTRACT,
+        ),
+        deadline=NOW + timedelta(seconds=60),
+        exit_on_complete=False,
+    )
+    await lease_loss_wind_down._drop_stale_deferred_non_requests(agent, dummy_state)
+    # The subtask result for the still-held local parent stays; the orphan result is dropped.
+    assert [m.msg_header.message_id for m in inbox.messages] == ["msg_deferred_subtask_result"]
+
+    # Once the local parent completes (no longer held), draining wind-down drops the remaining non-request.
+    tm.complete_task("t_parent_held", NOW.isoformat())
     await contract_drain.drain_agent(agent, "other contract", cause=WIND_DOWN_OTHER_CONTRACT)
     await asyncio.wait_for(agent._contract_drain.task, timeout=3.0)
     await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
@@ -1907,8 +1955,10 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
         assert await contract_drain.holds_work(agent) is False
     assert start_calls == 1
 
-    # Also test a failed-publish deferred REQUEST: wind-down leaves it once, and repeated holds_work
-    # polls MUST NOT restart start_lease_loss_wind_down for the same failed message_id.
+    # (b)/(c)/(d) Failed deferred Task REQUEST: logs worker_wind_down_incomplete naming the deferred
+    # request message ID, does NOT log worker_wind_down_drained, does NOT hot-loop on immediate polls,
+    # and once the backoff interval passes and NATS recovers, re-arms, drains cleanly, and holds_work
+    # becomes False.
     monkeypatch.setattr(lease_loss_wind_down, "HANDBACK_PUBLISH_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(
         lease_loss_wind_down,
@@ -1931,12 +1981,58 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
         msg_meta=MessageMeta(),
     )
     inbox.messages = [failed_req]
-    assert await contract_drain.holds_work(agent) is True
-    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="test.c55"):
+        assert await contract_drain.holds_work(agent) is True
+        await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
     assert start_calls == 2
+    assert any(
+        "event=worker_wind_down_incomplete" in rec.getMessage()
+        and "msg_deferred_req_fail" in rec.getMessage()
+        for rec in caplog.records
+    )
+    assert not any("event=worker_wind_down_drained" in rec.getMessage() for rec in caplog.records)
+
+    # Immediate polls MUST NOT hot-loop start_lease_loss_wind_down.
     for _ in range(5):
         assert await contract_drain.holds_work(agent) is True
     assert start_calls == 2
+
+    # Backoff helper grows exponentially and caps at DEFERRED_HANDBACK_RETRY_MAX_SECONDS.
+    assert contract_drain._deferred_handback_retry_delay_seconds(0) == contract_drain.DEFERRED_HANDBACK_RETRY_BASE_SECONDS
+    assert (
+        contract_drain._deferred_handback_retry_delay_seconds(1)
+        == min(contract_drain.DEFERRED_HANDBACK_RETRY_MAX_SECONDS, contract_drain.DEFERRED_HANDBACK_RETRY_BASE_SECONDS * 2)
+    )
+    assert contract_drain._deferred_handback_retry_delay_seconds(20) == contract_drain.DEFERRED_HANDBACK_RETRY_MAX_SECONDS
+
+    # Advance past the first retry backoff while NATS is still down -> retries once and bumps retry_attempt.
+    agent._lease_loss_wind_down.finished_at_monotonic -= (
+        contract_drain.DEFERRED_HANDBACK_RETRY_BASE_SECONDS + 1.0
+    )
+    assert await contract_drain.holds_work(agent) is True
+    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    assert start_calls == 3
+    assert agent._lease_loss_wind_down.retry_attempt == 1
+    # Still within 2x backoff window -> immediate polls do not re-arm.
+    for _ in range(3):
+        assert await contract_drain.holds_work(agent) is True
+    assert start_calls == 3
+
+    # NATS recovers and the next retry backoff elapses -> re-arms, publishes handback, logs drained,
+    # and holds_work becomes False!
+    bridge.send_task_handback = AsyncMock(return_value=SimpleNamespace(published=True))
+    agent._lease_loss_wind_down.finished_at_monotonic -= (
+        contract_drain._deferred_handback_retry_delay_seconds(1) + 1.0
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="test.c55"):
+        assert await contract_drain.holds_work(agent) is True
+        await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    assert start_calls == 4
+    assert inbox.messages == []
+    assert await contract_drain.holds_work(agent) is False
+    assert any("event=worker_wind_down_drained" in rec.getMessage() for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -3524,3 +3620,79 @@ async def test_c59_f19_inactive_person_custody_decide_logs_warning(
         and "person_ref=p_gone" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+# ---------------------------------------------------------------------------
+# C61: Escalation notify target reuses cached TeamCustodyRepository off the event loop
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c61_escalation_notify_target_reuses_custody_repo_off_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_resolve_escalation_notify_target reuses get_team_custody_repository and runs .get() in a worker thread."""
+    import threading
+
+    from custom_agents import worker_interruption_escalation as esc
+
+    settings = _sqlite(tmp_path, "c61.db")
+    repo = TeamCustodyRepository(settings)
+    repo.record_task_request_copy(
+        replace(
+            _req(
+                team_id="team_c61",
+                task_id="t_c61",
+                requester_target="edge",
+                requester_id="gw_c61",
+                person_ref="alice",
+            ),
+            delivery_ref="deliv_c61",
+        )
+    )
+
+    loop_thread_id = threading.get_ident()
+    get_thread_ids: list[int] = []
+    real_get = repo.get
+
+    def _spy_get(team_id: str, task_id: str) -> Any:
+        get_thread_ids.append(threading.get_ident())
+        return real_get(team_id, task_id)
+
+    monkeypatch.setattr(repo, "get", _spy_get)
+    # Fail loudly if _resolve_escalation_notify_target tries to construct a fresh repository!
+    def _forbid_init(*_a: Any, **_kw: Any) -> None:
+        raise AssertionError("must reuse cached custody repo")
+
+    monkeypatch.setattr(TeamCustodyRepository, "__init__", _forbid_init)
+
+    lead = SimpleNamespace(
+        id="lead_c61",
+        name="Lead",
+        team_id="team_c61",
+        is_team_lead=True,
+        _protocol1_work_bridge=SimpleNamespace(team_custody_repo=repo),
+        task_manager=SimpleNamespace(storage_settings=settings),
+        _logger=logging.getLogger("test.c61"),
+    )
+    hb_rec = WorkerHandbackRecord(
+        handback_id="hb_c61",
+        team_id="team_c61",
+        worker_agent_id="worker_1",
+        worker_named_agent_type="Researcher",
+        evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="lease lost"),
+        handed_back=HandedBackTaskV1(
+            task_id="t_c61",
+            disposition=HANDBACK_INTERRUPTED,
+            prior_state="in_progress",
+            task=Task(task_id="t_c61", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+            header=MessageHeader(from_agent_id="agent_internal", response_routing_key="agent_internal"),
+            meta=MessageMeta(),
+        ),
+    )
+
+    route, delivery_ref = await esc._resolve_escalation_notify_target(lead, hb_rec)
+    assert route == "edge:gw_c61"
+    assert delivery_ref == "deliv_c61"
+    assert len(get_thread_ids) == 1
+    assert get_thread_ids[0] != loop_thread_id

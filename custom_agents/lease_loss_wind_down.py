@@ -43,6 +43,7 @@ limit (``custom_agents.worker_interruption_escalation``).
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -127,6 +128,8 @@ class LeaseLossWindDown:
     exit_on_complete: bool = True
     last_remaining_ids: frozenset[str] = field(default_factory=frozenset)
     last_remaining_deferred_ids: frozenset[str] = field(default_factory=frozenset)
+    finished_at_monotonic: Optional[float] = None
+    retry_attempt: int = 0
     task: Optional[asyncio.Task[Any]] = None
 
 
@@ -167,6 +170,7 @@ def start_lease_loss_wind_down(
     cause: WindDownCause = WIND_DOWN_LEASE_LOST,
     recent_scheduler_errors: Sequence[str] = (),
     exit_on_complete: bool = True,
+    retry_attempt: int = 0,
 ) -> Optional[LeaseLossWindDown]:
     """Begin winding down once; the returned state owns the background task.
 
@@ -197,6 +201,7 @@ def start_lease_loss_wind_down(
         evidence=evidence,
         deadline=now + timedelta(seconds=limits.lease_loss_wait_timeout_seconds),
         exit_on_complete=exit_on_complete,
+        retry_attempt=max(0, int(retry_attempt)),
     )
     agent._lease_loss_wind_down = state
     # Its record says at once that it takes no more work (UniversalAgent._report_record_state,
@@ -312,6 +317,12 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             custody = await agent.task_manager.operations_runtime.run(
                 partial(_classify_custody, agent.task_manager)
             )
+            inbox = getattr(agent, "deferred_inbox", None)
+            prev_deferred_req_ids = frozenset(
+                deferred_item_id(item)
+                for item in (list(inbox.messages) if inbox is not None else ())
+                if is_deferred_task_request(item)
+            )
             state.resumable_task_ids.update(info.task.task_id for info in custody.resumable)
             for task_info in custody.running:
                 await _finish_or_hand_back_running_task(agent, state, task_info)
@@ -343,9 +354,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 for group in (custody.running, custody.not_started, custody.resumable)
                 for info in group
             ]
-            if recheck_ids == prev_ids and not (
-                frozenset(recheck_deferred_req_ids) - state.last_remaining_deferred_ids
-            ):
+            if recheck_ids == prev_ids and frozenset(recheck_deferred_req_ids) <= prev_deferred_req_ids:
                 # No progress on these tasks/deferred requests in this pass; stop spinning.
                 break
             state.last_remaining_deferred_ids = frozenset(recheck_deferred_req_ids)
@@ -379,17 +388,22 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             ]
             state.last_remaining_ids = frozenset(remaining_ids)
             inbox = getattr(agent, "deferred_inbox", None)
-            state.last_remaining_deferred_ids = frozenset(
+            remaining_deferred_req_ids = [
                 deferred_item_id(item)
                 for item in (list(inbox.messages) if inbox is not None else ())
-            )
-            if remaining_ids:
+                if is_deferred_task_request(item)
+            ]
+            state.last_remaining_deferred_ids = frozenset(remaining_deferred_req_ids)
+            state.finished_at_monotonic = time.monotonic()
+            if remaining_ids or remaining_deferred_req_ids:
                 agent._logger.warning(
-                    "Startup worker wind-down ended while tasks are still held locally (C50). "
-                    "event=worker_wind_down_incomplete agent_id=%s cause=%s remaining_task_ids=%s",
+                    "Startup worker wind-down ended while tasks or deferred requests are still held locally (C50/C60). "
+                    "event=worker_wind_down_incomplete agent_id=%s cause=%s remaining_task_ids=%s "
+                    "remaining_deferred_request_ids=%s",
                     agent.id,
                     state.evidence.cause,
                     remaining_ids,
+                    remaining_deferred_req_ids,
                 )
             else:
                 agent._logger.info(
@@ -600,8 +614,24 @@ async def _hand_back_deferred_requests(agent: Any, state: LeaseLossWindDown) -> 
         await inbox.remove_messages(handed_back_ids)
 
 
+def _active_local_task_and_subtask_ids(task_manager: Any) -> set[str]:
+    """Return active local task IDs plus delegated subtask IDs whose local parent is still active (C60)."""
+
+    custody = _classify_custody(task_manager)
+    active = {
+        info.task.task_id
+        for group in (custody.running, custody.not_started, custody.resumable)
+        for info in group
+    }
+    subtask_map = getattr(getattr(task_manager, "task_state", None), "subtask_to_parent_map", None) or {}
+    for subtask_id, parent_id in subtask_map.items():
+        if parent_id in active:
+            active.add(subtask_id)
+    return active
+
+
 async def _drop_stale_deferred_non_requests(agent: Any, state: LeaseLossWindDown) -> None:
-    """Discard non-REQUEST deferred messages (results, steering) once no local task needs them (C55)."""
+    """Discard non-REQUEST deferred messages (results, steering) once no local task needs them (C55/C60)."""
 
     inbox = getattr(agent, "deferred_inbox", None)
     if inbox is None:
@@ -612,21 +642,19 @@ async def _drop_stale_deferred_non_requests(agent: Any, state: LeaseLossWindDown
     messages = list(inbox.messages)
     if not messages:
         return
-    custody = await agent.task_manager.operations_runtime.run(
-        partial(_classify_custody, agent.task_manager)
+    active_task_ids = await agent.task_manager.operations_runtime.run(
+        partial(_active_local_task_and_subtask_ids, agent.task_manager)
     )
-    active_task_ids = {
-        info.task.task_id
-        for group in (custody.running, custody.not_started, custody.resumable)
-        for info in group
-    }
     to_drop: set[str] = set()
     for envelope in messages:
         if is_deferred_task_request(envelope):
             continue
         content = getattr(envelope, "msg_content", None)
-        target_task_id = getattr(content, "task_id", None) or getattr(content, "parent_task_id", None)
-        if target_task_id and str(target_task_id) in active_task_ids:
+        referenced_ids = (
+            getattr(content, "parent_task_id", None),
+            getattr(content, "task_id", None),
+        )
+        if any(tid and str(tid) in active_task_ids for tid in referenced_ids):
             continue
         msg_id = getattr(getattr(envelope, "msg_header", None), "message_id", None)
         if isinstance(msg_id, str) and msg_id:

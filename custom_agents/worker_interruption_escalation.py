@@ -23,6 +23,7 @@ of an unbroken streak, so a still-failing schedule produces bounded reminders.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
@@ -168,10 +169,21 @@ async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) 
     await notify_requester_of_escalation(agent, handback, reason)
 
 
-def _resolve_escalation_notify_target(
+def _lookup_escalation_custody_row(agent: Any, task_id: str) -> Any:
+    """Read the team custody row using the agent's cached repository (runs off the event loop, C61)."""
+
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    custody_repo = get_team_custody_repository(agent)
+    if custody_repo is None:
+        return None
+    return custody_repo.get(str(getattr(agent, "team_id", "")), task_id)
+
+
+async def _resolve_escalation_notify_target(
     agent: Any, handback: WorkerHandbackRecord
 ) -> tuple[Optional[str], Optional[str]]:
-    """Resolve the gateway/edge notification route and delivery_ref from custody or task metadata (C59).
+    """Resolve the gateway/edge notification route and delivery_ref from custody or task metadata (C59/C61).
 
     Never addresses a ``UserNotification`` (``person.notify``) to an agent id.
     """
@@ -180,7 +192,6 @@ def _resolve_escalation_notify_target(
         _configured_gateway_response_route,
         _is_gateway_outbound_route,
     )
-    from storage.team_custody_repository import TeamCustodyRepository
 
     handed_back = handback.handed_back
     gateway_context = getattr(handed_back.meta, "gateway_context", None)
@@ -188,14 +199,12 @@ def _resolve_escalation_notify_target(
     has_person = bool(getattr(gateway_context, "canonical_user_id", None))
 
     row: Any = None
-    storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
-    if storage_settings is not None:
-        try:
-            row = TeamCustodyRepository(storage_settings).get(
-                str(getattr(agent, "team_id", "")), handed_back.task_id
-            )
-        except Exception:  # noqa: BLE001 - fall back to header/gateway metadata when store unavailable
-            row = None
+    try:
+        row = await asyncio.to_thread(
+            _lookup_escalation_custody_row, agent, handed_back.task_id
+        )
+    except Exception:  # noqa: BLE001 - fall back to header/gateway metadata when store unavailable
+        row = None
 
     if row is not None:
         if row.delivery_ref and not delivery_ref:
@@ -230,7 +239,7 @@ async def notify_requester_of_escalation(
     """Tell the person why the handed-back task was stopped without sending a non-holder task.result."""
 
     handed_back = handback.handed_back
-    routing_key, resolved_delivery_ref = _resolve_escalation_notify_target(agent, handback)
+    routing_key, resolved_delivery_ref = await _resolve_escalation_notify_target(agent, handback)
     if not routing_key:
         agent._logger.info(
             "Skipped escalation UserNotification because task has no person/edge route. "

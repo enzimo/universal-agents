@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
@@ -60,7 +61,24 @@ from custom_messages.contracts.worker_handback_v1 import (
 
 # How often a pool worker checks whether its running turns ended before it winds down.
 TURN_POLL_SECONDS = 1.0
+# Slow bounded backoff before re-arming a completed startup-worker wind-down pass when
+# deferred Task REQUEST handbacks previously failed (C60). Prevents hot-looping on
+# 0.5s/5s drain polls while recovering automatically once NATS becomes reachable again.
+DEFERRED_HANDBACK_RETRY_BASE_SECONDS = 30.0
+DEFERRED_HANDBACK_RETRY_MAX_SECONDS = 300.0
 _LOGGER = logging.getLogger(__name__)
+
+
+def _deferred_handback_retry_delay_seconds(retry_attempt: int) -> float:
+    """Return bounded exponential backoff delay (seconds) before retrying failed deferred handbacks."""
+
+    exponent = max(0, min(int(retry_attempt), 10))
+    return float(
+        min(
+            DEFERRED_HANDBACK_RETRY_MAX_SECONDS,
+            DEFERRED_HANDBACK_RETRY_BASE_SECONDS * (2**exponent),
+        )
+    )
 
 
 def _can_hand_back_on_drain(agent: Any) -> bool:
@@ -241,8 +259,10 @@ async def holds_work(agent: Any) -> bool:
     # finished, only remaining deferred Task REQUESTs count (non-request entries such as stale
     # results or steering cannot be handed back and must not wedge drain or trigger re-arm loops, C55).
     has_deferred = bool(deferred_requests) if wind_down is not None else bool(deferred_items)
-    # CON-3 / FA-5: If a startup worker's wind-down finished while a late task or request was
-    # admitted, re-arm wind-down only for genuinely new IDs not already left by the previous pass.
+    # CON-3 / FA-5 / C60: If a startup worker's wind-down finished while a late task or request
+    # was admitted, re-arm immediately for genuinely new IDs; if previously failed deferred Task
+    # REQUESTs remain, retry on a slow bounded backoff so drain recovers once NATS comes back
+    # without hot-looping on every 0.5s/5s poll.
     if (unfinished or has_deferred) and wind_down is not None and wind_down_task is not None and wind_down_task.done():
         drain_state = getattr(agent, "_contract_drain", None)
         prior_remaining: frozenset[str] = getattr(wind_down, "last_remaining_ids", frozenset())
@@ -252,18 +272,31 @@ async def holds_work(agent: Any) -> bool:
         has_new_unfinished = bool(frozenset(unfinished) - prior_remaining)
         deferred_request_ids = frozenset(deferred_item_id(item) for item in deferred_requests)
         has_new_deferred = bool(deferred_request_ids - prior_remaining_deferred)
+        finished_at = getattr(wind_down, "finished_at_monotonic", None)
+        prior_retry = int(getattr(wind_down, "retry_attempt", 0))
+        retry_delay = _deferred_handback_retry_delay_seconds(prior_retry)
+        retry_due = (
+            bool(deferred_requests)
+            and finished_at is not None
+            and (time.monotonic() - finished_at) >= retry_delay
+        )
+        should_exit = getattr(agent, "_should_exit", None)
+        exiting = bool(should_exit is not None and should_exit.is_set())
         if (
-            (has_new_unfinished or has_new_deferred)
+            (has_new_unfinished or has_new_deferred or retry_due)
+            and not exiting
             and drain_state is not None
             and drain_state.holds_back_unstarted
             and not wind_down.exit_on_complete
             and _can_hand_back_on_drain(agent)
         ):
+            next_retry_attempt = 0 if (has_new_unfinished or has_new_deferred) else prior_retry + 1
             start_lease_loss_wind_down(
                 agent,
                 reason=drain_state.reason,
                 cause=drain_state.cause,
                 exit_on_complete=False,
+                retry_attempt=next_retry_attempt,
             )
     return bool(unfinished) or has_deferred
 
