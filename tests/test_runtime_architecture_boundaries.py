@@ -13,6 +13,31 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# Folders that never hold project runtime code, even when they are tracked.
+NON_RUNTIME_PARTS = frozenset({".venv", "tests", "target", "node_modules", "deleteme"})
+
+
+@cache
+def _project_python_files() -> tuple[Path, ...]:
+    """Return the project's own Python files: tracked, or new and not ignored.
+
+    Asking git instead of walking the folder keeps virtualenvs and caches that
+    tools create inside the checkout (CI builds ``.ci-skillspector`` here) out of
+    every whole-repository check, while a new module a contributor has not
+    committed yet is still checked.
+    """
+
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    paths = (REPO_ROOT / relative for relative in sorted(set(filter(None, listed.split("\0")))))
+    # A tracked file deleted in the working tree is still listed until staged.
+    return tuple(path for path in paths if path.is_file())
+
 # Services whose staged plans are applied through apply_change
 # (access_control.changes): they describe a plan and apply it with the
 # approval they are given, and never decide authority themselves.
@@ -147,14 +172,7 @@ def _loads_agent_catalog_composition(path: Path) -> bool:
 
 @cache
 def _runtime_module_graph() -> dict[str, set[str]]:
-    paths = [
-        path
-        for path in REPO_ROOT.rglob("*.py")
-        if not any(
-            part in {".venv", "tests", "target", "node_modules", "deleteme"}
-            for part in path.relative_to(REPO_ROOT).parts
-        )
-    ]
+    paths = _production_python_files()
     modules = {
         (
             ".".join(path.relative_to(REPO_ROOT).parts[:-1])
@@ -549,8 +567,8 @@ def test_moved_endpoint_primitives_are_not_imported_from_model_providers() -> No
         "endpoint_address",
     }
     violations: list[tuple[str, str]] = []
-    for path in REPO_ROOT.rglob("*.py"):
-        if any(part in {".venv", "target", "node_modules", "deleteme"} for part in path.relative_to(REPO_ROOT).parts):
+    for path in _project_python_files():
+        if any(part in NON_RUNTIME_PARTS - {"tests"} for part in path.relative_to(REPO_ROOT).parts):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -940,11 +958,8 @@ NATS_CLIENT_NAMES = ("_js", "js", "jetstream", "_nc", "nc", "nats_client")
 def _production_python_files() -> list[Path]:
     return [
         path
-        for path in REPO_ROOT.rglob("*.py")
-        if not any(
-            part in {".venv", "tests", "target", "node_modules", "deleteme"}
-            for part in path.relative_to(REPO_ROOT).parts
-        )
+        for path in _project_python_files()
+        if not any(part in NON_RUNTIME_PARTS for part in path.relative_to(REPO_ROOT).parts)
     ]
 
 
