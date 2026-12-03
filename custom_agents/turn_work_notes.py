@@ -45,7 +45,7 @@ from typing import Any, Iterable, Mapping, Optional
 from custom_agents.structured_llm_messages import is_worker_result_escalation
 from custom_agents.tool_step_results import is_not_run_tool_result
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, written_by_this_task
 from custom_messages.enums import MessageMetaType
 
 # History entry ``details["event"]`` for a saved turn note.
@@ -284,11 +284,7 @@ def note_summary(details: Mapping[str, Any]) -> str:
 def is_turn_work_note(entry: TaskHistoryEntry) -> bool:
     # High-importance child history is copied into its parent. It remains
     # useful history, but cannot become this task's own turns or wait count.
-    return (
-        isinstance(entry.details, Mapping)
-        and entry.details.get("event") == TURN_WORK_EVENT
-        and not entry.details.get(BUBBLED_ENTRY_ID_KEY)
-    )
+    return written_by_this_task(entry, events=TURN_WORK_EVENT)
 
 
 def turn_work_notes(task: Optional[Task]) -> list[TaskHistoryEntry]:
