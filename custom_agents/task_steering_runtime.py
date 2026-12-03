@@ -71,7 +71,7 @@ import asyncio
 from functools import partial
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
@@ -133,7 +133,6 @@ from custom_messages.enums import (
     TaskSteeringStatusCode,
     TaskSteeringType,
 )
-from id_generation import new_id
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
@@ -545,53 +544,34 @@ class GuidanceForwarding:
     failed: tuple[tuple[str, Optional[str]], ...] = ()
 
 
-def _forwarded_guidance_envelope(
-    agent: Any, steering: TaskSteering, subtask: Any, subtask_meta: Any, holder_id: str, msg_meta: MessageMeta,
-) -> MessageEnvelope:
-    """The copy of the guidance for one delegated subtask, addressed to the worker holding it.
+async def send_task_steer(
+    agent: Any,
+    *,
+    holder_agent_id: str,
+    task_id: str,
+    steer_id: str,
+    action_type: str,
+    guidance_source: Optional[str] = None,
+    guidance_text: Optional[str] = None,
+    attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
+    replied_message: Optional[Any] = None,
+    person_steering_id: Optional[str] = None,
+) -> Any:
+    """Send a signed protocol 1 ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``holder_agent_id`` (A2)."""
 
-    Its id is ``<guidance key>:<subtask id>``, the same on every attempt: NATS drops a repeat
-    within its duplicate window and the worker ignores a key it already saved, so passing the
-    guidance on again is safe.
-    """
+    from custom_agents.protocol1_control_work import send_protocol1_task_steer
 
-    forwarded = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id=subtask.task_id,
-        target_correlation_id=getattr(subtask_meta, "msg_correlation_id", None) or steering.target_correlation_id,
-        conversation_id=steering.conversation_id or getattr(msg_meta, "conversation_id", None),
-        target_named_agent_type=getattr(subtask_meta, "to_named_agent_type", None),
-        guidance_text=_forwarded_guidance_text(steering),
-        # A worker keeps no files from guidance (module docstring); the
-        # lead's model sees them and names them in a new delegation. The
-        # text says how many came, so the worker knows they exist.
-        attachments=[],
-        replied_message=(
-            steering.replied_message.model_copy(deep=True) if steering.replied_message is not None else None
-        ),
-        status=TaskSteeringStatus.PENDING,
-        expires_at=steering.expires_at,
-        idempotency_key=f"{steering.idempotency_key or steering.steering_id}:{subtask.task_id}",
-    )
-    return MessageEnvelope(
-        msg_content=forwarded,
-        msg_header=MessageHeader(
-            from_agent_id=agent.id,
-            to_routing_path=holder_id,
-            response_routing_key=None,
-            agent_signature="",
-            idempotency_key=forwarded.idempotency_key or forwarded.steering_id,
-        ),
-        msg_meta=MessageMeta(
-            from_agent_name=agent.name,
-            to_agent_name=getattr(subtask_meta, "to_agent_name", None),
-            to_named_agent_type=forwarded.target_named_agent_type,
-            msg_correlation_id=new_id("corr_id"),
-            conversation_id=forwarded.conversation_id,
-            requester_type=RequesterType.AGENT_REQUESTER,
-            is_response_requested=False,
-            request_timezone=getattr(msg_meta, "request_timezone", None),
-        ),
+    return await send_protocol1_task_steer(
+        agent,
+        holder_agent_id=holder_agent_id,
+        task_id=task_id,
+        steer_id=steer_id,
+        action_type=action_type,
+        guidance_source=guidance_source,
+        guidance_text=guidance_text,
+        attachments=attachments,
+        replied_message=replied_message,
+        person_steering_id=person_steering_id,
     )
 
 
@@ -781,17 +761,15 @@ async def _forward_proactive_guidance_to_pending_subtasks(
     steering: TaskSteering,
     msg_meta: MessageMeta,
 ) -> GuidanceForwarding:
-    """Pass the lead's guidance on to the workers holding the task's delegated subtasks.
+    """Pass the lead's guidance on to the workers holding the task's delegated subtasks via protocol 1 ``task.steer`` (A2).
 
-    Each goes to the holder's own control mailbox (``agent.<id>.control``), durably, which the
-    worker reads while it works (plan decision 59: the old queued mailbox until phase 3, where
-    it becomes ``task.steer``). The holder comes from team-wide task custody, then the
-    parent's delegated-task records (``delegated_work_runtime.current_holders``), and for a
-    subtask asked of an agent by name, last from the team's directory. A subtask no worker
-    has taken yet gets none: nothing would read it until then. A holder whose copy could not
-    be sent, or a subtask whose holder could not be read, is reported back as failed with a
-    warning; the others still get theirs. Until message contract step 7d this went to every
-    agent on the operational subject, and the holder picked it out.
+    Each goes to ``work.control.<holder>`` as a signed protocol 1 ``task.steer`` frame
+    (``action.type='guidance'``, ``source='person_as_is'``) with deterministic ``steer_id`` for
+    replay deduplication. The holder comes from team-wide task custody, then the parent's
+    delegated-task records (``delegated_work_runtime.current_holders``), and for a subtask asked
+    of an agent by name, last from the team's directory. A subtask no worker has taken yet gets
+    none. A holder whose frame could not be sent, or a subtask whose holder could not be read, is
+    reported back as failed with a warning; the others still get theirs.
     """
 
     pending = await _pending_delegated_subtasks(agent, task_id)
@@ -799,6 +777,7 @@ async def _forward_proactive_guidance_to_pending_subtasks(
         return GuidanceForwarding()
 
     from custom_agents.delegated_work_runtime import current_holders
+    from custom_agents.protocol1_control_work import deterministic_steer_id
 
     unreadable = False
     try:
@@ -816,6 +795,8 @@ async def _forward_proactive_guidance_to_pending_subtasks(
         )
     forwarded_count = 0
     failed: list[tuple[str, Optional[str]]] = []
+    steering_key = steering.idempotency_key or steering.steering_id
+    forwarded_text = _forwarded_guidance_text(steering)
     for subtask, subtask_meta in pending:
         target_agent_name = getattr(subtask_meta, "to_agent_name", None)
         holder_id = holders.get(subtask.task_id) or (
@@ -829,9 +810,22 @@ async def _forward_proactive_guidance_to_pending_subtasks(
                                    "event=task_steering_forward_no_holder task_id=%s subtask_id=%s",
                                    agent.id, task_id, subtask.task_id)
             continue
-        envelope = _forwarded_guidance_envelope(agent, steering, subtask, subtask_meta, holder_id, msg_meta)
+        steer_id = deterministic_steer_id(steering_key, task_id=subtask.task_id)
         try:
-            await agent.team_comms.send_message(message=envelope, routing_key=holder_id)
+            await send_task_steer(
+                agent,
+                holder_agent_id=holder_id,
+                task_id=subtask.task_id,
+                steer_id=steer_id,
+                action_type="guidance",
+                guidance_source="person_as_is",
+                guidance_text=forwarded_text,
+                # Unvetted gateway attachments stay with the lead on this forward path (C06);
+                # verified UA1_BLOBS attachments are passed directly via send_task_steer.
+                attachments=(),
+                replied_message=steering.replied_message,
+                person_steering_id=steering.steering_id,
+            )
         except Exception as exc:
             failed.append((subtask.task_id, holder_id))
             agent._logger.warning(
@@ -998,6 +992,15 @@ async def handle_task_steering_message(
     task_info = await _find_target_task_info(agent, steering)
     if task_info is None:
         if steering.steering_type == TaskSteeringType.STATUS:
+            return
+        from custom_agents.runtime_recovery import buffer_message_for_pending_takeover
+
+        if buffer_message_for_pending_takeover(
+            agent,
+            steering.target_task_id,
+            kind="task_steering",
+            replay=lambda: handle_task_steering_message(agent, steering, msg_header, msg_meta),
+        ):
             return
         await _send_steering_status_response(
             agent,
@@ -2115,3 +2118,15 @@ async def _guidance_block(
                 )
             )
     return "\n".join(lines)
+
+
+def register_protocol1_steering_hooks() -> None:
+    """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36, C45)."""
+
+    from custom_agents.protocol1_control_work import register_task_steering_hooks
+
+    register_task_steering_hooks(
+        record_guidance_history=_record_guidance_history,
+        saved_proactive_guidance=_saved_proactive_guidance,
+        mid_turn_steering_enabled=mid_turn_steering_enabled,
+    )

@@ -152,9 +152,10 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Stage 1 = step 6a (DB chat/attachment migration + person task/query/notification work drain).
 # Stage 2 = step 6b (credential form, manual signup, and tool setup work drain + retired SignupAutomationResult cleanup).
 # Stage 3 = step 7a (agent-to-agent credential/signup legacy work drain into UA1_DLQ_<team>).
-CURRENT_UPGRADE_STAGE: Final[int] = 3
+# Stage 4 = step 7b (WorkerTaskHandbackV1 wrapper drain/conversion + runtime_task_custody migration and drop).
+CURRENT_UPGRADE_STAGE: Final[int] = 4
 
-# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, and 7a.
+# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, 7a, and 7b.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "UserNotification",
@@ -166,6 +167,7 @@ _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
         "SecureCredentialCollectionRequest",
         "SecureCredentialCollectionResult",
         "SignupAutomationRequest",
+        "WorkerTaskHandbackV1",
     }
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
@@ -189,6 +191,17 @@ class DeadLetterRoomInsufficientError(RuntimeError):
     """``UA1_DLQ_<team>`` lacks room for the old queued messages in ``<prefix>_WORK``."""
 
 
+GATEWAY_WORK_UPGRADE_ISSUE_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "unconvertible_chat_fields",
+        "legacy_attachment",
+        "deferred_message_removed",
+        "queued_message_set_aside",
+        "invalid_settled_handback",
+    }
+)
+
+
 @dataclass(frozen=True)
 class GatewayWorkUpgradeIssue:
     """One upgrade item requiring an administrator Access Inbox notice (never silently dropped)."""
@@ -198,6 +211,7 @@ class GatewayWorkUpgradeIssue:
         "legacy_attachment",
         "deferred_message_removed",
         "queued_message_set_aside",
+        "invalid_settled_handback",
     ]
     table: str
     record_id: str
@@ -217,6 +231,7 @@ class GatewayWorkUpgradeCounts:
     attachments_converted: int = 0
     attachments_unconvertible: int = 0
     deferred_messages_removed: int = 0
+    worker_handbacks_converted: int = 0
     queued_messages_set_aside: int = 0
     obsolete_consumers_deleted: int = 0
 
@@ -230,6 +245,7 @@ class GatewayWorkUpgradeCounts:
             "attachments_converted": self.attachments_converted,
             "attachments_unconvertible": self.attachments_unconvertible,
             "deferred_messages_removed": self.deferred_messages_removed,
+            "worker_handbacks_converted": self.worker_handbacks_converted,
             "queued_messages_set_aside": self.queued_messages_set_aside,
             "obsolete_consumers_deleted": self.obsolete_consumers_deleted,
         }
@@ -808,6 +824,7 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
         "DeliveryReceipt",
         "AutomationMessage",
         "SignupAutomationResult",
+        "WorkerTaskHandbackV1",
     ):
         return str(msg_cls)
     if "notification_id" in content and "urgency" in content and "text" in content:
@@ -841,6 +858,7 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
                 and '"AutomationMessage"' not in raw_messages
                 and '"signup_request_id"' not in raw_messages
                 and '"SignupAutomationResult"' not in raw_messages
+                and '"WorkerTaskHandbackV1"' not in raw_messages
             ):
                 continue
         parsed = json.loads(raw_messages)
@@ -1481,6 +1499,10 @@ def classify_legacy_work_message(
         if msg_class in _MOVED_GATEWAY_CLASSES:
             return True, msg_class
         return False, msg_class
+    # Stage 4 (Step 7b, C09): non-operational ControlInstruction and agent-to-agent TaskSteering
+    # sitting in <prefix>_WORK moved to protocol 1 (task.stop / task.steer).
+    if msg_class in ("ControlInstruction", "TaskSteering"):
+        return True, msg_class
     if msg_class in ("Task", "TaskQuery") and _is_gateway_user_requester_envelope(raw_bytes, msg_class):
         return True, msg_class
     return False, msg_class
@@ -1894,18 +1916,12 @@ def _load_pending_report(path: Path, team_id: str) -> list[GatewayWorkUpgradeIss
     raw_issues = body.get("issues")
     if not isinstance(raw_issues, list):
         return []
-    valid_categories = {
-        "unconvertible_chat_fields",
-        "legacy_attachment",
-        "deferred_message_removed",
-        "queued_message_set_aside",
-    }
     loaded: list[GatewayWorkUpgradeIssue] = []
     for item in raw_issues:
         if not isinstance(item, Mapping):
             continue
         category = item.get("category")
-        if category not in valid_categories:
+        if category not in GATEWAY_WORK_UPGRADE_ISSUE_CATEGORIES:
             continue
         loaded.append(
             GatewayWorkUpgradeIssue(
@@ -2008,6 +2024,9 @@ def _report_issues(
         ]),
         ("Obsolete deferred messages removed", [
             i for i in issues if i.category == "deferred_message_removed"
+        ]),
+        ("Historical settled handback rows that could not be converted", [
+            i for i in issues if i.category == "invalid_settled_handback"
         ]),
     ]
     summary_lines = [
@@ -2144,6 +2163,249 @@ def _ensure_gateway_scheduled_targets_table(conn: Any, dialect: SqlDialect) -> N
         )
 
 
+def _convert_worker_task_handbacks(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
+    """Convert ``worker_task_handbacks`` rows from legacy ``WorkerTaskHandbackV1`` to ``WorkerHandbackRecord``.
+
+    Converts legacy attachment/chat fields, removes obsolete ``message_class``, and explicitly
+    accepts settled handbacks (``status != 'received'``) whose ``worker_agent_id`` exceeds 32
+    characters (Decision 105). For a settled historical row that still fails validation, records
+    a plain-language upgrade issue and continues; fails only for an unsettled ``received`` row
+    that the team lead still has to act on (C23). Idempotent across repeated runs on SQLite and
+    PostgreSQL.
+    """
+
+    from custom_messages.contracts.worker_handback_v1 import WorkerHandbackRecord
+    from storage.worker_handback_repository import (
+        HANDBACK_STATUS_INVALID_SETTLED,
+        HANDBACK_STATUS_RECEIVED,
+        PENDING_CLOSE_TO_CLOSED,
+    )
+
+    if not _table_exists(conn, dialect, "worker_task_handbacks"):
+        return
+    existing_cols = _table_columns(conn, dialect, "worker_task_handbacks")
+    if "payload_json" not in existing_cols:
+        return
+    p = dialect.bind
+    has_team = "team_id" in existing_cols
+    has_status = "status" in existing_cols
+    has_updated_at = "updated_at" in existing_cols
+    unsettled_statuses = frozenset({HANDBACK_STATUS_RECEIVED, *PENDING_CLOSE_TO_CLOSED})
+    where = ""
+    params: tuple[Any, ...] = ()
+    if has_team:
+        where = f" WHERE (team_id = {p} OR team_id IS NULL)"
+        params = (ctx.team_id,)
+    select_cols = "handback_id, status, payload_json" if has_status else "handback_id, NULL, payload_json"
+    rows = conn.execute(
+        f"SELECT {select_cols} FROM worker_task_handbacks{where}",
+        params,
+    ).fetchall()
+
+    def _quarantine_invalid_settled(hb_id: Any, status_val: Any) -> None:
+        if not has_status or str(status_val) == HANDBACK_STATUS_INVALID_SETTLED:
+            return
+        if has_updated_at:
+            set_clause = f"status = {p}, updated_at = {p}"
+            upd_params: list[Any] = [HANDBACK_STATUS_INVALID_SETTLED, ctx.now.isoformat(), hb_id]
+        else:
+            set_clause = f"status = {p}"
+            upd_params = [HANDBACK_STATUS_INVALID_SETTLED, hb_id]
+        if has_team:
+            conn.execute(
+                f"UPDATE worker_task_handbacks SET {set_clause} "
+                f"WHERE handback_id = {p} AND (team_id = {p} OR team_id IS NULL)",
+                (*upd_params, ctx.team_id),
+            )
+        else:
+            conn.execute(
+                f"UPDATE worker_task_handbacks SET {set_clause} WHERE handback_id = {p}",
+                tuple(upd_params),
+            )
+
+    def _record_or_raise_invalid(hb_id: Any, status_val: Any, exc: Exception) -> None:
+        detail = str(exc).splitlines()[0][:200]
+        is_settled = status_val is not None and str(status_val) not in unsettled_statuses
+        if not is_settled:
+            raise RuntimeError(
+                f"Unsettled handback row {hb_id} in worker_task_handbacks could not be upgraded "
+                f"(status={status_val}): {detail}"
+            ) from exc
+        if str(status_val) == HANDBACK_STATUS_INVALID_SETTLED:
+            return
+        _quarantine_invalid_settled(hb_id, status_val)
+        ctx.issues.append(
+            GatewayWorkUpgradeIssue(
+                category="invalid_settled_handback",
+                table="worker_task_handbacks",
+                record_id=str(hb_id),
+                reason=(
+                    "A historical settled handback record did not match the current record format "
+                    f"and was quarantined as {HANDBACK_STATUS_INVALID_SETTLED} (previous status={status_val})."
+                ),
+                detail=detail,
+            )
+        )
+        LOGGER.warning(
+            "Quarantined an invalid historical settled handback row during upgrade. "
+            "event=gateway_work_upgrade_invalid_settled_handback handback_id=%s status=%s error=%s",
+            hb_id,
+            status_val,
+            detail,
+        )
+
+    for row in rows:
+        handback_id, row_status, raw = _row_values(row)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            doc = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001 - C23: tolerate corrupt settled historical rows
+            _record_or_raise_invalid(handback_id, row_status, exc)
+            continue
+        if not isinstance(doc, dict):
+            _record_or_raise_invalid(
+                handback_id, row_status, ValueError(f"expected JSON object, got {type(doc).__name__}")
+            )
+            continue
+        changed = False
+        had_legacy_class = False
+        if _raw_may_contain_legacy_data(raw):
+            doc, tree_changed = _convert_json_tree(
+                doc,
+                ctx=ctx,
+                table="worker_task_handbacks.payload_json",
+                record_id=str(handback_id),
+                convert_chat_fields=True,
+            )
+            changed = changed or tree_changed
+        if doc.get("message_class") == "WorkerTaskHandbackV1":
+            doc = {k: v for k, v in doc.items() if k != "message_class"}
+            changed = True
+            had_legacy_class = True
+        if changed:
+            if had_legacy_class or "handed_back" in doc:
+                try:
+                    # Validate converted durable record (allows settled >32-char worker_agent_id, Decision 105).
+                    validated = WorkerHandbackRecord.model_validate(doc)
+                    serialized = validated.model_dump_json()
+                except Exception as exc:  # noqa: BLE001 - C23: tolerate invalid settled historical rows
+                    _record_or_raise_invalid(handback_id, row_status, exc)
+                    continue
+            else:
+                serialized = canonical_json(doc)
+            if has_team:
+                conn.execute(
+                    f"UPDATE worker_task_handbacks SET payload_json = {p} "
+                    f"WHERE handback_id = {p} AND (team_id = {p} OR team_id IS NULL)",
+                    (serialized, handback_id, ctx.team_id),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE worker_task_handbacks SET payload_json = {p} WHERE handback_id = {p}",
+                    (serialized, handback_id),
+                )
+            if had_legacy_class:
+                ctx.counts.worker_handbacks_converted += 1
+        elif has_status and str(row_status) != HANDBACK_STATUS_INVALID_SETTLED:
+            try:
+                WorkerHandbackRecord.model_validate(doc)
+            except Exception as exc:  # noqa: BLE001 - F6/DI-4: quarantine unreadable historical settled rows
+                _record_or_raise_invalid(handback_id, row_status, exc)
+                continue
+
+
+def _retire_legacy_runtime_custody_table(conn: Any, dialect: SqlDialect) -> None:
+    """Idempotently migrate remaining ``runtime_task_custody`` rows into ``team_services_task_custody`` and drop the old table (A4)."""
+
+    if not _table_exists(conn, dialect, "runtime_task_custody"):
+        return
+    from storage.team_custody_repository import ensure_team_custody_schema
+
+    # ensure_team_custody_schema creates team_services_task_custody if absent, copies remaining
+    # rows idempotently (ON CONFLICT DO NOTHING), and drops runtime_task_custody + its index.
+    ensure_team_custody_schema(conn, dialect)
+
+
+def _run_stage4_manager_upgrade(
+    manager_storage: StorageSettings | None,
+    *,
+    layout: Any,
+    team_id: str,
+    now: datetime,
+    counts: GatewayWorkUpgradeCounts,
+    persist_issues: Callable[[Sequence[GatewayWorkUpgradeIssue]], None],
+) -> list[GatewayWorkUpgradeIssue]:
+    """For stage-1/2/3 -> stage-4 upgrades, convert legacy handbacks, prune deferred ``WorkerTaskHandbackV1``, and drop ``runtime_task_custody`` (C23, A4)."""
+
+    if manager_storage is None:
+        return []
+    connect = _open_connection_if_exists(manager_storage)
+    if connect is None:
+        return []
+    dialect = _dialect_for(manager_storage)
+    p = dialect.bind
+    ensure_delivery_ref_key(layout)
+    delivery_refs = DeliveryRefs.load(layout, team_id)
+    ctx = _UpgradeContext(
+        team_id=team_id,
+        now=now,
+        delivery_refs=delivery_refs,
+        counts=counts,
+        issues=[],
+    )
+    with connect() as conn:
+        if dialect == SQLITE:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            _convert_worker_task_handbacks(conn, dialect, ctx)
+            if _table_exists(conn, dialect, "agent_deferred_messages"):
+                lock_clause = " ORDER BY owner_agent_id FOR UPDATE" if dialect == POSTGRES else ""
+                rows = conn.execute(
+                    f"SELECT owner_agent_id, messages_json FROM agent_deferred_messages "
+                    f"WHERE (team_id = {p} OR team_id IS NULL){lock_clause}",
+                    (team_id,),
+                ).fetchall()
+                for row in rows:
+                    owner_agent_id, raw_messages = _row_values(row)
+                    if not raw_messages or '"WorkerTaskHandbackV1"' not in raw_messages:
+                        continue
+                    parsed = json.loads(raw_messages)
+                    if not isinstance(parsed, list):
+                        continue
+                    kept: list[Any] = []
+                    row_changed = False
+                    for idx, item in enumerate(parsed):
+                        if _deferred_item_obsolete_class(item) == "WorkerTaskHandbackV1":
+                            msg_id = str((item.get("msg_header") or {}).get("message_id") or f"idx:{idx}")
+                            counts.deferred_messages_removed += 1
+                            ctx.issues.append(
+                                GatewayWorkUpgradeIssue(
+                                    category="deferred_message_removed",
+                                    table="agent_deferred_messages",
+                                    record_id=f"{owner_agent_id}:{msg_id}",
+                                    reason="obsolete_wrapper_WorkerTaskHandbackV1",
+                                    detail="Removed retired WorkerTaskHandbackV1 deferred wrapper entry.",
+                                )
+                            )
+                            row_changed = True
+                            continue
+                        kept.append(item)
+                    if row_changed:
+                        conn.execute(
+                            f"UPDATE agent_deferred_messages SET messages_json = {p} WHERE owner_agent_id = {p}",
+                            (canonical_json(kept), owner_agent_id),
+                        )
+            _retire_legacy_runtime_custody_table(conn, dialect)
+            if ctx.issues:
+                persist_issues(ctx.issues)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return ctx.issues
+
+
 def _convert_manager_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeContext) -> None:
     """Convert all agent-side tables on the manager connection inside one uncommitted transaction."""
 
@@ -2152,18 +2414,11 @@ def _convert_manager_database(conn: Any, dialect: SqlDialect, ctx: _UpgradeConte
     if _table_exists(conn, dialect, "scheduled_messages"):
         begin_schema_setup(conn, "storage.schedule_repository")
         ensure_column(conn, "scheduled_messages", "delivery_ref", "TEXT", logger=LOGGER)
+    _retire_legacy_runtime_custody_table(conn, dialect)
     _convert_active_task_runtime(conn, dialect, ctx)
     _convert_retired_task_runtime(conn, dialect, ctx)
     _convert_agent_deferred_messages(conn, dialect, ctx)
-    _convert_simple_json_columns(
-        conn,
-        dialect,
-        ctx,
-        table="worker_task_handbacks",
-        pk_column="handback_id",
-        json_columns=("payload_json",),
-        team_column="team_id",
-    )
+    _convert_worker_task_handbacks(conn, dialect, ctx)
     _convert_scheduled_messages(conn, dialect, ctx)
     _convert_simple_json_columns(
         conn,
@@ -2374,13 +2629,14 @@ def upgrade_gateway_work(
         counts.obsolete_consumers_deleted = deleted_consumers
 
     # 3. Database conversion:
-    #    - Stage 0 -> 3 (0.9 upgrade): run full stage-1 chat/attachment/target conversions plus stage-2 cleanup.
-    #    - Stage 1 -> 3 (step-6a instance): skip stage-1 DB conversions and only prune retired
-    #      SignupAutomationResult deferred rows (C03).
-    #    - Stage 2 -> 3 (step-6b instance): skip stage-1 and stage-2 DB conversions; only NATS <prefix>_WORK
-    #      drain ran above for newly moved Step 7a agent-to-agent credential/signup frames (F17).
+    #    - Stage 0 -> 4 (0.9 upgrade): run full stage-1..4 conversions (including handback conversion and
+    #      runtime_task_custody migration + drop).
+    #    - Stage 1 -> 4 (step-6a instance): run stage-2 deferred SignupAutomationResult cleanup plus stage-4
+    #      handback conversion, WorkerTaskHandbackV1 deferred cleanup, and runtime_task_custody migration + drop.
+    #    - Stage 2/3 -> 4 (step-6b/7a instance): run stage-4 handback conversion, WorkerTaskHandbackV1 deferred
+    #      cleanup, and runtime_task_custody migration + drop.
     ctx: _UpgradeContext | None = None
-    stage2_deferred_issues: list[GatewayWorkUpgradeIssue] = []
+    stage_incremental_issues: list[GatewayWorkUpgradeIssue] = []
     if prior_stage < 1:
         has_any_db = any(
             _open_connection_if_exists(st) is not None
@@ -2404,19 +2660,31 @@ def upgrade_gateway_work(
             )
         elif nats_issues:
             _persist_issues(nats_issues)
-    elif prior_stage < 2:
-        stage2_deferred_issues = _remove_stage2_obsolete_deferred_messages(
-            manager_storage,
-            team_id=team_id,
-            counts=counts,
-            persist_issues=_persist_issues,
-        )
-        if nats_issues and not stage2_deferred_issues:
+    else:
+        if prior_stage < 2:
+            stage_incremental_issues.extend(
+                _remove_stage2_obsolete_deferred_messages(
+                    manager_storage,
+                    team_id=team_id,
+                    counts=counts,
+                    persist_issues=_persist_issues,
+                )
+            )
+        if prior_stage < 4:
+            stage_incremental_issues.extend(
+                _run_stage4_manager_upgrade(
+                    manager_storage,
+                    layout=config.layout,
+                    team_id=team_id,
+                    now=moment,
+                    counts=counts,
+                    persist_issues=_persist_issues,
+                )
+            )
+        if nats_issues and not stage_incremental_issues:
             _persist_issues(nats_issues)
-    elif nats_issues:
-        _persist_issues(nats_issues)
 
-    new_issues = ctx.issues if ctx is not None else [*nats_issues, *stage2_deferred_issues]
+    new_issues = ctx.issues if ctx is not None else [*nats_issues, *stage_incremental_issues]
     all_issues = _merge_issues(persisted_issues, new_issues)
     notice_stored = _report_issues(manager_storage, team_id=team_id, issues=all_issues, now=moment)
     if all_issues:

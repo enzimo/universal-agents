@@ -41,10 +41,7 @@ from functools import partial
 from typing import Any, Sequence
 
 from custom_agents.pending_work_runtime import start_owned_task
-from custom_messages.contracts.control_v1 import ControlInstruction, Instruction
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import ControlType, RequesterType
+from custom_messages.contracts.routing_v1 import MessageHeader
 from custom_agents.runtime_snapshot_codec import LeftOutDelegation
 
 logger = logging.getLogger(__name__)
@@ -253,7 +250,7 @@ async def stop_report_for_ended_parent(
     child_task_id: str,
     msg_header: MessageHeader,
 ) -> bool:
-    """Tell the reporting worker to stop work whose parent ended; True when sent."""
+    """Tell the reporting worker to stop work whose parent ended over protocol 1; True when sent."""
 
     worker_id = getattr(msg_header, "from_agent_id", None)
     if not worker_id or worker_id == agent.id:
@@ -262,28 +259,14 @@ async def stop_report_for_ended_parent(
         partial(_parent_ended, agent.task_manager, parent_task_id=parent_task_id, child_task_id=child_task_id)
     ):
         return False
-    stop = MessageEnvelope(
-        msg_content=ControlInstruction(
-            type=ControlType.CONTROL_MSG,
-            instruction=Instruction(instruction="stop"),
-            target_task_id=child_task_id,
-            reason=PARENT_ENDED_REASON,
-            cascade_to_subtasks=True,
-        ),
-        msg_meta=MessageMeta(
-            from_agent_name=getattr(agent, "name", None),
-            followup_to_task_id=child_task_id,
-            requester_type=RequesterType.AGENT_REQUESTER,
-            is_response_requested=False,
-        ),
-        msg_header=MessageHeader(
-            from_agent_id=agent.id,
-            to_routing_path=worker_id,
-            response_routing_key=agent.id,
-            agent_signature="",
-        ),
+    from custom_agents.protocol1_control_work import send_protocol1_task_stop
+
+    await send_protocol1_task_stop(
+        agent,
+        task_id=child_task_id,
+        reason=PARENT_ENDED_REASON,
+        holder_agent_id=worker_id,
     )
-    await agent.team_comms.send_message(message=stop, routing_key=worker_id)
     logger.warning(
         "A worker reported on work whose request already ended; told it to stop. "
         "event=orphaned_subtask_stop_sent task_id=%s parent_task_id=%s worker_agent_id=%s",

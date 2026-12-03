@@ -147,8 +147,10 @@ async def test_core_operational_fanout_is_not_replayed() -> None:
     team_id = new_id("nats_ops")
     mapper = NatsSubjectMapper(team_id=team_id)
     async with LiveNatsClient(team_id) as client:
+        from custom_messages.contracts.task_v1 import TaskStatus
+
         envelope = MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="live only"),
+            msg_content=TaskStatus(status_type=MessageMetaType.REQUEST, task_id="live_only"),
             msg_meta=MessageMeta(from_agent_name="TestAgent"),
             msg_header=MessageHeader(
                 from_agent_id="test_agent_001",

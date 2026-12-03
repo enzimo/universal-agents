@@ -31,10 +31,21 @@ class RuntimeCustodyLost(RuntimeRecoveryConflict):
     when a complete durable effect may consume that message.
     """
 
-    def __init__(self, owner_agent_id: str, store: CustodyStore) -> None:
-        super().__init__(f"Saved {store.value} of {owner_agent_id} now belongs to another agent.")
+    def __init__(
+        self,
+        owner_agent_id: str,
+        store: CustodyStore,
+        *,
+        lost_task_ids: tuple[str, ...] = (),
+    ) -> None:
+        if lost_task_ids:
+            detail = f"Saved {store.value} task(s) {list(lost_task_ids)} of {owner_agent_id} now belong to another agent."
+        else:
+            detail = f"Saved {store.value} of {owner_agent_id} now belongs to another agent."
+        super().__init__(detail)
         self.owner_agent_id = owner_agent_id
         self.store = store
+        self.lost_task_ids: tuple[str, ...] = tuple(str(tid) for tid in lost_task_ids if tid)
 
 
 @dataclass(frozen=True)

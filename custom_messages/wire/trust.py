@@ -380,6 +380,20 @@ class TrustStore:
     def agent_session(self, installation: str, team: str, session: str) -> Optional[AgentSession]:
         return self._sessions.get((installation, team, session))
 
+    def agent_sessions_of_agent(self, installation: str, team: str, agent: str) -> list[AgentSession]:
+        """Every held session of ``agent`` on ``team`` in ``installation``, ordered by ``started_at``."""
+
+        return sorted(
+            (
+                session
+                for session in self._sessions.values()
+                if session.installation == installation
+                and session.team == team
+                and session.agent == agent
+            ),
+            key=lambda session: session.started_at,
+        )
+
     def agreement(self, peer: str) -> Optional[Agreement]:
         return self._agreements.get(peer)
 

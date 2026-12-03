@@ -38,6 +38,10 @@ class TaskSnapshotRecord(SnapshotRecord):
     custody_token: Optional[int] = Field(default=None, ge=1)
     custody_sequence: int = Field(default=0, ge=0)
     custody_window: Optional[Dict[str, Any]] = None
+    # Former holder agent id when this task is an adopted gone-holder takeover awaiting custody.decide (C26).
+    takeover_from_agent_id: Optional[str] = None
+    # True when restart_executing_task_grace_seconds expired on recovery while awaiting custody confirmation (C28).
+    fail_stale_on_custody_confirmed: bool = False
 
     @model_validator(mode="after")
     def consistent_task_identity(self) -> Self:

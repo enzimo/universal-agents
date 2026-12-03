@@ -949,12 +949,22 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
                 "parent_task_id": "t_sub_1",
             },
         }).encode()),
+        # Stage 4 (Step 7b): non-operational TaskSteering, ControlInstruction, and WorkerTaskHandbackV1 move to protocol 1.
+        (1_000_011, f"{prefix}.agent.lead_1.control", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
+        }).encode()),
+        (1_000_012, f"{prefix}.agent.worker_1.control", json.dumps({
+            "msg_content": {"message_class": "ControlInstruction", "type": "control"},
+        }).encode()),
+        (1_000_013, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "WorkerTaskHandbackV1", "handback_id": "hb_stream_1"},
+        }).encode()),
     ]
 
     kept_payloads = [
-        # 10. TaskSteering stays untouched
-        (10, f"{prefix}.agent.lead_1.control", json.dumps({
-            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
+        # 10. Step 8 gateway response TaskSteering(STATUS) stays untouched
+        (10, f"{prefix}.gateway.user_queue.response", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "status"},
         }).encode()),
         # 13. Delegated worker task on type.<worker>.work stays untouched until step 10 cleanup
         (13, f"{prefix}.type.researcher.work", json.dumps({
@@ -1005,24 +1015,20 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         subject_prefix=prefix,
         now=NOW,
     )
-    assert set_aside == 18
+    assert set_aside == len(moved_payloads)
     assert deleted_consumers == 3
-    assert len(issues) == 18
+    assert len(issues) == len(moved_payloads)
     assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
     assert set(roomy_js.streams[work_stream]) == {10, 13}
-    assert [seq for _s, seq in roomy_js.deleted_seqs] == [
-        1, 2, 3, 4, 5, 6, 7, 1_000_000,
-        1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
-        1_000_008, 1_000_009, 1_000_010,
-    ]
+    assert [seq for _s, seq in roomy_js.deleted_seqs] == [seq for seq, _subj, _raw in moved_payloads]
     # C68: O(existing_messages) RPCs via next=True despite the 1,000,000-sequence gap!
     assert roomy_js.get_msg_calls == len(moved_payloads) + len(kept_payloads)
 
-    # Check dlq.notice frames: 17 raw copies + 18 notices (oversized #7 has raw.stored=False).
+    # Check dlq.notice frames: 19 raw copies + 20 notices (oversized #7 has raw.stored=False).
     raw_pubs = [p for p in roomy_js.published if ".dlq.raw." in p[0]]
     notice_pubs = [p for p in roomy_js.published if ".dlq.notice." in p[0]]
-    assert len(raw_pubs) == 17
-    assert len(notice_pubs) == 18
+    assert len(raw_pubs) == len(moved_payloads) - 1
+    assert len(notice_pubs) == len(moved_payloads)
     notices_by_seq = {
         json.loads(payload)["body"]["original"]["stream_sequence"]: json.loads(payload)["body"]
         for _subj, payload, _hdrs in notice_pubs
@@ -1030,7 +1036,7 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
     for seq in (
         1, 2, 3, 4, 5, 6, 1_000_000,
         1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
-        1_000_008, 1_000_009, 1_000_010,
+        1_000_008, 1_000_009, 1_000_010, 1_000_011, 1_000_012, 1_000_013,
     ):
         assert notices_by_seq[seq]["reason"] == "upgrade_old_format"
         assert notices_by_seq[seq]["raw"]["stored"] is True
@@ -2509,10 +2515,9 @@ def test_stage2_deferred_pruning_acquires_write_lock_sqlite_and_postgres_sql(
 def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_and_is_idempotent(
     tmp_path: Path,
 ) -> None:
-    """F17: Bumping CURRENT_UPGRADE_STAGE to 3 ensures Step 6b (stage: 2) instances drain Step 7a
-    legacy credential/signup frames from <prefix>_WORK without re-running stage-1/stage-2 DB steps."""
+    """F17 / C23: Upgrading from stage 2 runs the stage-3/4 drain and writes CURRENT_UPGRADE_STAGE."""
 
-    assert CURRENT_UPGRADE_STAGE == 3
+    assert CURRENT_UPGRADE_STAGE == 4
     config = _make_config(tmp_path / "stage2_to_3")
     marker_path = config.layout.gateway_work_upgrade_path
     marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2550,11 +2555,212 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
     assert res.counts.expected_hosts_backfilled == 0
     assert gateway_work_upgrade_done(config) is True
     marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    assert marker["stage"] == 3
+    assert marker["stage"] == CURRENT_UPGRADE_STAGE
 
-    # Second run is a clean idempotent no-op at stage 3.
+    # Second run is a clean idempotent no-op at the current stage.
     def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
-        raise AssertionError("stage-3 marker must short-circuit before touching NATS")
+        raise AssertionError("current-stage marker must short-circuit before touching NATS")
 
     res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
     assert res2.already_done is True
+
+
+def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_issue_and_drops_runtime_custody(
+    tmp_path: Path,
+) -> None:
+    """C23 + A4: Upgrading from stage 3 to stage 4:
+    1. Drains WorkerTaskHandbackV1 via _MOVED_ALWAYS_CLASSES.
+    2. Converts valid legacy WorkerTaskHandbackV1 rows in worker_task_handbacks.
+    3. Records a plain-language GatewayWorkUpgradeIssue for an invalid settled historical row
+       without failing the upgrade, while failing loudly if an unsettled ('received') row is corrupt.
+    4. Migrates legacy runtime_task_custody rows into team_services_task_custody and drops runtime_task_custody.
+    5. Is strictly idempotent on re-run."""
+
+    from instance_upgrades.gateway_work import _MOVED_ALWAYS_CLASSES
+    from storage.team_custody_repository import TeamCustodyRepository
+    from storage.worker_handback_repository import WorkerHandbackRepository
+
+    assert CURRENT_UPGRADE_STAGE == 4
+    assert "WorkerTaskHandbackV1" in _MOVED_ALWAYS_CLASSES
+
+    config = _make_config(tmp_path / "stage3_to_4")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 3, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert gateway_work_upgrade_done(config) is False
+
+    storage = config.manager_storage_settings
+    WorkerHandbackRepository(storage)
+    db_path = Path(str(storage.sqlite_path))
+    valid_legacy = {
+        "schema_version": 1,
+        "message_class": "WorkerTaskHandbackV1",
+        "handback_id": "hb_stage4_valid",
+        "team_id": TEAM,
+        "worker_agent_id": "worker_legacy_over_32_characters_for_stage4_upgrade_test",
+        "worker_named_agent_type": "Researcher",
+        "evidence": {
+            "launch_id": "launch_stage4_1",
+            "lease_lost_at_utc": NOW.isoformat(),
+            "reason": "stale_launch_lease",
+            "recent_scheduler_errors": [],
+            "cause": "launch_lease_lost",
+        },
+        "handed_back": {
+            "task_id": "task_stage4_valid",
+            "disposition": "not_started",
+            "prior_state": "accepted",
+            "task": {
+                "message_class": "Task",
+                "task_id": "task_stage4_valid",
+                "task_type": "request",
+                "problem_statement": "Legacy task",
+            },
+            "header": {"from_agent_id": "lead_1"},
+            "meta": {},
+            "schedule_id": None,
+            "dispatched_actions": [],
+        },
+    }
+    now_iso = NOW.isoformat()
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_stage4_valid", TEAM, "task_stage4_valid", valid_legacy["worker_agent_id"],
+                "not_started", "redispatched", now_iso, now_iso, json.dumps(valid_legacy),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_stage4_bad_settled", TEAM, "task_stage4_bad", "worker_old",
+                "interrupted", "superseded", now_iso, now_iso, "{not-valid-json",
+            ),
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS runtime_task_custody (
+                team_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                holder_agent_id TEXT NOT NULL,
+                holder_named_agent_type TEXT,
+                claimed_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, task_id)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO runtime_task_custody(team_id,task_id,holder_agent_id,holder_named_agent_type,claimed_at) "
+            "VALUES (?,?,?,?,?)",
+            (TEAM, "task_legacy_custody_s4", "worker_legacy", "Researcher", now_iso),
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY,
+                owner_agent_name TEXT,
+                team_id TEXT,
+                owner_named_agent_type TEXT,
+                messages_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO agent_deferred_messages(owner_agent_id,owner_agent_name,team_id,"
+            "owner_named_agent_type,messages_json,updated_at) VALUES (?,?,?,?,?,?)",
+            (
+                "lead_1",
+                "Lead",
+                TEAM,
+                "TeamArchitect",
+                json.dumps([
+                    {
+                        "msg_header": {"message_id": "def_hb_s4_1", "from_agent_id": "worker_old"},
+                        "msg_content": {"message_class": "WorkerTaskHandbackV1", "handback_id": "hb_def_1"},
+                    }
+                ]),
+                now_iso,
+            ),
+        )
+        conn.commit()
+
+    drain_calls = 0
+
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal drain_calls
+        drain_calls += 1
+        return (
+            1,
+            0,
+            [
+                GatewayWorkUpgradeIssue(
+                    category="queued_message_set_aside",
+                    table=f"{TEAM.upper()}_WORK",
+                    record_id="seq:91",
+                    reason="upgrade_old_format",
+                    detail="class=WorkerTaskHandbackV1, copy_id=1234567890abcdef",
+                )
+            ],
+        )
+
+    res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
+    assert res.already_done is False
+    assert drain_calls == 1
+    assert res.counts.queued_messages_set_aside == 1
+    assert res.counts.worker_handbacks_converted == 1
+    assert res.counts.deferred_messages_removed == 1
+    assert any(
+        issue.category == "invalid_settled_handback" and issue.record_id == "hb_stage4_bad_settled"
+        for issue in res.issues
+    )
+    assert gateway_work_upgrade_done(config) is True
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == 4
+
+    with sqlite3.connect(str(db_path)) as conn:
+        migrated_payload = json.loads(
+            conn.execute(
+                "SELECT payload_json FROM worker_task_handbacks WHERE handback_id = 'hb_stage4_valid'"
+            ).fetchone()[0]
+        )
+        assert "message_class" not in migrated_payload
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
+            ).fetchone()
+            is None
+        )
+    loaded = WorkerHandbackRepository(storage).list_for_task(TEAM, "task_stage4_valid")
+    assert len(loaded) == 1
+    migrated_custody = TeamCustodyRepository(storage).get(TEAM, "task_legacy_custody_s4")
+    assert migrated_custody is not None and migrated_custody.holder_agent_id == "worker_legacy"
+
+    def _forbid(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("stage-4 marker must short-circuit")
+
+    assert upgrade_gateway_work(config, drain_work_stream=_forbid, now=NOW).already_done is True
+
+    # Unsettled ('received') corrupt handback MUST fail the upgrade loudly.
+    bad_cfg = _make_config(tmp_path / "stage3_to_4_unsettled_corrupt")
+    bad_marker = bad_cfg.layout.gateway_work_upgrade_path
+    bad_marker.parent.mkdir(parents=True, exist_ok=True)
+    bad_marker.write_text(
+        json.dumps({"team_id": TEAM, "stage": 3, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    bad_storage = bad_cfg.manager_storage_settings
+    WorkerHandbackRepository(bad_storage)
+    with sqlite3.connect(str(bad_storage.sqlite_path)) as conn:
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_stage4_bad_received", TEAM, "task_stage4_bad_r", "worker_old",
+                "interrupted", "received", now_iso, now_iso, "{corrupt-unsettled",
+            ),
+        )
+        conn.commit()
+    with pytest.raises(RuntimeError, match="Unsettled handback row hb_stage4_bad_received"):
+        upgrade_gateway_work(bad_cfg, drain_work_stream=lambda _c, _n: (0, 0, []), now=NOW)

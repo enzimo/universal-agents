@@ -1426,7 +1426,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
 
         drain_calls: list[tuple[str, int]] = []
 
-        async def drain_agent(_agent: Any, reason: str) -> None:
+        async def drain_agent(_agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
             drain_calls.append((reason, threading.get_ident()))
 
         host = AgentProcessHost(
@@ -1985,7 +1985,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         user_queue_postfix="user_queue",
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
-        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=3)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=3)),
     )
     dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
     gw_ctx = GatewayContext(
@@ -2221,12 +2221,22 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    # Step 7b/9 wrappers remain allowed on legacy agent subjects.
+    # Step 7b refuses non-operational agent-to-agent TaskSteering; Step 8 (.operational) and Step 9 remain allowed.
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
 
+    assert _is_legacy_moved_gateway_delivery(
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
     assert not _is_legacy_moved_gateway_delivery(
-        TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="root_1"),
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        transport_subject=f"{TEAM}.operational",
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
 
@@ -2328,7 +2338,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
         _logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
-        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=2)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=2)),
         team_comms=SimpleNamespace(send_message=legacy_send),
     )
 
@@ -2779,7 +2789,7 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
     from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
     from runtime_settings.instance_layout import InstanceLayout
 
-    async def _noop_drain(_agent: Any, _reason: str) -> None:
+    async def _noop_drain(_agent: Any, _reason: str, *, cause: str = "other_message_contract") -> None:
         return None
 
     host = AgentProcessHost(

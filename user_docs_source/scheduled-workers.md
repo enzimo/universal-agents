@@ -908,14 +908,19 @@ worker then winds down instead of continuing without custody:
   with a message to the requester.
 - The worker exits once it holds no unfinished task.
 
-A pool worker winds down the same way, without any fault, when an upgrade
-leaves its process on a different message format (message contract) than the
-rest of the installation: it stops taking new work, finishes the turns it is
-running, and then winds down as above, with the deadline counted from then.
-Tasks it returns this way do not count as interruptions. The TeamLead and the
-agents started with the instance can't hand work back during such an upgrade:
-they finish what they already started, including a timed wait of up to 24
-hours, before their old process can be replaced.
+Both pool workers and startup workers wind down the same way, without any fault,
+when an upgrade leaves their process on a different message format (message
+contract) than the rest of the installation, or when their partition is handed
+over to another host: they stop taking new work, finish the turns they are
+running, hand back unstarted and queued tasks via protocol 1 `task.handback`,
+and apply `agent.schedule_workers.lease_loss_wait_timeout_seconds` (30 minutes
+by default) to already-started tasks waiting on a reply or timed wait. Tasks
+returned for another message contract or a partition handover do not count as
+interruptions. Pool workers exit once they hold no unfinished tasks; startup
+workers stay attached until the host flushes outboxes and closes their session.
+Only the TeamLead does not hand back person requests during a drain: it finishes
+already-admitted person requests, including a timed wait of up to 24 hours,
+before the old process is replaced.
 
 The TeamLead sends returned tasks to another worker of the same type, starting
 one when none is available, and the result still goes to whoever asked. A task

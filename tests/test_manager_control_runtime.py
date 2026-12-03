@@ -9,6 +9,7 @@ import logging
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,10 +25,7 @@ from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from custom_messages.contracts.access_v2 import PersonStanding
-from custom_messages.contracts.control_v1 import (
-    ControlInstruction,
-    ManagerRuntimeWorkCommand,
-)
+from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -427,6 +425,12 @@ async def test_runtime_work_command_cancels_the_complete_owned_execution_graph(
     )
 
     comms = _CaptureComms()
+    sent_stops: list[dict[str, Any]] = []
+
+    async def _send_task_stop(**kwargs: Any) -> SimpleNamespace:
+        sent_stops.append(dict(kwargs))
+        return SimpleNamespace(published=True, entry_id="stop_1")
+
     agent = TurnHost(
         id="manager_1",
         name="Manager",
@@ -434,6 +438,11 @@ async def test_runtime_work_command_cancels_the_complete_owned_execution_graph(
         team_id=config.gateway.team_id,
         task_manager=task_manager,
         team_comms=comms,
+        _protocol1_work_bridge=SimpleNamespace(
+            send_task_stop=_send_task_stop,
+            send_task_result=AsyncMock(),
+            send_delegated_task_result=AsyncMock(),
+        ),
         named_agent_type_queue_map={
             "WebResearchAgent": "team_control_WebResearchAgent"
         },
@@ -481,12 +490,8 @@ async def test_runtime_work_command_cancels_the_complete_owned_execution_graph(
     assert task_manager.get_task_info(other.task_id) is not None
     assert task_manager.is_execution_cancelled(root.task_id)
     assert task_manager.is_execution_cancelled(child.task_id)
-    stop_signals = [
-        message.msg_content
-        for message in comms.messages
-        if isinstance(message.msg_content, ControlInstruction)
-    ]
-    assert [signal.target_task_id for signal in stop_signals] == [child.task_id]
+    assert [stop["task_id"] for stop in sent_stops] == [child.task_id]
+    assert [stop["holder_agent_id"] for stop in sent_stops] == ["worker_exact"]
 
 
 @pytest.mark.asyncio

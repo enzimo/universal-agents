@@ -539,8 +539,10 @@ from a queue therefore does nothing for that host.
 with `run_context.sign` (carrying `claim_token` and optionally `root_task_id` so the
 signed `root_task` token binds directly to `/body/work/root_task_id` when dispatched on
 protocol 1). A team lead host (`lead_host`) may also call `run_context.sign` with
-`claim_purpose` (`lead_memory_review` or `lead_owner_escalation`, without `claim_token`)
-so lead-initiated memory reviews and system-schedule escalations carry real per-run
+`claim_purpose` (`lead_memory_review`, `lead_owner_escalation`, or
+`lead_handback_redispatch`, without `claim_token`)
+so lead-initiated memory reviews, system-schedule escalations, and redispatched
+interrupted scheduled worker runs carry real per-run
 `root_task` tokens rather than standing permits (which `verify_frame` refuses outside
 `schedules.install`). Only a scheduler signs a run's token, so a scheduler
 answers it: the scheduler serves the team services' audience at its own address,
@@ -637,13 +639,25 @@ and moves reach an agent on its control queue, which its host reads even while e
 busy ("An agent's two queues"), so a renewal never waits behind work the agent cannot start
 yet.
 
-**Moving a task.** The requester (the lead's model through `custody.decide`, or a team rule)
-moves a task to another holder only:
+**Moving a task.** A requester (`lead_host`), a replacement same-type worker
+(`worker_host`, taking over a gone holder's saved work), or the `gateway` sends
+`custody.decide` (`senders: [lead_host, worker_host, gateway]`, optional `authority`)
+to move a task to another holder only:
 1. after the holder's window ended, by the team services' count above;
 2. after the holder handed the task back (`task.handback`);
 3. after the holder's host was retired: an administrator revoked its certificate, which the
    revocations record lists, so the host can never act again;
 4. by a person's override in the gateway.
+
+A `worker_host` may only reassign an active `claimed` task of its own agent type to its own
+agent id; `lead_host` and `gateway` may reassign to an agent or pool target (with `gateway`
+overrides requiring a verified person command token).
+
+**Stopping and withdrawing a task (Decision 53).** `task.stop` carries `copy_to: [work.team]`
+so `team_services` records `stop_requested` alongside direct delivery to `work.control.<holder>`.
+When the task is still unclaimed in `UA1_POOL_WORK_<team>` or a partition stream,
+`team_services` withdraws the queued message directly (requesters hold no direct stream-delete
+permission) and answers any racing late claimant with `custody.moved` (`reason: "withdrawn"`).
 
 Otherwise the team services refuse `custody.decide` with `custody_window_open`. Its
 `window_ends_at` is the earliest time the move can succeed by their count, clock tolerance

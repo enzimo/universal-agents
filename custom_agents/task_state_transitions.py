@@ -146,7 +146,7 @@ def record_blocker_with_history(
 
     Rolls back both in-memory mutations if persistence raises (while this agent
     still holds the same ``TaskInfo``), and returns ``False`` if custody of this
-    task was released during the write (``TaskCustodyTakenOver``).
+    task was released during the write.
     """
 
     task_info = host.get_task_info(task_id)
@@ -201,7 +201,7 @@ def resume_wait_from_note(
     no duplicate notes on retry). If the task is not ready to queue after
     removing the wait (for example, a pending recoverable pause), rolls back
     every mutation, logs, and returns ``False``. Also guards rollback and return
-    value against both ``TaskCustodyTakenOver`` and ``RuntimeCustodyLost``.
+    value against ``RuntimeCustodyLost`` and released tasks.
     """
 
     task_info = manager.get_task_info(task_id)

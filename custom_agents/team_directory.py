@@ -344,14 +344,24 @@ async def _failure_step_failed(agent: Any, task_id: str, parent_task_id: Optiona
 
 
 async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
-    """Whether the subtask still waits in the departed agent's mailbox, untaken: then it may be failed.
+    """Whether the subtask still waits in the departed agent's mailbox, untaken: then it may be failed (C07).
 
-    True only when its record says nobody took it and its message could be withdrawn from the
-    work stream, or when it has no record (delegated before records existed). Anything that
-    cannot be told is left to the watchdog (module docstring).
+    Reads ``delegated_tasks`` and ``team_services_task_custody`` (never deletes from JetStream
+    directly): returns True only when no worker holds or took the task (custody state in
+    ``{STATE_QUEUED, STATE_WITHDRAWN, STATE_EXPIRED_UNSENT}`` with ``holder_agent_id is None``,
+    or no custody row yet while delegated status is still queued / pre-record) and emits
+    protocol 1 ``task.stop`` to ``work.team`` so ``team_services`` marks ``STATE_WITHDRAWN``
+    and withdraws any remaining stream message.
     """
 
-    from custom_agents.delegated_work_runtime import delegated_tasks
+    from custom_agents.delegated_work_runtime import delegated_tasks, send_worker_stop
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+    from storage.delegated_task_repository import DELEGATED_QUEUED
+    from storage.team_custody_repository import (
+        STATE_EXPIRED_UNSENT,
+        STATE_QUEUED,
+        STATE_WITHDRAWN,
+    )
 
     def kept(why: str, event: str, holder: Optional[str] = None) -> bool:
         agent._logger.info("[%s] A subtask sent to the departed agent's mailbox is not failed: %s. event=%s "
@@ -359,32 +369,47 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
                            agent.id, task_id, departed_id, holder)
         return False
 
+    def _read_records() -> tuple[Any, Any]:
+        team_id = str(agent.team_id)
+        record = delegated_tasks(agent).get(team_id, task_id)
+        custody_repo = get_team_custody_repository(agent)
+        custody_row = custody_repo.get(team_id, task_id) if custody_repo is not None else None
+        return record, custody_row
+
     try:
-        record = await agent.task_manager.operations_runtime.run(delegated_tasks(agent).get, str(agent.team_id),
-                                                                 task_id)
+        record, custody_row = await agent.task_manager.operations_runtime.run(_read_records)
     except Exception:
         agent._logger.exception("[%s] Whether a subtask was taken could not be read; it is left to the subtask "
                                 "watchdog. event=team_agent_left_subtask_unread agent_id=%s subtask_id=%s "
                                 "departed_agent_id=%s", agent.id, agent.id, task_id, departed_id)
         return False
-    if record is None:
-        return True
-    if record.holder_agent_id is not None or record.holders:
+    if record is not None and (record.holder_agent_id is not None or record.holders):
         return kept("a worker took it, so custody recovery and the watchdog handle it",
                     "team_agent_left_subtask_kept", record.holder_agent_id)
-    if not record.publish_sequence:
-        return kept("it is not published yet, so the watchdog handles it", "team_agent_left_subtask_unpublished")
+    if custody_row is not None:
+        if custody_row.holder_agent_id is not None or custody_row.state not in {
+            STATE_QUEUED,
+            STATE_WITHDRAWN,
+            STATE_EXPIRED_UNSENT,
+        }:
+            return kept("team custody says a worker took or settled it",
+                        "team_agent_left_subtask_kept", custody_row.holder_agent_id)
+    elif record is None:
+        return True
+    elif record.status != DELEGATED_QUEUED:
+        return kept("its delegated record is no longer queued", "team_agent_left_subtask_kept")
     try:
-        withdrawn = bool(await agent.team_comms.delete_work_message(record.publish_sequence))
+        await send_worker_stop(
+            agent,
+            worker_agent_id=None,
+            task_id=task_id,
+            reason=f"Target agent {departed_id} departed before taking this task.",
+        )
     except Exception:
-        agent._logger.exception("[%s] A subtask's message could not be withdrawn; it is left to the subtask watchdog. "
+        agent._logger.exception("[%s] A subtask's withdrawal stop could not be sent; it is left to the subtask watchdog. "
                                 "event=team_agent_left_subtask_withdraw_failed agent_id=%s subtask_id=%s "
-                                "departed_agent_id=%s sequence=%s", agent.id, agent.id, task_id, departed_id,
-                                record.publish_sequence)
+                                "departed_agent_id=%s", agent.id, agent.id, task_id, departed_id)
         return False
-    if not withdrawn:
-        return kept("its message was no longer in the work stream, so a worker took it and its claim has not "
-                    "arrived", "team_agent_left_subtask_taken_unclaimed")
     return True
 
 

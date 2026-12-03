@@ -86,8 +86,15 @@ def _connected(events: list[str]):
 
 def _envelope():
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import TaskStatus
+    from custom_messages.enums import MessageMetaType
 
-    return MessageEnvelope.model_validate(_valid_envelope_json())
+    return MessageEnvelope(
+        msg_header=MessageHeader(from_agent_id="sender", to_routing_path="agent_b"),
+        msg_meta=MessageMeta(),
+        msg_content=TaskStatus(status_type=MessageMetaType.REQUEST, task_id="task_1"),
+    )
 
 
 @pytest.mark.asyncio
@@ -125,10 +132,10 @@ async def test_withdrawals_and_set_aside_copies_wait_for_the_barrier(events):
 
     assert not hasattr(adapter, "put_object")
     assert not hasattr(adapter, "get_object")
-    await adapter.delete_work_message(5)
+    assert not hasattr(adapter, "delete_work_message")
     await adapter._publish_dead_letter("team_t.dead_letter.x", b"{}", headers=None)
 
-    assert events == ["barrier", "js.delete_msg", "barrier", "js.publish"]
+    assert events == ["barrier", "js.publish"]
 
 
 @pytest.mark.asyncio

@@ -192,6 +192,15 @@ async def worker_holds_work(agent: Any) -> bool:
         return False
     if manager.current_task_id or getattr(agent, "deferred_inbox", None):
         return True
+    # C37: A worker waiting on a gone-holder custody.decide takeover still has pending work
+    # and must not exit early as idle (unless it is draining for another contract).
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
+    has_pending_takeovers = getattr(custody_coord, "has_pending_takeovers", None)
+    if callable(has_pending_takeovers) and has_pending_takeovers():
+        return True
     return bool(await manager.operations_runtime.run(manager.has_unfinished_local_tasks))
 
 

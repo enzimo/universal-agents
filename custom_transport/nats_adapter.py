@@ -105,15 +105,17 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
-# Legacy message classes moved to protocol 1 in steps 6a, 6b, and 7a: refused on
-# every non-operational legacy NATS subject (gateway, agent, or pool). Step 7b
-# (TaskSteering, WorkerTaskHandbackV1, ControlInstruction stops), Step 8
-# (.operational, ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+# Legacy message classes moved to protocol 1 in steps 6a, 6b, 7a, and 7b: refused on
+# every non-operational legacy NATS subject (gateway, agent, or pool). Step 8 (.operational
+# gateway commands, lead->gateway TaskSteering STATUS/INTERRUPT_REQUEST replies on gateway
+# response routes, ScheduledMessage) and Step 9 (AccessRequestResolvedV1) remain allowed.
 _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "Task",
     "TaskQuery",
     "AfterActionReport",
     "DelegatedTaskClaimedV1",
+    "WorkerTaskHandbackV1",
+    "ControlInstruction",
     "UserNotification",
     "SecureCredentialCollectionRequest",
     "SecureCredentialCollectionResult",
@@ -121,6 +123,14 @@ _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "SignupAutomationResult",
     "ToolSetupRequestV1",
     "ToolSetupResultV1",
+})
+_GATEWAY_REPLY_STEERING_TYPES = frozenset({"status", "interrupt_request"})
+# Step 8 operational fanout carries only gateway task progress, parent-task status probes,
+# and gateway->lead thread steering (with their replies).
+_OPERATIONAL_ALLOWED_MESSAGE_CLASSES = frozenset({
+    "TaskProgressStatus",
+    "TaskStatus",
+    "TaskSteering",
 })
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
@@ -1298,22 +1308,48 @@ class NatsTransportAdapter:
             subject = self.mapper.operational_subject()
         else:
             subject = self.mapper.route_subject(routing_key, envelope=envelope)
-        if not opts.operational:
-            self._refuse_moved_legacy_publish(subject, envelope)
+        self._refuse_moved_legacy_publish(
+            subject, envelope, operational=bool(opts.operational)
+        )
         return await self.publish_subject(
             subject=subject, envelope=envelope, options=opts
         )
 
     @staticmethod
-    def _refuse_moved_legacy_publish(subject: str, envelope: MessageEnvelope) -> None:
+    def _refuse_moved_legacy_publish(
+        subject: str,
+        envelope: MessageEnvelope,
+        *,
+        operational: bool = False,
+    ) -> None:
         msg_class = getattr(envelope.msg_content, "message_class", None)
         if not msg_class:
+            return
+        is_operational = operational or str(subject or "").endswith(".operational")
+        if is_operational:
+            if msg_class not in _OPERATIONAL_ALLOWED_MESSAGE_CLASSES:
+                raise RuntimeError(
+                    f"{type(envelope.msg_content).__name__} cannot be published to the "
+                    f"legacy operational subject {subject!r}."
+                )
             return
         if msg_class in _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES:
             raise RuntimeError(
                 f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
                 f"published to legacy NATS subject {subject!r}."
             )
+        if msg_class == "TaskSteering":
+            raw_type = getattr(envelope.msg_content, "steering_type", None)
+            steering_val = str(getattr(raw_type, "value", raw_type) or "").strip().lower()
+            # C48: Decide by message type — refuse moved steering commands (guidance, hold, release)
+            # on non-operational legacy subjects, while allowing status / interrupt_request replies
+            # to travel back to whichever reply route the caller provided (including custom gateway
+            # response queue names in tests or operator config).
+            if steering_val not in _GATEWAY_REPLY_STEERING_TYPES:
+                raise RuntimeError(
+                    f"Non-operational agent-to-agent TaskSteering ({steering_val or 'unknown'}) moved to "
+                    f"protocol 1 and cannot be published to legacy NATS subject {subject!r}."
+                )
 
     async def publish_subject(
         self,
@@ -1323,6 +1359,9 @@ class NatsTransportAdapter:
         options: Optional[TransportPublishOptions] = None,
     ) -> Any:
         opts = options or TransportPublishOptions()
+        self._refuse_moved_legacy_publish(
+            subject, envelope, operational=bool(opts.operational)
+        )
         body = encode_envelope(envelope)
         headers = self._headers_for(envelope, opts)
         # What the agent recorded before this message is on the disk first.
@@ -1546,30 +1585,6 @@ class NatsTransportAdapter:
         if isinstance(published, datetime):
             return published if published.tzinfo else published.replace(tzinfo=timezone.utc)
         return None
-
-    async def delete_work_message(self, sequence: int) -> bool:
-        """Remove one message from the work stream; False if it was already gone.
-
-        Used to withdraw a delegated task that no worker has taken yet.
-        """
-
-        if self._nc is None:
-            await self.connect()
-        if self._js is None:
-            return False
-        from nats.js.errors import NotFoundError
-
-        await before_send()
-        try:
-            return bool(
-                await self._js.delete_msg(self.mapper.work_stream_name(), int(sequence))
-            )
-        except NotFoundError:
-            return False
-        except Exception as exc:
-            if "no message found" in str(exc).lower() or "not found" in str(exc).lower():
-                return False
-            raise
 
     def _headers_for(
         self, envelope: MessageEnvelope, options: TransportPublishOptions

@@ -78,7 +78,7 @@ from custom_agents.tool_setup_run_runtime import send_setup_request
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringStatus, TaskSteeringType
+from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringStatus
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
@@ -147,7 +147,7 @@ class _Scenario:
     handoff_rejected: list[str]
     guidance: list[MessageEnvelope]
     guidance_statuses: list[TaskSteering]
-    forwarded: list[tuple[str, MessageEnvelope]]
+    forwarded: list[tuple[str, CapturedProtocol1Frame]]
     kept: _Kept
     restarted_kept: _Kept
     refused: list[str]
@@ -185,7 +185,7 @@ class _SetupPageTeam(_Team):
         self.setup_results: list[ToolSetupResultV1] = []
         self.guidance: list[MessageEnvelope] = []
         self.guidance_statuses: list[TaskSteering] = []
-        self.forwarded: list[tuple[str, MessageEnvelope]] = []
+        self.forwarded: list[tuple[str, CapturedProtocol1Frame]] = []
 
     @property
     def escalation_id(self) -> str:
@@ -254,16 +254,19 @@ class _SetupPageTeam(_Team):
         delivered = decode_envelope(encode_envelope(envelope))
         self.guidance.append(delivered)
         sent_before = len(_sent(self.lead))
+        p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
         await task_steering_runtime.handle_task_steering_message(
             self.lead, delivered.msg_content, delivered.msg_header, delivered.msg_meta
         )
         steering = [(route, item) for route, item in _sent(self.lead)[sent_before:] if isinstance(item.msg_content, TaskSteering)]
-        # The lead's status answers the guidance's own task; a copy passed on to a
-        # delegated task names that task and goes to the worker holding it.
+        # The lead's status answers the guidance's own task on .operational (Step 8);
+        # copies passed on to workers holding delegated subtasks travel as protocol 1 task.steer (Step 7b A2).
         [status] = [item for _route, item in steering if item.msg_content.target_task_id == delivered.msg_content.target_task_id]
-        self.forwarded.extend(
-            (route, item) for route, item in steering if item.msg_content.target_task_id != delivered.msg_content.target_task_id
-        )
+        if self.lead_p1 is not None:
+            for frame in self.lead_p1.js.published[p1_before:]:
+                if frame.kind == "task.steer" and not frame.is_team_copy:
+                    holder = str((frame.frame.get("audience") or {}).get("id") or "")
+                    self.forwarded.append((holder, frame))
         self.guidance_statuses.append(status.msg_content)
         assert self.gateway is not None
         await self.gateway._manager_client.handle_response(status)
@@ -422,15 +425,17 @@ async def test_guidance_after_the_page_is_addressed_and_signed_to_the_request_an
 
 @pytest.mark.asyncio
 async def test_the_worker_holding_the_delegated_task_gets_the_guidance_without_its_file(scenario: _Scenario) -> None:
-    # Plan decision D3 (#138 F12): the copy names how many files came and that the
-    # team lead has them, and carries none; the lead keeps the file on the request.
-    [(route, copy)] = scenario.forwarded
-    assert route == WORKER_ID
-    assert copy.msg_content.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE
+    # Plan decision D3 (#138 F12) + Step 7b A2: the protocol 1 task.steer copy names how many
+    # files came and that the team lead has them, and carries none; the lead keeps the file on the request.
+    [(holder, frame)] = scenario.forwarded
+    assert holder == WORKER_ID
+    assert frame.kind == "task.steer"
     # The worker's delegated task, whose escalation asked the question.
-    assert copy.msg_content.target_task_id == scenario.escalation_parent_id
-    assert copy.msg_content.attachments == []
-    assert copy.msg_content.guidance_text.endswith("\n\n1 file(s) came with this guidance; the team lead has them.")
+    assert frame.body["task_id"] == scenario.escalation_parent_id
+    action = frame.body["action"]
+    assert action["type"] == "guidance"
+    assert action.get("attachments", []) == []
+    assert action["text"].endswith("\n\n1 file(s) came with this guidance; the team lead has them.")
 
 
 @pytest.mark.asyncio

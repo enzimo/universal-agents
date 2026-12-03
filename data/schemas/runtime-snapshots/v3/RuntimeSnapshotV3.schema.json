@@ -2744,6 +2744,11 @@
           "default": null,
           "title": "Custody Window"
         },
+        "fail_stale_on_custody_confirmed": {
+          "default": false,
+          "title": "Fail Stale On Custody Confirmed",
+          "type": "boolean"
+        },
         "header": {
           "$ref": "#/$defs/MessageHeader"
         },
@@ -2792,6 +2797,18 @@
         },
         "state": {
           "$ref": "#/$defs/ProgressState"
+        },
+        "takeover_from_agent_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Takeover From Agent Id"
         },
         "task": {
           "$ref": "#/$defs/Task"

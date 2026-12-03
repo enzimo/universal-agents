@@ -10,7 +10,6 @@ This module provides the UniversalAgent class, which:
 
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import divert_request_during_wind_down, is_winding_down
-from custom_agents.worker_handback_runtime import handle_worker_task_handback
 from custom_agents.task_queue_notifications import QueuePressureNotifications
 from custom_agents.dead_letter_watch import DeadLetterWatchState
 from custom_agents.task_admission_runtime import handle_busy_delivery
@@ -357,7 +356,6 @@ from custom_messages.system_schedules import (
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_agents.access_request_runtime import handle_access_request_resolved
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from custom_tools.comms_tools import TeamComms
 from custom_tools.tool_stop import ToolStop
 from custom_tools.runtime_context import TaskWork, current_task_work, task_work
@@ -393,17 +391,20 @@ def _is_legacy_moved_gateway_delivery(
     msg_header: Any = None,
     *,
     is_team_lead: bool = False,
+    transport_subject: str = "",
 ) -> bool:
-    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, and 7a).
+    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, and 7b).
 
-    All gateway<->agent kinds (steps 6a + 6b) and all agent-to-agent delegation, claim,
-    report, question/answer, and credential/signup escalation kinds (step 7a) are refused
-    on legacy agent subjects. Step 7b (TaskSteering, WorkerTaskHandbackV1, control stops),
-    Step 8 (.operational / ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+    All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
+    question/answer, and credential/signup escalation kinds (step 7a), and all
+    ``ControlInstruction`` plus non-operational / agent-to-agent ``TaskSteering`` (step 7b) are
+    refused on legacy agent subjects. ``WorkerTaskHandbackV1`` was deleted in step 7b; Step 8
+    (``.operational`` gateway ``TaskSteering`` and ``ScheduledMessage``) and Step 9
+    (``AccessRequestResolvedV1``) remain.
     """
 
     _ = (msg_meta, msg_header, is_team_lead)
-    return isinstance(
+    if isinstance(
         msg_content,
         (
             Task,
@@ -418,7 +419,14 @@ def _is_legacy_moved_gateway_delivery(
             SignupAutomationRequest,
             SignupAutomationResult,
         ),
-    )
+    ):
+        return True
+    if isinstance(msg_content, ControlInstruction):
+        return True
+    is_operational = str(transport_subject or "").endswith(".operational")
+    if not is_operational and isinstance(msg_content, TaskSteering):
+        return True
+    return False
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -2747,6 +2755,8 @@ class UniversalAgent(BaseModel):
         msg_header: MessageHeader,
         msg_meta: MessageMeta,
         error_message: str,
+        *,
+        custody_token: Optional[int] = None,
     ) -> None:
         failed_at = datetime.now(timezone.utc).isoformat()
         error_list = task_message_runtime._task_error_response_errors(
@@ -2817,6 +2827,7 @@ class UniversalAgent(BaseModel):
             team_id=publish_team_id
             if publish_team_id and publish_team_id != self.team_id
             else None,
+            custody_token=custody_token,
         )
 
     def _ensure_schedule_store(self) -> ScheduleStore:
@@ -4158,13 +4169,6 @@ class UniversalAgent(BaseModel):
             await self._handle_after_action_report(
                 report=msg_content, msg_header=msg_header, msg_meta=msg_meta
             )
-        elif isinstance(msg_content, WorkerTaskHandbackV1):
-            await handle_worker_task_handback(
-                self,
-                handback=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, DelegatedTaskClaimedV1):
             from custom_agents.delegated_work_runtime import handle_delegated_task_claimed
 
@@ -5198,11 +5202,21 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
+        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
         from custom_agents.delegated_work_runtime import register_expired_delegation_hook
         from custom_agents.pool_intake import register_pool_ready_hook
+        from custom_agents.runtime_recovery import (
+            register_post_adoption_hooks,
+            register_protocol1_recovery_hooks,
+        )
         from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
         from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 
+        register_protocol1_stop_executor_hook()
+        register_protocol1_steering_hooks()
+        register_protocol1_recovery_hooks()
+        register_post_adoption_hooks(report_restored_work=report_restored_work)
         register_expired_delegation_hook()
         register_pool_ready_hook()
         register_pool_root_finalizer_hook()
@@ -5238,6 +5252,7 @@ class UniversalAgent(BaseModel):
             msg_meta,
             msg_header,
             is_team_lead=bool(getattr(self, "is_team_lead", False)),
+            transport_subject=str(getattr(delivery, "transport_subject", "") or ""),
         ):
             self._logger.warning(
                 "Refused an obsolete gateway wrapper message on the legacy agent queue; "
@@ -5342,6 +5357,26 @@ class UniversalAgent(BaseModel):
                 "[%s] Ignored a message type the operational subject no longer carries. "
                 "event=operational_message_ignored agent_id=%s content_type=%s from_agent_id=%s correlation_id=%s",
                 self.id, self.id, type(msg_content).__name__, msg_header.from_agent_id,
+                getattr(msg_meta, "msg_correlation_id", None),
+            )
+            await delivery.ack()
+            return
+
+        if (
+            isinstance(msg_content, TaskSteering)
+            and not bool(getattr(self, "is_team_lead", False))
+        ):
+            # SEC-3 / Step 7b: only gateway->lead operational steering remains on
+            # `.operational` until Step 8; non-lead worker steering uses signed
+            # protocol 1 `task.steer` frames on `work.control.<holder>`.
+            self._logger.warning(
+                "[%s] Refused legacy operational TaskSteering on a non-lead worker. "
+                "event=operational_worker_steering_refused agent_id=%s steering_type=%s "
+                "from_agent_id=%s correlation_id=%s",
+                self.id,
+                self.id,
+                getattr(msg_content, "steering_type", None),
+                msg_header.from_agent_id,
                 getattr(msg_meta, "msg_correlation_id", None),
             )
             await delivery.ack()
