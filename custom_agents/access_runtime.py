@@ -667,7 +667,7 @@ def withdraw_waiting_requests(
     """
 
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    if not team_id or getattr(getattr(agent, "task_manager", None), "storage_settings", None) is None:
+    if not team_id:
         return None
     try:
         requests = runtime_requests(agent)

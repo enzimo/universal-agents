@@ -254,7 +254,7 @@ def _decided(request: AccessRequestV1) -> dict[str, Any]:
     }
 
 
-def _close_stale_request(agent: Any, tool_context: ToolContext, change_id: str, why: str) -> str | None:
+def _close_stale_request(agent: Any, change_id: str, why: str) -> str | None:
     """A person approved this call's change (or its batch's), but it can no longer apply.
 
     Uses up the approval and records why, as a failure while applying does,
@@ -312,7 +312,7 @@ def _decide_and_apply(
     try:
         proposal = adapter.describe(agent, change_id)
     except (FileExistsError, FileNotFoundError, PermissionError, ValueError) as exc:
-        note = _close_stale_request(agent, tool_context, change_id, str(exc))
+        note = _close_stale_request(agent, change_id, str(exc))
         if note is None:
             raise
         return {"status": "refused", "reason": str(exc), "note": note}

@@ -153,6 +153,40 @@ def _runtime_host(tmp_path: Path, *, mid_turn_steering: dict[str, Any] | None = 
     return manager, host
 
 
+def _seed_waiting_access_request(manager: TaskManager, *, request_id: str, task_id: str = TASK) -> None:
+    """Persist a real WAITING access-request row so A3 missing-row recovery leaves the wait intact."""
+
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    AccessRepository(manager.storage_settings).create_request(
+        AccessRequestV1(
+            request_id=request_id,
+            team_id="team-1",
+            kind=AccessRequestKind.ACCESS,
+            requester_agent_id="lead",
+            requester_agent_type="TeamArchitect",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team-1/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.WRITE,
+            reason="Wait for approval",
+            task_id=task_id,
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=datetime.now(timezone.utc),
+        )
+    )
+
+
 async def _send_guidance(host: SimpleNamespace, text: str, *, key: str = "steer-1") -> None:
     await handle_task_steering_message(
         host,
@@ -528,6 +562,7 @@ async def test_f1_proactive_guidance_consumed_before_durable_wait_is_not_replaye
     assert "steer-before-wait" in pending_before_commit
 
     # Turn 1 commits a durable wait (records DURABLE_WAIT_STARTED_EVENT) and pauses cleanly.
+    _seed_waiting_access_request(manager, request_id="req-retire-guide")
     info = manager.get_task_info(TASK)
     await durable_wait_runtime.pause_for_durable_wait(
         host,
@@ -657,6 +692,7 @@ async def test_c51_deferred_timed_wait_writes_boundary_event_and_retires_guidanc
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
 
     # Seed an existing access_request blocker so pause_for_durable_wait(timed_wait) takes the defer branch.
+    _seed_waiting_access_request(manager, request_id="req-existing")
     manager.task_state.human_interaction_blockers[TASK] = {
         "kind": "access_request",
         "wait_id": "req-existing",

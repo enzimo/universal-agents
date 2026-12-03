@@ -180,6 +180,8 @@ async def _stop_uncancelled_subtasks(
     task_id: str,
     now_iso: str,
 ) -> None:
+    """Stop pending subtasks that missed the task-ended callback because ``fail_task`` raised part-way."""
+
     uncancelled = await _uncancelled_subtasks(agent, manager, pending_subtasks, task_id=task_id)
     if uncancelled:
         await stop_pending_subtasks(agent, task_id, uncancelled, cancelled_at=now_iso, task_info=task_info)

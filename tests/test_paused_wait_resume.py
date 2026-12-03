@@ -642,8 +642,6 @@ async def test_a3_batch_with_missing_row_waits_while_sibling_waiting_then_resume
             await access_request_runtime.handle_access_request_resolved(
                 agent,
                 message=AccessRequestResolvedV1(message_id="msg-b1", request_id="req-b1", team_id="team"),
-                msg_header=MessageHeader(from_agent_id="gateway"),
-                msg_meta=MessageMeta(),
             )
 
     assert get_human_interaction_blocker(mgr, TASK) is None

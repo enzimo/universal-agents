@@ -1,7 +1,9 @@
 """Complete real Objective schedule payloads without relying on delivery metadata."""
 
+import contextlib
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -291,31 +293,57 @@ def test_a4_get_checkpoint_reads_by_primary_key_and_enforces_owner_scope(_object
     with pytest.raises(ValueError, match="owner_agent_id"):
         repo.get_checkpoint("ckpt-pk-1", owner_agent_id="")
 
-    # Verify owner_agent_id is enforced even if a crafted checkpoint_id collides on "::".
+    # Verify owner_agent_id and checkpoint_id are enforced against "::" collisions in both directions.
     cp_delim = cp_owner1.model_copy(update={"checkpoint_id": "sub::ckpt-pk-1"})
     repo.save_checkpoint(cp_delim)
     assert repo.get_checkpoint("sub::ckpt-pk-1", owner_agent_id="owner-1") == cp_delim
     assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1::sub") is None
+    cp_colliding = cp_owner1.model_copy(
+        update={"owner_agent_id": "owner-1::sub", "checkpoint_id": "ckpt-pk-1", "observe": "Colliding owner"}
+    )
+    repo.save_checkpoint(cp_colliding)
+    assert repo.get_checkpoint("sub::ckpt-pk-1", owner_agent_id="owner-1") is None
+    assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1::sub") == cp_colliding
 
-    # Verify the query hits the primary key index on both backends.
-    record_id = "owner-1::ckpt-pk-1"
+    # Verify get_checkpoint itself executes one primary-key lookup on both backends.
+    recorded: list[tuple[str, tuple[object, ...]]] = []
+    real_connect = repo._connect
+
+    class _RecordingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> Any:
+            recorded.append((sql, tuple(params)))
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    @contextlib.contextmanager
+    def _recording_connect():
+        with real_connect() as inner:
+            yield _RecordingConn(inner)
+
+    repo._connect = _recording_connect
+    try:
+        assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1") == cp_owner1
+    finally:
+        repo._connect = real_connect
+
+    assert len(recorded) == 1
+    executed_sql, executed_params = recorded[0]
+    assert "objective_work_checkpoints" in executed_sql
+
     with repo._connect() as conn:
         if backend == "sqlite":
-            plan_rows = conn.execute(
-                "EXPLAIN QUERY PLAN SELECT checkpoint_data, owner_agent_id FROM objective_work_checkpoints "
-                "WHERE checkpoint_record_id=?",
-                (record_id,),
-            ).fetchall()
+            plan_rows = conn.execute(f"EXPLAIN QUERY PLAN {executed_sql}", executed_params).fetchall()
             plan_text = " ".join(str(row) for row in plan_rows)
             assert "SEARCH objective_work_checkpoints USING INDEX" in plan_text
             assert "checkpoint_record_id=?" in plan_text
         else:
             conn.execute("SET LOCAL enable_seqscan = off")
-            plan_rows = conn.execute(
-                "EXPLAIN SELECT checkpoint_data, owner_agent_id FROM objective_work_checkpoints "
-                "WHERE checkpoint_record_id=%s",
-                (record_id,),
-            ).fetchall()
+            plan_rows = conn.execute(f"EXPLAIN {executed_sql}", executed_params).fetchall()
             plan_text = " ".join(str(row[0]) for row in plan_rows)
             assert "objective_work_checkpoints_pkey" in plan_text
 

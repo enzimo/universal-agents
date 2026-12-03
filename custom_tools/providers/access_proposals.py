@@ -813,6 +813,7 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
         person=person,
         proposal=compiled.proposal,
         task_id=task_id,
+        compiled_items=compiled.rows,
     )
     if existing is not None:
         return existing, False

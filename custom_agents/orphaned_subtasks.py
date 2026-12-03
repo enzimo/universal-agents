@@ -71,14 +71,13 @@ def _record_parent_end_barriers(
 ) -> None:
     """Record execution-graph cancellation barriers for subtasks of an ended parent (task lane)."""
 
-    record_barrier = getattr(manager, "record_execution_graph_cancelled", None)
-    if not pending or not callable(record_barrier):
+    if not pending:
         return
     child_ids = [info.task.task_id for info in pending]
     info = task_info if task_info is not None else manager.get_task_info(parent_task_id)
     context = getattr(getattr(info, "meta", None), "gateway_context", None)
     try:
-        record_barrier(
+        manager.record_execution_graph_cancelled(
             root_task_id=parent_task_id,
             task_ids=child_ids,
             canonical_user_id=getattr(context, "canonical_user_id", None),

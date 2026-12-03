@@ -44,7 +44,6 @@ from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
 )
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1, AccessRequestStatus, AccessRequestV1
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import access_interrupt_request_ids
 from custom_messages.enums import TaskHistoryType
 
@@ -257,9 +256,7 @@ def _resume_directive_with_missing(
     )
 
 
-async def handle_access_request_resolved(
-    agent: Any, *, message: AccessRequestResolvedV1, msg_header: MessageHeader, msg_meta: MessageMeta
-) -> None:
+async def handle_access_request_resolved(agent: Any, *, message: AccessRequestResolvedV1) -> None:
     """Resume the task that waits on the decided request (see module docstring)."""
 
     run = agent.task_manager.operations_runtime.run
@@ -269,7 +266,7 @@ async def handle_access_request_resolved(
     from custom_agents.tool_setup_run_runtime import on_access_decided
 
     # A set_up_tools run waits for this request together with its setup pages.
-    if await on_access_decided(agent, request, msg_header, msg_meta):
+    if await on_access_decided(agent, request):
         return
     await _resume_waiting_task(agent, request)
 

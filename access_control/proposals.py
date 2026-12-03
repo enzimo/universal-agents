@@ -237,6 +237,48 @@ def proposal_content_digest(proposal: AccessProposalV1) -> str:
     return contract_digest(payload)
 
 
+def _matches_waiting_proposal(
+    requests: AccessRequests,
+    candidate: AccessRequestV1,
+    *,
+    requester: AgentPrincipal,
+    person_id: str | None,
+    want_digest: str,
+    want_removal_impact: tuple[frozenset[str], frozenset[str]] | None,
+) -> bool:
+    """Whether ``candidate`` is a matching WAITING access proposal safe to reuse."""
+
+    if (
+        candidate.status is not AccessRequestStatus.WAITING
+        or candidate.kind is not AccessRequestKind.CHANGE
+        or candidate.change is None
+        or candidate.change.kind != ACCESS_PROPOSAL_KIND
+        or candidate.requester_agent_type != requester.agent_type
+        or candidate.person_id != person_id
+    ):
+        return False
+    if (
+        want_removal_impact is not None
+        and reviewed_removal_impact_ids(candidate.change.items) != want_removal_impact
+    ):
+        return False
+    stored = requests.service.store.get_plan(candidate.change.change_id)
+    if stored is None or stored[1] != ACCESS_PROPOSAL_KIND:
+        return False
+    try:
+        stored_proposal = AccessProposalV1.model_validate(stored[3])
+    except ValidationError as exc:
+        logger.warning(
+            "Skipped unreadable stored proposal plan during deduplication. "
+            "event=proposal_dedupe_plan_unreadable request_id=%s change_id=%s error=%s",
+            candidate.request_id,
+            candidate.change.change_id,
+            type(exc).__name__,
+        )
+        return False
+    return proposal_content_digest(stored_proposal) == want_digest
+
+
 def find_waiting_proposal_request(
     requests: AccessRequests,
     *,
@@ -244,11 +286,15 @@ def find_waiting_proposal_request(
     person: PersonPrincipal | None,
     proposal: AccessProposalV1,
     task_id: str | None,
+    compiled_items: Iterable[ReviewItemV1] | None = None,
 ) -> AccessRequestV1 | None:
     """Find a WAITING access-proposal request of this task with the same structured content.
 
     Only WAITING requests of the same task, person, and requester agent type are
-    matched; decided or withdrawn proposals are never reused. Rebinds
+    matched; decided or withdrawn proposals are never reused. For tool removals,
+    the reviewed impact set (grants, blocks, and credential links recorded on
+    ``compiled_items``) must also match so a fresh proposal prepared after new
+    grants/blocks/links appear never reuses a stale card. Rebinds
     ``requester_agent_id`` when the task resumed on a new process id, and
     returns None if the request was decided concurrently.
     """
@@ -257,34 +303,23 @@ def find_waiting_proposal_request(
         return None
     person_id = person.person_id if person else None
     want_digest = proposal_content_digest(proposal)
+    want_removal_impact = (
+        reviewed_removal_impact_ids(compiled_items)
+        if compiled_items is not None and proposal.tool_removals
+        else None
+    )
     candidates = requests.service.store.waiting_for_task(
         requests.service.team_id, task_id, agent_type=requester.agent_type
     )
     for candidate in candidates:
-        if (
-            candidate.status is not AccessRequestStatus.WAITING
-            or candidate.kind is not AccessRequestKind.CHANGE
-            or candidate.change is None
-            or candidate.change.kind != ACCESS_PROPOSAL_KIND
-            or candidate.requester_agent_type != requester.agent_type
-            or candidate.person_id != person_id
+        if not _matches_waiting_proposal(
+            requests,
+            candidate,
+            requester=requester,
+            person_id=person_id,
+            want_digest=want_digest,
+            want_removal_impact=want_removal_impact,
         ):
-            continue
-        stored = requests.service.store.get_plan(candidate.change.change_id)
-        if stored is None or stored[1] != ACCESS_PROPOSAL_KIND:
-            continue
-        try:
-            stored_proposal = AccessProposalV1.model_validate(stored[3])
-        except ValidationError as exc:
-            logger.warning(
-                "Skipped unreadable stored proposal plan during deduplication. "
-                "event=proposal_dedupe_plan_unreadable request_id=%s change_id=%s error=%s",
-                candidate.request_id,
-                candidate.change.change_id,
-                type(exc).__name__,
-            )
-            continue
-        if proposal_content_digest(stored_proposal) != want_digest:
             continue
         rebound = requests.rebind_waiting_request(candidate, requester)
         if rebound is None:
@@ -293,7 +328,7 @@ def find_waiting_proposal_request(
             "Reused existing waiting access proposal on retry. event=proposal_request_reused "
             "request_id=%s change_id=%s task_id=%s agent_type=%s",
             rebound.request_id,
-            candidate.change.change_id,
+            candidate.change.change_id if candidate.change is not None else "-",
             task_id,
             requester.agent_type,
         )

@@ -245,13 +245,16 @@ class _RelationalObjectiveWorkRepository:
         record_id = f"{owner}::{checkpoint_id}"
         with self._connect() as conn:
             row = conn.execute(
-                f"""SELECT checkpoint_data, owner_agent_id FROM objective_work_checkpoints
+                f"""SELECT checkpoint_data FROM objective_work_checkpoints
                 WHERE checkpoint_record_id={self._dialect.bind}""",
                 (record_id,),
             ).fetchone()
-        if not row or row[1] != owner:
+        if not row:
             return None
-        return ObjectiveWorkCheckpoint.model_validate_json(row[0])
+        checkpoint = ObjectiveWorkCheckpoint.model_validate_json(row[0])
+        if checkpoint.owner_agent_id != owner or checkpoint.checkpoint_id != checkpoint_id:
+            return None
+        return checkpoint
 
     def list_checkpoints(self, objective_id: str, *, owner_agent_id: str, limit: int = 50) -> List[ObjectiveWorkCheckpoint]:
         owner = self._require_owner(owner_agent_id)

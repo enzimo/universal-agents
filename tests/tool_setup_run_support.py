@@ -143,8 +143,8 @@ async def decide(agent: Any, request_id: str, choice: AccessReviewChoice, person
 
     people_side(agent).decide(request_id, person, choice)
     await access_request_runtime.handle_access_request_resolved(
-        agent, message=AccessRequestResolvedV1(message_id=f"m-{request_id}", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(), msg_meta=MessageMeta(),
+        agent,
+        message=AccessRequestResolvedV1(message_id=f"m-{request_id}", team_id=TEAM, request_id=request_id),
     )
 
 

@@ -216,7 +216,7 @@ async def test_two_resumes_at_once_queue_the_task_once(lead, woken, monkeypatch)
     monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", lambda agent, run: {"status": "ready", "run": run.run_id})
     run = ended(lead)
 
-    results_list = await asyncio.gather(*(tool_setup_run_runtime._resume(lead, run, None, None) for _ in range(2)))
+    results_list = await asyncio.gather(*(tool_setup_run_runtime._resume(lead, run) for _ in range(2)))
 
     manager = lead.task_manager
     assert sorted(results_list) == [False, True]
@@ -372,10 +372,10 @@ async def test_one_task_that_fails_does_not_stop_recovery_for_the_others(
         ended(lead, run_id)
     original = tool_setup_run_runtime._resume
 
-    async def fails_for_the_first(agent, run, header, meta, **kwargs):
+    async def fails_for_the_first(agent, run, **kwargs):
         if run.task_id == TASK:
             raise RuntimeError("database is locked")
-        return await original(agent, run, header, meta, **kwargs)
+        return await original(agent, run, **kwargs)
 
     monkeypatch.setattr(tool_setup_run_runtime, "_resume", fails_for_the_first)
 
@@ -797,12 +797,9 @@ async def test_c09_resume_refuses_note_path_while_task_is_executing(lead, woken,
     ended(lead)
     lead.task_manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
     run = run_repository(lead).get("run-1")
-    task_info = lead.task_manager.get_task_info(TASK)
 
     with caplog.at_level(logging.INFO):
-        resumed = await tool_setup_run_runtime._resume(
-            lead, run, task_info.header, task_info.meta, wake=True
-        )
+        resumed = await tool_setup_run_runtime._resume(lead, run, wake=True)
 
     assert resumed is False
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.IN_PROGRESS
@@ -983,10 +980,8 @@ async def test_f3_early_access_decision_during_in_progress_setup_does_not_open_p
         status=AccessRequestStatus.GRANTED,
         created_at_utc=datetime.now(timezone.utc),
     )
-    info = manager.get_task_info(TASK)
-
     # Early decision arrives while task is still IN_PROGRESS and has no SETUP_RUN_BLOCKER yet.
-    handled = await tool_setup_run_runtime.on_access_decided(lead, decided, info.header, info.meta)
+    handled = await tool_setup_run_runtime.on_access_decided(lead, decided)
     assert handled is True
     assert opened_pages == [], "advance() must NOT open setup pages while the pausing turn is IN_PROGRESS"
     saved = run_repository(lead).get("run-f3-early")
@@ -998,7 +993,7 @@ async def test_f3_early_access_decision_during_in_progress_setup_does_not_open_p
         "run_id": "run-f3-early",
     }
     manager.update_main_task_state(TASK, ProgressState.WAITING, _now())
-    await tool_setup_run_runtime.advance(lead, "run-f3-early", info.header, info.meta)
+    await tool_setup_run_runtime.advance(lead, "run-f3-early")
     assert opened_pages == ["sign_in:cli:github"]
 
 
@@ -1070,9 +1065,7 @@ async def test_c46_early_access_decision_ending_setup_run_still_closes_workflow_
         status=AccessRequestStatus.GRANTED,
         created_at_utc=datetime.now(timezone.utc),
     )
-    info = manager.get_task_info(TASK)
-
-    assert await tool_setup_run_runtime.on_access_decided(lead, decided, info.header, info.meta) is True
+    assert await tool_setup_run_runtime.on_access_decided(lead, decided) is True
     saved = run_repository(lead).get("run-c46-access-only")
     assert saved is not None and saved.status != WAITING
     assert completed_steps_runs == ["run-c46-access-only"]
@@ -1236,8 +1229,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     lead_setup = _make_lead("access-setup")
     record_human_interaction_blocker(lead_setup.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-a"})
     _insert_legacy_setup_run(lead_setup, "run-old-a")
-    info_a = lead_setup.task_manager.get_task_info(TASK)
-    assert await tool_setup_run_runtime.on_access_decided(lead_setup, decided, info_a.header, info_a.meta) is True
+    assert await tool_setup_run_runtime.on_access_decided(lead_setup, decided) is True
     assert lead_setup.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
     assert get_human_interaction_blocker(lead_setup.task_manager, TASK) is None
     lead_setup._send_task_error_response.assert_awaited_once()
@@ -1249,9 +1241,8 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
         lead_req.task_manager, TASK, {"kind": ACCESS_REQUEST_BLOCKER, "request_ids": ["req-old-1"]}
     )
     _insert_legacy_setup_run(lead_req, "run-old-finished")
-    info_r = lead_req.task_manager.get_task_info(TASK)
     with caplog.at_level(logging.WARNING):
-        assert await tool_setup_run_runtime.on_access_decided(lead_req, decided, info_r.header, info_r.meta) is False
+        assert await tool_setup_run_runtime.on_access_decided(lead_req, decided) is False
     assert "event=tool_setup_run_unreadable_skipped_for_access_decision" in caplog.text
     assert lead_req.task_manager.get_task_info(TASK).state == ProgressState.WAITING
     lead_req._send_task_error_response.assert_not_awaited()
@@ -1311,8 +1302,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     record_human_interaction_blocker(
         lead_mixed.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-new-valid"}
     )
-    info_m = lead_mixed.task_manager.get_task_info(TASK)
-    assert await tool_setup_run_runtime.on_access_decided(lead_mixed, decided, info_m.header, info_m.meta) is False
+    assert await tool_setup_run_runtime.on_access_decided(lead_mixed, decided) is False
     applied_mixed = await tool_setup_run_runtime.apply_page_result(lead_mixed, page_result)
     assert applied_mixed.outcome is tool_setup_run_runtime.PageResultOutcome.NO_RUN
     assert lead_mixed.task_manager.get_task_info(TASK).state == ProgressState.WAITING
@@ -1395,8 +1385,7 @@ async def test_c01_unreadable_historical_row_does_not_block_matching_decision_or
         status=AccessRequestStatus.GRANTED,
         created_at_utc=datetime.now(timezone.utc),
     )
-    info = lead.task_manager.get_task_info(TASK)
-    assert await tool_setup_run_runtime.on_access_decided(lead, matching_decision, info.header, info.meta) is True
+    assert await tool_setup_run_runtime.on_access_decided(lead, matching_decision) is True
     after_decision = run_repository(lead).get("run-new-readable")
     assert after_decision is not None
     assert after_decision.pieces[0].status == DONE

@@ -508,8 +508,9 @@ class AccessRequests:
         level: AccessLevel,
         task_id: str | None,
         hand_on: bool = False,
+        lifetime: GrantLifetime | None = None,
     ) -> AccessRequestV1 | None:
-        """Find a WAITING access request of this task with the same requester type, target, level, and hand-on flag.
+        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, and lifetime.
 
         Used to avoid duplicate Inbox cards when a worker crashes after
         ``submit`` and before the task's WAITING blocker is saved. Only WAITING
@@ -532,6 +533,7 @@ class AccessRequests:
                 or candidate.target != target
                 or candidate.level is not level
                 or candidate.hand_on != effective_hand_on
+                or (lifetime is not None and candidate.lifetime is not lifetime)
             ):
                 continue
             rebound = self.rebind_waiting_request(candidate, requester)
@@ -593,6 +595,7 @@ class AccessRequests:
             level=level,
             task_id=task_id,
             hand_on=hand_on,
+            lifetime=lifetime,
         )
         if existing is not None:
             who = "a team administrator" if existing.person_lacks_access else "a person who can give it"

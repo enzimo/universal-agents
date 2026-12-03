@@ -396,9 +396,7 @@ async def test_an_access_wait_pauses_durably_and_a_decision_resumes_a_fresh_turn
     requests = access_runtime.runtime_requests(worker)
     requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    await access_request_runtime.handle_access_request_resolved(worker, message=message)
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     directive = manager.read_runtime_resume_directive(task_id)
@@ -425,9 +423,7 @@ async def test_c01_decision_arriving_before_waiting_persists_resumes_after_flush
     # Reviewer approves AND the live notification fires before the turn persists WAITING.
     access_runtime.runtime_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m-early", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    await access_request_runtime.handle_access_request_resolved(worker, message=message)
     # Early notice saw no WAITING task yet; now pause_for_durable_wait commits WAITING + flush and checks.
     await durable_wait_runtime.pause_for_durable_wait(
         worker,
@@ -483,8 +479,6 @@ async def test_c11_long_wait_refused_then_request_access_approved_then_long_wait
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-lw", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(manager, task_id) is None
@@ -727,9 +721,7 @@ async def test_a_notice_reaches_the_restarted_agent_of_the_same_type(storage, tm
     restarted = _restarted(worker)
     access_runtime.runtime_requests(restarted).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        restarted, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    await access_request_runtime.handle_access_request_resolved(restarted, message=message)
     assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
 
     other_type = _restarted(worker)
@@ -801,8 +793,6 @@ async def test_c16_requeued_accepted_task_holding_access_blocker_resumes_once_wh
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c16-access", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
 
     assert get_human_interaction_blocker(mgr, task_id) is None
@@ -833,8 +823,6 @@ async def test_c17_wake_up_turn_requesting_second_access_merges_blocker_preservi
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c17-r1", team_id=TEAM, request_id=r1),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert mgr.get_task_info(task_id).state == ProgressState.IN_PROGRESS
 
@@ -869,8 +857,6 @@ async def test_c17_wake_up_turn_requesting_second_access_merges_blocker_preservi
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c17-r2", team_id=TEAM, request_id=r2),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(mgr, task_id) is None
     assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
@@ -1201,8 +1187,6 @@ async def test_c20_llm_turn_executor_pauses_on_request_access_and_resumes_with_d
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c20", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(mgr, task_id) is None
     assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
@@ -1566,8 +1550,6 @@ async def test_a1_request_access_crash_window_reuses_waiting_request_and_never_r
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-a1-deny", team_id=TEAM, request_id=req_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert worker.task_manager.get_task_info("task-a1-req").state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(worker.task_manager, "task-a1-req") is None

@@ -149,14 +149,19 @@ def harness(tmp_path: Path):
     service.cedar.close()
 
 
-def ask(harness: Harness, person: PersonPrincipal = OWNER, conversation_id: str = "conv-1"):
+def ask(
+    harness: Harness,
+    person: PersonPrincipal = OWNER,
+    conversation_id: str = "conv-1",
+    task_id: str = "task-1",
+):
     return harness.agents.submit(
         requester=WORKER,
         person=person,
         target=SCHEDULES,
         level=AccessLevel.WRITE,
         reason="Track the weekly report",
-        task_id="task-1",
+        task_id=task_id,
         conversation_id=conversation_id,
     ).request
 
@@ -259,7 +264,7 @@ def test_a_members_request_for_access_they_lack_goes_to_the_owner_and_the_member
 
 
 def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: Harness) -> None:
-    first, second = ask(harness), ask(harness)
+    first, second = ask(harness, task_id="task-1"), ask(harness, task_id="task-2")
 
     decided = asyncio.run(harness.inbox.decide("owner-1", first.request_id, "approve_read", "Read is enough"))
 

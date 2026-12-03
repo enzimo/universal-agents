@@ -1746,14 +1746,29 @@ def _seed_http_tool_with_impacts(world: dict, tool_id: str = "http:portainer", h
     return path
 
 
-def _propose_removal(world: dict[str, object], ctx: object, **kwargs: object) -> dict[str, object]:
+def _propose_removal(
+    world: dict[str, object], ctx: object, *, task_id: str | None = None, **kwargs: object
+) -> dict[str, object]:
     import asyncio
     import json
 
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
     from custom_tools.providers.access_proposals import propose_access_change
     from custom_tools.runtime_context import task_work
 
-    with task_work(world["lead"].test_task_id, can_pause=True):
+    lead = world["lead"]
+    target_task_id = task_id or lead.test_task_id
+    if lead.task_manager.get_task_info(target_task_id) is None:
+        base_info = lead.task_manager.get_task_info(lead.test_task_id)
+        lead.task_manager.add_task(
+            Task(task_id=target_task_id, task_type=MessageMetaType.REQUEST),
+            MessageHeader(),
+            base_info.meta,
+            owner_person_id=None,
+        )
+    with task_work(target_task_id, can_pause=True):
         return json.loads(asyncio.run(propose_access_change(tool_context=ctx, **kwargs)))
 
 
@@ -2505,6 +2520,7 @@ def test_f1_concurrent_removal_proposals_and_stalled_claim_never_resurrect_delet
         p2 = _propose_removal(
             world,
             c2,
+            task_id="task-f1-race-2",
             title="Remove Race Tool 2",
             reason="Decommissioned too.",
             tool_removals=[{"tool_id": "http:race"}],

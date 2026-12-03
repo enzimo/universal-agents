@@ -287,7 +287,7 @@ async def resume_if_settled(agent: Any, *, task_id: str, run_id: str) -> bool:
         return False
     if run is None or run.task_id != task_id or run.status == RUN_WAITING:
         return False
-    return await _resume(agent, run, None, None)
+    return await _resume(agent, run)
 
 
 def _workflow_announce_attempted(agent: Any) -> set[str]:
@@ -330,7 +330,7 @@ async def start_run(agent: Any, *, task_id: str, run_id: str) -> None:
         )
         return
     if settled_run is not None:
-        await _resume(agent, settled_run, None, None)
+        await _resume(agent, settled_run)
         return
     logger.info(
         "A task waits for its tools to be set up. event=tool_setup_run_waiting run_id=%s task_id=%s pieces=%s",
@@ -484,7 +484,7 @@ async def _open(agent: Any, run: ToolSetupRunV1, piece: RunPieceV1, task_info: A
     return await _open_page(agent, run, piece, task_info)
 
 
-async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None, *, wake: bool = True) -> bool:
+async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
     """Open every piece that may start now, then resume the task once the run ends; True when it resumed it.
 
     ``wake`` is False only for recovery at agent start (``resume_ended_setup_runs``).
@@ -538,7 +538,7 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
     await asyncio.to_thread(complete_access_steps, agent, run)
     if deferred or run.status == RUN_WAITING:
         return False
-    return await _resume(agent, run, header, meta, wake=wake)
+    return await _resume(agent, run, wake=wake)
 
 
 # -- results ------------------------------------------------------------------------------
@@ -670,9 +670,7 @@ async def mark_page_result_handled(agent: Any, run_id: str, setup_request_id: st
         await _save(agent, run.model_copy(update={"results_handled": (*run.results_handled, setup_request_id)}))
 
 
-async def continue_after_page_result(
-    agent: Any, result: ToolSetupResultV1, applied: AppliedPageResult, header: Any, meta: Any
-) -> None:
+async def continue_after_page_result(agent: Any, result: ToolSetupResultV1, applied: AppliedPageResult) -> None:
     """After a result was applied to a running task's run: its workflow step, the history, then what comes next.
 
     The result is marked handled only after all of them, so a failure on the
@@ -702,7 +700,7 @@ async def continue_after_page_result(
             "offered_again": applied.offer_again,
         },
     )
-    await advance(agent, run.run_id, header, meta)
+    await advance(agent, run.run_id)
     await mark_page_result_handled(agent, run.run_id, result.setup_request_id)
 
 
@@ -803,7 +801,7 @@ async def _run_for_access_decision(agent: Any, task_id: str, request_id: str) ->
     return None
 
 
-async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, meta: Any) -> bool:
+async def on_access_decided(agent: Any, request: AccessRequestV1) -> bool:
     """Apply a decision on one of a run's access requests.
 
     Returns ``True`` only when this setup run owns the task's active wait (its
@@ -858,7 +856,7 @@ async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, m
         piece = piece_for_request(current, request.request_id)
     if piece is not None and request.status.value == "denied":
         await asyncio.to_thread(_record_denial, agent, current, request)
-    resumed = await advance(agent, run.run_id, header, meta)
+    resumed = await advance(agent, run.run_id)
     if resumed:
         return True
     manager = agent.task_manager
@@ -876,7 +874,7 @@ RUN_ENDED_NOTE = (
 )
 
 
-async def _resume(agent: Any, run: ToolSetupRunV1, header: Any, meta: Any, *, wake: bool = True) -> bool:
+async def _resume(agent: Any, run: ToolSetupRunV1, *, wake: bool = True) -> bool:
     """Resume the task onto a fresh turn via the single durable ``resume_from_note`` path.
 
     True when this call resumed the task. Runs under the run's lock and reads
@@ -1080,7 +1078,7 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
                 task_id,
             )
             return int(await advance(agent, run_id, wake=wake))
-        resumed = await _resume(agent, run, None, None, wake=wake)
+        resumed = await _resume(agent, run, wake=wake)
     except UnreadableToolSetupRunError as exc:
         try:
             await _fail_unreadable_setup_run(

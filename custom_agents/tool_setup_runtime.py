@@ -106,7 +106,7 @@ async def handle_tool_setup_result(
             await mark_page_result_handled(self, applied.run.run_id, setup_result.setup_request_id)
         return
     if applied.outcome is PageResultOutcome.APPLIED:
-        await continue_after_page_result(self, setup_result, applied, incoming_msg_header, incoming_msg_meta)
+        await continue_after_page_result(self, setup_result, applied)
         return
     self._logger.warning(
         "[%s] No setup run waits for this page's result; it is ignored. event=tool_setup_result_unmatched "

@@ -2773,8 +2773,37 @@ def test_timed_wait_defer_and_refuse_branches_release_start_notes_atomically(
     manager.record_partial_tool_call_limit(parent.task_id, 4)
     agent = _make_agent(tmp_path, task_manager=manager)
     if branch == "defer_existing_wait":
-        # Seed a real existing blocker AND a queued entry so deferring via update_main_task_state
+        # Seed a real WAITING access request row, blocker, AND queued entry so deferring via update_main_task_state
         # removes the queue entry, emits WAITING_ON_AGENT, and releases start_notes atomically.
+        from custom_messages.contracts.access_v2 import (
+            AccessLevel,
+            AccessRequestKind,
+            AccessRequestStatus,
+            AccessRequestV1,
+            SubjectKind,
+            SubjectRefV1,
+            TargetKind,
+            TargetRefV1,
+        )
+        from storage.access_repository import AccessRepository
+
+        AccessRepository(manager.storage_settings).create_request(
+            AccessRequestV1(
+                request_id="areq_existing",
+                team_id=str(agent.team_id),
+                kind=AccessRequestKind.ACCESS,
+                requester_agent_id=str(agent.id),
+                requester_agent_type=str(agent.named_agent_type),
+                person_id="user-1",
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{agent.team_id}/{agent.named_agent_type}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+                level=AccessLevel.WRITE,
+                reason="Wait for approval",
+                task_id=parent.task_id,
+                status=AccessRequestStatus.WAITING,
+                created_at_utc=datetime.now(timezone.utc),
+            )
+        )
         manager.task_state.human_interaction_blockers[parent.task_id] = {
             "kind": "access_request",
             "access_request_id": "areq_existing",

@@ -1103,7 +1103,6 @@ async def test_a1_propose_access_change_crash_window_reuses_waiting_proposal_wit
     from custom_agents import access_request_runtime, durable_wait_runtime
     from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
     from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.enums import ProgressState
     from custom_tools.runtime_context import pending_durable_wait
 
@@ -1246,8 +1245,6 @@ async def test_a1_propose_access_change_crash_window_reuses_waiting_proposal_wit
     await access_request_runtime.handle_access_request_resolved(
         lead,
         message=AccessRequestResolvedV1(message_id="m-prop-a1", team_id=TEAM, request_id=first_req_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert lead.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(lead.task_manager, task_id) is None

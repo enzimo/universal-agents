@@ -213,10 +213,12 @@ setup.
   task waiting on a timer or on a tool setup, and any unfinished task that has
   already used `set_up_tools` (even if its setup finished). **If you upgrade
   with those tasks still open:** a task left waiting on a timer or a tool setup
-  does not resume; for an unfinished task that carries an older setup record,
-  new access decisions raise a validation error and then continue up to a minute
-  late with an error in the log, while new setup page results raise a validation
-  error and stay stuck (stop the task and ask again). Existing databases keep the unused `access_grant_uses`
+  saved by an older version ends cleanly as failed with a plain message telling
+  the person it cannot continue and to ask again, clears its wait record, stops
+  retrying, and logs one warning instead of hanging silently. For an unfinished
+  task that only carries an older finished setup record alongside a newer access
+  wait, the unreadable historical row is skipped with a warning and the current
+  access decision continues immediately. Existing databases keep the unused `access_grant_uses`
   table and the unused nullable `access_requests.tool_use_key` column without
   requiring a migration. To inspect and remove retired tables, run
   `assistant_cli.py access drop-old-tables --config <instance_config.yaml>` to
