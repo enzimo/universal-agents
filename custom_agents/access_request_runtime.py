@@ -9,10 +9,11 @@ This module owns the resolution side:
   (``AccessRequestResolvedV1``). The message carries only ids: the decision is
   read from the access store and must belong to this agent's type and task.
   Resolution always goes through the single atomic durable path
-  (``paused_wait_resume.resume_from_note``), which requires
-  ``ProgressState.WAITING`` so an early decision arriving before ``WAITING``
-  commits is a safe no-op and is picked up immediately by
-  ``resume_if_all_decided`` once ``WAITING`` is durable;
+  (``paused_wait_resume.resume_from_note``), which needs the task's exact
+  wait blocker and refuses a task that is executing or finished, so an early
+  decision arriving before the pausing turn commits ``WAITING`` is a safe
+  no-op and is picked up by ``resume_if_all_decided`` once ``WAITING`` is
+  durable;
 - waits for **every** request of a batch: a workflow's batch of approvals
   pauses once for several requests (``ACCESS_REQUEST_IDS_KEY``), and the task
   resumes only after the last of them is decided;
