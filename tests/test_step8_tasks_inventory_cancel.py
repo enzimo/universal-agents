@@ -1444,3 +1444,85 @@ def test_service_stop_of_missing_row_is_not_found_without_early_stop(tmp_path: P
     with repo._connect() as conn:
         count = conn.execute(f"SELECT COUNT(*) FROM {TEAM_EARLY_STOPS_TABLE}").fetchone()[0]
     assert count == 0
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_c16_tasks_cancel_partial_retry_merges_mixed_queued_and_claimed_barriers(
+    backend: str, tmp_path: Path
+) -> None:
+    """C16: an unstored retry after a partial crash merges already-withdrawn roots and children from barriers."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = env["ops"]
+        stopper: TeamTaskStopper = env["stopper"]
+        clock: _FakeClock = env["clock"]
+        from team_services.people import CommandPerson
+
+        alice = CommandPerson(person_id="usr_alice", team_id=TEAM, roles=("member",))
+
+        # Scenario A: two roots matching selector={"by": "all"} — one queued (withdrawn on attempt 1),
+        # one claimed (still open on retry) with a queued child (withdrawn on attempt 1).
+        _seed_task(repo, task_id="root_q", person_ref=env["alice_ref"], now=clock.now, conversation_id="conv_m1")
+        _seed_task(
+            repo,
+            task_id="root_c",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+            conversation_id="conv_m2",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="child_c_q",
+            root_task_id="root_c",
+            parent_task_id="root_c",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=2),
+            target_kind="pool",
+            target_id="Writer",
+            conversation_id="conv_m2",
+        )
+
+        async def _run() -> None:
+            # Attempt 1 stops both trees (withdrawing root_q and child_c_q, signalling root_c),
+            # then crashes before saving operation_outcomes.
+            first = await stopper.stop_matching(
+                person=alice,
+                selector={"by": "all"},
+                command_id="can_mixed_retry",
+                reason="stop all",
+            )
+            assert len(first) == 2
+            assert repo.get(TEAM, "root_q").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+            assert repo.get(TEAM, "child_c_q").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+            assert repo.get(TEAM, "root_c").state == STATE_CLAIMED  # type: ignore[union-attr]
+
+            # Attempt 2 arrives at tasks.cancel with the same request_id (no stored outcome yet).
+            retry_frame = env["verify_cmd"](
+                "tasks.cancel",
+                {"request_id": "can_mixed_retry", "selector": {"by": "all"}},
+                person_ref=env["alice_ref"],
+            )
+            reply = await ops.handle(retry_frame)
+            assert reply["outcome"] == "ok"
+            assert reply["all_confirmed"] is True
+            by_root = {item["root_task_id"]: item for item in reply["receipts"]}
+            assert set(by_root) == {"root_c", "root_q"}
+            assert by_root["root_q"] == {
+                "root_task_id": "root_q",
+                "cancelled_task_count": 1,
+                "stop_signals_sent": 0,
+                "unconfirmed_worker_count": 0,
+                "state": "confirmed",
+            }
+            assert by_root["root_c"] == {
+                "root_task_id": "root_c",
+                "cancelled_task_count": 1,
+                "stop_signals_sent": 1,
+                "unconfirmed_worker_count": 1,
+                "state": "confirmed",
+            }
+
+        asyncio.run(_run())

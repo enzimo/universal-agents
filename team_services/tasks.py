@@ -76,7 +76,7 @@ from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
 from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
 from storage.plan_repository import PlanRepository
-from storage.runtime_state_repository import RuntimeStateRepository, RuntimeTaskCancellationRow
+from storage.runtime_state_repository import RuntimeStateRepository
 from storage.team_custody_repository import (
     STATE_CANCELLED,
     STATE_CLAIMED,
@@ -663,6 +663,41 @@ class TeamTaskStopper:
         )
 
 
+    def _barriers_by_root(self, *, command_id: str, person_id: str) -> dict[str, list[str]]:
+        if self._runtime_state_repository is None:
+            return {}
+        list_fn = getattr(self._runtime_state_repository, "list_task_cancellations_for_command", None)
+        if not callable(list_fn):
+            return {}
+        try:
+            rows = list_fn(team_id=self._team_id, command_id=command_id)
+        except Exception:
+            self._logger.warning(
+                "Could not read prior stop barriers; continuing to stop open work. "
+                "event=team_task_stop_prior_barriers_unreadable team=%s command_id=%s",
+                self._team_id,
+                command_id,
+                exc_info=True,
+            )
+            return {}
+        by_root: dict[str, list[str]] = {}
+        for row in rows:
+            if row.canonical_user_id == person_id:
+                by_root.setdefault(row.root_task_id, []).append(row.task_id)
+        return by_root
+
+    def _receipt_from_barriers(self, root_task_id: str, task_ids: Sequence[str]) -> dict[str, Any]:
+        rows = self._custody_repository.get_many(self._team_id, list(task_ids)).values()
+        stopped = sum(1 for row in rows if row.state in _STOPPED_STATES)
+        signalled = [row for row in rows if row.state == STATE_CLAIMED and row.stop_requested]
+        return {
+            "root_task_id": root_task_id,
+            "cancelled_task_count": stopped,
+            "stop_signals_sent": len(signalled),
+            "unconfirmed_worker_count": len(signalled),
+            "state": "confirmed",
+        }
+
     def rebuild_receipts(self, *, command_id: str, person_id: str) -> list[dict[str, Any]]:
         """Receipts for the trees a stop command already stopped, from its barriers and custody now (C10).
 
@@ -670,33 +705,73 @@ class TeamTaskStopper:
         another person's work. Empty when no barrier store is configured or none was saved.
         """
 
-        if self._runtime_state_repository is None:
-            return []
-        barriers: list[RuntimeTaskCancellationRow] = [
-            row
-            for row in self._runtime_state_repository.list_task_cancellations_for_command(
-                team_id=self._team_id, command_id=command_id
+        by_root = self._barriers_by_root(command_id=command_id, person_id=person_id)
+        return [self._receipt_from_barriers(root_task_id, by_root[root_task_id]) for root_task_id in sorted(by_root)]
+
+    def _merge_prior_barriers(
+        self,
+        live_receipts: Sequence[Mapping[str, Any]],
+        *,
+        prior_by_root: Mapping[str, Sequence[str]],
+        acted_by_root: Mapping[str, set[str]],
+    ) -> list[dict[str, Any]]:
+        """Merge roots and already-stopped rows from an earlier unstored attempt (C10, C16)."""
+
+        merged: list[dict[str, Any]] = [dict(item) for item in live_receipts]
+        by_root = {item["root_task_id"]: item for item in merged}
+        for root_task_id in sorted(prior_by_root):
+            prior_ids = prior_by_root[root_task_id]
+            existing = by_root.get(root_task_id)
+            if existing is None:
+                rebuilt = self._receipt_from_barriers(root_task_id, prior_ids)
+                by_root[root_task_id] = rebuilt
+                merged.append(rebuilt)
+                continue
+            acted = acted_by_root.get(root_task_id, set())
+            unseen_ids = [task_id for task_id in prior_ids if task_id not in acted]
+            if not unseen_ids:
+                continue
+            rows = self._custody_repository.get_many(self._team_id, unseen_ids).values()
+            existing["cancelled_task_count"] += sum(1 for row in rows if row.state in _STOPPED_STATES)
+        return merged
+
+    async def stop_matching_with_retry_merge(
+        self,
+        *,
+        person: CommandPerson,
+        selector: Mapping[str, Any],
+        command_id: str,
+        reason: str,
+    ) -> list[dict[str, Any]]:
+        """Stop matching open trees and merge any already-withdrawn work from a prior unstored retry (C10, C16)."""
+
+        prior_by_root = await asyncio.to_thread(
+            self._barriers_by_root, command_id=command_id, person_id=person.person_id
+        )
+        trees = await asyncio.to_thread(
+            self._discover_matching_open_trees,
+            person=person,
+            selector=selector,
+        )
+        live = (
+            await self._stop_trees(
+                trees,
+                canonical_user_id=person.person_id,
+                command_id=command_id,
+                reason=reason,
             )
-            if row.canonical_user_id == person_id
-        ]
-        by_root: dict[str, list[str]] = {}
-        for barrier in barriers:
-            by_root.setdefault(barrier.root_task_id, []).append(barrier.task_id)
-        receipts: list[dict[str, Any]] = []
-        for root_task_id in sorted(by_root):
-            rows = self._custody_repository.get_many(self._team_id, by_root[root_task_id]).values()
-            stopped = sum(1 for row in rows if row.state in _STOPPED_STATES)
-            signalled = [row for row in rows if row.state == STATE_CLAIMED and row.stop_requested]
-            receipts.append(
-                {
-                    "root_task_id": root_task_id,
-                    "cancelled_task_count": stopped,
-                    "stop_signals_sent": len(signalled),
-                    "unconfirmed_worker_count": len(signalled),
-                    "state": "confirmed",
-                }
-            )
-        return receipts
+            if trees
+            else []
+        )
+        if not prior_by_root:
+            return live
+        acted_by_root = {root_id: {row.task_id for row in rows} for root_id, rows in trees.items()}
+        return await asyncio.to_thread(
+            self._merge_prior_barriers,
+            live,
+            prior_by_root=prior_by_root,
+            acted_by_root=acted_by_root,
+        )
 
 
 MidTurnSteeringFor = Callable[[Optional[str]], Mapping[str, Any]]
@@ -1028,17 +1103,12 @@ class TaskOperations:
         selector = body["selector"]
 
         try:
-            receipts = await self._stopper.stop_matching(
+            receipts = await self._stopper.stop_matching_with_retry_merge(
                 person=check.person,
                 selector=selector,
                 command_id=request_id,
                 reason=reason,
             )
-            if not receipts:
-                # C10: a repeat whose first run already withdrew everything it matched.
-                receipts = await asyncio.to_thread(
-                    self._stopper.rebuild_receipts, command_id=request_id, person_id=check.person.person_id
-                )
         except Exception:
             self._logger.exception(
                 "Task cancel failed. event=team_tasks_cancel_failed team=%s person=%s request_id=%s",
@@ -1126,12 +1196,13 @@ class TaskOperations:
             reply = await asyncio.to_thread(self._build_progress, check.person, body)
         except Exception:
             self._logger.exception(
-                "Task progress failed. event=team_tasks_progress_failed team=%s person=%s conversation_id=%s",
+                "Task progress failed; letting LiveHost return handler_failed. "
+                "event=team_tasks_progress_failed team=%s person=%s conversation_id=%s",
                 self._team_id,
                 check.person.person_id,
                 body.get("conversation_id"),
             )
-            return _message_reply("not_allowed", "Where the request stands could not be read.")
+            raise
         body_model("tasks.progress.reply")[0].validate_python(reply)
         return reply
 
@@ -1228,13 +1299,13 @@ class TaskOperations:
             reply = await asyncio.to_thread(self._build_probe, check.person, task_id)
         except Exception:
             self._logger.exception(
-                "Task probe failed; answering that the task is not known. "
+                "Task probe failed; letting LiveHost return handler_failed so waiting questions stay open. "
                 "event=team_tasks_probe_failed team=%s person=%s task_id=%s",
                 self._team_id,
                 check.person.person_id,
                 task_id,
             )
-            return unknown
+            raise
         return reply or unknown
 
     def _build_probe(self, person: CommandPerson, task_id: str) -> Optional[dict[str, Any]]:

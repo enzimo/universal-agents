@@ -23,8 +23,14 @@ from storage.read_only import repositories_are_read_only
 
 from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 
+import contextlib
+import hashlib
 import logging
 import sqlite3
+import threading
+import time
+import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Protocol
 
@@ -89,6 +95,26 @@ class ObjectiveView:
     """
 
     person_id: Optional[str]
+
+
+class ObjectiveLifecycleLockTimeout(TimeoutError):
+    """Raised when a cross-process Objective lifecycle lock cannot be acquired in time."""
+
+
+_HELD_LIFECYCLE_LOCKS = threading.local()
+_LIFECYCLE_LOCK_POLL_SECONDS = 0.02
+_DEFAULT_LIFECYCLE_LOCK_TIMEOUT_SECONDS = 15.0
+_DEFAULT_LIFECYCLE_LOCK_LEASE_SECONDS = 30.0
+
+
+def _lifecycle_lock_token(team_id: str, objective_id: str) -> str:
+    team = str(team_id or "").strip() or "default"
+    return f"{team}::{objective_id}"
+
+
+def _pg_advisory_key(lock_key: str) -> int:
+    digest = hashlib.blake2b(f"ua:objective_lifecycle:{lock_key}".encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big", signed=True)
 
 
 class ObjectiveRepository(Protocol):
@@ -159,12 +185,24 @@ class ObjectiveRepository(Protocol):
         include_closed: bool = False,
     ) -> List[ObjectiveRecord]: ...
 
+    @contextlib.contextmanager
+    def objective_lifecycle_lock(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_LIFECYCLE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_LIFECYCLE_LOCK_LEASE_SECONDS,
+    ) -> Iterator[None]: ...
+
 
 class _RelationalObjectiveRepository:
     """Shared record operations for durable objective persistence."""
 
     _dialect: SqlDialect
     _logger: logging.Logger
+    _db_path: str
+    _dsn: str
 
     _TERMINAL_STATUSES = {
         "satisfied",
@@ -267,6 +305,16 @@ class _RelationalObjectiveRepository:
             """
             CREATE INDEX IF NOT EXISTS idx_objectives_root_conversation
             ON objectives(root_conversation_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS objective_lifecycle_locks (
+                lock_key TEXT PRIMARY KEY,
+                owner_token TEXT NOT NULL,
+                acquired_at DOUBLE PRECISION NOT NULL,
+                expires_at DOUBLE PRECISION NOT NULL
+            )
             """
         )
 
@@ -688,6 +736,45 @@ class _RelationalObjectiveRepository:
             for row in rows
         ]
 
+    def _lock_scope_id(self) -> str:
+        return f"{self._dialect.name}:{getattr(self, '_db_path', '') or getattr(self, '_dsn', '')}"
+
+    @contextlib.contextmanager
+    def _reentrant_lock_guard(self, lock_key: str) -> Iterator[bool]:
+        """Track per-thread re-entrancy so nested lock calls do not deadlock."""
+
+        held: dict[tuple[str, str], int] | None = getattr(_HELD_LIFECYCLE_LOCKS, "depths", None)
+        if held is None:
+            held = {}
+            _HELD_LIFECYCLE_LOCKS.depths = held
+        token = (self._lock_scope_id(), lock_key)
+        depth = held.get(token, 0)
+        if depth > 0:
+            held[token] = depth + 1
+            try:
+                yield False
+            finally:
+                held[token] = depth
+            return
+        held[token] = 1
+        try:
+            yield True
+        finally:
+            held.pop(token, None)
+
+    @contextlib.contextmanager
+    def objective_lifecycle_lock(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_LIFECYCLE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_LIFECYCLE_LOCK_LEASE_SECONDS,
+    ) -> Iterator[None]:
+        """Serialize multi-step Objective lifecycle changes across processes (Step 8 C04)."""
+
+        raise NotImplementedError
+
 
 class SqliteObjectiveRepository(_RelationalObjectiveRepository):
     """SQLite lifecycle and database-specific operations."""
@@ -700,8 +787,71 @@ class SqliteObjectiveRepository(_RelationalObjectiveRepository):
         self._init_schema()
 
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self) -> Any:
         return connect_sqlite(self._db_path, logger=self._logger)
+
+    @contextlib.contextmanager
+    def objective_lifecycle_lock(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_LIFECYCLE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_LIFECYCLE_LOCK_LEASE_SECONDS,
+    ) -> Iterator[None]:
+        lock_key = _lifecycle_lock_token(team_id, objective_id)
+        with self._reentrant_lock_guard(lock_key) as must_acquire:
+            if not must_acquire:
+                yield
+                return
+            owner_token = uuid.uuid4().hex
+            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+            acquired = False
+            while True:
+                now = time.time()
+                expires = now + max(1.0, float(lease_seconds))
+                with self._connect() as conn:
+                    conn.begin_write()
+                    conn.execute(
+                        "DELETE FROM objective_lifecycle_locks WHERE lock_key = ? AND expires_at <= ?",
+                        (lock_key, now),
+                    )
+                    cursor = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO objective_lifecycle_locks
+                            (lock_key, owner_token, acquired_at, expires_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (lock_key, owner_token, now, expires),
+                    )
+                    conn.commit()
+                    if cursor.rowcount == 1:
+                        acquired = True
+                        break
+                if time.monotonic() >= deadline:
+                    raise ObjectiveLifecycleLockTimeout(
+                        f"Timed out waiting for Objective lifecycle lock on {objective_id}."
+                    )
+                time.sleep(_LIFECYCLE_LOCK_POLL_SECONDS)
+            try:
+                yield
+            finally:
+                if acquired:
+                    try:
+                        with self._connect() as conn:
+                            conn.begin_write()
+                            conn.execute(
+                                "DELETE FROM objective_lifecycle_locks WHERE lock_key = ? AND owner_token = ?",
+                                (lock_key, owner_token),
+                            )
+                            conn.commit()
+                    except Exception:
+                        self._logger.warning(
+                            "Could not release SQLite Objective lifecycle lock; lease will expire. "
+                            "event=objective_lifecycle_lock_release_failed objective_id=%s",
+                            objective_id,
+                            exc_info=True,
+                        )
 
 
 class PostgresObjectiveRepository(_RelationalObjectiveRepository):
@@ -718,6 +868,45 @@ class PostgresObjectiveRepository(_RelationalObjectiveRepository):
 
     def _connect(self) -> PostgresConnection:
         return connect_postgres(self._dsn)
+
+    @contextlib.contextmanager
+    def objective_lifecycle_lock(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_LIFECYCLE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_LIFECYCLE_LOCK_LEASE_SECONDS,
+    ) -> Iterator[None]:
+        _ = lease_seconds  # PostgreSQL releases session advisory locks automatically on disconnect.
+        lock_key = _lifecycle_lock_token(team_id, objective_id)
+        with self._reentrant_lock_guard(lock_key) as must_acquire:
+            if not must_acquire:
+                yield
+                return
+            advisory_key = _pg_advisory_key(lock_key)
+            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+            with self._connect() as conn:
+                acquired = False
+                while True:
+                    row = conn.execute(
+                        "SELECT pg_try_advisory_lock(%s)",
+                        (advisory_key,),
+                    ).fetchone()
+                    if row and bool(row[0]):
+                        acquired = True
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ObjectiveLifecycleLockTimeout(
+                            f"Timed out waiting for PostgreSQL Objective lifecycle lock on {objective_id}."
+                        )
+                    time.sleep(_LIFECYCLE_LOCK_POLL_SECONDS)
+                try:
+                    yield
+                finally:
+                    if acquired:
+                        with contextlib.suppress(Exception):
+                            conn.execute("SELECT pg_advisory_unlock(%s)", (advisory_key,))
 
 
 def create_objective_repository(

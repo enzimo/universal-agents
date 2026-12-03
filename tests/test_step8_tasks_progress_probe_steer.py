@@ -787,3 +787,304 @@ def test_person_guidance_passes_on_to_subtasks_again_on_duplicates_and_retries_f
         ) == "duplicate_guidance"
 
     asyncio.run(_run())
+
+
+def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C13: follow-up guidance during queued/resumed/recovery answer is never misrouted, and redeliveries dedupe."""
+
+    import custom_agents.delegated_work_runtime as delegated_work_runtime
+    import custom_agents.task_steering_runtime as task_steering_runtime
+    from custom_agents.requester_waits import (
+        INTERRUPT_RESUMED_EVENT,
+        saved_task_waits_on_requester,
+        waits_on_requester,
+    )
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def _send(_agent: Any, **kwargs: Any) -> None:
+        forwarded.append(kwargs)
+
+    monkeypatch.setattr(task_steering_runtime, "send_task_steer", _send)
+    monkeypatch.setattr(delegated_work_runtime, "current_holders", lambda _agent, _root, ids: {i: "worker_1" for i in ids})
+
+    async def _run() -> None:
+        # Sequence 1: Follow-up guidance during a running resumed turn (session still in _interrupted_turn_sessions).
+        lead1 = _lead(tmp_path / "s1")
+        info1 = lead1.task_manager.add_task("root_s1", to_named_agent_type=None)
+        lead1.task_manager.add_task("sub_s1", parent_task_id="root_s1", to_named_agent_type="Researcher")
+        _ask_requester(info1, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
+        lead1._interrupted_turn_sessions["root_s1"] = SimpleNamespace(
+            interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_1", reason={"kind": "clarify"})],
+            steering_id="steer_up",
+            resuming=True,
+        )
+        # Even before update_main_task_state sets IN_PROGRESS, session.resuming=True routes follow-up to guidance.
+        assert task_steering_runtime.answers_waiting_question(lead1, info1) is False
+        info1.state = ProgressState.IN_PROGRESS
+        assert task_steering_runtime.answers_waiting_question(lead1, info1) is False
+        out1 = await apply_protocol1_task_steer(
+            lead1, task_info=info1, decoded=_person_steer("root_s1", "steer_s2", "Also check EU."), blob_store=None
+        )
+        assert out1 == "guidance_applied"
+        assert "root_s1" not in lead1._pending_interrupt_responses
+        assert [item.steering_id for item in lead1._pending_proactive_task_steering["root_s1"]] == ["steer_s2"]
+        assert len(forwarded) == 1 and forwarded[0]["person_steering_id"] == "steer_s2"
+
+        # Sequence 2: Second message while an answer s1 is queued in _pending_interrupt_responses.
+        lead2 = _lead(tmp_path / "s2")
+        info2 = lead2.task_manager.add_task("root_s2", to_named_agent_type=None)
+        _ask_requester(info2, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
+        lead2._interrupted_turn_sessions["root_s2"] = SimpleNamespace(
+            interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_2", reason={"kind": "clarify"})],
+            steering_id="steer_up",
+            resuming=False,
+        )
+        ans = await apply_protocol1_task_steer(
+            lead2, task_info=info2, decoded=_person_steer("root_s2", "steer_ans1", "Use Q4."), blob_store=None
+        )
+        assert ans == ANSWER_TAKEN_LIVE
+        assert lead2._pending_interrupt_responses["root_s2"].steering_id == "steer_ans1"
+        assert task_steering_runtime.answers_waiting_question(lead2, info2) is False
+        # Redelivery of steer_ans1 while queued is still deduplicated as duplicate_answer.
+        assert (
+            await apply_protocol1_task_steer(
+                lead2, task_info=info2, decoded=_person_steer("root_s2", "steer_ans1", "Use Q4."), blob_store=None
+            )
+            == "duplicate_answer"
+        )
+        # Follow-up steer_follow2 goes to proactive guidance and does NOT overwrite steer_ans1!
+        follow2 = await apply_protocol1_task_steer(
+            lead2, task_info=info2, decoded=_person_steer("root_s2", "steer_follow2", "Keep it short."), blob_store=None
+        )
+        assert follow2 == "guidance_applied"
+        assert lead2._pending_interrupt_responses["root_s2"].steering_id == "steer_ans1"
+        assert [item.steering_id for item in lead2._pending_proactive_task_steering["root_s2"]] == ["steer_follow2"]
+
+        # Sequence 3: Follow-up after restart-recovery ACCEPTED stops waiting on requester immediately.
+        lead3 = _lead(tmp_path / "s3", enabled=False)
+        info3 = lead3.task_manager.add_task("root_s3", to_named_agent_type=None)
+        _ask_requester(info3, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
+        rec = await apply_protocol1_task_steer(
+            lead3, task_info=info3, decoded=_person_steer("root_s3", "steer_rec1", "Use 2025."), blob_store=None
+        )
+        assert rec == ANSWER_TAKEN_RECOVERY
+        assert info3.state == ProgressState.ACCEPTED
+        assert waits_on_requester(info3.task) is False
+        assert saved_task_waits_on_requester(info3.task.model_dump(mode="json")) is False
+        assert task_steering_runtime.answers_waiting_question(lead3, info3) is False
+        # Because steering is off, a second message is refused rather than treated as another interrupt answer.
+        with pytest.raises(DeliveryRefused) as refused:
+            await apply_protocol1_task_steer(
+                lead3, task_info=info3, decoded=_person_steer("root_s3", "steer_rec2", "Extra note."), blob_store=None
+            )
+        assert refused.value.reason == "task_closed"
+
+        # Sequence 4: Redelivery of an already-taken answer after restart (empty in-memory seen set).
+        lead3._processed_task_steering_ids.clear()
+        # Works with mid-turn steering OFF (no false DeliveryRefused):
+        assert (
+            await apply_protocol1_task_steer(
+                lead3, task_info=info3, decoded=_person_steer("root_s3", "steer_rec1", "Use 2025."), blob_store=None
+            )
+            == "duplicate_answer"
+        )
+        # Works with mid-turn steering ON (no re-apply as proactive guidance or worker forwarding):
+        lead3.mid_turn_steering = {"enabled": True}
+        before_fwd = len(forwarded)
+        assert (
+            await apply_protocol1_task_steer(
+                lead3, task_info=info3, decoded=_person_steer("root_s3", "steer_rec1", "Use 2025."), blob_store=None
+            )
+            == "duplicate_answer"
+        )
+        assert "root_s3" not in lead3._pending_proactive_task_steering
+        assert len(forwarded) == before_fwd
+
+        # Also prove INTERRUPT_RESUMED_EVENT ends the requester wait and deduplicates after restart.
+        lead4 = _lead(tmp_path / "s4", enabled=False)
+        info4 = lead4.task_manager.add_task("root_s4", to_named_agent_type=None)
+        _ask_requester(info4, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=2))
+        info4.task.execution_history.append(
+            TaskHistoryEntry(
+                summary="Resumed.",
+                timestamp=(NOW - timedelta(minutes=1)).isoformat(),
+                details={"event": INTERRUPT_RESUMED_EVENT, "steering_id": "steer_resumed1"},
+            )
+        )
+        assert waits_on_requester(info4.task) is False
+        assert saved_task_waits_on_requester(info4.task.model_dump(mode="json")) is False
+        assert (
+            await apply_protocol1_task_steer(
+                lead4, task_info=info4, decoded=_person_steer("root_s4", "steer_resumed1", "Answer."), blob_store=None
+            )
+            == "duplicate_answer"
+        )
+
+    for sub in ("s1", "s2", "s3", "s4"):
+        (tmp_path / sub).mkdir()
+    asyncio.run(_run())
+
+
+def test_c14_probe_and_progress_propagate_storage_errors(tmp_path: Path) -> None:
+    """C14: storage errors in tasks.probe and tasks.progress raise so LiveHost replies handler_failed."""
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        steer = _steer_env(env)
+        ops: TaskOperations = steer["ops"]
+        repo: TeamCustodyRepository = env["custody_repo"]
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("transient database outage")
+
+        original_get = repo.get
+        original_list = repo.list_open_for_person
+        repo.get = _boom  # type: ignore[method-assign]
+        repo.list_open_for_person = _boom  # type: ignore[method-assign]
+
+        async def _run() -> None:
+            probe_frame = _verify(
+                env,
+                "tasks.probe",
+                {"request_id": "prb_err", "task_id": "root_x"},
+                person_ref=env["alice_ref"],
+                command_id="prb_err",
+            )
+            with pytest.raises(RuntimeError, match="transient database outage"):
+                await ops.handle(probe_frame)
+
+            prog_frame = _verify(
+                env,
+                "tasks.progress",
+                {"request_id": "prg_err", "conversation_id": "conv_x"},
+                person_ref=env["alice_ref"],
+                command_id="prg_err",
+            )
+            with pytest.raises(RuntimeError, match="transient database outage"):
+                await ops.handle(prog_frame)
+
+        try:
+            asyncio.run(_run())
+        finally:
+            repo.get = original_get  # type: ignore[method-assign]
+            repo.list_open_for_person = original_list  # type: ignore[method-assign]
+
+
+def test_c15_deferred_pass_on_redelivery_after_root_completes_acks_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C15: a deferred pass-on redelivery arriving after root completion/archival returns duplicate_guidance."""
+
+    import custom_agents.delegated_work_runtime as delegated_work_runtime
+    import custom_agents.task_steering_runtime as task_steering_runtime
+    from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
+    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        lead = _lead(tmp_path / "lead")
+        info = lead.task_manager.add_task("root_c15", to_named_agent_type=None)
+        lead.task_manager.add_task("sub_c15", parent_task_id="root_c15", to_named_agent_type="Researcher")
+        _seed_task(
+            repo,
+            task_id="root_c15",
+            person_ref=env["alice_ref"],
+            now=NOW,
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+
+        async def _fail_send(_agent: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("transient worker forwarding error")
+
+        monkeypatch.setattr(task_steering_runtime, "send_task_steer", _fail_send)
+        monkeypatch.setattr(
+            delegated_work_runtime, "current_holders", lambda _agent, _root, ids: {i: "worker_1" for i in ids}
+        )
+
+        verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                issuer=SimpleNamespace(runtime="team-services", agent=None),
+            ),
+            authority=None,
+            session=None,
+            certificate=SimpleNamespace(roles=(TEAM_SERVICES_ROLE,)),
+        )
+        coord = Protocol1ControlCoordinator(agent_id="lead_1", logger=lead._logger)
+        decoded = _person_steer("root_c15", "steer_c15", "Prioritize Europe.")
+
+        async def _run() -> None:
+            # First delivery records guidance on root_c15, then defers due to failed worker pass-on.
+            with pytest.raises(DeferDelivery):
+                await coord.handle_task_steer(
+                    decoded,
+                    verified,  # type: ignore[arg-type]
+                    agent=lead,
+                    team_custody_repo=repo,
+                    team_id=TEAM,
+                    blob_store=None,
+                )
+
+            # During the 15s retry window, root_c15 finishes in custody AND transitions to COMPLETED.
+            info.state = ProgressState.COMPLETED
+            done = repo.record_task_result_copy(
+                team_id=TEAM,
+                task_id="root_c15",
+                sender_agent_id="lead_1",
+                sender_is_team_services=False,
+                outcome_state="completed",
+                outcome_custody_token=1,
+                now=NOW + timedelta(seconds=5),
+            )
+            assert done.applied and done.record is not None and done.record.is_terminal
+
+            # Case 1: redelivery while row.is_terminal is True (and in-memory seen has steer_c15).
+            assert (
+                await coord.handle_task_steer(
+                    decoded,
+                    verified,  # type: ignore[arg-type]
+                    agent=lead,
+                    team_custody_repo=repo,
+                    team_id=TEAM,
+                    blob_store=None,
+                )
+                == "duplicate_guidance"
+            )
+
+            # Case 2: restart + archival (in-memory seen cleared, task removed from active map and archived).
+            lead._processed_task_steering_ids.clear()
+            archived_task = info.task
+            lead.task_manager.task_state.tasks.pop("root_c15")
+            lead.task_manager.get_task_from_db = lambda tid: (  # type: ignore[method-assign]
+                {"main_task": archived_task} if tid == "root_c15" else None
+            )
+            assert (
+                await coord.handle_task_steer(
+                    decoded,
+                    verified,  # type: ignore[arg-type]
+                    agent=lead,
+                    team_custody_repo=repo,
+                    team_id=TEAM,
+                    blob_store=None,
+                )
+                == "duplicate_guidance"
+            )
+
+            # Case 3: a brand-new, unseen steer_id on the closed/archived task STILL raises DeliveryRefused(task_closed).
+            unseen = _person_steer("root_c15", "steer_c15_brand_new", "Too late!")
+            with pytest.raises(DeliveryRefused) as refused:
+                await coord.handle_task_steer(
+                    unseen,
+                    verified,  # type: ignore[arg-type]
+                    agent=lead,
+                    team_custody_repo=repo,
+                    team_id=TEAM,
+                    blob_store=None,
+                )
+            assert refused.value.reason == "task_closed"
+
+        (tmp_path / "lead").mkdir()
+        asyncio.run(_run())

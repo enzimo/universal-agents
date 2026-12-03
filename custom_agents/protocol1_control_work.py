@@ -59,6 +59,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence
 
 from custom_agents.conversation_attachments import task_files_details
+from custom_agents.requester_waits import ANSWER_TAKEN_EVENTS
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task, TaskSteering
@@ -1069,6 +1070,64 @@ async def apply_protocol1_task_steer(
 # -- control-plane coordinator ------------------------------------------------------
 
 
+_GUIDANCE_TAKEN_EVENTS = frozenset(
+    {
+        "task_steering_proactive_guidance_accepted",
+        "task_steering_proactive_guidance_applied",
+    }
+)
+
+
+def _task_history_recorded_steer(task: Any, steer_id: str) -> bool:
+    """Whether ``task.execution_history`` already recorded ``steer_id`` as taken guidance or answer (C15)."""
+
+    for entry in getattr(task, "execution_history", None) or []:
+        details = getattr(entry, "details", None) or {}
+        event = details.get("event")
+        if event in _GUIDANCE_TAKEN_EVENTS:
+            key = details.get("dedupe_key") or details.get("steering_id")
+            if key == steer_id:
+                return True
+        elif event in ANSWER_TAKEN_EVENTS and details.get("steering_id") == steer_id:
+            return True
+    return False
+
+
+async def _steer_was_already_taken(
+    agent: Any,
+    task_id: str,
+    steer_id: str,
+    *,
+    task_info: Any = None,
+    archived: Any = None,
+) -> bool:
+    """Whether ``steer_id`` was already applied to ``task_id`` before the task finished or archived (C15).
+
+    Prevents a deferred subtask-forwarding redelivery from raising ``DeliveryRefused("task_closed")``
+    and triggering a false "your message was not added" notice after the root task completed.
+    """
+
+    seen = getattr(agent, "_processed_task_steering_ids", None)
+    if isinstance(seen, set) and steer_id in seen:
+        return True
+    if task_info is not None and _task_history_recorded_steer(getattr(task_info, "task", None), steer_id):
+        return True
+    if archived is None:
+        archived = await _run_tm_op(
+            agent.task_manager,
+            agent.task_manager.get_task_from_db,
+            task_id,
+        )
+    if archived is None:
+        return False
+    archived_task = (
+        archived.get("main_task")
+        if isinstance(archived, Mapping)
+        else getattr(archived, "task", archived)
+    )
+    return _task_history_recorded_steer(archived_task, steer_id)
+
+
 class Protocol1ControlCoordinator:
     """Coordinate inbound ``task.stop`` and ``task.steer`` with per-task locks and early-frame buffers."""
 
@@ -1412,22 +1471,37 @@ class Protocol1ControlCoordinator:
                 if custody_coord is not None and callable(getattr(custody_coord, "pending_takeover_from_holder", None))
                 else None
             )
-            await asyncio.to_thread(
-                verify_task_steer_sender_and_holder,
-                verified,
-                team_custody_repo=team_custody_repo,
-                team_id=team_id,
-                task_id=decoded.task_id,
-                receiver_agent_id=self._agent_id,
-                task_info=task_info,
-                pending_takeover_from_holder=pending_from_holder,
-                logger=self._logger,
-            )
+            try:
+                await asyncio.to_thread(
+                    verify_task_steer_sender_and_holder,
+                    verified,
+                    team_custody_repo=team_custody_repo,
+                    team_id=team_id,
+                    task_id=decoded.task_id,
+                    receiver_agent_id=self._agent_id,
+                    task_info=task_info,
+                    pending_takeover_from_holder=pending_from_holder,
+                    logger=self._logger,
+                )
+            except DeliveryRefused as refused:
+                if (
+                    refused.reason == "task_closed"
+                    and decoded.action_type == "guidance"
+                    and await _steer_was_already_taken(
+                        agent, decoded.task_id, decoded.steer_id, task_info=task_info
+                    )
+                ):
+                    return "duplicate_guidance"
+                raise
             if task_info is None:
                 task_info = await _run_tm_op(
                     agent.task_manager, agent.task_manager.get_task_info, decoded.task_id
                 )
             if decoded.task_id in self._stopped_tasks or decoded.task_id in self._early_stops:
+                if decoded.action_type == "guidance" and await _steer_was_already_taken(
+                    agent, decoded.task_id, decoded.steer_id, task_info=task_info
+                ):
+                    return "duplicate_guidance"
                 raise DeliveryRefused("task_closed", task_id=decoded.task_id)
 
             if task_info is None:
@@ -1442,6 +1516,10 @@ class Protocol1ControlCoordinator:
                     decoded.task_id,
                 )
                 if archived is not None:
+                    if decoded.action_type == "guidance" and await _steer_was_already_taken(
+                        agent, decoded.task_id, decoded.steer_id, archived=archived
+                    ):
+                        return "duplicate_guidance"
                     raise DeliveryRefused("task_closed", task_id=decoded.task_id)
                 self._buffer_early_steer(decoded)
                 self._logger.info(
@@ -1460,6 +1538,10 @@ class Protocol1ControlCoordinator:
                 task_info.state,
             )
             if is_terminal:
+                if decoded.action_type == "guidance" and await _steer_was_already_taken(
+                    agent, decoded.task_id, decoded.steer_id, task_info=task_info
+                ):
+                    return "duplicate_guidance"
                 raise DeliveryRefused("task_closed", task_id=decoded.task_id)
 
             return await apply_protocol1_task_steer(

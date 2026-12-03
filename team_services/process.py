@@ -59,7 +59,10 @@ from storage.blob_index_repository import BlobIndexRepository
 from runtime_settings.knowledge import knowledge_settings
 from custom_agents.schedule_store import ScheduleStore
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
 from storage.knowledge_repository import create_knowledge_repository
+from storage.objective_repository import create_objective_repository
+from storage.objective_work_repository import create_objective_work_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.plan_repository import create_plan_repository
 from default_values import TRANSPORT_DEFAULTS
@@ -83,6 +86,7 @@ from team_services.work_inbox import TeamWorkInbox
 from team_services.lock import LockLost, SingleInstanceLock
 from team_services.knowledge import KnowledgeOperations
 from team_services.memory import MemoryOperations
+from team_services.objectives import ObjectiveOperations
 from team_services.partitions import PartitionService
 from team_services.relays import Relays
 from team_services.scheduler import SCHEDULER_ADDRESS, SchedulerOperations
@@ -584,6 +588,33 @@ def team_operations(
             logger=_LOGGER,
         )
         families.append(task_operations.family())
+        objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
+        objective_work_repository = create_objective_work_repository(storage, logger=_LOGGER)
+        durable_owner_scope_repository = create_durable_owner_scope_repository(
+            storage_settings=storage, logger=_LOGGER
+        )
+        heartbeat_store = HeartbeatStore(
+            db_path=storage.sqlite_path or "",
+            logger_=_LOGGER,
+            storage_settings=storage,
+        )
+        objective_operations = ObjectiveOperations(
+            team_id=team_id,
+            lead_agent_type=config.manager.named_agent_type,
+            objective_repository=objective_repository,
+            durable_owner_scope_repository=durable_owner_scope_repository,
+            plan_repository=plan_repository,
+            objective_work_repository=objective_work_repository,
+            custody_repository=custody_repo,
+            stopper=task_stopper,
+            people=people,
+            schedule_store=schedule_store,
+            heartbeat_store=heartbeat_store,
+            blobs=blob_service,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(objective_operations.family())
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,

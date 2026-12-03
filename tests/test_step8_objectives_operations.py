@@ -1,0 +1,1039 @@
+"""Unit and SQLite/PostgreSQL tests for Step 8 Checkpoint 3: ``objectives.*`` on ``team_services`` (A4, C04).
+
+Covers:
+- ``objectives.list`` scoping, filtering, pagination, ``seen_version`` vs ``objective_version``,
+  ``lead_host`` ``root_task`` token support, and ``details_file`` blob overflow via ``UA1_BLOBS``.
+- ``objectives.pause``, ``.resume``, ``.stop``, ``.abandon``, ``.delete``: whole-record
+  ``seen_version`` enforcement (``changed_since_read``), cross-person refusal, ``action_unavailable``,
+  ``AUTHENTICATED_GATEWAY_USER`` schedule permits, heartbeat & work-policy toggling, ``TeamTaskStopper``
+  active task withdrawal + signed ``task.stop`` delivery, incomplete deletion tracking & retry, and
+  ``CommandOnce`` idempotency.
+- Older-lead-scope adoption (``adopt_live_custody=True`` into ``manager_durable_scope_id``).
+- Cross-process serialization (C04): concurrent lead writes vs ``team_services`` pause serialize
+  via ``ObjectiveRepository.objective_lifecycle_lock`` without split status/policy/link state, and
+  the lead scheduler reads Objective status/policy directly from the shared database.
+- ``team_services.process.team_operations`` registration of all 6 ``objectives.*`` operations.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+
+import pytest
+
+from assistant_gateway.config import GatewayInstanceConfig
+from custom_agents.durable_owner_scope import manager_durable_scope_id
+from custom_agents.heartbeat_store import HeartbeatStore
+from custom_agents.objective_lifecycle import (
+    LinkSwitchResult,
+    ObjectiveStatusChange,
+    apply_objective_lifecycle,
+)
+from custom_agents.scheduled_runtime import _objective_work_schedule_is_inactive
+from custom_agents.schedule_store import ScheduleStore
+from custom_messages.contracts.common_v1 import contract_sha256
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import (
+    ExecutionPlanItemStatus,
+    MessageMetaType,
+    ObjectiveCriterionStatus,
+    ObjectiveHorizon,
+    ObjectivePriority,
+    ObjectiveStatus,
+    ObjectiveWorkPolicyStatus,
+    PlanStatus,
+    ScheduleManagementClass,
+    SystemScheduleKind,
+)
+from custom_messages.records.objectives import (
+    ObjectiveHeartbeatLink,
+    ObjectiveRecord,
+    ObjectiveScheduleLink,
+    ObjectiveSuccessCriterion,
+    ObjectiveWorkBudget,
+    ObjectiveWorkPolicy,
+    objective_version as compute_objective_version,
+)
+from custom_messages.records.plans import PlanRecord, PlanStepRecord
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.refusals import FrameRefused
+from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+from storage.config import StorageSettings
+from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
+from storage.objective_repository import create_objective_repository
+from storage.objective_work_repository import create_objective_work_repository
+from storage.plan_repository import create_plan_repository
+from storage.team_custody_repository import STATE_WITHDRAWN, TeamCustodyRepository
+from team_services.objectives import OBJECTIVE_KINDS, ObjectiveOperations, _TeamObjectiveManager
+from team_services.process import team_operations
+from tests.test_pinned_memory_stale_edits import BACKENDS
+from tests.test_pinned_memory_stale_edits import _storage as backend_storage
+from tests.test_protocol1_durable_receiver import TEAM, _FakeClock
+from tests.test_step8_tasks_inventory_cancel import (
+    _list_outbox_stops,
+    _seed_task,
+    _setup_env,
+)
+from tests.test_step8_tasks_progress_probe_steer import _InMemoryBlobStore
+
+NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+LEAD_TYPE = "TeamArchitect"
+
+
+def _durable_scope() -> str:
+    scope = manager_durable_scope_id(team_id=TEAM, named_agent_type=LEAD_TYPE, fallback_agent_id=None)
+    assert scope is not None
+    return scope
+
+
+def _objective_env(storage: StorageSettings, tmp_path: Path) -> dict[str, Any]:
+    base = _setup_env(storage, tmp_path)
+    obj_repo = create_objective_repository(storage_settings=storage)
+    work_repo = create_objective_work_repository(storage)
+    scope_repo = create_durable_owner_scope_repository(storage_settings=storage)
+    plan_repo = base["plan_repo"]
+    heartbeat_store = HeartbeatStore(db_path=storage.sqlite_path or "", storage_settings=storage)
+    blobs = _InMemoryBlobStore()
+    ops = ObjectiveOperations(
+        team_id=TEAM,
+        lead_agent_type=LEAD_TYPE,
+        objective_repository=obj_repo,
+        durable_owner_scope_repository=scope_repo,
+        plan_repository=plan_repo,
+        objective_work_repository=work_repo,
+        custody_repository=base["custody_repo"],
+        stopper=base["stopper"],
+        people=base["people"],
+        schedule_store=base["schedule_store"],
+        heartbeat_store=heartbeat_store,
+        blobs=blobs,
+        clock=lambda: base["clock"].now,
+    )
+    return {
+        **base,
+        "obj_repo": obj_repo,
+        "work_repo": work_repo,
+        "scope_repo": scope_repo,
+        "heartbeat_store": heartbeat_store,
+        "blobs": blobs,
+        "obj_ops": ops,
+    }
+
+
+def _seed_objective(
+    obj_repo: Any,
+    *,
+    objective_id: str,
+    owner_canonical_user_id: Optional[str],
+    title: str = "Ship Q4 release",
+    status: ObjectiveStatus = ObjectiveStatus.ACTIVE,
+    horizon: ObjectiveHorizon = ObjectiveHorizon.LONG_HORIZON,
+    priority: ObjectivePriority = ObjectivePriority.HIGH,
+    owner_agent_id: Optional[str] = None,
+    desired_outcome: str = "Complete all launch gates.",
+    current_plan_id: Optional[str] = None,
+    schedule_links: Optional[list[ObjectiveScheduleLink]] = None,
+    heartbeat_links: Optional[list[ObjectiveHeartbeatLink]] = None,
+    success_criteria: Optional[list[ObjectiveSuccessCriterion]] = None,
+    updated_at: Optional[datetime] = None,
+) -> ObjectiveRecord:
+    ts = (updated_at or NOW).isoformat()
+    record = ObjectiveRecord(
+        objective_id=objective_id,
+        owner_agent_id=owner_agent_id or _durable_scope(),
+        owner_agent_name=LEAD_TYPE,
+        team_id=TEAM,
+        owner_named_agent_type=LEAD_TYPE,
+        owner_canonical_user_id=owner_canonical_user_id,
+        title=title,
+        why="Deliver requested outcome reliably.",
+        desired_outcome=desired_outcome,
+        status=status,
+        horizon=horizon,
+        priority=priority,
+        current_plan_id=current_plan_id,
+        schedule_links=list(schedule_links or ()),
+        heartbeat_links=list(heartbeat_links or ()),
+        success_criteria=list(success_criteria or ()),
+        created_at=ts,
+        updated_at=ts,
+    )
+    obj_repo.insert_objective(record)
+    return record
+
+
+def _seed_policy(
+    work_repo: Any,
+    *,
+    objective_id: str,
+    owner_canonical_user_id: str,
+    owner_agent_id: Optional[str] = None,
+    status: ObjectiveWorkPolicyStatus = ObjectiveWorkPolicyStatus.ACTIVE,
+    schedule_id: Optional[str] = None,
+) -> ObjectiveWorkPolicy:
+    policy = ObjectiveWorkPolicy(
+        policy_id=f"pol_{objective_id}",
+        objective_id=objective_id,
+        owner_agent_id=owner_agent_id or _durable_scope(),
+        profile_name="standard",
+        owner_canonical_user_id=owner_canonical_user_id,
+        status=status,
+        cadence_cron="0 9 * * *",
+        budget=ObjectiveWorkBudget(
+            active_seconds=300,
+            checkpoint_reserve_seconds=30,
+            turns=10,
+            checkpoint_reserve_turns=1,
+            total_tokens=100000,
+            checkpoint_reserve_tokens=5000,
+            tool_calls=50,
+            checkpoint_reserve_tool_calls=5,
+        ),
+        accepted_by_task_id="task_accept_1",
+        acceptance_summary="User accepted bounded execution.",
+        schedule_id=schedule_id,
+    )
+    work_repo.save_policy(policy)
+    return policy
+
+
+def _seed_objective_schedule(
+    store: ScheduleStore,
+    *,
+    schedule_id: str,
+    owner_id: str,
+    objective_id: str,
+    enabled: bool = True,
+    system_kind: Optional[SystemScheduleKind] = None,
+) -> ScheduledMessage:
+    task = Task(
+        task_id=f"tpl_{schedule_id}",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=f"Run objective schedule {schedule_id}",
+    )
+    meta = MessageMeta(
+        conversation_id=f"conv_{schedule_id}",
+        objective_id=objective_id,
+        gateway_context=GatewayContext(
+            channel="web",
+            canonical_user_id=owner_id,
+            session_key=f"web:{owner_id}",
+            team_id=TEAM,
+        ),
+    )
+    sched = ScheduledMessage(
+        schedule_id=schedule_id,
+        schedule_name=f"Schedule {schedule_id}",
+        owner_canonical_user_id=owner_id,
+        claim_team_id=TEAM,
+        target_routing_key=LEAD_TYPE,
+        payload=task,
+        payload_meta=meta,
+        schedule_type="interval",
+        interval_seconds=3600,
+        next_fire_at=format_timestamp(NOW + timedelta(hours=1)),
+        enabled=enabled,
+        objective_id=objective_id,
+        management_class=(
+            ScheduleManagementClass.SYSTEM if system_kind is not None else ScheduleManagementClass.USER
+        ),
+        system_schedule_kind=system_kind,
+    )
+    store.add(sched)
+    return sched
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
+    backend: str, tmp_path: Path
+) -> None:
+    """A4: objectives.list scopes by person, paginates, supports lead_host root_task, and overflows to UA1_BLOBS."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        plan_repo = env["plan_repo"]
+        work_repo = env["work_repo"]
+        blobs: _InMemoryBlobStore = env["blobs"]
+        scope = _durable_scope()
+
+        # Alice objective 1: active with plan subgoals, criteria, links, and active policy.
+        plan_repo.save_plan(
+            PlanRecord(
+                plan_id="plan_obj_1",
+                root_task_id="root_obj_1",
+                owner_agent_id=scope,
+                team_id=TEAM,
+                plan_summary="Execute launch checklist",
+                status=PlanStatus.ACTIVE,
+                plan_steps=[
+                    PlanStepRecord(
+                        step_id="step_1",
+                        title="Verify staging",
+                        objective="Verify staging deployment passes smoke tests.",
+                        status=ExecutionPlanItemStatus.IN_PROGRESS,
+                        status_detail="Running smoke checks",
+                    )
+                ],
+            )
+        )
+        obj_1 = _seed_objective(
+            obj_repo,
+            objective_id="obj_a1",
+            owner_canonical_user_id="usr_alice",
+            title="Launch v1",
+            status=ObjectiveStatus.ACTIVE,
+            horizon=ObjectiveHorizon.LONG_HORIZON,
+            current_plan_id="plan_obj_1",
+            schedule_links=[ObjectiveScheduleLink(schedule_id="sched_o1", managed_by_objective=True)],
+            heartbeat_links=[ObjectiveHeartbeatLink(heartbeat_item_id="hb_o1", managed_by_objective=True)],
+            success_criteria=[
+                ObjectiveSuccessCriterion(
+                    criterion_id="crit_1",
+                    description="Zero P0 defects",
+                    status=ObjectiveCriterionStatus.OPEN,
+                    updated_at=NOW.isoformat(),
+                )
+            ],
+            updated_at=NOW + timedelta(seconds=10),
+        )
+        _seed_policy(work_repo, objective_id="obj_a1", owner_canonical_user_id="usr_alice")
+
+        # Alice objective 2: oversized desired_outcome -> overflows to details_file in UA1_BLOBS.
+        huge_outcome = "Detailed launch specification. " + ("X" * (INLINE_TEXT_MAX_CHARS + 500))
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_a2_big",
+            owner_canonical_user_id="usr_alice",
+            title="Huge objective",
+            status=ObjectiveStatus.PAUSED,
+            horizon=ObjectiveHorizon.RECURRING,
+            desired_outcome=huge_outcome,
+            schedule_links=[ObjectiveScheduleLink(schedule_id="sched_big", managed_by_objective=True)],
+            updated_at=NOW + timedelta(seconds=20),
+        )
+
+        # Alice objective 3: closed (abandoned).
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_a3_closed",
+            owner_canonical_user_id="usr_alice",
+            title="Old abandoned objective",
+            status=ObjectiveStatus.ABANDONED,
+            horizon=ObjectiveHorizon.FINITE,
+            updated_at=NOW + timedelta(seconds=5),
+        )
+
+        # Bob's objective and unowned team objective must never appear in Alice's or Admin's list.
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_bob",
+            owner_canonical_user_id="usr_bob",
+            title="Bob private goal",
+            updated_at=NOW + timedelta(seconds=30),
+        )
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_team",
+            owner_canonical_user_id=None,
+            title="Team system goal",
+            updated_at=NOW + timedelta(seconds=31),
+        )
+
+        async def _run() -> None:
+            # 1. Alice lists open objectives (limit=1) -> page 1 has obj_a2_big (newest) with details_file!
+            f1 = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_1", "offset": 0, "limit": 1},
+                person_ref=env["alice_ref"],
+            )
+            r1 = await ops.handle(f1)
+            assert r1["outcome"] == "ok"
+            assert r1["total"] == 2
+            assert r1["next_offset"] == 1
+            assert len(r1["objectives"]) == 1
+            big_row = r1["objectives"][0]
+            assert big_row["objective_id"] == "obj_a2_big"
+            assert "details_file" in big_row
+            assert "desired_outcome" not in big_row
+            blob_bytes = await blobs.get(big_row["details_file"])
+            blob_doc = json.loads(blob_bytes.decode("utf-8"))
+            assert blob_doc["objective_id"] == "obj_a2_big"
+            assert blob_doc["desired_outcome"] == huge_outcome
+            assert blob_doc["schedule_ids"] == ["sched_big"]
+
+            # 2. Page 2 has obj_a1 with full inline subgoals, criteria, links, policy status, and digests.
+            f2 = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_2", "offset": 1, "limit": 1},
+                person_ref=env["alice_ref"],
+            )
+            r2 = await ops.handle(f2)
+            assert r2["outcome"] == "ok"
+            assert "next_offset" not in r2
+            row1 = r2["objectives"][0]
+            assert row1["objective_id"] == "obj_a1"
+            assert row1["seen_version"] == contract_sha256(obj_1.model_dump(mode="json"))
+            assert row1["objective_version"] == compute_objective_version(obj_1)
+            assert row1["available_actions"] == ["pause", "stop", "abandon", "delete"]
+            assert row1["work_policy_status"] == "active"
+            assert row1["schedule_ids"] == ["sched_o1"]
+            assert row1["heartbeat_item_ids"] == ["hb_o1"]
+            assert row1["subgoals"][0]["step_id"] == "step_1"
+            assert row1["success_criteria"][0]["criterion_id"] == "crit_1"
+            assert "details_file" not in row1
+
+            # 3. Filtering by statuses=["abandoned"] includes closed objectives.
+            f_closed = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_3", "offset": 0, "limit": 10, "statuses": ["abandoned"]},
+                person_ref=env["alice_ref"],
+            )
+            r_closed = await ops.handle(f_closed)
+            assert [o["objective_id"] for o in r_closed["objectives"]] == ["obj_a3_closed"]
+            assert r_closed["objectives"][0]["available_actions"] == ["delete"]
+
+            # 4. Admin never sees Alice's or Bob's private objectives.
+            f_admin = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_admin", "offset": 0, "limit": 10, "include_closed": True},
+                person_ref=env["admin_ref"],
+            )
+            r_admin = await ops.handle(f_admin)
+            assert r_admin["outcome"] == "ok" and r_admin["objectives"] == [] and r_admin["total"] == 0
+
+            # 5. Disabled person refused with runtime_error; wrong signer raises FrameRefused(bad_authority).
+            f_dis = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_dis", "offset": 0, "limit": 10},
+                person_ref=env["disabled_ref"],
+            )
+            assert (await ops.handle(f_dis))["outcome"] == "runtime_error"
+
+            f_spoof = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_spoof", "offset": 0, "limit": 10},
+                person_ref=env["alice_ref"],
+                sender=env["gw_id"],
+                token_signer=env["other_gw_id"],
+            )
+            with pytest.raises(FrameRefused) as exc_bad:
+                await ops.handle(f_spoof)
+            assert exc_bad.value.code == "bad_authority"
+
+            # 6. lead_host root_task token lists only its authenticated person's objectives.
+            lead_verified = SimpleNamespace(
+                frame=SimpleNamespace(
+                    kind="objectives.list",
+                    issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
+                ),
+                raw={
+                    "body": {
+                        "request_id": "olist_lead",
+                        "offset": 0,
+                        "limit": 10,
+                        "horizons": ["long_horizon"],
+                    }
+                },
+                certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
+                authority=SimpleNamespace(
+                    token=SimpleNamespace(
+                        bound_to=SimpleNamespace(type="root_task", id="root_obj_1"),
+                        person=env["alice_ref"],
+                    ),
+                    certificate=SimpleNamespace(runtime="gateway-1", roles=("gateway",)),
+                ),
+            )
+            r_lead = await ops.handle(lead_verified)  # type: ignore[arg-type]
+            assert r_lead["outcome"] == "ok"
+            assert [o["objective_id"] for o in r_lead["objectives"]] == ["obj_a1"]
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_pause_resume_stop_abandon_delete_lifecycle_and_task_stopping(
+    backend: str, tmp_path: Path
+) -> None:
+    """A4: pause/resume/stop/abandon/delete enforce digests, toggle policy/links, stop active tasks, and handle delete retries."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        work_repo = env["work_repo"]
+        plan_repo = env["plan_repo"]
+        custody_repo: TeamCustodyRepository = env["custody_repo"]
+        outbox_repo = env["outbox_repo"]
+        schedule_store: ScheduleStore = env["schedule_store"]
+        hb_store: HeartbeatStore = env["heartbeat_store"]
+        clock: _FakeClock = env["clock"]
+        scope = _durable_scope()
+
+        # Seed managed schedule, unmanaged schedule, managed heartbeat, plan, policy, and active objective tasks.
+        _seed_objective_schedule(schedule_store, schedule_id="sched_managed", owner_id="usr_alice", objective_id="obj_life")
+        _seed_objective_schedule(schedule_store, schedule_id="sched_unmanaged", owner_id="usr_alice", objective_id="obj_life")
+        hb_store.ensure_source(source_id="hb_src")
+        hb_store.add_item(
+            source_id="hb_src",
+            title="Check launch",
+            instruction="Check status",
+            conversation_id="conv_hb",
+            objective_id="obj_life",
+            heartbeat_item_id="hb_managed",
+            enabled=True,
+        )
+        plan_repo.save_plan(
+            PlanRecord(
+                plan_id="plan_life",
+                root_task_id="root_life",
+                owner_agent_id=scope,
+                team_id=TEAM,
+                plan_summary="Lifecycle plan",
+                status=PlanStatus.ACTIVE,
+            )
+        )
+        obj = _seed_objective(
+            obj_repo,
+            objective_id="obj_life",
+            owner_canonical_user_id="usr_alice",
+            current_plan_id="plan_life",
+            schedule_links=[
+                ObjectiveScheduleLink(schedule_id="sched_managed", managed_by_objective=True),
+                ObjectiveScheduleLink(schedule_id="sched_unmanaged", managed_by_objective=False),
+            ],
+            heartbeat_links=[ObjectiveHeartbeatLink(heartbeat_item_id="hb_managed", managed_by_objective=True)],
+        )
+        _seed_policy(work_repo, objective_id="obj_life", owner_canonical_user_id="usr_alice", schedule_id="sched_managed")
+
+        # Active tasks for obj_life: claimed root, claimed worker child, and queued pool child.
+        _seed_task(
+            custody_repo,
+            task_id="root_life",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            objective_id="obj_life",
+            claim_by=("lead_1", LEAD_TYPE, "lead"),
+        )
+        _seed_task(
+            custody_repo,
+            task_id="child_life_claimed",
+            root_task_id="root_life",
+            parent_task_id="root_life",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+            objective_id="obj_life",
+            target_kind="pool",
+            target_id="Researcher",
+            claim_by=("worker_1", "Researcher", "worker"),
+        )
+        _seed_task(
+            custody_repo,
+            task_id="child_life_queued",
+            root_task_id="root_life",
+            parent_task_id="root_life",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=2),
+            objective_id="obj_life",
+            target_kind="pool",
+            target_id="Writer",
+        )
+
+        async def _run() -> None:
+            v0 = contract_sha256(obj.model_dump(mode="json"))
+
+            # 1. PAUSE: disables policy + managed schedule + managed heartbeat, leaves unmanaged schedule and active tasks alone.
+            f_pause = env["verify_cmd"](
+                "objectives.pause",
+                {"request_id": "req_pause_1", "objective_id": "obj_life", "seen_version": v0},
+                person_ref=env["alice_ref"],
+            )
+            r_pause = await ops.handle(f_pause)
+            assert r_pause["outcome"] == "ok"
+            assert r_pause["status"] == "paused"
+            assert r_pause["incomplete"] == []
+            assert r_pause["receipts"] == []
+            assert schedule_store.get_scheduled_message("sched_managed").enabled is False  # type: ignore[union-attr]
+            assert schedule_store.get_scheduled_message("sched_unmanaged").enabled is True  # type: ignore[union-attr]
+            assert hb_store.get_item("hb_managed").enabled is False  # type: ignore[union-attr]
+            pol = work_repo.get_policy("obj_life", owner_agent_id=scope)
+            assert pol is not None and pol.status == ObjectiveWorkPolicyStatus.DISABLED
+            assert pol.disabled_by_objective_control is True
+            # Pause did NOT stop running tasks.
+            assert custody_repo.get(TEAM, "child_life_queued").state != STATE_WITHDRAWN  # type: ignore[union-attr]
+            assert _list_outbox_stops(outbox_repo, f"team_services:{TEAM}") == []
+
+            # CommandOnce idempotency: re-sending exact pause returns stored ok reply without changed_since_read!
+            assert await ops.handle(f_pause) == r_pause
+
+            # 2. RESUME: re-enables policy, managed schedule, and managed heartbeat.
+            v_paused = r_pause["seen_version"]
+            f_resume = env["verify_cmd"](
+                "objectives.resume",
+                {"request_id": "req_resume_1", "objective_id": "obj_life", "seen_version": v_paused},
+                person_ref=env["alice_ref"],
+            )
+            r_resume = await ops.handle(f_resume)
+            assert r_resume["outcome"] == "ok" and r_resume["status"] == "active"
+            assert schedule_store.get_scheduled_message("sched_managed").enabled is True  # type: ignore[union-attr]
+            assert hb_store.get_item("hb_managed").enabled is True  # type: ignore[union-attr]
+            pol = work_repo.get_policy("obj_life", owner_agent_id=scope)
+            assert pol is not None and pol.status == ObjectiveWorkPolicyStatus.ACTIVE
+
+            # 3. STOP: pauses future work AND stops active objective tasks via TeamTaskStopper!
+            v_resumed = r_resume["seen_version"]
+            f_stop = env["verify_cmd"](
+                "objectives.stop",
+                {
+                    "request_id": "req_stop_1",
+                    "objective_id": "obj_life",
+                    "seen_version": v_resumed,
+                    "reason": "Stop active work now",
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_stop = await ops.handle(f_stop)
+            assert r_stop["outcome"] == "ok" and r_stop["status"] == "paused"
+            assert r_stop["incomplete"] == []
+            assert r_stop["receipts"] == [
+                {
+                    "root_task_id": "root_life",
+                    "cancelled_task_count": 1,
+                    "stop_signals_sent": 2,
+                    "unconfirmed_worker_count": 2,
+                    "state": "confirmed",
+                }
+            ]
+            assert custody_repo.get(TEAM, "child_life_queued").state == STATE_WITHDRAWN  # type: ignore[union-attr]
+            assert custody_repo.get(TEAM, "root_life").stop_requested is True  # type: ignore[union-attr]
+            assert custody_repo.get(TEAM, "child_life_claimed").stop_requested is True  # type: ignore[union-attr]
+            stops = _list_outbox_stops(outbox_repo, f"team_services:{TEAM}")
+            assert {s["body"]["task_id"] for s in stops} == {"root_life", "child_life_claimed"}
+
+            # 4. ABANDON: marks abandoned and closes active Plan to ABANDONED.
+            v_stopped = r_stop["seen_version"]
+            f_abandon = env["verify_cmd"](
+                "objectives.abandon",
+                {"request_id": "req_abandon_1", "objective_id": "obj_life", "seen_version": v_stopped},
+                person_ref=env["alice_ref"],
+            )
+            r_abandon = await ops.handle(f_abandon)
+            assert r_abandon["outcome"] == "ok" and r_abandon["status"] == "abandoned"
+            plan_after = plan_repo.get_plan("plan_life", owner_agent_id=scope)
+            assert plan_after is not None and plan_after.status == PlanStatus.ABANDONED
+
+            # 5. DELETE: simulate transient heartbeat failure -> stays deleting with incomplete, then retry succeeds!
+            obj_del = _seed_objective(
+                obj_repo,
+                objective_id="obj_del",
+                owner_canonical_user_id="usr_alice",
+                heartbeat_links=[ObjectiveHeartbeatLink(heartbeat_item_id="hb_del", managed_by_objective=True)],
+            )
+            hb_store.add_item(
+                source_id="hb_src",
+                title="Del hb",
+                instruction="Check",
+                conversation_id="conv_hb_del",
+                objective_id="obj_del",
+                heartbeat_item_id="hb_del",
+                enabled=True,
+            )
+            orig_set_hb = hb_store.set_item_enabled
+
+            def _hb_fail(*_a: Any, **_kw: Any) -> Any:
+                raise RuntimeError("transient heartbeat failure")
+
+            hb_store.set_item_enabled = _hb_fail  # type: ignore[method-assign]
+            try:
+                f_del_1 = env["verify_cmd"](
+                    "objectives.delete",
+                    {
+                        "request_id": "req_del_1",
+                        "objective_id": "obj_del",
+                        "seen_version": contract_sha256(obj_del.model_dump(mode="json")),
+                    },
+                    person_ref=env["alice_ref"],
+                )
+                r_del_1 = await ops.handle(f_del_1)
+            finally:
+                hb_store.set_item_enabled = orig_set_hb  # type: ignore[method-assign]
+
+            assert r_del_1["outcome"] == "ok"
+            assert r_del_1["status"] == "deleting"
+            assert r_del_1["incomplete"] == [{"part": "heartbeat", "id": "hb_del"}]
+            stored_deleting = obj_repo.get_objective("obj_del", owner_agent_id=scope)
+            assert stored_deleting is not None and "heartbeat:hb_del" in (stored_deleting.deletion_summary or "")
+
+            # Retry delete with new seen_version now that heartbeat store is healthy -> transitions to deleted!
+            f_del_2 = env["verify_cmd"](
+                "objectives.delete",
+                {
+                    "request_id": "req_del_2",
+                    "objective_id": "obj_del",
+                    "seen_version": r_del_1["seen_version"],
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_del_2 = await ops.handle(f_del_2)
+            assert r_del_2["outcome"] == "ok"
+            assert r_del_2["status"] == "deleted"
+            assert r_del_2["incomplete"] == []
+
+            # A fresh delete on an already-deleted Objective with current seen_version is idempotent ok.
+            f_del_3 = env["verify_cmd"](
+                "objectives.delete",
+                {
+                    "request_id": "req_del_3",
+                    "objective_id": "obj_del",
+                    "seen_version": r_del_2["seen_version"],
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_del_3 = await ops.handle(f_del_3)
+            assert r_del_3["outcome"] == "ok" and r_del_3["status"] == "deleted"
+
+            # Pause on a deleted Objective is refused with action_unavailable.
+            f_pause_del = env["verify_cmd"](
+                "objectives.pause",
+                {
+                    "request_id": "req_pause_del",
+                    "objective_id": "obj_del",
+                    "seen_version": r_del_2["seen_version"],
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_pause_del = await ops.handle(f_pause_del)
+            assert r_pause_del["outcome"] == "action_unavailable"
+            assert r_pause_del["current_status"] == "deleted"
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_digest_mismatch_cross_person_refusal_and_action_unavailable(
+    backend: str, tmp_path: Path
+) -> None:
+    """A4: stale seen_version returns changed_since_read, cross-person returns not_found, invalid actions refused."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        scope = _durable_scope()
+
+        obj_active = _seed_objective(
+            obj_repo, objective_id="obj_guard", owner_canonical_user_id="usr_alice", status=ObjectiveStatus.ACTIVE
+        )
+        obj_satisfied = _seed_objective(
+            obj_repo, objective_id="obj_done", owner_canonical_user_id="usr_alice", status=ObjectiveStatus.SATISFIED
+        )
+
+        async def _run() -> None:
+            real_digest = contract_sha256(obj_active.model_dump(mode="json"))
+
+            # 1. Wrong seen_version -> changed_since_read with current_version, objective unchanged.
+            f_stale = env["verify_cmd"](
+                "objectives.pause",
+                {"request_id": "req_stale", "objective_id": "obj_guard", "seen_version": "0" * 64},
+                person_ref=env["alice_ref"],
+            )
+            r_stale = await ops.handle(f_stale)
+            assert r_stale["outcome"] == "changed_since_read"
+            assert r_stale["current_version"] == real_digest
+            assert obj_repo.get_objective("obj_guard", owner_agent_id=scope).status == ObjectiveStatus.ACTIVE  # type: ignore[union-attr]
+
+            # 2. Cross-person refusal (Bob and Admin cannot mutate Alice's Objective).
+            for ref, req_id in ((env["bob_ref"], "req_bob_p"), (env["admin_ref"], "req_adm_p")):
+                f_cross = env["verify_cmd"](
+                    "objectives.pause",
+                    {"request_id": req_id, "objective_id": "obj_guard", "seen_version": real_digest},
+                    person_ref=ref,
+                )
+                r_cross = await ops.handle(f_cross)
+                assert r_cross["outcome"] == "not_found"
+            assert obj_repo.get_objective("obj_guard", owner_agent_id=scope).status == ObjectiveStatus.ACTIVE  # type: ignore[union-attr]
+
+            # 3. Disabled caller gets not_allowed.
+            f_dis = env["verify_cmd"](
+                "objectives.pause",
+                {"request_id": "req_dis_p", "objective_id": "obj_guard", "seen_version": real_digest},
+                person_ref=env["disabled_ref"],
+            )
+            assert (await ops.handle(f_dis))["outcome"] == "not_allowed"
+
+            # 4. Resume on a satisfied Objective -> action_unavailable with current_status="satisfied".
+            f_unavail = env["verify_cmd"](
+                "objectives.resume",
+                {
+                    "request_id": "req_unavail",
+                    "objective_id": "obj_done",
+                    "seen_version": contract_sha256(obj_satisfied.model_dump(mode="json")),
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_unavail = await ops.handle(f_unavail)
+            assert r_unavail["outcome"] == "action_unavailable"
+            assert r_unavail["current_status"] == "satisfied"
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_older_lead_scope_adoption(backend: str, tmp_path: Path) -> None:
+    """C04: Objectives held under an older lead agent scope are adopted into durable manager scope cleanly."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        work_repo = env["work_repo"]
+        scope = _durable_scope()
+        legacy_scope = "lead_legacy_old_001"
+
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_legacy",
+            owner_canonical_user_id="usr_alice",
+            owner_agent_id=legacy_scope,
+            title="Legacy scope objective",
+        )
+        _seed_policy(
+            work_repo,
+            objective_id="obj_legacy",
+            owner_canonical_user_id="usr_alice",
+            owner_agent_id=legacy_scope,
+        )
+
+        async def _run() -> None:
+            # objectives.list adopts obj_legacy + its policy into manager_scope:<team>:TeamArchitect.
+            f_list = env["verify_cmd"](
+                "objectives.list",
+                {"request_id": "olist_leg", "offset": 0, "limit": 10},
+                person_ref=env["alice_ref"],
+            )
+            r_list = await ops.handle(f_list)
+            assert r_list["outcome"] == "ok" and len(r_list["objectives"]) == 1
+            item = r_list["objectives"][0]
+            assert item["objective_id"] == "obj_legacy"
+            assert item["owner_agent_id"] == scope
+            assert item["work_policy_status"] == "active"
+
+            # Pause using the post-adoption seen_version succeeds and disables the adopted policy.
+            f_pause = env["verify_cmd"](
+                "objectives.pause",
+                {
+                    "request_id": "op_leg_pause",
+                    "objective_id": "obj_legacy",
+                    "seen_version": item["seen_version"],
+                },
+                person_ref=env["alice_ref"],
+            )
+            r_pause = await ops.handle(f_pause)
+            assert r_pause["outcome"] == "ok" and r_pause["status"] == "paused"
+            pol = work_repo.get_policy("obj_legacy", owner_agent_id=scope)
+            assert pol is not None and pol.status == ObjectiveWorkPolicyStatus.DISABLED
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_objectives_cross_process_serialization_lead_vs_team_services_and_scheduler_visibility(
+    backend: str, tmp_path: Path
+) -> None:
+    """C04: concurrent lead writes and team_services pause serialize via DB lock; lead scheduler sees DB status."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        work_repo = env["work_repo"]
+        schedule_store: ScheduleStore = env["schedule_store"]
+        scope = _durable_scope()
+
+        # Build a separate "lead process" manager backed by independent repository instances on the same DB.
+        lead_obj_repo = create_objective_repository(storage_settings=storage)
+        lead_work_repo = create_objective_work_repository(storage)
+        lead_scope_repo = create_durable_owner_scope_repository(storage_settings=storage)
+        lead_plan_repo = create_plan_repository(storage_settings=storage)
+        lead_manager = _TeamObjectiveManager(
+            team_id=TEAM,
+            lead_agent_type=LEAD_TYPE,
+            objective_repository=lead_obj_repo,
+            durable_owner_scope_repository=lead_scope_repo,
+            plan_repository=lead_plan_repo,
+            objective_work_repository=lead_work_repo,
+            logger=ops._logger,
+        )
+
+        # Case A: team_services holds the lifecycle lock while pausing; lead concurrently tries enable_policy.
+        sched_a = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_race_a",
+            owner_id="usr_alice",
+            objective_id="obj_race_a",
+            system_kind=SystemScheduleKind.OBJECTIVE_WORK_SESSION,
+        )
+        obj_a = _seed_objective(
+            obj_repo,
+            objective_id="obj_race_a",
+            owner_canonical_user_id="usr_alice",
+            schedule_links=[ObjectiveScheduleLink(schedule_id="sched_race_a", managed_by_objective=True)],
+        )
+        _seed_policy(
+            work_repo,
+            objective_id="obj_race_a",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveWorkPolicyStatus.DISABLED,
+            schedule_id="sched_race_a",
+        )
+
+        in_pause_lock = threading.Event()
+        release_pause = threading.Event()
+        lead_error: list[BaseException] = []
+        lead_finished = threading.Event()
+        orig_set_enabled = schedule_store.set_enabled
+
+        def _gated_set_enabled(*args: Any, **kwargs: Any) -> bool:
+            if args and args[0] == "sched_race_a":
+                in_pause_lock.set()
+                release_pause.wait(timeout=5.0)
+            return orig_set_enabled(*args, **kwargs)
+
+        schedule_store.set_enabled = _gated_set_enabled  # type: ignore[method-assign]
+
+        def _lead_enable_worker() -> None:
+            try:
+                assert lead_manager.objective_work_coordinator is not None
+                lead_manager.objective_work_coordinator.enable_policy(
+                    "obj_race_a",
+                    profile_name="standard",
+                    acceptance_summary="Lead tried to re-enable during pause",
+                    owner_canonical_user_id="usr_alice",
+                    accepted_by_task_id="task_lead_race",
+                )
+            except BaseException as exc:
+                lead_error.append(exc)
+            finally:
+                lead_finished.set()
+
+        async def _run_case_a() -> dict[str, Any]:
+            f_pause = env["verify_cmd"](
+                "objectives.pause",
+                {
+                    "request_id": "req_race_a",
+                    "objective_id": "obj_race_a",
+                    "seen_version": contract_sha256(obj_a.model_dump(mode="json")),
+                },
+                person_ref=env["alice_ref"],
+            )
+            pause_task = asyncio.create_task(ops.handle(f_pause))
+            assert await asyncio.to_thread(in_pause_lock.wait, 5.0)
+            lead_thread = threading.Thread(target=_lead_enable_worker)
+            lead_thread.start()
+            # Give the lead thread time to block on the DB lifecycle lock; it must NOT finish while pause holds it.
+            assert not await asyncio.to_thread(lead_finished.wait, 0.15)
+            release_pause.set()
+            result = await pause_task
+            await asyncio.to_thread(lead_thread.join, 5.0)
+            return result
+
+        try:
+            r_pause = asyncio.run(_run_case_a())
+        finally:
+            schedule_store.set_enabled = orig_set_enabled  # type: ignore[method-assign]
+
+        assert r_pause["outcome"] == "ok" and r_pause["status"] == "paused"
+        assert len(lead_error) == 1 and isinstance(lead_error[0], ValueError)
+        assert "paused" in str(lead_error[0])
+        # Zero split state: Objective is paused AND work policy stayed disabled!
+        assert obj_repo.get_objective("obj_race_a", owner_agent_id=scope).status == ObjectiveStatus.PAUSED  # type: ignore[union-attr]
+        assert work_repo.get_policy("obj_race_a", owner_agent_id=scope).status == ObjectiveWorkPolicyStatus.DISABLED  # type: ignore[union-attr]
+
+        # Lead scheduler visibility check (C04): reads DB status/policy directly with zero stale cache.
+        class _OpsRuntime:
+            async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+                return fn(*args, **kwargs)
+
+        lead_manager.operations_runtime = _OpsRuntime()  # type: ignore[attr-defined]
+        fake_lead_agent = SimpleNamespace(id="lead_1", task_manager=lead_manager, _logger=ops._logger)
+        assert asyncio.run(_objective_work_schedule_is_inactive(fake_lead_agent, "sched_race_a", sched_a)) is True
+
+        # Case B: Lead changes Objective via apply_objective_lifecycle while team_services tries to pause with old digest.
+        obj_b = _seed_objective(
+            obj_repo,
+            objective_id="obj_race_b",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveStatus.ACTIVE,
+        )
+        old_digest_b = contract_sha256(obj_b.model_dump(mode="json"))
+
+        lead_in_lock = threading.Event()
+        release_lead = threading.Event()
+
+        class _SlowLeadLinks:
+            def switch_schedule(self, _oid: str, _link: Any, _enabled: bool) -> LinkSwitchResult:
+                return LinkSwitchResult.SWITCHED
+
+            def switch_heartbeat(self, _oid: str, _link: Any, _enabled: bool) -> LinkSwitchResult:
+                return LinkSwitchResult.SWITCHED
+
+        def _lead_lifecycle_worker() -> None:
+            with lead_obj_repo.objective_lifecycle_lock(TEAM, "obj_race_b"):
+                lead_in_lock.set()
+                release_lead.wait(timeout=5.0)
+                apply_objective_lifecycle(
+                    lead_manager,
+                    "obj_race_b",
+                    ObjectiveStatusChange(
+                        status=ObjectiveStatus.BLOCKED,
+                        summary="Lead marked blocked while waiting for credentials.",
+                        expected_version=compute_objective_version(obj_b),
+                    ),
+                    _SlowLeadLinks(),
+                )
+
+        async def _run_case_b() -> dict[str, Any]:
+            t = threading.Thread(target=_lead_lifecycle_worker)
+            t.start()
+            assert await asyncio.to_thread(lead_in_lock.wait, 5.0)
+            f_pause_b = env["verify_cmd"](
+                "objectives.pause",
+                {
+                    "request_id": "req_race_b",
+                    "objective_id": "obj_race_b",
+                    "seen_version": old_digest_b,
+                },
+                person_ref=env["alice_ref"],
+            )
+            pause_task = asyncio.create_task(ops.handle(f_pause_b))
+            await asyncio.sleep(0.15)
+            assert not pause_task.done()
+            release_lead.set()
+            res = await pause_task
+            await asyncio.to_thread(t.join, 5.0)
+            return res
+
+        r_race_b = asyncio.run(_run_case_b())
+        assert r_race_b["outcome"] == "changed_since_read"
+        current_b = obj_repo.get_objective("obj_race_b", owner_agent_id=scope)
+        assert current_b is not None and current_b.status == ObjectiveStatus.BLOCKED
+        assert r_race_b["current_version"] == contract_sha256(current_b.model_dump(mode="json"))
+
+
+def test_team_operations_registers_all_step8_objective_kinds(tmp_path: Path) -> None:
+    """team_operations registers all 6 Step 8 objectives.* kinds on svc.team."""
+
+    cfg = GatewayInstanceConfig(instance_name="test-instance", instance_root=str(tmp_path))
+    fake_host = SimpleNamespace(live=None, records=None, nc=None, refresh_trust=None)
+    families = team_operations(cfg, lambda: NOW, host=fake_host)  # type: ignore[arg-type]
+    registered = {kind for family in families for kind in family.handlers}
+    assert set(OBJECTIVE_KINDS) <= registered

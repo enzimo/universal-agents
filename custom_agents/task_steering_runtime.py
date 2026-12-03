@@ -86,8 +86,12 @@ from custom_agents.message_routing import resolve_requester_routing_key
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.requester_waits import (
+    ANSWER_TAKEN_EVENTS,
     INTERRUPT_REQUEST_EVENT,
+    INTERRUPT_RESPONSE_RECOVERY_EVENT,
+    INTERRUPT_RESUMED_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
+    RUNNING_STATES,
     waits_on_requester,
 )
 from custom_agents.conversation_runtime import record_turn_attachments
@@ -149,18 +153,10 @@ GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
 # guidance from it, and the upgrade notice reads the files releases before
 # 0.9.12 kept only there (``custom_agents.stuck_tasks``).
 GUIDANCE_STEERING_KEY = "steering"
-# History events that record an interrupt answer as taken: by the resumed
-# live turn, or as restart-safe recovery guidance. With the guidance events
-# above, they tell a resend of a message that was used from one that was lost
-# (``_message_was_taken``).
-INTERRUPT_RESUMED_EVENT = "task_steering_interrupt_resumed"
-# The history event of a turn that paused on an interrupt (INTERRUPT_REQUEST_EVENT,
-# with INTERRUPT_WAITS_ON_REQUESTER_KEY saying whether the turn waits for its
-# requester's answer) lives in ``custom_agents.requester_waits``: access and
-# setup-run interrupts wait here for people's decisions through their blocker
-# instead (``custom_agents.task_wait_reasons``).
-INTERRUPT_RESPONSE_RECOVERY_EVENT = "task_steering_interrupt_response_recovery"
-_ANSWER_TAKEN_EVENTS = frozenset({INTERRUPT_RESUMED_EVENT, INTERRUPT_RESPONSE_RECOVERY_EVENT})
+# History events that record an interrupt answer as taken live in
+# ``custom_agents.requester_waits`` so the holder and team services agree on when a
+# requester wait ends (C13).
+_ANSWER_TAKEN_EVENTS = ANSWER_TAKEN_EVENTS
 
 
 @dataclass
@@ -189,6 +185,10 @@ class StrandsInterruptedTurnSession:
     # releases it (TurnStartNotes). Lost with the session at a restart, when
     # the notes are still saved and the task's fresh turn reads them again.
     start_notes: Optional[TurnStartNotes] = None
+    # True once ``_resume_interrupted_task_turn`` has popped the answer and is running
+    # the resumed turn. Keeps follow-up messages out of ``_pending_interrupt_responses``
+    # while the session still holds ``strands`` for rotation tracking (C13).
+    resuming: bool = False
 
     @property
     def strands_agent(self) -> Any:
@@ -711,6 +711,16 @@ def _warn_files_kept_for_refused_message(
     )
 
 
+def _answer_was_taken(task_info: Any, steer_id: str) -> bool:
+    """Whether the task's history records ``steer_id`` as a taken interrupt answer."""
+
+    return any(
+        (entry.details or {}).get("event") in _ANSWER_TAKEN_EVENTS
+        and (entry.details or {}).get("steering_id") == steer_id
+        for entry in list(task_info.task.execution_history or [])
+    )
+
+
 def _message_was_taken(task_info: Any, steering: TaskSteering) -> bool:
     """Whether the task's history records this guidance or interrupt answer as taken.
 
@@ -724,11 +734,7 @@ def _message_was_taken(task_info: Any, steering: TaskSteering) -> bool:
     if steering.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
         _pending, taken = _saved_proactive_guidance(task_info)
         return (steering.idempotency_key or steering.steering_id) in taken
-    return any(
-        (entry.details or {}).get("event") in _ANSWER_TAKEN_EVENTS
-        and (entry.details or {}).get("steering_id") == steering.steering_id
-        for entry in list(task_info.task.execution_history or [])
-    )
+    return _answer_was_taken(task_info, steering.steering_id)
 
 
 async def _refuse_steering(
@@ -1476,6 +1482,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         if steering is not None:
             await _answer_not_taken(agent, task_id, steering, why="paused_turn_gone")
         return None
+    session.resuming = True
 
     task_info = await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_task_info, task_id
@@ -1489,6 +1496,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
 
     response_blocks = _build_interrupt_response_blocks(session, steering)
     if not response_blocks:
+        session.resuming = False
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.append_history_entry,
             task_id,
@@ -2176,20 +2184,24 @@ ProtocolFilesKeeper = Callable[..., Awaitable[list[UserTaskAttachment]]]
 
 
 def answers_waiting_question(agent: Any, task_info: Any) -> bool:
-    """Whether a person's guidance for this task answers the question its turn paused on (C02).
+    """Whether a person's guidance for this task answers the question its turn paused on (C02, C13).
 
-    True while the task's live paused turn waits on an interrupt that is not a local wait
-    (access decision, tool setup run, timed wait: those are answered by trusted code in
-    this process, never by the person's text), or while its saved history says the turn
-    waits for its requester's answer (``custom_agents.requester_waits``) with no live
-    session left (a restart): the answer then becomes recovery guidance, as the
-    gateway's interrupt answer did before Step 8.
+    True only while the task still awaits a requester's answer: never while an answer is
+    already queued in ``_pending_interrupt_responses``, while the resumed turn is running
+    (``session.resuming`` or ``task_info.state in RUNNING_STATES``), or while the live
+    session is paused solely on local waits (access decision, tool setup run, timed wait).
     """
 
     task_id = task_info.task.task_id
+    if (getattr(agent, "_pending_interrupt_responses", None) or {}).get(task_id) is not None:
+        return False
+    if getattr(task_info, "state", None) in RUNNING_STATES:
+        return False
     session = (getattr(agent, "_interrupted_turn_sessions", None) or {}).get(task_id)
-    if session is not None and any(not _is_local_wait(record) for record in session.interrupts):
-        return True
+    if session is not None:
+        if getattr(session, "resuming", False):
+            return False
+        return any(not _is_local_wait(record) for record in session.interrupts)
     return waits_on_requester(task_info.task)
 
 
@@ -2287,6 +2299,29 @@ async def apply_person_task_steer(
     channel = _task_steer_answer_channel(agent, keep_files, decoded.attachments)
     conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
     seen = _processed_steering_ids(agent)
+    _saved, saved_keys = _saved_proactive_guidance(task_info)
+    # Deduplicate already-taken answers before branching on answers_waiting_question /
+    # mid_turn_steering_enabled so redeliveries after resume or restart do not trigger a
+    # false refusal notice or re-apply the answer as proactive guidance (C13).
+    if _answer_was_taken(task_info, decoded.steer_id) or (
+        decoded.steer_id in seen and decoded.steer_id not in saved_keys
+    ):
+        return "duplicate_answer"
+    if decoded.steer_id in saved_keys:
+        guidance = TaskSteering(
+            steering_id=decoded.steer_id,
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+            target_task_id=task_id,
+            conversation_id=conversation_id,
+            guidance_text=text,
+            replied_message=decoded.replied_message,
+            status=TaskSteeringStatus.ACCEPTED,
+            idempotency_key=decoded.steer_id,
+        )
+        # Taken already: pass it on again with the files an earlier delivery kept.
+        kept = list(kept_message_files(task_info.task, decoded.steer_id))
+        await _pass_on_person_guidance(agent, task_id, guidance.model_copy(update={"attachments": kept}))
+        return "duplicate_guidance"
     if answers_waiting_question(agent, task_info):
         answer = TaskSteering(
             steering_id=decoded.steer_id,
@@ -2297,8 +2332,6 @@ async def apply_person_task_steer(
             replied_message=decoded.replied_message,
             idempotency_key=decoded.steer_id,
         )
-        if decoded.steer_id in seen or _message_was_taken(task_info, answer):
-            return "duplicate_answer"
         return await _take_interrupt_response(agent, task_info, answer, decoded.steer_id, channel) or "answer_refused"
 
     if not mid_turn_steering_enabled(agent):
@@ -2318,12 +2351,6 @@ async def apply_person_task_steer(
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
     )
-    _saved, saved_keys = _saved_proactive_guidance(task_info)
-    if decoded.steer_id in seen or decoded.steer_id in saved_keys:
-        # Taken already: pass it on again with the files an earlier delivery kept.
-        kept = list(kept_message_files(task_info.task, decoded.steer_id))
-        await _pass_on_person_guidance(agent, task_id, guidance.model_copy(update={"attachments": kept}))
-        return "duplicate_guidance"
     accepted = await channel.keep_files(task_info, guidance)
     if accepted is None or not await _record_guidance_history(agent, task_id, accepted, applied=False):
         await channel.refused(

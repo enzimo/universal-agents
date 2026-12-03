@@ -33,6 +33,9 @@ from custom_messages.enums import ProgressState
 
 INTERRUPT_REQUEST_EVENT = "task_steering_interrupt_request"
 INTERRUPT_WAITS_ON_REQUESTER_KEY = "waits_on_requester"
+INTERRUPT_RESUMED_EVENT = "task_steering_interrupt_resumed"
+INTERRUPT_RESPONSE_RECOVERY_EVENT = "task_steering_interrupt_response_recovery"
+ANSWER_TAKEN_EVENTS = frozenset({INTERRUPT_RESUMED_EVENT, INTERRUPT_RESPONSE_RECOVERY_EVENT})
 
 # A running state means a turn runs or is about to (``TaskManager.is_executing_state``;
 # ``tests/test_task_wait_reasons.py`` keeps them equal).
@@ -54,15 +57,24 @@ def _last_started(states: Iterable[tuple[Any, Any]]) -> datetime | None:
 
 
 def _asked_requester_since(history: Iterable[tuple[Mapping[str, Any], Any]], started: datetime | None) -> bool:
-    """Whether a (details, timestamp) history entry asked the requester after ``started``."""
+    """Whether a (details, timestamp) history entry asked the requester after ``started`` and has not been answered."""
 
+    latest_asked: datetime | None = None
+    latest_answered: datetime | None = None
     for details, timestamp in history:
-        if details.get("event") != INTERRUPT_REQUEST_EVENT or details.get(INTERRUPT_WAITS_ON_REQUESTER_KEY) is not True:
-            continue
-        asked = parse_utc(timestamp)
-        if asked is not None and (started is None or asked > started):
-            return True
-    return False
+        event = details.get("event")
+        if event == INTERRUPT_REQUEST_EVENT and details.get(INTERRUPT_WAITS_ON_REQUESTER_KEY) is True:
+            asked = parse_utc(timestamp)
+            if asked is not None and (latest_asked is None or asked > latest_asked):
+                latest_asked = asked
+        elif event in ANSWER_TAKEN_EVENTS:
+            answered = parse_utc(timestamp)
+            if answered is not None and (latest_answered is None or answered > latest_answered):
+                latest_answered = answered
+    if latest_asked is None:
+        return False
+    cutoff = max((moment for moment in (started, latest_answered) if moment is not None), default=None)
+    return cutoff is None or latest_asked > cutoff
 
 
 def last_started_at(task: Task) -> datetime | None:
@@ -95,7 +107,10 @@ def saved_task_waits_on_requester(task: Mapping[str, Any]) -> bool:
 
 
 __all__ = [
+    "ANSWER_TAKEN_EVENTS",
     "INTERRUPT_REQUEST_EVENT",
+    "INTERRUPT_RESPONSE_RECOVERY_EVENT",
+    "INTERRUPT_RESUMED_EVENT",
     "INTERRUPT_WAITS_ON_REQUESTER_KEY",
     "RUNNING_STATES",
     "last_started_at",
