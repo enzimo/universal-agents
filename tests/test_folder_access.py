@@ -1168,3 +1168,68 @@ def test_folder_allow_cache_listing_and_sibling_read_never_bypass_single_file_bl
         file_access.read_text(blocked_file, agent=agent_member)
     assert exc_info.value.reason_code == file_access.ACCESS_DENIED
     assert "blocked" in str(exc_info.value)
+
+
+def test_duplicate_concurrent_tool_call_id_never_shares_or_drops_one_time_memory(
+    env, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C21: a second concurrent context with an active tool_call_id gets no reuse memory and cannot drop the first."""
+
+    import contextvars
+    import logging
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c21-dup")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    g_person = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    first_file = env.reports / "one.txt"
+    second_file = env.reports / "two.txt"
+    first_file.write_text("one", encoding="utf-8")
+    second_file.write_text("two", encoding="utf-8")
+
+    # Start Call A in its own copied context (matching ConcurrentToolExecutor) and spend the grant on file 1.
+    ctx_a = contextvars.copy_context()
+    ctx_b = contextvars.copy_context()
+
+    from custom_agents.folder_access import begin_tool_call, end_tool_call
+
+    def _run_call_b() -> None:
+        with tool_call_scope("task-c21-dup", "dup-call-1"):
+            with pytest.raises(PathPolicyError) as exc_info:
+                file_access.read_text(first_file, agent=agent_member)
+            assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+
+    ctx_a.run(begin_tool_call, "task-c21-dup", "dup-call-1")
+    try:
+        assert ctx_a.run(file_access.read_text, first_file, agent=agent_member)[1] == "one"
+        assert env.repo.get(g_person.grant_id).uses_remaining == 0
+
+        # Call B starts concurrently in context B with the exact same tool_call_id.
+        # Per-call memory must stay disabled for Call B, a warning must be logged,
+        # and Call B's read must be refused because the one-time grant is already spent.
+        with caplog.at_level(logging.WARNING, logger="custom_tools.runtime_context"):
+            ctx_b.run(_run_call_b)
+        assert any(
+            "duplicate_active_tool_call" in rec.message and "dup-call-1" in rec.message
+            for rec in caplog.records
+        )
+
+        # Call B exiting must NOT have dropped Call A's active memory; Call A can still read file 2.
+        assert ctx_a.run(file_access.read_text, second_file, agent=agent_member)[1] == "two"
+    finally:
+        ctx_a.run(end_tool_call, "task-c21-dup", "dup-call-1")
+
+    # After Call A finishes, the same id in a subsequent call starts fresh with no memory and is refused.
+    with tool_call_scope("task-c21-dup", "dup-call-1"):
+        with pytest.raises(PathPolicyError) as exc_info:
+            file_access.read_text(first_file, agent=agent_member)
+        assert exc_info.value.reason_code == file_access.ACCESS_DENIED

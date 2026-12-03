@@ -20,6 +20,7 @@ grants and model keys of whichever turn started last.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -144,7 +145,9 @@ _active_tool_call: ContextVar[tuple[str | None, str] | None] = turn_scoped(
 )
 _MAX_TOOL_CALL_GRANTS = 4096
 _tool_call_state_lock = threading.Lock()
+_active_tool_calls: set[tuple[str | None, str]] = set()
 _tool_call_grants: dict[tuple[str | None, str], dict[tuple[Any, ...], set[str]]] = {}
+_logger = logging.getLogger(__name__)
 
 
 def active_tool_call() -> tuple[str | None, str] | None:
@@ -174,6 +177,8 @@ def remember_tool_call_grants(
     if not ids:
         return
     with _tool_call_state_lock:
+        if call_key not in _active_tool_calls:
+            return
         if len(_tool_call_grants) >= _MAX_TOOL_CALL_GRANTS and call_key not in _tool_call_grants:
             _tool_call_grants.clear()
         _tool_call_grants.setdefault(call_key, {}).setdefault(identity_key, set()).update(ids)
@@ -187,10 +192,32 @@ def begin_tool_call(task_id: str | None, tool_call_id: str | None) -> tuple[str 
     if not call_id:
         return previous
     new_key = (task_id, call_id)
-    if previous is not None and previous != new_key:
-        # Drop any stale scope if an earlier call unwound without AfterToolCallEvent.
-        with _tool_call_state_lock:
+    with _tool_call_state_lock:
+        if previous is not None and previous != new_key:
+            # Drop any stale scope if an earlier call unwound without AfterToolCallEvent.
             _tool_call_grants.pop(previous, None)
+            _active_tool_calls.discard(previous)
+        if previous != new_key and new_key in _active_tool_calls:
+            # Another concurrent tool call already owns this (task_id, tool_call_id).
+            # Leave per-call memory disabled for the colliding call so one-time grants
+            # are never shared across calls.
+            collided = True
+        else:
+            if len(_active_tool_calls) >= _MAX_TOOL_CALL_GRANTS and new_key not in _active_tool_calls:
+                _active_tool_calls.clear()
+                _tool_call_grants.clear()
+            _active_tool_calls.add(new_key)
+            collided = False
+    if collided:
+        if previous is not None:
+            _active_tool_call.set(None)
+        _logger.warning(
+            "Duplicate active tool call id; disabling per-call one-time grant memory for colliding call. "
+            "event=duplicate_active_tool_call task_id=%s tool_call_id=%s",
+            task_id,
+            call_id,
+        )
+        return previous
     _active_tool_call.set(new_key)
     return previous
 
@@ -207,10 +234,14 @@ def end_tool_call(
     if not call_id:
         return
     call_key = (task_id, call_id)
+    if _active_tool_call.get() != call_key:
+        # Either this call never activated memory (cancelled or collided on call_key);
+        # leave any concurrent owner of call_key untouched.
+        return
     with _tool_call_state_lock:
         _tool_call_grants.pop(call_key, None)
-    if _active_tool_call.get() == call_key:
-        _active_tool_call.set(restore)
+        _active_tool_calls.discard(call_key)
+    _active_tool_call.set(restore)
 
 
 @contextmanager
@@ -230,9 +261,12 @@ def forget_task_tool_calls(task_id: str | None) -> None:
     if not task_id:
         return
     with _tool_call_state_lock:
-        stale = [key for key in _tool_call_grants if key[0] == task_id]
-        for key in stale:
+        stale_grants = [key for key in _tool_call_grants if key[0] == task_id]
+        for key in stale_grants:
             del _tool_call_grants[key]
+        stale_active = [key for key in _active_tool_calls if key[0] == task_id]
+        for key in stale_active:
+            _active_tool_calls.discard(key)
     active = _active_tool_call.get()
     if active is not None and active[0] == task_id:
         _active_tool_call.set(None)
@@ -243,6 +277,7 @@ def clear_all_tool_call_grants() -> None:
 
     with _tool_call_state_lock:
         _tool_call_grants.clear()
+        _active_tool_calls.clear()
     _active_tool_call.set(None)
 
 

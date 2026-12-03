@@ -150,7 +150,10 @@ sides of every action: **the agent side and the person the task works for.**
   grants are consumed on both the agent side and the person side in one
   all-or-nothing store transaction (consuming nothing on a side already covered
   by an unlimited grant or built-in policy, and never caching folder allows
-  backed by a one-time grant).
+  backed by a one-time grant). For a folder, one use covers one tool call—that
+  call may check or open several files in the folder while each check is still
+  evaluated fresh by Cedar so blocks, removals, levels, and single-file scope
+  take effect immediately, and the next tool call is refused.
 - **Approval-driven changes and durable waits:** Agents request missing access
   through `request_access`. All waiting operations (`request_access`,
   `apply_change`, `request_access_workflow_approvals`, `propose_access_change`,

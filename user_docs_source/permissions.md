@@ -271,10 +271,14 @@ words. On an access request:
   The first allowed call uses up every one-time grant it relied on across both
   sides in one step; a refused call, a read-only check, or a staged change
   waiting in the Inbox uses nothing, and a side that already holds lasting or
-  standard access for the call keeps any one-time grant untouched. For changes
-  that can apply without an Inbox review (`fn:model_choice` and
-  `fn:team_skills`), a one-time grant covers one applied change; the next
-  change in the same request waits in the Inbox.
+  standard access for the call keeps any one-time grant untouched. For a
+  folder, one use is one tool call: that call may check or open several files
+  in the folder (for example, reading and then writing with a write grant), and
+  the next tool call is refused. One-time access to a single shared file covers
+  only that file. A block or a removal still takes effect at once, even inside
+  that call. For changes that can apply without an Inbox review
+  (`fn:model_choice` and `fn:team_skills`), a one-time grant covers one applied
+  change; the next change in the same request waits in the Inbox.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
