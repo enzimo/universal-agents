@@ -576,11 +576,8 @@ def _expected_fact_summary_hashes(facts: Any) -> dict[int, str]:
         raw_id = item.get("memory_id")
         if raw_id is None or isinstance(raw_id, bool):
             continue
-        digest = str(item.get("fact_text_sha256") or "").strip()
-        if not digest and item.get("fact_text") is not None:
-            digest = fact_text_sha256(str(item["fact_text"]))
-        if digest:
-            expected[int(raw_id)] = digest
+        if item.get("fact_text") is not None:
+            expected[int(raw_id)] = fact_text_sha256(str(item["fact_text"]))
     return expected
 
 

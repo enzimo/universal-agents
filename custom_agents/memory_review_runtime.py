@@ -54,7 +54,12 @@ from custom_messages.system_schedules import (
 )
 from id_generation import new_id
 from storage.conversation_repository import MEMORY_REVIEW_PROMPT_PREFIX
-from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, fact_text_sha256
+from storage.pinned_memory_repository import (
+    COREMEM_BANK,
+    USERMEM_BANK,
+    fact_text_sha256,
+    pinned_memory_record_digest,
+)
 
 CONVERSATION_WINDOW_REVIEW_KIND = "conversation_window"
 COREMEM_AUDIT_REVIEW_KIND = "coremem_audit"
@@ -732,9 +737,11 @@ def _fact_summary_bank_enabled(memory_config: dict[str, Any] | None, bank: str) 
 
 
 def _fact_summary_entry(row: Any) -> dict[str, Any]:
-    entry = public_pinned_memory_fact(row)
-    entry["fact_text_sha256"] = fact_text_sha256(str(row.fact_text or ""))
-    return entry
+    return {
+        "memory_id": int(row.memory_id),
+        "record_digest": pinned_memory_record_digest(row),
+        "fact_text": str(row.fact_text or ""),
+    }
 
 
 def _lookup_prior_summary_job(

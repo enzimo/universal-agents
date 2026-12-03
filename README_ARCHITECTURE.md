@@ -1507,7 +1507,15 @@ knowledge base), plus task history:
     `MemReviewAgent` admits it into the existing thread as an ignored review
     turn without creating an empty thread (deferring to the person's
     stale-conversation review schedule when no stored source turn exists or
-    signing is unavailable). Summarized or reviewer-declined fact versions are
+    signing is unavailable). Memory review turns (`MemReviewAgent` owner or
+    `MEMORY_REVIEW_PROMPT_PREFIX`, checked by the shared
+    `is_memory_review_turn` predicate in `storage/conversation_repository.py`)
+    are hidden from every agent's rendered conversation context, conversation
+    compaction, context epochs, and conversation history tools so internal job
+    JSON neither inflates prompts nor crowds out real turns, while
+    `MemReviewAgent` receives its review window or trimmed fact entries
+    (`memory_id`, `record_digest`, `fact_text`) directly in the job payload.
+    Summarized or reviewer-declined fact versions are
     not queued again until their text changes; failed, expired, deleted, or
     stale-queued jobs retry up to 3 attempts per exact fact text version.
     Derived summaries are intentionally omitted from `pinned_memory` team

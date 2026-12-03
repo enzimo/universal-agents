@@ -10,6 +10,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.context_engine.thread_renderer import (
+    BudgetedThreadContextRenderer,
+    BudgetedThreadContextRendererConfig,
+)
+from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
+from custom_agents.conversation_compaction.noop_compactor import NoOpConversationCompactor
 from custom_agents.conversation_runtime import ensure_task_conversation_context
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.memory_plugins.manager import MemoryPluginManager
@@ -33,9 +40,21 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
 from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX
+from custom_tools.providers.context_memory import (
+    compact_conversation_context,
+    create_focused_conversation,
+    get_conversation_context_slice,
+    get_conversation_summary,
+    get_conversation_turns,
+)
 from custom_tools.providers.memory import memory, resolve_memory_review_job
 from storage.config import resolve_storage_settings
-from storage.conversation_repository import MEMORY_REVIEW_PROMPT_PREFIX, TURN_MEMORY_REVIEW_IGNORED
+from storage.conversation_repository import (
+    MEMORY_REVIEW_AGENT_TYPE,
+    MEMORY_REVIEW_PROMPT_PREFIX,
+    TURN_MEMORY_REVIEW_IGNORED,
+    is_memory_review_turn,
+)
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, SqlitePinnedMemoryRepository
 from storage.sqlite_connection import connect_sqlite
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
@@ -184,7 +203,8 @@ def test_fact_summary_queues_long_facts_for_lead_chat_and_timer_turns(tmp_path: 
     assert "fact_summary_max_chars" not in core_ref.payload
     assert len(core_ref.payload["facts"]) == MAX_FACTS_PER_SUMMARY_JOB
     assert all(entry["memory_id"] != 1 for entry in core_ref.payload["facts"])
-    assert all("fact_text_sha256" in entry and "record_digest" in entry for entry in core_ref.payload["facts"])
+    assert all(set(entry.keys()) == {"memory_id", "record_digest", "fact_text"} for entry in core_ref.payload["facts"])
+    assert all(entry["record_digest"] and entry["fact_text"] for entry in core_ref.payload["facts"])
 
     instructions = core_ref.payload["instructions"]
     assert "names, numbers, dates, conditions, and preferences" in instructions
@@ -1083,3 +1103,481 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
             row[0] for row in conn.execute("SELECT conversation_id FROM conversation_threads").fetchall()
         ]
     assert thread_ids == ["conv_real_1"]
+
+
+def test_trimmed_fact_summary_entry_binds_summarize_to_exact_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_signed_contexts(monkeypatch)
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    fact_a = _add_user(pinned_repo, PERSON_A, _long_fact("trim-summarize"))
+    fact_b = _add_user(pinned_repo, PERSON_A, _long_fact("trim-decline"))
+
+    job_ref = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_trim_1"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert job_ref is not None
+    entries = {entry["memory_id"]: entry for entry in job_ref.payload["facts"]}
+    assert set(entries.keys()) == {fact_a.memory_id, fact_b.memory_id}
+    for entry in entries.values():
+        assert set(entry.keys()) == {"memory_id", "record_digest", "fact_text"}
+
+    reviewer = _reviewer_agent(
+        review_store=review_store,
+        pinned_repo=pinned_repo,
+        db_path=db_path,
+        person_id=PERSON_A,
+    )
+    set_agent_ref(reviewer)
+    try:
+        saved = json.loads(
+            memory(
+                action="summarize",
+                bank=USERMEM_BANK,
+                memory_id=entries[fact_a.memory_id]["memory_id"],
+                record_digest=entries[fact_a.memory_id]["record_digest"],
+                summary_text="Run staging east-2 preflight on Tue 14:00 UTC; alert if >250ms for 5m.",
+            )
+        )
+        assert saved["ok"] is True
+
+        # Editing fact_b changes its digest so the trimmed entry's old digest is rejected.
+        pinned_repo.replace_usermem(
+            canonical_user_id=PERSON_A,
+            memory_id=fact_b.memory_id,
+            fact_text=_long_fact("trim-decline-edited"),
+            expected_record_digest=entries[fact_b.memory_id]["record_digest"],
+            writer=SYSTEM_MEMORY_WRITER,
+        )
+        stale_raw = memory(
+            action="summarize",
+            bank=USERMEM_BANK,
+            memory_id=entries[fact_b.memory_id]["memory_id"],
+            record_digest=entries[fact_b.memory_id]["record_digest"],
+            summary_text="Stale summary attempt.",
+        )
+        stale = (
+            json.loads(stale_raw["content"][0]["text"])
+            if isinstance(stale_raw, dict)
+            else json.loads(stale_raw)
+        )
+        assert stale["ok"] is False
+        assert stale["error_code"] == "changed_since_read"
+
+        resolved = json.loads(resolve_memory_review_job(review_job_id=job_ref.job_id, status="completed"))
+        assert resolved["status"] == "completed"
+    finally:
+        set_agent_ref(None)
+
+    # fact_a is summarized; fact_b changed after queueing so its new version is eligible again.
+    requeued = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="task_trim_2"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert requeued is not None
+    assert [entry["memory_id"] for entry in requeued.payload["facts"]] == [fact_b.memory_id]
+
+
+def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C22: conversation-review and fact-summary turns never appear in rendered thread context."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    conversation_store = ConversationStore(
+        db_path=db_path,
+        artifacts_dir=tmp_path / "conv_artifacts",
+        logger=logging.getLogger("test_c22_render"),
+    )
+    for idx in range(10):
+        _add_core(pinned_repo, _long_fact(f"team-{idx}"))
+        _add_user(pinned_repo, PERSON_A, _long_fact(f"personal-{idx}"))
+
+    # 1. Record and complete one person turn and measure the baseline rendered context.
+    lead_task = Task(
+        task_id="task_person_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Hi, what is on my schedule today?",
+    )
+    lead_meta = _turn_meta(conversation_id="conv_c22")
+    lead_meta = ensure_task_conversation_context(
+        conversation_store=conversation_store,
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        task_request=lead_task,
+        msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path=f"{TEAM}_TeamArchitect"),
+        msg_meta=lead_meta,
+        owner_person_id=PERSON_A,
+    )
+    conversation_store.update_turn_completion(
+        task_id="task_person_1",
+        task_status="completed",
+        final_answer_text="You have a design review at 14:00 UTC.",
+        turn_summary_text="Answered schedule question.",
+    )
+
+    renderer = BudgetedThreadContextRenderer()
+    base_rendered = renderer.render(
+        store=conversation_store,
+        conversation_id="conv_c22",
+        available_tokens=20_000,
+    )
+    assert base_rendered.visible_turn_count == 1
+    assert "Hi, what is on my schedule today?" in base_rendered.text
+    assert len(base_rendered.text) < 250
+
+    # 2. Queue and dispatch both 10-fact summary jobs (coremem + usermem) and admit them,
+    #    plus admit a conversation-review turn and a prefix-only review turn on the same thread.
+    sent: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "custom_agents.strands_agent.sign_memory_review",
+        lambda _agent, meta, *, person_id, review_job_id: meta,
+    )
+    dummy_lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={},
+        memory_config={},
+        _logger=logging.getLogger("test_c22_dispatch"),
+        _verify_delegation_target=AsyncMock(return_value=True),
+        team_comms=SimpleNamespace(
+            send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))
+        ),
+    )
+    dummy_lead._memory_review_task_ttl_seconds = (
+        lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)
+    )
+
+    for bank in (COREMEM_BANK, USERMEM_BANK):
+        job_ref = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            conversation_store=conversation_store,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=lead_task,
+            msg_meta=lead_meta,
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=bank,
+            now_utc=BASE_NOW.isoformat(),
+        )
+        assert job_ref is not None
+        # Trimmed job payload carries only memory_id, record_digest, fact_text per fact.
+        assert all(set(item.keys()) == {"memory_id", "record_digest", "fact_text"} for item in job_ref.payload["facts"])
+        asyncio.run(
+            UniversalAgent._publish_memory_review_task(
+                dummy_lead, job_ref, dict(job_ref.payload), f"{TEAM}_MemReviewAgent"
+            )
+        )
+    assert len(sent) == 2
+
+    for idx, sent_item in enumerate(sent, start=1):
+        envelope = sent_item["message"]
+        # Trimmed 10-fact task is roughly half the previous ~13KB size.
+        assert len(envelope.msg_content.problem_statement) < 9_000
+        ensure_task_conversation_context(
+            conversation_store=conversation_store,
+            team_id=TEAM,
+            owner_agent_id=f"memreview_{idx}",
+            owner_agent_name=MEMORY_REVIEW_AGENT_TYPE,
+            owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE,
+            task_request=envelope.msg_content,
+            msg_header=envelope.msg_header,
+            msg_meta=envelope.msg_meta,
+            owner_person_id=PERSON_A,
+        )
+
+    # Also admit a conversation-window review turn (owner MemReviewAgent) and a prefix-only review turn.
+    conversation_store.append_turn(
+        conversation_id="conv_c22",
+        task_id="task_conv_review_1",
+        followup_to_task_id="task_person_1",
+        owner_agent_id="memreview_conv",
+        owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE,
+        requester_name="TeamArchitect",
+        requester_id="lead_1",
+        correlation_id="corr_conv_rev",
+        problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} conversation_window job JSON payload.",
+        requester_type="agent_req",
+        owner_canonical_user_id=PERSON_A,
+        task_status="completed",
+    )
+    conversation_store.append_turn(
+        conversation_id="conv_c22",
+        task_id="task_prefix_only_review",
+        followup_to_task_id="task_person_1",
+        owner_agent_id="unknown_agent",
+        owner_named_agent_type=None,
+        requester_name="TeamArchitect",
+        requester_id="lead_1",
+        correlation_id="corr_prefix_rev",
+        problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} legacy prefix-only review task.",
+        requester_type="user_req",
+        owner_canonical_user_id=PERSON_A,
+        task_status="completed",
+    )
+
+    # 3. Render next-request thread context: only the person's turn appears, at the exact base size.
+    after_rendered = renderer.render(
+        store=conversation_store,
+        conversation_id="conv_c22",
+        available_tokens=20_000,
+    )
+    assert after_rendered.visible_turn_count == 1
+    assert after_rendered.text == base_rendered.text
+    assert len(after_rendered.text) == len(base_rendered.text)
+    assert MEMORY_REVIEW_PROMPT_PREFIX not in after_rendered.text
+    assert "fact_summary" not in after_rendered.text
+    assert "conversation_window" not in after_rendered.text
+
+    # 4. Fallback store (no SQL filtering) still hides both MemReviewAgent and prefix turns via _is_model_visible_turn.
+    raw_turns = conversation_store.get_conversation_turns(conversation_id="conv_c22", start_turn=1, limit=20)
+    assert len(raw_turns) == 5
+
+    class _FallbackStore:
+        def get_conversation_turns(self, *, conversation_id: str, start_turn: int = 1, limit: int = 10):
+            return raw_turns
+
+    fallback_rendered = renderer.render(
+        store=_FallbackStore(),
+        conversation_id="conv_c22",
+        available_tokens=20_000,
+    )
+    assert fallback_rendered.visible_turn_count == 1
+    assert fallback_rendered.text == base_rendered.text
+
+
+def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compactors, epochs, focused conversations, and history tools hide review turns; MemReview window stays intact."""
+    use_signed_contexts(monkeypatch)
+    _, _, db_path = _stores(tmp_path)
+    store = ConversationStore(
+        db_path=db_path,
+        artifacts_dir=tmp_path / "conv_artifacts_all",
+        logger=logging.getLogger("test_c22_all_paths"),
+    )
+    conv_id = "conv_c22_paths"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id=TEAM,
+        owner_canonical_user_id=PERSON_A,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="Alpha",
+        requester_id="req_alpha",
+        root_task_id="user_turn_1",
+        subject_preview="Quarterly rollout",
+    )
+
+    # Interleave 5 real user turns with 6 memory review turns (both owner and prefix forms).
+    for idx in range(1, 6):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"user_turn_{idx}",
+            followup_to_task_id=None if idx == 1 else f"user_turn_{idx - 1}",
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name="Alpha",
+            requester_id="req_alpha",
+            correlation_id=f"corr_u_{idx}",
+            problem_text=f"User question {idx} about quarterly rollout.",
+            requester_type="user_req",
+            owner_canonical_user_id=PERSON_A,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"user_turn_{idx}",
+            task_status="completed",
+            final_answer_text=f"Assistant answer {idx}.",
+            turn_summary_text=f"Answered question {idx}.",
+        )
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"review_turn_{idx}",
+            followup_to_task_id=f"user_turn_{idx}",
+            owner_agent_id="memreview_1",
+            owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE if idx % 2 == 1 else None,
+            requester_name="TeamArchitect",
+            requester_id="lead_1",
+            correlation_id=f"corr_r_{idx}",
+            problem_text=(
+                f"{MEMORY_REVIEW_PROMPT_PREFIX} Secret review payload {idx} "
+                + ("x" * 2000)
+            ),
+            requester_type="agent_req",
+            owner_canonical_user_id=PERSON_A,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"review_turn_{idx}",
+            task_status="completed",
+            final_answer_text=f"Resolved review job {idx}.",
+            turn_summary_text=f"Resolved review job {idx}.",
+        )
+
+    assert is_memory_review_turn(owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE, problem_text="anything")
+    assert is_memory_review_turn(owner_named_agent_type=None, problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} job")
+    assert not is_memory_review_turn(owner_named_agent_type="TeamArchitect", problem_text="Normal user turn")
+
+    # 1. SQL LIMIT on get_recent_turns excludes review turns before limiting, so real turns are never crowded out.
+    recent_four = store.get_recent_turns(conv_id, limit=4, include_pending_delivery=False)
+    assert [t["task_id"] for t in recent_four] == [
+        "user_turn_2",
+        "user_turn_3",
+        "user_turn_4",
+        "user_turn_5",
+    ]
+
+    # 2. ThreadContextRenderer keeps all 4 recent real turns in full (none displaced by review turns).
+    rendered = BudgetedThreadContextRenderer(
+        config=BudgetedThreadContextRendererConfig(recent_full_turns=4, max_turns_to_load=4)
+    ).render(store=store, conversation_id=conv_id, available_tokens=20_000)
+    assert rendered.metadata["selected_task_ids"] == [
+        "user_turn_2",
+        "user_turn_3",
+        "user_turn_4",
+        "user_turn_5",
+    ]
+    assert "Secret review payload" not in rendered.text
+
+    # 3. NoOpConversationCompactor excludes review turns.
+    noop_result = NoOpConversationCompactor(ConversationCompactionConfig()).compact_if_needed(
+        store=store, conversation_id=conv_id
+    )
+    assert "Secret review payload" not in noop_result.prompt_context
+    assert "User question 5" in noop_result.prompt_context
+
+    # 4. HeuristicSlidingWindowCompactor & context epochs exclude review turns.
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            min_recent_turns=2,
+            max_recent_turns=3,
+        )
+    )
+    compaction = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert compaction.compacted is True
+    assert "Secret review payload" not in compaction.prompt_context
+    thread_after = store.get_thread(conv_id)
+    assert thread_after is not None
+    assert "Secret review payload" not in str(thread_after.get("synopsis_markdown") or "")
+    epoch = store.get_latest_context_epoch(conv_id)
+    assert epoch is not None
+    assert "Secret review payload" not in json.dumps(epoch)
+
+    # 5. MemReviewAgent's own review window still gets all 5 real source turns accurately.
+    window = store.get_memory_review_window(
+        conversation_id=conv_id,
+        max_unreviewed_turns=5,
+        overlap_turns=0,
+        allow_partial=True,
+    )
+    assert window is not None
+    assert [t["task_id"] for t in window["turns"]] == [f"user_turn_{i}" for i in range(1, 6)]
+
+    # 6. Conversation history & context tools all exclude review turns (including clean pagination).
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    task_mgr = SignedTaskManager(person_id=PERSON_A, team_id=TEAM, storage_settings=storage)
+    task_mgr.operations_runtime = SimpleNamespace(run_sync=lambda fn, *args, **kwargs: fn(*args, **kwargs))
+    lead_agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        named_agent_type="TeamArchitect",
+        team_id=TEAM,
+        task_manager=task_mgr,
+        _conversation_store=store,
+        _conversation_compactor=compactor,
+        _logger=logging.getLogger("test_c22_tools"),
+    )
+    set_agent_ref(lead_agent)
+    try:
+        summary_payload = json.loads(get_conversation_summary(conversation_id=conv_id))
+        assert summary_payload["turn_count"] == 5
+        assert [t["task_id"] for t in summary_payload["turns"]] == [f"user_turn_{i}" for i in range(1, 6)]
+
+        turns_payload = json.loads(get_conversation_turns(conversation_id=conv_id, start_turn=1, limit=3))
+        assert turns_payload["returned"] == 3
+        assert [t["task_id"] for t in turns_payload["turns"]] == ["user_turn_1", "user_turn_2", "user_turn_3"]
+
+        # Context slice paginates cleanly across interleaved review turns in both summary and full modes.
+        page_1 = json.loads(
+            get_conversation_context_slice(conversation_id=conv_id, start_turn=1, limit=2, mode="summary")
+        )
+        assert [t["task_id"] for t in page_1["turns"]] == ["user_turn_1", "user_turn_2"]
+        assert page_1["has_more"] is True
+        assert page_1["next_start_turn"] is not None
+        page_2 = json.loads(
+            get_conversation_context_slice(
+                conversation_id=conv_id,
+                start_turn=page_1["next_start_turn"],
+                limit=2,
+                mode="full",
+            )
+        )
+        assert [t["task_id"] for t in page_2["turns"]] == ["user_turn_3", "user_turn_4"]
+        assert page_2["has_more"] is True
+        page_3 = json.loads(
+            get_conversation_context_slice(
+                conversation_id=conv_id,
+                start_turn=page_2["next_start_turn"],
+                limit=2,
+                mode="summary",
+            )
+        )
+        assert [t["task_id"] for t in page_3["turns"]] == ["user_turn_5"]
+        assert page_3["has_more"] is False
+
+        # Focused conversation excludes review turns even if their turn_index is requested.
+        focused = json.loads(
+            create_focused_conversation(
+                title="Rollout focus",
+                summary="Focused rollout thread",
+                source_conversation_id=conv_id,
+                source_turn_indices_json="[1, 2, 3]",
+            )
+        )
+        assert focused["status"] == "success"
+        # Turn 2 is review_turn_1 and must be omitted; turns 1 and 3 are user_turn_1 and user_turn_2.
+        assert focused["source_turn_indices"] == [1, 3]
+        focused_epoch = store.get_context_epoch(focused["context_epoch_id"])
+        assert focused_epoch is not None
+        assert "Secret review payload" not in json.dumps(focused_epoch)
+
+        # Manual compaction creates an epoch bounded by the last real user turn (turn_index 9), not review_turn_5 (10).
+        manual = json.loads(compact_conversation_context(conversation_id=conv_id, reason="manual"))
+        assert manual["manual_epoch"]["preserved_suffix_start_turn"] == 10
+        assert manual["manual_epoch"]["rehydration_manifest"]["source_turn_range"] == [1, 9]
+    finally:
+        set_agent_ref(None)

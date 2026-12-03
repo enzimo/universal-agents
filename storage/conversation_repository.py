@@ -10,7 +10,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from pathlib import Path
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Iterator, Optional, Protocol
 
 from custom_agents.conversation_delivery_states import (
@@ -98,6 +98,25 @@ def enum_value(value: Any) -> Optional[str]:
     return getattr(value, "value", value)
 
 
+def is_memory_review_turn(
+    turn: Optional[Mapping[str, Any]] = None,
+    *,
+    owner_named_agent_type: Optional[str] = None,
+    problem_text: Optional[str] = None,
+) -> bool:
+    """Return True when a turn belongs to MemReviewAgent or starts with the review prompt prefix."""
+    if turn is not None:
+        owner = turn.get("owner_named_agent_type")
+        text = turn.get("problem_text")
+    else:
+        owner = owner_named_agent_type
+        text = problem_text
+    return (
+        owner == MEMORY_REVIEW_AGENT_TYPE
+        or str(text or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX)
+    )
+
+
 def _memory_review_initial_status(
     *,
     memory_review_status: Optional[str],
@@ -114,9 +133,10 @@ def _memory_review_initial_status(
     requester_value = enum_value(requester_type)
     if requester_value is not None and requester_value != "user_req":
         return TURN_MEMORY_REVIEW_IGNORED
-    if owner_named_agent_type == MEMORY_REVIEW_AGENT_TYPE:
-        return TURN_MEMORY_REVIEW_IGNORED
-    if str(problem_text or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX):
+    if is_memory_review_turn(
+        owner_named_agent_type=owner_named_agent_type,
+        problem_text=problem_text,
+    ):
         return TURN_MEMORY_REVIEW_IGNORED
     return TURN_MEMORY_REVIEW_UNREVIEWED
 
@@ -127,9 +147,7 @@ def _is_memory_review_source_turn(turn: dict[str, Any]) -> bool:
     requester_type = enum_value(turn.get("requester_type"))
     if requester_type is not None and requester_type != "user_req":
         return False
-    if turn.get("owner_named_agent_type") == MEMORY_REVIEW_AGENT_TYPE:
-        return False
-    if str(turn.get("problem_text") or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX):
+    if is_memory_review_turn(turn):
         return False
     return True
 
@@ -171,12 +189,18 @@ TURN_MEMORY_REVIEW_IGNORED = "ignored"
 MEMORY_REVIEW_AGENT_TYPE = "MemReviewAgent"
 MEMORY_REVIEW_PROMPT_PREFIX = "Review the queued memory job below."
 MEMORY_REVIEW_PROMPT_LIKE_PATTERN = f"{MEMORY_REVIEW_PROMPT_PREFIX}%"
-def _memory_review_eligible_turn_sql(bind: str) -> str:
+def _exclude_memory_review_turns_sql(bind: str) -> str:
     return f"""
-                  AND (requester_type IS NULL OR requester_type = 'user_req')
-                  AND COALESCE(owner_named_agent_type, '') <> 'MemReviewAgent'
+                  AND COALESCE(owner_named_agent_type, '') <> '{MEMORY_REVIEW_AGENT_TYPE}'
                   AND (problem_text IS NULL OR problem_text NOT LIKE {bind})
 """
+
+
+def _memory_review_eligible_turn_sql(bind: str) -> str:
+    return (
+        "\n                  AND (requester_type IS NULL OR requester_type = 'user_req')"
+        + _exclude_memory_review_turns_sql(bind)
+    )
 VALID_TURN_MEMORY_REVIEW_STATUSES = {
     TURN_MEMORY_REVIEW_UNREVIEWED,
     TURN_MEMORY_REVIEW_QUEUED,
@@ -369,6 +393,7 @@ class ConversationRepository(Protocol):
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]: ...
 
     def get_recent_turns(
@@ -377,6 +402,7 @@ class ConversationRepository(Protocol):
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
         after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]: ...
 
@@ -1811,6 +1837,7 @@ class _RelationalConversationRepository:
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]:
         safe_start = max(1, start_turn)
         safe_limit = max(1, min(limit, 200))
@@ -1837,6 +1864,9 @@ class _RelationalConversationRepository:
         if normalized_before:
             query += f" AND created_at {before_op} {self._dialect.bind}"
             params.append(normalized_before)
+        if not include_memory_review_turns:
+            query += _exclude_memory_review_turns_sql(self._dialect.bind)
+            params.append(MEMORY_REVIEW_PROMPT_LIKE_PATTERN)
         query += f" ORDER BY turn_index ASC LIMIT {self._dialect.bind}"
         params.append(safe_limit)
 
@@ -1850,6 +1880,7 @@ class _RelationalConversationRepository:
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
         after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         query = f"""
@@ -1872,6 +1903,9 @@ class _RelationalConversationRepository:
             )
             """.format(placeholders=placeholders)
             params.extend(visible_states)
+        if not include_memory_review_turns:
+            query += _exclude_memory_review_turns_sql(self._dialect.bind)
+            params.append(MEMORY_REVIEW_PROMPT_LIKE_PATTERN)
         if limit is not None:
             query = (
                 "SELECT * FROM ("
