@@ -954,6 +954,7 @@ def _gateway_protocol1_work_bridge(
         create_gateway_protocol1_work_bridge,
         jetstream_provider_for_message_host,
     )
+    from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 
@@ -1008,6 +1009,7 @@ def _gateway_protocol1_work_bridge(
         )
 
     scope = f"gateway:{message_host.runtime_id}:{config.manager.team_id}"
+    team_view_tasks = GatewayTeamViewTasks(config.manager.team_id, logger=logger)
     bridge = create_gateway_protocol1_work_bridge(
         team_id=config.manager.team_id,
         edge_ids=edge_ids,
@@ -1027,6 +1029,7 @@ def _gateway_protocol1_work_bridge(
         ),
         person_id_resolver=_person_references(config).person_id,
         tool_setup_repository=tool_setup_repository,
+        team_view_tasks=team_view_tasks,
         blob_store=gateway_blob_store(
             message_host,
             timeout_seconds=30.0,
@@ -1036,6 +1039,7 @@ def _gateway_protocol1_work_bridge(
         outbound_attachment_stager=_stage_outbound_blob,
         logger=logger,
     )
+    message_host.observe_team_tasks(team_view_tasks)
     message_host.attach_work_bridge(bridge)
     return bridge
 

@@ -592,7 +592,7 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
 
     assert adapter.publish_subject.await_count == 0
 
-    # Only the exact agent-to-agent delegate credential refusal stays allowed until step 7a.
+    # Step 7a: the old delegate credential refusal wrapper is also refused on legacy NATS.
     from custom_messages.contracts.credentials_v1 import DELEGATE_CREDENTIAL_REQUEST_REFUSAL
 
     delegate_refusal = MessageEnvelope(
@@ -608,8 +608,9 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
         msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
         msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    await adapter.publish(envelope=delegate_refusal, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 1
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=delegate_refusal, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 0
 
 
 @pytest.mark.asyncio

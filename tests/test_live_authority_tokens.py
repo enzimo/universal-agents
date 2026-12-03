@@ -849,6 +849,16 @@ async def test_live_schedules_install_from_gateway_and_agent_task_under_operator
                 request_id="task_context_agent_sched_1",
                 person_ref=ADA_REF,
             ).model_dump(mode="json")
+            from storage.team_custody_repository import TeamCustodyRepository
+            from tests.scheduled_run_support import seed_test_task_custody
+
+            seed_test_task_custody(
+                TeamCustodyRepository(cluster.storage),
+                team_id=TEAM,
+                task_id="task-agent-sched-1",
+                holder_agent_id=lead_agent,
+                person_ref=ADA_REF,
+            )
             team_audience = {
                 "installation": cluster.installation,
                 "team": TEAM,

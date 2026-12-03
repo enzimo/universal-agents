@@ -79,6 +79,7 @@ from custom_messages.wire.queues import (
     edge_subjects_filter,
     object_store_stream_config,
     object_store_streams,
+    pool_consumer,
     queue_stream_config,
     queue_streams_per_team,
     streams_set_aside,
@@ -307,8 +308,9 @@ class QueueTopology:
         teams: Iterable[str],
         *,
         edges_by_team: Optional[Mapping[str, Iterable[str]]] = None,
+        pools_by_team: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> None:
-        """Create or update every stream, bucket, team consumer and declared edge consumer of ``teams``; ``AuthorityStartRefused`` when it cannot."""
+        """Create or update every stream, bucket, team consumer, declared edge consumer and pool consumer of ``teams``; ``AuthorityStartRefused`` when it cannot."""
 
         teams = sorted(set(teams))
         changes: list[StreamChange] = []
@@ -324,7 +326,11 @@ class QueueTopology:
             await self._apply(change, pending=pending)
             pending -= change.reserve
         for team in teams:
-            await self._ensure_team_consumers(team, edges_by_team=edges_by_team)
+            await self._ensure_team_consumers(
+                team,
+                edges_by_team=edges_by_team,
+                pools_by_team=pools_by_team,
+            )
         self._logger.info("Every team's message streams are set up. event=protocol1_queue_streams_ready teams=%s "
                           "created=%s updated=%s", ",".join(teams),
                           sum(change.current is None for change in changes),
@@ -335,6 +341,7 @@ class QueueTopology:
         team: str,
         *,
         edges_by_team: Optional[Mapping[str, Iterable[str]]] = None,
+        pools_by_team: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> None:
         advisory = (
             delivery_advisory_consumers(self._transport, team, self.partitions)
@@ -345,7 +352,11 @@ class QueueTopology:
             edge_consumer(self._transport, team, edge)
             for edge in sorted(set((edges_by_team or {}).get(team, ())))
         )
-        for consumer in (*team_consumers(self._transport, team), *advisory, *edges):
+        pools = tuple(
+            pool_consumer(self._transport, team, pool)
+            for pool in sorted(set((pools_by_team or {}).get(team, ())))
+        )
+        for consumer in (*team_consumers(self._transport, team), *advisory, *edges, *pools):
             try:
                 await self._ensure_consumer(consumer)
             except _SERVER_ERRORS as error:
@@ -579,6 +590,12 @@ class QueueTopology:
 
         for edge in sorted(set(edges)):
             await self._ensure_consumer(edge_consumer(self._transport, team, edge))
+
+    async def ensure_pool_consumers(self, team: str, pools: Iterable[str]) -> None:
+        """Create or update every worker pool consumer (``pool~{team}~{pool}``) on ``UA1_POOL_WORK_{team}``."""
+
+        for pool in sorted(set(pools)):
+            await self._ensure_consumer(pool_consumer(self._transport, team, pool))
 
     async def _reconcile_edge_consumers(self, team: str, declared_edges: set[str]) -> None:
         """Warn on any undeclared ``edge~`` consumer or stored undeclared-edge subjects on ``UA1_EDGE_WORK_{team}`` (C12/C18)."""

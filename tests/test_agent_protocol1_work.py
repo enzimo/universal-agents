@@ -2175,14 +2175,13 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageHeader(from_agent_id="lead_1"),
         is_team_lead=True,
     )
-    # Valid delegate refusal IS accepted on a non-lead worker until step 7a.
-    assert not _is_legacy_moved_gateway_delivery(
+    # Step 7a: all delegate credential/signup wrappers and delegated Tasks are refused on legacy NATS.
+    assert _is_legacy_moved_gateway_delivery(
         valid_delegate_refusal,
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="lead_1"),
         is_team_lead=False,
     )
-    # Missing DELEGATE_CREDENTIAL_REQUEST_REFUSAL or continue_task=False is refused even on a worker.
     assert _is_legacy_moved_gateway_delivery(
         SecureCredentialCollectionResult(
             credential_request_id="c_bad_refusal",
@@ -2197,7 +2196,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageHeader(from_agent_id="lead_1"),
         is_team_lead=False,
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         SecureCredentialCollectionRequest(
             credential_request_id="c_delegate",
             service_name="github",
@@ -2208,7 +2207,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="worker_1"),
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         SignupAutomationRequest(
             service_name="github",
             signup_url="https://github.com/signup",
@@ -2218,8 +2217,16 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="worker_1"),
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    # Step 7b/9 wrappers remain allowed on legacy agent subjects.
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    assert not _is_legacy_moved_gateway_delivery(
+        TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="root_1"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
 
@@ -2520,6 +2527,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
         fake_host,
         inbox_ready=lambda: True,
         on_admitted=lambda: schedule_pending_work(agent),
+        emit_claim_on_admit=False,
     )
 
     token = signed_task_token("alice", team_id=agent.team_id, roles=("member",), root_task_id="task_par_1")

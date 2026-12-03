@@ -22,18 +22,19 @@ from typing import Any, Iterable, Mapping, Optional
 
 from pydantic import TypeAdapter, ValidationError
 
-from custom_messages.wire.models import AgentId, TeamId, TokenId
+from custom_messages.wire.models import AgentId, AgentType, TeamId, TokenId
 from custom_messages.wire.partitions import agent_partition, check_partition_count
 
 # A partition stream records the count it was created with, so the authority can refuse a
 # start with another count instead of mixing two layouts (transport.queues.partitions).
 PARTITION_COUNT_METADATA = "ua.partitions"
 
-_TEAM, _PARTITION, _AGENT, _EDGE = "team", "partition", "agent", "edge"
+_TEAM, _PARTITION, _AGENT, _EDGE, _POOL = "team", "partition", "agent", "edge", "pool"
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 _TEAM_ID: TypeAdapter[str] = TypeAdapter(TeamId)
 _AGENT_ID: TypeAdapter[str] = TypeAdapter(AgentId)
 _EDGE_ID: TypeAdapter[str] = TypeAdapter(TokenId)
+_AGENT_TYPE: TypeAdapter[str] = TypeAdapter(AgentType)
 
 # Contract stream fields and the NATS field each becomes; the size kind, the cap's setting and
 # the subjects are filled separately (queue_stream_config).
@@ -374,6 +375,41 @@ def edge_stream_name(transport: Mapping[str, Any], team: str) -> str:
     _check_id(_TEAM_ID, team, "team id")
     spec = transport["consumers"]["edge"]
     return _fill(spec["stream"], team=team)
+
+
+def pool_stream_name(transport: Mapping[str, Any], team: str) -> str:
+    """The worker pool work stream name (``UA1_POOL_WORK_{team}``) for ``team``."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    spec = transport["consumers"]["pool"]
+    return _fill(spec["stream"], team=team)
+
+
+def pool_consumer(transport: Mapping[str, Any], team: str, pool: str) -> QueueConsumer:
+    """The worker pool consumer (``pool~{team}~{pool}``) on ``UA1_POOL_WORK_{team}``."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    _check_id(_AGENT_TYPE, pool, "agent type")
+    spec = transport["consumers"]["pool"]
+    return _consumer(spec, team=team, pool=pool)
+
+
+def consumer_pool(transport: Mapping[str, Any], team: str, name: str) -> Optional[str]:
+    """The pool (agent type) a pool consumer's name holds (``pool~{team}~{pool}``); None for any other name or team."""
+
+    _check_id(_TEAM_ID, team, "team id")
+    spec = transport["consumers"]["pool"]
+    template = _fill(spec["name"].replace("{" + _POOL + "}", "__POOL_PLACEHOLDER__"), team=team)
+    before, sep, after = template.partition("__POOL_PLACEHOLDER__")
+    if not sep or not (name.startswith(before) and name.endswith(after)):
+        return None
+    if len(name) <= len(before) + len(after):
+        return None
+    pool = name[len(before):len(name) - len(after)]
+    try:
+        return _check_id(_AGENT_TYPE, pool, "agent type")
+    except ValueError:
+        return None
 
 
 def edge_consumer(transport: Mapping[str, Any], team: str, edge: str) -> QueueConsumer:

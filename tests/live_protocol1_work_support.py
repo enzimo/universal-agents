@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Optional, Sequence
 
 from nats.errors import TimeoutError as NatsTimeoutError
-from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType, StreamConfig
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, KeyValueConfig, StorageType, StreamConfig
 
 from assistant_gateway.attachments import (
     gateway_staged_attachment_reader,
@@ -36,6 +38,7 @@ from custom_agents.protocol1_work import (
     DecodedProtocol1TaskAnswer,
     DecodedProtocol1TaskRequest,
     DecodedProtocol1ToolSetupResult,
+    build_agent_protocol1_work_bridge,
     create_agent_protocol1_work_bridge,
 )
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
@@ -49,15 +52,17 @@ from custom_messages.wire.queues import (
     agent_consumers,
     edge_consumer,
     edge_stream_name,
+    pool_consumer,
     queue_stream_config,
+    team_consumers,
     team_queue_streams,
 )
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity
-from custom_transport.protocol1.live import LiveReplayRecord, utc_now
+from custom_transport.protocol1.live import LiveHost, LiveReplayRecord, utc_now
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -151,9 +156,11 @@ async def ensure_live_protocol1_streams(
     team_id: str,
     *,
     agent_ids: Sequence[str] = (),
+    pool_types: Sequence[str] = (),
+    create_team_view: bool = False,
     partitions: int = DEFAULT_PARTITION_COUNT,
 ) -> list[str]:
-    """Create ``UA1_TEAM_WORK``, ``UA1_EDGE_WORK``, ``UA1_DLQ``, and needed ``UA1_PART`` streams."""
+    """Create ``UA1_TEAM_WORK``, ``UA1_EDGE_WORK``, ``UA1_POOL_WORK``, ``UA1_DLQ``, needed ``UA1_PART`` streams, and optional pool consumers / team view."""
 
     tr = contract_transport()
     wanted_partitions = {
@@ -177,6 +184,26 @@ async def ensure_live_protocol1_streams(
         except Exception:
             # Already exists on this broker.
             created.append(spec.name)
+    for team_cons in team_consumers(tr, team_id):
+        with contextlib.suppress(Exception):
+            await js.add_consumer(team_cons.stream, config=ConsumerConfig(**team_cons.config))
+    for pool_type in pool_types:
+        if not pool_type:
+            continue
+        try:
+            p_cons = pool_consumer(tr, team_id, str(pool_type))
+        except ValueError:
+            continue
+        with contextlib.suppress(Exception):
+            try:
+                await js.consumer_info(p_cons.stream, p_cons.config["durable_name"])
+            except Exception:
+                await js.add_consumer(p_cons.stream, config=ConsumerConfig(**p_cons.config))
+    if create_team_view:
+        bucket = f"UA1_TEAM_VIEW_{team_id}"
+        with contextlib.suppress(Exception):
+            await js.create_key_value(config=KeyValueConfig(bucket=bucket, direct=True))
+        created.append(f"KV_{bucket}")
     return created
 
 
@@ -217,45 +244,70 @@ async def _run_pull_loop(
     trust_store: Any,
     handler: Callable[[DurableDelivery], Any],
     stop_event: asyncio.Event,
+    should_exit: Optional[asyncio.Event] = None,
+    ready: Optional[Callable[[], Any]] = None,
+    batch: int = 8,
 ) -> None:
     replay = LiveReplayRecord()
-    while not stop_event.is_set():
-        try:
-            messages = await sub.fetch(batch=8, timeout=0.25)
-        except (asyncio.TimeoutError, NatsTimeoutError):
-            continue
-        except Exception:
-            if stop_event.is_set():
-                break
-            await asyncio.sleep(0.05)
-            continue
-        for msg in messages:
+    try:
+        while not stop_event.is_set() and (should_exit is None or not should_exit.is_set()):
+            if ready is not None:
+                is_ready = ready()
+                if inspect.isawaitable(is_ready):
+                    is_ready = await is_ready
+                if not is_ready:
+                    await asyncio.sleep(0.05)
+                    continue
             try:
-                now = utc_now()
-                meta = getattr(msg, "metadata", None)
-                stored_at = getattr(meta, "timestamp", None) or now
-                verified = _decode_and_verify_nats_msg(
-                    msg, receiver=receiver, trust_store=trust_store, replay=replay
-                )
-                admission = ReplayAdmission.from_verified(receiver_scope, verified, now=now)
-                delivery = DurableDelivery(
-                    verified=verified,
-                    admission=admission,
-                    message=msg,
-                    stored_at=stored_at,
-                    arrived_on=msg.subject,
-                )
-                await handler(delivery)
-                await msg.ack()
-            except Exception as exc:
-                LOGGER.warning(
-                    "Live protocol 1 test consumer handler failed. subject=%s error=%s",
-                    getattr(msg, "subject", "?"),
-                    exc,
-                    exc_info=True,
-                )
-                with contextlib.suppress(Exception):
-                    await msg.nak(delay=0.2)
+                messages = await sub.fetch(batch=batch, timeout=0.25)
+            except (asyncio.TimeoutError, NatsTimeoutError):
+                continue
+            except Exception:
+                if stop_event.is_set() or (should_exit is not None and should_exit.is_set()):
+                    break
+                await asyncio.sleep(0.05)
+                continue
+            for msg in messages:
+                try:
+                    now = utc_now()
+                    meta = getattr(msg, "metadata", None)
+                    stored_at = getattr(meta, "timestamp", None) or now
+                    verified = _decode_and_verify_nats_msg(
+                        msg, receiver=receiver, trust_store=trust_store, replay=replay
+                    )
+                    admission = ReplayAdmission.from_verified(receiver_scope, verified, now=now)
+                    delivery = DurableDelivery(
+                        verified=verified,
+                        admission=admission,
+                        message=msg,
+                        stored_at=stored_at,
+                        arrived_on=msg.subject,
+                    )
+                    await handler(delivery)
+                    await msg.ack()
+                except DeferDelivery as deferred:
+                    with contextlib.suppress(Exception):
+                        await msg.nak(delay=max(0.05, float(getattr(deferred, "delay_seconds", 0.2) or 0.2)))
+                except DeliveryRefused as refused:
+                    LOGGER.info(
+                        "Live protocol 1 test consumer refused delivery. subject=%s reason=%s",
+                        getattr(msg, "subject", "?"),
+                        refused.reason,
+                    )
+                    with contextlib.suppress(Exception):
+                        await msg.ack()
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Live protocol 1 test consumer handler failed. subject=%s error=%s",
+                        getattr(msg, "subject", "?"),
+                        exc,
+                        exc_info=True,
+                    )
+                    with contextlib.suppress(Exception):
+                        await msg.nak(delay=0.2)
+    finally:
+        with contextlib.suppress(Exception):
+            await sub.unsubscribe()
 
 
 @dataclass
@@ -286,7 +338,7 @@ class LiveGatewayBridgeHandle:
 
 @dataclass
 class LiveAgentBridgeHandle:
-    """Running live-JetStream ``AgentProtocol1WorkBridge`` + ``UA1_PART`` inbox consumer."""
+    """Running live-JetStream ``AgentProtocol1WorkBridge`` + inbox/control/pool consumers."""
 
     bridge: AgentProtocol1WorkBridge
     identity: HostIdentity
@@ -294,6 +346,42 @@ class LiveAgentBridgeHandle:
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _task: Optional[asyncio.Task[Any]] = None
     _sub: Any = None
+    _extra_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+    _extra_subs: list[Any] = field(default_factory=list)
+
+    async def stop(self) -> None:
+        self._stop.set()
+        coordinator = getattr(self.bridge, "_custody_coordinator", None)
+        if coordinator is not None:
+            close_fn = getattr(coordinator, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    closed = close_fn()
+                    if inspect.isawaitable(closed):
+                        await closed
+        for task in ([self._task] if self._task is not None else []) + list(self._extra_tasks):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._task = None
+        self._extra_tasks.clear()
+        for sub in ([self._sub] if self._sub is not None else []) + list(self._extra_subs):
+            with contextlib.suppress(Exception):
+                await sub.unsubscribe()
+        self._sub = None
+        self._extra_subs.clear()
+
+
+@dataclass
+class LiveTeamServicesCustodyHandle:
+    """Running live-JetStream ``TeamWorkInbox`` + ``TeamCustodyService`` for Step 7a integration tests."""
+
+    team_id: str
+    custody_service: Any
+    work_inbox: Any
+    outbox: Any
+    _stop: asyncio.Event = field(default_factory=asyncio.Event)
+    _task: Optional[asyncio.Task[Any]] = None
 
     async def stop(self) -> None:
         self._stop.set()
@@ -302,10 +390,89 @@ class LiveAgentBridgeHandle:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
             self._task = None
-        if self._sub is not None:
-            with contextlib.suppress(Exception):
-                await self._sub.unsubscribe()
-            self._sub = None
+        with contextlib.suppress(Exception):
+            await self.outbox.stop()
+
+
+async def start_live_team_services_custody(
+    js: Any,
+    *,
+    team_id: str,
+    storage_settings: StorageSettings,
+    nc: Any = None,
+    partitions: int = DEFAULT_PARTITION_COUNT,
+) -> LiveTeamServicesCustodyHandle:
+    """Start a real ``TeamWorkInbox`` + ``TeamCustodyService`` + ``TeamViewTaskWriter`` on ``UA1_TEAM_WORK_<team>``."""
+
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from custom_transport.protocol1.state_records import StateRecords
+    from storage.team_custody_repository import TeamCustodyRepository
+    from team_services.custody import TeamCustodyService
+    from team_services.team_view import TeamViewTaskWriter
+    from team_services.work_inbox import TeamWorkInbox
+
+    identity = broker_scheduler_identity(team_id)
+    trust_store = broker_trust_store()
+    resolved_nc = nc if nc is not None else getattr(js, "_nc", None)
+    live_host = LiveHost(resolved_nc, identity, SimpleNamespace(store=trust_store), clock=utc_now)
+    custody_repo = TeamCustodyRepository(storage_settings)
+    outbox_repo = Protocol1DurableOutboxRepository(storage_settings)
+    replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=f"team_services:{team_id}")
+    outbox_scope = f"team_services:{team_id}:{identity.runtime}"
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        lambda: js,
+        owner_scope=outbox_scope,
+        identity_provider=lambda: identity,
+        clock=utc_now,
+        logger=LOGGER,
+    )
+    records = StateRecords(js, lambda: identity, utc_now) if js is not None else None
+    team_view_writer = (
+        TeamViewTaskWriter(
+            team_id=team_id,
+            records_fn=lambda: records,
+            repository=custody_repo,
+            clock=utc_now,
+            logger=LOGGER,
+        )
+        if records is not None
+        else None
+    )
+    custody_service = TeamCustodyService(
+        team_id=team_id,
+        repository=custody_repo,
+        team_view=team_view_writer,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: identity.installation,
+        clock=utc_now,
+        logger=LOGGER,
+    )
+    work_inbox = TeamWorkInbox(
+        team_id=team_id,
+        live_fn=lambda: live_host,
+        conversations=None,
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        blobs=None,
+        custody=custody_service,
+        outbox=outbox,
+        owner_scope=outbox_scope,
+        clock=utc_now,
+        logger=LOGGER,
+    )
+    handle = LiveTeamServicesCustodyHandle(
+        team_id=team_id,
+        custody_service=custody_service,
+        work_inbox=work_inbox,
+        outbox=outbox,
+    )
+    handle._task = asyncio.create_task(
+        work_inbox.run(handle._stop),
+        name=f"live_p1_team_custody_{team_id}",
+    )
+    await asyncio.sleep(0.05)
+    return handle
 
 
 async def start_live_gateway_protocol1_work(
@@ -480,8 +647,14 @@ async def start_live_agent_protocol1_work(
     partitions: int = DEFAULT_PARTITION_COUNT,
     blob_store: Optional[InMemoryProtocol1BlobStore] = None,
     subscribe_inbox: bool = True,
+    enable_custody: bool = False,
+    subscribe_control: bool = False,
+    subscribe_pool: bool = False,
+    custody_ack_wait_seconds: Optional[float] = None,
 ) -> LiveAgentBridgeHandle:
-    """Attach a real live-JetStream ``AgentProtocol1WorkBridge`` to ``agent`` and optionally pull its partition inbox."""
+    """Attach a real live-JetStream ``AgentProtocol1WorkBridge`` to ``agent`` and pull its consumers."""
+
+    from types import SimpleNamespace
 
     team_id = str(getattr(agent, "team_id", "") or "test_team")
     agent_id = str(getattr(agent, "id", "") or "agent_1")
@@ -536,76 +709,137 @@ async def start_live_agent_protocol1_work(
             str(item.kind or "document"),
         )
 
-    async def _admit_request(
-        decoded: DecodedProtocol1TaskRequest,
-        replay_admission: ReplayAdmission,
-    ) -> ReplayStatus:
-        envelope = decoded.envelope
-        task_request = envelope.msg_content
-        assert isinstance(task_request, Task)
-        msg_meta = envelope.msg_meta or MessageMeta()
-        source_queue = f"protocol1:{decoded.reply_edge or default_edge}"
-        status = await agent._handle_task_request(
-            task_request=task_request,
-            msg_header=envelope.msg_header,
-            msg_meta=msg_meta,
-            message_handled_at=utc_now().isoformat(),
-            source_queue_name=source_queue,
-            message_stored_at=decoded.stored_at,
-            replay_admission=replay_admission,
-            replay_ledger=replay_ledger,
+    def _wake_agent() -> None:
+        from custom_agents.pending_work_runtime import schedule_pending_work
+
+        wake = getattr(agent, "_wake_event", None)
+        if wake is not None:
+            wake.set()
+        notify = getattr(agent, "_notify_pending_work", None)
+        if callable(notify):
+            notify()
+        with contextlib.suppress(Exception):
+            schedule_pending_work(agent)
+
+    if enable_custody:
+        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+        from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
+        from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+
+        register_expired_delegation_hook()
+        register_pool_ready_hook()
+        register_pool_root_finalizer_hook()
+        register_confirmation_timeout_handback_hook()
+        resolved_nc = getattr(js, "_nc", None)
+        host_stub = SimpleNamespace(
+            team=team_id,
+            profile=SimpleNamespace(runtime=identity.runtime),
+            host=SimpleNamespace(identity=identity, nc=resolved_nc, js=js),
+            loop=asyncio.get_running_loop(),
+            blob_store=resolved_blobs,
         )
-        refresh = getattr(agent, "_refresh_self_agent_state", None)
-        if callable(refresh):
+
+        def _inbox_ready() -> bool:
+            if getattr(agent, "paused", False):
+                return False
             should_exit = getattr(agent, "_should_exit", None)
-            await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
-        if status is ReplayStatus.NEW:
-            wake = getattr(agent, "_wake_event", None)
-            if wake is not None:
-                wake.set()
-            notify = getattr(agent, "_notify_pending_work", None)
-            if callable(notify):
-                notify()
-        return status
+            if should_exit is not None and should_exit.is_set():
+                return False
+            with contextlib.suppress(Exception):
+                return bool(mailbox_has_room(agent))
+            return True
 
-    async def _admit_deferred(
-        decoded: (
-            DecodedProtocol1TaskAnswer
-            | DecodedProtocol1CredentialFormResult
-            | DecodedProtocol1ToolSetupResult
-        ),
-        replay_admission: ReplayAdmission,
-    ) -> ReplayStatus:
-        status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
-            decoded.envelope,
-            replay_admission=replay_admission,
+        bridge = build_agent_protocol1_work_bridge(
+            agent,
+            host_stub,
+            inbox_ready=_inbox_ready,
+            on_admitted=_wake_agent,
+            emit_claim_on_admit=True,
         )
-        if status is ReplayStatus.NEW:
-            wake = getattr(agent, "_wake_event", None)
-            if wake is not None:
-                wake.set()
-            notify = getattr(agent, "_notify_pending_work", None)
-            if callable(notify):
-                notify()
-        return status
+        bridge._person_resolver = _person_resolver
+        bridge._outgoing_attachment_loader = _load_outgoing_attachment
+        bridge._blob_store = resolved_blobs
+        if custody_ack_wait_seconds is not None and bridge._custody_coordinator is not None:
+            bridge._custody_coordinator._ack_wait_seconds = max(0.05, float(custody_ack_wait_seconds))
+    else:
+        async def _admit_request(
+            decoded: DecodedProtocol1TaskRequest,
+            replay_admission: ReplayAdmission,
+        ) -> ReplayStatus:
+            envelope = decoded.envelope
+            task_request = envelope.msg_content
+            assert isinstance(task_request, Task)
+            msg_meta = envelope.msg_meta or MessageMeta()
+            source_queue = f"protocol1:{decoded.reply_edge or default_edge}"
+            status = await agent._handle_task_request(
+                task_request=task_request,
+                msg_header=envelope.msg_header,
+                msg_meta=msg_meta,
+                message_handled_at=utc_now().isoformat(),
+                source_queue_name=source_queue,
+                message_stored_at=decoded.stored_at,
+                replay_admission=replay_admission,
+                replay_ledger=replay_ledger,
+            )
+            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            if callable(refresh):
+                should_exit = getattr(agent, "_should_exit", None)
+                await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
+            if status is ReplayStatus.NEW:
+                _wake_agent()
+            return status
 
-    bridge = create_agent_protocol1_work_bridge(
-        team_id=team_id,
-        agent_id=agent_id,
-        outbox_repository=outbox_repo,
-        replay_ledger=replay_ledger,
-        js=js,
-        owner_scope=f"host:{team_id}:{identity.runtime}",
-        identity_provider=lambda: identity,
-        on_task_request=_admit_request,
-        on_task_answer=_admit_deferred,
-        on_credential_form_result=_admit_deferred,
-        on_tool_setup_result=_admit_deferred,
-        person_resolver=_person_resolver,
-        blob_store=resolved_blobs,
-        outgoing_attachment_loader=_load_outgoing_attachment,
-        partitions=partitions,
-    )
+        async def _admit_deferred(
+            decoded: (
+                DecodedProtocol1TaskAnswer
+                | DecodedProtocol1CredentialFormResult
+                | DecodedProtocol1ToolSetupResult
+            ),
+            replay_admission: ReplayAdmission,
+        ) -> ReplayStatus:
+            status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+                decoded.envelope,
+                replay_admission=replay_admission,
+            )
+            if status is ReplayStatus.NEW:
+                _wake_agent()
+            return status
+
+        async def _admit_question(
+            decoded: Any,
+            _verified: Any,
+            replay_admission: ReplayAdmission,
+        ) -> ReplayStatus:
+            envelope = getattr(decoded, "task_query_envelope", None)
+            if envelope is None:
+                raise DeliveryRefused("task_unknown", task_id=getattr(decoded, "task_id", None))
+            status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+                envelope,
+                replay_admission=replay_admission,
+            )
+            if status is ReplayStatus.NEW:
+                _wake_agent()
+            return status
+
+        bridge = create_agent_protocol1_work_bridge(
+            team_id=team_id,
+            agent_id=agent_id,
+            outbox_repository=outbox_repo,
+            replay_ledger=replay_ledger,
+            js=js,
+            owner_scope=f"host:{team_id}:{identity.runtime}",
+            identity_provider=lambda: identity,
+            on_task_request=_admit_request,
+            on_task_answer=_admit_deferred,
+            on_task_question=_admit_question,
+            on_credential_form_result=_admit_deferred,
+            on_tool_setup_result=_admit_deferred,
+            person_resolver=_person_resolver,
+            blob_store=resolved_blobs,
+            outgoing_attachment_loader=_load_outgoing_attachment,
+            partitions=partitions,
+        )
     agent._protocol1_work_bridge = bridge
     agent._protocol1_default_edge = default_edge
 
@@ -614,27 +848,10 @@ async def start_live_agent_protocol1_work(
         identity=identity,
         blob_store=resolved_blobs,
     )
-    if not subscribe_inbox:
+    if not (subscribe_inbox or subscribe_control or subscribe_pool):
         return handle
 
     tr = contract_transport()
-    inbox_cons = next(
-        c for c in agent_consumers(tr, team_id, agent_id, partitions) if c.config["durable_name"].startswith("agent~")
-    )
-    filter_subject = inbox_cons.config["filter_subject"]
-    durable = inbox_cons.config["durable_name"]
-    sub = await js.pull_subscribe(
-        filter_subject,
-        durable=durable,
-        stream=inbox_cons.stream,
-        config=ConsumerConfig(
-            durable_name=durable,
-            filter_subject=filter_subject,
-            ack_policy=AckPolicy.EXPLICIT,
-            deliver_policy=DeliverPolicy.ALL,
-        ),
-    )
-    handle._sub = sub
     receiver = Receiver(
         installation=TEST_INSTALLATION,
         team=team_id,
@@ -644,20 +861,120 @@ async def start_live_agent_protocol1_work(
         agent_role="lead" if is_lead else "worker",
     )
 
-    async def _handle(delivery: DurableDelivery) -> None:
-        await bridge.handle_inbox_delivery(delivery)
+    agent_should_exit = getattr(agent, "_should_exit", None)
+    if subscribe_inbox:
+        inbox_cons = next(
+            c for c in agent_consumers(tr, team_id, agent_id, partitions) if c.config["durable_name"].startswith("agent~")
+        )
+        filter_subject = inbox_cons.config["filter_subject"]
+        durable = inbox_cons.config["durable_name"]
+        sub = await js.pull_subscribe(
+            filter_subject,
+            durable=durable,
+            stream=inbox_cons.stream,
+            config=ConsumerConfig(
+                durable_name=durable,
+                filter_subject=filter_subject,
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
+        handle._sub = sub
 
-    handle._task = asyncio.create_task(
-        _run_pull_loop(
-            sub,
-            receiver=receiver,
-            receiver_scope=replay_ledger.receiver_scope,
-            trust_store=trust_store,
-            handler=_handle,
-            stop_event=handle._stop,
-        ),
-        name=f"live_p1_agent_{team_id}_{agent_id}",
-    )
+        async def _handle(delivery: DurableDelivery) -> None:
+            await bridge.handle_inbox_delivery(delivery)
+
+        handle._task = asyncio.create_task(
+            _run_pull_loop(
+                sub,
+                receiver=receiver,
+                receiver_scope=replay_ledger.receiver_scope,
+                trust_store=trust_store,
+                handler=_handle,
+                stop_event=handle._stop,
+                should_exit=agent_should_exit,
+                ready=bridge._check_inbox_ready if enable_custody else None,
+            ),
+            name=f"live_p1_agent_{team_id}_{agent_id}",
+        )
+
+    if subscribe_control or enable_custody:
+        ctrl_cons = next(
+            c for c in agent_consumers(tr, team_id, agent_id, partitions) if c.config["durable_name"].startswith("control~")
+        )
+        ctrl_sub = await js.pull_subscribe(
+            ctrl_cons.config["filter_subject"],
+            durable=ctrl_cons.config["durable_name"],
+            stream=ctrl_cons.stream,
+            config=ConsumerConfig(
+                durable_name=ctrl_cons.config["durable_name"],
+                filter_subject=ctrl_cons.config["filter_subject"],
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
+        handle._extra_subs.append(ctrl_sub)
+
+        async def _handle_ctrl(delivery: DurableDelivery) -> None:
+            await bridge.handle_control_delivery(delivery)
+
+        handle._extra_tasks.append(
+            asyncio.create_task(
+                _run_pull_loop(
+                    ctrl_sub,
+                    receiver=receiver,
+                    receiver_scope=f"{replay_ledger.receiver_scope}:control",
+                    trust_store=trust_store,
+                    handler=_handle_ctrl,
+                    stop_event=handle._stop,
+                    should_exit=agent_should_exit,
+                ),
+                name=f"live_p1_ctrl_{team_id}_{agent_id}",
+            )
+        )
+
+    if subscribe_pool and not is_lead and agent_type:
+        pool_cons = pool_consumer(tr, team_id, agent_type)
+        with contextlib.suppress(Exception):
+            try:
+                await js.consumer_info(pool_cons.stream, pool_cons.config["durable_name"])
+            except Exception:
+                await js.add_consumer(pool_cons.stream, config=ConsumerConfig(**pool_cons.config))
+        pool_sub = await js.pull_subscribe(
+            pool_cons.config["filter_subject"],
+            durable=pool_cons.config["durable_name"],
+            stream=pool_cons.stream,
+        )
+        handle._extra_subs.append(pool_sub)
+        pool_receiver = Receiver(
+            installation=TEST_INSTALLATION,
+            team=team_id,
+            target="pool",
+            id=agent_type,
+            runtime=identity.runtime,
+            agent_role="worker",
+        )
+
+        async def _handle_pool(delivery: DurableDelivery) -> None:
+            await bridge.handle_pool_delivery(delivery)
+
+        handle._extra_tasks.append(
+            asyncio.create_task(
+                _run_pull_loop(
+                    pool_sub,
+                    receiver=pool_receiver,
+                    receiver_scope=f"pool:{team_id}:{agent_type}:{agent_id}",
+                    trust_store=trust_store,
+                    handler=_handle_pool,
+                    stop_event=handle._stop,
+                    should_exit=agent_should_exit,
+                    ready=bridge._check_pool_ready,
+                    batch=1,
+                ),
+                name=f"live_p1_pool_{team_id}_{agent_type}_{agent_id}",
+            )
+        )
+
     return handle
 
 
@@ -668,49 +985,112 @@ async def publish_live_protocol1_task_request(
     manager_id: str,
     task_id: str,
     instructions: str,
-    delivery_ref: str,
+    delivery_ref: str = "dr_" + "T" * 43,
     conversation_id: Optional[str] = None,
     person_id: str = "user-1",
     edge_id: str = "web",
     partitions: int = DEFAULT_PARTITION_COUNT,
+    copy_to_team: bool = False,
+    target_kind: str = "agent",
+    parent_task_id: Optional[str] = None,
+    root_task_id: Optional[str] = None,
+    origin: str = "person_request",
+    time_zone: str = "America/Chicago",
+    parallel_thread: bool = False,
+    reply_target: Optional[str] = None,
+    reply_id: Optional[str] = None,
+    sender_identity: Optional[HostIdentity] = None,
+    sender_agent: Optional[str] = None,
+    schedule_id: Optional[str] = None,
 ) -> None:
-    """Publish a real signed protocol 1 ``task.request`` from the test gateway onto live JetStream."""
+    """Publish a real signed protocol 1 ``task.request`` onto live JetStream (with optional ``work.team`` copy)."""
 
     from assistant_gateway.protocol1_work import build_task_request_body
+    from custom_agents.protocol1_delegation import build_delegated_task_request_body
     from custom_transport.protocol1.authority_tokens import root_task_token
     from custom_transport.protocol1.durable_outbox import sign_durable_frame
     from tests.broker_access_support import broker_person_ref
 
-    identity = broker_gateway_identity(team_id)
+    gw_identity = broker_gateway_identity(team_id)
+    token_issuer = broker_scheduler_identity(team_id) if schedule_id else gw_identity
+    signer = sender_identity or token_issuer
     broker_people_store().register(team_id, person_id, roles=("member",))
     person_ref = broker_person_ref(person_id)
-    request_id = f"req_{task_id}"
+    resolved_root = root_task_id or task_id
+    request_id = f"req_{resolved_root}"
     authority = root_task_token(
-        identity,
+        token_issuer,
         team=team_id,
-        root_task_id=task_id,
+        root_task_id=resolved_root,
         request_id=request_id,
         person_ref=person_ref,
+        schedule_id=schedule_id,
         issued=utc_now(),
     )
-    body = build_task_request_body(
-        task_id=task_id,
-        instructions=instructions,
-        reply_edge=edge_id,
-        delivery_ref=delivery_ref,
-        conversation_id=conversation_id,
-        delivery_mode="interactive",
-        origin="person_request",
-        time_zone="America/Chicago",
+    effective_reply_target = reply_target or "edge"
+    effective_origin = (
+        "delegation"
+        if (parent_task_id is not None or (effective_reply_target != "edge" and origin == "person_request"))
+        else origin
     )
+    if target_kind == "pool" or parent_task_id is not None or effective_origin == "delegation":
+        body = build_delegated_task_request_body(
+            task_id=task_id,
+            root_task_id=resolved_root,
+            parent_task_id=parent_task_id,
+            instructions=instructions,
+            reply_target=effective_reply_target,
+            reply_id=reply_id or edge_id,
+            target_kind=target_kind,
+            target_id=manager_id,
+            delivery_ref=delivery_ref if effective_reply_target == "edge" else None,
+            conversation_id=conversation_id,
+            origin=effective_origin,
+            time_zone=time_zone,
+        )
+    else:
+        body = build_task_request_body(
+            task_id=task_id,
+            instructions=instructions,
+            reply_edge=edge_id,
+            delivery_ref=delivery_ref,
+            conversation_id=conversation_id,
+            delivery_mode="interactive",
+            origin=origin,
+            time_zone=time_zone,
+            parallel_thread=parallel_thread,
+        )
+        body["target"] = {"kind": "agent", "id": manager_id}
+        if reply_target and reply_target != "edge":
+            body["work"]["reply_to"] = {"target": reply_target, "id": reply_id or edge_id}
+            body["work"].pop("delivery_ref", None)
+            if body["work"].get("origin") == "person_request":
+                body["work"]["origin"] = "delegation"
+    now = utc_now()
+    if copy_to_team:
+        copy_signed = sign_durable_frame(
+            identity=signer,
+            kind="task.request",
+            body=body,
+            audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "team_services", "id": team_id},
+            team=team_id,
+            agent=sender_agent,
+            authority=authority,
+            issued_at=now,
+        )
+        await js.publish(copy_signed.subject, copy_signed.frame_bytes, headers=copy_signed.headers)
+    # Decision 43: pool task.request carries NO authority token; agent-targeted carries authority.
+    primary_authority = None if target_kind == "pool" else authority
+    primary_audience = {"installation": TEST_INSTALLATION, "team": team_id, "target": target_kind, "id": manager_id}
     signed = sign_durable_frame(
-        identity=identity,
+        identity=signer,
         kind="task.request",
         body=body,
-        audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": manager_id},
+        audience=primary_audience,
         team=team_id,
-        authority=authority,
-        issued_at=utc_now(),
+        agent=sender_agent,
+        authority=primary_authority,
+        issued_at=now,
     )
     await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
 
@@ -808,6 +1188,45 @@ async def publish_live_protocol1_credential_form_result(
         body=body,
         audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": manager_id},
         team=team_id,
+        issued_at=utc_now(),
+    )
+    await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
+
+
+async def publish_live_protocol1_task_question(
+    *,
+    js: Any,
+    team_id: str,
+    target_agent_id: str,
+    sender_agent_id: str,
+    query: Any,
+    task_id: Optional[str] = None,
+    root_task_id: Optional[str] = None,
+    person_id: str = "owner",
+    can_answer: str = "lead",
+) -> None:
+    """Publish a real signed agent-to-agent protocol 1 ``task.question`` onto live JetStream."""
+
+    from custom_agents.protocol1_work import build_task_question_body
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+
+    worker_identity = live_agent_identity(team_id, sender_agent_id, is_lead=False, agent_type="WebResearchAgent")
+    broker_people_store().register(team_id, person_id, roles=("member",))
+    resolved_task = task_id or getattr(query, "parent_task_id", None) or "task"
+    body = build_task_question_body(
+        query=query,
+        task_id=resolved_task,
+        can_answer=can_answer,
+        require_delivery_ref=False,
+    )
+    signed = sign_durable_frame(
+        identity=worker_identity,
+        kind="task.question",
+        body=body,
+        audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": target_agent_id},
+        team=team_id,
+        agent=sender_agent_id,
+        authority=None,
         issued_at=utc_now(),
     )
     await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)

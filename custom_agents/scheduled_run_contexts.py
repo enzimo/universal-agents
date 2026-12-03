@@ -52,6 +52,7 @@ NOT_STARTED_REQUEST_NOT_SENT = "request_not_sent"
 NOT_STARTED_REPLY_UNVERIFIABLE = "reply_unverifiable"
 NOT_STARTED_REPLY_MISMATCH = "reply_mismatch"
 OUTCOME_SCHEDULE_STOPPED = "schedule_stopped"
+_SCHEDULER_UNAVAILABLE_REASONS = frozenset({NOT_STARTED_NO_ANSWER, NOT_STARTED_REQUEST_NOT_SENT})
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,9 @@ class ScheduledRun:
     owner: PersonNow | None  # run_owner for the run's meta (None for system work)
     heartbeat_item_id: str | None = None
     from_runtime_mailbox: bool = False
+    root_task_id: str | None = None
+    require_wire_token: bool = False
+    prefer_wire_token: bool = False
 
 
 def _reply_timeout(agent: Any) -> float:
@@ -80,6 +84,7 @@ def _verify_signed_reply(
     *,
     expected_schedule_id: str,
     expected_person_id: str | None,
+    expected_root_task_id: str | None = None,
 ) -> AuthorityTokenRecord | str:
     """Parse and cryptographically verify the authority token from ``run_context.sign.reply``."""
 
@@ -103,6 +108,8 @@ def _verify_signed_reply(
         or bool(reply.get("system_work")) != expected_system_work
     ):
         return NOT_STARTED_REPLY_MISMATCH
+    if expected_root_task_id and str(token.bound_to.id) != expected_root_task_id:
+        return NOT_STARTED_REPLY_MISMATCH
     return token
 
 
@@ -115,20 +122,27 @@ async def _ask_scheduler_for_run(
     conversation_id: str | None,
     expected_person_id: str | None,
     heartbeat_item_id: str | None = None,
+    root_task_id: str | None = None,
+    claim_purpose: str = "claim",
 ) -> AuthorityTokenRecord | str:
     """Ask ``svc.scheduler`` for a fresh per-run authority token; returns the token or a refusal reason."""
 
-    if not claim_token:
+    if claim_purpose == "claim" and not claim_token:
         return NOT_STARTED_NO_CLAIM
     from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 
     body: dict[str, Any] = {
         "request_id": new_id("run_context"),
         "schedule_id": schedule_id,
-        "claim_token": claim_token,
         "scheduled_job_id": scheduled_job_id,
         "conversation_id": str(conversation_id or f"conv_{schedule_id}"),
     }
+    if claim_purpose == "claim":
+        body["claim_token"] = claim_token
+    else:
+        body["claim_purpose"] = claim_purpose
+    if root_task_id:
+        body["root_task_id"] = root_task_id
     if heartbeat_item_id:
         body["heartbeat_item_id"] = heartbeat_item_id
     try:
@@ -162,15 +176,19 @@ async def _ask_scheduler_for_run(
         reply,
         expected_schedule_id=scheduled_job_id,
         expected_person_id=expected_person_id,
+        expected_root_task_id=root_task_id,
     )
 
 
 async def sign_scheduled_run(agent: Any, meta: Any, run: ScheduledRun) -> bool:
     """Put the run's protocol 1 identity in ``meta``; False means do not start the run (logged).
 
-    Follows permit-first order for both the team lead and workers:
-    1. Try the schedule row's standing permit (``attach_run_permit``).
-    2. If none is usable, ask ``svc.scheduler`` with ``run_context.sign``.
+    Follows permit-first order for local runs on both the team lead and workers:
+    1. Try the schedule row's standing permit (``attach_run_permit``), unless
+       ``require_wire_token=True`` (cross-process protocol 1 ``task.request`` dispatch)
+       or this is a heartbeat item run.
+    2. Otherwise ask ``svc.scheduler`` with ``run_context.sign`` (bound to ``root_task_id``
+       when supplied).
     """
 
     gateway_context = getattr(meta, "gateway_context", None)
@@ -180,12 +198,21 @@ async def sign_scheduled_run(agent: Any, meta: Any, run: ScheduledRun) -> bool:
     person_id = run.owner.person_id if run.owner is not None else None
 
     # Heartbeat item runs must name the item id, never the launcher's standing permit (C24).
+    # Cross-process protocol 1 task.request dispatches require a real root_task token (C04).
+    # TeamLead scheduled runs on protocol 1 prefer a per-run root_task token from svc.scheduler
+    # first so any delegated subtask carries a real root_task token, falling back to a standing
+    # permit only when svc.scheduler is unavailable (C30).
     use_standing_permit = (
-        run.heartbeat_item_id is None
+        not run.require_wire_token
+        and run.heartbeat_item_id is None
         and run.scheduled_job_id == run.schedule.schedule_id
     )
-    if use_standing_permit and await asyncio.to_thread(
-        attach_run_permit, agent, meta, schedule_id=run.schedule.schedule_id, person_id=person_id
+    if (
+        use_standing_permit
+        and not run.prefer_wire_token
+        and await asyncio.to_thread(
+            attach_run_permit, agent, meta, schedule_id=run.schedule.schedule_id, person_id=person_id
+        )
     ):
         if run.from_runtime_mailbox and not run.claim_token:
             logger.info(
@@ -215,7 +242,26 @@ async def sign_scheduled_run(agent: Any, meta: Any, run: ScheduledRun) -> bool:
         conversation_id=getattr(meta, "conversation_id", None),
         expected_person_id=person_id,
         heartbeat_item_id=run.heartbeat_item_id,
+        root_task_id=run.root_task_id,
     )
+    if (
+        isinstance(signed, str)
+        and run.prefer_wire_token
+        and use_standing_permit
+        and signed in _SCHEDULER_UNAVAILABLE_REASONS
+        and await asyncio.to_thread(
+            attach_run_permit, agent, meta, schedule_id=run.schedule.schedule_id, person_id=person_id
+        )
+    ):
+        logger.info(
+            "svc.scheduler was unavailable for a scheduled run; fell back to its standing permit for local execution. "
+            "event=scheduled_run_wire_token_fallback_permit schedule_id=%s scheduled_job_id=%s agent_id=%s reason=%s",
+            run.schedule.schedule_id,
+            run.scheduled_job_id,
+            getattr(agent, "id", None),
+            signed,
+        )
+        return True
     if signed == OUTCOME_SCHEDULE_STOPPED:
         logger.info(
             "A claimed schedule was paused, turned off or ended before its run started; the run is skipped "
@@ -248,11 +294,16 @@ async def sign_system_run_async(
     *,
     schedule_id: str,
     claim_token: str | None = None,
+    root_task_id: str | None = None,
+    require_wire_token: bool = False,
+    prefer_wire_token: bool = False,
 ) -> bool:
     """Give a system-work run (no person) its scheduler-signed identity: standing permit first, else ``svc.scheduler``.
 
-    Clears all person/session fields on ``meta.gateway_context`` and returns False without
-    dispatching if neither a standing permit nor a ``run_context.sign`` token can be obtained.
+    When ``require_wire_token=True`` (cross-process protocol 1 ``task.request`` dispatch),
+    skips standing permits and asks ``svc.scheduler`` for a per-run ``root_task`` token bound
+    to ``root_task_id``. When ``prefer_wire_token=True``, asks ``svc.scheduler`` first and
+    falls back to the standing permit only if ``svc.scheduler`` is unavailable.
     """
 
     gateway_context = getattr(meta, "gateway_context", None)
@@ -264,7 +315,11 @@ async def sign_system_run_async(
     gateway_context.task_context = None
     gateway_context.schedule_run = None
 
-    if await asyncio.to_thread(attach_run_permit, agent, meta, schedule_id=schedule_id, person_id=None):
+    if (
+        not require_wire_token
+        and not prefer_wire_token
+        and await asyncio.to_thread(attach_run_permit, agent, meta, schedule_id=schedule_id, person_id=None)
+    ):
         return True
     signed = await _ask_scheduler_for_run(
         agent,
@@ -273,7 +328,23 @@ async def sign_system_run_async(
         scheduled_job_id=schedule_id,
         conversation_id=getattr(meta, "conversation_id", None),
         expected_person_id=None,
+        root_task_id=root_task_id,
     )
+    if (
+        isinstance(signed, str)
+        and prefer_wire_token
+        and not require_wire_token
+        and signed in _SCHEDULER_UNAVAILABLE_REASONS
+        and await asyncio.to_thread(attach_run_permit, agent, meta, schedule_id=schedule_id, person_id=None)
+    ):
+        logger.info(
+            "svc.scheduler was unavailable for a system-work run; fell back to its standing permit for local execution. "
+            "event=system_work_wire_token_fallback_permit schedule_id=%s agent_id=%s reason=%s",
+            schedule_id,
+            getattr(agent, "id", None),
+            signed,
+        )
+        return True
     if isinstance(signed, str):
         logger.warning(
             "A scheduled system-work run could not be signed; it waits for the next try. "
@@ -288,6 +359,125 @@ async def sign_system_run_async(
     return True
 
 
+async def sign_memory_review_for_protocol1(
+    agent: Any,
+    meta: Any,
+    *,
+    person_id: str,
+    review_job_id: str,
+    root_task_id: str,
+) -> Any | None:
+    """Sign a post-turn memory review ``task.request`` via ``svc.scheduler`` (``claim_purpose='lead_memory_review'``, C04)."""
+
+    from custom_agents.task_context_runtime import (
+        _conversation_review_schedule,
+        inactive_owner,
+        people_directory,
+    )
+
+    schedule = await asyncio.to_thread(
+        _conversation_review_schedule, agent, person_id, review_job_id=review_job_id
+    )
+    if schedule is None:
+        return None
+    owner = await asyncio.to_thread(people_directory(agent).person, person_id)
+    if inactive_owner(owner, schedule_id=schedule.schedule_id):
+        return None
+    stored_context = getattr(schedule.payload_meta, "gateway_context", None)
+    signed_meta = meta.model_copy(deep=True)
+    if signed_meta.gateway_context is None:
+        signed_meta.gateway_context = GatewayContext()
+    for name in PERSON_GATEWAY_FIELDS:
+        setattr(signed_meta.gateway_context, name, getattr(stored_context, name, None))
+    signed_meta.gateway_context.canonical_user_id = person_id
+    signed_meta.gateway_context.scheduled_job_id = schedule.schedule_id
+    token = await _ask_scheduler_for_run(
+        agent,
+        schedule_id=schedule.schedule_id,
+        claim_token=None,
+        scheduled_job_id=schedule.schedule_id,
+        conversation_id=getattr(signed_meta, "conversation_id", None),
+        expected_person_id=person_id,
+        root_task_id=root_task_id,
+        claim_purpose="lead_memory_review",
+    )
+    if isinstance(token, str):
+        logger.info(
+            "A memory review task could not obtain a per-run authority token from svc.scheduler; "
+            "it waits for the person's next conversation review run. event=memory_review_not_signed "
+            "reason=%s schedule_id=%s person_id=%s review_job_id=%s root_task_id=%s",
+            token,
+            schedule.schedule_id,
+            person_id,
+            review_job_id,
+            root_task_id,
+        )
+        return None
+    signed_meta.gateway_context.schedule_run = None
+    signed_meta.gateway_context.task_context = token
+    logger.info(
+        "Signed a post-turn memory review task via svc.scheduler for protocol 1 dispatch. "
+        "event=memory_review_signed_for_schedule schedule_id=%s person_id=%s review_job_id=%s root_task_id=%s",
+        schedule.schedule_id,
+        person_id,
+        review_job_id,
+        root_task_id,
+    )
+    return signed_meta
+
+
+async def sign_owner_escalation_for_protocol1(
+    agent: Any,
+    meta: Any,
+    *,
+    schedule_id: str,
+    root_task_id: str,
+    task_id: str,
+) -> Any | None:
+    """Obtain a per-run ``root_task`` token for a maintenance owner escalation via ``svc.scheduler`` (C04)."""
+
+    from custom_agents.task_context_runtime import _system_schedule_owner, people_directory
+
+    found = await asyncio.to_thread(_system_schedule_owner, agent, schedule_id, task_id=task_id)
+    if found is None:
+        return None
+    schedule, owner = found
+    owner_now = await asyncio.to_thread(people_directory(agent).person, owner)
+    if not owner_now.active:
+        return None
+    stored_context = getattr(schedule.payload_meta, "gateway_context", None)
+    signed_meta = meta.model_copy(deep=True)
+    if signed_meta.gateway_context is None:
+        signed_meta.gateway_context = GatewayContext()
+    for name in PERSON_GATEWAY_FIELDS:
+        setattr(signed_meta.gateway_context, name, getattr(stored_context, name, None))
+    signed_meta.gateway_context.canonical_user_id = owner
+    token = await _ask_scheduler_for_run(
+        agent,
+        schedule_id=schedule.schedule_id,
+        claim_token=None,
+        scheduled_job_id=schedule.schedule_id,
+        conversation_id=getattr(signed_meta, "conversation_id", None),
+        expected_person_id=owner,
+        root_task_id=root_task_id,
+        claim_purpose="lead_owner_escalation",
+    )
+    if isinstance(token, str):
+        logger.warning(
+            "Maintenance owner escalation could not obtain a per-run authority token from svc.scheduler. "
+            "event=owner_escalation_token_refused schedule_id=%s owner=%s task_id=%s root_task_id=%s reason=%s",
+            schedule.schedule_id,
+            owner,
+            task_id,
+            root_task_id,
+            token,
+        )
+        return None
+    signed_meta.gateway_context.schedule_run = None
+    signed_meta.gateway_context.task_context = token
+    return signed_meta
+
+
 __all__ = [
     "NOT_STARTED_NO_ANSWER",
     "NOT_STARTED_NO_CLAIM",
@@ -297,6 +487,8 @@ __all__ = [
     "OUTCOME_SCHEDULE_STOPPED",
     "REPLY_TIMEOUT_SECONDS",
     "ScheduledRun",
+    "sign_memory_review_for_protocol1",
+    "sign_owner_escalation_for_protocol1",
     "sign_scheduled_run",
     "sign_system_run_async",
 ]

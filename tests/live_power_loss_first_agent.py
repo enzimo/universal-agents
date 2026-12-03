@@ -101,7 +101,6 @@ async def _run(args: dict[str, str]) -> None:
         BASE_TIME,
         _power_loss_agent,
         _PowerLossWaitModel,
-        _request_envelope,
     )
 
     nats_url = args["nats_url"]
@@ -123,9 +122,43 @@ async def _run(args: dict[str, str]) -> None:
             same_role_takeover=True,
         )
         set_agent_ref(agent)
-        async with LiveNatsClient(args["team_id"], transport=transport, servers=[nats_url]) as client:
+        from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+        from tests.broker_access_support import broker_people_store, broker_trust_store
+        from tests.live_protocol1_work_support import (
+            ensure_live_protocol1_streams,
+            publish_live_protocol1_task_request,
+            start_live_agent_protocol1_work,
+        )
+
+        set_process_verifier(
+            AuthorityTokenVerifier(broker_trust_store(), people=broker_people_store())
+        )
+        async with LiveNatsClient(args["team_id"], transport=transport, servers=[nats_url]):
             await _start_agent(agent)
-            await client.publish(agent_id, _request_envelope(task_id, agent_id, args["reply_route"]))
+            js = agent._ensure_nats_transport_adapter()._js
+            assert js is not None
+            await ensure_live_protocol1_streams(
+                js, args["team_id"], agent_ids=[agent_id, args["reply_route"]]
+            )
+            await start_live_agent_protocol1_work(
+                agent,
+                js=js,
+                tmp_path=Path(args["workspace"]).parent / "p1_first",
+                default_edge="web",
+                subscribe_inbox=True,
+                subscribe_control=False,
+            )
+            await publish_live_protocol1_task_request(
+                js=js,
+                team_id=args["team_id"],
+                manager_id=agent_id,
+                task_id=task_id,
+                instructions="POWER_LOSS_WAIT: wait 5 minutes then report.",
+                person_id="owner",
+                conversation_id="conv_power_loss",
+                reply_target="agent",
+                reply_id=args["reply_route"],
+            )
             tasks = agent.task_manager
             await _wait_for(
                 lambda: (

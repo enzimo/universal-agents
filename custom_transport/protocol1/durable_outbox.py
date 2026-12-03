@@ -503,6 +503,42 @@ class Protocol1DurableOutbox:
             return False
         return Path(mine.sqlite_path).resolve() == Path(other.sqlite_path).resolve()
 
+    def signal_wakeup(self) -> None:
+        """Wake the background drainer after an entry was inserted in a caller's transaction."""
+
+        self._signal_wakeup()
+
+    def prepare_entry(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+    ) -> NewDurableOutboxEntry:
+        """Sign primary (and durable copy when ``copy_to`` applies) without persisting yet."""
+
+        return self._prepare_entry(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            authority=authority,
+            copy_authority=copy_authority,
+            lifetime_seconds=lifetime_seconds,
+            correlation=correlation,
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
+
     def _prepare_entry(
         self,
         *,
@@ -747,6 +783,16 @@ class Protocol1DurableOutbox:
             lifetime_seconds=lifetime_seconds,
             traceparent=traceparent,
             tracestate=tracestate,
+        )
+
+    def cancel_unsent_for_task(self, *, team_id: str, kind: str, task_id: str) -> int:
+        """Cancel unsent outbox entries for ``(team_id, kind, task_id)`` in this owner scope (F12)."""
+
+        return self._repo.cancel_unsent_for_task(
+            self.owner_scope,
+            team_id=team_id,
+            kind=kind,
+            task_id=task_id,
         )
 
     async def enqueue_and_publish(

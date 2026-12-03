@@ -66,7 +66,6 @@ from nats.js.errors import APIError, NotFoundError
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
-from custom_messages.contracts.credentials_v1 import is_legacy_delegate_credential_refusal
 from custom_messages.enums import RequesterType
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.nats_topology import (
@@ -152,9 +151,10 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Upgrade stage persisted in state/upgrades/gateway-work.json.
 # Stage 1 = step 6a (DB chat/attachment migration + person task/query/notification work drain).
 # Stage 2 = step 6b (credential form, manual signup, and tool setup work drain + retired SignupAutomationResult cleanup).
-CURRENT_UPGRADE_STAGE: Final[int] = 2
+# Stage 3 = step 7a (agent-to-agent credential/signup legacy work drain into UA1_DLQ_<team>).
+CURRENT_UPGRADE_STAGE: Final[int] = 3
 
-# Old wrapper content classes moved to protocol 1 or deleted in steps 6a and 6b.
+# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, and 7a.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "UserNotification",
@@ -163,6 +163,9 @@ _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
         "ToolSetupRequestV1",
         "ToolSetupResultV1",
         "SignupAutomationResult",
+        "SecureCredentialCollectionRequest",
+        "SecureCredentialCollectionResult",
+        "SignupAutomationRequest",
     }
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
@@ -1454,18 +1457,17 @@ def classify_legacy_work_message(
     raw_bytes: bytes,
     prefix: str,
 ) -> tuple[bool, str]:
-    """Return ``(is_moved_in_step_6, message_class)`` for one message in ``<prefix>_WORK``.
+    """Return ``(is_moved_to_protocol1, message_class)`` for one message in ``<prefix>_WORK``.
 
     Every message on ``<prefix>.lead.work`` is set aside unconditionally because its consumer
-    is deleted in step 6a (leaving any message there would strand it unread). Always-gateway
+    is deleted in step 6a (leaving any message there would strand it unread). Always-moved
     classes (``UserNotification``, ``DeliveryReceipt``, ``AutomationMessage``,
-    ``ToolSetupRequestV1``, ``ToolSetupResultV1``, ``SignupAutomationResult``), all moved
-    step-6a/6b classes on ``<prefix>.gateway.*.response``, gateway person-requester ``Task`` /
-    ``TaskQuery`` envelopes, gateway-originated ``SecureCredentialCollectionRequest`` /
-    ``SignupAutomationRequest``, and every non-delegate-refusal ``SecureCredentialCollectionResult``
-    are set aside with ``upgrade_old_format``. Non-moved classes on remaining subjects
-    (delegation, stops, steering, and agent-to-agent delegate credential requests/refusals)
-    stay untouched in ``<prefix>_WORK`` until step 7a.
+    ``ToolSetupRequestV1``, ``ToolSetupResultV1``, ``SignupAutomationResult``,
+    ``SecureCredentialCollectionRequest``, ``SecureCredentialCollectionResult``,
+    ``SignupAutomationRequest``), all moved step-6a/6b classes on
+    ``<prefix>.gateway.*.response``, and gateway person-requester ``Task`` / ``TaskQuery``
+    envelopes are set aside with ``upgrade_old_format``. Remaining non-moved classes on
+    remaining subjects stay untouched in ``<prefix>_WORK`` until step 10.
     """
 
     summary = extract_old_envelope_summary(raw_bytes)
@@ -1481,40 +1483,7 @@ def classify_legacy_work_message(
         return False, msg_class
     if msg_class in ("Task", "TaskQuery") and _is_gateway_user_requester_envelope(raw_bytes, msg_class):
         return True, msg_class
-    if msg_class in (
-        "SecureCredentialCollectionRequest",
-        "SecureCredentialCollectionResult",
-        "SignupAutomationRequest",
-    ) and _is_moved_legacy_form_envelope(raw_bytes, msg_class):
-        return True, msg_class
     return False, msg_class
-
-
-def _is_moved_legacy_form_envelope(raw_bytes: bytes, msg_class: str) -> bool:
-    """Whether a queued form/signup message on an agent subject moved to protocol 1 in step 6b."""
-
-    try:
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return msg_class == "SecureCredentialCollectionResult"
-    if not isinstance(parsed, Mapping):
-        return msg_class == "SecureCredentialCollectionResult"
-    meta = parsed.get("msg_meta")
-    header = parsed.get("msg_header")
-    content = parsed.get("msg_content")
-    if msg_class == "SecureCredentialCollectionResult":
-        return not is_legacy_delegate_credential_refusal(content, meta, header)
-    requester_type = (
-        str(meta.get("requester_type") or "").strip().lower()
-        if isinstance(meta, Mapping)
-        else ""
-    )
-    from_agent_id = (
-        str(header.get("from_agent_id") or "").strip()
-        if isinstance(header, Mapping)
-        else ""
-    )
-    return requester_type == RequesterType.USER_REQUESTER.value or from_agent_id == "gateway"
 
 
 def _is_gateway_user_requester_envelope(raw_bytes: bytes, msg_class: str) -> bool:
@@ -2368,7 +2337,7 @@ def upgrade_gateway_work(
 
     manager_storage, gateway_storage = _resolve_storages(config, env=source_env)
 
-    # If stage 2 already completed and only a pending administrator report remained, deliver it and finish.
+    # If the current stage already completed and only a pending administrator report remained, deliver it and finish.
     if prior_stage >= CURRENT_UPGRADE_STAGE:
         notice_stored = _report_issues(manager_storage, team_id=team_id, issues=persisted_issues, now=moment)
         if persisted_issues:
@@ -2405,9 +2374,11 @@ def upgrade_gateway_work(
         counts.obsolete_consumers_deleted = deleted_consumers
 
     # 3. Database conversion:
-    #    - Stage 0 -> 2 (0.9 upgrade): run full stage-1 chat/attachment/target conversions plus stage-2 cleanup.
-    #    - Stage 1 -> 2 (already-upgraded step-6a instance): skip stage-1 DB conversions and only prune retired
+    #    - Stage 0 -> 3 (0.9 upgrade): run full stage-1 chat/attachment/target conversions plus stage-2 cleanup.
+    #    - Stage 1 -> 3 (step-6a instance): skip stage-1 DB conversions and only prune retired
     #      SignupAutomationResult deferred rows (C03).
+    #    - Stage 2 -> 3 (step-6b instance): skip stage-1 and stage-2 DB conversions; only NATS <prefix>_WORK
+    #      drain ran above for newly moved Step 7a agent-to-agent credential/signup frames (F17).
     ctx: _UpgradeContext | None = None
     stage2_deferred_issues: list[GatewayWorkUpgradeIssue] = []
     if prior_stage < 1:
@@ -2433,7 +2404,7 @@ def upgrade_gateway_work(
             )
         elif nats_issues:
             _persist_issues(nats_issues)
-    else:
+    elif prior_stage < 2:
         stage2_deferred_issues = _remove_stage2_obsolete_deferred_messages(
             manager_storage,
             team_id=team_id,
@@ -2442,6 +2413,8 @@ def upgrade_gateway_work(
         )
         if nats_issues and not stage2_deferred_issues:
             _persist_issues(nats_issues)
+    elif nats_issues:
+        _persist_issues(nats_issues)
 
     new_issues = ctx.issues if ctx is not None else [*nats_issues, *stage2_deferred_issues]
     all_issues = _merge_issues(persisted_issues, new_issues)

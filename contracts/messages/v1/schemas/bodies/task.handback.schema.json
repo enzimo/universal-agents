@@ -52,7 +52,6 @@
   "required": [
     "handback_id",
     "task_id",
-    "custody_token",
     "disposition",
     "launch_id",
     "reason",

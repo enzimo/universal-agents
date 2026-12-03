@@ -64,3 +64,17 @@ def mailbox_has_room(agent: Any) -> bool:
 
     inbox = agent.deferred_inbox
     return bool(len(inbox) < inbox.capacity)
+
+
+def register_pool_ready_hook() -> None:
+    """Register ``may_take_pool_task`` for protocol 1 pool intake (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_pool_ready_checker
+
+    register_pool_ready_checker(may_take_pool_task)
+
+
+import sys as _sys  # noqa: E402
+
+if "custom_agents.protocol1_work" in _sys.modules:
+    register_pool_ready_hook()

@@ -621,7 +621,9 @@ async def _dispatch_heartbeat_item_to_worker(
             agent_signature=internal_header.agent_signature,
         ),
     )
-    await agent.team_comms.send_message(message=outbound, routing_key=routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=outbound, routing_key=routing_key)
     agent._logger.info(
         "[%s] Heartbeat item %s dispatched to %s with conversation_id=%s.",
         agent.id,
@@ -798,6 +800,8 @@ async def _signed_heartbeat_runs(
             item.heartbeat_item_id,
             run.owner,
             heartbeat_item_id=item.heartbeat_item_id,
+            root_task_id=run.task.task_id,
+            require_wire_token=bool(item.target_agent_type),
         )
         if not await sign_scheduled_run(agent, run.meta, signing):
             return None
@@ -1518,12 +1522,25 @@ async def _enqueue_owner_run(
     if getattr(gateway_context, "scheduled_job_id", None):
         scheduled_job_id = gateway_context.scheduled_job_id
     # Each firing gets its protocol 1 identity from the schedule's standing
-    # permit or from svc.scheduler (run_context.sign). A kind whose runs work
-    # for no person (system schedule table, ``system_work``) is signed as
-    # system work instead.
+    # permit or from svc.scheduler (run_context.sign). TeamLead runs on protocol 1
+    # ask svc.scheduler first for a per-run root_task token bound to task.task_id
+    # so any delegated subtask carries a real root_task authority token (C30).
+    # A kind whose runs work for no person (system schedule table, ``system_work``)
+    # is signed as system work instead.
+    prefer_wire_token = bool(
+        getattr(agent, "is_team_lead", False)
+        and getattr(agent, "_protocol1_work_bridge", None) is not None
+        and claim_token
+        and not from_runtime_mailbox
+    )
     if for_nobody:
         if not await sign_system_run_async(
-            agent, internal_meta, schedule_id=scheduled_job_id, claim_token=claim_token
+            agent,
+            internal_meta,
+            schedule_id=scheduled_job_id,
+            claim_token=claim_token,
+            root_task_id=task.task_id,
+            prefer_wire_token=prefer_wire_token,
         ):
             return False
     elif not await sign_scheduled_run(
@@ -1535,6 +1552,8 @@ async def _enqueue_owner_run(
             scheduled_job_id,
             owner,
             from_runtime_mailbox=from_runtime_mailbox,
+            root_task_id=task.task_id,
+            prefer_wire_token=prefer_wire_token,
         ),
     ):
         return False

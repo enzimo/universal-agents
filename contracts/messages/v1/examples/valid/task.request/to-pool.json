@@ -25,6 +25,10 @@
   "algorithm": "ed25519",
   "body": {
     "task_id": "task_sub_2",
+    "target": {
+      "kind": "pool",
+      "id": "researcher"
+    },
     "work": {
       "origin": "delegation",
       "reply_to": {
@@ -36,6 +40,6 @@
     },
     "instructions": "Find the three largest invoices."
   },
-  "body_digest": "3ieO4db41llCCHkCYwNaQ3wXURS-G-XiJjtBt95yFMY",
-  "signature": "1JQtcMFFW8GWM1Kk45YEZEcNVIqc6ERX5IWxQHe9rEzSqpwIaS-gTFVtbSlRELt20-WK_FNAfdI9dMIHkguEDg"
+  "body_digest": "YA3E3Vb9s4h0t7jLPUjLnTnuETaR2Foa_HccyyqDgSQ",
+  "signature": "dGZ0sYEMW9IFXyuInQHWjYSezOvxOaH50rb7mXe4WW5NO_VL8YYClw_4U093PtatHJt47DfRSeY4VxjNUqraDA"
 }

@@ -902,7 +902,10 @@ class SchedulesSection:
     # 8: GatewayContext drops chat fields (session_key, channel_name, user_id, chat_id,
     #    thread_id); schedules carry only opaque delivery_ref while chat routes live in
     #    gateway_scheduled_targets + sessions.
-    schema_version: ClassVar[int] = 8
+    # 9: ManagerEscalationContext adds optional protocol 1 task.question reply metadata
+    #    (reply_question_id, reply_worker_agent_id, reply_worker_task_id); older exports
+    #    omit them and default to None.
+    schema_version: ClassVar[int] = 9
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -1075,8 +1078,9 @@ def _upgrade_schedules_to_v8(records: SectionRecords) -> SectionRecords:
 # legacy SignedTaskContextV1/SignedSchedulePermitV1 with protocol 1 AuthorityToken while
 # carrying vouching in owner_vouched and stripping carried task_context/schedule_run/delivery_ref,
 # and V8 removed chat fields (session_key, channel_name, user_id, chat_id, thread_id) from
-# GatewayContext.
-for _previous_schedules_version in (3, 4, 5, 6, 7):
+# GatewayContext, and V9 added optional ManagerEscalationContext protocol 1 task.question reply
+# metadata (defaults to None when omitted).
+for _previous_schedules_version in (3, 4, 5, 6, 7, 8):
     SECTION_UPGRADES[
         (SchedulesSection.name, _previous_schedules_version, SchedulesSection.schema_version)
     ] = _upgrade_schedules_to_v8

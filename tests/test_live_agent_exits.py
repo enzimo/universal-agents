@@ -256,7 +256,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             mailbox = await _subscribe_queue(worker_work, name=f"{worker_id}:direct", routing_key=worker_id,
                                              durable_name=mapper.durable_name(f"agent_{worker_id}"))
             delivery = await asyncio.wait_for(mailbox.get(), 10)
-            assert delivery.envelope.msg_content.task_id == "sub_taken"
+            assert delivery.envelope.msg_content.payload.task_id == "sub_taken"
             await delivery.ack()
             await worker_work.close()  # it takes nothing more
             untaken = await delegate("sub_untaken")

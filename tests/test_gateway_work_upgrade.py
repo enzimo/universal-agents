@@ -926,32 +926,18 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         (1_000_007, f"{prefix}.agent.lead_1.work", json.dumps({
             "msg_content": {"message_class": "SignupAutomationResult", "signup_request_id": "sr_1", "status": "signup_failed", "parent_task_id": "t_1"},
         }).encode()),
-    ]
-
-    kept_payloads = [
-        # 10. TaskSteering stays untouched
-        (10, f"{prefix}.agent.lead_1.control", json.dumps({
-            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
-        }).encode()),
-        # 11. Agent-to-agent delegate SecureCredentialCollectionRequest stays untouched (step 7a)
-        (11, f"{prefix}.agent.lead_1.work", json.dumps({
+        # 17-19. Step 7a: agent-to-agent credential/signup escalations and legacy delegate refusal all moved to protocol 1.
+        (1_000_008, f"{prefix}.agent.lead_1.work", json.dumps({
             "msg_header": {"from_agent_id": "worker_1"},
             "msg_meta": {"requester_type": "agent_req"},
             "msg_content": {"message_class": "SecureCredentialCollectionRequest", "credential_request_id": "col_del_1", "parent_task_id": "t_sub_1"},
         }).encode()),
-        # 12. Agent-to-agent delegate SignupAutomationRequest stays untouched (step 7a)
-        (12, f"{prefix}.agent.lead_1.work", json.dumps({
+        (1_000_009, f"{prefix}.agent.lead_1.work", json.dumps({
             "msg_header": {"from_agent_id": "worker_1"},
             "msg_meta": {"requester_type": "agent_req"},
             "msg_content": {"message_class": "SignupAutomationRequest", "signup_request_id": "sr_del_1", "parent_task_id": "t_sub_1"},
         }).encode()),
-        # 13. Delegated worker task on type.<worker>.work stays untouched (step 7a)
-        (13, f"{prefix}.type.researcher.work", json.dumps({
-            "msg_meta": {"requester_type": "agent_req"},
-            "msg_content": {"message_class": "Task", "task_id": "t_sub_1", "parent_task_id": "t_root_1", "task_type": "request"},
-        }).encode()),
-        # 14. Exact legacy agent-to-agent delegate credential refusal stays untouched until step 7a (C12)
-        (14, f"{prefix}.agent.worker_1.work", json.dumps({
+        (1_000_010, f"{prefix}.agent.worker_1.work", json.dumps({
             "msg_header": {"from_agent_id": "lead_1"},
             "msg_meta": {"requester_type": "agent_req"},
             "msg_content": {
@@ -962,6 +948,18 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
                 "continue_task": True,
                 "parent_task_id": "t_sub_1",
             },
+        }).encode()),
+    ]
+
+    kept_payloads = [
+        # 10. TaskSteering stays untouched
+        (10, f"{prefix}.agent.lead_1.control", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "proactive_guidance"},
+        }).encode()),
+        # 13. Delegated worker task on type.<worker>.work stays untouched until step 10 cleanup
+        (13, f"{prefix}.type.researcher.work", json.dumps({
+            "msg_meta": {"requester_type": "agent_req"},
+            "msg_content": {"message_class": "Task", "task_id": "t_sub_1", "parent_task_id": "t_root_1", "task_type": "request"},
         }).encode()),
     ]
 
@@ -1007,28 +1005,33 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         subject_prefix=prefix,
         now=NOW,
     )
-    assert set_aside == 15
+    assert set_aside == 18
     assert deleted_consumers == 3
-    assert len(issues) == 15
+    assert len(issues) == 18
     assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
-    assert set(roomy_js.streams[work_stream]) == {10, 11, 12, 13, 14}
+    assert set(roomy_js.streams[work_stream]) == {10, 13}
     assert [seq for _s, seq in roomy_js.deleted_seqs] == [
         1, 2, 3, 4, 5, 6, 7, 1_000_000,
         1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
+        1_000_008, 1_000_009, 1_000_010,
     ]
     # C68: O(existing_messages) RPCs via next=True despite the 1,000,000-sequence gap!
     assert roomy_js.get_msg_calls == len(moved_payloads) + len(kept_payloads)
 
-    # Check dlq.notice frames: 14 raw copies + 15 notices (oversized #7 has raw.stored=False).
+    # Check dlq.notice frames: 17 raw copies + 18 notices (oversized #7 has raw.stored=False).
     raw_pubs = [p for p in roomy_js.published if ".dlq.raw." in p[0]]
     notice_pubs = [p for p in roomy_js.published if ".dlq.notice." in p[0]]
-    assert len(raw_pubs) == 14
-    assert len(notice_pubs) == 15
+    assert len(raw_pubs) == 17
+    assert len(notice_pubs) == 18
     notices_by_seq = {
         json.loads(payload)["body"]["original"]["stream_sequence"]: json.loads(payload)["body"]
         for _subj, payload, _hdrs in notice_pubs
     }
-    for seq in (1, 2, 3, 4, 5, 6, 1_000_000, 1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007):
+    for seq in (
+        1, 2, 3, 4, 5, 6, 1_000_000,
+        1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
+        1_000_008, 1_000_009, 1_000_010,
+    ):
         assert notices_by_seq[seq]["reason"] == "upgrade_old_format"
         assert notices_by_seq[seq]["raw"]["stored"] is True
     assert notices_by_seq[7]["reason"] == "upgrade_old_format"
@@ -2500,3 +2503,58 @@ def test_stage2_deferred_pruning_acquires_write_lock_sqlite_and_postgres_sql(
         persist_issues=lambda _i: None,
     )
     assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)
+
+
+
+def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    """F17: Bumping CURRENT_UPGRADE_STAGE to 3 ensures Step 6b (stage: 2) instances drain Step 7a
+    legacy credential/signup frames from <prefix>_WORK without re-running stage-1/stage-2 DB steps."""
+
+    assert CURRENT_UPGRADE_STAGE == 3
+    config = _make_config(tmp_path / "stage2_to_3")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 2, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert gateway_work_upgrade_done(config) is False
+
+    drain_calls = 0
+
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal drain_calls
+        drain_calls += 1
+        return (
+            2,
+            0,
+            [
+                GatewayWorkUpgradeIssue(
+                    category="queued_message_set_aside",
+                    table=f"{TEAM.upper()}_WORK",
+                    record_id="seq:77",
+                    reason="upgrade_old_format",
+                    detail="class=SecureCredentialCollectionRequest, copy_id=abcdef0123456789",
+                )
+            ],
+        )
+
+    res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
+    assert res.already_done is False
+    assert drain_calls == 1
+    assert res.counts.queued_messages_set_aside == 2
+    assert res.counts.deferred_messages_removed == 0
+    assert res.counts.chat_contexts_converted == 0
+    assert res.counts.expected_hosts_backfilled == 0
+    assert gateway_work_upgrade_done(config) is True
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["stage"] == 3
+
+    # Second run is a clean idempotent no-op at stage 3.
+    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("stage-3 marker must short-circuit before touching NATS")
+
+    res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
+    assert res2.already_done is True

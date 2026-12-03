@@ -160,6 +160,8 @@ def _verified_team_frame(
     sender_agent: str,
     authority: Mapping[str, Any],
     team: str,
+    sender_roles: Optional[frozenset[str]] = None,
+    session_agent_role: Optional[str] = None,
 ) -> Any:
     """Validate ``body`` and ``authority`` with the real contract models and trust store."""
 
@@ -175,10 +177,16 @@ def _verified_team_frame(
     )
     request_id = str(body.get("request_id") or uuid4().hex)
     digest = b64url(hashlib.sha256(canonical_bytes(dict(body))).digest())
+    resolved_roles = sender_roles if sender_roles is not None else frozenset({"lead_host", "worker_host"})
+    resolved_session_role = (
+        session_agent_role
+        if session_agent_role is not None
+        else ("lead" if "lead" in sender_agent or "manager" in sender_agent else "worker")
+    )
     sender_cert = SimpleNamespace(
         installation=verified_authority.certificate.installation,
         runtime="lead",
-        roles=frozenset({"lead_host", "worker_host"}),
+        roles=resolved_roles,
     )
     return SimpleNamespace(
         frame=SimpleNamespace(
@@ -187,12 +195,75 @@ def _verified_team_frame(
         ),
         authority=verified_authority,
         certificate=sender_cert,
+        session=SimpleNamespace(agent_role=resolved_session_role, agent_type="TeamArchitect"),
         raw={
             "kind": kind,
             "body": dict(body),
             "idempotency_key": f"{kind}:{request_id}",
             "body_digest": digest,
         },
+    )
+
+
+def seed_test_task_custody(
+    custody_repo: Any,
+    *,
+    team_id: str,
+    task_id: str,
+    holder_agent_id: str,
+    root_task_id: Optional[str] = None,
+    parent_task_id: Optional[str] = None,
+    schedule_id: Optional[str] = None,
+    person_ref: Optional[str] = None,
+    authority_token: Optional[dict[str, Any]] = None,
+) -> None:
+    """Seed one claimed custody row in ``team_services_task_custody`` for F18 holder-checked tests."""
+
+    from storage.team_custody_repository import NewTaskCustodyRequest
+
+    now = datetime.now(timezone.utc)
+    resolved_root = root_task_id or task_id
+    effective_task_id = task_id
+    existing = custody_repo.get(team_id, effective_task_id)
+    if existing is not None and (
+        existing.holder_agent_id != holder_agent_id
+        or existing.root_task_id != resolved_root
+        or (person_ref is not None and existing.person_ref != person_ref)
+    ):
+        effective_task_id = f"seed:{effective_task_id}:{holder_agent_id}"
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=team_id,
+            task_id=effective_task_id,
+            root_task_id=resolved_root,
+            parent_task_id=parent_task_id,
+            request_id=f"req_{effective_task_id}",
+            task_number=1,
+            origin="schedule_run" if schedule_id else ("delegation" if parent_task_id else "person_request"),
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id=holder_agent_id,
+            dispatch_message_id=f"msg_{effective_task_id}",
+            authority_token=authority_token,
+            person_ref=person_ref,
+            schedule_id=schedule_id,
+            objective_id=None,
+            copy_expires_at=None,
+            now=now,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=team_id,
+        task_id=effective_task_id,
+        claimant_agent_id=holder_agent_id,
+        claimant_runtime_id="lead",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host", "worker_host"}),
+        claimant_agent_types=frozenset({"TeamArchitect"}),
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
     )
 
 
@@ -299,6 +370,81 @@ class FakeSchedulerHost:
         if authority is None:
             raise RuntimeError("schedules.install requires an authority token")
         ops, team_id = self._resolve_schedule_ops(authority)
+        # Seed in-process test custody strictly for the active test agent's own currently held task.
+        from custom_tools.runtime_context import current_task_work, get_agent_ref
+
+        active_agent = get_agent_ref()
+        active_agent_id = getattr(active_agent, "agent_id", None) or getattr(active_agent, "id", None)
+        bound_id = str(authority.get("bound_to", {}).get("id") or "")
+        sched_id = authority.get("schedule_id")
+        if (
+            active_agent is not None
+            and active_agent_id == sender_agent
+            and ops._custody_repository is not None
+        ):
+            tm = getattr(active_agent, "task_manager", None)
+            active_work = current_task_work()
+            task_info = getattr(tm, "_task_info", None)
+            if task_info is None and tm is not None:
+                get_info = getattr(tm, "get_task_info", None)
+                if callable(get_info):
+                    for candidate_id in (
+                        bound_id,
+                        getattr(tm, "current_task_id", None),
+                        getattr(active_work, "task_id", None),
+                    ):
+                        if candidate_id:
+                            task_info = get_info(str(candidate_id))
+                            if task_info is not None:
+                                break
+                if task_info is None:
+                    tasks_map = getattr(getattr(tm, "task_state", None), "tasks", None)
+                    if isinstance(tasks_map, dict):
+                        for candidate in tasks_map.values():
+                            c_tid = getattr(getattr(candidate, "task", None), "task_id", None)
+                            c_root = getattr(candidate, "protocol1_root_task_id", None)
+                            c_gw = getattr(getattr(candidate, "meta", None), "gateway_context", None)
+                            c_sched = getattr(c_gw, "scheduled_job_id", None)
+                            if (
+                                (bound_id and (c_tid == bound_id or c_root == bound_id))
+                                or (sched_id and c_sched == sched_id)
+                            ):
+                                task_info = candidate
+                                break
+                        if task_info is None and tasks_map:
+                            task_info = next(iter(tasks_map.values()))
+            if task_info is not None or active_work is not None:
+                active_task_id = (
+                    getattr(getattr(task_info, "task", None), "task_id", None)
+                    if task_info is not None
+                    else getattr(active_work, "task_id", None)
+                )
+                seed_root_id = bound_id or str(active_task_id or "")
+                seed_task_id = bound_id if (sched_id and bound_id) else str(active_task_id or bound_id or "")
+                raw_person = authority.get("person")
+                seed_person_ref = str(raw_person) if isinstance(raw_person, str) and raw_person else None
+                seed_sched_id = str(sched_id) if isinstance(sched_id, str) and sched_id else None
+                needs_seed = bool(seed_root_id) and not ops._custody_repository.holds_root_task(
+                    team_id,
+                    sender_agent,
+                    seed_root_id,
+                    person_ref=seed_person_ref,
+                    schedule_id=seed_sched_id,
+                )
+                if not needs_seed and seed_sched_id:
+                    needs_seed = not ops._custody_repository.holds_schedule_task(
+                        team_id, sender_agent, seed_sched_id, person_ref=seed_person_ref
+                    )
+                if needs_seed and seed_task_id:
+                    seed_test_task_custody(
+                        ops._custody_repository,
+                        team_id=team_id,
+                        task_id=seed_task_id,
+                        root_task_id=seed_root_id or seed_task_id,
+                        holder_agent_id=sender_agent,
+                        schedule_id=seed_sched_id,
+                        person_ref=seed_person_ref,
+                    )
         verified = _verified_team_frame(
             kind, payload, sender_agent=sender_agent, authority=authority, team=team_id
         )
