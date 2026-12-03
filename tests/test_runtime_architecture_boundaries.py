@@ -1190,3 +1190,38 @@ def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None
         )
         == []
     )
+
+
+_REUSABLE_GRANT_IDS_ALLOWED = frozenset(
+    {
+        "access_control/decisions.py",
+        "custom_agents/folder_access.py",
+    }
+)
+
+
+def test_reusable_grant_ids_is_confined_to_decisions_and_folder_access() -> None:
+    """C17: only trusted per-call folder reuse passes reusable_grant_ids into AccessService."""
+
+    offenders: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        if relative in _REUSABLE_GRANT_IDS_ALLOWED:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} kw reusable_grant_ids")
+            elif isinstance(node, ast.arg) and node.arg == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} arg reusable_grant_ids")
+            elif isinstance(node, ast.Name) and node.id == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} name reusable_grant_ids")
+            elif isinstance(node, ast.Attribute) and node.attr == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} attr .reusable_grant_ids")
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value == "reusable_grant_ids"
+            ):
+                offenders.append(f"{relative}:{node.lineno} string 'reusable_grant_ids'")
+    assert offenders == []

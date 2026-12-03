@@ -162,6 +162,7 @@ def _cache_key(
     principal: AgentPrincipal,
     person: PersonPrincipal | None,
     task_id: str | None,
+    cache_scope: str,
     folder_key: str,
     level: AccessLevel,
 ) -> tuple[Any, ...]:
@@ -174,6 +175,7 @@ def _cache_key(
         task_id,
         person.person_id if person else None,
         tuple(sorted(person.roles)) if person else (),
+        cache_scope,
         folder_key,
         level,
     )
@@ -193,16 +195,21 @@ def _prepare_checks(
     for check in checks:
         chain = folder_chain(check.target_id)
         folder_key = chain[1] if check.is_file and len(chain) > 1 else chain[0]
-        # Key by exact file path whenever any active file-level grant, share,
-        # or block exists in this folder, so a single-file share never opens
-        # sibling files and a sibling allow never bypasses a single-file block.
-        cache_target = chain[0] if check.is_file and folder_key in file_scoped_folders else folder_key
+        # Key by exact file path (with cache_scope="file") whenever any active
+        # file-level grant, share, or block exists in this folder, so a
+        # single-file share never opens sibling files, a folder check or
+        # child-file write at the same path cannot reuse an exact-file entry,
+        # and a sibling allow or folder listing never bypasses a file block.
+        exact_file = check.is_file and folder_key in file_scoped_folders
+        cache_scope = "file" if exact_file else "folder"
+        cache_target = chain[0] if exact_file else folder_key
         key = _cache_key(
             team_id=team_id,
             version=version,
             principal=principal,
             person=person,
             task_id=task_id,
+            cache_scope=cache_scope,
             folder_key=cache_target,
             level=check.level,
         )

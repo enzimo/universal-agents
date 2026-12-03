@@ -8,11 +8,15 @@ Covers:
   move within one folder uses a one-time grant once, a move across two folders
   uses both needed grants in one all-or-nothing write, and a refused
   destination leaves the source grant untouched;
-- C09: tool-call-scoped one-time folder memory in ``custom_agents.folder_access``
-  (wired via ``AccessDecisionHook`` ``BeforeToolCallEvent``/``AfterToolCallEvent``)
-  allows one tool call to check the same folder or an unblocked path inside it
-  at the same or a lower level without consuming again, drops memory on exit or
-  error, and isolates calls, tasks, agents and people.
+- C09 / C12 / C15: tool-call-scoped one-time grant memory in
+  ``custom_agents.folder_access`` (wired via ``AccessDecisionHook``
+  ``BeforeToolCallEvent``/``AfterToolCallEvent``) remembers only the one-time
+  grant ids spent by the active tool call and passes them as
+  ``reusable_grant_ids`` to ``AccessService.decide_folders`` so repeat checks
+  inside the same tool call still go through real Cedar (evaluating blocks,
+  revocations, levels, and file-vs-folder scope fresh) without spending the
+  same grant twice, drops memory on exit or error, and isolates calls, tasks,
+  agents and people.
 """
 
 from __future__ import annotations
@@ -1049,3 +1053,118 @@ def test_tool_call_one_time_memory_preserves_second_unused_grant_on_repeat_check
     with tool_call_scope("task-c12-two-grants", "call-2"):
         assert file_access.read_text(env.reports / "sub" / "b.txt", agent=agent_member)[1] == "beta"
         assert env.repo.get(g_broad.grant_id).uses_remaining == 0
+
+
+def test_folder_allow_cache_single_file_write_share_cannot_answer_folder_or_child_write(env) -> None:
+    """C16: an exact-file allow cache entry never answers a folder check or child-file write at that path."""
+
+    owner_folder = person_folder_id(OWNER.person_id)
+    owner_dir = env.layout.workspaces_dir / owner_folder
+    owner_dir.mkdir(parents=True, exist_ok=True)
+    shared_file = owner_dir / "x.txt"
+    shared_file.write_text("initial", encoding="utf-8")
+
+    env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=MEMBER_SUBJECT,
+            target=TargetRefV1(kind=TargetKind.FILE, id=f"{owner_folder}/x.txt"),
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="share one writable file",
+        ),
+    )
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c16-file-vs-folder")
+
+    # Writing and removing the shared file itself is allowed and caches the exact file entry.
+    file_access.write_text(shared_file, "updated", agent=agent_member)
+    assert shared_file.read_text(encoding="utf-8") == "updated"
+    file_access.remove_tree(shared_file, agent=agent_member)
+    assert not shared_file.exists()
+
+    # Neither making a folder at the same path nor writing a file beneath it may reuse the file cache entry.
+    with pytest.raises(PathPolicyError) as mkdir_exc:
+        file_access.make_directories(shared_file, agent=agent_member)
+    assert mkdir_exc.value.reason_code == file_access.ACCESS_DENIED
+
+    with pytest.raises(PathPolicyError) as child_exc:
+        file_access.write_text(shared_file / "new.txt", "nested", agent=agent_member)
+    assert child_exc.value.reason_code == file_access.ACCESS_DENIED
+    assert not shared_file.exists()
+
+
+def test_tool_call_one_time_write_grant_allows_read_then_write_once_and_refuses_second_call(env) -> None:
+    """C17: under a one-time WRITE grant, a tool call that reads then writes succeeds once; call 2 is refused."""
+
+    agent_member = env.make_agent(person=MEMBER, task_id="task-c17-read-then-write")
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.WRITE))
+    g_write = env.service.grant_by_person(
+        OWNER,
+        _folder_grant(
+            MEMBER_SUBJECT,
+            "data/reports",
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent_member.work_id,
+            uses_remaining=1,
+        ),
+    )
+    target = env.reports / "doc.txt"
+    target.write_text("before", encoding="utf-8")
+
+    with tool_call_scope("task-c17-read-then-write", "call-rw-1"):
+        assert file_access.read_text(target, agent=agent_member)[1] == "before"
+        assert env.repo.get(g_write.grant_id).uses_remaining == 0
+        file_access.write_text(target, "after", agent=agent_member)
+        assert target.read_text(encoding="utf-8") == "after"
+
+    with tool_call_scope("task-c17-read-then-write", "call-rw-2"):
+        with pytest.raises(PathPolicyError) as exc_info:
+            file_access.write_text(target, "second-call", agent=agent_member)
+        assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+        assert target.read_text(encoding="utf-8") == "after"
+
+
+@pytest.mark.parametrize("block_subject", [WORKER_SUBJECT, MEMBER_SUBJECT], ids=["agent-block", "person-block"])
+def test_folder_allow_cache_listing_and_sibling_read_never_bypass_single_file_block(
+    env, block_subject: SubjectRefV1
+) -> None:
+    """C17: a cached folder listing or sibling read never bypasses a single-file block on either side."""
+
+    env.service.grant_by_person(OWNER, _folder_grant(WORKER_SUBJECT, "data/reports", AccessLevel.READ))
+    env.service.grant_by_person(OWNER, _folder_grant(MEMBER_SUBJECT, "data/reports", AccessLevel.READ))
+    env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            kind=GrantKind.BLOCK,
+            subject=block_subject,
+            target=TargetRefV1(kind=TargetKind.FILE, id="data/reports/b.txt"),
+            level=AccessLevel.FULL,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+            reason="block one file",
+        ),
+    )
+    allowed_file = env.reports / "a.txt"
+    blocked_file = env.reports / "b.txt"
+    allowed_file.write_text("allowed", encoding="utf-8")
+    blocked_file.write_text("blocked", encoding="utf-8")
+
+    agent_member = env.make_agent(person=MEMBER, task_id=f"task-c17-{block_subject.kind.value}")
+
+    # Listing the folder caches the folder-level check ("folder", "data/reports", READ).
+    _loc, entries = file_access.list_directory(env.reports, agent=agent_member)
+    assert {name for name, _stat in entries} >= {"a.txt", "b.txt"}
+    # Reading the unblocked sibling caches ("file", "data/reports/a.txt", READ).
+    assert file_access.read_text(allowed_file, agent=agent_member)[1] == "allowed"
+
+    # Neither cached entry may answer for the blocked file.
+    with pytest.raises(PathPolicyError) as exc_info:
+        file_access.read_text(blocked_file, agent=agent_member)
+    assert exc_info.value.reason_code == file_access.ACCESS_DENIED
+    assert "blocked" in str(exc_info.value)
