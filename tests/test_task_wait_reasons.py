@@ -589,3 +589,88 @@ def test_a3_access_request_blocker_requires_waiting_row_in_access_store() -> Non
         )
         is None
     )
+
+
+def test_f7_waiting_access_fallback_does_not_mask_unreadable_setup_or_timed_wait() -> None:
+    """F7: a task with a setup_run or timed_wait blocker is never excused via waiting_access_task_ids."""
+
+    from storage.tool_setup_run_repository import UnreadableToolSetupRunError
+
+    # 1. Unreadable setup run with an open access request for the same task -> None, NOT ACCESS_REQUEST.
+    saved_setup = work(record(), human_interaction_blockers=setup_record("run-old"))
+
+    def _unreadable(_task_id: str):
+        raise UnreadableToolSetupRunError("extra interrupt_id", run_id="run-old", task_id="t")
+
+    outside_setup = OutsideRecords(
+        waiting_access_task_ids=frozenset({"t"}),
+        waiting_access_request_ids=frozenset({"req-from-old-setup"}),
+        schedule_rows=lambda: [],
+        setup_runs_for_task=_unreadable,
+        plan=lambda _pid, _scope: None,
+    )
+    assert wait_reason(saved_setup, saved_setup.tasks["t"], outside_setup, plan_scope=SCOPE) is None
+
+    # 2. Missing-wait_id timed wait with a waiting access request for the same task -> None, NOT ACCESS_REQUEST.
+    saved_timer = work(
+        record(),
+        human_interaction_blockers={
+            "t": {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"}
+        },
+    )
+    assert (
+        wait_reason(
+            saved_timer,
+            saved_timer.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-1"}),
+            plan_scope=SCOPE,
+        )
+        is None
+    )
+
+
+def test_f9_setup_run_with_missing_or_decided_access_request_is_not_excused() -> None:
+    """F9: _setup_run_waits does not excuse a setup run whose waiting access piece has no WAITING request row."""
+
+    access_run = ToolSetupRunV1(
+        run_id="run-acc",
+        team_id="team",
+        person_id="jordan",
+        task_id="t",
+        agent_id="lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        status=RUN_WAITING,
+        pieces=(
+            RunPieceV1(
+                piece_id="access:cli:github",
+                tool_id="cli:github",
+                kind="access",
+                status="waiting",
+                request_id="req-gh",
+            ),
+        ),
+    )
+    saved = work(record(), human_interaction_blockers=setup_record("run-acc"))
+    readers = Readers(runs={"t": [access_run]})
+
+    # While req-gh is WAITING in the access store, SETUP_RUN excuses the task.
+    assert (
+        wait_reason(
+            saved,
+            saved.tasks["t"],
+            readers.records(waiting_access={"t"}, waiting_access_request_ids={"req-gh"}),
+            plan_scope=SCOPE,
+        )
+        is WaitReason.SETUP_RUN
+    )
+    # Once req-gh is deleted or decided (absent from waiting_access_request_ids), the task is no longer excused.
+    assert (
+        wait_reason(
+            saved,
+            saved.tasks["t"],
+            readers.records(waiting_access=(), waiting_access_request_ids=()),
+            plan_scope=SCOPE,
+        )
+        is None
+    )

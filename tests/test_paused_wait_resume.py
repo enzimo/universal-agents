@@ -687,3 +687,143 @@ async def test_a3_db_error_reading_request_is_not_treated_as_missing_row(
         await access_request_runtime.resume_if_all_decided(agent, task_id=TASK, request_ids=["req-err"])
     assert mgr.get_task_info(TASK).state == ProgressState.WAITING
     assert get_human_interaction_blocker(mgr, TASK) is not None
+
+
+@pytest.mark.asyncio
+async def test_f8_mid_transition_fail_task_error_and_restart_complete_terminalization_and_notify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F8: mid-transition fail_task error or restart after FAILED persisted still archives, cleans up, and tells the person."""
+
+    from datetime import datetime, timezone
+    from custom_agents import access_runtime, paused_wait_resume, timed_wait_runtime
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    # Probe 6a: fail_task raises on tracking _persist_runtime_state after _save_task_state_change saved FAILED.
+    mgr_a = TaskManager(db_path=str(tmp_path / "f8a.db"))
+    mgr_a.set_owner_identity("agent-1", "Worker", "team", "Worker")
+    task_a = "task-f8a-timer"
+    mgr_a.add_task(
+        Task(task_id=task_a, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    mgr_a.get_next_task_to_process()
+    mgr_a.update_main_task_state(task_a, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(mgr_a, task_a, {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"})
+
+    sent_a: list[str] = []
+
+    async def _send_err_a(_task, _hdr, _meta, msg):
+        sent_a.append(msg)
+
+    agent_a = SimpleNamespace(
+        id="agent-1",
+        team_id="team",
+        named_agent_type="Worker",
+        task_manager=mgr_a,
+        _send_task_error_response=_send_err_a,
+    )
+    orig_persist = mgr_a._persist_runtime_state
+    calls_a = {"n": 0}
+
+    def _fail_tracking_once():
+        calls_a["n"] += 1
+        if calls_a["n"] == 1:
+            raise RuntimeError("transient sqlite busy during tracking persist")
+        return orig_persist()
+
+    mgr_a._persist_runtime_state = _fail_tracking_once
+    ok_a = await paused_wait_resume.fail_unreadable_wait_task(
+        agent_a,
+        task_id=task_a,
+        message=timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE,
+        log_event="timed_wait_unreadable_failed",
+    )
+    mgr_a._persist_runtime_state = orig_persist
+    assert ok_a is True
+    assert sent_a == [timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE]
+    assert mgr_a.get_task_info(task_a) is None
+    assert task_a not in mgr_a.task_state.waiting_top_level_task_ids
+    assert mgr_a.get_task_from_db(task_a)["status"] == ProgressState.FAILED
+    assert get_human_interaction_blocker(mgr_a, task_a) is None
+
+    # Probe 6b: process crashes right after _save_task_state_change persisted FAILED; restarted process finishes cleanup.
+    db_b = str(tmp_path / "f8b.db")
+    mgr1 = TaskManager(db_path=db_b)
+    mgr1.set_owner_identity("agent-1", "Worker", "team", "Worker")
+    task_b = "task-f8b-restart"
+    mgr1.add_task(
+        Task(task_id=task_b, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    mgr1.get_next_task_to_process()
+    mgr1.update_main_task_state(task_b, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(mgr1, task_b, {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"})
+    store_b = AccessRepository(mgr1.storage_settings)
+    store_b.create_request(
+        AccessRequestV1(
+            request_id="req-f8b-old",
+            team_id="team",
+            kind=AccessRequestKind.ACCESS,
+            requester_agent_id="agent-1",
+            requester_agent_type="Worker",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/Worker"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+            level=AccessLevel.READ,
+            reason="Need GitHub",
+            task_id=task_b,
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=datetime.now(timezone.utc),
+        )
+    )
+    # Persist FAILED without archiving or clearing blocker (simulated crash right after _save_task_state_change).
+    mgr1._save_task_state_change(mgr1.get_task_info(task_b), ProgressState.FAILED, datetime.now(timezone.utc).isoformat())
+
+    mgr2 = TaskManager(db_path=db_b)
+    mgr2.set_owner_identity("agent-2", "Worker", "team", "Worker")
+    assert mgr2.restore_runtime_state_for_owner_ids(["agent-1"]) is not None
+    sent_b: list[str] = []
+
+    async def _send_err_b(_task, _hdr, _meta, msg):
+        sent_b.append(msg)
+
+    agent2 = SimpleNamespace(
+        id="agent-2",
+        team_id="team",
+        named_agent_type="Worker",
+        task_manager=mgr2,
+        _send_task_error_response=_send_err_b,
+    )
+    withdrawn_ids: list[str] = []
+
+    def _fake_requests(_agent):
+        return SimpleNamespace(
+            service=SimpleNamespace(store=store_b, end_task_grants=lambda _ids: None),
+            withdraw=lambda rid, why="": withdrawn_ids.append(rid),
+        )
+
+    monkeypatch.setattr(access_runtime, "runtime_requests", _fake_requests)
+    await timed_wait_runtime.resume_due_timed_waits(agent2, at_start=True)
+    assert sent_b == [timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE]
+    assert mgr2.get_task_info(task_b) is None
+    assert get_human_interaction_blocker(mgr2, task_b) is None
+    assert mgr2.get_task_from_db(task_b)["status"] == ProgressState.FAILED
+    assert withdrawn_ids == ["req-f8b-old"]
+    # Subsequent pass does not send a duplicate message.
+    await timed_wait_runtime.resume_due_timed_waits(agent2, at_start=False)
+    assert len(sent_b) == 1

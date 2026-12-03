@@ -1566,3 +1566,131 @@ async def test_a1_request_access_crash_window_reuses_waiting_request_and_never_r
         )
     assert after_deny["status"] == "waiting"
     assert after_deny["request_id"] != req_id
+
+
+def test_f2_crash_with_changed_level_withdraws_earlier_agent_id_card_on_task_end(
+    storage, tmp_path
+) -> None:
+    """F2: ending a task withdraws WAITING cards created by an earlier process id of the same agent type."""
+
+    worker = make_agent(storage, tmp_path, task_id="task-f2-orphan")
+    set_agent_ref(worker)
+    access_runtime.AccessDecisionHook(worker)
+
+    with task_work(worker.test_task_id, can_pause=True):
+        first = json.loads(
+            tools.request_access(tool_context=Context("tu-f2-1"), tool_id="fn:schedules", level="read", reason="r1")
+        )
+    assert first["status"] == "waiting"
+
+    # Simulate crash before blocker save and restart with a new agent id asking for a different level.
+    worker.id = "agent-restarted-f2"
+    with task_work(worker.test_task_id, can_pause=True):
+        second = json.loads(
+            tools.request_access(tool_context=Context("tu-f2-2"), tool_id="fn:schedules", level="write", reason="r2")
+        )
+    assert second["status"] == "waiting"
+    assert second["request_id"] != first["request_id"]
+
+    worker.task_manager.update_main_task_state(
+        worker.test_task_id, ProgressState.CANCELLED, "2026-09-25T00:00:00+00:00"
+    )
+    store = AccessRepository(storage)
+    assert store.get_request(first["request_id"]).status is AccessRequestStatus.WITHDRAWN
+    assert store.get_request(second["request_id"]).status is AccessRequestStatus.WITHDRAWN
+
+
+def test_f5_f6_request_access_reuse_respects_until_hours_lifetime_and_hand_on(
+    storage, tmp_path
+) -> None:
+    """F5 + F6: request_access reuse distinguishes lifetime kind, UNTIL hours, and lead hand_on."""
+
+    # Lifetime kind: until_revoked vs task -> new card.
+    worker = make_agent(storage, tmp_path / "life", task_id="task-f6-life")
+    set_agent_ref(worker)
+    with task_work(worker.test_task_id, can_pause=True):
+        r_revoked = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-l1"), tool_id="cli:github", level="read", reason="r1")
+        )
+    with task_work(worker.test_task_id, can_pause=True):
+        r_task = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-l2"), tool_id="cli:github", level="read", reason="r2", lifetime="task"
+            )
+        )
+    assert r_revoked["status"] == r_task["status"] == "waiting"
+    assert r_task["request_id"] != r_revoked["request_id"]
+
+    # UNTIL hours: same hours reuses; different hours (2 vs 48) makes a new card.
+    worker_h = make_agent(storage, tmp_path / "hours", task_id="task-f5-hours")
+    set_agent_ref(worker_h)
+    with task_work(worker_h.test_task_id, can_pause=True):
+        h2_first = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-h1"), tool_id="cli:github", level="read", reason="r1", lifetime="until", hours=2
+            )
+        )
+    worker_h.id = "agent-restarted-hours"
+    with task_work(worker_h.test_task_id, can_pause=True):
+        h2_retry = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-h2"), tool_id="cli:github", level="read", reason="r2", lifetime="until", hours=2
+            )
+        )
+    assert h2_retry["request_id"] == h2_first["request_id"]
+    with task_work(worker_h.test_task_id, can_pause=True):
+        h48 = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-h3"), tool_id="cli:github", level="read", reason="r3", lifetime="until", hours=48
+            )
+        )
+    assert h48["status"] == "waiting"
+    assert h48["request_id"] != h2_first["request_id"]
+
+    # Lead hand_on: False vs True -> new card.
+    lead = make_agent(storage, tmp_path / "handon", agent_type="TeamArchitect", lead=True, task_id="task-f6-handon")
+    lead.access_role = "lead"
+    set_agent_ref(lead)
+    with task_work(lead.test_task_id, can_pause=True):
+        no_hand = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-ho1"), tool_id="cli:github", level="read", reason="r1")
+        )
+    with task_work(lead.test_task_id, can_pause=True):
+        with_hand = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-ho2"), tool_id="cli:github", level="read", reason="r2", hand_on=True
+            )
+        )
+    assert no_hand["status"] == with_hand["status"] == "waiting"
+    assert with_hand["request_id"] != no_hand["request_id"]
+
+
+def test_f10_approval_between_holds_check_and_lookup_never_opens_duplicate_card(
+    storage, tmp_path, monkeypatch
+) -> None:
+    """F10: approval landing between agent_holds check and waiting_for_task returns already_held without a 2nd card."""
+
+    lead = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True, task_id="task-f10-race")
+    set_agent_ref(lead)
+    with task_work(lead.test_task_id, can_pause=True):
+        first = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-f10-1"), tool_id="cli:github", level="read", reason="r")
+        )
+    assert first["status"] == "waiting"
+    store = access_runtime.runtime_access(lead).service.store
+    orig_waiting = store.waiting_for_task
+
+    def _approve_before_lookup(*args, **kwargs):
+        access_runtime.runtime_requests(lead).decide(
+            first["request_id"], reviewer=OWNER, choice=AccessReviewChoice.APPROVE, note="ok"
+        )
+        return orig_waiting(*args, **kwargs)
+
+    monkeypatch.setattr(store, "waiting_for_task", _approve_before_lookup)
+    with task_work(lead.test_task_id, can_pause=True):
+        second = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-f10-2"), tool_id="cli:github", level="read", reason="r")
+        )
+    assert second["status"] == "already_held"
+    rows = store.list_requests(TEAM)
+    assert [(r.request_id, r.status) for r in rows] == [(first["request_id"], AccessRequestStatus.GRANTED)]

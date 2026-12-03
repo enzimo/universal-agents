@@ -540,7 +540,7 @@ async def finish_timed_wait(
 
 
 def _timed_wait_tasks(agent: Any) -> list[tuple[str, dict[str, Any]]]:
-    """This agent's non-terminal tasks with a timed-wait blocker (an operations-lane read)."""
+    """This agent's non-terminal tasks (or unarchived FAILED tasks missing wait_id) with a timed-wait blocker."""
 
     manager = agent.task_manager
     waits: list[tuple[str, dict[str, Any]]] = []
@@ -548,7 +548,11 @@ def _timed_wait_tasks(agent: Any) -> list[tuple[str, dict[str, Any]]]:
         if not is_timed_wait_blocker(blocker):
             continue
         info = manager.get_task_info(task_id)
-        if info is not None and not manager.is_terminal_state(info.state):
+        if info is None:
+            continue
+        if not manager.is_terminal_state(info.state) or (
+            info.state == ProgressState.FAILED and _missing_wait_id(blocker)
+        ):
             waits.append((task_id, dict(blocker)))
     return waits
 
@@ -605,13 +609,16 @@ async def _resume_one_due_task(agent: Any, task_id: str, moment: datetime, *, wa
     run_ops = manager.operations_runtime.run
     async with _lock(agent, task_id):
         task_info = await run_ops(manager.get_task_info, task_id)
-        if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
+        if task_info is None:
             return False
         blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
         if blocker is None or not is_timed_wait_blocker(blocker):
             return False
         wait_id = str(blocker.get("wait_id") or "").strip()
         resume_at_raw = str(blocker.get("resume_at") or "")
+        is_terminal = await run_ops(manager.is_terminal_state, task_info.state)
+        if is_terminal and not (task_info.state == ProgressState.FAILED and not wait_id):
+            return False
         if not wait_id:
             await fail_unreadable_wait_task(
                 agent,

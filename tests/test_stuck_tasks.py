@@ -1108,6 +1108,21 @@ async def test_a2_unreadable_old_setup_run_and_missing_wait_id_timed_wait_report
             ("run-old-finished", "team", "task-mixed", "finished", 1, iso(now), json.dumps(mixed_legacy)),
         )
         conn.commit()
+    AccessRepository(lead.task_manager.storage_settings).create_request(
+        AccessRequestV1(
+            request_id="req-valid-waiting",
+            team_id="team",
+            requester_agent_id="lead",
+            requester_agent_type="TeamArchitect",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+            level=AccessLevel.WRITE,
+            reason="Set up GitHub",
+            task_id="task-mixed",
+            created_at_utc=now,
+        )
+    )
     setup_repo.create(
         ToolSetupRunV1(
             run_id="run-valid-waiting",
@@ -1119,7 +1134,15 @@ async def test_a2_unreadable_old_setup_run_and_missing_wait_id_timed_wait_report
             tool_ids=("cli:github",),
             level="write",
             status=RUN_WAITING,
-            pieces=(RunPieceV1(piece_id="access:cli:github", tool_id="cli:github", kind="access", status="waiting"),),
+            pieces=(
+                RunPieceV1(
+                    piece_id="access:cli:github",
+                    tool_id="cli:github",
+                    kind="access",
+                    status="waiting",
+                    request_id="req-valid-waiting",
+                ),
+            ),
         )
     )
 

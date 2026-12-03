@@ -1595,3 +1595,78 @@ async def test_c13_proposal_dedupe_keeps_route_names_separate(world) -> None:
     assert second["status"] == "waiting", second
     assert second["request_id"] != first["request_id"]
     assert len(service.store.list_requests(TEAM)) == 2
+
+
+def test_f6_tool_removal_proposal_reuse_follows_reviewed_impact_set(world) -> None:
+    """F6: a retried tool-removal proposal reuses the card only while its reviewed impact set is unchanged."""
+
+    from datetime import timezone
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    lead, requests, _gate, _instance, service = world
+    set_agent_ref(lead)
+    installed = propose(Context("tu-f6-install"))
+    requests().decide(installed["request_id"], OWNER, AccessReviewChoice.APPROVE)
+
+    def _remove(context: Context) -> dict:
+        return _run_proposal(
+            propose_access_change(
+                title="Remove Portainer",
+                reason="No longer needed",
+                tool_context=context,
+                tool_removals=[{"tool_id": "http:portainer"}],
+            )
+        )
+
+    first = _remove(Context("tu-f6-rm-1"))
+    assert first["status"] == "waiting", first
+    same = _remove(Context("tu-f6-rm-2"))
+    assert same["request_id"] == first["request_id"]
+
+    # A new grant on the tool appears after the first card: retry must not reuse the stale impact card.
+    service.store.create(
+        GrantV1(
+            grant_id="g_f6_new_grant",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="BackgroundOperationsAgent"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="http:portainer"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=service.clock().astimezone(timezone.utc),
+        )
+    )
+    after_grant = _remove(Context("tu-f6-rm-3"))
+    assert after_grant["status"] == "waiting", after_grant
+    assert after_grant["request_id"] != first["request_id"]
+
+
+def test_f3_reused_proposal_notifies_workflow_watcher(world, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F3: reusing a WAITING proposal calls notify_stored so a prior crash before link still links to the workflow."""
+
+    from access_control.requests import AccessRequests
+
+    lead, _requests, _gate, _instance, _service = world
+    set_agent_ref(lead)
+    first = propose(Context("tu-f3-p1"))
+    assert first["status"] == "waiting", first
+
+    seen: list[str] = []
+    orig_notify = AccessRequests.notify_stored
+
+    def _track(self, req):
+        seen.append(req.request_id)
+        return orig_notify(self, req)
+
+    monkeypatch.setattr(AccessRequests, "notify_stored", _track)
+    second = propose(Context("tu-f3-p2"))
+    assert second["request_id"] == first["request_id"]
+    assert seen == [first["request_id"]]

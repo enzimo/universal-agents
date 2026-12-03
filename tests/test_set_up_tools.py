@@ -1602,3 +1602,302 @@ async def test_c12_superseded_step_close_retries_conflict_and_defers_orphan_stop
     assert wf_final is not None
     assert wf_final.step("access_google").state is WorkflowStepState.OMITTED
     assert wf_final.step("access_google").superseded is True
+
+
+@pytest.mark.asyncio
+async def test_f1_crash_after_workflow_submit_before_save_relinks_and_completes_or_supersedes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F1: crash between workflow submit and run save restores step links on same-tool retry and supersedes on diff retry."""
+
+    from custom_agents.access_workflows import workflow_service_for
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from storage.tool_setup_run_repository import ToolSetupRunRepository
+
+    # Case 1a: crash right after service.submit() (before trusted_progress and before repository.save).
+    lead_a = lead_agent(tmp_path / "case1a")
+    lead_a.task_manager.get_next_task_to_process()
+    lead_a.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    wf_service_a = workflow_service_for(lead_a)
+    orig_submit_a = wf_service_a.submit
+
+    def _crash_after_submit(*args, **kwargs):
+        orig_submit_a(*args, **kwargs)
+        raise RuntimeError("simulated crash after workflow submit")
+
+    monkeypatch.setattr(wf_service_a, "submit", _crash_after_submit)
+    crashed_tc = ToolCall("tu-f1a-1", "set_up_tools")
+    crashed_res = run_tool(lead_a, set_up_tools, [GITHUB], crashed_tc, purpose="check github")
+    assert crashed_res["status"] == "refused"
+    monkeypatch.setattr(wf_service_a, "submit", orig_submit_a)
+
+    [run_a0] = run_repository(lead_a).for_task(team_id=TEAM, task_id="task-lead")
+    assert run_a0.workflow_id is None
+    assert all(p.workflow_step_id is None for p in run_a0.pieces)
+
+    lead_a.id = "agent-TeamArchitect-restarted-1a"
+    _tc_a2, wait_a2 = start(lead_a, [GITHUB], purpose="check github")
+    run_a = the_run(lead_a)
+    assert run_a.run_id == run_a0.run_id
+    assert run_a.workflow_id is not None
+    assert all(p.workflow_step_id is not None for p in run_a.pieces)
+    await pause_turn(lead_a, wait_a2)
+    req_a = next(p.request_id for p in run_a.pieces if p.kind == PIECE_ACCESS)
+    await decide(lead_a, req_a, AccessReviewChoice.APPROVE)
+    for page in sent_pages(lead_a):
+        await gateway_result(lead_a, page, "completed", account_label="octocat")
+    wf_a_after = wf_service_a.repository.get(run_a.workflow_id)
+    assert wf_a_after is not None
+    assert wf_a_after.step("access_github").state is WorkflowStepState.COMPLETE
+    assert wf_a_after.step("sign_in_github").state is WorkflowStepState.COMPLETE
+    assert wf_a_after.incomplete_dependencies(wf_a_after.step(WORK_STEP_ID)) == []
+
+    # Case 1b: crash right after trusted_progress and right before repository.save(workflow_id).
+    lead_b = lead_agent(tmp_path / "case1b")
+    lead_b.task_manager.get_next_task_to_process()
+    lead_b.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "me@example.test"}, "team_sign_in_app": "configured"},
+        },
+    )
+    orig_save = ToolSetupRunRepository.save
+    save_calls = {"n": 0}
+
+    def _crash_first_save(self, run):
+        save_calls["n"] += 1
+        if save_calls["n"] == 1:
+            raise RuntimeError("simulated crash before saving workflow_id")
+        return orig_save(self, run)
+
+    monkeypatch.setattr(ToolSetupRunRepository, "save", _crash_first_save)
+    crashed_b = run_tool(lead_b, set_up_tools, [GITHUB, "cli:google"], ToolCall("tu-f1b-1", "set_up_tools"), purpose="check")
+    assert crashed_b["status"] == "refused"
+    monkeypatch.setattr(ToolSetupRunRepository, "save", orig_save)
+
+    lead_b.id = "agent-TeamArchitect-restarted-1b"
+    _tc_b2, wait_b2 = start(lead_b, [GITHUB, "cli:google"], purpose="check")
+    run_b = the_run(lead_b)
+    assert run_b.workflow_id is not None
+    assert all(p.workflow_step_id is not None for p in run_b.pieces)
+    await pause_turn(lead_b, wait_b2)
+    for req in store(lead_b).list_requests(TEAM):
+        await decide(lead_b, req.request_id, AccessReviewChoice.APPROVE)
+    wf_b_after = workflow_service_for(lead_b).repository.get(run_b.workflow_id)
+    assert wf_b_after is not None
+    assert wf_b_after.step("access_github").state is WorkflowStepState.COMPLETE
+    assert wf_b_after.step("access_google").state is WorkflowStepState.COMPLETE
+    assert wf_b_after.incomplete_dependencies(wf_b_after.step(WORK_STEP_ID)) == []
+
+    # Case 1c: crash after service.submit before repository.save, then retry with a DIFFERENT tool.
+    lead_c = lead_agent(tmp_path / "case1c")
+    lead_c.task_manager.get_next_task_to_process()
+    lead_c.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: SIGNED_OUT,
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "me@example.test"}, "team_sign_in_app": "not_needed"},
+        },
+    )
+    wf_service_c = workflow_service_for(lead_c)
+    orig_submit_c = wf_service_c.submit
+
+    def _crash_after_submit_c(*args, **kwargs):
+        orig_submit_c(*args, **kwargs)
+        raise RuntimeError("simulated crash after workflow submit")
+
+    monkeypatch.setattr(wf_service_c, "submit", _crash_after_submit_c)
+    crashed_c = run_tool(lead_c, set_up_tools, [GITHUB], ToolCall("tu-f1c-1", "set_up_tools"), purpose="check github")
+    assert crashed_c["status"] == "refused"
+    monkeypatch.setattr(wf_service_c, "submit", orig_submit_c)
+
+    _tc_c2, wait_c2 = start(lead_c, ["cli:google"], purpose="check google instead")
+    assert wait_c2.wait_id
+    [wf_c] = wf_service_c.repository.for_task(task_id="task-lead", team_id=TEAM)
+    assert wf_c.step("access_github").state is WorkflowStepState.OMITTED
+    assert wf_c.step("access_github").superseded is True
+    assert wf_c.step("sign_in_github").state is WorkflowStepState.OMITTED
+    assert wf_c.step("sign_in_github").superseded is True
+    assert wf_c.incomplete_dependencies(wf_c.step(WORK_STEP_ID)) == []
+
+
+@pytest.mark.asyncio
+async def test_f4_concurrent_decisions_during_setup_reuse_and_supersede_never_refuse_or_duplicate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F4: concurrent access decisions during set_up_tools reuse/supersede retry conflicts and never open duplicate cards."""
+
+    from custom_agents import access_runtime
+    from custom_agents.access_workflows import workflow_service_for
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import (
+        DONE,
+        PIECE_ACCESS,
+        RUN_STOPPED,
+        RUN_WAITING,
+        STOP_REASON_SUPERSEDED,
+        record_access_decision,
+    )
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from tests.tool_setup_run_support import OWNER
+
+    # Case 3a: concurrent on_access_decided bumps run version during _reuse_run -> conflict retried cleanly.
+    lead_a = lead_agent(tmp_path / "case3a")
+    lead_a.task_manager.get_next_task_to_process()
+    lead_a.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    _tc_a1, _wait_a1 = start(lead_a, [GITHUB], purpose="check github")
+    run_a1 = the_run(lead_a)
+    req_a1 = next(p.request_id for p in run_a1.pieces if p.kind == PIECE_ACCESS)
+
+    repo_a = run_repository(lead_a)
+    orig_save_a = repo_a.save
+    triggered_a = {"done": False}
+
+    def _race_reuse_save(run_obj):
+        if not triggered_a["done"] and run_obj.run_id == run_a1.run_id:
+            triggered_a["done"] = True
+            latest = repo_a.get(run_a1.run_id)
+            orig_save_a(record_access_decision(latest, req_a1, "granted"))
+        return orig_save_a(run_obj)
+
+    monkeypatch.setattr(repo_a, "save", _race_reuse_save)
+    tc_a2 = ToolCall("tu-f4a-2", "set_up_tools")
+    res_a2 = run_tool(lead_a, set_up_tools, [GITHUB], tc_a2, purpose="check github")
+    assert res_a2["status"] == "waiting"
+    assert len(tc_a2.waits) == 1
+    assert triggered_a["done"] is True
+    reloaded_a = repo_a.get(run_a1.run_id)
+    assert reloaded_a is not None
+    assert next(p for p in reloaded_a.pieces if p.kind == PIECE_ACCESS).status == DONE
+    assert len(store(lead_a).list_requests(TEAM)) == 1
+
+    # Case 3b: person DENIES req right between _find_reusable_run and reconciliation -> maps to DENIED, no 2nd card.
+    lead_b = lead_agent(tmp_path / "case3b")
+    lead_b.task_manager.get_next_task_to_process()
+    lead_b.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {GITHUB: {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}},
+    )
+    _tc_b1, _wait_b1 = start(lead_b, [GITHUB], purpose="check github")
+    run_b1 = the_run(lead_b)
+    req_b1 = next(p.request_id for p in run_b1.pieces if p.kind == PIECE_ACCESS)
+    assert run_b1.workflow_id is None
+
+    store_b = access_runtime.runtime_access(lead_b).service.store
+    orig_get_b = store_b.get_request
+    get_calls = {"n": 0}
+
+    def _deny_after_candidate_check(rid):
+        get_calls["n"] += 1
+        if rid == req_b1 and get_calls["n"] == 2:
+            access_runtime.runtime_requests(lead_b).decide(
+                req_b1, reviewer=OWNER, choice=AccessReviewChoice.DENY, note="no"
+            )
+        return orig_get_b(rid)
+
+    monkeypatch.setattr(store_b, "get_request", _deny_after_candidate_check)
+    tc_b2 = ToolCall("tu-f4b-2", "set_up_tools")
+    res_b2 = run_tool(lead_b, set_up_tools, [GITHUB], tc_b2, purpose="check github")
+    assert res_b2["status"] == "not_ready"
+    assert tc_b2.waits == []
+    all_reqs_b = store_b.list_requests(TEAM)
+    assert [(r.request_id, r.status) for r in all_reqs_b] == [(req_b1, AccessRequestStatus.DENIED)]
+    assert run_repository(lead_b).get(run_b1.run_id).status == RUN_STOPPED
+
+    # Case 3c: concurrent decision on orphan during _supersede_orphaned_runs -> orphan stopped cleanly, replacement waits.
+    lead_c = lead_agent(tmp_path / "case3c")
+    lead_c.task_manager.get_next_task_to_process()
+    lead_c.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "alice@test"}, "team_sign_in_app": "not_needed"},
+        },
+    )
+    _tc_c1, _wait_c1 = start(lead_c, [GITHUB, "cli:google"], purpose="check both")
+    run_c1 = the_run(lead_c)
+    req_gh_c = next(p.request_id for p in run_c1.pieces if p.tool_id == GITHUB)
+    req_goog_c = next(p.request_id for p in run_c1.pieces if p.tool_id == "cli:google")
+    wf_id_c = run_c1.workflow_id
+
+    repo_c = run_repository(lead_c)
+    orig_save_c = repo_c.save
+    raced_c = {"done": False}
+
+    def _race_orphan_save(run_obj):
+        if not raced_c["done"] and run_obj.run_id == run_c1.run_id and run_obj.status == RUN_STOPPED:
+            raced_c["done"] = True
+            latest = repo_c.get(run_c1.run_id)
+            orig_save_c(record_access_decision(latest, req_gh_c, "granted"))
+        return orig_save_c(run_obj)
+
+    monkeypatch.setattr(repo_c, "save", _race_orphan_save)
+    tc_c2 = ToolCall("tu-f4c-2", "set_up_tools")
+    res_c2 = run_tool(lead_c, set_up_tools, [GITHUB], tc_c2, purpose="check github only")
+    assert res_c2["status"] == "waiting"
+    assert len(tc_c2.waits) == 1
+    assert raced_c["done"] is True
+    runs_c = repo_c.for_task(team_id=TEAM, task_id="task-lead")
+    assert len(runs_c) == 2
+    orphan_c = next(r for r in runs_c if r.run_id == run_c1.run_id)
+    replacement_c = next(r for r in runs_c if r.run_id != run_c1.run_id)
+    assert orphan_c.status == RUN_STOPPED and orphan_c.stop_reason == STOP_REASON_SUPERSEDED
+    assert replacement_c.status == RUN_WAITING
+    assert store(lead_c).get_request(req_goog_c).status is AccessRequestStatus.WITHDRAWN
+    wf_c = workflow_service_for(lead_c).repository.get(wf_id_c)
+    assert wf_c is not None and wf_c.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf_c.step("access_google").superseded is True
+
+
+@pytest.mark.asyncio
+async def test_f3_set_up_tools_reuse_relinks_request_to_workflow_step_after_link_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F3: crash between create_request and _stored during set_up_tools still links the reused request to its step."""
+
+    from access_control.requests import AccessRequests
+    from custom_agents.access_workflows import workflow_service_for
+    from custom_agents.tool_setup_runs import PIECE_ACCESS
+
+    lead = lead_agent(tmp_path)
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    orig_stored = AccessRequests._stored
+
+    def _fail_stored(self, request):
+        raise RuntimeError("simulated link crash")
+
+    monkeypatch.setattr(AccessRequests, "_stored", _fail_stored)
+    crashed = run_tool(lead, set_up_tools, [GITHUB], ToolCall("tu-f3-s1", "set_up_tools"), purpose="check github")
+    assert crashed["status"] == "refused"
+    monkeypatch.setattr(AccessRequests, "_stored", orig_stored)
+
+    [stored_req] = store(lead).list_requests(TEAM)
+    run0 = the_run(lead)
+    wf0 = workflow_service_for(lead).repository.get(run0.workflow_id)
+    assert wf0 is not None and wf0.step("access_github").request_ids == ()
+
+    # Retry reuses the run and the WAITING request, and links the request onto access_github.
+    _tc2, wait2 = start(lead, [GITHUB], purpose="check github")
+    run1 = the_run(lead)
+    assert run1.run_id == run0.run_id
+    assert next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS) == stored_req.request_id
+    wf1 = workflow_service_for(lead).repository.get(run1.workflow_id)
+    assert wf1 is not None and wf1.step("access_github").request_ids == (stored_req.request_id,)
+
+    # Denying the reused request closes the step as blocked_by_person.
+    await pause_turn(lead, wait2)
+    await decide(lead, stored_req.request_id, AccessReviewChoice.DENY)
+    wf2 = workflow_service_for(lead).repository.get(run1.workflow_id)
+    assert wf2 is not None and wf2.step("access_github").blocked_by_person is True

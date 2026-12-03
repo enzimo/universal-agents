@@ -187,6 +187,32 @@ async def _stop_uncancelled_subtasks(
         await stop_pending_subtasks(agent, task_id, uncancelled, cancelled_at=now_iso, task_info=task_info)
 
 
+async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_id: str, message: str) -> None:
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    if not agent_type:
+        return
+    from custom_agents.access_runtime import request_id_of, withdraw_waiting_requests
+
+    # Best-effort withdrawal by agent_type (and task-grant end) in case fail_task
+    # raised before terminal callbacks ran or the process restarted mid-failure.
+    requests = await asyncio.to_thread(withdraw_waiting_requests, agent, task_id, why=message, agent_type=agent_type)
+    if requests is None or getattr(task_info.task, "parent_task_id", None):
+        return
+    req_id = request_id_of(getattr(task_info, "meta", None))
+    if not req_id:
+        return
+    try:
+        await asyncio.to_thread(requests.service.end_task_grants, [req_id])
+    except Exception as exc:  # noqa: BLE001 - task is already FAILED
+        logger.warning(
+            "Task failed for unreadable wait record, but ending task grants raised. "
+            "event=unreadable_wait_end_task_grants_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+
+
 async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id: str, message: str, log_event: str) -> None:
     """Best-effort post-failure cleanup and requester notification after ``fail_task`` succeeded."""
 
@@ -216,13 +242,7 @@ async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id
             type(exc).__name__,
         )
 
-    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
-    if agent_type:
-        from custom_agents.access_runtime import withdraw_waiting_requests
-
-        # After an upgrade restart the agent has a new id; the task-ended callback
-        # withdraws only the current agent id, so withdraw by agent_type here too.
-        await asyncio.to_thread(withdraw_waiting_requests, agent, task_id, why=message, agent_type=agent_type)
+    await _withdraw_requests_and_end_grants(agent, task_info, task_id=task_id, message=message)
 
     if getattr(agent, "_conversation_store", None) is not None:
         try:
@@ -286,6 +306,69 @@ async def _pending_subtasks(manager: Any, task_id: str) -> tuple[Any, ...]:
     return tuple(await manager.operations_runtime.run(get_pending, task_id))
 
 
+async def _finish_unarchived_failed_task(
+    agent: Any,
+    manager: Any,
+    *,
+    task_id: str,
+    message: str,
+    now_iso: str,
+) -> None:
+    """Finish terminalization/archiving when ``FAILED`` persisted before archive or cleanup ran."""
+
+    finish = getattr(manager, "finish_failed_task_terminalization", None)
+    if not callable(finish):
+        return
+    run_ops = manager.operations_runtime.run
+    if await run_ops(manager.get_task_info, task_id) is None:
+        return
+    try:
+        await run_ops(partial(finish, task_id, message, now_iso))
+    except Exception as exc:  # noqa: BLE001 - task is already FAILED; continue cleanup and notification
+        logger.warning(
+            "Could not finish terminalization for an unarchived FAILED unreadable-wait task. "
+            "event=unreadable_wait_finish_terminalization_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+
+
+async def _finalize_failed_unreadable_wait(
+    agent: Any,
+    manager: Any,
+    task_info: Any,
+    pending_subtasks: Sequence[Any],
+    *,
+    task_id: str,
+    message: str,
+    log_event: str,
+    log_fields: Mapping[str, Any] | None,
+    now_iso: str,
+    finish_terminalization: bool,
+    log_prefix: str,
+) -> bool:
+    if finish_terminalization:
+        await _finish_unarchived_failed_task(
+            agent, manager, task_id=task_id, message=message, now_iso=now_iso
+        )
+        if pending_subtasks:
+            await _stop_uncancelled_subtasks(
+                agent, manager, task_info, pending_subtasks, task_id=task_id, now_iso=now_iso
+            )
+    await _cleanup_failed_unreadable_wait(agent, task_info, task_id=task_id, message=message, log_event=log_event)
+    extra = " ".join(f"{key}={value}" for key, value in (log_fields or {}).items())
+    logger.warning(
+        "%s event=%s task_id=%s agent_id=%s%s",
+        log_prefix,
+        log_event,
+        task_id,
+        getattr(agent, "id", "-"),
+        f" {extra}" if extra else "",
+    )
+    return True
+
+
 async def fail_unreadable_wait_task(
     agent: Any,
     *,
@@ -300,23 +383,45 @@ async def fail_unreadable_wait_task(
     Calls ``manager.fail_task`` before clearing any remaining blocker so an
     ordinary database error leaves the blocker intact and retries on the next
     pass. When ``fail_task`` raises after the ``FAILED`` state was already
-    saved, ``failed_despite_error`` continues cleanup and requester notification
-    so the task never ends silently. When another agent already took custody
-    (``RuntimeCustodyLost`` on ``TASK_RUNTIME``), returns ``False`` without
-    notifying the requester.
+    saved, or when the process restarted after ``FAILED`` persisted and before
+    archiving and cleanup finished, completes terminalization, stops uncancelled
+    subtasks, withdraws waiting cards, and notifies the requester so the task
+    never ends silently or stays unarchived. When another agent already took
+    custody (``RuntimeCustodyLost`` on ``TASK_RUNTIME``), returns ``False``
+    without notifying the requester.
     """
 
     manager = agent.task_manager
     run_ops = manager.operations_runtime.run
     task_info = await run_ops(manager.get_task_info, task_id)
     blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
-    if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
-        if blocker is not None and (expected_blocker is None or expected_blocker(blocker)):
+    blocker_matches = blocker is not None and (expected_blocker is None or expected_blocker(blocker))
+    if task_info is None:
+        if blocker_matches:
             await run_ops(partial(clear_human_interaction_blocker, manager), task_id)
         return False
-    if expected_blocker is not None and not expected_blocker(blocker):
-        return False
-    if await run_ops(manager.is_executing_state, task_info.state):
+    if await run_ops(manager.is_terminal_state, task_info.state):
+        if not blocker_matches:
+            return False
+        if task_info.state != ProgressState.FAILED:
+            await run_ops(partial(clear_human_interaction_blocker, manager), task_id)
+            return False
+        return await _finalize_failed_unreadable_wait(
+            agent,
+            manager,
+            task_info,
+            await _pending_subtasks(manager, task_id),
+            task_id=task_id,
+            message=message,
+            log_event=log_event,
+            log_fields=log_fields,
+            now_iso=utc_now_iso(),
+            finish_terminalization=True,
+            log_prefix="Completed failure cleanup for unreadable wait task already saved as FAILED.",
+        )
+    if (expected_blocker is not None and not expected_blocker(blocker)) or await run_ops(
+        manager.is_executing_state, task_info.state
+    ):
         return False
 
     pending_subtasks = await _pending_subtasks(manager, task_id)
@@ -336,22 +441,19 @@ async def fail_unreadable_wait_task(
         )
     if not failed:
         return False
-
-    if fail_raised and pending_subtasks:
-        await _stop_uncancelled_subtasks(
-            agent, manager, task_info, pending_subtasks, task_id=task_id, now_iso=now_iso
-        )
-
-    await _cleanup_failed_unreadable_wait(agent, task_info, task_id=task_id, message=message, log_event=log_event)
-    extra = " ".join(f"{key}={value}" for key, value in (log_fields or {}).items())
-    logger.warning(
-        "Failed task waiting on an unreadable wait record. event=%s task_id=%s agent_id=%s%s",
-        log_event,
-        task_id,
-        getattr(agent, "id", "-"),
-        f" {extra}" if extra else "",
+    return await _finalize_failed_unreadable_wait(
+        agent,
+        manager,
+        task_info,
+        pending_subtasks,
+        task_id=task_id,
+        message=message,
+        log_event=log_event,
+        log_fields=log_fields,
+        now_iso=now_iso,
+        finish_terminalization=fail_raised,
+        log_prefix="Failed task waiting on an unreadable wait record.",
     )
-    return True
 
 
 __all__ = [

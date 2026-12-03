@@ -1135,7 +1135,7 @@ async def test_a2_unreadable_setup_run_recovery_fails_task_once_and_stops_retryi
 async def test_a2_unreadable_setup_run_ordinary_db_error_still_retries(
     lead, results, woken, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A2: ordinary database errors during recovery or failing still log recovery_failed and keep retrying."""
+    """A2: ordinary database errors during setup-run recovery reads still log recovery_failed and keep retrying."""
 
     import sqlite3
 
@@ -1165,6 +1165,45 @@ async def test_a2_unreadable_setup_run_ordinary_db_error_still_retries(
     assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 1
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(lead.task_manager, TASK) is None
+
+
+@pytest.mark.asyncio
+async def test_f11_unreadable_setup_run_db_error_while_failing_keeps_blocker_and_retries(
+    lead, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F11: a DB error inside fail_task for an unreadable setup row keeps the blocker, logs stage=fail_unreadable, and retries."""
+
+    import sqlite3
+
+    lead._send_task_error_response = AsyncMock()
+    record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-db-f11"})
+    _insert_legacy_setup_run(lead, "run-old-db-f11")
+    mgr = lead.task_manager
+    orig_fail = mgr.fail_task
+    calls = 0
+
+    def _flaky_fail(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_fail(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "fail_task", _flaky_fail)
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
+    assert get_human_interaction_blocker(mgr, TASK) is not None
+    assert mgr.get_task_info(TASK).state == ProgressState.WAITING
+    lead._send_task_error_response.assert_not_awaited()
+    assert "event=tool_setup_run_recovery_failed" in caplog.text
+    assert "stage=fail_unreadable" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 0
+    assert get_human_interaction_blocker(mgr, TASK) is None
+    assert mgr.get_task_from_db(TASK)["status"] == ProgressState.FAILED
+    lead._send_task_error_response.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1507,7 +1546,10 @@ async def test_c02_c14_unreadable_setup_run_withdraws_waiting_requests_from_earl
     reloaded = store.get_request("req-old-agent-id")
     assert reloaded is not None
     assert reloaded.status is AccessRequestStatus.WITHDRAWN
-    assert reloaded.decision_note == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+    assert reloaded.decision_note in {
+        "The task ended (failed) first.",
+        tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE,
+    }
     other = store.get_request("req-other-task")
     assert other is not None and other.status is AccessRequestStatus.WAITING
 
@@ -1600,3 +1642,133 @@ async def test_c02_c14_unreadable_setup_run_custody_lost_sends_no_message_and_ke
     assert get_human_interaction_blocker(new_owner, TASK) == {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-custody"}
     kept = store.get_request("req-custody-kept")
     assert kept is not None and kept.status is AccessRequestStatus.WAITING
+
+
+@pytest.mark.asyncio
+async def test_f8_restart_after_failed_state_persisted_on_unreadable_setup_run_finishes_cleanup(
+    tmp_path: Path,
+) -> None:
+    """F8: restarting right after _save_task_state_change saved FAILED for an unreadable setup row still archives and notifies."""
+
+    db_path = str(tmp_path / "f8_setup.db")
+    mgr1 = TaskManager(db_path=db_path)
+    mgr1.set_owner_identity("ta-1", "TeamArchitect", "team", "TeamArchitect")
+    mgr1.add_task(
+        Task(task_id=TASK, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    mgr1.get_next_task_to_process()
+    mgr1.update_main_task_state(TASK, ProgressState.WAITING, _now())
+    record_human_interaction_blocker(mgr1, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-mid-fail"})
+    lead1 = SimpleNamespace(id="ta-1", team_id="team", named_agent_type="TeamArchitect", task_manager=mgr1)
+    _insert_legacy_setup_run(lead1, "run-old-mid-fail")
+    mgr1._save_task_state_change(mgr1.get_task_info(TASK), ProgressState.FAILED, _now())
+
+    mgr2 = TaskManager(db_path=db_path)
+    mgr2.set_owner_identity("ta-2", "TeamArchitect", "team", "TeamArchitect")
+    assert mgr2.restore_runtime_state_for_owner_ids(["ta-1"]) is not None
+    send_err = AsyncMock()
+    lead2 = SimpleNamespace(
+        id="ta-2",
+        team_id="team",
+        named_agent_type="TeamArchitect",
+        task_manager=mgr2,
+        _send_task_error_response=send_err,
+    )
+    await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
+    assert mgr2.get_task_info(TASK) is None
+    assert get_human_interaction_blocker(mgr2, TASK) is None
+    assert mgr2.get_task_from_db(TASK)["status"] == ProgressState.FAILED
+    send_err.assert_awaited_once()
+    assert send_err.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_handles_deleted_request_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F9: recovery rebinds waiting access pieces to a restarted lead id, applies decided rows, and closes deleted rows."""
+
+    from custom_agents import access_runtime
+    from custom_agents.tool_setup_runs import DONE, FAILED, PIECE_ACCESS, RUN_STOPPED, still_waits
+    from custom_messages.contracts.access_v2 import AccessReviewChoice
+    from custom_tools.providers.tool_setup import set_up_tools
+    from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent, pause_turn, the_run
+
+    use_signed_contexts(monkeypatch)
+    monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)
+
+    # Part 1: restart with a new lead agent_id rebinds requester_agent_id and applies a decision whose notice was lost.
+    lead1 = lead_agent(tmp_path / "part1")
+    old_lead_id = lead1.id
+    lead1.task_manager.get_next_task_to_process()
+    lead1.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, _now())
+    broker_states(
+        monkeypatch,
+        {"cli:github": {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}},
+    )
+    tc1 = ToolCall("tu-f9-1", "set_up_tools")
+    res1 = run_tool(lead1, set_up_tools, ["cli:github"], tc1, purpose="check github")
+    assert res1["status"] == "waiting"
+    await pause_turn(lead1, tc1.waits[0])
+    run1 = the_run(lead1)
+    req_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
+    store = access_runtime.runtime_access(lead1).service.store
+    assert store.get_request(req_id).requester_agent_id == old_lead_id
+
+    # Restart on a new agent_id taking over old_lead_id's state.
+    mgr2 = TaskManager(db_path=str(tmp_path / "part1" / "manager.db"))
+    mgr2.set_owner_identity("ta-f9-2", "TeamArchitect", TEAM, "TeamArchitect")
+    assert mgr2.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
+    lead2_attrs = {
+        k: v
+        for k, v in vars(lead1).items()
+        if k not in ("_tool_setup_run_repository", "_access_workflow_service", "_tool_setup_run_locks", "_setup_run_check_after")
+    }
+    lead2_attrs["id"] = "ta-f9-2"
+    lead2_attrs["task_manager"] = mgr2
+    lead2 = SimpleNamespace(**lead2_attrs)
+
+    await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
+    assert store.get_request(req_id).requester_agent_id == "ta-f9-2"
+    assert run_repository(lead2).get(run1.run_id).agent_id == "ta-f9-2"
+
+    # Decide directly in store (simulating lost notice); next recovery pass reconciles and applies DONE.
+    access_runtime.runtime_requests(lead2).decide(req_id, reviewer=OWNER, choice=AccessReviewChoice.APPROVE, note="ok")
+    await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS + 120.0)
+    run_after = run_repository(lead2).get(run1.run_id)
+    assert next(p for p in run_after.pieces if p.kind == PIECE_ACCESS).status == DONE
+    assert still_waits(run_after) is True  # sign_in page is still waiting
+
+    # Part 2: deleted access_requests row under a tool_setup_run closes the piece with a warning and resumes the task.
+    lead_del = lead_agent(tmp_path / "part2")
+    lead_del.task_manager.get_next_task_to_process()
+    lead_del.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, _now())
+    broker_states(
+        monkeypatch,
+        {"cli:github": {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}},
+    )
+    tc_del = ToolCall("tu-f9-del", "set_up_tools")
+    run_tool(lead_del, set_up_tools, ["cli:github"], tc_del, purpose="check github")
+    await pause_turn(lead_del, tc_del.waits[0])
+    run_del = the_run(lead_del)
+    req_del = next(p.request_id for p in run_del.pieces if p.kind == PIECE_ACCESS)
+    store_del = access_runtime.runtime_access(lead_del).service.store
+    with store_del._connect() as conn:
+        conn.execute("DELETE FROM access_requests WHERE request_id = ?", (req_del,))
+        conn.commit()
+    assert store_del.get_request(req_del) is None
+
+    with caplog.at_level(logging.WARNING):
+        resumed = await tool_setup_run_runtime.resume_ended_setup_runs(lead_del, now=PASS, at_start=True)
+    assert resumed == 1
+    assert "event=tool_setup_run_access_request_missing" in caplog.text
+    settled_del = run_repository(lead_del).get(run_del.run_id)
+    assert settled_del is not None and settled_del.status == RUN_STOPPED
+    assert next(p for p in settled_del.pieces if p.kind == PIECE_ACCESS).status == FAILED
+    assert lead_del.task_manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    note = lead_del.task_manager.read_runtime_resume_directive("task-lead") or ""
+    assert "no longer exists" in note

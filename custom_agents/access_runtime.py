@@ -631,7 +631,13 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
     startup check (``end_grants_of_finished_tasks``).
     """
 
-    requests = withdraw_waiting_requests(agent, task_id, why=f"The task ended ({state.value}) first.")
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip() or None
+    requests = withdraw_waiting_requests(
+        agent,
+        task_id,
+        why=f"The task ended ({state.value}) first.",
+        agent_type=agent_type,
+    )
     if requests is None:
         return
     try:

@@ -74,8 +74,34 @@ class TaskManagerTerminalizationMixin:
             )
             return False
 
+        self._finish_failed_task_effects(task_info, task_id, error_msg, timestamp)
+        return True
+
+    def finish_failed_task_terminalization(
+        self,
+        task_id: str,
+        error_msg: str,
+        timestamp: str,
+    ) -> bool:
+        """Complete terminalization for an unarchived task whose ``FAILED`` state was already persisted."""
+
+        from custom_agents.task_queue_safety import remove_queue_entry
+        from custom_agents.task_state_transitions import apply_task_state_tracking
+
+        task_info = self.get_task_info(task_id)
+        if not task_info or task_info.state != ProgressState.FAILED:
+            return False
+        remove_queue_entry(self, task_id)
+        apply_task_state_tracking(self, task_info, ProgressState.FAILED, timestamp)
+        self._finish_failed_task_effects(task_info, task_id, error_msg, timestamp)
+        return True
+
+    def _finish_failed_task_effects(
+        self, task_info: TaskInfo, task_id: str, error_msg: str, timestamp: str
+    ) -> None:
         task_info.task.errors = list(task_info.task.errors or [])
-        task_info.task.errors.append(f"{timestamp}: {error_msg}")
+        if not any(error_msg in existing for existing in task_info.task.errors):
+            task_info.task.errors.append(f"{timestamp}: {error_msg}")
         self.append_history_entry(
             task_id,
             f"Task failed: {error_msg}",
@@ -121,7 +147,6 @@ class TaskManagerTerminalizationMixin:
             timestamp=timestamp,
             summary=error_msg,
         )
-        return True
 
     def cancel_task(
         self,

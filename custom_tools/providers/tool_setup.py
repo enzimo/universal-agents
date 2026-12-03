@@ -160,15 +160,14 @@ class _Start:
         self.purpose = purpose
 
     def run(self, tool_ids: list[str], extra_steps: list[dict[str, Any]]) -> Any:
-        from custom_agents.tool_setup_run_runtime import complete_access_steps, run_repository
+        from custom_agents.tool_setup_run_runtime import (
+            reconcile_own_workflow,
+            run_repository,
+        )
         from custom_agents.tool_setup_runs import (
             RUN_WAITING,
             TOOL_SETUP_RUN_KIND,
-            ToolSetupRunV1,
-            needs_workflow,
-            new_run_id,
             plan_run,
-            settle,
         )
         from custom_tools.tool_setup_check import check_tools
 
@@ -207,7 +206,11 @@ class _Start:
                 len(unreadable_runs),
                 ",".join(err.run_id or "-" for err in unreadable_runs),
             )
-        waiting_runs = [item for item in stored_runs if item.status == RUN_WAITING]
+        waiting_runs = [
+            reconcile_own_workflow(self.agent, item, start_pending_access_steps=False)
+            for item in stored_runs
+            if item.status == RUN_WAITING
+        ]
         reusable = self._find_reusable_run(
             waiting_runs, person=person, tool_ids=tool_ids, plan_pieces=plan.pieces
         )
@@ -220,6 +223,34 @@ class _Start:
                 names=names,
                 extra_steps=extra_steps,
             )
+        return self._create_new_run(
+            repository,
+            person=person,
+            task_id=task_id,
+            tool_ids=tool_ids,
+            plan_pieces=plan.pieces,
+            notes=notes,
+            names=names,
+            extra_steps=extra_steps,
+            waiting_runs=waiting_runs,
+        )
+
+    def _create_new_run(
+        self,
+        repository: Any,
+        *,
+        person: Any,
+        task_id: str,
+        tool_ids: list[str],
+        plan_pieces: list[Any],
+        notes: list[str],
+        names: dict[str, str],
+        extra_steps: list[dict[str, Any]],
+        waiting_runs: list[Any],
+    ) -> Any:
+        from custom_agents.tool_setup_run_runtime import complete_access_steps
+        from custom_agents.tool_setup_runs import ToolSetupRunV1, needs_workflow, new_run_id
+
         run = ToolSetupRunV1(
             run_id=new_run_id(),
             team_id=person.team_id,
@@ -232,20 +263,21 @@ class _Start:
             level=self.level,
             worker_type=self.worker,
             purpose=self.purpose,
-            pieces=tuple(plan.pieces),
+            pieces=tuple(plan_pieces),
             notes=tuple(notes),
         )
         run = repository.create(run)
         if needs_workflow(run.pieces):
-            run = repository.save(self._publish(run, names, extra_steps))
+            run = self._save_merged(repository, self._publish(run, names, extra_steps))
         else:
             prior_workflow = next((item.workflow_id for item in reversed(waiting_runs) if item.workflow_id), None)
             if prior_workflow:
                 run = run.model_copy(update={"workflow_id": prior_workflow})
-        run = self._ask_for_access(run)
+        run, denied = self._ask_for_access(run)
         if waiting_runs:
             run = self._supersede_orphaned_runs(repository, run, waiting_runs)
-        run = repository.save(settle(run))
+        run, more_denied = self._save_settled(repository, run)
+        self._finish_workflow_effects(run, [*denied, *more_denied])
         complete_access_steps(self.agent, run)
         logger.info(
             "Tool setup started. event=tool_setup_run_started run_id=%s task_id=%s tools=%s pieces=%s workflow_id=%s",
@@ -298,6 +330,44 @@ class _Start:
                 return candidate
         return None
 
+    def _save_merged(self, repository: Any, run: Any) -> Any:
+        from custom_agents.tool_setup_run_runtime import save_setup_run_with_retry
+
+        return save_setup_run_with_retry(repository, run)
+
+    def _save_settled(self, repository: Any, run: Any) -> tuple[Any, list[Any]]:
+        from custom_agents.tool_setup_run_runtime import reconcile_setup_run, save_setup_run_with_retry
+        from custom_agents.tool_setup_runs import settle
+
+        denied_all: list[Any] = []
+
+        def _prepare(latest: Any) -> Any:
+            reconciled, denied = reconcile_setup_run(
+                self.agent,
+                latest,
+                start_pending_access_steps=False,
+                relink_access_requests=False,
+                update_agent_id=True,
+                person_roles=latest.person_roles,
+            )
+            denied_all.extend(denied)
+            return settle(reconciled)
+
+        saved = save_setup_run_with_retry(repository, settle(run), prepare=_prepare)
+        return saved, denied_all
+
+    def _finish_workflow_effects(self, run: Any, denied_requests: list[Any]) -> None:
+        from custom_agents.tool_setup_run_runtime import _record_denial
+
+        if not run.workflow_id:
+            return
+        seen: set[str] = set()
+        for req in denied_requests:
+            if req.request_id in seen:
+                continue
+            seen.add(req.request_id)
+            _record_denial(self.agent, run, req)
+
     def _reuse_run(
         self,
         repository: Any,
@@ -308,24 +378,26 @@ class _Start:
         names: dict[str, str],
         extra_steps: list[dict[str, Any]],
     ) -> Any:
-        """Reuse a matching orphaned run so its workflow_id, step links, and notice flag stay intact."""
+        """Reuse a matching orphaned run via shared reconciliation so links, decisions, and saves stay consistent."""
 
-        from custom_agents.tool_setup_run_runtime import complete_access_steps
-        from custom_agents.tool_setup_runs import needs_workflow, settle
+        from custom_agents.tool_setup_run_runtime import complete_access_steps, reconcile_setup_run
+        from custom_agents.tool_setup_runs import needs_workflow
 
-        updates: dict[str, Any] = {}
-        if run.agent_id != str(self.agent.id):
-            updates["agent_id"] = str(self.agent.id)
-        if run.person_roles != tuple(person.roles):
-            updates["person_roles"] = tuple(person.roles)
-        if updates:
-            run = repository.save(run.model_copy(update=updates))
+        run, denied = reconcile_setup_run(
+            self.agent,
+            run,
+            start_pending_access_steps=True,
+            relink_access_requests=True,
+            update_agent_id=True,
+            person_roles=tuple(person.roles),
+        )
         if needs_workflow(run.pieces) and not run.workflow_id:
-            run = repository.save(self._publish(run, names, extra_steps))
-        run = self._ask_for_access(run)
+            run = self._save_merged(repository, self._publish(run, names, extra_steps))
+        run, ask_denied = self._ask_for_access(run)
         if other_orphans:
             run = self._supersede_orphaned_runs(repository, run, other_orphans)
-        run = repository.save(settle(run))
+        run, save_denied = self._save_settled(repository, run)
+        self._finish_workflow_effects(run, [*denied, *ask_denied, *save_denied])
         complete_access_steps(self.agent, run)
         logger.info(
             "Reused existing tool setup run on retry. event=tool_setup_run_reused "
@@ -336,6 +408,77 @@ class _Start:
             run.workflow_id or "-",
         )
         return run
+
+    def _mark_orphan_superseded(self, repository: Any, orphan_run_id: str) -> None:
+        """Mark an orphaned run RUN_STOPPED (superseded), retrying version conflicts from concurrent decisions."""
+
+        from custom_agents.tool_setup_run_runtime import RUN_SAVE_ATTEMPTS
+        from custom_agents.tool_setup_runs import RUN_STOPPED, RUN_WAITING, STOP_REASON_SUPERSEDED
+        from storage.tool_setup_run_repository import ToolSetupRunConflict
+
+        for attempt in range(RUN_SAVE_ATTEMPTS):
+            latest = repository.get(orphan_run_id)
+            if latest is None or latest.status != RUN_WAITING:
+                return
+            try:
+                repository.save(
+                    latest.model_copy(update={"status": RUN_STOPPED, "stop_reason": STOP_REASON_SUPERSEDED})
+                )
+                return
+            except ToolSetupRunConflict:
+                if attempt == RUN_SAVE_ATTEMPTS - 1:
+                    raise
+
+    def _supersede_one_orphan(
+        self, repository: Any, active_run: Any, orphan: Any, active_request_ids: set[str]
+    ) -> Any:
+        from custom_agents.tool_setup_run_runtime import reconcile_setup_run, start_pending_workflow_access_steps
+
+        transferred_steps: set[str] = set()
+        if orphan.workflow_id and active_run.workflow_id == orphan.workflow_id:
+            active_run, transferred_steps = _transfer_workflow_steps(active_run, orphan)
+        active_run = self._save_merged(repository, active_run)
+        if transferred_steps:
+            start_pending_workflow_access_steps(self.agent, active_run)
+            active_run, _ = reconcile_setup_run(
+                self.agent,
+                active_run,
+                start_pending_access_steps=False,
+                relink_access_requests=True,
+                update_agent_id=False,
+            )
+        if orphan.workflow_id:
+            active_step_ids = {piece.workflow_step_id for piece in active_run.pieces if piece.workflow_step_id}
+            remaining_steps = {
+                piece.workflow_step_id
+                for piece in orphan.pieces
+                if piece.workflow_step_id
+                and piece.workflow_step_id not in transferred_steps
+                and piece.workflow_step_id not in active_step_ids
+            }
+            if remaining_steps and not self._omit_superseded_steps(
+                orphan.workflow_id, remaining_steps, run_id=orphan.run_id
+            ):
+                logger.warning(
+                    "Leaving orphaned tool setup run WAITING because not all superseded workflow steps closed; "
+                    "a later call will finish cleanup. event=tool_setup_run_supersede_deferred "
+                    "superseded_run_id=%s active_run_id=%s task_id=%s",
+                    orphan.run_id,
+                    active_run.run_id,
+                    active_run.task_id,
+                )
+                return active_run
+        self._withdraw_superseded_requests(orphan, keep_request_ids=active_request_ids)
+        self._mark_orphan_superseded(repository, orphan.run_id)
+        logger.info(
+            "Superseded orphaned tool setup run. event=tool_setup_run_superseded "
+            "superseded_run_id=%s active_run_id=%s task_id=%s transferred_steps=%s",
+            orphan.run_id,
+            active_run.run_id,
+            active_run.task_id,
+            len(transferred_steps),
+        )
+        return active_run
 
     def _supersede_orphaned_runs(self, repository: Any, active_run: Any, orphaned_runs: list[Any]) -> Any:
         """Stop superseded orphaned runs in crash-safe order.
@@ -351,47 +494,9 @@ class _Start:
         workflow step.
         """
 
-        from custom_agents.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
-
         active_request_ids = {piece.request_id for piece in active_run.pieces if piece.request_id}
         for orphan in orphaned_runs:
-            transferred_steps: set[str] = set()
-            if orphan.workflow_id and active_run.workflow_id == orphan.workflow_id:
-                active_run, transferred_steps = _transfer_workflow_steps(active_run, orphan)
-            active_run = repository.save(active_run)
-            active_step_ids = {piece.workflow_step_id for piece in active_run.pieces if piece.workflow_step_id}
-            if orphan.workflow_id:
-                remaining_steps = {
-                    piece.workflow_step_id
-                    for piece in orphan.pieces
-                    if piece.workflow_step_id
-                    and piece.workflow_step_id not in transferred_steps
-                    and piece.workflow_step_id not in active_step_ids
-                }
-                if remaining_steps and not self._omit_superseded_steps(
-                    orphan.workflow_id, remaining_steps, run_id=orphan.run_id
-                ):
-                    logger.warning(
-                        "Leaving orphaned tool setup run WAITING because not all superseded workflow steps closed; "
-                        "a later call will finish cleanup. event=tool_setup_run_supersede_deferred "
-                        "superseded_run_id=%s active_run_id=%s task_id=%s",
-                        orphan.run_id,
-                        active_run.run_id,
-                        active_run.task_id,
-                    )
-                    continue
-            self._withdraw_superseded_requests(orphan, keep_request_ids=active_request_ids)
-            repository.save(
-                orphan.model_copy(update={"status": RUN_STOPPED, "stop_reason": STOP_REASON_SUPERSEDED})
-            )
-            logger.info(
-                "Superseded orphaned tool setup run. event=tool_setup_run_superseded "
-                "superseded_run_id=%s active_run_id=%s task_id=%s transferred_steps=%s",
-                orphan.run_id,
-                active_run.run_id,
-                active_run.task_id,
-                len(transferred_steps),
-            )
+            active_run = self._supersede_one_orphan(repository, active_run, orphan, active_request_ids)
         return active_run
 
     def _withdraw_superseded_requests(self, orphan: Any, *, keep_request_ids: set[str]) -> None:
@@ -490,14 +595,21 @@ class _Start:
         return all_closed
 
     def _publish(self, run: Any, names: dict[str, str], extra_steps: list[dict[str, Any]]) -> Any:
-        """One access workflow for the run (none when the task already has one)."""
+        """One access workflow for the run (recognising this run's own workflow on crash recovery)."""
 
         from custom_agents.access_runtime import verified_context_id
         from custom_agents.access_workflows import WorkflowRequester, workflow_service_for
-        from custom_agents.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS, workflow_proposal
-        from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowProposalV2
+        from custom_agents.tool_setup_run_runtime import (
+            reconcile_own_workflow,
+            start_pending_workflow_access_steps,
+        )
+        from custom_agents.tool_setup_runs import workflow_idempotency_key, workflow_proposal
+        from custom_messages.contracts.access_workflow_v2 import WorkflowProposalV2
         from custom_tools.runtime_context import active_task_context
 
+        reconciled = reconcile_own_workflow(self.agent, run, start_pending_access_steps=True)
+        if reconciled.workflow_id:
+            return reconciled
         service = workflow_service_for(self.agent)
         existing = service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
         if existing:
@@ -524,48 +636,46 @@ class _Start:
             ),
             task_id=run.task_id,
             # Required unique key for this run's workflow record.
-            idempotency_key=f"set_up_tools:{run.run_id}",
+            idempotency_key=workflow_idempotency_key(run.run_id),
             catalog=self.catalog,
             conversation_id=getattr(meta, "conversation_id", None),
             correlation_id=getattr(meta, "msg_correlation_id", None),
             session_key=getattr(getattr(meta, "gateway_context", None), "session_key", None),
         )
+        run = run.model_copy(update={"workflow_id": record.workflow_id})
         # Access steps run now, so the requests asked for next are shown on them.
-        for step_id in dict.fromkeys(p.workflow_step_id for p in run.pieces if p.kind == PIECE_ACCESS):
-            record = service.trusted_progress(
-                service.repository.get(record.workflow_id) or record,
-                WorkflowProgressV2(step_id=step_id, state="running", summary="Asking for access."),
-                code=ACCESS_REQUESTED_CODE,
-            )
-        return run.model_copy(update={"workflow_id": record.workflow_id})
+        start_pending_workflow_access_steps(self.agent, run)
+        return run
 
-    def _ask_for_access(self, run: Any) -> Any:
-        """One access request per tool TeamLead lacks."""
+    def _ask_for_access(self, run: Any) -> tuple[Any, list[Any]]:
+        """One access request per unsubmitted access piece; attached pieces reconcile without re-submitting."""
 
+        from access_control.entities import PersonPrincipal
         from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
-        from custom_agents.tool_setup_runs import DENIED, DONE, PIECE_ACCESS, WAITING
+        from custom_agents.tool_setup_run_runtime import reconcile_setup_run
+        from custom_agents.tool_setup_runs import DENIED, DONE, FAILED, PENDING, PIECE_ACCESS, WAITING
         from custom_tools.runtime_context import active_task_context
 
         try:
             requests = runtime_requests(self.agent)
         except AuthorizationOff:
-            return run
-        from access_control.entities import PersonPrincipal
-
+            return run, []
+        run, denied = reconcile_setup_run(
+            self.agent,
+            run,
+            start_pending_access_steps=False,
+            relink_access_requests=True,
+            update_agent_id=True,
+        )
         # With the request it works on (work_id), which task-only access is bound to.
         principal, _person, _task_id = task_access(self.agent, runtime_access(self.agent))
         person = PersonPrincipal(run.person_id, run.team_id, run.person_roles)
         _task, meta = active_task_context(self.agent)
-        for piece in [item for item in run.pieces if item.kind == PIECE_ACCESS]:
-            if piece.request_id:
-                existing_req = requests.service.store.get_request(piece.request_id)
-                if existing_req is not None and existing_req.status is AccessRequestStatus.WAITING:
-                    rebound = requests.rebind_waiting_request(existing_req, principal)
-                    if rebound is not None:
-                        run = run.with_piece(
-                            piece.model_copy(update={"status": WAITING, "request_id": rebound.request_id})
-                        )
-                        continue
+        for piece in [
+            item
+            for item in run.pieces
+            if item.kind == PIECE_ACCESS and item.request_id is None and item.status == PENDING
+        ]:
             request = requests.submit(
                 requester=principal,
                 person=person,
@@ -582,10 +692,13 @@ class _Start:
                 changed = piece.model_copy(update={"status": DONE, "request_id": getattr(request, "request_id", None)})
             elif request.status is AccessRequestStatus.WAITING:
                 changed = piece.model_copy(update={"status": WAITING, "request_id": request.request_id})
-            else:
+            elif request.status is AccessRequestStatus.DENIED:
                 changed = piece.model_copy(update={"status": DENIED, "request_id": request.request_id})
+                denied.append(request)
+            else:
+                changed = piece.model_copy(update={"status": FAILED, "request_id": request.request_id})
             run = run.with_piece(changed)
-        return run
+        return run, denied
 
 
 def _team_lead() -> Any:

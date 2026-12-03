@@ -816,6 +816,7 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
         compiled_items=compiled.rows,
     )
     if existing is not None:
+        requests.notify_stored(existing)
         return existing, False
     change_id = new_id("proposal")
     service.store.save_plan(

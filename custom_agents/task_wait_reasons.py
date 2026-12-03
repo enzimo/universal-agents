@@ -94,7 +94,9 @@ from custom_agents.task_human_interaction_blockers import (
     is_timed_wait_blocker,
 )
 from custom_agents.timed_waits import timer_running, utc_now
-from custom_agents.tool_setup_runs import ToolSetupRunV1, still_waits
+from custom_agents.tool_setup_runs import PENDING as SETUP_PIECE_PENDING
+from custom_agents.tool_setup_runs import PIECE_ACCESS, ToolSetupRunV1, still_waits
+from custom_agents.tool_setup_runs import WAITING as SETUP_PIECE_WAITING
 from custom_messages.contracts.runtime_snapshot_v3 import (
     BATCH_WAITING_EXTERNAL_RESULT,
     RuntimeSnapshotV3,
@@ -185,6 +187,8 @@ class SavedWork:
     tasks_waiting_on_person: frozenset[str]
     # Waited access-request ids per task; the access store decides whether any row still waits.
     access_request_waited: Mapping[str, tuple[str, ...]]
+    # Timed-wait records (including expired or unreadable ones) so fallback rules never mask them.
+    timed_wait_tasks: frozenset[str]
     # Timed-wait records whose timer (plus overdue grace) is still running.
     tasks_with_running_timer: frozenset[str]
     # The run each setup-run record names; the run store decides those.
@@ -255,6 +259,7 @@ class SavedWork:
                 task_id: tuple(access_interrupt_request_ids(blocker))
                 for task_id, blocker in access_records.items()
             },
+            timed_wait_tasks=frozenset(timed_records),
             tasks_with_running_timer=running_timers,
             setup_run_waited={
                 task_id: str(blocker.get("run_id") or "")
@@ -410,7 +415,11 @@ class OutsideRecords:
         if waited_requests is not None:
             if any(request_id in self.waiting_access_request_ids for request_id in waited_requests):
                 return WaitReason.ACCESS_REQUEST
-        elif task_id in self.waiting_access_task_ids:
+        elif (
+            task_id not in work.setup_run_waited
+            and task_id not in work.timed_wait_tasks
+            and task_id in self.waiting_access_task_ids
+        ):
             return WaitReason.ACCESS_REQUEST
         plan_id = work.snapshot.task_to_plan_id.get(task_id)
         if plan_id and plan_scope and plan_execution_active(self._plan(plan_id, plan_scope, task_id), task_id):
@@ -422,10 +431,21 @@ class OutsideRecords:
             return WaitReason.RETRY_TIMER
         return None
 
+    def _setup_run_access_requests_waiting(self, run: ToolSetupRunV1) -> bool:
+        """Every open access piece on ``run`` must match an actually WAITING request row."""
+        return all(
+            bool(piece.request_id) and piece.request_id in self.waiting_access_request_ids
+            for piece in run.pieces
+            if piece.kind == PIECE_ACCESS and piece.status in {SETUP_PIECE_WAITING, SETUP_PIECE_PENDING}
+        )
+
     def _setup_run_waits(self, task_id: str, run_id: str) -> bool:
         """The run the task's record names still waits (module docstring, ``SETUP_RUN``)."""
         try:
-            return any(run.run_id == run_id and still_waits(run) for run in self.setup_runs_for_task(task_id))
+            return any(
+                run.run_id == run_id and still_waits(run) and self._setup_run_access_requests_waiting(run)
+                for run in self.setup_runs_for_task(task_id)
+            )
         except (UnreadableToolSetupRunError, ValidationError):
             # Permanently unreadable row (e.g. saved by an older version): does not excuse the wait.
             return False

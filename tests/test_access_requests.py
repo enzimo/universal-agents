@@ -326,3 +326,93 @@ def test_the_team_lead_keeps_what_it_asked_for_in_a_scheduled_run_for_itself(req
     assert grant.subject == SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
     assert uses(requests, replace(lead_in_digest, schedule_id="triage"), OWNER, "cli:x#auth.status", task_id="run-2")
     assert not uses(requests, replace(WORKER, schedule_id="digest"), OWNER, "cli:x#auth.status", task_id="run-3")
+
+
+def test_f5_f6_reuse_hours_and_security_boundaries(requests) -> None:
+    """F5 + F6: UNTIL hours (including shorter/expired) and person/type/lifetime/hand_on/system boundaries never cross."""
+
+    lead_p = AgentPrincipal("agent-lead", LEAD, "lead", TEAM, work_id="ctx-1")
+
+    # UNTIL with shorter hours (720 -> 1) MUST NOT reuse the 30-day card; same hours reuses.
+    first_720 = requests.submit(
+        requester=lead_p,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="r",
+        lifetime=GrantLifetime.UNTIL,
+        hours=720,
+        task_id="t-hours",
+    )
+    assert first_720.request is not None and first_720.request.status is AccessRequestStatus.WAITING
+    same_720 = requests.submit(
+        requester=lead_p,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="r2",
+        lifetime=GrantLifetime.UNTIL,
+        hours=720,
+        task_id="t-hours",
+    )
+    assert same_720.reused is True and same_720.request.request_id == first_720.request.request_id
+    shorter_1 = requests.submit(
+        requester=lead_p,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="r3",
+        lifetime=GrantLifetime.UNTIL,
+        hours=1,
+        task_id="t-hours",
+    )
+    assert shorter_1.reused is False
+    assert shorter_1.request is not None and shorter_1.request.request_id != first_720.request.request_id
+
+    # Boundaries: agent_type, person, lifetime kind, hand_on, and system work (person=None) must never reuse.
+    base = dict(target=SCHEDULES, level=AccessLevel.WRITE, reason="r", task_id="t-bounds")
+    anchor = requests.submit(requester=lead_p, person=OWNER, lifetime=GrantLifetime.UNTIL_REVOKED, **base)
+    rid = anchor.request.request_id
+    other_type = AgentPrincipal("agent-x", "WebResearchAgent", "worker", TEAM, work_id="ctx-1")
+    for label, outcome in [
+        ("agent_type", requests.submit(requester=other_type, person=OWNER, **base)),
+        ("person", requests.submit(requester=lead_p, person=MEMBER, **base)),
+        ("lifetime", requests.submit(requester=lead_p, person=OWNER, lifetime=GrantLifetime.TASK, **base)),
+        ("hand_on", requests.submit(requester=lead_p, person=OWNER, hand_on=True, **base)),
+        ("system_work", requests.submit(requester=lead_p, person=None, **base)),
+    ]:
+        assert outcome.reused is False, f"unexpected reuse across {label}"
+        assert outcome.request is not None and outcome.request.request_id != rid, f"shared id across {label}"
+
+
+@pytest.mark.parametrize("choice", [AccessReviewChoice.APPROVE, AccessReviewChoice.DENY])
+def test_f10_decision_during_rebind_returns_decided_request_without_second_card(
+    requests, monkeypatch: pytest.MonkeyPatch, choice: AccessReviewChoice
+) -> None:
+    """F10: APPROVE or DENY landing during rebind_waiting_request returns the decided request with no 2nd Inbox card."""
+
+    from storage.access_repository import AccessRepository
+
+    worker_1 = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id="ctx-rebind")
+    first = requests.submit(
+        requester=worker_1, person=OWNER, target=SCHEDULES, level=AccessLevel.READ, reason="r", task_id="t-rebind"
+    )
+    assert first.request is not None and first.request.status is AccessRequestStatus.WAITING
+
+    real_rebind = AccessRepository.rebind_requests
+
+    def _decide_during_rebind(self, team_id, request_ids, **kw):
+        requests.decide(first.request.request_id, OWNER, choice)
+        return real_rebind(self, team_id, request_ids, **kw)
+
+    monkeypatch.setattr(AccessRepository, "rebind_requests", _decide_during_rebind)
+    worker_2 = AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="ctx-rebind")
+    retried = requests.submit(
+        requester=worker_2, person=OWNER, target=SCHEDULES, level=AccessLevel.READ, reason="r", task_id="t-rebind"
+    )
+    expected_status = AccessRequestStatus.GRANTED if choice is AccessReviewChoice.APPROVE else AccessRequestStatus.DENIED
+    assert retried.request is not None
+    assert retried.request.request_id == first.request.request_id
+    assert retried.request.status is expected_status
+    rows = requests.service.store.list_requests(TEAM)
+    assert [(r.request_id, r.status) for r in rows] == [(first.request.request_id, expected_status)]

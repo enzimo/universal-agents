@@ -573,3 +573,49 @@ def test_c12_supersede_step_refuses_completed_step(tmp_path: Path) -> None:
     after = workflow(lead, flow["workflow_id"])
     assert after.step(step_id).state is WorkflowStepState.COMPLETE
     assert after.step(step_id).superseded is False
+
+
+def test_f3_reused_access_request_after_crash_before_link_links_and_denial_blocks_step(
+    lead, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3: crash after create_request before _stored still links on reuse so denial blocks the step."""
+
+    from access_control.decisions import HandDownRefused
+    from access_control.requests import AccessRequests
+    from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, AccessReviewChoice
+
+    class _Crash(BaseException):
+        pass
+
+    flow = publish(lead)
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "research", "running")
+    worker_task = lead.task_manager.get_task_info("task-lead").meta.gateway_context.task_context
+    worker = make_agent(tmp_path, agent_type=WORKER_TYPE, lead=False, task_id="task-worker", signed=worker_task)
+
+    original = AccessRequests._stored
+
+    def _crash(self, request):
+        raise _Crash()
+
+    monkeypatch.setattr(AccessRequests, "_stored", _crash)
+    with pytest.raises(_Crash):
+        ask_tool(worker, SCHEDULES, AccessLevel.READ)
+    monkeypatch.setattr(AccessRequests, "_stored", original)
+    [stored] = access_runtime.runtime_requests(worker).service.store.list_requests(TEAM)
+    assert stored.status is AccessRequestStatus.WAITING
+    assert workflow(lead, flow["workflow_id"]).step("research").request_ids == ()
+
+    # Retry reuses the row and links it to the workflow step.
+    retried = ask_tool(worker, SCHEDULES, AccessLevel.READ)
+    assert retried.request_id == stored.request_id
+    record = workflow(lead, flow["workflow_id"])
+    assert record.step("research").request_ids == (stored.request_id,)
+    assert record.unassigned_request_ids == ()
+
+    # Denying the reused request closes the step and refuses a repeat ask.
+    people_side(lead).decide(stored.request_id, OWNER, AccessReviewChoice.DENY)
+    with pytest.raises(HandDownRefused):
+        ask_tool(worker, SCHEDULES, AccessLevel.READ)
+    after = workflow(lead, flow["workflow_id"])
+    assert after.step("research").blocked_by_person is True

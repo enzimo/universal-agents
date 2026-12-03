@@ -288,6 +288,11 @@ class AccessRequests:
                 request.task_id,
             )
 
+    def notify_stored(self, request: AccessRequestV1) -> None:
+        """Notify the workflow watcher that ``request`` is stored (idempotent on reuse)."""
+
+        self._stored(request)
+
     def _stored(self, request: AccessRequestV1) -> None:
         if self.watcher is None:
             return
@@ -455,7 +460,13 @@ class AccessRequests:
         )
 
     def _check_request(
-        self, target: TargetRefV1, lifetime: GrantLifetime, task_id: str | None, hours: int | None
+        self,
+        target: TargetRefV1,
+        lifetime: GrantLifetime,
+        task_id: str | None,
+        hours: int | None,
+        *,
+        now: datetime | None = None,
     ) -> datetime | None:
         """Validate what is asked for; returns the expiry for access until a time."""
 
@@ -477,7 +488,25 @@ class AccessRequests:
             raise ValueError("Access for one task can only be asked for while working on a task.")
         if lifetime is GrantLifetime.UNTIL and not (hours and 1 <= hours <= MAX_REQUEST_HOURS):
             raise ValueError(f"Access for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
-        return self.service.clock() + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
+        base_time = now if now is not None else self.service.clock()
+        return base_time + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
+
+    def _holds_and_person_lacks(
+        self,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        *,
+        work_id: str | None,
+        hand_on: bool,
+    ) -> tuple[bool, bool]:
+        person_id = person.person_id if person else None
+        agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
+            not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
+        )
+        person_lacks = person is not None and not self.service.holds(person, target, level, task_id=work_id)
+        return agent_holds and not person_lacks, person_lacks
 
     def rebind_waiting_request(
         self, request: AccessRequestV1, requester: AgentPrincipal
@@ -499,6 +528,106 @@ class AccessRequests:
             return current
         return request
 
+    @staticmethod
+    def _matches_until_hours(candidate: AccessRequestV1, hours: int | None, *, now: datetime) -> bool:
+        if candidate.lifetime is not GrantLifetime.UNTIL:
+            return True
+        if hours is None or candidate.expires_at_utc is None or candidate.expires_at_utc <= now:
+            return False
+        duration_seconds = (candidate.expires_at_utc - candidate.created_at_utc).total_seconds()
+        return abs(duration_seconds - hours * 3600) <= 60
+
+    def _matches_waiting_access_candidate(
+        self,
+        candidate: AccessRequestV1,
+        *,
+        requester: AgentPrincipal,
+        person_id: str | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        effective_hand_on: bool,
+        lifetime: GrantLifetime | None,
+        hours: int | None,
+        now: datetime,
+    ) -> bool:
+        if (
+            candidate.status is not AccessRequestStatus.WAITING
+            or candidate.kind is not AccessRequestKind.ACCESS
+            or candidate.requester_agent_type != requester.agent_type
+            or candidate.person_id != person_id
+            or candidate.target != target
+            or candidate.level is not level
+            or candidate.hand_on != effective_hand_on
+            or (lifetime is not None and candidate.lifetime is not lifetime)
+        ):
+            return False
+        if lifetime is GrantLifetime.UNTIL:
+            return self._matches_until_hours(candidate, hours, now=now)
+        return True
+
+    def _find_or_decided_access_request(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str | None,
+        hand_on: bool = False,
+        lifetime: GrantLifetime | None = None,
+        hours: int | None = None,
+        now: datetime | None = None,
+    ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
+        """Find a matching WAITING request to reuse, or one concurrently decided during rebind."""
+
+        if not task_id:
+            return None, None
+        person_id = person.person_id if person else None
+        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        moment = now if now is not None else self.service.clock()
+        candidates = self.service.store.waiting_for_task(
+            self.service.team_id, task_id, agent_type=requester.agent_type
+        )
+        for candidate in candidates:
+            if not self._matches_waiting_access_candidate(
+                candidate,
+                requester=requester,
+                person_id=person_id,
+                target=target,
+                level=level,
+                effective_hand_on=effective_hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                now=moment,
+            ):
+                continue
+            rebound = self.rebind_waiting_request(candidate, requester)
+            if rebound is not None:
+                logger.info(
+                    "Reused existing waiting access request on retry. event=access_request_reused "
+                    "request_id=%s task_id=%s agent_type=%s target=%s level=%s",
+                    rebound.request_id,
+                    task_id,
+                    requester.agent_type,
+                    target.id,
+                    level.value,
+                )
+                return rebound, None
+            current = self.service.store.get_request(candidate.request_id)
+            if current is not None and current.status in {
+                AccessRequestStatus.GRANTED,
+                AccessRequestStatus.DENIED,
+            }:
+                logger.info(
+                    "Existing waiting access request was decided during retry reuse. "
+                    "event=access_request_decided_during_reuse request_id=%s task_id=%s status=%s",
+                    current.request_id,
+                    task_id,
+                    current.status.value,
+                )
+                return None, current
+        return None, None
+
     def find_waiting_access_request(
         self,
         *,
@@ -509,47 +638,26 @@ class AccessRequests:
         task_id: str | None,
         hand_on: bool = False,
         lifetime: GrantLifetime | None = None,
+        hours: int | None = None,
     ) -> AccessRequestV1 | None:
-        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, and lifetime.
+        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, and duration.
 
         Used to avoid duplicate Inbox cards when a worker crashes after
         ``submit`` and before the task's WAITING blocker is saved. Only WAITING
         requests are returned; decided or withdrawn rows are never reused.
         """
 
-        if not task_id:
-            return None
-        person_id = person.person_id if person else None
-        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
-        candidates = self.service.store.waiting_for_task(
-            self.service.team_id, task_id, agent_type=requester.agent_type
+        rebound, _decided = self._find_or_decided_access_request(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            task_id=task_id,
+            hand_on=hand_on,
+            lifetime=lifetime,
+            hours=hours,
         )
-        for candidate in candidates:
-            if (
-                candidate.status is not AccessRequestStatus.WAITING
-                or candidate.kind is not AccessRequestKind.ACCESS
-                or candidate.requester_agent_type != requester.agent_type
-                or candidate.person_id != person_id
-                or candidate.target != target
-                or candidate.level is not level
-                or candidate.hand_on != effective_hand_on
-                or (lifetime is not None and candidate.lifetime is not lifetime)
-            ):
-                continue
-            rebound = self.rebind_waiting_request(candidate, requester)
-            if rebound is None:
-                continue
-            logger.info(
-                "Reused existing waiting access request on retry. event=access_request_reused "
-                "request_id=%s task_id=%s agent_type=%s target=%s level=%s",
-                rebound.request_id,
-                task_id,
-                requester.agent_type,
-                target.id,
-                level.value,
-            )
-            return rebound
-        return None
+        return rebound
 
     def submit(
         self,
@@ -574,21 +682,20 @@ class AccessRequests:
         """
 
         work_id = requester.work_id
-        expires_at = self._check_request(target, lifetime, work_id, hours)
+        now = self.service.clock()
+        expires_at = self._check_request(target, lifetime, work_id, hours, now=now)
         name = self.target_name(target)
         self._refuse_when_blocked(requester, person, target, work_id)
-        person_id = person.person_id if person else None
         # hand_on: only the team lead asks for access its workers' tasks can draw on.
         hand_on = hand_on and requester.agent_type == self.lead_agent_type
-        agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
-            not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
+        already_held, person_lacks = self._holds_and_person_lacks(
+            requester, person, target, level, work_id=work_id, hand_on=hand_on
         )
-        person_lacks = person is not None and not self.service.holds(person, target, level, task_id=work_id)
-        if agent_holds and not person_lacks:
+        if already_held:
             return RequestOutcome(
                 f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
             )
-        existing = self.find_waiting_access_request(
+        existing, decided = self._find_or_decided_access_request(
             requester=requester,
             person=person,
             target=target,
@@ -596,14 +703,41 @@ class AccessRequests:
             task_id=task_id,
             hand_on=hand_on,
             lifetime=lifetime,
+            hours=hours,
+            now=now,
         )
         if existing is not None:
+            self._stored(existing)
             who = "a team administrator" if existing.person_lacks_access else "a person who can give it"
             return RequestOutcome(
                 f"Your request for {LEVEL_WORDS[existing.level]} access to {self.target_name(existing.target)} "
                 f"waits for {who}.",
                 request=existing,
                 reused=True,
+            )
+        if decided is not None:
+            self._stored(decided)
+            if decided.status is AccessRequestStatus.GRANTED:
+                return RequestOutcome(
+                    f"Your request for {LEVEL_WORDS[decided.level]} access to {self.target_name(decided.target)} "
+                    "was approved.",
+                    request=decided,
+                    reused=True,
+                    already_held=True,
+                )
+            return RequestOutcome(
+                f"Your request for {LEVEL_WORDS[decided.level]} access to {self.target_name(decided.target)} "
+                "was denied.",
+                request=decided,
+                reused=True,
+            )
+        # Re-check after candidate lookup in case an earlier request was approved right before lookup.
+        already_held, person_lacks = self._holds_and_person_lacks(
+            requester, person, target, level, work_id=work_id, hand_on=hand_on
+        )
+        if already_held:
+            return RequestOutcome(
+                f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
             )
         request = AccessRequestV1(
             request_id=new_id("access_req"),
@@ -624,7 +758,7 @@ class AccessRequests:
             tool_use_id=tool_use_id,
             person_lacks_access=person_lacks,
             hand_on=hand_on,
-            created_at_utc=self.service.clock(),
+            created_at_utc=now,
         )
         self._check(request)
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
