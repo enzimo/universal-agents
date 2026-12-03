@@ -1477,5 +1477,3 @@ async def publish_live_protocol1_task_steer(
         issued_at=utc_now(),
     )
     await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
-
-
