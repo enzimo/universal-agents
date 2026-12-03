@@ -1089,3 +1089,92 @@ def test_f4_submit_and_wait_refuses_before_building_mcp_or_saving_proposal_on_un
             )
         assert prop_res["status"] == "refused", (case_name, prop_res)
         assert service.store.list_requests(TEAM) == [], f"Proposal request leaked in {case_name}"
+
+
+def test_get_proposal_status_is_scoped_to_verified_person_and_system_work(world) -> None:
+    """F16b (A4): get_proposal_status reads only the same verified person's proposals (or system work's own)."""
+
+    from types import SimpleNamespace
+
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from tests.broker_access_support import context_signer
+    from tests.task_work_support import bind_task
+
+    lead, _requests, _gate, _instance, _service = world
+    set_agent_ref(lead)
+
+    def _switch_task(task_id: str, signed_context: object | None) -> None:
+        meta = MessageMeta(conversation_id=f"conv-{task_id}")
+        if signed_context is not None:
+            meta.gateway_context = SimpleNamespace(task_context=signed_context)
+        lead.task_manager.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST),
+            MessageHeader(),
+            meta,
+            owner_person_id=None,
+        )
+        lead.test_task_id = task_id
+        bind_task(task_id)
+
+    # Person A (OWNER) submits a proposal.
+    proposal_a = propose(Context("tooluse-scope-a"))
+    assert proposal_a["status"] == "waiting", proposal_a
+    proposal_a_id = proposal_a["proposal_id"]
+
+    # Person A reads it on the same task and on a later task for Person A.
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "waiting"
+    _switch_task(
+        "task-person-a-later",
+        context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "waiting"
+
+    # Person B cannot read Person A's proposal (answers as unknown).
+    _switch_task(
+        "task-person-b",
+        context_signer().issue(team_id=TEAM, person_id="usr_person_b", person_roles=("member",)),
+    )
+    as_person_b = json.loads(get_proposal_status(proposal_a_id))
+    assert as_person_b["status"] == "unknown", as_person_b
+
+    # System work (person_id=None) cannot read Person A's proposal, and can submit + read its own.
+    _switch_task(
+        "task-system-1",
+        context_signer().issue(team_id=TEAM, person_id=None, person_roles=()),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "unknown"
+    proposal_sys = propose(Context("tooluse-scope-sys"))
+    assert proposal_sys["status"] == "waiting", proposal_sys
+    proposal_sys_id = proposal_sys["proposal_id"]
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "waiting"
+
+    # Person A cannot read system work's proposal.
+    _switch_task(
+        "task-person-a-check-sys",
+        context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles),
+    )
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "unknown"
+
+    # After approval, Person A reads "applied" on a later task while Person B still gets "unknown".
+    _requests().decide(proposal_a["request_id"], OWNER, AccessReviewChoice.APPROVE)
+    _switch_task(
+        "task-person-a-after-approval",
+        context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "applied"
+    _switch_task(
+        "task-person-b-after-approval",
+        context_signer().issue(team_id=TEAM, person_id="usr_person_b", person_roles=("member",)),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "unknown"
+
+    # A task without a verified signed context (missing or forged) is refused rather than collapsing to system work.
+    _switch_task("task-unsigned", None)
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "refused"
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "refused"
+    forged = context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles)
+    _switch_task("task-forged", forged.model_copy(update={"signature": "00" * 64}))
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "refused"
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "refused"

@@ -67,6 +67,14 @@ UNEXPECTED_STRANDS_INTERRUPT_MESSAGE = (
     "This request stopped because of an internal fault while a tool was running. "
     "Send it again if you still need it."
 )
+INTERNAL_FAULT_MESSAGE_WITH_TASK = (
+    "This request stopped because of an internal fault ({error_type}, task {task_id}). "
+    "Send it again if you still need it."
+)
+INTERNAL_FAULT_MESSAGE = (
+    "This request stopped because of an internal fault ({error_type}). "
+    "Send it again if you still need it."
+)
 
 
 # A turn that raises one of these handed its task on (outbox recovery paused
@@ -84,7 +92,7 @@ def _model_key_error(error: BaseException) -> ModelKeyError | None:
     return next((item for item in iter_exception_chain(error) if isinstance(item, ModelKeyError)), None)
 
 
-def task_runtime_error_message(error: Exception) -> str:
+def task_runtime_error_message(error: Exception, *, task_id: str | None = None) -> str:
     """The error text the requester sees for a failed turn."""
 
     key_error = _model_key_error(error)
@@ -98,7 +106,13 @@ def task_runtime_error_message(error: Exception) -> str:
         return UNEXPECTED_STRANDS_INTERRUPT_MESSAGE
     if isinstance(error, MaxTokensReachedException):
         return f"Runtime error: {MODEL_OUTPUT_LIMIT_MESSAGE}"
-    return f"Runtime error: {error}"
+    clean_task_id = str(task_id or "").strip()
+    if clean_task_id:
+        return INTERNAL_FAULT_MESSAGE_WITH_TASK.format(
+            error_type=type(error).__name__,
+            task_id=clean_task_id,
+        )
+    return INTERNAL_FAULT_MESSAGE.format(error_type=type(error).__name__)
 
 
 def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
@@ -170,7 +184,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
         return
     _log_turn_failure(agent, task_id, error)
     now_ts = datetime.now(timezone.utc).isoformat()
-    runtime_error = task_runtime_error_message(error)
+    runtime_error = task_runtime_error_message(error, task_id=task_id)
     try:
         await agent.task_manager.operations_runtime.run(agent.task_manager.fail_task, task_id, runtime_error, now_ts)
     except RuntimeCustodyLost as lost:
@@ -313,6 +327,8 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
 
 
 __all__ = [
+    "INTERNAL_FAULT_MESSAGE",
+    "INTERNAL_FAULT_MESSAGE_WITH_TASK",
     "MODEL_OUTPUT_LIMIT_MESSAGE",
     "ORPHANED_SLOT_MESSAGE",
     "TURN_HANDED_OFF",
