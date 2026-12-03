@@ -60,6 +60,7 @@ from custom_agents.schedule_store import ScheduleStore
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
+from storage.plan_repository import create_plan_repository
 from default_values import TRANSPORT_DEFAULTS
 from installation_authority.expected_hosts import read_expected_hosts, validate_expected_host_edges
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -85,6 +86,7 @@ from team_services.partitions import PartitionService
 from team_services.relays import Relays
 from team_services.scheduler import SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
+from team_services.tasks import TaskOperations, TeamTaskStopper
 from team_services.topics import TopicOperations
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
@@ -538,6 +540,29 @@ def team_operations(
         )
         custody_service.set_holder_window_checker(custody_operations.holder_custody_window_open_until)
         families.append(custody_operations.family())
+        plan_repository = create_plan_repository(storage_settings=storage, logger=_LOGGER)
+        task_stopper = TeamTaskStopper(
+            team_id=team_id,
+            custody_repository=custody_repo,
+            custody_service=custody_service,
+            people=people,
+            runtime_state_repository=runtime_state_repo,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        task_operations = TaskOperations(
+            team_id=team_id,
+            custody_repository=custody_repo,
+            custody_service=custody_service,
+            stopper=task_stopper,
+            people=people,
+            schedule_store=schedule_store,
+            plan_repository=plan_repository,
+            lead_agent_type=config.manager.named_agent_type,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(task_operations.family())
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,

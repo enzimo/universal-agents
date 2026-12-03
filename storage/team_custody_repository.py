@@ -132,11 +132,14 @@ class CustodySequenceChanged(RuntimeError):
         self.current_custody_sequence = current_custody_sequence
 
 
+StopAuthorizationMode = Literal["work_team_copy", "team_services_command"]
+
 StopAction = Literal[
     "withdrawn",
     "forwarded_to_holder",
     "early_stop_recorded",
     "already_terminal",
+    "not_found",
     "noop_team_services",
     "duplicate",
     "conflict",
@@ -1033,6 +1036,82 @@ class TeamCustodyRepository:
                 (team_id, *ids),
             ).fetchall()
         return {str(row["task_id"]): _row_to_record(row) for row in rows}
+
+    def list_open_for_person(self, team_id: str, person_ref: str) -> list[TeamTaskCustodyRecord]:
+        """Return open custody rows for ``person_ref`` using ``idx_team_services_task_custody_person``."""
+
+        if not team_id or not person_ref:
+            return []
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND person_ref = {p}
+                      AND state IN ({p}, {p}, {p})
+                    ORDER BY updated_at DESC, task_id ASC""",
+                (team_id, person_ref, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def list_by_root_tasks(
+        self,
+        team_id: str,
+        root_task_ids: Iterable[str],
+        *,
+        open_only: bool = False,
+    ) -> list[TeamTaskCustodyRecord]:
+        """Return custody rows belonging to ``root_task_ids`` using ``idx_team_services_task_custody_root``."""
+
+        ids = sorted({str(root_id) for root_id in root_task_ids if root_id})
+        if not team_id or not ids:
+            return []
+        p = self.dialect.bind
+        placeholders = ",".join(p for _ in ids)
+        state_clause = f" AND state IN ({p}, {p}, {p})" if open_only else ""
+        params: list[Any] = [team_id, *ids]
+        if open_only:
+            params.extend((STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND root_task_id IN ({placeholders}){state_clause}
+                    ORDER BY root_task_id ASC, task_id ASC""",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def list_open_by_objective(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        person_ref: Optional[str] = None,
+    ) -> list[TeamTaskCustodyRecord]:
+        """Return open custody rows linked to ``objective_id`` (optionally scoped to ``person_ref``)."""
+
+        if not team_id or not objective_id:
+            return []
+        p = self.dialect.bind
+        clauses = [
+            f"team_id = {p}",
+            f"objective_id = {p}",
+            f"state IN ({p}, {p}, {p})",
+        ]
+        params: list[Any] = [team_id, objective_id, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK]
+        if person_ref is not None:
+            clauses.append(f"person_ref = {p}")
+            params.append(person_ref)
+        where_sql = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE {where_sql}
+                    ORDER BY updated_at DESC, task_id ASC""",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
 
     def holds_root_task(
         self,
@@ -2712,20 +2791,133 @@ class TeamCustodyRepository:
             conn.commit()
         return expired
 
+    def _apply_stop_transition_in_tx(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        row: TeamTaskCustodyRecord,
+        now_text: str,
+        replay_status: ReplayStatus,
+        build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+        scrub_authority: bool = False,
+    ) -> CustodyStopResult:
+        """Apply the single shared custody stop state transition inside an open write transaction (C01, C06).
+
+        - Terminal rows return ``already_terminal`` unchanged.
+        - Unclaimed rows (``queued`` or ``handed_back``) transition immediately to
+          ``STATE_WITHDRAWN`` with ``authority_token_json = NULL`` and ``team_view_delete_after = now``.
+        - Claimed rows stay ``STATE_CLAIMED`` with ``stop_requested_at`` set (preserving holder
+          and ``custody_token`` so the holder's cancelled ``task.result`` transitions cleanly)
+          and atomically enqueue ``task.stop`` via ``build_forward_stop_outbox``; departure passes
+          ``scrub_authority=True`` to scrub ``authority_token_json`` immediately.
+        """
+
+        p = self.dialect.bind
+        if row.is_terminal:
+            return CustodyStopResult("already_terminal", row, None, replay_status)
+
+        if row.state in (STATE_QUEUED, STATE_HANDED_BACK):
+            conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET state = {p},
+                        progress_state = 'cancelled',
+                        holder_agent_id = NULL,
+                        holder_runtime_id = NULL,
+                        holder_agent_type = NULL,
+                        holder_session_id = NULL,
+                        custody_window_json = NULL,
+                        authority_token_json = NULL,
+                        stop_requested_at = COALESCE(stop_requested_at, {p}),
+                        team_view_sequence = team_view_sequence + 1,
+                        team_view_dirty = 1,
+                        team_view_delete_after = {p},
+                        ended_at = {p},
+                        updated_at = {p}
+                    WHERE team_id = {p} AND task_id = {p}""",
+                (STATE_WITHDRAWN, now_text, now_text, now_text, now_text, team_id, row.task_id),
+            )
+            updated = self._select_one(conn, team_id, row.task_id)
+            return CustodyStopResult("withdrawn", updated, None, replay_status)
+
+        # row.state == STATE_CLAIMED (C01): keep claimed + holder + custody_token intact
+        # so the holder's cancelled task.result transitions cleanly to STATE_CANCELLED.
+        authority_clause = ", authority_token_json = NULL" if scrub_authority else ""
+        conn.execute(
+            f"""UPDATE {TEAM_CUSTODY_TABLE}
+                SET stop_requested_at = COALESCE(stop_requested_at, {p}),
+                    updated_at = {p}{authority_clause}
+                WHERE team_id = {p} AND task_id = {p}""",
+            (now_text, now_text, team_id, row.task_id),
+        )
+        updated = self._select_one(conn, team_id, row.task_id)
+        assert updated is not None
+        outbox_entry = (
+            insert_outbox_entry_in_tx(conn, self.dialect, build_forward_stop_outbox(updated))
+            if build_forward_stop_outbox is not None and updated.holder_agent_id
+            else None
+        )
+        return CustodyStopResult("forwarded_to_holder", updated, outbox_entry, replay_status)
+
+    def _insert_early_stop_in_tx(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        task_id: str,
+        sender_key: str,
+        sender_agent_id: Optional[str],
+        sender_is_lead: bool,
+        now: datetime,
+        now_text: str,
+    ) -> None:
+        p = self.dialect.bind
+        early_exp = _iso_utc(_utc(now) + timedelta(seconds=EARLY_STOP_TTL_SECONDS))
+        conn.execute(
+            f"""INSERT INTO {TEAM_EARLY_STOPS_TABLE} (
+                    team_id, task_id, sender_key, sender_agent_id, sender_is_lead,
+                    stopped_at, expires_at
+                ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+                ON CONFLICT (team_id, task_id, sender_key) DO UPDATE SET
+                    stopped_at = excluded.stopped_at,
+                    expires_at = excluded.expires_at""",
+            (
+                team_id,
+                task_id,
+                sender_key,
+                sender_agent_id,
+                1 if sender_is_lead else 0,
+                now_text,
+                early_exp,
+            ),
+        )
+
     def depart_person_tasks(
         self,
         *,
         team_id: str,
         person_ref: str,
         now: datetime,
-    ) -> list[TeamTaskCustodyRecord]:
-        """Cancel all open custody rows for a departed person and mark their team view entries for removal."""
+        build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+    ) -> list[CustodyStopResult]:
+        """Stop all open custody rows for a departed person via the shared stop transition and purge KV entries (C01, C06).
+
+        - Unclaimed rows (``queued`` / ``handed_back``) transition to ``STATE_WITHDRAWN`` with
+          ``authority_token_json = NULL`` and immediate ``team_view_delete_after`` so post-commit
+          withdrawal removes queued messages from streams and deletes KV entries.
+        - Claimed rows stay ``STATE_CLAIMED`` with ``stop_requested_at`` set, holder and
+          ``custody_token`` preserved, ``authority_token_json = NULL``, and a signed ``task.stop``
+          atomically inserted into ``protocol1_durable_outbox`` via ``build_forward_stop_outbox``;
+          unresponsive holders are closed by ``sweep_dead_holder_stop_requested``.
+        - Terminal rows still holding a deferred ``team_view_delete_after`` are scheduled for
+          immediate KV removal.
+        """
 
         if not person_ref:
             return []
         p = self.dialect.bind
         now_text = _iso_utc(now)
-        affected: list[TeamTaskCustodyRecord] = []
+        results: list[CustodyStopResult] = []
 
         with self._connect() as conn:
             conn.begin_write()
@@ -2739,36 +2931,183 @@ class TeamCustodyRepository:
                 (team_id, person_ref, STATE_QUEUED, STATE_CLAIMED, STATE_HANDED_BACK),
             ).fetchall()
             for raw_row in rows:
-                task_id = str(raw_row["task_id"])
-                state = str(raw_row["state"])
-                next_state = STATE_CANCELLED if state in OPEN_CUSTODY_STATES else state
-                next_progress = "cancelled" if state in OPEN_CUSTODY_STATES else str(raw_row["progress_state"])
-                # F27: Clear holder fields (preserving prior_holder_agent_id) so former holders
-                # can no longer pass custody checks on departed/cancelled tasks.
+                row = _row_to_record(raw_row)
+                if row.is_open:
+                    results.append(
+                        self._apply_stop_transition_in_tx(
+                            conn,
+                            team_id=team_id,
+                            row=row,
+                            now_text=now_text,
+                            replay_status=ReplayStatus.NEW,
+                            build_forward_stop_outbox=build_forward_stop_outbox,
+                            scrub_authority=True,
+                        )
+                    )
+                    continue
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
-                        SET state = {p},
-                            progress_state = {p},
-                            prior_holder_agent_id = COALESCE(holder_agent_id, prior_holder_agent_id),
-                            holder_agent_id = NULL,
-                            holder_runtime_id = NULL,
-                            holder_agent_type = NULL,
-                            holder_session_id = NULL,
-                            custody_window_json = NULL,
-                            authority_token_json = NULL,
+                        SET authority_token_json = NULL,
                             team_view_sequence = team_view_sequence + 1,
                             team_view_dirty = 1,
                             team_view_delete_after = {p},
-                            ended_at = COALESCE(ended_at, {p}),
                             updated_at = {p}
                         WHERE team_id = {p} AND task_id = {p}""",
-                    (next_state, next_progress, now_text, now_text, now_text, team_id, task_id),
+                    (now_text, now_text, team_id, row.task_id),
                 )
-                updated = self._select_one(conn, team_id, task_id)
+                updated = self._select_one(conn, team_id, row.task_id)
                 if updated is not None:
-                    affected.append(updated)
+                    results.append(CustodyStopResult("already_terminal", updated, None, ReplayStatus.NEW))
             conn.commit()
-        return affected
+        return results
+
+    def _record_task_stop(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        authorization_mode: StopAuthorizationMode,
+        now: datetime,
+        sender_agent_id: Optional[str] = None,
+        sender_is_team_services: bool = False,
+        sender_is_lead: bool = False,
+        authority_root_task_id: Optional[str] = None,
+        replay_admission: Optional[ReplayAdmission] = None,
+        build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+        record_early_stop_if_missing: bool = False,
+        scrub_authority: bool = False,
+    ) -> CustodyStopResult:
+        """Shared transactional entry point for both ``work.team`` stop copies and ``team_services`` stop commands (C06)."""
+
+        now_text = _iso_utc(now)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            if authorization_mode == "work_team_copy":
+                prior_replay = self._existing_replay_status(conn, replay_admission)
+                if prior_replay is not None:
+                    row = self._select_one(conn, team_id, task_id)
+                    conn.commit()
+                    action: StopAction = "duplicate" if prior_replay is ReplayStatus.DUPLICATE else "conflict"
+                    return CustodyStopResult(action, row, None, prior_replay)
+
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+
+            if authorization_mode == "work_team_copy":
+                if sender_is_team_services:
+                    status = (
+                        record_replay(conn, self.dialect, replay_admission)
+                        if replay_admission is not None
+                        else ReplayStatus.NEW
+                    )
+                    conn.commit()
+                    return CustodyStopResult("noop_team_services", row, None, status)
+
+                if row is None:
+                    if not sender_is_lead and not sender_agent_id:
+                        conn.rollback()
+                        return CustodyStopResult(
+                            "refused",
+                            None,
+                            None,
+                            ReplayStatus.NEW,
+                            refusal_code="not_holder",
+                            refusal_reason=f"unauthorized sender {sender_agent_id!r} for unknown task {task_id!r}",
+                        )
+                    status = (
+                        record_replay(conn, self.dialect, replay_admission)
+                        if replay_admission is not None
+                        else ReplayStatus.NEW
+                    )
+                    if status is not ReplayStatus.NEW:
+                        conn.commit()
+                        action = "duplicate" if status is ReplayStatus.DUPLICATE else "conflict"
+                        return CustodyStopResult(action, None, None, status)
+                    sender_key = "__lead__" if sender_is_lead else str(sender_agent_id)
+                    self._insert_early_stop_in_tx(
+                        conn,
+                        team_id=team_id,
+                        task_id=task_id,
+                        sender_key=sender_key,
+                        sender_agent_id=sender_agent_id,
+                        sender_is_lead=sender_is_lead,
+                        now=now,
+                        now_text=now_text,
+                    )
+                    conn.commit()
+                    return CustodyStopResult("early_stop_recorded", None, None, status)
+
+                if authority_root_task_id is not None and row.root_task_id != authority_root_task_id:
+                    conn.rollback()
+                    return CustodyStopResult(
+                        "refused",
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="not_holder",
+                        refusal_reason=(
+                            f"authority root_task {authority_root_task_id!r} does not match "
+                            f"task root_task_id {row.root_task_id!r}"
+                        ),
+                    )
+
+                authorized = sender_is_lead or (
+                    bool(sender_agent_id)
+                    and row.requester_target == "agent"
+                    and row.requester_id == sender_agent_id
+                )
+                if not authorized:
+                    conn.rollback()
+                    return CustodyStopResult(
+                        "refused",
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="not_holder",
+                        refusal_reason=(
+                            f"sender {sender_agent_id!r} is neither team lead nor requester {row.requester_id!r}"
+                        ),
+                    )
+
+                status = (
+                    record_replay(conn, self.dialect, replay_admission)
+                    if replay_admission is not None
+                    else ReplayStatus.NEW
+                )
+                if status is not ReplayStatus.NEW:
+                    conn.commit()
+                    action = "duplicate" if status is ReplayStatus.DUPLICATE else "conflict"
+                    return CustodyStopResult(action, row, None, status)
+            else:
+                status = ReplayStatus.NEW
+                if row is None:
+                    if record_early_stop_if_missing:
+                        self._insert_early_stop_in_tx(
+                            conn,
+                            team_id=team_id,
+                            task_id=task_id,
+                            sender_key="__lead__",
+                            sender_agent_id=None,
+                            sender_is_lead=True,
+                            now=now,
+                            now_text=now_text,
+                        )
+                        conn.commit()
+                        return CustodyStopResult("early_stop_recorded", None, None, status)
+                    conn.commit()
+                    return CustodyStopResult("not_found", None, None, status)
+
+            result = self._apply_stop_transition_in_tx(
+                conn,
+                team_id=team_id,
+                row=row,
+                now_text=now_text,
+                replay_status=status,
+                build_forward_stop_outbox=build_forward_stop_outbox,
+                scrub_authority=scrub_authority,
+            )
+            conn.commit()
+            return result
 
     def record_task_stop_copy(
         self,
@@ -2783,170 +3122,42 @@ class TeamCustodyRepository:
         replay_admission: Optional[ReplayAdmission] = None,
         build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyStopResult:
-        """Apply a ``task.stop`` copy on ``work.team`` (A1, Decision 53, C01).
+        """Apply a ``task.stop`` copy on ``work.team`` (A1, Decision 53, C01, C06)."""
 
-        - Unclaimed tasks (``queued`` or ``handed_back``) transition immediately to
-          ``STATE_WITHDRAWN`` so racing claimants receive ``custody.moved(reason='withdrawn')``
-          and the caller withdraws queued messages from the work stream.
-        - Claimed tasks stay ``STATE_CLAIMED`` with ``stop_requested_at`` set (preserving
-          holder and ``custody_token`` so the holder's cancelled ``task.result`` transitions
-          cleanly without dead-lettering) while atomically forwarding ``task.stop`` to the
-          active holder's control queue.
-        """
+        return self._record_task_stop(
+            team_id=team_id,
+            task_id=task_id,
+            authorization_mode="work_team_copy",
+            now=now,
+            sender_agent_id=sender_agent_id,
+            sender_is_team_services=sender_is_team_services,
+            sender_is_lead=sender_is_lead,
+            authority_root_task_id=authority_root_task_id,
+            replay_admission=replay_admission,
+            build_forward_stop_outbox=build_forward_stop_outbox,
+        )
 
-        p = self.dialect.bind
-        now_text = _iso_utc(now)
+    def record_service_task_stop(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        now: datetime,
+        build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+        record_early_stop_if_missing: bool = False,
+        scrub_authority: bool = False,
+    ) -> CustodyStopResult:
+        """Apply a team-services command stop (``tasks.cancel``, Objective stop, departure) via the shared transition (C06)."""
 
-        with self._connect() as conn:
-            conn.begin_write()
-            prior_replay = self._existing_replay_status(conn, replay_admission)
-            if prior_replay is not None:
-                row = self._select_one(conn, team_id, task_id)
-                conn.commit()
-                action: StopAction = "duplicate" if prior_replay is ReplayStatus.DUPLICATE else "conflict"
-                return CustodyStopResult(action, row, None, prior_replay)
-
-            row = self._select_one(conn, team_id, task_id, for_update=True)
-            if sender_is_team_services:
-                status = (
-                    record_replay(conn, self.dialect, replay_admission)
-                    if replay_admission is not None
-                    else ReplayStatus.NEW
-                )
-                conn.commit()
-                return CustodyStopResult("noop_team_services", row, None, status)
-
-            if row is None:
-                if not sender_is_lead and not sender_agent_id:
-                    conn.rollback()
-                    return CustodyStopResult(
-                        "refused",
-                        None,
-                        None,
-                        ReplayStatus.NEW,
-                        refusal_code="not_holder",
-                        refusal_reason=f"unauthorized sender {sender_agent_id!r} for unknown task {task_id!r}",
-                    )
-                status = (
-                    record_replay(conn, self.dialect, replay_admission)
-                    if replay_admission is not None
-                    else ReplayStatus.NEW
-                )
-                if status is not ReplayStatus.NEW:
-                    conn.commit()
-                    action = "duplicate" if status is ReplayStatus.DUPLICATE else "conflict"
-                    return CustodyStopResult(action, None, None, status)
-                sender_key = "__lead__" if sender_is_lead else str(sender_agent_id)
-                early_exp = _iso_utc(_utc(now) + timedelta(seconds=EARLY_STOP_TTL_SECONDS))
-                conn.execute(
-                    f"""INSERT INTO {TEAM_EARLY_STOPS_TABLE} (
-                            team_id, task_id, sender_key, sender_agent_id, sender_is_lead,
-                            stopped_at, expires_at
-                        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
-                        ON CONFLICT (team_id, task_id, sender_key) DO UPDATE SET
-                            stopped_at = excluded.stopped_at,
-                            expires_at = excluded.expires_at""",
-                    (
-                        team_id,
-                        task_id,
-                        sender_key,
-                        sender_agent_id,
-                        1 if sender_is_lead else 0,
-                        now_text,
-                        early_exp,
-                    ),
-                )
-                conn.commit()
-                return CustodyStopResult("early_stop_recorded", None, None, status)
-
-            if authority_root_task_id is not None and row.root_task_id != authority_root_task_id:
-                conn.rollback()
-                return CustodyStopResult(
-                    "refused",
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="not_holder",
-                    refusal_reason=(
-                        f"authority root_task {authority_root_task_id!r} does not match "
-                        f"task root_task_id {row.root_task_id!r}"
-                    ),
-                )
-
-            authorized = sender_is_lead or (
-                bool(sender_agent_id)
-                and row.requester_target == "agent"
-                and row.requester_id == sender_agent_id
-            )
-            if not authorized:
-                conn.rollback()
-                return CustodyStopResult(
-                    "refused",
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="not_holder",
-                    refusal_reason=(
-                        f"sender {sender_agent_id!r} is neither team lead nor requester {row.requester_id!r}"
-                    ),
-                )
-
-            status = (
-                record_replay(conn, self.dialect, replay_admission)
-                if replay_admission is not None
-                else ReplayStatus.NEW
-            )
-            if status is not ReplayStatus.NEW:
-                conn.commit()
-                action = "duplicate" if status is ReplayStatus.DUPLICATE else "conflict"
-                return CustodyStopResult(action, row, None, status)
-
-            if row.is_terminal:
-                conn.commit()
-                return CustodyStopResult("already_terminal", row, None, status)
-
-            if row.state in (STATE_QUEUED, STATE_HANDED_BACK):
-                conn.execute(
-                    f"""UPDATE {TEAM_CUSTODY_TABLE}
-                        SET state = {p},
-                            progress_state = 'cancelled',
-                            holder_agent_id = NULL,
-                            holder_runtime_id = NULL,
-                            holder_agent_type = NULL,
-                            holder_session_id = NULL,
-                            custody_window_json = NULL,
-                            authority_token_json = NULL,
-                            stop_requested_at = COALESCE(stop_requested_at, {p}),
-                            team_view_sequence = team_view_sequence + 1,
-                            team_view_dirty = 1,
-                            team_view_delete_after = {p},
-                            ended_at = {p},
-                            updated_at = {p}
-                        WHERE team_id = {p} AND task_id = {p}""",
-                    (STATE_WITHDRAWN, now_text, now_text, now_text, now_text, team_id, task_id),
-                )
-                updated = self._select_one(conn, team_id, task_id)
-                conn.commit()
-                return CustodyStopResult("withdrawn", updated, None, status)
-
-            # row.state == STATE_CLAIMED (C01): keep claimed + holder + custody_token intact
-            # so the holder's cancelled task.result transitions cleanly to STATE_CANCELLED.
-            conn.execute(
-                f"""UPDATE {TEAM_CUSTODY_TABLE}
-                    SET stop_requested_at = COALESCE(stop_requested_at, {p}),
-                        updated_at = {p}
-                    WHERE team_id = {p} AND task_id = {p}""",
-                (now_text, now_text, team_id, task_id),
-            )
-            updated = self._select_one(conn, team_id, task_id)
-            assert updated is not None
-            outbox_entry = (
-                insert_outbox_entry_in_tx(conn, self.dialect, build_forward_stop_outbox(updated))
-                if build_forward_stop_outbox is not None and updated.holder_agent_id
-                else None
-            )
-            conn.commit()
-            return CustodyStopResult("forwarded_to_holder", updated, outbox_entry, status)
+        return self._record_task_stop(
+            team_id=team_id,
+            task_id=task_id,
+            authorization_mode="team_services_command",
+            now=now,
+            build_forward_stop_outbox=build_forward_stop_outbox,
+            record_early_stop_if_missing=record_early_stop_if_missing,
+            scrub_authority=scrub_authority,
+        )
 
     def decide_custody_reassign(
         self,
@@ -3497,6 +3708,7 @@ __all__ = [
     "STATE_WITHDRAWN",
     "ScheduleOccurrenceHandbackSeed",
     "StopAction",
+    "StopAuthorizationMode",
     "TEAM_CUSTODY_TABLE",
     "TEAM_EARLY_STOPS_TABLE",
     "TERMINAL_CUSTODY_STATES",
