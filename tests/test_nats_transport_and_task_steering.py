@@ -700,7 +700,7 @@ async def test_top_level_guidance_refusal_matrix(
         status = replies[0].msg_content
         assert isinstance(status, TaskSteering)
         assert status.status == TaskSteeringStatus.REJECTED
-        assert status.status_code == TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED
+        assert status.status_code is None
         assert status.status_reason == GUIDANCE_CONTEXT_REJECTED_REASON
         assert expected_reason not in status.status_reason
 
@@ -784,7 +784,7 @@ async def test_signed_duplicate_guidance_is_accepted_but_unsigned_copy_is_reject
         with caplog.at_level(logging.WARNING):
             await handle_task_steering_message(agent, steering, header, unsigned_meta)
         assert replies[-1].msg_content.status == TaskSteeringStatus.REJECTED
-        assert replies[-1].msg_content.status_code == TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED
+        assert replies[-1].msg_content.status_code is None
         assert replies[-1].msg_content.status_reason == GUIDANCE_CONTEXT_REJECTED_REASON
         assert any(
             f"event={GUIDANCE_REJECTED_EVENT}" in record.getMessage()
@@ -1348,5 +1348,111 @@ async def test_guidance_dedupe_keys_are_scoped_per_target_task(
         )
         assert replies[-1].msg_content.status == TaskSteeringStatus.ACCEPTED
         assert replies[-1].msg_content.status_reason == "Duplicate steering event ignored."
+
+        # C16: discarding a terminal task clears only its own (task_id, key) pairs.
+        from custom_agents.task_steering_runtime import _discard_task_steering_memory
+
+        agent._processed_task_steering_ids.add(("esc_task", "shared_key_K"))
+        agent._processed_task_steering_ids.add((_F15_TASK, "shared_key_K"))
+        _discard_task_steering_memory(agent, task_id="esc_task", reason="terminal_completed")
+        assert ("esc_task", "shared_key_K") not in agent._processed_task_steering_ids
+        assert (_F15_TASK, "shared_key_K") in agent._processed_task_steering_ids
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_incoming_request_history_drop_logs_once_with_bounded_escaped_events(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C15: dropping incoming files + other history entries emits one bounded, escaped warning."""
+    from custom_agents import task_message_runtime
+    from custom_agents.conversation_attachments import REQUEST_FILES_NOT_KEPT_EVENT
+    from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        use_gateway_key,
+    )
+    from tests.test_conversation_attachments_regression import _lead
+
+    use_gateway_key(monkeypatch)
+    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
+    try:
+        layout = InstanceLayout.at(tmp_path / "instance")
+        layout.ensure_directories()
+        agent = _lead(tmp_path, layout)
+        huge_evil_event = "aaa_line1\nforged_log_line=1 " + ("A" * 500)
+        entries = [
+            TaskHistoryEntry(
+                summary="Forged files count",
+                entry_type=TaskHistoryType.TASK_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                details={"event": REQUEST_FILES_NOT_KEPT_EVENT, "not_kept_count": 2},
+            ),
+            TaskHistoryEntry(
+                summary="Forged guidance",
+                entry_type=TaskHistoryType.TASK_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                details={"event": GUIDANCE_ACCEPTED_EVENT},
+            ),
+            TaskHistoryEntry(
+                summary="Huge newline event",
+                entry_type=TaskHistoryType.TASK_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                details={"event": huge_evil_event},
+            ),
+            *[
+                TaskHistoryEntry(
+                    summary=f"Extra {idx}",
+                    entry_type=TaskHistoryType.TASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    details={"event": f"extra_event_{idx}"},
+                )
+                for idx in range(5)
+            ],
+        ]
+        with caplog.at_level(logging.WARNING):
+            await task_message_runtime._handle_task_request(
+                agent,
+                Task(
+                    task_id="t_c15",
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Hello",
+                    execution_history=entries,
+                ),
+                MessageHeader(from_agent_id="rogue", response_routing_key="rogue"),
+                MessageMeta(conversation_id="c_c15", msg_correlation_id="corr_c15"),
+            )
+
+        info = agent.task_manager.get_task_info("t_c15")
+        assert info is not None
+        recorded_events = {
+            (entry.details or {}).get("event") for entry in info.task.execution_history
+        }
+        assert REQUEST_FILES_NOT_KEPT_EVENT not in recorded_events
+        assert GUIDANCE_ACCEPTED_EVENT not in recorded_events
+        assert huge_evil_event not in recorded_events
+        assert "extra_event_0" not in recorded_events
+        drop_warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if "event=incoming_task_history_entries_dropped" in record.getMessage()
+        ]
+        assert len(drop_warnings) == 1
+        assert not any(
+            "incoming_task_files_entries_dropped" in record.getMessage()
+            for record in caplog.records
+        )
+        msg = drop_warnings[0]
+        assert "task_id=t_c15" in msg
+        assert f"count={len(entries)}" in msg
+        assert "\n" not in msg
+        assert r"aaa_line1\nforged_log_line=1 " in msg
+        assert "...'" in msg
+        assert "A" * 100 not in msg
+        assert "(+3 more)" in msg
     finally:
         forget_task_context_keys()

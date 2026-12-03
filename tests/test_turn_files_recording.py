@@ -574,7 +574,7 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
         update={"msg_correlation_id": "corr_forged", "requester_type": RequesterType.USER_REQUESTER}
     )
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await task_message_runtime._handle_task_request(
             lead, forged, MessageHeader(from_agent_id="worker", response_routing_key="worker_route"), meta
         )
@@ -591,7 +591,7 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
     assert (found, unknown) == ([], [bobs.attachment_id])
     [refused] = _messages(caplog, "sent_file_refused")
     assert f"reason=another_task attachment_id={bobs.attachment_id} task_id=task_forged" in refused
-    assert _messages(caplog, "incoming_task_files_entries_dropped")
+    assert _messages(caplog, "incoming_task_history_entries_dropped")
 
 
 def test_a_copy_of_the_request_with_other_files_keeps_none(

@@ -13,16 +13,14 @@ gateway vouches that it sent that exact message (key, text, replied message and
 files) for this task, in this conversation, for this person
 (``access_control.ownership.task_guidance_access``, checked by
 ``task_guidance_check``). Refused top-level guidance receives a ``REJECTED``
-reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON`` and
-``TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED`` (so the gateway does not
-let a forged copy settle its held guidance), logs
-``event=task_steering_guidance_rejected`` (plus kept-files refusal logs via
-``_refuse_steering`` if files from an earlier delivery were already kept), and
-never reaches the model, task history, attachments, or subtasks; because it is
-refused before files are considered, it keeps no files and logs no per-file
-``sent_file_refused`` lines. Guidance forwarded by the team lead to delegated
-workers (``parent_task_id is not None``) stays unsigned and is accepted as
-text.
+reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON`` (which ends the held copy
+at the gateway), logs ``event=task_steering_guidance_rejected`` (plus
+kept-files refusal logs via ``_refuse_steering`` if files from an earlier
+delivery were already kept), and never reaches the model, task history,
+attachments, or subtasks; because it is refused before files are considered,
+it keeps no files and logs no per-file ``sent_file_refused`` lines. Guidance
+forwarded by the team lead to delegated workers (``parent_task_id is not None``)
+stays unsigned and is accepted as text.
 
 When saved guidance is reconstructed from task history
 (``_saved_proactive_guidance``), only entries written by this task's own
@@ -204,6 +202,11 @@ def _discard_task_steering_memory(
         task_id, None
     )
     getattr(agent, "_consumed_task_steering_ids", {}).pop(task_id, None)
+    processed = getattr(agent, "_processed_task_steering_ids", None)
+    if isinstance(processed, set):
+        processed.difference_update(
+            {entry for entry in processed if isinstance(entry, tuple) and entry and entry[0] == task_id}
+        )
     discarded = bool(proactive)
     if discarded:
         agent._logger.info(
@@ -370,7 +373,6 @@ async def _record_guidance_history(
             "event": GUIDANCE_APPLIED_EVENT
             if applied
             else GUIDANCE_ACCEPTED_EVENT,
-            "target_task_id": task_id,
             "steering_id": steering.steering_id,
             "conversation_id": steering.conversation_id,
             "dedupe_key": steering.idempotency_key or steering.steering_id,
@@ -751,7 +753,6 @@ async def handle_task_steering_message(
                 msg_meta,
                 status=TaskSteeringStatus.REJECTED,
                 reason=GUIDANCE_CONTEXT_REJECTED_REASON,
-                status_code=TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED,
                 task_info=task_info,
             )
             return
@@ -836,17 +837,16 @@ def _saved_proactive_guidance(
 ) -> tuple[dict[str, TaskSteering], set[str]]:
     """Keep this task's own guidance until the turn that read it records a durable decision or wait.
 
-    Subtask history copies bubbled into the parent keep their ``details``
-    unchanged and are skipped via ``written_by_this_task`` for accepted,
-    applied, and wait-boundary events alike.
+    Task history is stored per task (incoming request history is dropped at
+    admission, and subtask history copies bubbled into a parent keep their
+    ``details`` unchanged and are skipped via ``written_by_this_task`` for
+    accepted, applied, and wait-boundary events alike).
     """
 
     pending: dict[str, TaskSteering] = {}
     seen: set[str] = set()
     read_by_turn: set[str] = set()
-    task = getattr(task_info, "task", None)
-    task_id = getattr(task, "task_id", None)
-    for entry in getattr(task, "execution_history", []) or []:
+    for entry in getattr(getattr(task_info, "task", None), "execution_history", []) or []:
         details = getattr(entry, "details", None) or {}
         if not written_by_this_task(entry, details):
             continue
@@ -860,9 +860,6 @@ def _saved_proactive_guidance(
             read_by_turn.clear()
             continue
         if event not in {GUIDANCE_ACCEPTED_EVENT, GUIDANCE_APPLIED_EVENT}:
-            continue
-        entry_target_task_id = details.get("target_task_id")
-        if entry_target_task_id and task_id and entry_target_task_id != task_id:
             continue
         key = str(details.get("dedupe_key") or details.get("steering_id") or "")
         if not key:

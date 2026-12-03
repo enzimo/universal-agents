@@ -51,8 +51,9 @@ Which files are kept at all, before anything is saved:
   (``access_control.ownership.escalation_result_files_access``): the lead
   answers a maintenance run's escalation for the schedule's administrator,
   and work for no person keeps none of that person's files.
-- Files history entries are written only by this runtime, so any a task
-  message arrives with are dropped (``without_incoming_files_entries``).
+- Task history entries (including files entries) are written only by this
+  runtime, so any ``execution_history`` entries a task request arrives with
+  are dropped at admission (``task_message_runtime._handle_task_request``).
 - Records that point outside this host's upload folders are dropped too
   (``keep_upload_files``), before anything is saved.
 - A top-level request goes through one admission rule for both checks
@@ -203,9 +204,6 @@ TASK_FILES_KEY = "task_files"
 # must be sent again.
 REQUEST_FILES_NOT_KEPT_EVENT = "request_files_not_kept"
 REQUEST_FILES_NOT_KEPT_KEY = "not_kept_count"
-# The task-history events only this runtime writes; a message arriving with
-# any of them has them dropped (``without_incoming_files_entries``).
-_RUNTIME_FILE_EVENTS = frozenset({TASK_FILES_EVENT, REQUEST_FILES_NOT_KEPT_EVENT})
 # The ``message_type`` of a files entry for a person's answer to a question
 # (``TaskQuery``); guidance messages use their steering type.
 QUESTION_ANSWER_MESSAGE_TYPE = "question_answer"
@@ -1148,31 +1146,6 @@ def log_refused_files(
         )
 
 
-def without_incoming_files_entries(task: Task) -> Task:
-    """``task`` without the files entries its message arrived with (module docstring).
-
-    Only this runtime writes them (``_RUNTIME_FILE_EVENTS``: files entries,
-    and the count of a request's files not kept at admission); requests and
-    delegated tasks arrive with none, so any found are dropped and logged.
-    """
-
-    history = list(task.execution_history or [])
-    kept = [
-        entry
-        for entry in history
-        if (getattr(entry, "details", None) or {}).get("event") not in _RUNTIME_FILE_EVENTS
-    ]
-    if len(kept) == len(history):
-        return task
-    logger.warning(
-        "A task arrived with files entries in its history; they were dropped. "
-        "event=incoming_task_files_entries_dropped task_id=%s count=%d",
-        task.task_id,
-        len(history) - len(kept),
-    )
-    return task.model_copy(update={"execution_history": kept})
-
-
 def _text(value: Any) -> Optional[str]:
     return str(value or "").strip() or None
 
@@ -1262,5 +1235,4 @@ __all__ = [
     "step_request",
     "task_files_details",
     "team_lead_escalation",
-    "without_incoming_files_entries",
 ]

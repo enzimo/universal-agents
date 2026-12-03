@@ -77,7 +77,6 @@ class TaskSteeringStatusCode(StrEnum):
 
     TARGET_TASK_NOT_FOUND = "target_task_not_found"
     TARGET_TASK_TERMINAL = "target_task_terminal"
-    GUIDANCE_CONTEXT_REJECTED = "guidance_context_rejected"
 
 
 class ProgressState(StrEnum):

@@ -556,14 +556,7 @@ def _lead_answer_outcome(content: TaskSteering) -> GuidanceDelivery:
         if content.status_code == TaskSteeringStatusCode.TARGET_TASK_TERMINAL:
             return GuidanceDelivery.REQUEST_FINISHED
         return GuidanceDelivery.REFUSED
-    if content.status == TaskSteeringStatus.REJECTED:
-        if content.status_code == TaskSteeringStatusCode.GUIDANCE_CONTEXT_REJECTED:
-            # A forged or unsigned copy reusing this correlation id fails the
-            # lead's signature check and draws this status code. Keep the held
-            # copy alive so a rogue sender cannot cancel real guidance.
-            return GuidanceDelivery.UNCONFIRMED
-        return GuidanceDelivery.REFUSED
-    if content.status == TaskSteeringStatus.EXPIRED:
+    if content.status in {TaskSteeringStatus.REJECTED, TaskSteeringStatus.EXPIRED}:
         return GuidanceDelivery.REFUSED
     return GuidanceDelivery.UNCONFIRMED
 
