@@ -604,12 +604,14 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     manager = TaskManager(storage_settings=storage)
     manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
 
-    def _legacy_custody_rows() -> list[tuple[str, str]]:
+    def _legacy_custody_table_exists() -> bool:
         with sqlite3.connect(db_path) as conn:
-            return conn.execute(
-                "SELECT task_id, holder_agent_id FROM runtime_task_custody WHERE team_id = ? ORDER BY task_id",
-                (TEAM,),
-            ).fetchall()
+            return (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
+                ).fetchone()
+                is not None
+            )
 
     # 1. Admit protocol 1 pool task awaiting custody (owner_person_id=None until custody.confirmed).
     p1_task = Task(
@@ -633,8 +635,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
         awaiting_custody_since=format_timestamp(NOW),
     )
     assert admitted is True
-    # ZERO rows written to legacy runtime_task_custody for protocol 1 tasks!
-    assert _legacy_custody_rows() == []
+    # Legacy runtime_task_custody table is completely retired (Step 7b A4).
+    assert _legacy_custody_table_exists() is False
 
     # 2. Task stays in task_queue (blocking pool intake and NOT stripped by reconcile_queue),
     # while get_next_task_to_process refuses to start its first model turn.
@@ -680,16 +682,16 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     assert restored_info.protocol1_root_task_id == "task_root_1"
     assert restored_info.protocol1_origin == "delegation"
 
-    # 3. Admit a legacy (7b) task alongside it: legacy task DOES claim runtime_task_custody,
-    # and get_next_task_to_process skips the awaiting_custody p1 task to run the ready legacy task!
-    legacy_task = Task(task_id="task_legacy_7b", task_type=MessageMetaType.REQUEST, problem_statement="Legacy task")
+    # 3. Admit a ready local task alongside it: get_next_task_to_process skips the awaiting_custody p1 task
+    # to run the ready task, and runtime_task_custody stays retired.
+    legacy_task = Task(task_id="task_legacy_7b", task_type=MessageMetaType.REQUEST, problem_statement="Local task")
     assert manager.add_task(
         legacy_task,
         MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
         MessageMeta(from_agent_name="lead_1", is_response_requested=True),
         owner_person_id="usr_alice",
     )
-    assert _legacy_custody_rows() == [("task_legacy_7b", "worker_1")]
+    assert _legacy_custody_table_exists() is False
     assert manager.get_next_task_to_process() == "task_legacy_7b"
     assert list(manager.task_state.task_queue) == ["task_p1_pool"]
 
@@ -726,7 +728,7 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
         sequence=1,
         custody_window={"renewed_by": "host_record", "seconds": 300},
     ) is False
-    assert _legacy_custody_rows() == [("task_legacy_7b", "worker_1")]
+    assert _legacy_custody_table_exists() is False
     confirmed_info = manager.get_task_info("task_p1_pool")
     assert confirmed_info is not None
     assert confirmed_info.awaiting_custody is False
@@ -764,11 +766,11 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     # Stale custody.moved (sequence <= 2) is ignored.
     assert drop_unconfirmed_protocol1_task(manager, "task_p1_lost", sequence=2) is False
     assert manager.get_task_info("task_p1_lost") is not None
-    # Higher sequence drops the task cleanly without touching runtime_task_custody.
+    # Higher sequence drops the task cleanly without creating runtime_task_custody.
     assert drop_unconfirmed_protocol1_task(manager, "task_p1_lost", sequence=3) is True
     assert manager.get_task_info("task_p1_lost") is None
     assert list(manager.task_state.task_queue) == []
-    assert _legacy_custody_rows() == [("task_legacy_7b", "worker_1")]
+    assert _legacy_custody_table_exists() is False
     assert may_take_pool_task(fake_worker) is True
 
 
@@ -1059,49 +1061,6 @@ def test_c22_decode_delegated_task_result_all_outcomes_and_errors_propagation(tm
     parent_info = manager.get_task_info("parent_c22")
     assert parent_info is not None
     assert parent_info.task.errors and any("upstream 502" in err for err in parent_info.task.errors)
-
-
-def test_c23_is_protocol1_custody_payload_ignores_nested_dict_true(tmp_path: Path) -> None:
-    """C23: legacy tasks whose nested details contain {'protocol1_custody': True} are NOT misclassified."""
-
-    from custom_messages.contracts.task_v1 import TaskHistoryEntry
-    from storage.runtime_state_repository import _is_protocol1_custody_payload
-
-    db_path = tmp_path / "c23.db"
-    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
-    manager = TaskManager(storage_settings=storage)
-    manager.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
-
-    tricky_legacy = Task(
-        task_id="task_legacy_nested_p1",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement="Inspect protocol1_custody metadata",
-        execution_history=[
-            TaskHistoryEntry(
-                summary="Logged diagnostic payload",
-                details={"nested": {"protocol1_custody": True}},
-            )
-        ],
-    )
-    assert manager.add_task(
-        tricky_legacy,
-        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature=""),
-        MessageMeta(from_agent_name="lead_1", is_response_requested=True),
-        owner_person_id="usr_alice",
-    )
-
-    info = manager.get_task_info("task_legacy_nested_p1")
-    assert info is not None and info.protocol1_custody is False
-    snap_json = capture_task(info).model_dump_json()
-    assert '"protocol1_custody":true' in snap_json.replace(" ", "")
-    assert _is_protocol1_custody_payload(snap_json) is False
-
-    with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            "SELECT task_id, holder_agent_id FROM runtime_task_custody WHERE team_id = ?",
-            (TEAM,),
-        ).fetchall()
-    assert rows == [("task_legacy_nested_p1", "worker_1")]
 
 
 def test_f16_task_failure_v1_round_trips_through_protocol1_task_result(tmp_path: Path) -> None:

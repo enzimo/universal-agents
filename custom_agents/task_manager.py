@@ -4345,7 +4345,47 @@ def drop_unconfirmed_protocol1_task(
         return False
     if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
         return False
+    if not require_unconfirmed and not info.awaiting_custody:
+        notify = getattr(task_manager, "notify_task_released", None)
+        if callable(notify):
+            notify(task_id)
     return task_manager.remove_task(task_id)
+
+
+def mark_protocol1_awaiting_custody(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    awaiting_since: str,
+    custody_token: Optional[int] = None,
+) -> bool:
+    """Mark an adopted task as awaiting ``team_services`` custody confirmation and persist it (A4)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None:
+        return False
+    prev = (
+        info.protocol1_custody,
+        info.awaiting_custody,
+        info.awaiting_custody_since,
+        info.custody_token,
+    )
+    info.protocol1_custody = True
+    info.awaiting_custody = True
+    info.awaiting_custody_since = awaiting_since
+    if custody_token is not None and custody_token >= 1:
+        info.custody_token = int(custody_token)
+    try:
+        task_manager._persist_runtime_state()
+    except Exception:
+        (
+            info.protocol1_custody,
+            info.awaiting_custody,
+            info.awaiting_custody_since,
+            info.custody_token,
+        ) = prev
+        raise
+    return True
 
 
 def admit_task_with_replay(

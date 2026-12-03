@@ -15,12 +15,13 @@
       "$ref": "../common.schema.json#/$defs/record_id"
     },
     "claim_purpose": {
-      "description": "Why the caller asks the scheduler for a per-run authority token: a held schedule claim (default when omitted), a lead post-turn memory review, or a lead maintenance owner escalation.",
+      "description": "Why the caller asks the scheduler for a per-run authority token: a held schedule claim (default when omitted), a lead post-turn memory review, a lead maintenance owner escalation, or a lead handback redispatch of a locally started scheduled worker run.",
       "type": "string",
       "enum": [
         "claim",
         "lead_memory_review",
-        "lead_owner_escalation"
+        "lead_owner_escalation",
+        "lead_handback_redispatch"
       ]
     },
     "root_task_id": {

@@ -350,6 +350,11 @@ class RuntimeSnapshotCoordinator:
         left_out: list[LeftOutDelegation] = []
         try:
             sources = [SnapshotSource(row.owner_agent_id, row.updated_at, decode_runtime_snapshot(row.runtime_state_json)) for row in rows]
+            source_owner_by_task: dict[str, str] = {}
+            for src in sources:
+                for item in src.snapshot.tasks:
+                    if item.task_id not in src.snapshot.subtask_to_parent_map:
+                        source_owner_by_task[item.task_id] = src.owner_agent_id
             cancelled = {
                 item.task_id for source in sources for item in source.snapshot.tasks
                 if self.operations.is_execution_cancelled(item.task_id)
@@ -377,11 +382,20 @@ class RuntimeSnapshotCoordinator:
             self._reconcile_restored_plans()
             self._persist_runtime_state()
             self._logger.info("Restored %s active tasks for %s", len(restored.task_state.tasks), self.identity.owner_agent_id)
+            taken_over_from_owner = {
+                task_id: source_owner_by_task[task_id]
+                for task_id, info in restored.task_state.tasks.items()
+                if task_id not in restored.task_state.subtask_to_parent_map
+                and task_id in source_owner_by_task
+                and source_owner_by_task[task_id] != self.identity.owner_agent_id
+                and info.state.value not in {"completed", "failed", "cancelled", "abandoned"}
+            }
             return {
                 "stored_team_id": rows[0].team_id,
                 "task_count": len(restored.task_state.tasks),
                 "source_owner_agent_ids": [row.owner_agent_id for row in rows],
                 "top_level_task_ids": sorted(task_id for task_id, info in restored.task_state.tasks.items() if info.task.parent_task_id is None),
+                "taken_over_from_owner": taken_over_from_owner,
                 # Their workers are told to stop after recovery (orphaned_subtasks).
                 "left_out_delegations": left_out,
             }
@@ -415,11 +429,30 @@ class RuntimeSnapshotCoordinator:
             if item.task_id not in source.snapshot.subtask_to_parent_map
         })
         allowed = source_owner_ids | {self.identity.owner_agent_id}
-        taken = {
-            task_id: HELD_BY_ANOTHER_AGENT
-            for task_id, row in self.runtime_state_store.get_task_custody(team_id, executed).items()
-            if row.holder_agent_id not in allowed
-        }
+        taken: dict[str, str] = {}
+        get_states = getattr(self.runtime_state_store, "get_team_custody_states", None)
+        if callable(get_states):
+            for task_id, (state, holder, stop_requested) in get_states(team_id, executed).items():
+                if state == "claimed" and holder is not None and holder not in allowed:
+                    taken[task_id] = HELD_BY_ANOTHER_AGENT
+                elif state == "handed_back":
+                    taken[task_id] = HELD_BY_ANOTHER_AGENT
+                elif stop_requested or state in {
+                    "completed",
+                    "partial",
+                    "failed",
+                    "cancelled",
+                    "rejected",
+                    "withdrawn",
+                    "expired_unsent",
+                }:
+                    taken[task_id] = ALREADY_FINISHED
+        else:
+            taken = {
+                task_id: HELD_BY_ANOTHER_AGENT
+                for task_id, row in self.runtime_state_store.get_task_custody(team_id, executed).items()
+                if row.holder_agent_id not in allowed
+            }
         for task_id in executed:
             if task_id in taken:
                 continue

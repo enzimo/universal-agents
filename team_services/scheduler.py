@@ -57,7 +57,7 @@ from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.identity import HostIdentity
-from storage.team_custody_repository import TeamCustodyRepository
+from storage.team_custody_repository import STATE_HANDED_BACK, TeamCustodyRepository
 from team_services.service import OperationFamily
 
 SCHEDULER_ADDRESS = "svc.scheduler"
@@ -295,8 +295,8 @@ class SchedulerOperations:
                 schedule_id, claim_token=claim_token, claimer_agent_id=asking_agent, now=now
             ):
                 return {"outcome": "claim_not_held", "message": "The schedule claim is not held by this agent."}
-        elif claim_purpose in ("lead_memory_review", "lead_owner_escalation"):
-            # C04: non-claim signing is restricted strictly to lead sessions on lead_host.
+        elif claim_purpose in ("lead_memory_review", "lead_owner_escalation", "lead_handback_redispatch"):
+            # C04 / C21: non-claim signing is restricted strictly to lead sessions on lead_host.
             if "lead_host" not in sender_roles or session_role != "lead":
                 return {
                     "outcome": "claim_not_held",
@@ -304,19 +304,65 @@ class SchedulerOperations:
                 }
             if schedule_stopped_reason(schedule, now) is not None:
                 return {"outcome": "schedule_stopped", "message": "The schedule is paused, turned off, or ended."}
-            kind = effective_system_schedule_kind(schedule)
-            if claim_purpose == "lead_memory_review":
-                if not is_system_managed_schedule(schedule) or kind not in _MEMORY_REVIEW_KINDS:
+            if claim_purpose == "lead_handback_redispatch":
+                if not requested_root_task_id:
                     return {
                         "outcome": "claim_not_held",
-                        "message": "lead_memory_review signing requires an active memory-review system schedule.",
+                        "message": "lead_handback_redispatch signing requires root_task_id.",
+                    }
+                if self._custody_repository is None:
+                    return {
+                        "outcome": "claim_not_held",
+                        "message": "Custody store is unavailable to verify handed-back scheduled run.",
+                    }
+                custody_row = self._custody_repository.get(self._team_id, requested_root_task_id)
+                if (
+                    custody_row is None
+                    or custody_row.state != STATE_HANDED_BACK
+                    or custody_row.schedule_id != schedule_id
+                    or custody_row.root_task_id != requested_root_task_id
+                    or not custody_row.prior_holder_agent_id
+                ):
+                    return {
+                        "outcome": "claim_not_held",
+                        "message": "No matching handed-back custody record exists for this scheduled run.",
+                    }
+                worker_records = getattr(self._store, "worker_records", None)
+                occurrence = (
+                    worker_records.for_task(requested_root_task_id, self._team_id)
+                    if worker_records is not None
+                    else None
+                )
+                if (
+                    occurrence is None
+                    or occurrence.schedule_id != schedule_id
+                    or occurrence.finished_at_utc is not None
+                    or not (
+                        custody_row.prior_holder_agent_id == occurrence.agent_id
+                        or (
+                            custody_row.custody_token >= 2
+                            and custody_row.requester_id == asking_agent
+                        )
+                    )
+                ):
+                    return {
+                        "outcome": "claim_not_held",
+                        "message": "No matching unfinished schedule occurrence exists for this handed-back run.",
                     }
             else:
-                if not (is_system_managed_schedule(schedule) and _is_system_work(schedule)):
-                    return {
-                        "outcome": "claim_not_held",
-                        "message": "lead_owner_escalation signing requires an active maintenance system schedule.",
-                    }
+                kind = effective_system_schedule_kind(schedule)
+                if claim_purpose == "lead_memory_review":
+                    if not is_system_managed_schedule(schedule) or kind not in _MEMORY_REVIEW_KINDS:
+                        return {
+                            "outcome": "claim_not_held",
+                            "message": "lead_memory_review signing requires an active memory-review system schedule.",
+                        }
+                else:
+                    if not (is_system_managed_schedule(schedule) and _is_system_work(schedule)):
+                        return {
+                            "outcome": "claim_not_held",
+                            "message": "lead_owner_escalation signing requires an active maintenance system schedule.",
+                        }
         else:
             return {"outcome": "claim_not_held", "message": f"Unsupported claim_purpose {claim_purpose!r}."}
 

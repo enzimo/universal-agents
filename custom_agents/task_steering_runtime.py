@@ -556,7 +556,6 @@ async def send_task_steer(
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[Any] = None,
     person_steering_id: Optional[str] = None,
-    authority: Optional[Any] = None,
 ) -> Any:
     """Send a signed protocol 1 ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``holder_agent_id`` (A2)."""
 
@@ -573,7 +572,6 @@ async def send_task_steer(
         attachments=attachments,
         replied_message=replied_message,
         person_steering_id=person_steering_id,
-        authority=authority,
     )
 
 
@@ -827,7 +825,6 @@ async def _forward_proactive_guidance_to_pending_subtasks(
                 attachments=(),
                 replied_message=steering.replied_message,
                 person_steering_id=steering.steering_id,
-                authority=None,
             )
         except Exception as exc:
             failed.append((subtask.task_id, holder_id))

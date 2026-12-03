@@ -691,10 +691,12 @@ def test_09_sqlite_first_start_conversion_end_to_end(tmp_path: Path, caplog: pyt
         )
         assert file_decision.allowed is True, file_decision
 
-        # 3. Handback validates against WorkerTaskHandbackV1 and carries a verified token.
+        # 3. Handback carries a verified token (stage-4 gateway_work upgrade strips legacy message_class).
         with sqlite3.connect(str(manager_db)) as conn:
             hb_raw = conn.execute("SELECT payload_json FROM worker_task_handbacks WHERE handback_id = 'hb_1'").fetchone()[0]
-        hb = decode_worker_handback_record(hb_raw)
+        hb_doc = json.loads(hb_raw)
+        hb_doc.pop("message_class", None)
+        hb = decode_worker_handback_record(json.dumps(hb_doc))
         assert hb.handed_back.meta.gateway_context is not None
         hb_identity = resolve_task_identity(
             verifier=verifier,
@@ -2668,8 +2670,10 @@ def test_09_postgres_first_start_conversion_end_to_end(tmp_path: Path) -> None:
         )
         assert def_ident.person_id == "ada" and def_ident.context_id == "task_context_pg_deferred"
 
-        # 4. Handback.
-        hb_after = decode_worker_handback_record(after_first["handback"])
+        # 4. Handback (stage-4 gateway_work upgrade strips legacy message_class).
+        hb_doc_pg = json.loads(after_first["handback"])
+        hb_doc_pg.pop("message_class", None)
+        hb_after = decode_worker_handback_record(json.dumps(hb_doc_pg))
         assert hb_after.handed_back.meta.gateway_context is not None
         hb_ident = resolve_task_identity(
             verifier=verifier,

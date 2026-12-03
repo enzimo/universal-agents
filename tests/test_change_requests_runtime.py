@@ -180,12 +180,14 @@ def test_lifecycle_failure_rolls_back_task_save_and_recovers_on_retry(storage, m
 def test_failure_after_both_writes_rolls_back_admission(storage, monkeypatch):
     repo = create_runtime_state_repository(storage)
     root = record(signed_request())
+    real_write_records = repo._write_task_records
 
-    def crash(*_args, **_kwargs):
+    def crash_after_writes(*args, **kwargs):
+        real_write_records(*args, **kwargs)
         raise RuntimeError("crash before commit")
 
     with monkeypatch.context() as failure:
-        failure.setattr(repo, "_sync_task_custody", crash)
+        failure.setattr(repo, "_write_task_records", crash_after_writes)
         with pytest.raises(RuntimeError, match="crash before commit"):
             save(repo, root)
     assert rows(storage) == {}

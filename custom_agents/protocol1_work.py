@@ -1609,6 +1609,8 @@ class AgentProtocol1WorkBridge:
         on_task_stop: Optional[TaskStopHandler] = None,
         on_task_steer: Optional[TaskSteerHandler] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
+        custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
+        custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
         person_resolver: Optional[Callable[[str], Optional[str]]] = None,
         gone_agent_ids: Sequence[str] = (),
@@ -1659,6 +1661,8 @@ class AgentProtocol1WorkBridge:
         self._on_task_stop = on_task_stop
         self._on_task_steer = on_task_steer
         self._on_control_delivery = on_control_delivery
+        self._custody_decide_sender = custody_decide_sender
+        self._custody_row_lookup = custody_row_lookup
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
         self._gone_agent_ids = tuple(
@@ -3361,7 +3365,6 @@ class AgentProtocol1WorkBridge:
         reason: Optional[str] = None,
         cascade_to_subtasks: bool = True,
         holder_agent_id: Optional[str] = None,
-        authority: Optional[Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
         """Send a signed ``task.stop`` to ``work.control.<holder>`` (copy-first to ``work.team``) or directly to ``work.team``.
 
@@ -3370,7 +3373,6 @@ class AgentProtocol1WorkBridge:
         expire a queued stop early if NATS is unavailable past token expiry.
         """
 
-        _ = authority
         identity = self._identity_provider()
         body = build_task_stop_body(
             task_id=task_id,
@@ -3420,7 +3422,6 @@ class AgentProtocol1WorkBridge:
         attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
         replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
         person_steering_id: Optional[str] = None,
-        authority: Optional[Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
         """Send a signed ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``work.control.<holder>``.
 
@@ -3428,7 +3429,6 @@ class AgentProtocol1WorkBridge:
         early at token end.
         """
 
-        _ = authority
         cleaned_holder = str(holder_agent_id or "").strip()
         if not cleaned_holder:
             raise ValueError("send_task_steer requires a non-empty holder_agent_id")
@@ -3627,8 +3627,39 @@ class AgentProtocol1WorkBridge:
         await pool_rx.stop()
         return True
 
+    async def request_custody_decide(
+        self,
+        *,
+        task_id: str,
+        seen_custody_token: int,
+        target_agent_id: Optional[str] = None,
+        target_pool: Optional[str] = None,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Send a signed ``custody.decide`` reassignment request to ``svc.team`` (Step 7b, A4)."""
+
+        if self._custody_decide_sender is None:
+            raise RuntimeError(
+                f"Cannot send protocol 1 custody.decide for agent {self.agent_id} without a team request sender."
+            )
+        to_clause: dict[str, Any]
+        if target_pool:
+            to_clause = {"target": "pool", "pool": str(target_pool)}
+        else:
+            to_clause = {"target": "agent", "agent": str(target_agent_id or self.agent_id)}
+        body: dict[str, Any] = {
+            "request_id": new_id("custody_decide"),
+            "task_id": str(task_id),
+            "seen_custody_token": max(1, int(seen_custody_token)),
+            "decision": {
+                "type": "reassign",
+                "to": to_clause,
+            },
+        }
+        return dict(await self._custody_decide_sender(body, float(timeout)))
+
     async def rearm_awaiting_tasks_if_ready(self) -> int:
-        """Re-arm recovered ``awaiting_custody`` tasks only once the host joined and opened this agent's session (F10)."""
+        """Re-arm recovered ``awaiting_custody`` tasks and start pending ``custody.decide`` takeovers once session is open (F10, A4)."""
 
         coordinator = self._custody_coordinator
         if coordinator is None or not self._session_ready:
@@ -3654,9 +3685,22 @@ class AgentProtocol1WorkBridge:
                 recovered=True,
             )
 
+        send_decide: Optional[Callable[[str, int], Awaitable[dict[str, Any]]]] = None
+        if self._custody_decide_sender is not None:
+            async def _send_decide(tid: str, seen_tok: int) -> dict[str, Any]:
+                return await self.request_custody_decide(
+                    task_id=tid,
+                    seen_custody_token=seen_tok,
+                    target_agent_id=self.agent_id,
+                )
+
+            send_decide = _send_decide
+
         return await self._invoke_on_agent_loop(
             lambda: coordinator.rearm_awaiting_tasks_on_startup(
                 send_recovered_claim=_send_recovered_claim,
+                send_custody_decide=send_decide,
+                lookup_custody_row=self._custody_row_lookup,
             )
         )
 
@@ -4776,6 +4820,8 @@ def create_agent_protocol1_work_bridge(
     on_task_stop: Optional[TaskStopHandler] = None,
     on_task_steer: Optional[TaskSteerHandler] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
+    custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
+    custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
     person_resolver: Optional[Callable[[str], Optional[str]]] = None,
     gone_agent_ids: Sequence[str] = (),
@@ -4853,6 +4899,8 @@ def create_agent_protocol1_work_bridge(
         on_task_stop=on_task_stop,
         on_task_steer=on_task_steer,
         on_control_delivery=on_control_delivery,
+        custody_decide_sender=custody_decide_sender,
+        custody_row_lookup=custody_row_lookup,
         inbox_ready=inbox_ready,
         person_resolver=person_resolver,
         gone_agent_ids=gone_agent_ids,
@@ -4963,9 +5011,6 @@ def _task_custody_version_for(agent: Any, task_id: str) -> int:
             token = getattr(info, "custody_token", None)
             if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
                 return token
-            version = getattr(info, "custody_version", None)
-            if isinstance(version, int) and not isinstance(version, bool) and version >= 1:
-                return version
     except Exception:  # noqa: BLE001 - default to minimum valid protocol 1 custody_token=1
         pass
     return 1
@@ -6027,8 +6072,13 @@ def build_agent_protocol1_work_bridge(
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
         on_admitted()
 
-    async def _on_custody_dropped(tid: str, _reason: str) -> None:
+    async def _on_custody_dropped(tid: str, reason: str) -> None:
         deferred_pool_root_tasks.discard(tid)
+        if reason in {"adopted_elsewhere", "reassigned", "claimed_elsewhere", "withdrawn", "cancelled"}:
+            if getattr(agent, "_custody_release", None) is not None:
+                from custom_agents.custody_loss import _release_tasks
+
+                _release_tasks(agent, (tid,))
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
@@ -6980,6 +7030,25 @@ def build_agent_protocol1_work_bridge(
 
             pool_ready_fn = _pool_ready
 
+    async def _send_custody_decide_body(body: dict[str, Any], timeout: float) -> dict[str, Any]:
+        host_ask_team = getattr(host, "ask_team", None)
+        if callable(host_ask_team):
+            return dict(
+                await host_ask_team("custody.decide", body, sender_agent=agent_id, timeout=timeout)
+            )
+        inner_host = getattr(host, "host", None)
+        inner_ask_team = getattr(inner_host, "ask_team", None)
+        if callable(inner_ask_team):
+            return dict(
+                await inner_ask_team("custody.decide", body, sender_agent=agent_id, timeout=timeout)
+            )
+        from custom_agents.agent_requests import ask_team
+
+        return await ask_team(agent, "custody.decide", body, timeout=timeout)
+
+    def _lookup_custody_row(tid: str) -> Optional[Any]:
+        return team_custody_repo.get(team_id, tid)
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -7009,6 +7078,8 @@ def build_agent_protocol1_work_bridge(
         on_task_account=_handle_task_account,
         on_task_stop=_handle_task_stop,
         on_task_steer=_handle_task_steer,
+        custody_decide_sender=_send_custody_decide_body,
+        custody_row_lookup=_lookup_custody_row,
         inbox_ready=inbox_ready,
         person_resolver=_person_resolver,
         gone_agent_ids=gone_agent_ids,

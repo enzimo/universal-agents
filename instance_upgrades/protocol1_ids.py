@@ -189,6 +189,12 @@ _STORED: Final[tuple[_StoredIds, ...]] = (
     _StoredIds("agent_deferred_messages", "owner_agent_id", "messages waiting for it", _OF_THIS_TEAM),
     _StoredIds("runtime_task_custody", "holder_agent_id", "the tasks it holds", _OF_THIS_TEAM),
     _StoredIds(
+        "team_services_task_custody",
+        "holder_agent_id",
+        "the tasks it holds",
+        _OF_THIS_TEAM + " AND state = 'claimed' AND holder_agent_id IS NOT NULL",
+    ),
+    _StoredIds(
         "worker_task_handbacks",
         "worker_agent_id",
         "tasks it handed back that the team lead has not dealt with yet",

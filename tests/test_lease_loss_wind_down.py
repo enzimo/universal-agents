@@ -565,16 +565,17 @@ async def test_lead_rejects_handbacks_it_cannot_attribute(lead):
         )
     assert exc_info.value.reason == "not_holder"
 
-    # (2) Non-lead agent that is not the task's requester -> ignored without recording.
+    # (2) Non-lead agent that is not the task's requester -> closes handback as misrouted (C22).
     lead.is_team_lead = False
     saved = await handle_protocol1_task_handback(
         lead,
         decoded=_decoded_handback(worker="worker_1", launch="launch_1"),
     )
     assert saved is False
-    assert WorkerHandbackRepository(lead.task_manager.storage_settings).list_for_task(
-        "team", "t1"
-    ) == ()
+    hb_repo = WorkerHandbackRepository(lead.task_manager.storage_settings)
+    rows = hb_repo.list_for_task("team", "t1")
+    assert len(rows) == 1
+    assert hb_repo.status(rows[0].handback_id, "team") == "closed_misrouted"
 
 
 # --- access requests of failed waiting tasks ---------------------------------

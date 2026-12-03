@@ -1506,10 +1506,12 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
 
     conn = sqlite3.connect(str(tmp_path / "c31.db"))
     try:
-        rows = conn.execute("SELECT task_id FROM runtime_task_custody").fetchall()
+        legacy_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
+        ).fetchone()
     finally:
         conn.close()
-    assert rows == [], f"runtime_task_custody must remain empty for protocol 1 turns, found {rows}"
+    assert legacy_table is None, f"runtime_task_custody must be retired in Step 7b, found {legacy_table}"
 
     for tid in ("esc_c31_q1", "rep_c31_1"):
         info = lead_tm.get_task_info(tid)

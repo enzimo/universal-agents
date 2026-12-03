@@ -382,10 +382,9 @@ async def _terminalize_cancelled_graph(
 
 
 def _captured_custody_token(task_info: Any) -> Optional[int]:
-    for attr in ("custody_token", "custody_version"):
-        raw = getattr(task_info, attr, None)
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-            return raw
+    raw = getattr(task_info, "custody_token", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
     return None
 
 

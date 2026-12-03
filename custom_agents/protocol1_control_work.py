@@ -63,7 +63,6 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
@@ -150,46 +149,6 @@ def deterministic_steer_id(steering_key: str, *, task_id: str) -> str:
 
     raw = f"{str(steering_key or '').strip()}:{task_id}"
     return normalize_control_id(raw, prefix="steer")
-
-
-def extract_unexpired_authority(
-    source: Any,
-    *,
-    now: Optional[datetime] = None,
-) -> Optional[dict[str, Any]]:
-    """Extract a serialized ``AuthorityTokenRecord`` dict only when it is still unexpired at ``now``."""
-
-    if source is None:
-        return None
-    token: Any = source
-    if not isinstance(token, (AuthorityTokenRecord, Mapping)):
-        gw_ctx = getattr(token, "gateway_context", None)
-        if gw_ctx is not None:
-            token = getattr(gw_ctx, "task_context", None)
-        else:
-            token = getattr(token, "task_context", None)
-    if token is None:
-        return None
-
-    record: Optional[AuthorityTokenRecord] = None
-    if isinstance(token, AuthorityTokenRecord):
-        record = token
-    elif isinstance(token, Mapping):
-        try:
-            record = AuthorityTokenRecord.model_validate(token)
-        except Exception:  # noqa: BLE001 - malformed or non-authority mapping
-            return None
-    else:
-        return None
-
-    check_now = _utc(now or utc_now())
-    try:
-        expires_at = parse_timestamp(str(record.expires_at))
-    except Exception:  # noqa: BLE001
-        return None
-    if expires_at <= check_now:
-        return None
-    return record.model_dump(mode="json", exclude_none=True)
 
 
 def _encode_replied_message(replied: RepliedMessage | Mapping[str, Any]) -> dict[str, Any]:
@@ -1339,7 +1298,6 @@ async def send_protocol1_task_stop(
     holder_agent_id: Optional[str] = None,
     stop_id: Optional[str] = None,
     cascade_to_subtasks: bool = True,
-    authority: Optional[Any] = None,
 ) -> PublishAttemptResult:
     """Send a signed protocol 1 ``task.stop`` without an authority token (C20(1)).
 
@@ -1348,7 +1306,6 @@ async def send_protocol1_task_stop(
     entry's lifetime short at token expiry while NATS is unavailable.
     """
 
-    _ = authority
     bridge = _require_work_bridge(agent, "task.stop")
     resolved_stop_id = stop_id or deterministic_stop_id(task_id)
     result: PublishAttemptResult = await bridge.send_task_stop(
@@ -1357,7 +1314,6 @@ async def send_protocol1_task_stop(
         reason=reason,
         cascade_to_subtasks=cascade_to_subtasks,
         holder_agent_id=holder_agent_id,
-        authority=None,
     )
     return result
 
@@ -1374,11 +1330,9 @@ async def send_protocol1_task_steer(
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     person_steering_id: Optional[str] = None,
-    authority: Optional[Any] = None,
 ) -> PublishAttemptResult:
     """Send a signed protocol 1 ``task.steer`` without an authority token (C20(1))."""
 
-    _ = authority
     bridge = _require_work_bridge(agent, "task.steer")
     result: PublishAttemptResult = await bridge.send_task_steer(
         holder_agent_id=holder_agent_id,
@@ -1390,7 +1344,6 @@ async def send_protocol1_task_steer(
         attachments=attachments,
         replied_message=replied_message,
         person_steering_id=person_steering_id,
-        authority=None,
     )
     return result
 
@@ -1414,7 +1367,6 @@ __all__ = [
     "decode_task_stop",
     "deterministic_steer_id",
     "deterministic_stop_id",
-    "extract_unexpired_authority",
     "get_team_custody_repository",
     "normalize_control_id",
     "send_compensating_cancelled_result",

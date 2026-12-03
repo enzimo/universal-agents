@@ -162,7 +162,6 @@ class _MiniTaskManager:
             task=task,
             state=state,
             custody_token=custody_token,
-            custody_version=custody_token,
             awaiting_custody=awaiting_custody,
             protocol1_custody=True,
             protocol1_root_task_id=root_task_id or parent_task_id or task_id,
@@ -1830,24 +1829,14 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
         )
         lead._protocol1_work_bridge = lead_bridge
 
-        # C20(1): Even when a short-lived authority token is passed, task.stop and task.steer omit authority
-        # so outbox-queued stops/steers never expire early at token end.
-        short_auth = root_task_token(
-            env["gw_id"],
-            team=TEAM,
-            root_task_id="root_c20",
-            request_id="req_c20",
-            person_ref=env["alice_ref"],
-            issued=clock.now,
-            lifetime_seconds=30,
-        )
+        # C20(1) + C24(1): task.stop and task.steer never carry an authority token so
+        # outbox-queued stops/steers never expire early at token end.
         env["js"].published.clear()
         await lead_bridge.send_task_stop(
             task_id="sub_c20",
             stop_id="stop_c20",
             reason="stop",
             holder_agent_id="worker_1",
-            authority=short_auth,
         )
         await lead_bridge.send_task_steer(
             holder_agent_id="worker_1",
@@ -1856,7 +1845,6 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
             action_type="guidance",
             guidance_source="lead",
             guidance_text="note",
-            authority=short_auth,
         )
         published_frames = [json.loads(data.decode("utf-8")) for _s, data, _h in env["js"].published]
         assert published_frames

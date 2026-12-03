@@ -2509,10 +2509,9 @@ def test_stage2_deferred_pruning_acquires_write_lock_sqlite_and_postgres_sql(
 def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_and_is_idempotent(
     tmp_path: Path,
 ) -> None:
-    """F17: Bumping CURRENT_UPGRADE_STAGE to 3 ensures Step 6b (stage: 2) instances drain Step 7a
-    legacy credential/signup frames from <prefix>_WORK without re-running stage-1/stage-2 DB steps."""
+    """F17 / C23: Upgrading from stage 2 runs the stage-3/4 drain and writes CURRENT_UPGRADE_STAGE."""
 
-    assert CURRENT_UPGRADE_STAGE == 3
+    assert CURRENT_UPGRADE_STAGE == 4
     config = _make_config(tmp_path / "stage2_to_3")
     marker_path = config.layout.gateway_work_upgrade_path
     marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2550,11 +2549,184 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
     assert res.counts.expected_hosts_backfilled == 0
     assert gateway_work_upgrade_done(config) is True
     marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    assert marker["stage"] == 3
+    assert marker["stage"] == CURRENT_UPGRADE_STAGE
 
-    # Second run is a clean idempotent no-op at stage 3.
+    # Second run is a clean idempotent no-op at the current stage.
     def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
-        raise AssertionError("stage-3 marker must short-circuit before touching NATS")
+        raise AssertionError("current-stage marker must short-circuit before touching NATS")
 
     res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
     assert res2.already_done is True
+
+
+def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_issue_and_drops_runtime_custody(
+    tmp_path: Path,
+) -> None:
+    """C23 + A4: Upgrading from stage 3 to stage 4:
+    1. Drains WorkerTaskHandbackV1 via _MOVED_ALWAYS_CLASSES.
+    2. Converts valid legacy WorkerTaskHandbackV1 rows in worker_task_handbacks.
+    3. Records a plain-language GatewayWorkUpgradeIssue for an invalid settled historical row
+       without failing the upgrade, while failing loudly if an unsettled ('received') row is corrupt.
+    4. Migrates legacy runtime_task_custody rows into team_services_task_custody and drops runtime_task_custody.
+    5. Is strictly idempotent on re-run."""
+
+    from instance_upgrades.gateway_work import _MOVED_ALWAYS_CLASSES
+    from storage.team_custody_repository import TeamCustodyRepository
+    from storage.worker_handback_repository import WorkerHandbackRepository
+
+    assert CURRENT_UPGRADE_STAGE == 4
+    assert "WorkerTaskHandbackV1" in _MOVED_ALWAYS_CLASSES
+
+    config = _make_config(tmp_path / "stage3_to_4")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 3, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert gateway_work_upgrade_done(config) is False
+
+    storage = config.manager_storage_settings
+    WorkerHandbackRepository(storage)
+    db_path = Path(str(storage.sqlite_path))
+    valid_legacy = {
+        "schema_version": 1,
+        "message_class": "WorkerTaskHandbackV1",
+        "handback_id": "hb_stage4_valid",
+        "team_id": TEAM,
+        "worker_agent_id": "worker_legacy_over_32_characters_for_stage4_upgrade_test",
+        "worker_named_agent_type": "Researcher",
+        "evidence": {
+            "launch_id": "launch_stage4_1",
+            "lease_lost_at_utc": NOW.isoformat(),
+            "reason": "stale_launch_lease",
+            "recent_scheduler_errors": [],
+            "cause": "launch_lease_lost",
+        },
+        "handed_back": {
+            "task_id": "task_stage4_valid",
+            "disposition": "not_started",
+            "prior_state": "accepted",
+            "task": {
+                "message_class": "Task",
+                "task_id": "task_stage4_valid",
+                "task_type": "request",
+                "problem_statement": "Legacy task",
+            },
+            "header": {"from_agent_id": "lead_1"},
+            "meta": {},
+            "schedule_id": None,
+            "dispatched_actions": [],
+        },
+    }
+    now_iso = NOW.isoformat()
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_stage4_valid", TEAM, "task_stage4_valid", valid_legacy["worker_agent_id"],
+                "not_started", "redispatched", now_iso, now_iso, json.dumps(valid_legacy),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_stage4_bad_settled", TEAM, "task_stage4_bad", "worker_old",
+                "interrupted", "superseded", now_iso, now_iso, "{not-valid-json",
+            ),
+        )
+        conn.execute(
+            """CREATE TABLE runtime_task_custody (
+                team_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                holder_agent_id TEXT NOT NULL,
+                holder_named_agent_type TEXT,
+                claimed_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, task_id)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO runtime_task_custody(team_id,task_id,holder_agent_id,holder_named_agent_type,claimed_at) "
+            "VALUES (?,?,?,?,?)",
+            (TEAM, "task_legacy_custody_s4", "worker_legacy", "Researcher", now_iso),
+        )
+        conn.commit()
+
+    drain_calls = 0
+
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal drain_calls
+        drain_calls += 1
+        return (
+            1,
+            0,
+            [
+                GatewayWorkUpgradeIssue(
+                    category="queued_message_set_aside",
+                    table=f"{TEAM.upper()}_WORK",
+                    record_id="seq:91",
+                    reason="upgrade_old_format",
+                    detail="class=WorkerTaskHandbackV1, copy_id=1234567890abcdef",
+                )
+            ],
+        )
+
+    res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
+    assert res.already_done is False
+    assert drain_calls == 1
+    assert res.counts.queued_messages_set_aside == 1
+    assert res.counts.worker_handbacks_converted == 1
+    assert any(
+        issue.category == "invalid_settled_handback" and issue.record_id == "hb_stage4_bad_settled"
+        for issue in res.issues
+    )
+    assert gateway_work_upgrade_done(config) is True
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == 4
+
+    with sqlite3.connect(str(db_path)) as conn:
+        migrated_payload = json.loads(
+            conn.execute(
+                "SELECT payload_json FROM worker_task_handbacks WHERE handback_id = 'hb_stage4_valid'"
+            ).fetchone()[0]
+        )
+        assert "message_class" not in migrated_payload
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
+            ).fetchone()
+            is None
+        )
+    loaded = WorkerHandbackRepository(storage).list_for_task(TEAM, "task_stage4_valid")
+    assert len(loaded) == 1
+    migrated_custody = TeamCustodyRepository(storage).get(TEAM, "task_legacy_custody_s4")
+    assert migrated_custody is not None and migrated_custody.holder_agent_id == "worker_legacy"
+
+    def _forbid(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("stage-4 marker must short-circuit")
+
+    assert upgrade_gateway_work(config, drain_work_stream=_forbid, now=NOW).already_done is True
+
+    # Unsettled ('received') corrupt handback MUST fail the upgrade loudly.
+    bad_cfg = _make_config(tmp_path / "stage3_to_4_unsettled_corrupt")
+    bad_marker = bad_cfg.layout.gateway_work_upgrade_path
+    bad_marker.parent.mkdir(parents=True, exist_ok=True)
+    bad_marker.write_text(
+        json.dumps({"team_id": TEAM, "stage": 3, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    bad_storage = bad_cfg.manager_storage_settings
+    WorkerHandbackRepository(bad_storage)
+    with sqlite3.connect(str(bad_storage.sqlite_path)) as conn:
+        conn.execute(
+            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
+            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                "hb_stage4_bad_received", TEAM, "task_stage4_bad_r", "worker_old",
+                "interrupted", "received", now_iso, now_iso, "{corrupt-unsettled",
+            ),
+        )
+        conn.commit()
+    with pytest.raises(RuntimeError, match="Unsettled handback row hb_stage4_bad_received"):
+        upgrade_gateway_work(bad_cfg, drain_work_stream=lambda _c, _n: (0, 0, []), now=NOW)

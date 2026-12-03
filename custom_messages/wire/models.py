@@ -6136,7 +6136,7 @@ class RunContextSignBody(WireModel):
     request_id: RecordId
     schedule_id: RecordId
     claim_token: Union[RecordId, MISSING] = Field(default=MISSING)
-    claim_purpose: Union[Literal['claim', 'lead_memory_review', 'lead_owner_escalation'], MISSING] = Field(default=MISSING)
+    claim_purpose: Union[Literal['claim', 'lead_memory_review', 'lead_owner_escalation', 'lead_handback_redispatch'], MISSING] = Field(default=MISSING)
     root_task_id: Union[RecordId, MISSING] = Field(default=MISSING)
     scheduled_job_id: RecordId
     conversation_id: RecordId

@@ -12,9 +12,8 @@ settled 0.9 handback rows with pre-protocol-1 agent ids (> 32 chars) load and mi
 from __future__ import annotations
 
 import hashlib
-import json
 from datetime import datetime
-from typing import Any, Final, Literal, Optional
+from typing import Final, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,10 +23,21 @@ from custom_messages.contracts.task_v1 import Task
 
 HANDBACK_NOT_STARTED = "not_started"
 HANDBACK_INTERRUPTED = "interrupted"
+# Request fields preserved when reconstructing a handed-back Task.
+HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
+    {"message_class", "task_id", "parent_task_id", "task_type", "problem_statement", "attachments"}
+)
 # Why a worker winds down and hands work back (``WorkerLeaseLossEvidenceV1.cause``).
 WIND_DOWN_LEASE_LOST: Final = "launch_lease_lost"
 WIND_DOWN_OTHER_CONTRACT: Final = "other_message_contract"
-WindDownCause = Literal["launch_lease_lost", "other_message_contract"]
+WIND_DOWN_CONFIRMATION_TIMEOUT: Final = "custody_confirmation_timeout"
+WIND_DOWN_UNKNOWN: Final = "unknown"
+WindDownCause = Literal[
+    "launch_lease_lost",
+    "other_message_contract",
+    "custody_confirmation_timeout",
+    "unknown",
+]
 MAX_HANDBACK_ERROR_ENTRIES = 10
 MAX_HANDBACK_ACTION_NOTES = 50
 MAX_HANDBACK_TEXT = 500
@@ -36,12 +46,15 @@ __all__ = [
     "DispatchedActionNoteV1",
     "HANDBACK_INTERRUPTED",
     "HANDBACK_NOT_STARTED",
+    "HANDBACK_REQUEST_FIELDS",
     "HandedBackTaskV1",
     "MAX_HANDBACK_ACTION_NOTES",
     "MAX_HANDBACK_ERROR_ENTRIES",
     "MAX_HANDBACK_TEXT",
+    "WIND_DOWN_CONFIRMATION_TIMEOUT",
     "WIND_DOWN_LEASE_LOST",
     "WIND_DOWN_OTHER_CONTRACT",
+    "WIND_DOWN_UNKNOWN",
     "WindDownCause",
     "WorkerHandbackRecord",
     "WorkerLeaseLossEvidenceV1",
@@ -102,21 +115,18 @@ class WorkerHandbackRecord(HandbackContract):
 
 
 def decode_worker_handback_record(raw_json: str) -> WorkerHandbackRecord:
-    """Decode a stored ``worker_task_handbacks.payload_json`` row (accepting legacy ``message_class`` during upgrade)."""
+    """Decode a stored ``worker_task_handbacks.payload_json`` row."""
 
-    parsed: Any = json.loads(raw_json)
-    if isinstance(parsed, dict) and parsed.get("message_class") == "WorkerTaskHandbackV1":
-        parsed = {k: v for k, v in parsed.items() if k != "message_class"}
-    return WorkerHandbackRecord.model_validate(parsed)
+    return WorkerHandbackRecord.model_validate_json(raw_json)
 
 
 def encode_handback_wire_reason(cause: WindDownCause, reason: str) -> str:
     """Encode wind-down ``cause`` into protocol 1 ``task.handback`` ``body.reason`` (``short_text``)."""
 
     cleaned = str(reason or "").strip() or cause
-    if cause == WIND_DOWN_OTHER_CONTRACT:
-        prefix = f"{WIND_DOWN_OTHER_CONTRACT}: "
-        if cleaned == WIND_DOWN_OTHER_CONTRACT or cleaned.startswith(prefix):
+    if cause in (WIND_DOWN_OTHER_CONTRACT, WIND_DOWN_LEASE_LOST, WIND_DOWN_CONFIRMATION_TIMEOUT):
+        prefix = f"{cause}: "
+        if cleaned == cause or cleaned.startswith(prefix):
             return cleaned[:MAX_HANDBACK_TEXT]
         return f"{prefix}{cleaned}"[:MAX_HANDBACK_TEXT]
     return cleaned[:MAX_HANDBACK_TEXT]
@@ -125,18 +135,17 @@ def encode_handback_wire_reason(cause: WindDownCause, reason: str) -> str:
 def parse_handback_wire_reason(wire_reason: str) -> tuple[WindDownCause, str]:
     """Decode ``(cause, reason)`` from protocol 1 ``task.handback`` ``body.reason``."""
 
-    cleaned = str(wire_reason or "").strip() or WIND_DOWN_LEASE_LOST
-    other_prefix = f"{WIND_DOWN_OTHER_CONTRACT}:"
-    if cleaned == WIND_DOWN_OTHER_CONTRACT:
-        return WIND_DOWN_OTHER_CONTRACT, cleaned
-    if cleaned.startswith(other_prefix):
-        detail = cleaned[len(other_prefix) :].strip()
-        return WIND_DOWN_OTHER_CONTRACT, (detail or cleaned)[:MAX_HANDBACK_TEXT]
-    lease_prefix = f"{WIND_DOWN_LEASE_LOST}:"
-    if cleaned.startswith(lease_prefix):
-        detail = cleaned[len(lease_prefix) :].strip()
-        return WIND_DOWN_LEASE_LOST, (detail or cleaned)[:MAX_HANDBACK_TEXT]
-    return WIND_DOWN_LEASE_LOST, cleaned[:MAX_HANDBACK_TEXT]
+    cleaned = str(wire_reason or "").strip()
+    if not cleaned:
+        return WIND_DOWN_UNKNOWN, WIND_DOWN_UNKNOWN
+    for cause in (WIND_DOWN_OTHER_CONTRACT, WIND_DOWN_LEASE_LOST, WIND_DOWN_CONFIRMATION_TIMEOUT):
+        if cleaned == cause:
+            return cause, cleaned
+        prefix = f"{cause}:"
+        if cleaned.startswith(prefix):
+            detail = cleaned[len(prefix) :].strip()
+            return cause, (detail or cleaned)[:MAX_HANDBACK_TEXT]
+    return WIND_DOWN_UNKNOWN, cleaned[:MAX_HANDBACK_TEXT]
 
 
 def handback_identity(*, worker_agent_id: str, launch_id: str | None, task_id: str) -> str:

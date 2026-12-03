@@ -1485,7 +1485,7 @@ kinds:
     rendering: none
 
   run_context.sign:
-    description: A host running a scheduled job or authorized lead review/escalation asks the scheduler for the run's authority token.
+    description: A host running a scheduled job or authorized lead review, escalation, or handback redispatch asks the scheduler for the run's authority token.
     class: request_reply
     address: svc.scheduler
     body: bodies/run_context.sign.schema.json
@@ -1494,6 +1494,8 @@ kinds:
       - {requires: /body/claim_token, when: [{at: /body/claim_purpose, is: claim}]}
       - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_memory_review}]}
       - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_owner_escalation}]}
+      - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_handback_redispatch}]}
+      - {requires: /body/root_task_id, when: [{at: /body/claim_purpose, is: lead_handback_redispatch}]}
     reply:
       body: bodies/run_context.sign.reply.schema.json
       errors: [signer_missing, not_found, claim_not_held, schedule_stopped, scheduled_job_mismatch, heartbeat_item_not_found, owner_inactive, check_failed]

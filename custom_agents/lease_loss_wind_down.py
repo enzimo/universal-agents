@@ -77,7 +77,6 @@ from custom_messages.contracts.worker_handback_v1 import (
     MAX_HANDBACK_ACTION_NOTES,
     MAX_HANDBACK_ERROR_ENTRIES,
     MAX_HANDBACK_TEXT,
-    HandedBackTaskV1,
     WIND_DOWN_LEASE_LOST,
     WIND_DOWN_OTHER_CONTRACT,
     WindDownCause,
@@ -101,8 +100,6 @@ _SENT_ACTION_STATUSES = frozenset({"dispatching", "dispatched", "completed"})
 _FINAL_ANSWER_SENT_STATUSES = frozenset({"dispatched", "completed"})
 _FINAL_ANSWER_SENT_PHASE = "post_publish_finalize"
 _FINAL_ANSWER_ACTION = TaskResponseAction.model_fields["action_type"].default
-# Fields a worker adds while running a task; a returned request omits them.
-_REQUEST_FIELDS = {"message_class", "task_id", "parent_task_id", "task_type", "problem_statement", "attachments"}
 # What happened to the worker, by why it winds down (module docstring), for log lines and the texts people see.
 _WHAT_HAPPENED: dict[str, str] = {
     WIND_DOWN_LEASE_LOST: "lost its launch lease",
@@ -795,6 +792,20 @@ def _action_summary(payload: dict[str, Any]) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _PendingHandback:
+    """Minimal wire fields needed to publish a signed protocol 1 ``task.handback`` (C24)."""
+
+    task_id: str
+    parent_task_id: Optional[str]
+    disposition: str
+    prior_state: str
+    schedule_id: Optional[str]
+    dispatched_actions: tuple[DispatchedActionNoteV1, ...]
+    response_routing_key: Optional[str]
+    from_agent_id: Optional[str]
+
+
 def _handed_back(
     task: Task,
     header: MessageHeader,
@@ -803,7 +814,7 @@ def _handed_back(
     disposition: str,
     prior_state: str,
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = (),
-) -> HandedBackTaskV1:
+) -> _PendingHandback:
     gateway_context = getattr(meta, "gateway_context", None)
     raw_schedule_id = getattr(gateway_context, "scheduled_job_id", None)
     schedule_id = (
@@ -816,28 +827,32 @@ def _handed_back(
         raw_token_sched = getattr(task_context, "schedule_id", None)
         if isinstance(raw_token_sched, str) and raw_token_sched.strip():
             schedule_id = raw_token_sched.strip()
-    return HandedBackTaskV1(
+    return _PendingHandback(
         task_id=task.task_id,
+        parent_task_id=getattr(task, "parent_task_id", None),
         disposition=disposition,
         prior_state=prior_state,
-        task=Task.model_validate(task.model_dump(include=_REQUEST_FIELDS)),
-        header=header,
-        meta=meta,
         schedule_id=schedule_id,
         dispatched_actions=dispatched_actions,
+        response_routing_key=getattr(header, "response_routing_key", None),
+        from_agent_id=getattr(header, "from_agent_id", None),
     )
 
 
-def _resolve_handback_target(agent: Any, handed_back: HandedBackTaskV1) -> tuple[str, str]:
-    """Resolve ``(reply_target, reply_id)`` for a signed protocol 1 ``task.handback`` (Step 7b, A3)."""
+def _resolve_handback_target(agent: Any, handed_back: _PendingHandback) -> Optional[tuple[str, str]]:
+    """Resolve ``(reply_target, reply_id)`` for a signed protocol 1 ``task.handback`` (A3, C22).
+
+    Returns ``None`` when neither a requester nor the TeamLead can be identified so the caller
+    treats delivery as failed rather than stranding the task on ``work.team`` alone.
+    """
 
     from custom_agents.protocol1_work import _is_pool_queue_route, _resolve_team_lead_agent_id
 
     self_id = str(getattr(agent, "id", "") or "").strip()
-    if handed_back.task.parent_task_id and not handed_back.schedule_id:
+    if handed_back.parent_task_id and not handed_back.schedule_id:
         for candidate in (
-            getattr(handed_back.header, "response_routing_key", None),
-            getattr(handed_back.header, "from_agent_id", None),
+            handed_back.response_routing_key,
+            handed_back.from_agent_id,
         ):
             cleaned = str(candidate or "").strip()
             if (
@@ -857,7 +872,7 @@ def _resolve_handback_target(agent: Any, handed_back: HandedBackTaskV1) -> tuple
             return "agent", lead_id
     except RuntimeError:
         pass
-    return "team_services", str(agent.team_id)
+    return None
 
 
 def _lookup_handback_custody_token_from_repo(agent: Any, task_id: str) -> Optional[int]:
@@ -878,19 +893,8 @@ def _lookup_handback_custody_token_from_repo(agent: Any, task_id: str) -> Option
     return None
 
 
-def _resolve_handback_custody_token(agent: Any, task_info: Any, task_id: str) -> Optional[int]:
-    """Return the worker's positive custody token from local task info or cached team custody."""
-
-    if task_info is not None:
-        for attr in ("custody_token", "custody_version"):
-            raw = getattr(task_info, attr, None)
-            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-                return raw
-    return _lookup_handback_custody_token_from_repo(agent, task_id)
-
-
 async def _publish_handback(
-    agent: Any, state: LeaseLossWindDown, handed_back: HandedBackTaskV1
+    agent: Any, state: LeaseLossWindDown, handed_back: _PendingHandback
 ) -> bool:
     """Publish signed protocol 1 ``task.handback`` until NATS stores it or the wait deadline passes (A3)."""
 
@@ -909,11 +913,9 @@ async def _publish_handback(
 
     custody_token: Optional[int] = None
     if task_info is not None:
-        for attr in ("custody_token", "custody_version"):
-            raw = getattr(task_info, attr, None)
-            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-                custody_token = raw
-                break
+        raw_token = getattr(task_info, "custody_token", None)
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token >= 1:
+            custody_token = raw_token
     if custody_token is None:
         if ops_runtime is not None:
             custody_token = await ops_runtime.run(
@@ -923,17 +925,21 @@ async def _publish_handback(
             custody_token = _lookup_handback_custody_token_from_repo(agent, handed_back.task_id)
 
     if handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
-        agent._logger.error(
-            "Protocol 1 task.handback aborted because interrupted task has no custody token; "
-            "the task stays in saved state for same-role recovery. "
-            "event=worker_p1_handback_missing_custody_token agent_id=%s task_id=%s handback_id=%s",
-            agent.id,
-            handed_back.task_id,
-            hb_id,
-        )
-        return False
+        # C21 (Choice A): Locally-started scheduled worker runs have no team_services custody row
+        # and no custody_token on TaskInfo; send custody_token=1 matching the C02 seed's first holding.
+        if handed_back.schedule_id and not handed_back.parent_task_id:
+            custody_token = 1
+        else:
+            agent._logger.error(
+                "Protocol 1 task.handback aborted because interrupted task has no custody token; "
+                "the task stays in saved state for same-role recovery. "
+                "event=worker_p1_handback_missing_custody_token agent_id=%s task_id=%s handback_id=%s",
+                agent.id,
+                handed_back.task_id,
+                hb_id,
+            )
+            return False
 
-    reply_target, reply_id = _resolve_handback_target(agent, handed_back)
     wire_reason = encode_handback_wire_reason(state.evidence.cause, state.evidence.reason)
     while True:
         try:
@@ -942,6 +948,13 @@ async def _publish_handback(
                     f"Cannot send protocol 1 task.handback for agent {agent.id} "
                     "without an attached protocol 1 work bridge."
                 )
+            resolved_target = _resolve_handback_target(agent, handed_back)
+            if resolved_target is None:
+                raise RuntimeError(
+                    f"Cannot deliver protocol 1 task.handback for task {handed_back.task_id}: "
+                    "no requester or team lead agent id is known."
+                )
+            reply_target, reply_id = resolved_target
             p1_result = await send_p1_handback(
                 task_id=handed_back.task_id,
                 disposition=handed_back.disposition,

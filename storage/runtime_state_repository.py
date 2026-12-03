@@ -23,7 +23,7 @@ from storage.protocol1_replay_ledger import (
 )
 from storage import task_custody_repository as custody
 from storage.task_custody_repository import (
-    TaskCustodyConflict, TaskCustodyRow, TaskCustodyTakenOver, TaskCustodyTakeover,
+    TaskCustodyConflict, TaskCustodyFinished, TaskCustodyRow, TaskCustodyTakenOver, TaskCustodyTakeover,
 )
 from storage.runtime_snapshot_layout import (
     assemble_snapshot, canonical_json, parse_storage_header,
@@ -31,7 +31,7 @@ from storage.runtime_snapshot_layout import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Mapping, Optional, Protocol, Sequence
+from typing import List, Optional, Protocol, Sequence
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -52,38 +52,9 @@ from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
-
-def _is_protocol1_custody_payload(payload: str) -> bool:
-    """Whether a serialized ``TaskSnapshotRecord`` JSON string has top-level ``protocol1_custody=True``."""
-
-    if not payload:
-        return False
-    try:
-        parsed = json.loads(payload)
-    except (ValueError, TypeError):
-        return False
-    return isinstance(parsed, dict) and parsed.get("protocol1_custody") is True
-
-
-def _legacy_executed_task_ids(records: Mapping[tuple[str, str], str]) -> set[str]:
-    """Executed task ids whose custody is still tracked in legacy ``runtime_task_custody`` (non-protocol-1)."""
-
-    return {
-        task_id
-        for task_id in custody.executed_task_ids(records)
-        if not _is_protocol1_custody_payload(records.get(("tasks", task_id), ""))
-    }
-
-
-def _previous_protocol1_task_ids(conn: Any, dialect: SqlDialect, owner_agent_id: str) -> set[str]:
-    """Return task ids in ``owner_agent_id``'s saved snapshot that carry ``protocol1_custody=True``."""
-
-    rows = conn.execute(
-        f"SELECT record_id, payload_json FROM active_task_runtime_records "
-        f"WHERE owner_agent_id = {dialect.bind} AND section = {dialect.bind}",
-        (owner_agent_id, "tasks"),
-    ).fetchall()
-    return {str(row[0]) for row in rows if _is_protocol1_custody_payload(str(row[1] or ""))}
+_CLOSED_TEAM_CUSTODY_STATES = frozenset(
+    {"completed", "partial", "failed", "cancelled", "rejected", "withdrawn", "expired_unsent", "handed_back"}
+)
 
 
 @dataclass
@@ -169,6 +140,9 @@ class RuntimeStateRepository(Protocol):
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]: ...
+    def get_team_custody_states(
+        self, team_id: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[str, Optional[str], bool]]: ...
     def holds_local_scheduled_run(
         self,
         team_id: str,
@@ -359,31 +333,43 @@ class _RelationalRuntimeStateRepository:
         self, conn: Any, *, sources: list[str], replacement: TaskRuntimeSnapshotRow | DeferredMessageSnapshotRow,
         records: dict[tuple[str, str], str],
     ) -> None:
+        """Read-only guard in recovery: refuse tasks finished in ``completed_tasks`` or held/closed in ``team_services_task_custody`` (A4)."""
+
         if not isinstance(replacement, TaskRuntimeSnapshotRow) or not replacement.team_id:
             return
-        adopted = _legacy_executed_task_ids(records)
-        try:
-            custody.transfer_on_recovery(
-                conn, self._dialect, team_id=replacement.team_id, source_owner_ids=sources,
-                replacement_agent_id=replacement.owner_agent_id,
-                replacement_named_agent_type=replacement.owner_named_agent_type,
-                adopted_task_ids=adopted,
-            )
-        except TaskCustodyConflict as exc:
-            # The caller left out tasks another agent held or finished when it
-            # read them; custody or the archive changed since. Same outcome as
-            # a concurrent recovery.
-            raise RuntimeRecoveryConflict(f"{exc} (during recovery)") from exc
-        # F6: Keep migrated legacy_migration rows in team_services_task_custody synchronized in the same transaction.
-        self._sync_legacy_team_custody_transfer(
-            conn,
-            self._dialect,
-            team_id=replacement.team_id,
-            source_owner_ids=sources,
-            replacement_agent_id=replacement.owner_agent_id,
-            replacement_named_agent_type=replacement.owner_named_agent_type,
-            adopted_task_ids=adopted,
-        )
+        team_id = replacement.team_id
+        adopted = sorted(custody.executed_task_ids(records))
+        if not adopted:
+            return
+        for task_id in adopted:
+            finished_by = custody.finished_by_team(conn, self._dialect, team_id=team_id, task_id=task_id)
+            if finished_by is not None:
+                raise RuntimeRecoveryConflict(
+                    f"Task {task_id} was already finished by agent {finished_by}. (during recovery)"
+                )
+        if self._team_custody_table_exists(conn):
+            p = self._dialect.bind
+            placeholders = ",".join(p for _ in adopted)
+            allowed = set(sources) | {replacement.owner_agent_id}
+            rows = conn.execute(
+                f"""SELECT task_id, state, holder_agent_id, stop_requested_at
+                    FROM team_services_task_custody
+                    WHERE team_id = {p} AND task_id IN ({placeholders})""",
+                (team_id, *adopted),
+            ).fetchall()
+            for row in rows:
+                tid = str(row[0])
+                state = str(row[1])
+                holder = None if row[2] is None else str(row[2])
+                stop_requested = row[3] is not None
+                if state == "claimed" and holder is not None and holder not in allowed:
+                    raise RuntimeRecoveryConflict(
+                        f"Task {tid} is held by agent {holder}. (during recovery)"
+                    )
+                if state in _CLOSED_TEAM_CUSTODY_STATES or stop_requested:
+                    raise RuntimeRecoveryConflict(
+                        f"Task {tid} is no longer claimable in team custody (state={state}). (during recovery)"
+                    )
 
     @staticmethod
     def _snapshot_values(
@@ -404,7 +390,10 @@ class _RelationalRuntimeStateRepository:
                 ensure_replay_ledger_table(conn, self._dialect)
                 ensure_occurrence_schema(conn)
                 ScheduledRunProblems.ensure_schema(conn)
-                custody.ensure_schema(conn)
+                if self._table_exists_on_conn(conn, self._dialect, "runtime_task_custody"):
+                    from storage.team_custody_repository import ensure_team_custody_schema
+
+                    ensure_team_custody_schema(conn, self._dialect)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS active_task_runtime (
@@ -505,6 +494,7 @@ class _RelationalRuntimeStateRepository:
         consume_deferred_message: bool,
     ) -> None:
         bind = self._dialect.bind
+        _ = custody_takeover
         previous = conn.execute(
             f"SELECT runtime_state_json FROM active_task_runtime WHERE owner_agent_id = {bind}{self._recovery_lock_clause}",
             (owner_agent_id,),
@@ -512,25 +502,17 @@ class _RelationalRuntimeStateRepository:
         if previous is None and expect_existing:
             raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
         previous_task_ids = set(parse_storage_header(previous[0])["task_order"]) if previous is not None else set()
-        previous_protocol1_ids = (
-            _previous_protocol1_task_ids(conn, self._dialect, owner_agent_id)
-            if team_id and previous_task_ids
-            else set()
-        )
-        if team_id and previous_task_ids:
-            self._refuse_taken_over_tasks(
-                conn,
-                parts.records,
-                previous_task_ids,
-                owner_agent_id=owner_agent_id,
-                team_id=team_id,
-                previous_protocol1_ids=previous_protocol1_ids,
-            )
         if deferred_message_id is not None:
             check_deferred_message(
                 conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),
                 consume=consume_deferred_message, logger=self._logger,
             )
+        if team_id:
+            entering = custody.executed_task_ids(parts.records) - previous_task_ids
+            for task_id in sorted(entering):
+                finished_by = custody.finished_by_team(conn, self._dialect, team_id=team_id, task_id=task_id)
+                if finished_by is not None:
+                    raise TaskCustodyFinished(task_id, finished_by)
         conn.execute(
             f"""INSERT INTO active_task_runtime
                 (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
@@ -544,17 +526,6 @@ class _RelationalRuntimeStateRepository:
         self._write_task_records(conn, owner_agent_id, parts.records, replace_all=True, team_id=team_id)
         if schedule_admission is not None:
             ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
-        if team_id:
-            self._sync_task_custody(
-                conn,
-                parts.records,
-                previous_task_ids,
-                owner_agent_id=owner_agent_id,
-                team_id=team_id,
-                owner_named_agent_type=owner_named_agent_type,
-                takeover=custody_takeover,
-                previous_protocol1_ids=previous_protocol1_ids,
-            )
 
     def _validate_and_save_task_runtime(
         self,
@@ -698,41 +669,6 @@ class _RelationalRuntimeStateRepository:
             lost.store.value,
         )
 
-    def _refuse_taken_over_tasks(
-        self, conn: Any, records: dict[tuple[str, str], str], previous_task_ids: set[str], *,
-        owner_agent_id: str, team_id: str,
-        previous_protocol1_ids: set[str] | frozenset[str] = frozenset(),
-    ) -> None:
-        """Refuse the save if a task this owner already held is no longer its own.
-
-        Only the custody row moves in an admission takeover; the old holder's
-        snapshot still lists the task, and a holder wrongly judged gone keeps
-        running and saving it (2026-10-17). Another agent may hold the row
-        now, or may already have given the task up again, finished or not, so
-        the row is gone (2026-10-18); both refuse. Only tasks this owner keeps
-        from its previous save are checked: a task it releases in this save,
-        or admits in it, is not. A task the previous save had delegated out is
-        the worker's to hold, also once its record leaves the delegation map,
-        so it is not checked either. Protocol 1 tasks (``protocol1_custody=True``)
-        have their custody owned by ``team_services`` and never touch
-        ``runtime_task_custody``.
-        """
-        bind = self._dialect.bind
-        previously_delegated = {row[0] for row in conn.execute(
-            f"SELECT record_id FROM active_task_runtime_records WHERE owner_agent_id = {bind} AND section = {bind}",
-            (owner_agent_id, "subtask_to_parent_map"),
-        ).fetchall()}
-        still_held = _legacy_executed_task_ids(records) & (
-            previous_task_ids - previously_delegated - set(previous_protocol1_ids)
-        )
-        if not still_held:
-            return
-        holders, released = custody.taken_over(
-            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_ids=still_held,
-        )
-        if holders or released:
-            raise TaskCustodyTakenOver(owner_agent_id, holders, released)
-
     def save_task_runtime_task(
         self, *, owner_agent_id: str, task: TaskSnapshotRecord,
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
@@ -762,10 +698,6 @@ class _RelationalRuntimeStateRepository:
                     raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
                 if task.task_id not in parse_storage_header(row[0])["task_order"]:
                     raise RuntimeRecoveryConflict("Task history requires existing durable task custody")
-                if row[1] and not task.protocol1_custody:
-                    self._refuse_taken_over_tasks(
-                        conn, records, {task.task_id}, owner_agent_id=owner_agent_id, team_id=row[1],
-                    )
                 if deferred_message_id is not None:
                     check_deferred_message(
                         conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),
@@ -891,190 +823,6 @@ class _RelationalRuntimeStateRepository:
             is not None
         )
 
-    @classmethod
-    def _sync_legacy_team_custody_release(
-        cls,
-        conn: Any,
-        dialect: SqlDialect,
-        *,
-        team_id: Optional[str],
-        holder_agent_ids: Sequence[str],
-        task_ids: Optional[Sequence[str]] = None,
-    ) -> None:
-        """Close or hand back migrated ``legacy_migration`` rows in ``team_services_task_custody`` (F6)."""
-
-        holders = sorted({str(h) for h in holder_agent_ids if h})
-        if not holders or not cls._table_exists_on_conn(conn, dialect, "team_services_task_custody"):
-            return
-        p = dialect.bind
-        holder_placeholders = ",".join(p for _ in holders)
-        clauses = [
-            f"requester_id = {p}",
-            f"state = {p}",
-            f"holder_agent_id IN ({holder_placeholders})",
-        ]
-        params: list[Any] = ["legacy_migration", "claimed", *holders]
-        if team_id:
-            clauses.append(f"team_id = {p}")
-            params.append(team_id)
-        if task_ids is not None:
-            tids = sorted({str(t) for t in task_ids if t})
-            if not tids:
-                return
-            tid_placeholders = ",".join(p for _ in tids)
-            clauses.append(f"task_id IN ({tid_placeholders})")
-            params.extend(tids)
-        rows = conn.execute(
-            f"SELECT team_id, task_id, holder_agent_id FROM team_services_task_custody "
-            f"WHERE {' AND '.join(clauses)} ORDER BY team_id ASC, task_id ASC",
-            tuple(params),
-        ).fetchall()
-        if not rows:
-            return
-        now_text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        for row in rows:
-            row_team_id, row_task_id, row_holder = str(row[0]), str(row[1]), str(row[2])
-            finished_by = custody.finished_by_team(conn, dialect, team_id=row_team_id, task_id=row_task_id)
-            if finished_by is not None:
-                next_state = "completed"
-                next_progress = "completed"
-                ended_at: Optional[str] = now_text
-            else:
-                next_state = "handed_back"
-                next_progress = "not_started"
-                ended_at = None
-            conn.execute(
-                f"""UPDATE team_services_task_custody
-                    SET state = {p},
-                        progress_state = {p},
-                        prior_holder_agent_id = COALESCE(holder_agent_id, prior_holder_agent_id),
-                        holder_agent_id = NULL,
-                        holder_runtime_id = NULL,
-                        holder_agent_type = NULL,
-                        custody_window_json = NULL,
-                        ended_at = COALESCE(ended_at, {p}),
-                        updated_at = {p}
-                    WHERE team_id = {p}
-                      AND task_id = {p}
-                      AND requester_id = {p}
-                      AND state = {p}
-                      AND holder_agent_id = {p}""",
-                (
-                    next_state,
-                    next_progress,
-                    ended_at,
-                    now_text,
-                    row_team_id,
-                    row_task_id,
-                    "legacy_migration",
-                    "claimed",
-                    row_holder,
-                ),
-            )
-
-    @classmethod
-    def _sync_legacy_team_custody_transfer(
-        cls,
-        conn: Any,
-        dialect: SqlDialect,
-        *,
-        team_id: str,
-        source_owner_ids: Sequence[str],
-        replacement_agent_id: str,
-        replacement_named_agent_type: Optional[str],
-        adopted_task_ids: set[str],
-    ) -> None:
-        """Transfer adopted ``legacy_migration`` rows to the replacement and release un-adopted ones (F6)."""
-
-        if not cls._table_exists_on_conn(conn, dialect, "team_services_task_custody"):
-            return
-        owners = sorted({str(o) for o in source_owner_ids if o} | {replacement_agent_id})
-        if not owners:
-            return
-        p = dialect.bind
-        owner_placeholders = ",".join(p for _ in owners)
-        now_text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        for task_id in sorted(adopted_task_ids):
-            conn.execute(
-                f"""UPDATE team_services_task_custody
-                    SET holder_agent_id = {p},
-                        target_id = {p},
-                        holder_agent_type = {p},
-                        updated_at = {p}
-                    WHERE team_id = {p}
-                      AND task_id = {p}
-                      AND requester_id = {p}
-                      AND state = {p}
-                      AND holder_agent_id IN ({owner_placeholders})""",
-                (
-                    replacement_agent_id,
-                    replacement_agent_id,
-                    replacement_named_agent_type,
-                    now_text,
-                    team_id,
-                    task_id,
-                    "legacy_migration",
-                    "claimed",
-                    *owners,
-                ),
-            )
-        held_rows = conn.execute(
-            f"""SELECT task_id FROM team_services_task_custody
-                WHERE team_id = {p}
-                  AND requester_id = {p}
-                  AND state = {p}
-                  AND holder_agent_id IN ({owner_placeholders})""",
-            (team_id, "legacy_migration", "claimed", *owners),
-        ).fetchall()
-        dropped = sorted({str(row[0]) for row in held_rows} - set(adopted_task_ids))
-        if dropped:
-            cls._sync_legacy_team_custody_release(
-                conn,
-                dialect,
-                team_id=team_id,
-                holder_agent_ids=owners,
-                task_ids=dropped,
-            )
-
-    def _sync_task_custody(
-        self, conn: Any, records: dict[tuple[str, str], str], previous_task_ids: set[str], *,
-        owner_agent_id: str, team_id: str, owner_named_agent_type: Optional[str],
-        takeover: TaskCustodyTakeover | None,
-        previous_protocol1_ids: set[str] | frozenset[str] = frozenset(),
-    ) -> None:
-        """Claim custody of non-protocol-1 executed tasks entering the snapshot; release legacy tasks that left."""
-        current_task_ids = {key for section, key in records if section == "tasks"}
-        entering = _legacy_executed_task_ids(records) - previous_task_ids
-        if entering:
-            custody.claim_entering(
-                conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
-                owner_named_agent_type=owner_named_agent_type,
-                task_ids=entering, takeover=takeover,
-            )
-            if takeover is not None and takeover.task_id in entering:
-                self._sync_legacy_team_custody_transfer(
-                    conn,
-                    self._dialect,
-                    team_id=team_id,
-                    source_owner_ids=[takeover.from_holder_agent_id],
-                    replacement_agent_id=owner_agent_id,
-                    replacement_named_agent_type=owner_named_agent_type,
-                    adopted_task_ids={takeover.task_id},
-                )
-        leaving = (previous_task_ids - current_task_ids) - set(previous_protocol1_ids)
-        if leaving:
-            custody.release_leaving(
-                conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
-                task_ids=leaving,
-            )
-            self._sync_legacy_team_custody_release(
-                conn,
-                self._dialect,
-                team_id=team_id,
-                holder_agent_ids=[owner_agent_id],
-                task_ids=sorted(leaving),
-            )
-
     def clear_task_runtime(self, owner_agent_id: str) -> None:
         self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")
 
@@ -1089,18 +837,15 @@ class _RelationalRuntimeStateRepository:
         )
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
-        """Who holds each of these tasks (``team_services_task_custody`` first, then legacy ``runtime_task_custody``)."""
+        """Who holds each of these tasks in ``team_services_task_custody`` (A4)."""
         ids = sorted({str(task_id) for task_id in task_ids if task_id})
         if not ids:
             return {}
         found: dict[str, TaskCustodyRow] = {}
-        seen_in_team_custody: set[str] = set()
         with self._connect() as conn:
             if self._team_custody_table_exists(conn):
                 p = self._dialect.bind
                 placeholders = ",".join(p for _ in ids)
-                # C16: select all matching rows regardless of state so closed/handed-back tasks
-                # owned by team_services_task_custody never resurrect stale runtime_task_custody rows.
                 rows = conn.execute(
                     f"""SELECT team_id, task_id, state, holder_agent_id, holder_agent_type,
                                COALESCE(claimed_at, created_at)
@@ -1111,7 +856,6 @@ class _RelationalRuntimeStateRepository:
                 ).fetchall()
                 for row in rows:
                     tid = str(row[1])
-                    seen_in_team_custody.add(tid)
                     if str(row[2]) == "claimed" and row[3] is not None:
                         found[tid] = TaskCustodyRow(
                             team_id=str(row[0]),
@@ -1120,10 +864,36 @@ class _RelationalRuntimeStateRepository:
                             holder_named_agent_type=None if row[4] is None else str(row[4]),
                             claimed_at=str(row[5]),
                         )
-            missing = [task_id for task_id in ids if task_id not in seen_in_team_custody]
-            if missing:
-                found.update(custody.read_rows(conn, self._dialect, team_id, missing))
         return found
+
+    def get_team_custody_states(
+        self, team_id: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[str, Optional[str], bool]]:
+        """Return ``task_id -> (state, holder_agent_id, stop_requested)`` from ``team_services_task_custody``."""
+
+        ids = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not ids:
+            return {}
+        with self._connect() as conn:
+            if not self._team_custody_table_exists(conn):
+                return {}
+            p = self._dialect.bind
+            placeholders = ",".join(p for _ in ids)
+            rows = conn.execute(
+                f"""SELECT task_id, state, holder_agent_id, stop_requested_at
+                    FROM team_services_task_custody
+                    WHERE team_id = {p}
+                      AND task_id IN ({placeholders})""",
+                (team_id, *ids),
+            ).fetchall()
+        return {
+            str(row[0]): (
+                str(row[1]),
+                None if row[2] is None else str(row[2]),
+                row[3] is not None,
+            )
+            for row in rows
+        }
 
     def _read_team_custody_states(
         self, team_id: str, task_ids: Sequence[str]
@@ -1180,15 +950,8 @@ class _RelationalRuntimeStateRepository:
                     if owned_by_team_custody:
                         # F4 / F3: Tasks owned by team_services_task_custody are decided exclusively by
                         # TeamCustodyRepository.holds_root_task / holds_schedule_task (with person_ref and
-                        # schedule_id matching); never fall back to local snapshots or legacy rows.
+                        # schedule_id matching); never fall back to local snapshots.
                         return False
-                # C41: runtime_task_custody does not store schedule_id or person_ref, so only short-circuit
-                # from it when no schedule_id constraint was provided. When schedule_id is provided, verify
-                # the RuntimeSnapshotV3 task entry below so a different schedule's local task cannot match.
-                if not schedule_id:
-                    legacy = custody.read_rows(conn, self._dialect, team_id, [root_task_id]).get(root_task_id)
-                    if legacy is not None and legacy.holder_agent_id == agent_id:
-                        return True
         non_permit_root_task_id = (
             root_task_id
             if root_task_id and not is_schedule_permit_binding(str(root_task_id))
@@ -1736,10 +1499,6 @@ class _RelationalRuntimeStateRepository:
                 placeholders = ",".join(self._dialect.bind for _ in unique_owner_ids)
                 conn.execute(f"SELECT owner_agent_id FROM {table} WHERE owner_agent_id IN ({placeholders}) ORDER BY owner_agent_id{self._recovery_lock_clause}", sorted(unique_owner_ids)).fetchall()
                 self._delete_rows_with_connection(conn, table, unique_owner_ids)
-                if table == "active_task_runtime":
-                    self._sync_legacy_team_custody_release(
-                        conn, self._dialect, team_id=None, holder_agent_ids=unique_owner_ids
-                    )
                 conn.commit()
         except Exception:
             self._logger.exception("Failed to delete runtime state", extra={"state_kind": description})
@@ -1753,7 +1512,6 @@ class _RelationalRuntimeStateRepository:
         placeholders = ",".join([f"{conn.dialect.bind}"] * len(unique_owner_ids))
         if table == "active_task_runtime":
             conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id IN ({placeholders})", unique_owner_ids)
-            custody.release_owners(conn, conn.dialect, unique_owner_ids)
         conn.execute(
             f"DELETE FROM {table} WHERE owner_agent_id IN ({placeholders})",
             unique_owner_ids,

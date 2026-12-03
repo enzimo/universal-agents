@@ -396,8 +396,8 @@ def _is_legacy_moved_gateway_delivery(
 
     All gateway<->agent kinds (steps 6a + 6b) and all agent-to-agent delegation, claim,
     report, question/answer, and credential/signup escalation kinds (step 7a) are refused
-    on legacy agent subjects. Step 7b (TaskSteering, WorkerTaskHandbackV1, control stops),
-    Step 8 (.operational / ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+    on legacy agent subjects. WorkerTaskHandbackV1 was deleted in step 7b; Step 8
+    (.operational / ScheduledMessage) and Step 9 (AccessRequestResolvedV1) remain.
     """
 
     _ = (msg_meta, msg_header, is_team_lead)

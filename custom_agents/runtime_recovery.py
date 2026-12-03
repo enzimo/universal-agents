@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
@@ -469,6 +469,144 @@ async def _restore_with_one_retry(agent: Any, same_role_takeover_enabled: bool) 
     return await _restore_saved_tasks(agent, same_role_takeover_enabled, last_attempt=True)
 
 
+async def prepare_protocol1_takeover_tasks(
+    agent: Any,
+    taken_over_from_owner: Mapping[str, str],
+) -> None:
+    """Gate adopted gone-holder tasks behind ``team_services`` ``custody.decide``, handling local scheduled runs explicitly (A4, C21).
+
+    - Tasks tracked in ``team_services_task_custody`` (claimed by the gone holder, including
+      pre-upgrade migrated rows) or marked ``protocol1_custody=True`` are marked
+      ``awaiting_custody=True`` and queued on ``Protocol1CustodyCoordinator`` so ``custody.decide``
+      transfers custody through ``team_services`` once the session is open.
+    - Locally-started scheduled runs (no ``team_services_task_custody`` row and
+      ``protocol1_custody=False`` with an active ``ScheduleOccurrenceV1`` or root
+      ``scheduled_job_id``) already had their occurrence receipt moved atomically inside
+      ``commit_task_runtime_recovery``; they stay directly runnable without sending
+      ``custody.decide`` (which would return ``not_found``).
+    - Tasks whose ``team_services_task_custody`` row is already closed, stopping, or handed back
+      are dropped locally without sending any result.
+    """
+
+    if not taken_over_from_owner:
+        return
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is None:
+        return
+    coordinator = getattr(bridge, "_custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
+    team_id = str(getattr(agent, "team_id", "") or "")
+    if not team_id:
+        return
+
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+    from custom_agents.task_manager import mark_protocol1_awaiting_custody
+    from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+
+    custody_repo = get_team_custody_repository(agent)
+    schedule_store = getattr(agent, "_schedule_store", None)
+    worker_records = getattr(schedule_store, "worker_records", None)
+    now_ts = datetime.now(timezone.utc).isoformat()
+
+    for task_id, source_owner_id in sorted(taken_over_from_owner.items()):
+        info = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task_id
+        )
+        if info is None or await agent.task_manager.operations_runtime.run(
+            agent.task_manager.is_terminal_state, info.state
+        ):
+            continue
+        custody_row = (
+            await asyncio.to_thread(custody_repo.get, team_id, task_id)
+            if custody_repo is not None
+            else None
+        )
+        if custody_row is None and not getattr(info, "protocol1_custody", False):
+            occurrence = (
+                await agent.task_manager.operations_runtime.run(
+                    worker_records.for_task, task_id, team_id
+                )
+                if worker_records is not None
+                else None
+            )
+            gw_ctx = getattr(getattr(info, "meta", None), "gateway_context", None)
+            raw_sched = getattr(gw_ctx, "scheduled_job_id", None)
+            sched_id = (
+                str(occurrence.schedule_id)
+                if occurrence is not None
+                else (str(raw_sched).strip() if isinstance(raw_sched, str) and raw_sched.strip() else None)
+            )
+            if occurrence is not None or (sched_id is not None and getattr(info.task, "parent_task_id", None) is None):
+                agent._logger.info(
+                    "Adopted a locally-started scheduled run from a gone holder via ScheduleStore receipt transfer "
+                    "(no team_services custody row exists for locally-started scheduled runs). "
+                    "event=takeover_local_scheduled_run_adopted agent_id=%s task_id=%s schedule_id=%s "
+                    "from_owner_agent_id=%s",
+                    agent.id,
+                    task_id,
+                    sched_id or "-",
+                    source_owner_id,
+                )
+                continue
+            continue
+
+        if custody_row is not None and (
+            custody_row.is_terminal
+            or custody_row.stop_requested
+            or custody_row.state == STATE_HANDED_BACK
+        ):
+            await agent.task_manager.operations_runtime.run(
+                agent.task_manager.remove_task, task_id
+            )
+            agent._logger.info(
+                "Dropped adopted gone-holder task because team_services custody is already closed or handed back. "
+                "event=protocol1_takeover_skipped_closed agent_id=%s task_id=%s state=%s stop_requested=%s",
+                agent.id,
+                task_id,
+                custody_row.state,
+                custody_row.stop_requested,
+            )
+            continue
+
+        if custody_row is not None and custody_row.state == STATE_CLAIMED and custody_row.holder_agent_id == str(agent.id):
+            continue
+
+        seen_token = (
+            int(custody_row.custody_token)
+            if custody_row is not None and custody_row.custody_token >= 1
+            else max(1, int(getattr(info, "custody_token", None) or 1))
+        )
+        from_holder = (
+            str(custody_row.holder_agent_id)
+            if custody_row is not None and custody_row.holder_agent_id
+            else source_owner_id
+        )
+        await agent.task_manager.operations_runtime.run(
+            partial(
+                mark_protocol1_awaiting_custody,
+                agent.task_manager,
+                task_id,
+                awaiting_since=now_ts,
+                custody_token=seen_token,
+            )
+        )
+        if coordinator is not None:
+            coordinator.register_pending_takeover(
+                task_id,
+                from_holder_agent_id=from_holder,
+                seen_custody_token=seen_token,
+            )
+        agent._logger.info(
+            "Adopted gone-holder task gated behind team_services custody.decide reassignment. "
+            "event=protocol1_takeover_queued agent_id=%s task_id=%s from_holder=%s seen_custody_token=%d",
+            agent.id,
+            task_id,
+            from_holder,
+            seen_token,
+        )
+
+
 async def recover_runtime_after_restart(agent: Any) -> None:
     stored_runtime_team_id = await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_stored_runtime_team_id,
@@ -490,6 +628,9 @@ async def recover_runtime_after_restart(agent: Any) -> None:
         restored_runtime = await _restore_with_one_retry(agent, same_role_takeover_enabled)
         if restored_runtime:
             await stop_left_out_delegations(agent, restored_runtime.get("left_out_delegations") or [])
+            await prepare_protocol1_takeover_tasks(
+                agent, restored_runtime.get("taken_over_from_owner") or {}
+            )
 
     if stored_deferred_team_id and stored_deferred_team_id != agent.team_id:
         agent._logger.warning(
@@ -555,7 +696,7 @@ async def recover_runtime_after_restart(agent: Any) -> None:
                 task_info,
                 now_ts,
             )
-            if should_fail:
+            if should_fail and not getattr(task_info, "awaiting_custody", False):
                 error_message = (
                     "Agent restarted while this task was executing, and the persisted execution snapshot "
                     f"was stale for {snapshot_age_seconds:.1f}s. Recovery failed the task instead of "

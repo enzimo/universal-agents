@@ -545,7 +545,6 @@ async def send_worker_stop(
     reason: str,
     stop_id: Optional[str] = None,
     cascade_to_subtasks: bool = True,
-    authority: Optional[Any] = None,
 ) -> None:
     """Send a signed protocol 1 ``task.stop`` to the worker holding ``task_id`` (with ``work.team`` copy) or directly to ``work.team``."""
 
@@ -558,7 +557,6 @@ async def send_worker_stop(
         holder_agent_id=worker_agent_id,
         stop_id=stop_id,
         cascade_to_subtasks=cascade_to_subtasks,
-        authority=authority,
     )
 
 
@@ -815,8 +813,8 @@ async def fail_after_worker_losses(
 # -- stops (requester) -------------------------------------------------------------
 
 
-def _lookup_stop_target(agent: Any, *, team_id: str, task_id: str, parent_task_id: str) -> tuple[Optional[str], Optional[Any], Any]:
-    """Read authoritative team custody holder, delegated record, and parent meta on the task lane."""
+def _lookup_stop_target(agent: Any, *, team_id: str, task_id: str) -> tuple[Optional[str], Optional[Any]]:
+    """Read authoritative team custody holder and delegated record on the task lane."""
 
     from custom_agents.protocol1_control_work import get_team_custody_repository
 
@@ -829,8 +827,7 @@ def _lookup_stop_target(agent: Any, *, team_id: str, task_id: str, parent_task_i
     record = delegated_tasks(agent).get(team_id, task_id)
     if not holder_id and record is not None and record.holder_agent_id:
         holder_id = record.holder_agent_id
-    parent_info = agent.task_manager.get_task_info(parent_task_id) if parent_task_id else None
-    return holder_id, record, getattr(parent_info, "meta", None)
+    return holder_id, record
 
 
 async def stop_delegated_task(
@@ -847,11 +844,10 @@ async def stop_delegated_task(
     """
 
     task_id = subtask_info.task.task_id
-    holder_id, record, parent_meta = await agent.task_manager.operations_runtime.run(
+    holder_id, record = await agent.task_manager.operations_runtime.run(
         partial(_lookup_stop_target, agent),
         team_id=str(agent.team_id),
         task_id=task_id,
-        parent_task_id=parent_task_id,
     )
     if not holder_id:
         named_worker = (getattr(record, "target_agent_name", None) if record else None) or getattr(
@@ -861,13 +857,11 @@ async def stop_delegated_task(
         if named_worker and mailbox:
             holder_id = str(mailbox)
 
-    _ = parent_meta
     await send_worker_stop(
         agent,
         worker_agent_id=holder_id,
         task_id=task_id,
         reason=reason,
-        authority=None,
     )
     if holder_id is None:
         agent._logger.info(

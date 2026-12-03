@@ -3901,10 +3901,28 @@
               "is": "lead_owner_escalation"
             }
           ]
+        },
+        {
+          "forbids": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_handback_redispatch"
+            }
+          ]
+        },
+        {
+          "requires": "/body/root_task_id",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_handback_redispatch"
+            }
+          ]
         }
       ],
       "class": "request_reply",
-      "description": "A host running a scheduled job or authorized lead review/escalation asks the scheduler for the run's authority token.",
+      "description": "A host running a scheduled job or authorized lead review, escalation, or handback redispatch asks the scheduler for the run's authority token.",
       "expiry_seconds": 30,
       "idempotency": [
         "/body/request_id"

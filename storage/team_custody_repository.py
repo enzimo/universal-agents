@@ -564,8 +564,28 @@ def migrate_legacy_runtime_custody(conn: Any, dialect: SqlDialect) -> int:
     return migrated
 
 
+def migrate_and_drop_legacy_runtime_custody(conn: Any, dialect: SqlDialect) -> tuple[int, bool]:
+    """Idempotently migrate remaining ``runtime_task_custody`` rows and drop the retired table (Step 7b, A4).
+
+    Returns ``(migrated_rows, table_dropped)``. Safe to call repeatedly across SQLite and PostgreSQL
+    even after ``runtime_task_custody`` has already been dropped.
+    """
+
+    if not _legacy_table_exists(conn, dialect):
+        return 0, False
+    migrated = migrate_legacy_runtime_custody(conn, dialect)
+    conn.execute(f"DROP INDEX IF EXISTS idx_{LEGACY_CUSTODY_TABLE}_holder")
+    conn.execute(f"DROP TABLE IF EXISTS {LEGACY_CUSTODY_TABLE}")
+    _LOGGER.info(
+        "Retired and dropped legacy runtime_task_custody table after migrating remaining rows. "
+        "event=team_custody_legacy_table_dropped migrated=%d",
+        migrated,
+    )
+    return migrated, True
+
+
 def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
-    """Create ``team_services_task_custody`` and indexes on ``conn`` and run forward migration."""
+    """Create ``team_services_task_custody`` and indexes on ``conn`` and retire ``runtime_task_custody``."""
 
     begin_schema_setup(conn, __name__)
     conn.execute(
@@ -634,7 +654,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_person "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, person_ref)"
     )
-    migrate_legacy_runtime_custody(conn, dialect)
+    migrate_and_drop_legacy_runtime_custody(conn, dialect)
 
 
 def _claimant_matches_target(
@@ -2951,5 +2971,6 @@ __all__ = [
     "TeamCustodyRepository",
     "TeamTaskCustodyRecord",
     "ensure_team_custody_schema",
+    "migrate_and_drop_legacy_runtime_custody",
     "migrate_legacy_runtime_custody",
 ]

@@ -36,6 +36,10 @@ HANDBACK_STATUS_SUPERSEDED = "superseded"
 HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE = "closed_schedule_inactive"
 # Interrupted too many times in a row: cancelled and sent to the TeamLead.
 HANDBACK_STATUS_ESCALATED = "escalated"
+# Handback reached an agent that is neither TeamLead nor the task's requester.
+HANDBACK_STATUS_CLOSED_MISROUTED = "closed_misrouted"
+# Handback task payload or target worker type could not be reconstructed.
+HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE = "closed_unreconstructable"
 HANDBACK_STATUSES = frozenset(
     {
         HANDBACK_STATUS_RECEIVED,
@@ -45,6 +49,8 @@ HANDBACK_STATUSES = frozenset(
         HANDBACK_STATUS_SUPERSEDED,
         HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
         HANDBACK_STATUS_ESCALATED,
+        HANDBACK_STATUS_CLOSED_MISROUTED,
+        HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE,
     }
 )
 

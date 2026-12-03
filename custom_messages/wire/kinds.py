@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '8be42c67e4e0a507034aa5325700649b0ee38b759505468905c277b590633e73'
+CONTRACT_SHA256 = '9520f794336800c189a2f2ce15ca1dc8a1440ecedea3aa63199c92da4d162f5d'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -2325,7 +2325,7 @@ KINDS: dict[str, KindSpec] = {
         authority='none',
         authority_by_target={},
         authority_binding=(),
-        body_rules=({'any_of': ['/body/claim_token', '/body/claim_purpose']}, {'requires': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'claim'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_memory_review'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_owner_escalation'}]}),
+        body_rules=({'any_of': ['/body/claim_token', '/body/claim_purpose']}, {'requires': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'claim'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_memory_review'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_owner_escalation'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_handback_redispatch'}]}, {'requires': '/body/root_task_id', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_handback_redispatch'}]}),
         execution_slot=False,
         accepted_while_paused=True,
         priority='normal',
