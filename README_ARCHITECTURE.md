@@ -1511,50 +1511,66 @@ knowledge base), plus task history:
     dates, tags, public metadata, `summary_text`, and `record_digest` per id
     (reporting unknown ids in `not_found`); `usermem` reads only the task's
     verified person (`custom_tools.providers._user_scope`) and refuses system or
-    unverified tasks.
+    unverified tasks, and calls are refused when the requested bank is disabled
+    or not hydrated for the calling agent (`enabled` / `hydrate_into_context`).
   - **Version-bound derived summaries and background summarizing.**
     `pinned_memory_facts_active` stores derived summary and attempt columns
     (`summary_text`, `summary_source_sha256`, `summary_attempt_sha256`,
     `summary_attempt_count`, `summary_attempt_job_id`,
     `summary_declined_sha256`, added via `ensure_column` on existing SQLite and
-    PostgreSQL tables). `MemReviewAgent` writes summaries through
-    `memory(action="summarize")` (`custom_tools/providers/memory.py`,
-    `storage/pinned_memory_repository.py`): the write takes the store's write
-    lock, verifies `expected_record_digest` inside the same transaction, refuses
-    empty, over-limit (`fact_summary_max_chars`, default `240`), or non-shorter
+    PostgreSQL tables). Only `MemReviewAgent` working an active in-scope
+    `fact_summary` review job that lists the target fact and exact text hash may
+    write summaries through `memory(action="summarize")`
+    (`custom_tools/providers/memory.py`, `storage/pinned_memory_repository.py`):
+    the write takes the store's write lock, verifies `expected_record_digest`
+    and the job's listed text hash inside the same transaction, refuses empty,
+    over-limit (`fact_summary_max_chars`, default `240`), or non-shorter
     summaries, updates only the derived summary columns without changing
     `updated_at_utc`, `record_digest`, `pinned_memory_fact_events`, undo
     eligibility, or `change_ledger`, and logs `event=pinned_memory_summary_saved`
-    or `event=pinned_memory_summary_refused`. Replacing a fact with new text or
-    undoing a change clears the derived summary columns so full text renders
-    again; tag-, metadata-, or date-only edits keep the summary intact. After a
-    team lead's completed top-level turn for a verified person, trusted code
-    (`FactSummaryReviewPlugin` -> `enqueue_fact_summary_review_job` in
-    `custom_agents/memory_review_runtime.py`) queues up to 10 unsummarized long
-    facts per bank into `memory_review_jobs` when review is enabled and the bank
-    is hydrated and open to agent writes, enforcing at most one pending job per
-    `(team, bank, person)` atomically via the synthetic queue key
-    `fact_summary:{team}:{bank}:{person}`. Post-turn dispatch
-    (`strands_agent._publish_memory_review_task`) sends the task on the turn's
-    verified real conversation and task id with `MEMORY_REVIEW_PROMPT_PREFIX` so
-    `MemReviewAgent` admits it into the existing thread as an ignored review
-    turn without creating an empty thread (deferring to the person's
-    stale-conversation review schedule when no stored source turn exists or
-    signing is unavailable). Memory review turns (`MemReviewAgent` owner or
-    `MEMORY_REVIEW_PROMPT_PREFIX`, checked by the shared
-    `is_memory_review_turn` predicate in `storage/conversation_repository.py`)
-    are hidden from every agent's rendered conversation context, conversation
-    compaction, context epochs, and conversation history tools so internal job
-    JSON neither inflates prompts nor crowds out real turns, while
-    `MemReviewAgent` receives its review window or trimmed fact entries
-    (`memory_id`, `record_digest`, `fact_text`) directly in the job payload.
-    Summarized or reviewer-declined fact versions are
-    not queued again until their text changes; failed, expired, deleted, or
-    stale-queued jobs retry up to 3 attempts per exact fact text version.
-    Derived summaries are intentionally omitted from `pinned_memory` team
-    transfers (like the learned memory graph; regenerated on the destination
-    instance), while team transfer `settings` schema version 24 carries
-    `fact_summary_min_chars` and `fact_summary_max_chars`.
+    (with team, person, agent, task, review job, fact UUID, digest, text hash,
+    and length) or `event=pinned_memory_summary_refused`. Current summaries are
+    visible read-only in people's `/coremem` and `/usermem` views, Settings
+    memory payloads, and `coremem_audit`/`usermem_audit` review payloads.
+    Replacing a fact with new text or undoing a text change clears the derived
+    summary and tracking columns so full text renders again; tag-, metadata-, or
+    date-only edits (and undos that leave text unchanged) keep the summary and
+    decline marker intact. After a team lead's completed top-level turn for a
+    verified person, trusted code (`FactSummaryReviewPlugin` ->
+    `enqueue_fact_summary_review_job` in `custom_agents/memory_review_runtime.py`)
+    queues up to 10 unsummarized long facts per bank into `memory_review_jobs`
+    when review is enabled and the bank is hydrated and open to agent writes,
+    enforcing at most one active pending job per `(team, bank)` for `coremem`
+    (`fact_summary:{team}:coremem`) and per `(team, bank, person)` for `usermem`
+    (`fact_summary:{team}:usermem:{person}`) atomically under the review-store
+    write lock, superseding stale-queued (> 2h) or expired-claim jobs in the
+    same transaction with a warning log. Post-turn dispatch
+    (`strands_agent._publish_memory_review_task`) marks all memory review work
+    with `delivery_mode="memory_review"`, sends `fact_summary` jobs outside the
+    person's conversation (`conversation_id=None`, `followup_to_task_id=None`)
+    so `MemReviewAgent` never reads, compacts, or modifies the person's thread,
+    and runs as fire-and-forget background work on Protocol 1 (`is_response_requested=False`,
+    prunable `delivery_state`, no parentless response returned) so quiet-run
+    retention prunes finished memory review turns and ephemeral review threads.
+    Memory review turns (identified solely by trusted fields
+    `owner_named_agent_type="MemReviewAgent"` or `delivery_mode="memory_review"`
+    in `is_memory_review_turn`, never by user text) are hidden from every
+    agent's rendered conversation context, conversation compaction, context
+    epochs, `get_latest_task_link`, thread record updates, overlap-window
+    counting, and conversation history tools while `MemReviewAgent` receives its
+    review window or trimmed fact entries (`memory_id`, `record_digest`,
+    `fact_text`) directly in the job payload. Scheduled pickup
+    (`prepare_memory_review_schedule`) bounds unresolved queued review jobs
+    across all review kinds to 3 pickups (`pickup_count`), failing them at cap
+    and updating conversation turns or fact attempt counts. Summarized or
+    reviewer-declined fact versions (declined only for facts whose
+    `summary_attempt_job_id` matches the resolving job) are not queued again
+    until their text changes; only ended unsuccessful jobs count toward the 3-attempt
+    retry cap per exact fact text version. Derived summaries are intentionally
+    omitted from `pinned_memory` team transfers (like the learned memory graph;
+    regenerated on the destination instance), while team transfer `settings`
+    schema version 24 carries `fact_summary_min_chars` and
+    `fact_summary_max_chars`.
   Several requests can change the same memory, and a model's change can arrive
   long after it read the fact (`storage/pinned_memory_repository.py`):
   - **A change names the version it read.** A fact's revision digest

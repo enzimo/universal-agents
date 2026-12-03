@@ -542,3 +542,43 @@ def test_builtin_agent_definitions_include_read_memory_facts_without_authorizati
     assert "``" not in spec["description"]
     for prop in spec["inputSchema"]["json"]["properties"].values():
         assert "``" not in prop.get("description", "")
+
+
+@pytest.mark.parametrize(
+    ("bank", "setting_key", "expected_code"),
+    [
+        ("usermem", "enabled", "memory_bank_disabled"),
+        ("usermem", "hydrate_into_context", "memory_bank_not_hydrated"),
+        ("coremem", "enabled", "memory_bank_disabled"),
+        ("coremem", "hydrate_into_context", "memory_bank_not_hydrated"),
+    ],
+)
+def test_read_memory_facts_refuses_when_bank_disabled_or_not_hydrated_for_agent(
+    storage,
+    tmp_path: Path,
+    caplog,
+    bank: str,
+    setting_key: str,
+    expected_code: str,
+) -> None:
+    repo, seeded = _seed_repository(tmp_path / "memory.db")
+    agent = _attach_repo(
+        make_agent(storage, tmp_path, agent_type="WebResearchAgent", request=a_request(OWNER)),
+        repo,
+    )
+    agent.memory_config = {bank: {setting_key: False}}
+    fact_id = seeded["ann_1"].memory_id if bank == "usermem" else seeded["team_1"].memory_id
+    set_agent_ref(agent)
+    try:
+        with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory_read"):
+            raw = _call_raw(bank=bank, memory_ids=[fact_id])
+
+        assert isinstance(raw, dict) and raw["status"] == FAILED
+        payload = json.loads(result_text(raw))
+        assert payload["ok"] is False
+        assert payload["error_code"] == expected_code
+        assert f"agent.memory.{bank}.{setting_key}" in payload["message"]
+        assert "event=read_memory_facts_refused" in caplog.text
+        assert f"reason={expected_code}" in caplog.text
+    finally:
+        access_runtime._runtime_access.cache_clear()

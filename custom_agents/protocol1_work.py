@@ -64,6 +64,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskAnswer, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
@@ -328,6 +329,18 @@ def _requester_type_for_work(origin: str, delivery_mode: str) -> RequesterType:
     return RequesterType.AGENT_REQUESTER
 
 
+def _is_response_requested_for_work(
+    origin: str,
+    delivery_mode: str,
+    *,
+    parent_task_id: Optional[str],
+) -> bool:
+    """Return False for top-level fire-and-forget memory review tasks; True for ordinary requests."""
+    if parent_task_id is None and str(delivery_mode or "").strip().lower() == MEMORY_REVIEW_DELIVERY_MODE:
+        return False
+    return True
+
+
 def _optional_str(mapping: Mapping[str, Any], key: str) -> Optional[str]:
     raw = mapping.get(key)
     return str(raw) if isinstance(raw, str) and raw else None
@@ -466,7 +479,9 @@ def decode_task_request_envelope(
             followup_to_task_id=follows_task_id,
             request_timezone=time_zone,
             requester_type=_requester_type_for_work(origin, delivery_mode),
-            is_response_requested=True,
+            is_response_requested=_is_response_requested_for_work(
+                origin, delivery_mode, parent_task_id=parent_task_id
+            ),
             gateway_context=gateway_context,
             redispatch_notice=reassignment_notice,
         ),
@@ -2755,6 +2770,7 @@ class AgentProtocol1WorkBridge:
         authority: Optional[Mapping[str, Any]] = None,
         parent_task_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        follows_task_id: Optional[str] = None,
         objective_id: Optional[str] = None,
         delivery_ref: Optional[str] = None,
         delivery_mode: Optional[str] = None,
@@ -2809,6 +2825,7 @@ class AgentProtocol1WorkBridge:
             reply_id=resolved_reply_id,
             parent_task_id=parent_task_id if parent_task_id is not None else task.parent_task_id,
             conversation_id=conversation_id,
+            follows_task_id=follows_task_id,
             objective_id=objective_id,
             delivery_ref=delivery_ref,
             delivery_mode=delivery_mode,
@@ -5365,6 +5382,7 @@ async def dispatch_agent_protocol1_outbound(
             authority=req_authority,
             parent_task_id=content.parent_task_id,
             conversation_id=getattr(meta, "conversation_id", None),
+            follows_task_id=getattr(meta, "followup_to_task_id", None),
             objective_id=getattr(meta, "objective_id", None),
             delivery_ref=getattr(gw_ctx, "delivery_ref", None),
             delivery_mode=_valid_protocol1_delivery_mode(getattr(gw_ctx, "delivery_mode", None)),

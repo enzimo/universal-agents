@@ -40,12 +40,15 @@ from custom_agents.memory_review_runtime import (
     CONVERSATION_WINDOW_REVIEW_KIND,
     COREMEM_AUDIT_REVIEW_KIND,
     FACT_SUMMARY_REVIEW_KIND,
+    MAX_MEMORY_REVIEW_JOB_PICKUPS,
     USERMEM_AUDIT_REVIEW_KIND,
     enqueue_pinned_memory_audit_job,
     enqueue_stale_conversation_review_jobs,
+    handle_failed_memory_review_job,
     memory_review_schedule_kind,
     memory_review_notification_instruction,
 )
+from storage.memory_review_repository import REVIEW_JOB_PICKUP_CAP_ERROR
 from custom_agents.schedule_installation import prepare_install
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.stuck_tasks import report_stuck_tasks
@@ -1052,22 +1055,55 @@ def _collect_pending_memory_review_job_ids(
     allowed_review_kinds = {review_kind}
     if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
         allowed_review_kinds.add(FACT_SUMMARY_REVIEW_KIND)
-    known_ids = set(initial_ids)
-    for job in agent._memory_review_store.list_review_jobs(
+    known_ids: set[str] = set()
+    seen_ids: set[str] = set()
+    store = agent._memory_review_store
+    for job in store.list_review_jobs(
         limit=1000,
         owner_team_id=agent.team_id,
         owner_named_agent_type=mem_review_agent_type,
         pending_only=True,
     ):
         job_review_kind = job.source_payload.get("review_kind")
-        if (
+        if not (
             job.owner_team_id == agent.team_id
             and job.owner_named_agent_type == mem_review_agent_type
             and job.status in {"queued", "claimed"}
             and job_review_kind in allowed_review_kinds
             and (job_review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
         ):
+            continue
+        seen_ids.add(job.review_job_id)
+        if job.status == "claimed":
             known_ids.add(job.review_job_id)
+            continue
+        outcome, updated_job = store.record_review_job_pickup(
+            job.review_job_id,
+            owner_team_id=agent.team_id,
+            owner_named_agent_type=mem_review_agent_type,
+            max_pickups=MAX_MEMORY_REVIEW_JOB_PICKUPS,
+        )
+        if outcome == "picked":
+            known_ids.add(job.review_job_id)
+        elif outcome == "failed_at_cap":
+            agent._logger.warning(
+                "[%s] Failed unresolved memory review job %s after reaching pickup cap. "
+                "event=memory_review_job_pickup_cap_reached review_job_id=%s review_kind=%s max_pickups=%s",
+                agent.id,
+                job.review_job_id,
+                job.review_job_id,
+                job_review_kind,
+                MAX_MEMORY_REVIEW_JOB_PICKUPS,
+            )
+            handle_failed_memory_review_job(
+                updated_job or job,
+                conversation_store=getattr(agent, "_conversation_store", None),
+                pinned_memory_repository=getattr(agent, "_pinned_memory_repository", None),
+                reason=REVIEW_JOB_PICKUP_CAP_ERROR,
+                count_as_failure=True,
+                logger=getattr(agent, "_logger", None),
+            )
+    known_ids.update(initial_ids - seen_ids)
     return known_ids
 
 

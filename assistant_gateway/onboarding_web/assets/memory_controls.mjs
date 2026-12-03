@@ -233,6 +233,10 @@ export function createMemoryControls({
     item.setAttribute("data-memory-id", String(memory.memory_id));
     const copy = element(document, "div", "memory-item-copy");
     copy.append(element(document, "p", "memory-fact", String(memory.fact_text || "")));
+    const summaryText = text(memory.summary_text);
+    if (summaryText) {
+      copy.append(element(document, "p", "memory-summary", `Prompt summary: ${summaryText}`));
+    }
     if (Array.isArray(memory.tags) && memory.tags.length) {
       const tags = element(document, "div", "memory-tags");
       memory.tags.forEach(tag => tags.append(element(document, "span", "memory-tag", String(tag))));

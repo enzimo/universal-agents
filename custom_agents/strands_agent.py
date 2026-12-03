@@ -355,6 +355,7 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import (
     AFTER_ACTION_REPORT_REVIEW_SCHEDULE_NAME_PREFIX,
+    MEMORY_REVIEW_DELIVERY_MODE,
     PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX,
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
@@ -3936,6 +3937,11 @@ class UniversalAgent(BaseModel):
                 gateway_context = GatewayContext.model_validate(raw_gateway_context)
             except Exception:
                 gateway_context = None
+        if gateway_context is None:
+            gateway_context = GatewayContext()
+        # Every post-turn memory review task is fire-and-forget background work,
+        # never an interactive user turn awaiting a response.
+        gateway_context.delivery_mode = MEMORY_REVIEW_DELIVERY_MODE
         task = Task(
             task_type=MessageMetaType.REQUEST,
             problem_statement=memory_review_task_problem_statement(

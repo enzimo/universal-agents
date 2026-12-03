@@ -155,8 +155,16 @@ class ConversationStore:
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]:
         return self._repository.get_turn_by_task_id(task_id)
 
-    def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]:
-        return self._repository.get_latest_task_link(conversation_id)
+    def get_latest_task_link(
+        self,
+        conversation_id: str,
+        *,
+        include_memory_review_turns: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        return self._repository.get_latest_task_link(
+            conversation_id,
+            include_memory_review_turns=include_memory_review_turns,
+        )
 
     def append_turn(
         self,

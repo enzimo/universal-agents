@@ -50,7 +50,7 @@ PROVENANCE_VALUES = (
     SOURCE_CONVERSATION,
 )
 AGENT_FIELDS = set(PinnedMemoryFactPayload.model_fields) | {"metadata", "source_key"}
-# A people's reply fact (the contract's memory.* replies); "expires" only when one is set.
+# A people's reply fact (the contract's memory.* replies); "expires" and "summary_text" only when set.
 WIRE_FIELDS = {"memory_id", "fact_text", "valid_from", "tags", "created_at", "updated_at", "seen_version"}
 
 
@@ -92,7 +92,7 @@ def _assert_public(result: dict) -> None:
         assert set(fact) == AGENT_FIELDS
     for fact in _facts(result):
         wire = wire_fact(fact)
-        assert set(wire) - {"expires"} == WIRE_FIELDS
+        assert set(wire) - {"expires", "summary_text"} == WIRE_FIELDS
         for value in PROVENANCE_VALUES:
             assert value not in json.dumps(wire)
 
@@ -142,7 +142,12 @@ def test_every_service_result_shows_only_the_public_view(
     for result in (created, replaced, summarized, shown, listed, undone, deleted):
         _assert_public(result)
     assert shown["fact"]["fact_text"].endswith("step_3.")
+    assert shown["fact"]["summary_text"] == "Onboarding at step_3."
+    assert wire_fact(shown["fact"])["summary_text"] == "Onboarding at step_3."
+    assert wire_fact(listed["facts"][0])["summary_text"] == "Onboarding at step_3."
     assert undone["fact"]["fact_text"].endswith("step_2.")
+    assert undone["fact"]["summary_text"] is None
+    assert "summary_text" not in wire_fact(undone["fact"])
     assert listed["facts"][0]["record_digest"] == shown["fact"]["record_digest"]
     # Agents read back what they attached (the onboarding guide resumes from it).
     assert listed["facts"][0]["metadata"]["resume_section"] == "step_3"

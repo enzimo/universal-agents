@@ -52,6 +52,12 @@
                 "minLength": 2,
                 "maxLength": 16384,
                 "description": "JSON text encoding a metadata object. Apply the bank's max_metadata_chars and exclude reserved import provenance from public replies."
+              },
+              "summary_text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000,
+                "description": "Read-only summary shown in compact prompt hydration when bound to the current fact text."
               }
             },
             "required": [

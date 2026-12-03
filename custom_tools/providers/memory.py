@@ -38,9 +38,11 @@ from strands import tool
 from access_control.ownership import PRIVATE_UPDATE
 from custom_agents.memory_review_runtime import (
     FACT_SUMMARY_REVIEW_KIND,
-    MAX_FACT_SUMMARY_ATTEMPTS,
+    expected_fact_summary_hashes,
+    handle_failed_memory_review_job,
 )
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
+from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
 from custom_tools.provider_contract import ToolProvider
@@ -64,7 +66,6 @@ from storage.pinned_memory_repository import (
     PinnedMemoryConflictError,
     PinnedMemoryInputError,
     PinnedMemoryNotFoundError,
-    fact_text_sha256,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,6 +173,85 @@ def _refused_by_ledger(bank: str, memory_id: Optional[int], refused: ChangeRefus
     )
 
 
+def _authorize_fact_summary_write(
+    agent: Any,
+    *,
+    bank: str,
+    memory_id: int,
+    person: str,
+) -> tuple[Optional[tuple[str, ...]], Optional[str], Optional[tuple[str, str]]]:
+    """Verify MemReviewAgent holds an active in-scope fact_summary job listing ``(bank, memory_id)``.
+
+    Returns ``(allowed_fact_text_hashes, review_job_id, refusal)`` where
+    ``refusal`` is ``(reason, message)`` on denial.
+    """
+    if getattr(agent, "named_agent_type", None) != MEM_REVIEW_AGENT_TYPE:
+        return (
+            None,
+            None,
+            (
+                "summarize_reviewer_only",
+                "Only MemReviewAgent working an active fact_summary review job may save fact summaries.",
+            ),
+        )
+    store = getattr(agent, "_memory_review_store", None)
+    if store is None:
+        return (
+            None,
+            None,
+            (
+                "review_store_missing",
+                "Memory review store is not initialized, so fact_summary job scope cannot be verified.",
+            ),
+        )
+    team_id = str(getattr(agent, "team_id", "") or "")
+    agent_id = getattr(agent, "id", None)
+    allowed_hashes: list[str] = []
+    matched_job_id: Optional[str] = None
+    offset = 0
+    page_limit = 200
+    while True:
+        page = store.list_review_jobs(
+            limit=page_limit,
+            offset=offset,
+            owner_team_id=team_id,
+            owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+            pending_only=True,
+        )
+        for job in page:
+            if job.status == "claimed" and job.claim_owner_agent_id != agent_id:
+                continue
+            payload = dict(job.source_payload or {})
+            if payload.get("review_kind") != FACT_SUMMARY_REVIEW_KIND:
+                continue
+            if str(payload.get("bank") or "").strip().lower() != bank:
+                continue
+            if bank == USERMEM_BANK and str(payload.get("canonical_user_id") or "").strip() != person:
+                continue
+            if not review_job_in_scope(agent, job, action=PRIVATE_UPDATE):
+                continue
+            expected_hashes = expected_fact_summary_hashes(payload.get("facts"))
+            matched_hash = expected_hashes.get(memory_id)
+            if matched_hash:
+                if matched_hash not in allowed_hashes:
+                    allowed_hashes.append(matched_hash)
+                if matched_job_id is None:
+                    matched_job_id = str(job.review_job_id)
+        if len(page) < page_limit:
+            break
+        offset += len(page)
+    if not allowed_hashes:
+        return (
+            None,
+            None,
+            (
+                "fact_summary_job_required",
+                f"No active in-scope fact_summary review job lists {bank} #{memory_id}.",
+            ),
+        )
+    return tuple(allowed_hashes), matched_job_id, None
+
+
 @tool
 def memory(
     action: MemoryAction,
@@ -266,6 +346,19 @@ def memory(
                 payload = _pinned_memory_scope_denial_payload(denial)
                 return _refuse_memory(action, bank, memory_id, payload["error_code"], payload["message"], agent=agent)
             person = resolved or ""
+        allowed_summary_hashes: Optional[tuple[str, ...]] = None
+        summary_review_job_id: Optional[str] = None
+        if action == "summarize":
+            assert memory_id is not None
+            allowed_summary_hashes, summary_review_job_id, refusal = _authorize_fact_summary_write(
+                agent,
+                bank=bank,
+                memory_id=int(memory_id),
+                person=person,
+            )
+            if refusal is not None:
+                reason, message = refusal
+                return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
         command = PinnedMemoryCommand(
             bank=bank,
             action=action,
@@ -281,6 +374,8 @@ def memory(
             range_start=start or 1,
             range_end=end or 50,
             expected_record_digest=record_digest or None,
+            allowed_summary_fact_text_hashes=allowed_summary_hashes,
+            summary_review_job_id=summary_review_job_id,
         )
         result = _pinned_memory_service_for_agent(agent).execute(
             command, context=_pinned_memory_context_for_agent(agent, canonical_user_id=person)
@@ -566,59 +661,6 @@ def _mark_reviewed_turns(agent: Any, job: Any, review_job_id: str, status: str) 
     )
 
 
-def _expected_fact_summary_hashes(facts: Any) -> dict[int, str]:
-    expected: dict[int, str] = {}
-    if not isinstance(facts, list):
-        return expected
-    for item in facts:
-        if not isinstance(item, dict):
-            continue
-        raw_id = item.get("memory_id")
-        if raw_id is None or isinstance(raw_id, bool):
-            continue
-        if item.get("fact_text") is not None:
-            expected[int(raw_id)] = fact_text_sha256(str(item["fact_text"]))
-    return expected
-
-
-def _mark_failed_fact_summary_job(
-    *,
-    repo: Any,
-    bank: str,
-    scope_team_id: str,
-    scope_user_id: str,
-    review_job_id: str,
-    expected_hashes: dict[int, str],
-) -> None:
-    logger.warning(
-        "Fact summary review job failed. event=fact_summary_job_failed "
-        "bank=%s review_job_id=%s memory_ids=%s",
-        bank,
-        review_job_id,
-        sorted(expected_hashes),
-    )
-    if repo is None or not expected_hashes:
-        return
-    capped_ids = repo.acknowledge_summary_retry_cap(
-        bank=bank,
-        team_id=scope_team_id,
-        canonical_user_id=scope_user_id,
-        expected_hashes=expected_hashes,
-        review_job_id=review_job_id,
-        max_attempts=MAX_FACT_SUMMARY_ATTEMPTS,
-    )
-    if capped_ids:
-        logger.warning(
-            "Fact summary retries reached maximum attempts for current version. "
-            "event=fact_summary_retry_cap_reached bank=%s review_job_id=%s "
-            "max_attempts=%s memory_ids=%s",
-            bank,
-            review_job_id,
-            MAX_FACT_SUMMARY_ATTEMPTS,
-            capped_ids,
-        )
-
-
 def _mark_reviewed_fact_summaries(agent: Any, job: Any, review_job_id: str, status: str) -> None:
     """Record a fact-summary review job's outcome on the facts it listed."""
     source_payload = dict(job.source_payload or {})
@@ -627,27 +669,27 @@ def _mark_reviewed_fact_summaries(agent: Any, job: Any, review_job_id: str, stat
     bank = str(source_payload.get("bank") or "").strip().lower()
     if bank not in {COREMEM_BANK, USERMEM_BANK}:
         return
-    expected_hashes = _expected_fact_summary_hashes(source_payload.get("facts"))
     repo = getattr(agent, "_pinned_memory_repository", None)
-    scope_team_id = str(job.owner_team_id or "") if bank == COREMEM_BANK else ""
-    scope_user_id = str(source_payload.get("canonical_user_id") or "") if bank == USERMEM_BANK else ""
     if status == "failed":
-        _mark_failed_fact_summary_job(
-            repo=repo,
-            bank=bank,
-            scope_team_id=scope_team_id,
-            scope_user_id=scope_user_id,
-            review_job_id=review_job_id,
-            expected_hashes=expected_hashes,
+        handle_failed_memory_review_job(
+            job,
+            pinned_memory_repository=repo,
+            reason="resolved_failed",
+            count_as_failure=True,
+            logger=logger,
         )
         return
+    expected_hashes = expected_fact_summary_hashes(source_payload.get("facts"))
     if repo is None or not expected_hashes:
         return
+    scope_team_id = str(job.owner_team_id or "") if bank == COREMEM_BANK else ""
+    scope_user_id = str(source_payload.get("canonical_user_id") or "") if bank == USERMEM_BANK else ""
     declined_ids = repo.mark_summary_declined(
         bank=bank,
         team_id=scope_team_id,
         canonical_user_id=scope_user_id,
         expected_hashes=expected_hashes,
+        review_job_id=review_job_id,
     )
     if declined_ids:
         logger.warning(

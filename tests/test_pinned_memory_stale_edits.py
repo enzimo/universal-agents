@@ -588,34 +588,71 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
     created = _run(service, bank, "create", fact_text=LONG_FACT)["fact"]
     text_hash = fact_text_sha256(LONG_FACT)
 
-    # Record two summary attempts for this exact text hash.
+    # Queuing binds summary_attempt_job_id without counting queued work as failed attempts (F4).
     assert repo.record_summary_attempts(
         bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_1"
     ) == 1
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert (row.summary_attempt_sha256, row.summary_attempt_count, row.summary_attempt_job_id) == (text_hash, 0, "job_1")
+
+    # Ending job_1 as failed increments summary_attempt_count once and clears summary_attempt_job_id.
+    assert repo.record_summary_attempt_failure(
+        bank=bank,
+        team_id=team_id,
+        canonical_user_id=person_id,
+        expected_hashes={1: text_hash},
+        review_job_id="job_1",
+        max_attempts=3,
+    ) == ([1], [])
     assert repo.record_summary_attempts(
         bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_2"
     ) == 1
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
-    assert (row.summary_attempt_sha256, row.summary_attempt_count, row.summary_attempt_job_id) == (text_hash, 2, "job_2")
+    assert (row.summary_attempt_sha256, row.summary_attempt_count, row.summary_attempt_job_id) == (text_hash, 1, "job_2")
 
-    # Declining marks unchanged unsummarized fact as declined.
+    # Declining requires the resolving job id to match summary_attempt_job_id (F8).
+    assert repo.mark_summary_declined(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_wrong"
+    ) == []
     declined = repo.mark_summary_declined(
-        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_2"
     )
     assert declined == [1]
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.summary_declined_sha256 == text_hash
+    assert row.summary_attempt_job_id is None
 
-    # Saving a summary clears summary_declined_sha256; mark_summary_declined then skips it.
-    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=created["record_digest"])
+    # Tag-only edit followed by undo keeps summary_declined_sha256 intact (F7).
+    tag_while_declined = _change(service, bank, "replace", created, fact_text=LONG_FACT, tags=["declined_tag"])
+    _run(service, bank, "undo", event_id=tag_while_declined["event_id"])
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.summary_declined_sha256 == text_hash
+
+    # Saving a summary clears summary_declined_sha256 and summary_attempt_job_id; if summary is later
+    # cleared before resolve, the old job cannot falsely decline the fact it summarized (F8).
+    assert repo.record_summary_attempts(
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_3"
+    ) == 1
+    current_digest = _run(service, bank, "show", memory_id=1)["fact"]["record_digest"]
+    _run(service, bank, "summarize", memory_id=1, summary_text=SHORT_SUMMARY, expected_record_digest=current_digest)
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.summary_attempt_job_id is None
     assert repo.mark_summary_declined(
-        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}
+        bank=bank, team_id=team_id, canonical_user_id=person_id, expected_hashes={1: text_hash}, review_job_id="job_3"
     ) == []
 
-    # Tag-only replace keeps the summary intact, and the recorded event omits derived summary columns.
-    tag_replaced = _change(service, bank, "replace", created, fact_text=LONG_FACT, tags=["ops"])
+    # Tag-only replace keeps the summary intact, and undoing that tag-only replace also keeps it intact (F7).
+    current_fact = _run(service, bank, "show", memory_id=1)["fact"]
+    tag_replaced = _change(service, bank, "replace", current_fact, fact_text=LONG_FACT, tags=["ops"])
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.has_current_summary() and row.current_summary_text == SHORT_SUMMARY
+    _run(service, bank, "undo", event_id=tag_replaced["event_id"])
+    row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
+    assert row.has_current_summary() and row.current_summary_text == SHORT_SUMMARY
+
+    # Re-apply tag-only replace so the subsequent replace-event and text-replace assertions still run cleanly.
+    current_fact = _run(service, bank, "show", memory_id=1)["fact"]
+    tag_replaced = _change(service, bank, "replace", current_fact, fact_text=LONG_FACT, tags=["ops"])
     replace_event = repo.get_event(tag_replaced["event_id"])
     assert replace_event is not None
     import json
@@ -631,8 +668,12 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
         ):
             assert derived_column not in snapshot
 
-    # Undo of replace resets all summary columns to empty.
-    _run(service, bank, "undo", event_id=tag_replaced["event_id"])
+    # Undo of a text-changing replace resets all summary columns to empty (while tag-only undo above kept them).
+    current_fact = _run(service, bank, "show", memory_id=1)["fact"]
+    text_replaced = _change(service, bank, "replace", current_fact, fact_text=LONG_FACT + " Updated.")
+    updated_fact = _run(service, bank, "show", memory_id=1)["fact"]
+    _run(service, bank, "summarize", memory_id=1, summary_text="Summary of updated fact.", expected_record_digest=updated_fact["record_digest"])
+    _run(service, bank, "undo", event_id=text_replaced["event_id"])
     row = (repo.list_coremem(team_id=TEAM) if bank == COREMEM_BANK else repo.list_usermem(canonical_user_id=PERSON))[0]
     assert row.summary_text is None and row.summary_source_sha256 is None and row.summary_attempt_count == 0
 
@@ -732,13 +773,13 @@ def test_ensure_column_upgrades_existing_table_without_summary_columns(storage) 
     assert summarized["summary_text"] == SHORT_SUMMARY
 
 
-def test_acknowledge_summary_retry_cap_clears_job_id_once(storage) -> None:
+def test_record_summary_attempt_failure_counts_ended_jobs_and_caps_once(storage) -> None:
     service = _service(storage)
     created = _run(service, COREMEM_BANK, "create", fact_text=LONG_FACT)["fact"]
     mid = created["memory_id"]
     digest = fact_text_sha256(LONG_FACT)
 
-    # Below cap: acknowledging does nothing and keeps summary_attempt_job_id intact.
+    # First two ended failures increment count without hitting cap.
     for idx in (1, 2):
         service.repository.record_summary_attempts(
             bank=COREMEM_BANK,
@@ -746,58 +787,46 @@ def test_acknowledge_summary_retry_cap_clears_job_id_once(storage) -> None:
             expected_hashes={mid: digest},
             review_job_id=f"job_{idx}",
         )
-    assert (
-        service.repository.acknowledge_summary_retry_cap(
+        assert service.repository.record_summary_attempt_failure(
             bank=COREMEM_BANK,
             team_id=TEAM,
             expected_hashes={mid: digest},
-            review_job_id="job_2",
+            review_job_id=f"job_{idx}",
             max_attempts=3,
-        )
-        == []
-    )
+        ) == ([mid], [])
     row = next(item for item in service.repository.list_coremem(team_id=TEAM) if item.memory_id == mid)
     assert row.summary_attempt_count == 2
-    assert row.summary_attempt_job_id == "job_2"
+    assert row.summary_attempt_job_id is None
 
-    # Third attempt reaches cap: wrong job id is ignored; matching job id clears once.
+    # Third attempt fails: wrong job id is ignored; matching job id caps once and clears summary_attempt_job_id.
     service.repository.record_summary_attempts(
         bank=COREMEM_BANK,
         team_id=TEAM,
         expected_hashes={mid: digest},
         review_job_id="job_3",
     )
-    assert (
-        service.repository.acknowledge_summary_retry_cap(
-            bank=COREMEM_BANK,
-            team_id=TEAM,
-            expected_hashes={mid: digest},
-            review_job_id="job_wrong",
-            max_attempts=3,
-        )
-        == []
-    )
-    assert (
-        service.repository.acknowledge_summary_retry_cap(
-            bank=COREMEM_BANK,
-            team_id=TEAM,
-            expected_hashes={mid: digest},
-            review_job_id="job_3",
-            max_attempts=3,
-        )
-        == [mid]
-    )
-    # Second acknowledgement is idempotent and returns empty list.
-    assert (
-        service.repository.acknowledge_summary_retry_cap(
-            bank=COREMEM_BANK,
-            team_id=TEAM,
-            expected_hashes={mid: digest},
-            review_job_id="job_3",
-            max_attempts=3,
-        )
-        == []
-    )
+    assert service.repository.record_summary_attempt_failure(
+        bank=COREMEM_BANK,
+        team_id=TEAM,
+        expected_hashes={mid: digest},
+        review_job_id="job_wrong",
+        max_attempts=3,
+    ) == ([], [])
+    assert service.repository.record_summary_attempt_failure(
+        bank=COREMEM_BANK,
+        team_id=TEAM,
+        expected_hashes={mid: digest},
+        review_job_id="job_3",
+        max_attempts=3,
+    ) == ([mid], [mid])
+    # Second recording is idempotent and returns empty lists.
+    assert service.repository.record_summary_attempt_failure(
+        bank=COREMEM_BANK,
+        team_id=TEAM,
+        expected_hashes={mid: digest},
+        review_job_id="job_3",
+        max_attempts=3,
+    ) == ([], [])
     capped = next(item for item in service.repository.list_coremem(team_id=TEAM) if item.memory_id == mid)
     assert capped.summary_attempt_count == 3
     assert capped.summary_attempt_sha256 == digest

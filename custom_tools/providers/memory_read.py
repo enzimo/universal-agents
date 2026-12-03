@@ -20,6 +20,10 @@ from typing import Any, List, Literal
 
 from strands import tool
 
+from custom_agents.memory_plugins.config import (
+    memory_bank_settings,
+    normalize_memory_config,
+)
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.providers._user_scope import (
@@ -79,6 +83,23 @@ def _normalize_memory_ids(memory_ids: Any) -> tuple[list[int] | None, str | None
     return normalized, None
 
 
+def _bank_read_disabled_reason(agent: Any, bank: str) -> tuple[str, str] | None:
+    raw_config = dict(getattr(agent, "memory_config", None) or {})
+    normalized = normalize_memory_config(raw_config)
+    bank_cfg = memory_bank_settings(normalized, bank)
+    if not bool(bank_cfg.get("enabled", True)):
+        return (
+            "memory_bank_disabled",
+            f"Reading {bank} is disabled for this agent (agent.memory.{bank}.enabled is false).",
+        )
+    if not bool(bank_cfg.get("hydrate_into_context", True)):
+        return (
+            "memory_bank_not_hydrated",
+            f"Reading {bank} is disabled for this agent (agent.memory.{bank}.hydrate_into_context is false).",
+        )
+    return None
+
+
 @tool
 def read_memory_facts(
     bank: MemoryBank,
@@ -119,6 +140,10 @@ def read_memory_facts(
             agent=agent,
             error_code="invalid_input",
         )
+    disabled = _bank_read_disabled_reason(agent, bank)
+    if disabled is not None:
+        reason, message = disabled
+        return _refuse(reason, message, bank=bank, agent=agent)
     person = ""
     if bank == USERMEM_BANK:
         resolved, denial = _private_user_scope(agent, resource_name="User memory")

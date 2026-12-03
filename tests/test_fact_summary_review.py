@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -17,7 +19,13 @@ from custom_agents.context_engine.thread_renderer import (
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
 from custom_agents.conversation_compaction.noop_compactor import NoOpConversationCompactor
-from custom_agents.conversation_runtime import ensure_task_conversation_context
+from custom_agents.conversation_delivery_states import (
+    DELIVERY_STATE_NOT_APPLICABLE,
+)
+from custom_agents.conversation_runtime import (
+    _finalize_conversation_turn,
+    ensure_task_conversation_context,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.memory_plugins.manager import MemoryPluginManager
 from custom_agents.memory_review_runtime import (
@@ -26,6 +34,8 @@ from custom_agents.memory_review_runtime import (
     FACT_SUMMARY_REVIEW_PLUGIN_ID,
     MAX_FACTS_PER_SUMMARY_JOB,
     MAX_FACT_SUMMARY_ATTEMPTS,
+    MAX_MEMORY_REVIEW_JOB_PICKUPS,
+    enqueue_conversation_window_review_job,
     enqueue_fact_summary_review_job,
     fact_summary_conversation_id,
     fact_summary_instructions,
@@ -33,13 +43,29 @@ from custom_agents.memory_review_runtime import (
 )
 from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.pinned_memory_runtime import public_pinned_memory_fact
+from custom_agents.protocol1_delegation import build_delegated_task_request_body
+from custom_agents.protocol1_work import (
+    decode_task_request_envelope,
+)
 from custom_agents.scheduled_runtime import prepare_memory_review_schedule
 from custom_agents.strands_agent import UniversalAgent
+from custom_agents.turn_action_outbox_runtime import _should_suppress_unrequested_agent_response
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
-from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX
+from custom_messages.system_schedules import (
+    MEMORY_REVIEW_DELIVERY_MODE,
+    STALE_CONVERSATION_SCHEDULE_NAME_PREFIX,
+)
+from custom_messages.wire.authority_bindings import (
+    AuthorityTokenAudienceRecord,
+    AuthorityTokenBoundToRootTaskRecord,
+    AuthorityTokenIssuerRecord,
+    AuthorityTokenRecord,
+)
+from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.models import TaskRequestBodyAdapter
 from custom_tools.providers.context_memory import (
     compact_conversation_context,
     create_focused_conversation,
@@ -48,14 +74,19 @@ from custom_tools.providers.context_memory import (
     get_conversation_turns,
 )
 from custom_tools.providers.memory import memory, resolve_memory_review_job
+from storage import postgres_connection
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import (
     MEMORY_REVIEW_AGENT_TYPE,
     MEMORY_REVIEW_PROMPT_PREFIX,
+    TURN_MEMORY_REVIEW_FAILED,
     TURN_MEMORY_REVIEW_IGNORED,
     is_memory_review_turn,
 )
+from storage.manager_retention import _prune_quiet_scheduled_runs
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, SqlitePinnedMemoryRepository
+from storage.retention_rules import RETENTION_RULES
+from storage.retention_runner import RetentionRuleContext
 from storage.sqlite_connection import connect_sqlite
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 from tests.memory_support import SYSTEM_MEMORY_WRITER
@@ -115,12 +146,17 @@ def _user_row(repo: SqlitePinnedMemoryRepository, person_id: str, memory_id: int
     return next(row for row in repo.list_usermem(canonical_user_id=person_id) if row.memory_id == memory_id)
 
 
-def _turn_task(*, task_id: str = "task_lead_1", parent_task_id: str | None = None) -> Task:
+def _turn_task(
+    *,
+    task_id: str = "task_lead_1",
+    parent_task_id: str | None = None,
+    problem_statement: str = "Summarize recent rollout status.",
+) -> Task:
     return Task(
         task_id=task_id,
         parent_task_id=parent_task_id,
         task_type=MessageMetaType.REQUEST,
-        problem_statement="Summarize recent rollout status.",
+        problem_statement=problem_statement,
     )
 
 
@@ -214,8 +250,8 @@ def test_fact_summary_queues_long_facts_for_lead_chat_and_timer_turns(tmp_path: 
     assert "read_memory_facts" in instructions
     assert "resolve the job as failed" in instructions
     assert "Do not call notify_user" in instructions
-    assert core_ref.dispatch_conversation_id == "conv_real_private_123"
-    assert core_ref.dispatch_followup_to_task_id == "task_chat_1"
+    assert core_ref.dispatch_conversation_id is None
+    assert core_ref.dispatch_followup_to_task_id is None
 
     stored = review_store.get_review_job(core_ref.job_id)
     assert stored is not None
@@ -294,7 +330,7 @@ def test_fact_summary_one_pending_per_bank_and_person_and_coremem_isolation(
     for idx in range(MAX_FACTS_PER_SUMMARY_JOB + 2):
         _add_core(pinned_repo, _long_fact(f"team-{idx}"))
 
-    # Person A queues facts 1..10; their job stays queued (e.g. unsigned).
+    # Person A queues coremem facts 1..10; coremem is keyed per team bank (F4).
     job_a = enqueue_fact_summary_review_job(
         memory_review_store=review_store,
         pinned_memory_repository=pinned_repo,
@@ -311,85 +347,36 @@ def test_fact_summary_one_pending_per_bank_and_person_and_coremem_isolation(
         now_utc=BASE_NOW.isoformat(),
     )
     assert job_a is not None
+    assert job_a.payload["conversation_id"] == f"fact_summary:{TEAM}:coremem"
     assert [f["memory_id"] for f in job_a.payload["facts"]] == list(range(1, 11))
+    # Queuing does NOT count as a failed attempt (F4).
+    assert _core_row(pinned_repo, 1).summary_attempt_count == 0
+    assert _core_row(pinned_repo, 1).summary_attempt_job_id == job_a.job_id
 
-    # Person A's second turn cannot create a second pending coremem job for Person A.
-    second_a = enqueue_fact_summary_review_job(
-        memory_review_store=review_store,
-        pinned_memory_repository=pinned_repo,
-        team_id=TEAM,
-        named_agent_type="TeamArchitect",
-        agent_id="lead_1",
-        is_team_lead=True,
-        task=_turn_task(task_id="task_a2"),
-        msg_meta=_turn_meta(),
-        canonical_user_id=PERSON_A,
-        task_status="completed",
-        memory_config={},
-        bank=COREMEM_BANK,
-        now_utc=(BASE_NOW + timedelta(minutes=5)).isoformat(),
-    )
-    assert second_a is None
-    assert _core_row(pinned_repo, 11).summary_attempt_count == 0
-
-    # Person B's turn IS NOT blocked by Person A's queued coremem job: B queues remaining facts 11..12.
-    job_b1 = enqueue_fact_summary_review_job(
-        memory_review_store=review_store,
-        pinned_memory_repository=pinned_repo,
-        team_id=TEAM,
-        named_agent_type="TeamArchitect",
-        agent_id="lead_1",
-        is_team_lead=True,
-        task=_turn_task(task_id="task_b1"),
-        msg_meta=_turn_meta(),
-        canonical_user_id=PERSON_B,
-        task_status="completed",
-        memory_config={},
-        bank=COREMEM_BANK,
-        now_utc=(BASE_NOW + timedelta(minutes=5)).isoformat(),
-    )
-    assert job_b1 is not None
-    assert [f["memory_id"] for f in job_b1.payload["facts"]] == [11, 12]
-
-    # Complete Person B's first job so Person B has no pending coremem job, then age Person A's job past 2h.
-    review_store.claim_review_job(
-        job_b1.job_id,
-        owner_team_id=TEAM,
-        owner_named_agent_type="MemReviewAgent",
-        claimer_agent_id="memreview_1",
-    )
-    review_store.mark_review_job_completed(job_b1.job_id, claimer_agent_id="memreview_1")
-
-    stale_created = (BASE_NOW - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS + 60)).isoformat()
-    with connect_sqlite(db_path) as conn:
-        conn.execute(
-            "UPDATE memory_review_jobs SET created_at = ? WHERE review_job_id = ?",
-            (stale_created, job_a.job_id),
-        )
-        conn.commit()
-
-    # Person A still has their own pending job, so A still queues nothing.
-    assert (
-        enqueue_fact_summary_review_job(
+    # While job_a is fresh, neither Person A nor Person B creates a duplicate pending coremem job (F4).
+    for person_id, task_id in ((PERSON_A, "task_a2"), (PERSON_B, "task_b1")):
+        dup = enqueue_fact_summary_review_job(
             memory_review_store=review_store,
             pinned_memory_repository=pinned_repo,
             team_id=TEAM,
             named_agent_type="TeamArchitect",
             agent_id="lead_1",
             is_team_lead=True,
-            task=_turn_task(task_id="task_a3"),
+            task=_turn_task(task_id=task_id),
             msg_meta=_turn_meta(),
-            canonical_user_id=PERSON_A,
+            canonical_user_id=person_id,
             task_status="completed",
             memory_config={},
             bank=COREMEM_BANK,
-            now_utc=BASE_NOW.isoformat(),
+            now_utc=(BASE_NOW + timedelta(minutes=5)).isoformat(),
         )
-        is None
-    )
+        assert dup is None
+    assert _core_row(pinned_repo, 11).summary_attempt_count == 0
 
-    # Person B picks up Person A's stale-queued coremem facts 1..10 for attempt 2 with a WARNING log.
-    with caplog.at_level(logging.WARNING, logger="custom_agents.memory_review_runtime"):
+    # Once job_a is stale-queued (> 2h), Person B supersedes job_a atomically in the write transaction
+    # and only ONE pending coremem job exists; 0-pickup stale-queued does not burn a failure attempt (F4).
+    stale_now = BASE_NOW + timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS + 120)
+    with caplog.at_level(logging.WARNING):
         job_b2 = enqueue_fact_summary_review_job(
             memory_review_store=review_store,
             pinned_memory_repository=pinned_repo,
@@ -403,12 +390,20 @@ def test_fact_summary_one_pending_per_bank_and_person_and_coremem_isolation(
             task_status="completed",
             memory_config={},
             bank=COREMEM_BANK,
-            now_utc=BASE_NOW.isoformat(),
+            now_utc=stale_now.isoformat(),
         )
     assert job_b2 is not None
     assert [f["memory_id"] for f in job_b2.payload["facts"]] == list(range(1, 11))
-    assert _core_row(pinned_repo, 1).summary_attempt_count == 2
+    assert _core_row(pinned_repo, 1).summary_attempt_count == 0
     assert _core_row(pinned_repo, 1).summary_attempt_job_id == job_b2.job_id
+    job_a_after = review_store.get_review_job(job_a.job_id)
+    assert job_a_after is not None and job_a_after.status == "failed"
+    assert job_a_after.error_text == "superseded_stale_queued"
+    pending = review_store.list_review_jobs(
+        owner_team_id=TEAM, owner_named_agent_type="MemReviewAgent", pending_only=True
+    )
+    assert [j.review_job_id for j in pending] == [job_b2.job_id]
+    assert "event=memory_review_job_superseded" in caplog.text
     assert "event=fact_summary_requeue" in caplog.text
     assert "reason=prior_job_stale_queued" in caplog.text
 
@@ -609,7 +604,7 @@ def test_fact_summary_failed_job_retries_up_to_cap_then_stops_without_spam(
             assert job_ref is not None
             if attempt > 1:
                 assert "event=fact_summary_requeue" in caplog.text
-                assert "reason=prior_job_failed" in caplog.text
+                assert "reason=prior_attempt_failed" in caplog.text
             set_agent_ref(reviewer)
             try:
                 res = json.loads(
@@ -911,12 +906,13 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
     asyncio.run(_dispatch_and_run())
     assert len(signed_calls) == 1
     assert signed_calls[0]["person_id"] == PERSON_A
-    assert signed_calls[0]["gateway_context"] is None
-    assert signed_calls[0]["conversation_id"] == "conv_real_private_123"
+    assert signed_calls[0]["gateway_context"].delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
+    assert signed_calls[0]["conversation_id"] is None
     assert len(sent) == 1
     envelope = sent[0]["message"]
-    assert envelope.msg_meta.conversation_id == "conv_real_private_123"
-    assert envelope.msg_meta.followup_to_task_id == "task_a"
+    assert envelope.msg_meta.conversation_id is None
+    assert envelope.msg_meta.followup_to_task_id is None
+    assert envelope.msg_meta.gateway_context.delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
     prompt = envelope.msg_content.problem_statement
     assert prompt == memory_review_task_problem_statement(dict(job_a.payload), memory_config={})
     assert prompt.startswith(MEMORY_REVIEW_PROMPT_PREFIX)
@@ -1003,8 +999,8 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
     assert stored_job is not None
     assert stored_job.conversation_id == expected_queue_key
     assert "conv_real_1" not in json.dumps(stored_job.source_payload)
-    assert job_ref.dispatch_conversation_id == "conv_real_1"
-    assert job_ref.dispatch_followup_to_task_id == "task_chat_1"
+    assert job_ref.dispatch_conversation_id is None
+    assert job_ref.dispatch_followup_to_task_id is None
 
     sent: list[dict[str, object]] = []
     monkeypatch.setattr(
@@ -1034,8 +1030,10 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
     )
     assert len(sent) == 1
     envelope = sent[0]["message"]
-    assert envelope.msg_meta.conversation_id == "conv_real_1"
-    assert envelope.msg_meta.followup_to_task_id == "task_chat_1"
+    # Fact-summary work runs OUTSIDE the person's conversation (F2).
+    assert envelope.msg_meta.conversation_id is None
+    assert envelope.msg_meta.followup_to_task_id is None
+    assert envelope.msg_meta.gateway_context.delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
     assert envelope.msg_content.problem_statement.startswith(MEMORY_REVIEW_PROMPT_PREFIX)
     assert envelope.msg_content.problem_statement.count(fact_summary_instructions()[:40]) == 1
 
@@ -1051,58 +1049,55 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
         msg_meta=envelope.msg_meta,
         owner_person_id=PERSON_A,
     )
-    assert admitted_meta.conversation_id == "conv_real_1"
-    assert admitted_meta.followup_to_task_id == "task_chat_1"
+    assert admitted_meta.conversation_id is not None
+    assert admitted_meta.conversation_id != "conv_real_1"
+    assert admitted_meta.conversation_id != expected_queue_key
+    assert admitted_meta.followup_to_task_id is None
 
     review_turn = conversation_store.get_turn_by_task_id(envelope.msg_content.task_id)
     assert review_turn is not None
-    assert review_turn["conversation_id"] == "conv_real_1"
+    assert review_turn["conversation_id"] == admitted_meta.conversation_id
+    assert review_turn["delivery_mode"] == MEMORY_REVIEW_DELIVERY_MODE
+    assert review_turn["delivery_state"] == DELIVERY_STATE_NOT_APPLICABLE
     assert review_turn["memory_review_status"] == TURN_MEMORY_REVIEW_IGNORED
 
-    # No thread with the synthetic fact_summary id and no extra/empty thread exists.
+    # The person's real thread is completely untouched (still 1 turn, latest_task_id == task_chat_1).
+    person_thread = conversation_store.get_thread("conv_real_1")
+    assert person_thread is not None and person_thread["latest_task_id"] == "task_chat_1"
+    assert len(conversation_store.get_conversation_turns(conversation_id="conv_real_1", start_turn=1, limit=20)) == 1
     assert conversation_store.get_thread(expected_queue_key) is None
-    with connect_sqlite(db_path) as conn:
-        thread_ids = [
-            row[0] for row in conn.execute("SELECT conversation_id FROM conversation_threads").fetchall()
-        ]
-    assert thread_ids == ["conv_real_1"]
 
-    # 4. If a lead turn has no stored turn in conversation_store, the job still queues for
-    # scheduled pickup, post-turn dispatch defers cleanly, and no orphan thread is created.
-    _add_core(pinned_repo, _long_fact("missing-source-turn"))
-    unrecorded_ref = enqueue_fact_summary_review_job(
-        memory_review_store=review_store,
-        pinned_memory_repository=pinned_repo,
-        conversation_store=conversation_store,
-        team_id=TEAM,
-        named_agent_type="TeamArchitect",
-        agent_id="lead_1",
-        is_team_lead=True,
-        task=_turn_task(task_id="task_not_in_store"),
-        msg_meta=_turn_meta(conversation_id="conv_real_1"),
-        canonical_user_id=PERSON_A,
+    # 4. Completing the review turn and running quiet-run retention removes the ephemeral thread cleanly (F2).
+    conversation_store.update_turn_completion(
+        task_id=envelope.msg_content.task_id,
         task_status="completed",
-        memory_config={},
-        bank=COREMEM_BANK,
-        now_utc=BASE_NOW.isoformat(),
+        final_answer_text="Done.",
+        turn_summary_text="Done.",
     )
-    assert unrecorded_ref is not None
-    assert unrecorded_ref.dispatch_conversation_id is None
-    assert unrecorded_ref.dispatch_followup_to_task_id is None
-    sent.clear()
-    with caplog.at_level(logging.INFO, logger="test_real_dispatch"):
-        asyncio.run(
-            UniversalAgent._publish_memory_review_task(
-                dummy_lead, unrecorded_ref, dict(unrecorded_ref.payload), f"{TEAM}_MemReviewAgent"
-            )
-        )
-    assert sent == []
-    assert "event=memory_review_dispatch_deferred" in caplog.text
+    old_ts = (BASE_NOW - timedelta(days=30)).isoformat()
     with connect_sqlite(db_path) as conn:
-        thread_ids = [
-            row[0] for row in conn.execute("SELECT conversation_id FROM conversation_threads").fetchall()
-        ]
-    assert thread_ids == ["conv_real_1"]
+        conn.execute(
+            "UPDATE conversation_task_links SET updated_at = ?, created_at = ? WHERE task_id = ?",
+            (old_ts, old_ts, envelope.msg_content.task_id),
+        )
+        conn.commit()
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    quiet_rule = next(r for r in RETENTION_RULES if r.rule_id == "quiet_scheduled_runs")
+    outcome = _prune_quiet_scheduled_runs(
+        settings,
+        RetentionRuleContext(
+            rule=quiet_rule,
+            retention_days=7,
+            cutoff=BASE_NOW - timedelta(days=7),
+            now=BASE_NOW,
+            dry_run=False,
+            batch_size=100,
+            deadline_monotonic=1e18,
+        ),
+    )
+    assert outcome.rows == 1
+    assert conversation_store.get_thread(admitted_meta.conversation_id) is None
+    assert conversation_store.get_thread("conv_real_1") is not None
 
 
 def test_trimmed_fact_summary_entry_binds_summarize_to_exact_version(
@@ -1317,7 +1312,8 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
             owner_person_id=PERSON_A,
         )
 
-    # Also admit a conversation-window review turn (owner MemReviewAgent) and a prefix-only review turn.
+    # Also admit a conversation-window review turn (owner MemReviewAgent) and a delivery_mode-only review turn,
+    # plus verify a user message starting with MEMORY_REVIEW_PROMPT_PREFIX is NOT hidden (F13).
     conversation_store.append_turn(
         conversation_id="conv_c22",
         task_id="task_conv_review_1",
@@ -1334,15 +1330,16 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
     )
     conversation_store.append_turn(
         conversation_id="conv_c22",
-        task_id="task_prefix_only_review",
+        task_id="task_mode_only_review",
         followup_to_task_id="task_person_1",
         owner_agent_id="unknown_agent",
         owner_named_agent_type=None,
         requester_name="TeamArchitect",
         requester_id="lead_1",
-        correlation_id="corr_prefix_rev",
-        problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} legacy prefix-only review task.",
-        requester_type="user_req",
+        correlation_id="corr_mode_rev",
+        problem_text="Background review without owner_named_agent_type.",
+        requester_type="timer_req",
+        delivery_mode=MEMORY_REVIEW_DELIVERY_MODE,
         owner_canonical_user_id=PERSON_A,
         task_status="completed",
     )
@@ -1360,9 +1357,9 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
     assert "fact_summary" not in after_rendered.text
     assert "conversation_window" not in after_rendered.text
 
-    # 4. Fallback store (no SQL filtering) still hides both MemReviewAgent and prefix turns via _is_model_visible_turn.
+    # 4. Fallback store (no SQL filtering) still hides both trusted review forms via _is_model_visible_turn.
     raw_turns = conversation_store.get_conversation_turns(conversation_id="conv_c22", start_turn=1, limit=20)
-    assert len(raw_turns) == 5
+    assert len(raw_turns) == 3
 
     class _FallbackStore:
         def get_conversation_turns(self, *, conversation_id: str, start_turn: int = 1, limit: int = 10):
@@ -1375,6 +1372,30 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
     )
     assert fallback_rendered.visible_turn_count == 1
     assert fallback_rendered.text == base_rendered.text
+
+    # 5. A real person's message that happens to begin with MEMORY_REVIEW_PROMPT_PREFIX stays visible (F13).
+    conversation_store.append_turn(
+        conversation_id="conv_c22",
+        task_id="task_person_prefix_phrase",
+        followup_to_task_id="task_person_1",
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alpha",
+        requester_id="req_alpha",
+        correlation_id="corr_person_prefix",
+        problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} Can you explain what that phrase means?",
+        requester_type="user_req",
+        delivery_mode="interactive",
+        owner_canonical_user_id=PERSON_A,
+        task_status="completed",
+    )
+    rendered_with_person_phrase = renderer.render(
+        store=conversation_store,
+        conversation_id="conv_c22",
+        available_tokens=20_000,
+    )
+    assert rendered_with_person_phrase.visible_turn_count == 2
+    assert "Can you explain what that phrase means?" in rendered_with_person_phrase.text
 
 
 def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_tools(
@@ -1437,6 +1458,7 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
                 + ("x" * 2000)
             ),
             requester_type="agent_req",
+            delivery_mode=None if idx % 2 == 1 else MEMORY_REVIEW_DELIVERY_MODE,
             owner_canonical_user_id=PERSON_A,
             task_status="completed",
         )
@@ -1447,9 +1469,12 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
             turn_summary_text=f"Resolved review job {idx}.",
         )
 
-    assert is_memory_review_turn(owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE, problem_text="anything")
-    assert is_memory_review_turn(owner_named_agent_type=None, problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} job")
-    assert not is_memory_review_turn(owner_named_agent_type="TeamArchitect", problem_text="Normal user turn")
+    assert is_memory_review_turn(owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE, delivery_mode=None)
+    assert is_memory_review_turn(owner_named_agent_type=None, delivery_mode=MEMORY_REVIEW_DELIVERY_MODE)
+    assert not is_memory_review_turn(owner_named_agent_type="TeamArchitect", delivery_mode="interactive")
+    assert not is_memory_review_turn(
+        {"owner_named_agent_type": "TeamArchitect", "delivery_mode": "interactive", "problem_text": f"{MEMORY_REVIEW_PROMPT_PREFIX} user text"}
+    )
 
     # 1. SQL LIMIT on get_recent_turns excludes review turns before limiting, so real turns are never crowded out.
     recent_four = store.get_recent_turns(conv_id, limit=4, include_pending_delivery=False)
@@ -1581,3 +1606,801 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
         assert manual["manual_epoch"]["rehydration_manifest"]["source_turn_range"] == [1, 9]
     finally:
         set_agent_ref(None)
+
+
+def test_unresolved_fact_summary_and_conversation_window_jobs_fail_at_pickup_cap(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1: Unresolved queued review jobs (both fact_summary and conversation_window) fail after 3 pickups."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    conv_store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "conv_f1")
+
+    fact = _add_user(pinned_repo, PERSON_A, _long_fact("pickup-loop"))
+    fs_job = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t_fs_1"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert fs_job is not None
+
+    conv_store.ensure_thread(
+        conversation_id="conv_f1_win",
+        team_id=TEAM,
+        owner_canonical_user_id=PERSON_A,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="Alpha",
+        requester_id="req_a",
+        root_task_id="u_t1",
+        subject_preview="F1 test",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_f1_win",
+        task_id="u_t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alpha",
+        requester_id="req_a",
+        correlation_id="c1",
+        problem_text="Please remember that I prefer trains over planes.",
+        requester_type=RequesterType.USER_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id=PERSON_A,
+    )
+    cw_job = enqueue_conversation_window_review_job(
+        memory_review_store=review_store,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        task=_turn_task(task_id="u_t1", problem_statement="Please remember that I prefer trains over planes."),
+        msg_meta=_turn_meta(conversation_id="conv_f1_win"),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        trigger="explicit_cue",
+        allow_partial=True,
+    )
+    assert cw_job is not None
+
+    sched = ScheduledMessage(
+        schedule_id="sched_stale_f1",
+        schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}{PERSON_A}",
+        management_class=ScheduleManagementClass.SYSTEM,
+        payload=Task(task_id="tpl", task_type=MessageMetaType.REQUEST, problem_statement="Review"),
+        payload_header=MessageHeader(from_agent_id="mem_1", to_routing_path="mem_1"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=PERSON_A)),
+        interval_ms=3_600_000,
+    )
+    fake_mem = SimpleNamespace(
+        id="mem_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        _memory_review_store=review_store,
+        _conversation_store=conv_store,
+        _pinned_memory_repository=pinned_repo,
+        _logger=logging.getLogger("test_f1_pickup"),
+    )
+
+    fs_picked: list[bool] = []
+    cw_picked: list[bool] = []
+    with caplog.at_level(logging.WARNING, logger="test_f1_pickup"):
+        for _tick in range(1, MAX_MEMORY_REVIEW_JOB_PICKUPS + 3):
+            prepared = prepare_memory_review_schedule(fake_mem, sched.schedule_id, sched)
+            fs_picked.append(fs_job.job_id in prepared.payload.problem_statement)
+            cw_picked.append(cw_job.job_id in prepared.payload.problem_statement)
+
+    assert fs_picked == [True, True, True, False, False]
+    assert cw_picked == [True, True, True, False, False]
+    assert review_store.get_review_job(fs_job.job_id).status == "failed"
+    assert review_store.get_review_job(cw_job.job_id).status == "failed"
+    assert _user_row(pinned_repo, PERSON_A, fact.memory_id).summary_attempt_count == 1
+    assert _user_row(pinned_repo, PERSON_A, fact.memory_id).summary_attempt_job_id is None
+    assert conv_store.get_turn_by_task_id("u_t1")["memory_review_status"] == TURN_MEMORY_REVIEW_FAILED
+    assert "event=memory_review_job_pickup_cap_reached" in caplog.text
+
+
+def test_same_person_stale_queued_expired_claim_and_no_premature_cap(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F4: Same-person usermem supersedes stale-queued and expired-claimed jobs without premature cap."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    f1 = _add_user(pinned_repo, PERSON_A, _long_fact("same-person-u1"))
+
+    j1 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t1"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert j1 is not None
+    assert _user_row(pinned_repo, PERSON_A, f1.memory_id).summary_attempt_count == 0
+
+    # 1a. Stale queued (> 2h) on same person with a new fact f2 supersedes j1 cleanly with 0 failures counted.
+    stale_now = BASE_NOW + timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS + 600)
+    f2 = _add_user(pinned_repo, PERSON_A, _long_fact("same-person-u2"))
+    with caplog.at_level(logging.WARNING):
+        j2 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="t2"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=stale_now.isoformat(),
+        )
+    assert j2 is not None
+    assert review_store.get_review_job(j1.job_id).status == "failed"
+    assert [f["memory_id"] for f in j2.payload["facts"]] == [f1.memory_id, f2.memory_id]
+    assert _user_row(pinned_repo, PERSON_A, f1.memory_id).summary_attempt_count == 0
+    assert _user_row(pinned_repo, PERSON_A, f2.memory_id).summary_attempt_count == 0
+    assert "event=memory_review_job_superseded" in caplog.text
+
+    # 1b. Claim j2 and let the claim expire -> same person supersedes j2 and counts 1 ended failure.
+    review_store.claim_review_job(
+        j2.job_id,
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        claimer_agent_id="mem_1",
+    )
+    expired_at = (stale_now - timedelta(minutes=5)).isoformat()
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE memory_review_jobs SET claim_expires_at = ? WHERE review_job_id = ?",
+            (expired_at, j2.job_id),
+        )
+        conn.commit()
+    j3 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t3"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=stale_now.isoformat(),
+    )
+    assert j3 is not None
+    assert review_store.get_review_job(j2.job_id).status == "failed"
+    assert review_store.get_review_job(j2.job_id).error_text == "superseded_expired_claim"
+    assert _user_row(pinned_repo, PERSON_A, f1.memory_id).summary_attempt_count == 1
+
+    # 2. Fail j3 (count becomes 2), then enqueue j4 and let j4 sit stale-queued (> 2h):
+    # j4 was never run (0 pickups), so superseding j4 MUST NOT prematurely hit cap=3!
+    review_store.claim_review_job(
+        j3.job_id,
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        claimer_agent_id="mem_1",
+    )
+    review_store.mark_review_job_failed(j3.job_id, claimer_agent_id="mem_1", error_text="transient")
+    j4 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t4"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=stale_now.isoformat(),
+    )
+    assert j4 is not None
+    assert _user_row(pinned_repo, PERSON_A, f1.memory_id).summary_attempt_count == 2
+
+    later_now = stale_now + timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS + 120)
+    j5 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t5"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=later_now.isoformat(),
+    )
+    assert j5 is not None
+    assert review_store.get_review_job(j4.job_id).status == "failed"
+    assert _user_row(pinned_repo, PERSON_A, f1.memory_id).summary_attempt_count == 2
+
+
+def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2/F3: Protocol 1 bridge dispatches review jobs as fire-and-forget prunable background work."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    conv_store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "p1_art")
+    _add_user(pinned_repo, PERSON_A, _long_fact("p1-bridge"))
+
+    lead_task = _turn_task(task_id="task_user_p1", problem_statement="Please remember that I prefer trains.")
+    lead_meta = ensure_task_conversation_context(
+        conversation_store=conv_store,
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        task_request=lead_task,
+        msg_header=MessageHeader(from_agent_id="gw_1", to_routing_path="lead_1"),
+        msg_meta=_turn_meta(conversation_id="conv_p1_real"),
+        owner_person_id=PERSON_A,
+    )
+    conv_store.update_turn_completion(
+        task_id="task_user_p1",
+        task_status="completed",
+        final_answer_text="Noted.",
+        turn_summary_text="Noted.",
+    )
+
+    fs_ref = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=lead_task,
+        msg_meta=lead_meta,
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    cw_ref = enqueue_conversation_window_review_job(
+        memory_review_store=review_store,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        task=lead_task,
+        msg_meta=lead_meta,
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        trigger="explicit_cue",
+        allow_partial=True,
+    )
+    assert fs_ref is not None and cw_ref is not None
+
+    async def _fake_sign_p1(_agent, meta, *, person_id, review_job_id, root_task_id):
+        signed = meta.model_copy(deep=True)
+        token = AuthorityTokenRecord(
+            token_id="01928f3a-7b2c-7000-8000-000000000010",
+            issuer=AuthorityTokenIssuerRecord(
+                installation="inst_1",
+                runtime="sched_host",
+                membership_epoch=1,
+                key_id="key_1",
+            ),
+            audience=AuthorityTokenAudienceRecord(installation="inst_1", team=TEAM),
+            bound_to=AuthorityTokenBoundToRootTaskRecord(
+                type="root_task",
+                id=root_task_id,
+                request_id="schedule_run_p1",
+            ),
+            person="pref_a",
+            schedule_id="sched_stale_a",
+            issued_at="2026-12-03T12:00:00.000Z",
+            expires_at="2026-12-03T16:00:00.000Z",
+            algorithm="ed25519",
+            signature="A" * 86,
+        )
+        signed.gateway_context.canonical_user_id = person_id
+        signed.gateway_context.scheduled_job_id = "sched_stale_a"
+        signed.gateway_context.task_context = token
+        return signed
+
+    monkeypatch.setattr("custom_agents.scheduled_run_contexts.sign_memory_review_for_protocol1", _fake_sign_p1)
+
+    captured_bridge_calls: list[dict[str, object]] = []
+
+    async def _fake_send_delegated(**kwargs):
+        captured_bridge_calls.append(kwargs)
+        body = build_delegated_task_request_body(
+            task_id=kwargs["task"].task_id,
+            target_kind=kwargs["target_kind"],
+            target_id=kwargs["target_id"],
+            instructions=kwargs["task"].problem_statement,
+            root_task_id=kwargs["root_task_id"],
+            origin=kwargs["origin"],
+            reply_target=kwargs["reply_target"],
+            reply_id=kwargs["reply_id"],
+            parent_task_id=kwargs["parent_task_id"],
+            conversation_id=kwargs["conversation_id"],
+            follows_task_id=kwargs.get("follows_task_id"),
+            objective_id=kwargs["objective_id"],
+            delivery_ref=kwargs["delivery_ref"],
+            delivery_mode=kwargs["delivery_mode"],
+            time_zone=kwargs["time_zone"],
+            reassignment=kwargs["reassignment_notice"],
+        )
+        TaskRequestBodyAdapter.validate_python(body)
+        return body
+
+    lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={"MemReviewAgent": f"{TEAM}_MemReviewAgent"},
+        user_name_postfix="user",
+        memory_config={},
+        _logger=logging.getLogger("test_p1_bridge"),
+        _verify_delegation_target=AsyncMock(return_value=True),
+        _protocol1_work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
+        _protocol1_host=None,
+        team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
+        task_manager=None,
+    )
+    lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(lead)
+
+    async def _run_both() -> None:
+        await UniversalAgent._publish_memory_review_task(lead, fs_ref, dict(fs_ref.payload), f"{TEAM}_MemReviewAgent")
+        await UniversalAgent._publish_memory_review_task(lead, cw_ref, dict(cw_ref.payload), f"{TEAM}_MemReviewAgent")
+
+    asyncio.run(_run_both())
+    assert len(captured_bridge_calls) == 2
+    fs_call, cw_call = captured_bridge_calls
+
+    # 1. Fact-summary runs outside person's conversation; conversation_window keeps conversation_id and follows_task_id.
+    assert fs_call["conversation_id"] is None
+    assert fs_call["follows_task_id"] is None
+    assert fs_call["delivery_mode"] == MEMORY_REVIEW_DELIVERY_MODE
+    assert cw_call["conversation_id"] == "conv_p1_real"
+    assert cw_call["follows_task_id"] == "task_user_p1"
+    assert cw_call["delivery_mode"] == MEMORY_REVIEW_DELIVERY_MODE
+
+    # 2. Decode both on MemReviewAgent side and verify admission, no-reply suppression, and thread preservation.
+    for idx, call_kw in enumerate((fs_call, cw_call), start=1):
+        body = build_delegated_task_request_body(
+            task_id=call_kw["task"].task_id,
+            target_kind=call_kw["target_kind"],
+            target_id=call_kw["target_id"],
+            instructions=call_kw["task"].problem_statement,
+            root_task_id=call_kw["root_task_id"],
+            origin=call_kw["origin"],
+            reply_target=call_kw["reply_target"],
+            reply_id=call_kw["reply_id"],
+            parent_task_id=call_kw["parent_task_id"],
+            conversation_id=call_kw["conversation_id"],
+            follows_task_id=call_kw.get("follows_task_id"),
+            delivery_mode=call_kw["delivery_mode"],
+        )
+        verified = VerifiedFrame(
+            frame=SimpleNamespace(
+                message_id=f"01928f3a-7b2c-7000-8000-00000000000{idx}",
+                idempotency_key=f"task.request:p1_{idx}",
+                issuer=SimpleNamespace(
+                    installation="inst_1",
+                    team=TEAM,
+                    runtime="lead-host",
+                    membership_epoch=1,
+                    revocation_epoch=1,
+                    key_id="k1",
+                    agent="lead_1",
+                ),
+            ),
+            raw={"body": body},
+            body=body,
+            replay_key=f"rk_{idx}",
+            frame_digest=f"fd_{idx}",
+            certificate=None,
+            session=None,
+            authority=None,
+        )
+        decoded = decode_task_request_envelope(verified, receiver_agent_id="memreview_1", from_pool=True)
+        dec_meta = decoded.envelope.msg_meta
+        assert dec_meta.requester_type == RequesterType.TIMER_REQUESTER
+        assert dec_meta.is_response_requested is False
+        assert dec_meta.gateway_context.delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
+        if idx == 1:
+            assert dec_meta.conversation_id is None
+            assert dec_meta.followup_to_task_id is None
+        else:
+            assert dec_meta.conversation_id == "conv_p1_real"
+            assert dec_meta.followup_to_task_id == "task_user_p1"
+
+        admitted_meta = ensure_task_conversation_context(
+            conversation_store=conv_store,
+            team_id=TEAM,
+            owner_agent_id="memreview_1",
+            owner_agent_name="MemReviewAgent",
+            owner_named_agent_type="MemReviewAgent",
+            task_request=decoded.envelope.msg_content,
+            msg_header=decoded.envelope.msg_header,
+            msg_meta=dec_meta,
+            owner_person_id=PERSON_A,
+        )
+        turn = conv_store.get_turn_by_task_id(call_kw["task"].task_id)
+        assert turn is not None
+        assert turn["delivery_state"] == DELIVERY_STATE_NOT_APPLICABLE
+        assert turn["delivery_mode"] == MEMORY_REVIEW_DELIVERY_MODE
+
+        # Terminal response is suppressed so no parentless task.result goes back to TeamArchitect (F3).
+        outgoing_response = Task(
+            task_id=decoded.envelope.msg_content.task_id,
+            task_type=MessageMetaType.RESPONSE,
+            answer="Reviewed.",
+        )
+        assert _should_suppress_unrequested_agent_response(
+            incoming_content=decoded.envelope.msg_content,
+            incoming_meta=admitted_meta,
+            outgoing_content=outgoing_response,
+        ) is True
+
+        # Completing the MemReviewAgent turn never compacts the person's conversation (F2).
+        compactor_called: list[str] = []
+        fake_compactor = SimpleNamespace(
+            compact_if_needed=lambda **kw: compactor_called.append(kw["conversation_id"])
+        )
+        fake_tm = SimpleNamespace(summarize_task_history_markdown=lambda **_kw: "")
+        _finalize_conversation_turn(
+            conversation_store=conv_store,
+            conversation_compactor=fake_compactor,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=fake_tm,
+            task_info=SimpleNamespace(task=decoded.envelope.msg_content, meta=admitted_meta),
+            task_status="completed",
+            logger=logging.getLogger("test_p1_finalize"),
+            agent_id="memreview_1",
+            team_id=TEAM,
+            named_agent_type="MemReviewAgent",
+        )
+        assert compactor_called == []
+
+    # Person's thread record is completely unchanged by both review turns (F6).
+    person_thread = conv_store.get_thread("conv_p1_real")
+    assert person_thread is not None and person_thread["latest_task_id"] == "task_user_p1"
+    assert conv_store.get_latest_task_link("conv_p1_real")["task_id"] == "task_user_p1"
+
+    # Quiet-run retention prunes BOTH review turns and deletes the ephemeral fact_summary thread (F2/F3).
+    old_ts = (BASE_NOW - timedelta(days=30)).isoformat()
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE conversation_task_links SET updated_at = ?, created_at = ? WHERE task_id IN (?, ?)",
+            (old_ts, old_ts, fs_call["task"].task_id, cw_call["task"].task_id),
+        )
+        conn.commit()
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    quiet_rule = next(r for r in RETENTION_RULES if r.rule_id == "quiet_scheduled_runs")
+    outcome = _prune_quiet_scheduled_runs(
+        settings,
+        RetentionRuleContext(
+            rule=quiet_rule,
+            retention_days=7,
+            cutoff=BASE_NOW - timedelta(days=7),
+            now=BASE_NOW,
+            dry_run=False,
+            batch_size=100,
+            deadline_monotonic=1e18,
+        ),
+    )
+    assert outcome.rows == 2
+    with connect_sqlite(db_path) as conn:
+        remaining_threads = [r[0] for r in conn.execute("SELECT conversation_id FROM conversation_threads").fetchall()]
+    assert remaining_threads == ["conv_p1_real"]
+
+
+def _postgres_dsn_or_skip() -> str:
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set LIVE_TEST_POSTGRES_DSN to run PostgreSQL review-turn hiding tests.")
+    return dsn
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "sqlite",
+        pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres, pytest.mark.integration]),
+    ],
+)
+def test_review_turns_preserve_thread_record_overlap_window_and_user_prefix_on_both_backends(
+    backend: str, tmp_path: Path
+) -> None:
+    """F6/F10/F13: Hidden review turns on SQLite and PostgreSQL never change thread metadata, overlap, or user text."""
+    schema: str | None = None
+    dsn: str | None = None
+    if backend == "sqlite":
+        settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "conv_f6.db")}})
+    else:
+        from psycopg.conninfo import make_conninfo
+
+        dsn = _postgres_dsn_or_skip()
+        schema = "conv_hide_" + uuid4().hex
+        with postgres_connection.connect_postgres(dsn) as conn:
+            conn.execute(f"CREATE SCHEMA {schema}")
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+        )
+    try:
+        store = ConversationStore(
+            db_path=str(tmp_path / "conv_f6.db") if backend == "sqlite" else "",
+            artifacts_dir=tmp_path / "art_f6",
+            storage_settings=settings,
+            logger=logging.getLogger("test_f6_backends"),
+        )
+        conv_id = "conv_f6_window"
+        store.ensure_thread(
+            conversation_id=conv_id,
+            team_id=TEAM,
+            owner_canonical_user_id=PERSON_A,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            requester_name="Alpha",
+            requester_id="u1",
+            root_task_id="u_t1",
+            subject_preview="F6 test",
+        )
+        for idx in range(1, 6):
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=f"u_t{idx}",
+                followup_to_task_id=None if idx == 1 else f"u_t{idx - 1}",
+                owner_agent_id="lead_1",
+                owner_named_agent_type="TeamArchitect",
+                requester_name="Alpha",
+                requester_id="u1",
+                correlation_id=f"cu_{idx}",
+                problem_text=(
+                    f"{MEMORY_REVIEW_PROMPT_PREFIX} User literal phrase {idx}"
+                    if idx == 3
+                    else f"User turn {idx}"
+                ),
+                requester_type=RequesterType.USER_REQUESTER,
+                delivery_mode="interactive",
+                task_status="completed",
+                owner_canonical_user_id=PERSON_A,
+            )
+            store.update_turn_completion(
+                task_id=f"u_t{idx}",
+                task_status="completed",
+                final_answer_text=f"Answer {idx}",
+                turn_summary_text=f"Summary {idx}",
+            )
+        store.mark_turns_memory_reviewed(
+            conversation_id=conv_id,
+            start_turn=1,
+            end_turn=5,
+            review_job_id="job_prev",
+            reviewed_by_agent_id="mem_1",
+        )
+        thread_before = store.get_thread(conv_id)
+        assert thread_before is not None and thread_before["latest_task_id"] == "u_t5"
+
+        # Insert 5 hidden review turns (mixing MemReviewAgent owner and delivery_mode="memory_review").
+        for j in range(1, 6):
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=f"mr_t{j}",
+                followup_to_task_id="u_t5",
+                owner_agent_id="mem_1",
+                owner_named_agent_type=MEMORY_REVIEW_AGENT_TYPE if j % 2 == 1 else None,
+                requester_name="TeamArchitect",
+                requester_id="lead_1",
+                correlation_id=f"cmr_{j}",
+                problem_text=f"{MEMORY_REVIEW_PROMPT_PREFIX} job {j}",
+                requester_type=RequesterType.AGENT_REQUESTER,
+                delivery_mode=None if j % 2 == 1 else MEMORY_REVIEW_DELIVERY_MODE,
+                task_status="running",
+                owner_canonical_user_id=PERSON_A,
+            )
+            store.update_turn_completion(
+                task_id=f"mr_t{j}",
+                task_status="failed",
+                final_answer_text="review failed",
+                turn_summary_text="review failed",
+            )
+
+        # F6: Review turns never change thread latest_task_id, updated_at, or status; get_latest_task_link skips them.
+        thread_after = store.get_thread(conv_id)
+        assert thread_after["latest_task_id"] == "u_t5"
+        assert thread_after["updated_at"] == thread_before["updated_at"]
+        assert thread_after["status"] == thread_before["status"]
+        assert store.get_latest_task_link(conv_id)["task_id"] == "u_t5"
+
+        # Add unreviewed user turn 6 (turn_index 11) and verify overlap_turns=5 returns all 5 visible turns!
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id="u_t6",
+            followup_to_task_id="u_t5",
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name="Alpha",
+            requester_id="u1",
+            correlation_id="cu_6",
+            problem_text="User turn 6",
+            requester_type=RequesterType.USER_REQUESTER,
+            delivery_mode="interactive",
+            task_status="completed",
+            owner_canonical_user_id=PERSON_A,
+        )
+        win = store.get_memory_review_window(
+            conversation_id=conv_id,
+            max_unreviewed_turns=15,
+            overlap_turns=5,
+            allow_partial=True,
+        )
+        assert win is not None
+        assert win["overlap_turns"] == 5
+        assert [t["task_id"] for t in win["turns"]] == ["u_t1", "u_t2", "u_t3", "u_t4", "u_t5", "u_t6"]
+        assert win["window_start_turn"] == 1
+        assert win["first_unreviewed_turn"] == 11
+
+        # F10 + F13: Both backends hide all 5 review turns while keeping user turn u_t3 (which starts with the prefix!).
+        recent = store.get_recent_turns(conv_id, limit=10)
+        assert [t["task_id"] for t in recent] == ["u_t1", "u_t2", "u_t3", "u_t4", "u_t5", "u_t6"]
+        turns_no_review = store.get_conversation_turns(
+            conversation_id=conv_id, start_turn=1, limit=10, include_memory_review_turns=False
+        )
+        assert [t["task_id"] for t in turns_no_review] == ["u_t1", "u_t2", "u_t3", "u_t4", "u_t5", "u_t6"]
+        assert store.get_conversation_summary(conv_id)["turn_count"] == 6
+    finally:
+        if schema and dsn:
+            with postgres_connection.connect_postgres(dsn) as conn:
+                conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def test_quiet_timer_turn_with_post_turn_fact_summary_prunes_both_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2 (GR-1): Post-turn fact_summary on a quiet timer run never blocks quiet-run retention."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    conv_store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "gr1_art")
+    _add_user(pinned_repo, PERSON_A, _long_fact("gr1-timer"))
+
+    # 1. A quiet scheduled timer turn runs on TeamArchitect in its own timer thread.
+    timer_task = _turn_task(task_id="task_timer_gr1", problem_statement="Periodic check.")
+    timer_meta = ensure_task_conversation_context(
+        conversation_store=conv_store,
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        task_request=timer_task,
+        msg_header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+        msg_meta=_turn_meta(requester_type=RequesterType.TIMER_REQUESTER, conversation_id=None),
+        owner_person_id=PERSON_A,
+    )
+    timer_conv_id = timer_meta.conversation_id
+    assert timer_conv_id is not None
+    conv_store.update_turn_completion(
+        task_id="task_timer_gr1",
+        task_status="completed",
+        final_answer_text="",
+        turn_summary_text="",
+    )
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE conversation_task_links SET delivery_state = ? WHERE task_id = ?",
+            (DELIVERY_STATE_NOT_APPLICABLE, "task_timer_gr1"),
+        )
+        conn.commit()
+
+    # 2. Post-turn fact_summary enqueues and dispatches outside timer_conv_id.
+    job_ref = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=timer_task,
+        msg_meta=timer_meta,
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert job_ref is not None
+    assert job_ref.dispatch_conversation_id is None
+
+    sent: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "custom_agents.strands_agent.sign_memory_review",
+        lambda _agent, meta, *, person_id, review_job_id: meta,
+    )
+    dummy_lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={},
+        memory_config={},
+        _logger=logging.getLogger("test_gr1"),
+        _verify_delegation_target=AsyncMock(return_value=True),
+        team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=lambda **kw: sent.append(kw))),
+    )
+    dummy_lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)
+    asyncio.run(
+        UniversalAgent._publish_memory_review_task(dummy_lead, job_ref, dict(job_ref.payload), f"{TEAM}_MemReviewAgent")
+    )
+    env = sent[0]["message"]
+    review_meta = ensure_task_conversation_context(
+        conversation_store=conv_store,
+        team_id=TEAM,
+        owner_agent_id="memreview_1",
+        owner_agent_name="MemReviewAgent",
+        owner_named_agent_type="MemReviewAgent",
+        task_request=env.msg_content,
+        msg_header=env.msg_header,
+        msg_meta=env.msg_meta,
+        owner_person_id=PERSON_A,
+    )
+    assert review_meta.conversation_id != timer_conv_id
+    conv_store.update_turn_completion(
+        task_id=env.msg_content.task_id,
+        task_status="completed",
+        final_answer_text="Done.",
+        turn_summary_text="Done.",
+    )
+
+    # 3. Age both turns past cutoff and run quiet_scheduled_runs: BOTH threads are pruned cleanly!
+    old_ts = (BASE_NOW - timedelta(days=30)).isoformat()
+    with connect_sqlite(db_path) as conn:
+        conn.execute("UPDATE conversation_task_links SET updated_at = ?, created_at = ?", (old_ts, old_ts))
+        conn.commit()
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    quiet_rule = next(r for r in RETENTION_RULES if r.rule_id == "quiet_scheduled_runs")
+    outcome = _prune_quiet_scheduled_runs(
+        settings,
+        RetentionRuleContext(
+            rule=quiet_rule,
+            retention_days=7,
+            cutoff=BASE_NOW - timedelta(days=7),
+            now=BASE_NOW,
+            dry_run=False,
+            batch_size=100,
+            deadline_monotonic=1e18,
+        ),
+    )
+    assert outcome.rows == 2
+    with connect_sqlite(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM conversation_task_links").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0

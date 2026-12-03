@@ -201,10 +201,21 @@ test("New adds a memory in the selected category with an inline form", async () 
 
 test("memory text stays text, even when it contains markup", async () => {
   const f = fixture();
-  await loaded(f, { memories: [memory({ fact_text: "<script>alert(1)</script>", tags: ["<b>x</b>"] })], total: 1 });
+  await loaded(f, {
+    memories: [memory({ fact_text: "<script>alert(1)</script>", summary_text: "<i>Short summary</i>", tags: ["<b>x</b>"] })],
+    total: 1,
+  });
   assert.equal(byTag(f.content, "script").length, 0);
   assert.equal(byTag(f.content, "b").length, 0);
+  assert.equal(byTag(f.content, "i").length, 0);
   assert.equal(byClass(f.content, "memory-fact")[0].textContent, "<script>alert(1)</script>");
+  assert.equal(byClass(f.content, "memory-summary")[0].textContent, "Prompt summary: <i>Short summary</i>");
+});
+
+test("read-only prompt summary is omitted when absent", async () => {
+  const f = fixture();
+  await loaded(f, { memories: [memory({ summary_text: null })], total: 1 });
+  assert.equal(byClass(f.content, "memory-summary").length, 0);
 });
 
 test("pages hold 20 memories and the pager reads the chosen page", async () => {

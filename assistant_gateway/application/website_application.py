@@ -302,6 +302,7 @@ class WebMemoryV1(WebsiteContractV1):
     scope: Literal["personal", "team"]
     memory_id: int = Field(ge=1)
     fact_text: str = Field(min_length=1)
+    summary_text: str | None = None
     tags: tuple[str, ...] = ()
     valid_from_utc: datetime
     invalid_after_utc: datetime | None = None

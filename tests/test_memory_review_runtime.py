@@ -36,12 +36,13 @@ from custom_tools.providers.memory import resolve_memory_review_job
 from tests.task_work_support import set_agent_ref
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import (
-    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
+    MEMORY_REVIEW_AGENT_TYPE,
     TURN_MEMORY_REVIEW_IGNORED,
     TURN_MEMORY_REVIEW_QUEUED,
     TURN_MEMORY_REVIEW_UNREVIEWED,
     SqliteConversationRepository,
 )
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from storage.pinned_memory_repository import SqlitePinnedMemoryRepository
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 
@@ -71,7 +72,7 @@ def _reviewer(memory_store: MemoryReviewStore, tmp_path: Path) -> SimpleNamespac
     )
 
 
-def test_memory_review_eligibility_binds_like_pattern() -> None:
+def test_memory_review_eligibility_filters_by_trusted_fields_only() -> None:
     captured: dict[str, object] = {}
 
     class _Cursor:
@@ -94,11 +95,13 @@ def test_memory_review_eligibility_binds_like_pattern() -> None:
     repository._connect = _Connection
 
     assert repository.list_conversation_memory_review_candidates(team_id="team_test") == []
-    assert "NOT LIKE ?" in str(captured["query"])
-    assert "%" not in str(captured["query"])
+    query = str(captured["query"])
+    assert MEMORY_REVIEW_AGENT_TYPE in query
+    assert MEMORY_REVIEW_DELIVERY_MODE in query
+    assert "problem_text" not in query
+    assert "NOT LIKE" not in query
     assert captured["params"] == (
         TURN_MEMORY_REVIEW_UNREVIEWED,
-        MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
         "team_test",
         50,
     )

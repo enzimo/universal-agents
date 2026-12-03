@@ -448,7 +448,11 @@ def test_upgrade_command_previews_and_applies_existing_timer(
         worker, "job", lead._schedule_store.get_scheduled_message("job")
     )
     assert queued_job.review_job_id in prepared.payload.problem_statement
-    assert review_store.list_review_jobs() == [queued_job]
+    jobs_after = review_store.list_review_jobs()
+    assert len(jobs_after) == 1
+    assert jobs_after[0].review_job_id == queued_job.review_job_id
+    assert jobs_after[0].status == "queued"
+    assert jobs_after[0].pickup_count == 1
     assert "get_memory_review_job" in prepared.payload.problem_statement
     assert "source_payload" not in prepared.payload.problem_statement
     assert "Saved review jobs:" not in prepared.payload.problem_statement

@@ -441,11 +441,15 @@ def test_postgres_memory_review_repository_uses_write_lock_key_and_begin_write(m
     seen_lock_keys: list[int | None] = []
 
     class _FakeCursor:
-        def __init__(self, row: Any = None) -> None:
+        def __init__(self, row: Any = None, rows: list[Any] | None = None) -> None:
             self._row = row
+            self._rows = list(rows) if rows is not None else ([] if row is None else [row])
 
         def fetchone(self) -> Any:
             return self._row
+
+        def fetchall(self) -> list[Any]:
+            return list(self._rows)
 
     class _FakeConn:
         dialect = postgres_connection.POSTGRES
@@ -461,9 +465,29 @@ def test_postgres_memory_review_repository_uses_write_lock_key_and_begin_write(m
 
         def execute(self, sql: str, _params: object = None) -> _FakeCursor:
             normalized = " ".join(sql.split())
-            if normalized.startswith("SELECT review_job_id FROM memory_review_jobs WHERE owner_team_id"):
+            if normalized.startswith("SELECT review_job_id, owner_team_id") and "FROM memory_review_jobs WHERE owner_team_id" in normalized:
                 events.append("select_pending")
-                return _FakeCursor({"review_job_id": "existing_job"})
+                return _FakeCursor(
+                    {
+                        "review_job_id": "existing_job",
+                        "owner_team_id": "team_pg",
+                        "owner_named_agent_type": "MemReviewAgent",
+                        "task_id": "task_old",
+                        "conversation_id": "fact_summary:team_pg:coremem",
+                        "turn_index": 0,
+                        "agent_subject_id": None,
+                        "user_subject_id": None,
+                        "team_subject_id": None,
+                        "source_payload_json": "{}",
+                        "status": "queued",
+                        "claim_owner_agent_id": None,
+                        "claim_expires_at": None,
+                        "error_text": None,
+                        "pickup_count": 0,
+                        "created_at": "2026-12-03T12:00:00+00:00",
+                        "updated_at": "2026-12-03T12:00:00+00:00",
+                    }
+                )
             return _FakeCursor(None)
 
         def commit(self) -> None:
@@ -493,3 +517,74 @@ def test_postgres_memory_review_repository_uses_write_lock_key_and_begin_write(m
     assert result is None
     assert seen_lock_keys == [postgres_connection.MEMORY_REVIEW_WRITE_LOCK_KEY]
     assert events == ["begin_write", "select_pending", "commit"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_record_review_job_pickup_and_stale_superseding_on_both_backends(
+    backend: str, tmp_path: Path, caplog
+) -> None:
+    with _store_settings(backend, tmp_path) as settings:
+        store = MemoryReviewStore(storage_settings=settings, logger=logging.getLogger("test_review_pickup"))
+        conv = "fact_summary:team_b:coremem"
+        j1 = store.enqueue_review_job_if_no_pending(
+            owner_team_id="team_b",
+            owner_named_agent_type="MemReviewAgent",
+            task_id="t1",
+            conversation_id=conv,
+            turn_index=0,
+            source_payload={"review_kind": "fact_summary"},
+            now_utc="2026-12-03T10:00:00+00:00",
+        )
+        assert j1 is not None
+        assert j1.pickup_count == 0
+
+        # 3 pickups succeed; 4th transitions atomically to failed.
+        for expected in (1, 2, 3):
+            outcome, updated = store.record_review_job_pickup(
+                j1.review_job_id,
+                owner_team_id="team_b",
+                owner_named_agent_type="MemReviewAgent",
+                max_pickups=3,
+            )
+            assert outcome == "picked"
+            assert updated is not None and updated.pickup_count == expected
+        outcome, failed_row = store.record_review_job_pickup(
+            j1.review_job_id,
+            owner_team_id="team_b",
+            owner_named_agent_type="MemReviewAgent",
+            max_pickups=3,
+        )
+        assert outcome == "failed_at_cap"
+        assert failed_row is not None and failed_row.status == "failed"
+        assert failed_row.error_text == "exceeded_max_pickup_attempts"
+
+        # Enqueue j2 and let it go stale (> 2h); replacement supersedes j2 atomically with a warning log.
+        j2 = store.enqueue_review_job_if_no_pending(
+            owner_team_id="team_b",
+            owner_named_agent_type="MemReviewAgent",
+            task_id="t2",
+            conversation_id=conv,
+            turn_index=0,
+            source_payload={"review_kind": "fact_summary"},
+            now_utc="2026-12-03T10:00:00+00:00",
+        )
+        assert j2 is not None
+        superseded: list[tuple[Any, str]] = []
+        with caplog.at_level(logging.WARNING, logger="test_review_pickup"):
+            j3 = store.enqueue_review_job_if_no_pending(
+                owner_team_id="team_b",
+                owner_named_agent_type="MemReviewAgent",
+                task_id="t3",
+                conversation_id=conv,
+                turn_index=0,
+                source_payload={"review_kind": "fact_summary"},
+                stale_queued_before_utc="2026-12-03T10:30:00+00:00",
+                now_utc="2026-12-03T12:30:00+00:00",
+                superseded_out=superseded,
+            )
+        assert j3 is not None and j3.review_job_id != j2.review_job_id
+        assert len(superseded) == 1 and superseded[0][0].review_job_id == j2.review_job_id
+        j2_after = store.get_review_job(j2.review_job_id)
+        assert j2_after is not None and j2_after.status == "failed"
+        assert j2_after.error_text == "superseded_stale_queued"
+        assert "event=memory_review_job_superseded" in caplog.text

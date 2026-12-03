@@ -62,6 +62,9 @@ class MemoryReviewStore:
         conversation_id: str,
         turn_index: int,
         source_payload: dict[str, Any],
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+        superseded_out: Optional[list[tuple[MemoryReviewJobRow, str]]] = None,
     ) -> Optional[MemoryReviewJobRow]:
         return self._repository.enqueue_review_job_if_no_pending(
             owner_team_id=owner_team_id,
@@ -70,6 +73,26 @@ class MemoryReviewStore:
             conversation_id=conversation_id,
             turn_index=turn_index,
             source_payload=source_payload,
+            stale_queued_before_utc=stale_queued_before_utc,
+            now_utc=now_utc,
+            superseded_out=superseded_out,
+        )
+
+    def record_review_job_pickup(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        max_pickups: int,
+        now_utc: Optional[str] = None,
+    ) -> tuple[str, Optional[MemoryReviewJobRow]]:
+        return self._repository.record_review_job_pickup(
+            review_job_id,
+            owner_team_id=owner_team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            max_pickups=max_pickups,
+            now_utc=now_utc,
         )
 
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]:

@@ -3670,6 +3670,7 @@ class MemoryCreateReplyOkFact(WireModel):
     updated_at: Timestamp
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
+    summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
 
 
 class MemoryCreateReplyOk(WireModel):
@@ -3816,6 +3817,7 @@ class MemoryListReplyOkFactsItem(WireModel):
     updated_at: Timestamp
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
+    summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
 
 
 class MemoryListReplyOk(WireModel):
@@ -3860,6 +3862,7 @@ class MemoryReplaceReplyOkFact(WireModel):
     updated_at: Timestamp
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
+    summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
 
 
 class MemoryReplaceReplyOk(WireModel):
@@ -3938,6 +3941,7 @@ class MemoryShowReplyOkFact(WireModel):
     updated_at: Timestamp
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
+    summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
 
 
 class MemoryShowReplyOk(WireModel):
@@ -3978,6 +3982,7 @@ class MemoryUndoReplyOkFact(WireModel):
     updated_at: Timestamp
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
+    summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
 
 
 class MemoryUndoReplyOk(WireModel):

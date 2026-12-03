@@ -12,13 +12,14 @@ only safe target. People's own commands name a fact by the number they see.
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
 import shlex
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Collection, Iterable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import dateparser
@@ -45,6 +46,7 @@ from storage.pinned_memory_repository import (
     PinnedMemoryInputError,
     PinnedMemoryNotFoundError,
     PinnedMemoryRepository,
+    fact_text_sha256,
     pinned_memory_record_digest,
     pinned_memory_record_digest_values,
 )
@@ -126,6 +128,8 @@ class PinnedMemoryCommand:
     source_key: Optional[str] = None
     expected_record_digest: Optional[str] = None
     summary_text: Optional[str] = None
+    allowed_summary_fact_text_hashes: Optional[tuple[str, ...]] = None
+    summary_review_job_id: Optional[str] = None
 
 
 class PinnedMemoryService:
@@ -225,6 +229,8 @@ class PinnedMemoryService:
             memory_id=self._require_memory_id(bank, "summarize", command.memory_id),
             summary_text=command.summary_text,
             expected_record_digest=command.expected_record_digest,
+            allowed_fact_text_hashes=command.allowed_summary_fact_text_hashes,
+            review_job_id=command.summary_review_job_id,
         )
 
     def execute(
@@ -341,6 +347,8 @@ class PinnedMemoryService:
         memory_id: int,
         summary_text: Optional[str],
         expected_record_digest: Optional[str],
+        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        review_job_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Store a concise summary bound to the fact version read, without altering fact text, digest, or ledger."""
         normalized_bank = _normalize_bank(bank)
@@ -352,9 +360,11 @@ class PinnedMemoryService:
                 f"{normalized_bank} summarize needs the record_digest of the fact as you read it; list {normalized_bank} to get it."
             )
         audit_context = {
+            "team_id": str(context.team_id or ""),
             "agent_id": str(context.actor.id or ""),
             "verified_person_id": str(context.canonical_user_id or ""),
             "task_id": str(context.source.task_id or ""),
+            "review_job_id": str(review_job_id or ""),
         }
         max_chars = fact_summary_max_chars(self.config)
         if normalized_bank == COREMEM_BANK:
@@ -364,6 +374,7 @@ class PinnedMemoryService:
                 summary_text=str(summary_text or ""),
                 expected_record_digest=expected_version,
                 max_summary_chars=max_chars,
+                allowed_fact_text_hashes=allowed_fact_text_hashes,
                 audit_context=audit_context,
             )
         else:
@@ -373,6 +384,7 @@ class PinnedMemoryService:
                 summary_text=str(summary_text or ""),
                 expected_record_digest=expected_version,
                 max_summary_chars=max_chars,
+                allowed_fact_text_hashes=allowed_fact_text_hashes,
                 audit_context=audit_context,
             )
         if row is None:
@@ -923,6 +935,7 @@ def public_pinned_memory_fact(row: PinnedMemoryFactRow) -> dict[str, Any]:
         canonical_user_id=row.canonical_user_id,
         memory_id=row.memory_id,
         fact_text=row.fact_text,
+        summary_text=row.current_summary_text,
         valid_from_utc=row.valid_from_utc,
         invalid_after_utc=row.invalid_after_utc,
         tags=row.tags,
@@ -941,6 +954,14 @@ def _public_fact(*, metadata: dict[str, Any], source_key: Optional[str], **field
     return view
 
 
+def _current_summary_from_dict(row: dict[str, Any]) -> Optional[str]:
+    summary_text = row.get("summary_text")
+    source_sha = row.get("summary_source_sha256")
+    if not summary_text or not source_sha:
+        return None
+    if hmac.compare_digest(str(source_sha), fact_text_sha256(str(row.get("fact_text") or ""))):
+        return str(summary_text)
+    return None
 
 
 def public_pinned_memory_fact_from_dict(row: dict[str, Any]) -> dict[str, Any]:
@@ -952,6 +973,7 @@ def public_pinned_memory_fact_from_dict(row: dict[str, Any]) -> dict[str, Any]:
         canonical_user_id=row.get("canonical_user_id") or "",
         memory_id=row["memory_id"],
         fact_text=row["fact_text"],
+        summary_text=_current_summary_from_dict(row),
         valid_from_utc=row["valid_from_utc"],
         invalid_after_utc=row.get("invalid_after_utc"),
         tags=list(json.loads(str(row.get("tags_json") or "[]"))),
@@ -1023,6 +1045,8 @@ def _render_fact_line(
             "valid_from="
             f"{format_user_timestamp(fact.get('valid_from_utc'), timezone_name=timezone_name)}"
         )
+    if fact.get("summary_text"):
+        bits.append(f"summary={fact.get('summary_text')}")
     return " | ".join(bits)
 
 
