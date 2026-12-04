@@ -171,35 +171,15 @@ each. They run in parallel on as many workers as the team allows:
   (`custom_transport/nats_pull.py`). Before this, NATS pushed each task to a worker
   of its choice, a busy worker kept it in its private inbox, and the lead's pickup
   check failed tasks that were only waiting.
-- **An agent's consumers last as long as its id.** Each agent reads its
-  mailbox and its control queue through two consumers on the work stream. An id
-  set in configuration (`agent.agent_id`, or `--agent-id` for an agent run by
-  hand) is a lasting route, so its consumers survive the process. Every other
-  agent's consumers belong to its process: deleted when it exits, and removed
-  by NATS once nothing has asked for
-  `transport.process_consumer_inactive_threshold_seconds` (after the ack wait
-  of a message a dead receiver held). That happens while an agent lives too: a
-  mailbox stops asking while its deferred inbox is full. The pull loop then
-  creates it again with the same name and filter, its messages still in the
-  stream, and logs it as expected (`event=nats_pull_consumer_recreated
-  expected=true`) only when the receiver had asked for nothing for that long; a
-  consumer that vanished while it was asking, or a lasting one, is a warning
-  (`expected=false`). That includes workers started from a
-  start record (pool, scheduled, replacement and manual starts), whose id
-  `spawn_agent` sets but which is drawn for that one start
-  (`custom_agents/strands_agent.py`, `_direct_consumer_scope`). Until
-  2026-11-19 a set id alone made the consumers lasting. Every worker start left
-  two behind until the stream reached NATS 2.15's default of 1,000 consumers.
-  After that, every new worker crashed while creating its mailbox, and the pool
-  controller restarted it until the hourly start limit refused it.
 - **Authority-owned pull consumers.** The installation authority creates and
   reconciles every protocol 1 JetStream stream and pull consumer (`UA1_PART_<team>~<p>`,
   `UA1_POOL_WORK_<team>`, `UA1_EDGE_WORK_<team>`, `UA1_TEAM_WORK_<team>`,
   `UA1_DLQ_<team>`, and `OBJ_UA1_BLOBS`); `PullRunner`
   (`custom_transport/nats_pull.py`) binds only to existing authority-owned pull
   consumers. The pre-protocol-1 `<PREFIX>_WORK` / `<PREFIX>_DEAD_LETTER` streams,
-  `worker_consumer_cleanup.py`, `nats_consumer_reconciler.py`, and
-  `scripts/reconcile_nats_consumers.py` were removed in Phase 3 Step 10.
+  per-process consumer creation/recreation, `worker_consumer_cleanup.py`,
+  `nats_consumer_reconciler.py`, and `scripts/reconcile_nats_consumers.py` were
+  removed in Phase 3 Step 10.
 - **One message never stops a receiver.** A message the receiving release cannot
   read or whose handling fails is set aside into `UA1_DLQ_<team>` through
   `DeadLetterSetter` (`custom_transport/protocol1/dead_letters.py`) and reported to
@@ -207,7 +187,7 @@ each. They run in parallel on as many workers as the team allows:
   receive loop that ends anyway is not restarted: it is logged
   (`event=nats_pull_loop_stopped`), recorded on the adapter/gateway runtime via
   `record_stopped_receiver`, and shown as a problem on the Status page
-  (`custom_transport/dead_letters.py`), which notifies administrators.
+  (`custom_transport/dead_letters.py`), which notifies administrators. A loop
   that ends because the connection closed for good logs
   `event=nats_pull_connection_closed` instead, and the process exits (see
   [NATS connection outages](#nats-connection-outages)).
