@@ -419,7 +419,7 @@ On the bundled server, operator mode is configured automatically with a `FULL`
 resolver and preloaded installation and system accounts, so the installation
 authority can revoke departed hosts' NATS keys immediately over `$SYS`. With an
 external NATS server (`TEAM_LOCAL_NATS_ENABLED=false`), configure the server in
-operator mode (NATS Server 2.15.1 or newer, `max_control_line: 36,864 bytes`,
+operator mode (NATS Server 2.15.1 or newer, `max_control_line: 69,632 bytes`,
 `jetstream { sync_interval: always }`), give the instance its own dedicated
 NATS account, and run:
 
