@@ -194,9 +194,7 @@ the card. The waiting task learns the outcome from `access.decision`, which only
 services send. It carries what was granted because a worker on another host cannot read
 the team's store; it grants nothing the access service has not recorded. When the task's
 holder runs on a host whose certificate names its tools, a `granted` or `handed_down`
-decision also carries the task's new access list ("Access on remote hosts"). Until the
-runtime's access notices move onto this contract, today's notice still carries ids only,
-as the repository's `AGENTS.md` says.
+decision also carries the task's new access list ("Access on remote hosts").
 
 **Change reviews.** When another writer changed a stored record while a request worked on
 it, the store refuses the request's change with `change_conflict`, which carries a case id

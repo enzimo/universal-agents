@@ -3066,9 +3066,12 @@ closes the request as `AccessRequestStatus.REFUSED` with the reason in
 closes the request only while it still waits, keeping the `grant_ids` of a
 hand-down that waited for the approval, which closing denies), logs
 `event=access_request_closed_refused` (a refusal that leaves the request waiting
-logs `access_decision_folder_target_refused`), and the usual ids-only
-`AccessRequestResolvedV1` resumes the waiting task, which reads the reason from
-the store (`decision_response`, also in the batch restart directive). A target
+logs `access_decision_folder_target_refused`), and the gateway sends signed
+protocol 1 `access.resolved` to `team_services`, which delivers
+`access.decision` (`state="refused"`, `code="invalid_target"`, and the reason)
+to resume the waiting task (which still reads the stored decision and reason
+from the access store via `decision_response`, including in the batch restart
+directive). A target
 that cannot be checked right now (`PathSpellingUnverifiableError`, including a
 data folder root that cannot be opened) keeps the request waiting so a later
 approval can apply it. The Inbox shows a refused approval as **Approved, not
@@ -3127,9 +3130,13 @@ not decide. Otherwise the request is stored, the task pauses with a Strands
 interrupt that waits in the agent's own process (it is never sent to the
 requester as a question), and the gateway's access Inbox
 (`assistant_gateway/access_inbox.py`) announces it once and lets a person who
-could give the access decide. The gateway then sends `AccessRequestResolvedV1`
-(ids only) to the agent, which reads the decision from the store and resumes
-the interrupted call, or the task after a restart
+could give the access decide. The gateway then sends a signed protocol 1
+`access.resolved` frame (with an `access_request` authority token) to
+`team_services` on `work.team`, and `team_services` delivers `access.decision`
+(carrying the recorded outcome) to the task's current live holder on
+`work.control.<agent>`. The agent verifies the sender and audience, reads the
+recorded decision from the access store (never granting anything unrecorded),
+and resumes the interrupted call, or the task after a restart
 (`custom_agents/access_request_runtime.py`). Notices for automatic hand-downs,
 team skill changes, release changes, shares, received files and credentials to
 choose are stored for people and never pushed to a chat. Each review card lists

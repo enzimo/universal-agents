@@ -4,7 +4,7 @@ Verifies that when a person approves an access request or access proposal whose
 folder target fails confirmed on-disk checks (existing file path or wrong
 spelling), trusted code stores zero grants/effects, closes the request with
 ``AccessRequestStatus.REFUSED`` and the reason in ``apply_error``, notifies the
-Inbox, and queues ``AccessRequestResolvedV1`` delivery instead of leaving the
+Inbox, and queues resolution delivery instead of leaving the
 request stuck in ``WAITING``.
 """
 

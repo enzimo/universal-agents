@@ -3,7 +3,7 @@
 - Bounded protocol 1 durable outbox drain before closing sessions and finish_drain() (C08)
 - Partial give-ups on another contract in InstallationAuthority and AgentProcessHost (C05)
 - 7b legacy wrapper removal and refusal while keeping Step 8 (.operational / gateway replies / ScheduledMessage)
-  and Step 9 (AccessRequestResolvedV1) intact.
+  and Step 10 (ScheduledMessage) intact.
 """
 
 from __future__ import annotations
@@ -667,7 +667,7 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
     - Non-operational ControlInstruction and non-operational agent-to-agent TaskSteering are refused
       on both NatsTransportAdapter.publish and _is_legacy_moved_gateway_delivery
     - Step 8 (.operational ControlInstruction/TaskSteering, lead->gateway TaskSteering STATUS/INTERRUPT_REQUEST
-      on .gateway.*.response, ScheduledMessage) and Step 9 (AccessRequestResolvedV1) remain allowed."""
+      on .gateway.*.response, ScheduledMessage) remain allowed, while moved Step 9 (AccessRequestResolvedV1) is refused."""
 
     # 1. WorkerTaskHandbackV1 is completely absent from MessageEnvelope!
     with pytest.raises(Exception):
