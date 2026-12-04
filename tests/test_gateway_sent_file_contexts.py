@@ -12,7 +12,6 @@ reaches the team lead.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,7 +68,6 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
 
     monkeypatch.setattr(transport, "command", unanswered)
     guidance_service = gateway._thread_guidance
-    guidance_service._settings = dataclasses.replace(guidance_service._settings, status_timeout_seconds=0.2)
     app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
     async with TestClient(TestServer(app.build_app())) as client:
         thread = await _web_chat_thread(client)

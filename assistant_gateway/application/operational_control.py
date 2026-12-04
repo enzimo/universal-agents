@@ -56,6 +56,7 @@ from assistant_gateway.application.team_commands import (
     TeamServicesNoAnswer,
     TeamServicesUnavailable,
 )
+from assistant_gateway.domain.request_state import REQUEST_STATUS_NOT_SENT
 from assistant_gateway.domain.sessions import SessionRecord
 from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -756,7 +757,9 @@ class GatewayOperationalControlApplication:
                 request.action,
             )
             await asyncio.to_thread(
-                self._requests.update_status, resolved.correlation_id, "failed"
+                self._requests.update_status,
+                resolved.correlation_id,
+                REQUEST_STATUS_NOT_SENT,
             )
             return self._local_responses.create(
                 text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
@@ -792,7 +795,9 @@ class GatewayOperationalControlApplication:
                 exc,
             )
             await asyncio.to_thread(
-                self._requests.update_status, resolved.correlation_id, "failed"
+                self._requests.update_status,
+                resolved.correlation_id,
+                "failed",
             )
             return self._warning_response(resolved, request.target_task_id, str(exc))
 

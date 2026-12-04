@@ -47,10 +47,6 @@ ALLOWED_DIRECT_UUID4_CALLERS = {
         "tests/test_live_nats_replacement_semantics.py",
         "test_live_duplicate_nats_message_id_suppresses_duplicate_work",
     ),
-    (
-        "tests/test_live_nats_replacement_semantics.py",
-        "test_live_task_steering_routes_to_active_agent",
-    ),
 }
 
 

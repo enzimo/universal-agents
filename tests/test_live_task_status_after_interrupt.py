@@ -9,7 +9,7 @@ live protocol 1 address (``task.probe`` from the requester) or ``svc.team`` (gat
 
 import asyncio
 from contextlib import AsyncExitStack, suppress
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
