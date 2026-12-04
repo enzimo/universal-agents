@@ -1752,13 +1752,6 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
                 {TEAM_ARCHITECT_AGENT_TYPE: manager_route}
             )
             manager_received_envelopes: list[MessageEnvelope] = []
-            original_manager_delivery = manager.on_nats_delivery
-
-            async def recording_manager_delivery(delivery) -> None:
-                manager_received_envelopes.append(delivery.envelope)
-                await original_manager_delivery(delivery)
-
-            object.__setattr__(manager, "on_nats_delivery", recording_manager_delivery)
             original_admit_replay = manager.deferred_inbox.admit_with_replay
 
             async def recording_admit_replay(envelope, *args, **kwargs):
@@ -2107,13 +2100,6 @@ async def test_live_worker_report_finishes_the_workers_task_without_waiting_for_
             manager_received: list[MessageEnvelope] = []
             worker_received: list[MessageEnvelope] = []
             for agent, received in ((manager, manager_received), (worker, worker_received)):
-                original_delivery = agent.on_nats_delivery
-
-                async def recording_delivery(delivery, _original=original_delivery, _received=received) -> None:
-                    _received.append(delivery.envelope)
-                    await _original(delivery)
-
-                object.__setattr__(agent, "on_nats_delivery", recording_delivery)
                 original_admit = agent.deferred_inbox.admit_with_replay
 
                 async def recording_admit(envelope, *args, _original=original_admit, _received=received, **kwargs):

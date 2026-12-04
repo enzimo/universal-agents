@@ -27,7 +27,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupRequestV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 
 
@@ -38,7 +38,6 @@ ManagerTransitionHandler = Callable[
     Awaitable[None] | None,
 ]
 TraceEnabled = Callable[[], bool]
-_MANAGER_CONTROL_TYPES = GATEWAY_MANAGER_CONTROL_TYPES
 
 
 @dataclass(frozen=True)
@@ -372,19 +371,6 @@ class GatewayManagerClient:
         header = getattr(envelope, "msg_header", None)
         content = getattr(envelope, "msg_content", None)
         correlation_id = getattr(meta, "msg_correlation_id", None)
-        if isinstance(content, _MANAGER_CONTROL_TYPES):
-            self._logger.warning(
-                "Dropped an unmatched manager control response. "
-                "event=gateway_unmatched_manager_control_response_dropped "
-                "correlation_id=%s conversation_id=%s command_type=%s "
-                "command_id=%s from_agent_id=%s",
-                correlation_id,
-                getattr(meta, "conversation_id", None),
-                type(content).__name__,
-                content.get_id(),
-                getattr(header, "from_agent_id", None),
-            )
-            return
 
         matched_pending = bool(
             correlation_id and self._response_targets(correlation_id, envelope)

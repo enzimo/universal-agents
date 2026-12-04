@@ -57,7 +57,7 @@ from custom_agents.provider_error_runtime import PROVIDER_TIMEOUT_USER_MESSAGE
 from custom_agents.team_composition import TEAM_COMPOSITION_SCHEMA_VERSION
 from custom_messages.contracts.control_v1 import (
     AgentStatus,
-    ManagerRuntimeWorkCommand,
+    NoOpMessage,
     PinnedMemoryCommandPayload,
     SystemStatusMessage,
 )
@@ -4917,12 +4917,7 @@ def test_delivery_presentation_humanizes_raw_tool_setup_result(status: str, mess
 
 def test_delivery_presentation_rejects_manager_control_envelopes() -> None:
     envelope = MessageEnvelope(
-        msg_content=ManagerRuntimeWorkCommand(
-            command_type=MessageMetaType.RESPONSE,
-            action="cancel",
-            scope="user",
-            success=True,
-        ),
+        msg_content=NoOpMessage(info_message="noop"),
         msg_header=MessageHeader(from_agent_id="manager_1234"),
         msg_meta=MessageMeta(msg_correlation_id="corr_control_response"),
     )
@@ -4930,7 +4925,7 @@ def test_delivery_presentation_rejects_manager_control_envelopes() -> None:
     assert not GatewayDeliveryPresentation.supports_user_delivery(envelope.msg_content)
     with pytest.raises(
         ValueError,
-        match="Unsupported gateway delivery content type: ManagerRuntimeWorkCommand",
+        match="Unsupported gateway delivery content type: NoOpMessage",
     ):
         GatewayDeliveryPresentation.render_envelope(envelope)
 
@@ -5954,14 +5949,7 @@ async def test_gateway_drops_unsupported_unsolicited_manager_control(
     )
     session = gateway.application.start_new_session()
     envelope = MessageEnvelope(
-        msg_content=ManagerRuntimeWorkCommand(
-            command_id="manager_control_late",
-            command_type=MessageMetaType.RESPONSE,
-            action="cancel",
-            scope="user",
-            success=True,
-            message="cancelled",
-        ),
+        msg_content=NoOpMessage(info_message="noop"),
         msg_meta=MessageMeta(
             msg_correlation_id="corr_control_late",
             conversation_id=session.conversation_id,

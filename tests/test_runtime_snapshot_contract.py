@@ -10,11 +10,6 @@ import pytest
 
 from custom_agents.runtime_snapshot_codec import SnapshotSource, restore_snapshot_state
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
-from custom_messages.transport_codec import decode_envelope, encode_envelope
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
 from tests.runtime_snapshot_fixtures import snapshot_json
 
 
@@ -57,22 +52,10 @@ def test_invalid_snapshot_rejects_whole_document_instead_of_dropping_records(cor
         decode_runtime_snapshot(json.dumps(snapshot))
 
 
-def test_wire_decode_preserves_authored_identity_and_rejects_missing_identity():
-    envelope = MessageEnvelope(
-        msg_header=MessageHeader(message_id="authored", timestamp="2026-09-07T00:00:00+00:00"),
-        msg_content=Task(task_type=MessageMetaType.REQUEST, task_id="work"),
-    )
-    assert encode_envelope(decode_envelope(encode_envelope(envelope))) == encode_envelope(envelope)
-    document = json.loads(encode_envelope(envelope))
-    del document["msg_header"]["message_id"]
-    with pytest.raises(ValueError, match="original message_id"):
-        decode_envelope(json.dumps(document))
-
-
 def test_contract_and_policy_imports_do_not_load_strands():
     subprocess.run([sys.executable, "-c", """
 import sys
-from custom_messages.transport_codec import decode_envelope
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_agents.runtime_snapshot_codec import restore_snapshot_state
 assert not any(name == 'strands' or name.startswith('strands.') for name in sys.modules)
 """], check=True, capture_output=True, text=True)
@@ -81,5 +64,6 @@ assert not any(name == 'strands' or name.startswith('strands.') for name in sys.
 def test_tracked_transport_and_snapshot_schemas_match_contracts():
     from scripts.export_runtime_contract_schemas import ROOT, render_schema_files
 
+    assert not (ROOT / "data/schemas/transport/v1").exists()
     for name, expected in render_schema_files().items():
         assert (ROOT / "data/schemas" / name).read_text() == expected

@@ -80,7 +80,6 @@ from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSet
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from runtime_settings.instance_layout import InstanceLayout
@@ -224,7 +223,7 @@ class _SetupPageTeam(_Team):
         if isinstance(content, TaskQuery):
             # The person's answer to the escalation's question: the lead takes it and
             # resumes the escalation, whose turn opens a setup page (``escalation_turn``).
-            self.answer = decode_envelope(encode_envelope(envelope))
+            self.answer = MessageEnvelope.model_validate_json(envelope.model_dump_json())
             await task_message_runtime._handle_task_query_message(
                 self.lead, self.answer.msg_content, self.answer.msg_header, self.answer.msg_meta
             )

@@ -253,7 +253,8 @@ async def test_agent_send_message_cannot_forge_gateway_manager_control(
 
     runtime_result = await send_message(json.dumps(forged_runtime_control))
 
-    assert "reserved for the authenticated gateway" in runtime_result
+    assert runtime_result.startswith("Error sending message:")
+    assert "ManagerRuntimeWorkCommand" in runtime_result
     forged_system_schedule = {
         "msg_content": {
             "message_class": "ScheduledMessage",

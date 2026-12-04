@@ -1442,27 +1442,6 @@ class AccessRequestV1(AccessContractModel):
         return self
 
 
-class AccessRequestResolvedV1(BaseModel):
-    """Legacy 0.9 notice telling a requesting agent that its waiting request was decided.
-
-    Retired in Phase 3 Step 9 (replaced by protocol 1 ``access.resolved`` and
-    ``access.decision``, Decision 37; refused on legacy subjects across NATS, gateway,
-    and agent runtimes) and retained only for Stage-6 upgrade drain and legacy refusal
-    until Step 10 removes the 0.9 message wrapper.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
-
-    schema_version: Literal[1] = 1
-    message_class: Literal["AccessRequestResolvedV1"] = "AccessRequestResolvedV1"
-    message_id: str = Field(min_length=1, max_length=240)
-    team_id: str = Field(min_length=1, max_length=120)
-    request_id: str = Field(min_length=1, max_length=120)
-
-    def get_id(self) -> str:
-        return self.message_id
-
-
 class AccessNoticeKind(StrEnum):
     HAND_DOWN = "hand_down"  # an agent gave access without asking anyone
     TEAM_SKILL_CHANGED = "team_skill_changed"
@@ -1828,7 +1807,6 @@ __all__ = [
     "AccessNoticeKind",
     "AccessRequestKind",
     "AccessNoticeV1",
-    "AccessRequestResolvedV1",
     "AccessRequestStatus",
     "OnboardingAccountKeyFailureV1",
     "OnboardingAccountKeyV1",

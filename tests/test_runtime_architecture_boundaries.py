@@ -1088,23 +1088,56 @@ def test_turns_call_strands_only_through_invoke_with_tool_stop() -> None:
     assert callers == _INVOCATIONS_WITHOUT_TOOL_STOP
 
 
-# Plan 13B.10: a gateway command a 0.9 gateway queued before an in-place upgrade is read
-# only so the team lead can tell the person it was not carried out. Only the contract and
-# the lead's handler name it, so no gateway or agent code can build one and send it.
-_RETIRED_GATEWAY_COMMAND_NAMES = ("RetiredGatewayCommand", "RETIRED_GATEWAY_COMMAND_NAMES")
-_RETIRED_GATEWAY_COMMAND_READERS = {
-    "custom_messages/contracts/control_v1.py",
-    "custom_messages/contracts/envelope_v1.py",
+# Phase 3 Step 10: deleted legacy 0.9 message-wrapper modules and wire-only models must have
+# zero references in production code (only instance_upgrades/gateway_work.py may keep literal
+# legacy message-class names for Stage-7 upgrade drain/pruning).
+_DELETED_LEGACY_WRAPPER_MODULES = (
+    "custom_transport.nats_topology",
+    "custom_transport.subjects",
+    "custom_transport.nats_consumer_reconciler",
+    "custom_transport.nats_consumer_state",
+    "custom_messages.transport_codec",
+    "custom_agents.dead_letter_watch",
+    "custom_agents.worker_consumer_cleanup",
+    "custom_agents.retired_gateway_commands",
+)
+_DELETED_LEGACY_WIRE_SYMBOLS = (
+    "AccessRequestResolvedV1",
+    "ManagerRuntimeWorkCommand",
+    "PersonStandingCommandV1",
+    "RetiredGatewayCommand",
+    "RETIRED_GATEWAY_COMMAND_NAMES",
+    "TaskProgressStatus",
+    "GATEWAY_MANAGER_CONTROL_TYPES",
+)
+_UPGRADE_LEGACY_CLASS_NAME_FILES = {
+    "instance_upgrades/gateway_work.py",
 }
 
 
-def test_only_the_team_lead_reads_retired_gateway_commands_and_nothing_sends_them() -> None:
-    naming = {
-        path.relative_to(REPO_ROOT).as_posix()
-        for path in _production_python_files()
-        if any(name in path.read_text(encoding="utf-8") for name in _RETIRED_GATEWAY_COMMAND_NAMES)
-    }
-    assert naming == _RETIRED_GATEWAY_COMMAND_READERS
+def test_deleted_legacy_wrapper_modules_and_wire_models_have_zero_production_references() -> None:
+    module_offenders: list[tuple[str, str]] = []
+    symbol_offenders: list[tuple[str, str]] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for mod in _DELETED_LEGACY_WRAPPER_MODULES:
+                    if node.module == mod or node.module.startswith(f"{mod}."):
+                        module_offenders.append((relative, node.module))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for mod in _DELETED_LEGACY_WRAPPER_MODULES:
+                        if alias.name == mod or alias.name.startswith(f"{mod}."):
+                            module_offenders.append((relative, alias.name))
+        if relative not in _UPGRADE_LEGACY_CLASS_NAME_FILES:
+            for sym in _DELETED_LEGACY_WIRE_SYMBOLS:
+                if sym in text:
+                    symbol_offenders.append((relative, sym))
+    assert module_offenders == []
+    assert symbol_offenders == []
 
 
 # Credential catalog ownership (C43 & C51): only modules inside secure_tool_broker/

@@ -80,7 +80,7 @@ def live_nats_adapter(
 
     from custom_transport.nats_adapter import NatsTransportAdapter
     from id_generation import new_id_suffix
-    from live_nats_client import nats_transport_config_from_env
+    from tests.live_nats_client import nats_transport_config_from_env
 
     return NatsTransportAdapter(
         config=nats_transport_config_from_env(

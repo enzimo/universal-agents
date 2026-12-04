@@ -826,6 +826,42 @@ def test_extract_old_envelope_summary_extracts_identifiers_without_prompt_text()
     assert extract_old_envelope_summary(b"not json") is None
 
 
+def test_extract_old_envelope_summary_extracts_scheduled_message_identifiers() -> None:
+    """C03: Stage-7 ScheduledMessage notices extract payload.task_id, payload_meta.msg_correlation_id, and schedule_id."""
+
+    with_payload_corr = json.dumps(
+        {
+            "msg_meta": {},
+            "msg_content": {
+                "message_class": "ScheduledMessage",
+                "schedule_id": "sched-daily-1",
+                "payload": {"message_class": "Task", "task_id": "task-sched-77", "problem_statement": "secret prompt"},
+                "payload_meta": {"msg_correlation_id": "corr-sched-77"},
+            },
+        }
+    ).encode("utf-8")
+    summary = extract_old_envelope_summary(with_payload_corr)
+    assert summary is not None
+    assert summary.message_class == "ScheduledMessage"
+    assert summary.task_id == "task-sched-77"
+    assert summary.request_id == "corr-sched-77"
+
+    schedule_id_fallback = json.dumps(
+        {
+            "msg_meta": {},
+            "msg_content": {
+                "message_class": "ScheduledMessage",
+                "schedule_id": "sched-only-2",
+                "payload": {"message_class": "Task", "task_id": "task-sched-88"},
+            },
+        }
+    ).encode("utf-8")
+    summary2 = extract_old_envelope_summary(schedule_id_fallback)
+    assert summary2 is not None
+    assert summary2.task_id == "task-sched-88"
+    assert summary2.request_id == "sched-only-2"
+
+
 # -- C14, C15, C16, C17 fixes --------------------------------------------------------------------
 
 

@@ -16,7 +16,7 @@ from custom_messages.contracts.control_v1 import (
 )
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult, ToolSetupResultV1
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -594,7 +594,6 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
         (
             ControlInstruction,
             AgentStatus,
-            *GATEWAY_MANAGER_CONTROL_TYPES,
             AfterActionReport,
             # Bookkeeping only: records which worker holds a delegated task.
             DelegatedTaskClaimedV1,

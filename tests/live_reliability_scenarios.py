@@ -1120,33 +1120,10 @@ class ReliabilitySession:
 
         self.connection = live_nats_client.LiveNatsClient(self.team_id)
         await self.connection.__aenter__()
-        self.user_queue = await self.connection.subscribe_route(self.user_queue_name)
-        await self.user_queue.purge()
-        if self.auto_manager and self.auto_manager.get("agent_id"):
-            await wait_for_agent_row(
-                self.db_path,
-                team_id=self.team_id,
-                agent_type=self.auto_manager.get("agent_type", "TeamArchitect"),
-                agent_id=self.auto_manager["agent_id"],
-                timeout=45,
-            )
-            self.manager_id = self.auto_manager["agent_id"]
-        else:
-            self.manager_id = await live_nats_client.discover_manager_id(self.connection, self.team_id, self.user_queue)
-        live_nats_client.write_json_file(
-            self.result_dir / "run_metadata.json",
-            {
-                "team_id": self.team_id,
-                "result_dir": str(self.result_dir),
-                "manager_id": self.manager_id,
-                "task_history_db_path": str(self.db_path) if isinstance(self.db_path, Path) else None,
-                "storage_backend": self.storage_settings.backend,
-                "storage_locator": storage_identifier(self.storage_settings),
-                "env_path": self.env_path,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            },
+        raise RuntimeError(
+            "ReliabilitySession legacy <P>_WORK route subscriptions were removed with the old message wrapper; "
+            "use protocol 1 live harnesses instead."
         )
-        return self
 
     async def __aexit__(self, exc_type, exc, tb):
         for managed in reversed(self._managed_processes):
@@ -1305,24 +1282,16 @@ class ReliabilitySession:
     async def send_envelope(self, envelope: MessageEnvelope, *, routing_key: Optional[str] = None, label: str = "") -> None:
         actual_routing_key = routing_key or str(envelope.msg_header.to_routing_path)
         self._record_sent(envelope, actual_routing_key, label)
-        if self.connection is None:
-            raise RuntimeError("ReliabilitySession is not connected to NATS.")
-        await self.connection.publish(
-            actual_routing_key,
-            envelope,
-            durable=True,
-            operational=actual_routing_key == RoutingType.ALL_AGENTS_ROUTE.value,
+        raise RuntimeError(
+            "ReliabilitySession legacy <P>_WORK envelope publishing was removed with the old message wrapper; "
+            "use protocol 1 live harnesses instead."
         )
 
     async def send_operational_envelope(self, envelope: MessageEnvelope, *, label: str = "") -> None:
         self._record_sent(envelope, f"{self.team_id}_operational", label)
-        if self.connection is None:
-            raise RuntimeError("ReliabilitySession is not connected to NATS.")
-        await self.connection.publish(
-            str(envelope.msg_header.to_routing_path or RoutingType.ALL_AGENTS_ROUTE.value),
-            envelope,
-            operational=True,
-            durable=False,
+        raise RuntimeError(
+            "ReliabilitySession legacy operational envelope publishing was removed with the old message wrapper; "
+            "use protocol 1 live harnesses instead."
         )
 
     async def _receive_next_event(self, *, timeout: float) -> Optional[ReceivedEvent]:

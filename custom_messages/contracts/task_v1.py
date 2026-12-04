@@ -524,52 +524,6 @@ class TaskStatus(BaseModel):
         return self.task_status_id
 
 
-class TaskProgressChild(BaseModel):
-    """User-safe status for one delegated or manager-local child task."""
-
-    task_id: str
-    named_agent_type: Optional[str] = None
-    state: ProgressState
-    # Where a delegated task is: "queued" (waiting for a free worker),
-    # "running", "finished", "failed" or "cancelled".
-    queue_status: Optional[str] = None
-    worker_name: Optional[str] = None
-    last_updated_at: Optional[str] = None
-
-
-class TaskProgressStatus(BaseModel):
-    """Owner-scoped out-of-band progress request or response."""
-
-    message_class: Literal["TaskProgressStatus"] = Field(
-        default="TaskProgressStatus",
-        description="Task Progress Status",
-    )
-    progress_status_id: str = Field(
-        default_factory=lambda: new_id("task_prog_stat"),
-        description="Correlation identifier for this progress request.",
-    )
-    status_type: MessageMetaType
-    target_agent_id: Optional[str] = None
-    target_named_agent_type: Optional[str] = None
-    canonical_user_id: str
-    session_key: str
-    conversation_id: str
-    status: Literal["active", "idle", "unavailable", "unauthorized"] = "unavailable"
-    root_task_id: Optional[str] = None
-    root_state: Optional[ProgressState] = None
-    plan_phase: Optional[str] = None
-    plan_status: Optional[str] = None
-    children: List[TaskProgressChild] = Field(default_factory=list)
-    last_activity_at: Optional[str] = None
-    last_activity: Optional[str] = None
-    blocker: Optional[str] = None
-    responder_agent_id: Optional[str] = None
-    responder_agent_name: Optional[str] = None
-
-    def get_id(self) -> str:
-        return self.progress_status_id
-
-
 # A task paused by request_access waits in its own process for the decision,
 # which people make in the Inbox; the interrupt is never sent to the requester.
 ACCESS_REQUEST_INTERRUPT_KIND = "access_request"

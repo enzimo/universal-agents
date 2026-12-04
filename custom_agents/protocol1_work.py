@@ -5105,7 +5105,7 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
 
 
 def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
-    """Match the same gateway response routes recognized by ``NatsSubjectMapper.route_subject`` (C40)."""
+    """Return True when ``routing_key`` targets a gateway edge or response route."""
 
     if not isinstance(routing_key, str):
         return False
@@ -5124,12 +5124,6 @@ def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
         return True
     configured = _configured_gateway_response_route(agent)
     if configured and route == configured:
-        return True
-    team_comms = getattr(agent, "team_comms", None)
-    adapter = getattr(team_comms, "nats_adapter", None)
-    mapper = getattr(adapter, "mapper", None)
-    mapper_user_queue = getattr(mapper, "user_queue_name", None)
-    if isinstance(mapper_user_queue, str) and mapper_user_queue.strip() and route == mapper_user_queue.strip():
         return True
     return False
 
