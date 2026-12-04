@@ -91,7 +91,6 @@ from assistant_gateway.storage_capacity import (
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_transport.nats_adapter import JetStreamAccountUsage, NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, request_account_info
 from docker.nats_service import RunningRoom, bundled_running_room
 from storage.config import resolve_storage_settings
@@ -326,7 +325,7 @@ def test_stored_messages_are_measured_against_the_accounts_limit_or_noted_withou
 def _adapter_answering(reply: dict) -> NatsTransportAdapter:
     """An adapter whose connection answers the raw account information request with ``reply``."""
 
-    adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id="team"))
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id="team")
 
     async def request(subject: str, data: bytes, timeout: float) -> SimpleNamespace:
         assert subject == "$JS.API.INFO"
@@ -344,7 +343,7 @@ def test_the_transport_reads_no_limit_and_zero_as_no_limit_and_what_the_streams_
     unlimited = usage(limits={"max_storage": -1, "max_memory": 0}, reserved_storage=5 << 20, reserved_memory=0)
     limited = usage(limits={"max_storage": 4096, "max_memory": -1}, reserved_storage=0, reserved_memory=1024)
     unreported = usage(limits={"max_storage": -1, "max_memory": -1})
-    absent = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id="team"))
+    absent = NatsTransportAdapter(config=NatsTransportConfig(), team_id="team")
 
     assert unlimited == JetStreamAccountUsage(storage=2048, memory=10, max_storage=None, max_memory=None,
                                               reserved_storage=5 << 20, reserved_memory=0)
@@ -1520,11 +1519,12 @@ def test_the_account_reports_its_stored_messages_what_its_streams_set_aside_and_
     async def read(url: str) -> tuple[JetStreamAccountUsage | None, JetStreamAccountUsage | None]:
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(servers=[url], user="team", password="team-pass", storage="file"),
-            mapper=NatsSubjectMapper(team_id="team_storage"),
+            team_id="team_storage",
         )
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         try:
-            await adapter._js.publish(adapter.mapper.agent_work_subject("lead"), b"x" * 4000)
+            await adapter._js.add_stream(name="STORAGE_SEED", subjects=["storage.seed"], max_bytes=1 << 20)
+            await adapter._js.publish("storage.seed", b"x" * 4000)
             before = await adapter.jetstream_account_usage()
             await adapter._js.add_stream(name="ROOM_PROBE", subjects=["room.probe"], max_bytes=5 << 20)
             return before, await adapter.jetstream_account_usage()
@@ -1582,11 +1582,12 @@ async def test_a_real_server_running_with_no_more_room_than_its_streams_set_asid
         assert monitoring is not None
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(servers=[url], user="team", password="team-pass", storage="file"),
-            mapper=NatsSubjectMapper(team_id="team_storage"),
+            team_id="team_storage",
         )
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         try:
-            # The team's own streams set aside part of the room; one more stream sets aside the rest.
+            # One stream sets aside part of the room; a second sets aside the rest.
+            await adapter._js.add_stream(name="ROOM_BASE", subjects=["room.base"], max_bytes=1 << 20)
             before = await adapter.jetstream_account_usage()
             assert before is not None and before.reserved_storage is not None and before.reserved_storage < room
             await adapter._js.add_stream(name="ROOM_REST", subjects=["room.rest"], max_bytes=room - before.reserved_storage)
@@ -1705,7 +1706,7 @@ async def test_a_real_server_whose_streams_store_more_than_its_room_refuses_mess
     with own_nats_server(_nats_server(), tmp_path, "-c", str(server_config), "-m", "-1") as url:
         port = _monitor_port(tmp_path)
         # The adapter's account reader on a plain connection: its own streams would not fit this room.
-        adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id="team_storage"))
+        adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id="team_storage")
         nc = await nats.connect(url, user="team", password="team-pass")
         adapter._nc, adapter._js = nc, nc.jetstream()
         try:

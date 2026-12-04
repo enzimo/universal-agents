@@ -31,7 +31,6 @@ from pathlib import Path
 import pytest
 
 import docker.nats_service as nats_service
-import scripts.reconcile_nats_consumers as reconciler
 from tests.own_nats_server import own_nats_server_process
 from tests.owned_processes import record_started_processes, stop_owned_process, stopped_at_exit
 
@@ -244,41 +243,6 @@ def test_a_server_that_cannot_be_reaped_is_logged_and_does_not_raise(caplog: pyt
     assert server.signals == ["SIGTERM", "SIGKILL"]
     [failed] = [record for record in caplog.records if "event=local_nats_stop_failed" in record.getMessage()]
     assert failed.levelno == logging.ERROR and "pid=4242" in failed.getMessage()
-
-
-def test_the_consumer_check_stops_its_local_server_when_the_check_fails(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.INFO, logger=reconciler.LOGGER.name)
-    # main() writes these into os.environ; setting them first makes the test's end restore them.
-    for key in ("NATS_URL", "NATS_SERVERS", "NATS_JETSTREAM_ENABLED", "NATS_USER", "NATS_PASSWORD"):
-        monkeypatch.setenv(key, "")
-    with (
-        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as server,
-        stopped_at_exit(server, name="stand-in for the check's local nats-server"),
-    ):
-
-        started: dict[str, object] = {}
-
-        def start_local_nats(*, env: dict[str, str], **kwargs: object) -> subprocess.Popen[bytes]:
-            env.update({"NATS_USER": "check", "NATS_PASSWORD": "secret"})
-            started.update(kwargs)
-            return server
-
-        async def failing_check(**_kwargs: object) -> None:
-            raise RuntimeError("the consumer check failed")
-
-        monkeypatch.setattr(reconciler, "start_local_nats", start_local_nats)
-        monkeypatch.setattr(reconciler, "reconcile_nats_consumers", failing_check)
-        # The saved settings' partition count, for the server's mappings.
-        monkeypatch.setattr(reconciler, "load_runtime_config_file", lambda _path: {"transport.queues.partitions": 7})
-
-        assert reconciler.main(["--start-local-nats"]) == 1
-        assert started["partitions"] == 7
-        # Stopped and reaped by main(); this test never polls it.
-        assert server.returncode == -signal.SIGTERM
-    assert "event=nats_consumer_reconciliation_failed" in caplog.text
-    assert f"event=local_nats_stop pid={server.pid}" in caplog.text
 
 
 class _FakeServer:

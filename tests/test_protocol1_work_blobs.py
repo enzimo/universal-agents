@@ -210,7 +210,6 @@ def _make_harness(tmp_path: Path, *, retention_days: int = 7) -> dict[str, Any]:
         id_generator=SimpleNamespace(),
         logger=logging.getLogger("test.protocol1_work_blobs"),
         runtime=SimpleNamespace(),
-        outbound_transport=SimpleNamespace(),
     )
 
     async def _capture_response(envelope: Any) -> None:

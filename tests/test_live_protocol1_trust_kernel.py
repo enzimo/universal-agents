@@ -236,11 +236,10 @@ async def test_the_transport_adapter_gives_a_host_its_own_reply_inbox(broker: st
     """transport.yaml reply_inbox_prefix: replies to a host arrive under _INBOX.<runtime>."""
 
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-    from custom_transport.subjects import NatsSubjectMapper
 
     adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=[broker], jetstream_enabled=False,
                                                               reply_inbox_runtime="worker-host-1"),
-                                   mapper=NatsSubjectMapper(team_id=TEAM))
+                                   team_id=TEAM)
     await adapter.connect()
     try:
         assert adapter.nats_connection.new_inbox().startswith("_INBOX.worker-host-1.")

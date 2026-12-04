@@ -13,7 +13,7 @@ from assistant_gateway.application.manager_client import (
 )
 from assistant_gateway.application.reply_leftovers import ArrivalRoute
 from assistant_gateway.team_view import GatewayTeamView, TeamLeadFollower
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand, SystemStatusMessage
+from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -52,32 +52,14 @@ class _FakeManagerRuntime:
         self.connected = False
         self.closed = False
         self.connect_calls = 0
-        self.on_response = None
-        self.on_operational = None
-        self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
-        self.operational_publish_hook = None
-        self.durable_publish_hook = None
 
-    async def connect(self, *, on_response, on_operational=None) -> None:
+    async def connect(self) -> None:
         self.connect_calls += 1
         self.connected = True
-        self.on_response = on_response
-        self.on_operational = on_operational
 
     async def close(self) -> None:
         self.connected = False
         self.closed = True
-
-    async def publish_durable(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.durable.append((envelope, routing_key))
-        if self.durable_publish_hook is not None:
-            await self.durable_publish_hook(envelope, routing_key)
 
     def stopped_receivers(self) -> tuple:
         return ()
@@ -105,24 +87,6 @@ def _system_envelope(correlation_id: str) -> MessageEnvelope:
         msg_content=SystemStatusMessage(system_status="ok"),
         msg_header=MessageHeader(from_agent_id="manager_1"),
         msg_meta=MessageMeta(msg_correlation_id=correlation_id),
-    )
-
-
-def _late_control_response(correlation_id: str) -> MessageEnvelope:
-    return MessageEnvelope(
-        msg_content=ManagerRuntimeWorkCommand(
-            command_id="manager_runtime_response",
-            command_type=MessageMetaType.RESPONSE,
-            action="cancel",
-            scope="user",
-            success=True,
-            message="cancelled",
-        ),
-        msg_header=MessageHeader(from_agent_id="manager_1"),
-        msg_meta=MessageMeta(
-            msg_correlation_id=correlation_id,
-            conversation_id="conversation_memory",
-        ),
     )
 
 
@@ -161,23 +125,6 @@ def _client(
             else None
         ),
     )
-
-
-@pytest.mark.asyncio
-async def test_manager_client_drops_late_manager_control_response(
-    caplog,
-) -> None:
-    unsolicited: list[MessageEnvelope] = []
-    client = _client(_FakeManagerRuntime(), unsolicited=unsolicited)
-
-    with caplog.at_level(
-        logging.WARNING,
-        logger="test.gateway.manager_client",
-    ):
-        await client.handle_response(_late_control_response("corr_control_expired"))
-
-    assert unsolicited == []
-    assert "event=gateway_unmatched_manager_control_response_dropped" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -230,20 +177,6 @@ async def test_pending_response_ids_follow_the_open_reply_waits() -> None:
     async with client.response_channel("corr_waiting"):
         assert client.pending_response_correlation_ids() == ("corr_waiting",)
     assert client.pending_response_correlation_ids() == ()
-
-
-@pytest.mark.asyncio
-async def test_runtime_backed_publish_requires_explicit_connection() -> None:
-    runtime = _FakeManagerRuntime()
-    client = _client(runtime)
-
-    with pytest.raises(RuntimeError, match="Gateway is not connected"):
-        await client.publish_durable(
-            _system_envelope("corr_not_connected"),
-            routing_key="manager_1",
-        )
-
-    assert runtime.durable == []
 
 
 @pytest.mark.asyncio
@@ -513,16 +446,11 @@ async def test_manager_client_connects_and_closes_runtime() -> None:
 
 
 @pytest.mark.asyncio
-async def test_manager_client_handles_transient_reconnect_without_false_not_connected() -> None:
-    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
-
+async def test_manager_client_handles_transient_reconnect_without_allowing_runtime_swap() -> None:
     runtime = _FakeManagerRuntime()
     client = _client(runtime)
 
-    # Unstarted gateway still raises "Gateway is not connected."
-    with pytest.raises(RuntimeError, match="Gateway is not connected"):
-        await client.publish_durable(_system_envelope("c0"), routing_key="manager_1")
-
+    assert client.connected is False
     await client.connect()
     assert client.connected is True
     assert runtime.connect_calls == 1
@@ -533,20 +461,15 @@ async def test_manager_client_handles_transient_reconnect_without_false_not_conn
 
     # Cannot swap out a started runtime during a reconnect.
     with pytest.raises(RuntimeError, match="Cannot replace a connected gateway manager runtime"):
-        client.set_runtime(_FakeManagerRuntime(), use_for_outbound=True)
+        client.set_runtime(_FakeManagerRuntime())
 
-    # Publishes reach the transport (which waits out a blip or raises GatewayMessageServerReconnecting).
-    async def raise_reconnecting(*_args):
-        raise GatewayMessageServerReconnecting()
-
-    runtime.durable_publish_hook = raise_reconnecting
-    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting"):
-        await client.publish_durable(_system_envelope("c1"), routing_key="manager_1")
-
-    # After close(), gateway returns to "Gateway is not connected."
     await client.close()
-    with pytest.raises(RuntimeError, match="Gateway is not connected"):
-        await client.publish_durable(_system_envelope("c3"), routing_key="manager_1")
+    assert client.connected is False
+    # After close(), replacing the runtime is allowed again.
+    replacement = _FakeManagerRuntime()
+    client.set_runtime(replacement)
+    await client.connect()
+    assert replacement.connect_calls == 1 and client.connected is True
 
 
 @pytest.mark.asyncio

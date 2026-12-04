@@ -113,7 +113,6 @@ from assistant_gateway.application.ports import (
     GatewayEventOutput,
     GatewayIdGenerator,
     GatewayManagerRuntime,
-    GatewayManagerTransport,
     GatewayPrivateResourceAuthorizer,
     GatewaySecureBroker,
 )
@@ -1038,6 +1037,9 @@ def _gateway_protocol1_work_bridge(
         ),
         attachment_bytes_loader=_load_attachment_bytes,
         outbound_attachment_stager=_stage_outbound_blob,
+        on_stopped=getattr(runtime, "record_stopped_receiver", None),
+        on_started=getattr(runtime, "clear_stopped_receiver", None),
+        is_closing=lambda: bool(getattr(runtime, "is_closing", False)),
         logger=logger,
     )
     message_host.observe_team_tasks(team_view_tasks)
@@ -1127,7 +1129,6 @@ class UserGateway:
         state_storage_settings: Optional[StorageSettings] = None,
         clock: GatewayClock | None = None,
         id_generator: GatewayIdGenerator | None = None,
-        manager_transport: GatewayManagerTransport | None = None,
         manager_runtime: GatewayManagerRuntime | None = None,
         event_output: GatewayEventOutput | None = None,
         private_authorizer: GatewayPrivateResourceAuthorizer | None = None,
@@ -1360,7 +1361,6 @@ class UserGateway:
             id_generator=self._id_generator,
             logger=logger,
             runtime=resolved_manager_runtime,
-            outbound_transport=manager_transport,
             write_manager_route=ConfigGatewayManagerRouteWriter(config),
             trace_enabled=lambda: is_reply_routing_trace_enabled(config.agent.debug),
         )

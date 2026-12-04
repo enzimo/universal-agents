@@ -41,8 +41,8 @@ async def test_message_saved_during_the_final_empty_check_is_dispatched():
     assert agent.is_executing  # the drain holds the slot for its empty check
 
     delivery = scheduled_delivery(agent, "task_child_result")
-    await agent.on_nats_delivery(delivery)
-    assert delivery.acked and len(agent.deferred_inbox) == 1
+    await agent.admit_envelope(delivery.envelope)
+    assert len(agent.deferred_inbox) == 1
     assert agent._pending_work_task is draining  # merged into the running drain
 
     agent.task_manager.hold.released.set()
@@ -69,7 +69,7 @@ async def test_message_saved_while_the_scheduler_holds_the_slot_is_dispatched():
     await asyncio.to_thread(entered.wait, 5)
     assert agent.is_executing
 
-    await agent.on_nats_delivery(scheduled_delivery(agent, "task_child_result"))
+    await agent.admit_envelope(scheduled_delivery(agent, "task_child_result").envelope)
     await settled(agent)
     assert agent.dispatched == []  # the drain waits for the holder
 

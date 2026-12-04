@@ -3,18 +3,11 @@
 from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.contracts.status_v1 import StatusFindingV1
 from custom_messages.enums import ControlType
-from custom_messages.enums import ExecutionPlanItemStatus
 from custom_messages.enums import MessageMetaType
-from custom_messages.enums import ObjectiveHorizon
-from custom_messages.enums import ObjectivePriority
-from custom_messages.enums import ObjectiveStatus
-from custom_messages.enums import ObjectiveWorkPolicyStatus
 from custom_messages.enums import ProgressState
-from custom_messages.records.objectives import ObjectiveSuccessCriterion
 from enum import StrEnum
 from id_generation import new_id
 from pydantic import BaseModel
-from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import PrivateAttr
 from typing import Any
@@ -400,58 +393,8 @@ class RuntimeWorkSummary(BaseModel):
     children: List[RuntimeWorkChildSummary] = Field(default_factory=list)
 
 
-class RuntimeWorkScheduleSummary(BaseModel):
-    """Future scheduled intent shown separately from executing work."""
-
-    schedule_id: str
-    schedule_name: Optional[str] = None
-    objective_id: Optional[str] = None
-    enabled: bool = True
-    paused_until: Optional[str] = None
-    next_fire_at: Optional[str] = None
-
-
-class RuntimeObjectiveSubgoal(BaseModel):
-    """One current Plan step projected into authenticated Objective controls."""
-
-    step_id: str
-    title: str
-    status: ExecutionPlanItemStatus
-    status_detail: Optional[str] = None
-    result_summary: Optional[str] = None
-
-
-class RuntimeObjectiveSummary(BaseModel):
-    """Authoritative user-owned Objective state for operator controls."""
-
-    objective_id: str
-    record_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    title: str
-    desired_outcome: str
-    status: ObjectiveStatus
-    horizon: ObjectiveHorizon
-    priority: ObjectivePriority
-    progress_summary: Optional[str] = None
-    current_focus: Optional[str] = None
-    current_plan_id: Optional[str] = None
-    plan_summary: Optional[str] = None
-    subgoals: List[RuntimeObjectiveSubgoal] = Field(default_factory=list)
-    success_criteria: List[ObjectiveSuccessCriterion] = Field(default_factory=list)
-    schedule_ids: List[str] = Field(default_factory=list)
-    heartbeat_item_ids: List[str] = Field(default_factory=list)
-    work_policy_status: Optional[ObjectiveWorkPolicyStatus] = None
-    updated_at: str
-    deletion_requested_at: Optional[str] = None
-    deleted_at: Optional[str] = None
-    deletion_summary: Optional[str] = None
-    available_actions: List[Literal["pause", "resume", "stop", "abandon", "delete"]] = (
-        Field(default_factory=list)
-    )
-
-
-# A person's Objective controls (``ManagerRuntimeWorkCommand.action``) and the
-# word ``RuntimeObjectiveSummary.available_actions`` offers for each. The
-# manager decides with these and the gateway words its replies with them.
+# A person's Objective control actions and the word each offers. The
+# team services decide with these and the gateway words its replies with them.
 PAUSE_OBJECTIVE = "pause_objective"
 RESUME_OBJECTIVE = "resume_objective"
 STOP_OBJECTIVE = "stop_objective"
@@ -465,7 +408,7 @@ OBJECTIVE_CONTROL_WORDS: dict[str, str] = {
     DELETE_OBJECTIVE: "delete",
 }
 
-# Reply codes (``ManagerRuntimeWorkCommand.message``) of an Objective control.
+# Reply codes of an Objective control.
 # A code with details carries them after a colon, for example
 # ``objective_control_incomplete:schedule:sched_1,policy:pol_2``.
 OBJECTIVE_NOT_FOUND = "objective_not_found"
@@ -496,47 +439,6 @@ class RuntimeWorkCancellationReceipt(BaseModel):
     stop_signals_sent: int = 0
     unconfirmed_worker_count: int = 0
     message: str = ""
-
-
-class ManagerRuntimeWorkCommand(BaseModel):
-    """Authenticated gateway-to-manager inventory or cancellation request."""
-
-    message_class: Literal["ManagerRuntimeWorkCommand"] = "ManagerRuntimeWorkCommand"
-    command_id: str = Field(default_factory=lambda: new_id("mgr_work"))
-    command_type: MessageMetaType = MessageMetaType.REQUEST
-    action: Literal[
-        "inventory",
-        "cancel",
-        "list_objectives",
-        "pause_objective",
-        "resume_objective",
-        "stop_objective",
-        "abandon_objective",
-        "delete_objective",
-    ]
-    scope: Literal["task", "conversation", "session", "user", "objective"]
-    target_task_id: Optional[str] = None
-    target_objective_id: Optional[str] = None
-    expected_objective_digest: Optional[str] = Field(
-        default=None,
-        pattern=r"^[0-9a-f]{64}$",
-    )
-    session_key: Optional[str] = None
-    conversation_id: Optional[str] = None
-    inventory_digest: Optional[str] = None
-    reason: str = "Operator requested runtime recovery control."
-    success: Optional[bool] = None
-    message: str = ""
-    objective_status: Optional[ObjectiveStatus] = None
-    roots: List[RuntimeWorkSummary] = Field(default_factory=list)
-    schedules: List[RuntimeWorkScheduleSummary] = Field(default_factory=list)
-    objectives: List[RuntimeObjectiveSummary] = Field(default_factory=list)
-    cancellation_receipts: List[RuntimeWorkCancellationReceipt] = Field(
-        default_factory=list
-    )
-
-    def get_id(self) -> str:
-        return self.command_id
 
 
 class PinnedMemoryScopePayload(BaseModel):
@@ -625,47 +527,6 @@ class PinnedMemoryCommandPayload(BaseModel):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
     )
-
-
-# The one list of retired gateway commands: durable commands a 0.9 gateway put in the
-# team lead's control queue whose handling phase 2 moved to protocol 1 request/reply at
-# the team services (plan 13B.10). A command queued just before an in-place upgrade may
-# still be waiting when 0.10 starts; without a model for it the lead could not read it,
-# so it was redelivered, set aside as a dead letter and the person never heard back.
-# A family that moves the same way adds its old class name to the ``Literal`` and what
-# people call the command to the mapping below it, in the same change.
-RetiredGatewayCommandClass = Literal[
-    "ManagerMemoryCommand", "ManagerKnowledgeCommand", "ManagerTopicCommand", "ManagerScheduleCommand",
-]
-# What people called each retired command, for the refusal they are sent.
-RETIRED_GATEWAY_COMMAND_NAMES: Dict[str, str] = {
-    "ManagerMemoryCommand": "memory command",
-    "ManagerKnowledgeCommand": "Knowledge page request",
-    "ManagerTopicCommand": "topic command",
-    "ManagerScheduleCommand": "schedule command",
-}
-
-
-class RetiredGatewayCommand(BaseModel):
-    """A gateway command from before the upgrade whose handler is gone (``RetiredGatewayCommandClass``).
-
-    The team lead reads it only to tell the person it was not carried out
-    (``custom_agents.retired_gateway_commands``); it never carries it out, so the
-    old fields (the memory or knowledge command, its result) are accepted and ignored. Nothing
-    sends one: ``message_class`` has no default, and only the contract and the
-    lead's handler may name this model (tests/test_runtime_architecture_boundaries.py).
-    Remove it, with its handler, when the upgrade steps from 0.9 are removed once
-    0.11 ships (README_ARCHITECTURE.md, "Upgrading an instance in place").
-    """
-
-    model_config = ConfigDict(extra="ignore")
-
-    message_class: RetiredGatewayCommandClass
-    command_id: str
-    command_type: MessageMetaType = MessageMetaType.REQUEST
-
-    def get_id(self) -> str:
-        return self.command_id
 
 
 class KnowledgeCommandAction(StrEnum):
@@ -869,7 +730,7 @@ class MovedTeamScheduleV1(BaseModel):
 
 
 class PersonWorkOutcomeV1(BaseModel):
-    """What the manager did with one person's work and records (``PersonStandingCommandV1``).
+    """What the runtime did with one person's work and records during departure/restore.
 
     Counts are what this run changed; a repeat after everything was done
     reports zeros. ``problems`` names what could not be done, in plain words.
@@ -887,32 +748,3 @@ class PersonWorkOutcomeV1(BaseModel):
     restored_record_count: int = Field(default=0, ge=0)
     sandbox_deleted: bool = False
     problems: List[str] = Field(default_factory=list)
-
-
-class PersonStandingCommandV1(BaseModel):
-    """Gateway-to-manager: a person's standing changed; bring the manager's records in line.
-
-    Sent by the gateway after ``/user disable``, ``/user remove``,
-    ``/user enable``, adding someone back and ``/user restore``. The manager
-    acts on the person's standing in the gateway's people copy
-    (``access_control.people_directory``), not on ``standing`` here, so a late
-    or repeated command never acts on an old standing; ``standing`` is what
-    the gateway expects, and a mismatch is logged. Only the gateway may send
-    it: the manager requires the gateway-signed task context of an active
-    administrator (``custom_agents.person_departure_runtime``), and agents
-    cannot send manager control messages at all. Like every gateway command,
-    it names the acting person only through that signed context
-    (``custom_agents.manager_control_runtime.verified_command_person``).
-    """
-
-    message_class: Literal["PersonStandingCommandV1"] = "PersonStandingCommandV1"
-    command_id: str = Field(default_factory=lambda: new_id("person_standing"))
-    command_type: MessageMetaType = MessageMetaType.REQUEST
-    person_id: str = Field(min_length=1, max_length=240)
-    standing: PersonStanding
-    success: Optional[bool] = None
-    message: str = ""
-    outcome: Optional[PersonWorkOutcomeV1] = None
-
-    def get_id(self) -> str:
-        return self.command_id

@@ -1,18 +1,10 @@
-"""Transport adapters for structured agent messaging."""
+"""Transport adapters for NATS connections and protocol 1 JetStream helpers."""
 
-from custom_transport.base import (
-    InboundDelivery,
-    SubscriptionHandle,
-    TransportPublishOptions,
-)
+from custom_transport.base import FetchPolicy
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
 
 __all__ = [
-    "InboundDelivery",
-    "NatsSubjectMapper",
+    "FetchPolicy",
     "NatsTransportAdapter",
     "NatsTransportConfig",
-    "SubscriptionHandle",
-    "TransportPublishOptions",
 ]

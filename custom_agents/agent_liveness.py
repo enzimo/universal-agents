@@ -5,8 +5,7 @@ type (``runtime_recovery``, for tasks and for deferred messages), a scheduled
 fire deciding whether another worker's unfinished run is still live
 (``scheduled_runtime``), the team lead starting a replacement for a dead owner
 (``orphaned_work_takeover``) and the stuck-task notices (``stuck_tasks``); the
-lead's pruning of status rows and its removal of gone workers' NATS consumers
-(``worker_consumer_cleanup``) ask it too. All of them call ``owner_liveness``
+lead's pruning of status rows asks it too. All of them call ``owner_liveness``
 or ``gone_owner_ids`` here, so they cannot disagree.
 
 The rule, strongest evidence first:

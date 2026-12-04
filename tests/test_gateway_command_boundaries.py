@@ -40,7 +40,6 @@ from assistant_gateway.application.website_application import (
 from assistant_gateway.application.message_submission_command_service import (
     GatewayMessageSubmissionCommandService,
 )
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand, RuntimeObjectiveSummary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMMAND_ROOT = REPO_ROOT / "assistant_gateway" / "application" / "commands"
@@ -411,11 +410,11 @@ class _ManagerControlOperations:
             return SimpleNamespace(
                 text="Objectives listed.",
                 raw_envelope=SimpleNamespace(
-                    msg_content=ManagerRuntimeWorkCommand(
+                    msg_content=SimpleNamespace(
                         action="list_objectives",
                         scope="objective",
                         objectives=[
-                            RuntimeObjectiveSummary(
+                            SimpleNamespace(
                                 objective_id="objective_1",
                                 record_digest="a" * 64,
                                 title="Test Objective",

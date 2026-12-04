@@ -3,26 +3,16 @@
 On Python 3.11 and later, ``str()``, f-strings and ``format()`` of a
 ``class X(str, Enum)`` member give the qualified name
 (``RoutingType.ALL_AGENTS_ROUTE``), not the value (``++<all>++``). That text
-differed from the JSON, database and NATS value: it reached a NATS header and
-task history shown to models, and the subject mapper had to compare against both
-forms (see CONTRIBUTING.md, "String enums").
+differed from the JSON, database and NATS value (see CONTRIBUTING.md, "String enums").
 """
 
 from __future__ import annotations
-
-import pytest
 
 import ast
 import subprocess
 from pathlib import Path
 
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader
-from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RoutingType
-from custom_transport.base import TransportPublishOptions
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -72,22 +62,3 @@ def test_string_enum_text_is_its_value():
     assert str(RoutingType.ALL_AGENTS_ROUTE) == "++<all>++"
     assert f"{ProgressState.IN_PROGRESS}" == "in_progress"
     assert "{}".format(MessageMetaType.REQUEST) == "request"
-
-
-def test_the_all_agents_route_has_no_mailbox_as_member_or_value():
-    """Nothing is broadcast to every agent's mailbox (message contract step 7d)."""
-
-    mapper = NatsSubjectMapper(team_id="team_t")
-    for route in (RoutingType.ALL_AGENTS_ROUTE, "++<all>++"):
-        with pytest.raises(ValueError, match="no all-agents mailbox"):
-            mapper.route_subject(route)
-
-
-def test_the_routing_header_carries_the_route_value():
-    adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id="team_t"))
-    envelope = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="a", to_routing_path=RoutingType.ALL_AGENTS_ROUTE),
-        msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="x"),
-    )
-    headers = adapter._headers_for(envelope, TransportPublishOptions())
-    assert headers["to_routing_path"] == "++<all>++"

@@ -6,36 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-from custom_messages.contracts.control_v1 import (
-    ManagerRuntimeWorkCommand,
-    PersonStandingCommandV1,
-)
-from custom_messages.contracts.credentials_v1 import (
-    SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
-    SignupAutomationRequest,
-    SignupAutomationResult,
-    ToolSetupRequestV1,
-    ToolSetupResultV1,
-)
-from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import (
-    Task,
-    TaskProgressStatus,
-    TaskQuery,
-    TaskStatus,
-    TaskSteering,
-)
-from custom_transport.base import (
-    DeliveryHandler,
-    InboundDelivery,
-    TransportMessageNotSentError,
-    TransportPublishOptions,
-)
 from custom_transport.nats_adapter import (
     JetStreamAccountUsage,
     JetStreamStreamList,
@@ -43,34 +14,12 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
-from custom_transport.subjects import NatsSubjectMapper
 from custom_transport.unexpected_close import UnexpectedCloseHandler
 
 if TYPE_CHECKING:
     from assistant_gateway.message_host import GatewayMessageHost
 
 logger = logging.getLogger(__name__)
-
-# Gateway<->agent work, operational control, and access resolution kinds moved to protocol 1 in
-# steps 6a, 6b, 8, and 9. The legacy gateway_response consumer must never send or accept moved
-# kinds on the old wrapper (AGENTS.md section 1).
-_PROTOCOL1_MOVED_GATEWAY_KINDS = (
-    Task,
-    TaskQuery,
-    UserNotification,
-    SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
-    SignupAutomationRequest,
-    SignupAutomationResult,
-    ToolSetupRequestV1,
-    ToolSetupResultV1,
-    ManagerRuntimeWorkCommand,
-    PersonStandingCommandV1,
-    TaskProgressStatus,
-    TaskStatus,
-    TaskSteering,
-    AccessRequestResolvedV1,
-)
 
 # How long the response receiver waits before it offers again a message whose
 # handling failed. A message left on a closed reply wait is retried on the same
@@ -135,7 +84,7 @@ class NatsGatewayManagerRuntimeSettings:
 
 
 class NatsGatewayManagerRuntime:
-    """Own gateway NATS connection, subscriptions, publishing, and objects."""
+    """Own gateway NATS connection, protocol 1 host lifecycle, and JetStream inspection."""
 
     def __init__(
         self,
@@ -149,11 +98,6 @@ class NatsGatewayManagerRuntime:
         # The gateway service's protocol 1 host; None in every other process that opens a
         # gateway (assistant_gateway.message_host).
         self.message_host = message_host
-        self._mapper = NatsSubjectMapper(
-            team_id=settings.team_id,
-            subject_prefix=settings.subject_prefix,
-            user_queue_name=settings.response_route,
-        )
         if adapter is not None:
             self._adapter = adapter
             if on_unexpected_close is not None:
@@ -183,7 +127,7 @@ class NatsGatewayManagerRuntime:
                         message_host.runtime if message_host is not None else None
                     ),
                 ),
-                mapper=self._mapper,
+                team_id=settings.team_id,
                 on_unexpected_close=on_unexpected_close,
             )
         # Lifecycle-started flag: True between connect() and close(). Kept distinct
@@ -233,55 +177,17 @@ class NatsGatewayManagerRuntime:
         )
 
     @property
+    def is_closing(self) -> bool:
+        return self._adapter.is_closing
+
+    @property
     def connected(self) -> bool:
         return bool(self._connected and self._adapter.connected)
 
-    async def prepare_topology(self) -> tuple[str, ...]:
-        """Create or update the team's streams with these settings, then disconnect.
-
-        The headless launcher runs this before it starts any service
-        (``docker.launch_headless.prepare_message_streams``): the manager and
-        the agents only check that the streams exist, once, when they
-        connect (``custom_transport.nats_topology``), so the streams must
-        exist before they start. ``connect`` repeats the same setup, which
-        then finds nothing to change. Returns the stream names, or an empty
-        tuple without connecting when JetStream is off (there are no streams).
-        """
-
-        if self._connected:
-            raise RuntimeError("The gateway's streams are set up before it connects.")
-        if not self.settings.jetstream_enabled:
-            return ()
-        await self._adapter.connect(reconcile_topology=True)
-        await self._adapter.close()
-        return self._adapter.stream_names()
-
-    async def connect(
-        self,
-        *,
-        on_response: GatewayManagerEnvelopeHandler,
-    ) -> None:
+    async def connect(self) -> None:
         if self._connected:
             return
-        await self._adapter.connect(reconcile_topology=True)
-        try:
-            response_route = self.settings.response_route
-            await self._adapter.subscribe_route(
-                name=f"{self.settings.instance_name}:gateway_response",
-                routing_key=response_route,
-                handler=self._delivery_handler(
-                    on_response,
-                    reject_moved_kinds=True,
-                    subscription_label="gateway_response",
-                ),
-                durable_name=self._mapper.durable_name(
-                    f"gateway_{response_route}"
-                ),
-                consumer_role="gateway_response",
-            )
-        except BaseException:
-            await self._adapter.close()
-            raise
+        await self._adapter.connect()
         self._connected = True
         if self.message_host is not None:
             # Joins in the background: the gateway's other work never waits for it.
@@ -295,6 +201,20 @@ class NatsGatewayManagerRuntime:
         finally:
             await self._adapter.close()
             self._connected = False
+
+    def record_stopped_receiver(
+        self,
+        subscription: str,
+        exc: BaseException | None,
+    ) -> None:
+        """Record a protocol 1 durable receiver loop that ended without being asked to."""
+
+        self._adapter.record_stopped_receiver(subscription, exc)
+
+    def clear_stopped_receiver(self, subscription: str) -> None:
+        """Clear a previously recorded stopped-receiver alert once its receiver restarts cleanly."""
+
+        self._adapter.clear_stopped_receiver(subscription)
 
     def stopped_receivers(self) -> tuple[Any, ...]:
         return self._adapter.stopped_receivers()
@@ -336,69 +256,3 @@ class NatsGatewayManagerRuntime:
                     seen_missing.add(name)
                     missing_names.append(name)
         return JetStreamStreamList(streams=list(streams_by_name.values()), missing=tuple(missing_names))
-
-    @staticmethod
-    def _delivery_handler(
-        handler: GatewayManagerEnvelopeHandler,
-        *,
-        reject_moved_kinds: bool = False,
-        subscription_label: str = "gateway_response",
-    ) -> DeliveryHandler:
-        async def _handle(delivery: InboundDelivery) -> None:
-            if reject_moved_kinds and isinstance(
-                delivery.envelope.msg_content, _PROTOCOL1_MOVED_GATEWAY_KINDS
-            ):
-                logger.warning(
-                    "Refused an obsolete wrapper message on legacy %s; "
-                    "this message kind moved to protocol 1. "
-                    "event=gateway_legacy_response_moved_kind_refused subscription=%s message_class=%s "
-                    "message_id=%s correlation_id=%s",
-                    subscription_label,
-                    subscription_label,
-                    type(delivery.envelope.msg_content).__name__,
-                    getattr(delivery.envelope.msg_header, "message_id", None),
-                    getattr(delivery.envelope.msg_meta, "msg_correlation_id", None),
-                )
-                await delivery.ack()
-                return
-            await handler(delivery.envelope)
-            await delivery.ack()
-
-        return _handle
-
-    async def publish_durable(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish to the legacy work stream; refuses message kinds that moved to protocol 1.
-
-        The work stream drops a repeated message id within its duplicate
-        window, and the publish still succeeds. That is how a retry after a
-        lost acknowledgement stays single, but it also hides a message that
-        reused an id by mistake, so every such answer is logged.
-        """
-
-        if isinstance(envelope.msg_content, _PROTOCOL1_MOVED_GATEWAY_KINDS):
-            raise RuntimeError(
-                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
-                "published on the legacy work stream."
-            )
-        idempotency_key = envelope.msg_header.idempotency_key or envelope.msg_header.message_id
-        try:
-            ack = await self._adapter.publish(
-                envelope=envelope,
-                routing_key=routing_key,
-                options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
-            )
-        except TransportMessageNotSentError as exc:
-            raise GatewayMessageServerReconnecting(str(exc)) from exc
-        if getattr(ack, "duplicate", False):
-            logger.warning(
-                "NATS already held a message with this id, so it did not store this one again. "
-                "event=gateway_durable_publish_duplicate routing_key=%s idempotency_key=%s message_class=%s",
-                routing_key,
-                idempotency_key,
-                type(envelope.msg_content).__name__,
-            )

@@ -9,10 +9,8 @@ This module provides the UniversalAgent class, which:
 """
 
 from custom_agents.contract_drain_state import is_contract_draining
-from custom_agents.lease_loss_wind_down import divert_request_during_wind_down, is_winding_down
+from custom_agents.lease_loss_wind_down import is_winding_down
 from custom_agents.task_queue_notifications import QueuePressureNotifications
-from custom_agents.dead_letter_watch import DeadLetterWatchState
-from custom_agents.task_admission_runtime import handle_busy_delivery
 from custom_agents.task_context_runtime import sign_memory_review
 from custom_agents.delegated_work_runtime import send_rejection_claim
 from custom_agents import task_steering_runtime
@@ -46,7 +44,6 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from custom_messages.contracts.runtime_v1 import (
-    INTERNAL_IMPROVEMENT_AGENT_TYPE,
     MEM_REVIEW_AGENT_TYPE,
     TEAM_ARCHITECT_AGENT_TYPE,
 )
@@ -54,8 +51,6 @@ from custom_agents.deferred_message_runtime import (
     DeferredHandoff,
     DeferredInboxOwner,
     DeferredMessageInbox,
-    requires_execution_slot,
-    is_priority_deferred_message,
     pending_deferred_handoff,
 )
 from custom_agents.agent_team_runtime import LocalAgentTeamRuntime, unregister_local_worker
@@ -128,9 +123,6 @@ from custom_agents.conversation_summary import (
 )
 from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.output_retention import SavedOutputRetention
-from custom_agents.internal_improvement_runtime import (
-    publish_internal_improvement_schedule_ensure,
-)
 from custom_agents.manager_bootstrap_runtime import resume_manager_data_cleanups, run_manager_bootstrap
 from custom_agents.sdk.strands.skills import (
     is_agent_skills_plugin,
@@ -182,7 +174,6 @@ from custom_agents.runtime_recovery import (
 from custom_agents.scheduled_runtime import (
     enqueue_fired_scheduled_task,
     enqueue_heartbeat_items,
-    handle_scheduled_message,
     scheduler_loop,
 )
 from custom_agents.heartbeat_store import is_heartbeat_launcher
@@ -263,18 +254,9 @@ from custom_agents.task_steering_runtime import (
     handle_task_steering_message,
     resume_interrupted_task_turn,
 )
-from custom_agents.pool_intake import mailbox_has_room, may_take_pool_task
 from custom_agents.provider_limits import handle_delegated_provider_limit
 from custom_agents.scheduled_runtime import PROVIDER_COOLDOWN_RETRY_MARKER
-from custom_transport.base import (
-    AGENT_CONTROL_ROLE,
-    AGENT_DIRECT_ROLE,
-    ConsumerScope,
-    FetchPolicy,
-    InboundDelivery,
-)
-from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
-from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.unexpected_close import UnexpectedCloseHandler
 from custom_agents.task_runtime_coordinator import (
     RuntimeBatchInterrupted,
@@ -292,19 +274,14 @@ from custom_messages.contracts.control_v1 import (
     AgentStatus,
     AgentStatusMap,
     ControlInstruction,
-    ManagerRuntimeWorkCommand,
-    PersonStandingCommandV1,
-    RetiredGatewayCommand,
 )
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
-    SignupAutomationResult,
     ToolSetupRequestV1,
     ToolSetupResultV1,
 )
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import (
     CommsMessage,
     ContentType,
@@ -323,9 +300,7 @@ from custom_messages.contracts.task_v1 import (
     TaskAnswer,
     TaskHistoryEntry,
     TaskQuery,
-    TaskProgressStatus,
     TaskSteering,
-    TaskStatus,
 )
 from custom_messages.enums import (
     ControlType,
@@ -352,7 +327,6 @@ from custom_messages.system_schedules import (
     PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX,
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_tools.comms_tools import TeamComms
 from custom_tools.tool_stop import ToolStop
 from custom_tools.runtime_context import TaskWork, current_task_work, task_work
@@ -379,50 +353,6 @@ DEFAULT_TEAM_ID = AGENT_DEFAULTS.no_team_id.value
 _TURN_ACTION_ADAPTER = TypeAdapter(TurnAction)
 MARKDOWN_FENCE_PATTERN = re.compile(r"(?<!\\)```")
 MARKDOWN_INLINE_CODE_PATTERN = re.compile(r"(?<!\\)`")
-
-
-def _is_legacy_moved_gateway_delivery(
-    msg_content: Any,
-    msg_meta: Any,
-    msg_header: Any = None,
-    *,
-    is_team_lead: bool = False,
-    transport_subject: str = "",
-) -> bool:
-    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, 7b, 8, and 9).
-
-    All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
-    question/answer, and credential/signup escalation kinds (step 7a), all ``ControlInstruction``
-    (step 7b), all moved step 8 operational/control wrappers (``ManagerRuntimeWorkCommand``,
-    ``PersonStandingCommandV1``, ``TaskProgressStatus``, ``TaskStatus``, and ``TaskSteering``),
-    and step 9 access resolution notices (``AccessRequestResolvedV1``) are refused on legacy
-    agent subjects. Only Step 10 (``ScheduledMessage``) remains allowed.
-    """
-
-    _ = (msg_meta, msg_header, is_team_lead, transport_subject)
-    return isinstance(
-        msg_content,
-        (
-            Task,
-            TaskQuery,
-            AfterActionReport,
-            DelegatedTaskClaimedV1,
-            UserNotification,
-            ToolSetupRequestV1,
-            ToolSetupResultV1,
-            SecureCredentialCollectionRequest,
-            SecureCredentialCollectionResult,
-            SignupAutomationRequest,
-            SignupAutomationResult,
-            ControlInstruction,
-            ManagerRuntimeWorkCommand,
-            PersonStandingCommandV1,
-            TaskProgressStatus,
-            TaskStatus,
-            TaskSteering,
-            AccessRequestResolvedV1,
-        ),
-    )
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -486,59 +416,6 @@ def _local_named_agent_types(
             if named_type
         )
     )
-
-
-def _direct_consumer_scope(*, configured_fields: set[str], started_worker: bool) -> ConsumerScope:
-    """Map the agent id's lifetime to who owns its mailbox and control consumers.
-
-    An id set in the agent's configuration (``agent.agent_id``) is a lasting
-    route: its consumers survive the process, so the next process with that
-    id reads the same mailbox. A worker started from a start record (pool,
-    scheduled, replacement or manual start; ``spawn_agent``) also arrives with
-    its id set, but that id is drawn for that one start and never reused, so its
-    consumers belong to the process: deleted when it exits, and removed by NATS
-    once nothing asks for ``transport.process_consumer_inactive_threshold_seconds``,
-    after a crash or while a live mailbox waits for room in its deferred inbox;
-    the pull loop then creates it again with its messages (logged as expected,
-    ``custom_transport.nats_pull``). Treating started workers as lasting routes left two
-    consumers on the work stream for every worker start, until the stream
-    reached NATS 2.15's default limit of 1,000 consumers and no agent could
-    start (2026-11-19).
-    """
-
-    if started_worker:
-        return ConsumerScope.PROCESS
-    if "id" in configured_fields:
-        return ConsumerScope.ROUTE
-    return ConsumerScope.PROCESS
-
-
-def _agent_consumer_scope(agent: Any) -> ConsumerScope:
-    """``_direct_consumer_scope`` for this agent (``spawn_agent`` attaches the start record first)."""
-
-    return _direct_consumer_scope(
-        configured_fields=agent.model_fields_set,
-        started_worker=getattr(agent, "_worker_launch", None) is not None,
-    )
-
-
-async def _subscribe_manager_control_route(
-    agent: Any,
-    adapter: NatsTransportAdapter,
-) -> None:
-    """Install task controls independently of every agent's execution slot."""
-    mapper = agent._nats_mapper()
-    await adapter.subscribe_subject(
-        name=f"{agent.id}:control",
-        subject=mapper.agent_control_subject(agent.id),
-        handler=agent.on_nats_delivery,
-        durable_name=mapper.durable_name(f"agent_{agent.id}_control"),
-        logical_route=agent.id,
-        consumer_scope=_agent_consumer_scope(agent),
-        consumer_role=AGENT_CONTROL_ROLE,
-        owner_agent_id=agent.id,
-    )
-    agent._logger.info("[%s] NATS control route ready for %s.", agent.id, agent.id)
 
 
 async def _stop_local_team_members(agent: Any) -> None:
@@ -1278,11 +1155,6 @@ class UniversalAgent(BaseModel):
     # Refusals before a start record, in a row per worker type; the controller
     # reports the type's start problem from the second on.
     _pool_refusals_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
-    # When the team lead removes gone workers' NATS consumers again (monotonic
-    # time), or None when no further sweep is needed (custom_agents.worker_consumer_cleanup).
-    _worker_consumer_sweep_at: Optional[float] = PrivateAttr(default=None)
-    # When the lead next reads its work stream's consumer count (same module).
-    _stream_capacity_check_at: Optional[float] = PrivateAttr(default=None)
     _worker_pool_snapshot: Dict[str, Any] = PrivateAttr(default_factory=dict)
     # While a model provider refuses calls, the worker holds its task, takes no
     # new work and retries after this monotonic time (custom_agents.provider_limits).
@@ -2637,7 +2509,6 @@ class UniversalAgent(BaseModel):
 
     _queue_pressure_notifications: QueuePressureNotifications = PrivateAttr(default_factory=QueuePressureNotifications)
 
-    _dead_letter_watch: DeadLetterWatchState = PrivateAttr(default_factory=DeadLetterWatchState)
 
     _agent_state_io: BlockingIOLane = PrivateAttr(default_factory=BlockingIOLane)
 
@@ -2803,7 +2674,6 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             repair_recorder=self._record_runtime_repair_anomaly,
         )
-        publish_team_id = self._extract_team_id_from_routing_value(routing_key)
         # Admission failures have no saved task custody. Announce the worker
         # reporting the rejection before its result; a failed send leaves the
         # original delivery available for retry.
@@ -2819,9 +2689,6 @@ class UniversalAgent(BaseModel):
             self,
             message=out_envelope,
             routing_key=routing_key,
-            team_id=publish_team_id
-            if publish_team_id and publish_team_id != self.team_id
-            else None,
             custody_token=custody_token,
         )
 
@@ -4125,17 +3992,6 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, AgentStatus):
             self._ignore_agent_status(msg_content, msg_header, msg_meta)
-        elif isinstance(msg_content, RetiredGatewayCommand):
-            # A 0.9 gateway's command queued before an in-place upgrade: the person is
-            # told it was not carried out (custom_agents.retired_gateway_commands).
-            from custom_agents.retired_gateway_commands import answer_retired_gateway_command
-
-            await answer_retired_gateway_command(
-                self,
-                command=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, TaskSteering):
             await handle_task_steering_message(
                 self,
@@ -4208,20 +4064,10 @@ class UniversalAgent(BaseModel):
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
             )
-        elif isinstance(msg_content, ScheduledMessage):
-            await self._handle_scheduled_message(
-                msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
         else:
             self._logger.warning(
                 f"[{self.id}] Unhandled message content type: {type(msg_content).__name__}"
             )
-
-    def _is_priority_deferred_message(self, envelope: MessageEnvelope) -> bool:
-        return is_priority_deferred_message(envelope)
-
-    def _requires_execution_slot(self, envelope: MessageEnvelope) -> bool:
-        return requires_execution_slot(envelope)
 
     def _turn_action_from_outbox_record(self, record: Any) -> TurnAction:
         action_payload = dict(record.payload_json.get("action") or {})
@@ -4649,33 +4495,6 @@ class UniversalAgent(BaseModel):
                 return "_".join(parts[:2])
         return None
 
-    def _message_targets_other_team(self, msg_envelope: MessageEnvelope) -> bool:
-        team_candidates = set()
-        msg_header = msg_envelope.msg_header
-        msg_content = msg_envelope.msg_content
-
-        for routing_value in (
-            msg_header.to_routing_path,
-            msg_header.response_routing_key,
-        ):
-            team_id = self._extract_team_id_from_routing_value(routing_value)
-            if team_id:
-                team_candidates.add(team_id)
-
-        if (
-            isinstance(
-                msg_content,
-                (AgentStatus, AgentCreationRequest),
-            )
-            and msg_content.team_id
-            and msg_content.team_id != "NO_TEAM"
-        ):
-            team_candidates.add(msg_content.team_id)
-
-        if not team_candidates:
-            return False
-        return self.team_id not in team_candidates
-
     def handle_agent_creation_request(
         self,
         request: AgentCreationRequest,
@@ -4704,117 +4523,36 @@ class UniversalAgent(BaseModel):
         """
         return self._should_exit
 
-    def _nats_mapper(self) -> NatsSubjectMapper:
-        return NatsSubjectMapper(
-            team_id=self.team_id or DEFAULT_TEAM_ID,
-            subject_prefix=self.nats_subject_prefix,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            user_queue_name=self.user_input_queue_name,
-        )
-
     def _ensure_nats_transport_adapter(self) -> NatsTransportAdapter:
         adapter = self.team_comms._ensure_nats_adapter(self.team_id)
-        adapter.mapper = self._nats_mapper()
+        adapter.team_id = self.team_id or DEFAULT_TEAM_ID
         return adapter
 
-    async def _subscribe_type_queue(
-        self,
-        adapter: NatsTransportAdapter,
-        *,
-        policy: FetchPolicy,
-        ready: Callable[[], bool],
-    ) -> None:
-        """Read this agent's type queue, shared by every agent of the type (ADR-019)."""
-
-        from custom_agents.contract_drain import drain_agent
-        from custom_agents.contract_drain_state import is_contract_draining
-
-        if is_contract_draining(self):
-            return
-        named_type = str(self.named_agent_type)
-        queue_name = self.named_agent_type_queue_map.get(named_type) or f"{self.team_id}_{named_type}"
-        await adapter.subscribe_subject(
-            name=f"{self.id}:type:{named_type}",
-            subject=self._nats_mapper().named_type_work_subject(named_type),
-            handler=self.on_nats_delivery,
-            durable_name=adapter.worker_queue_durable_name(named_type),
-            logical_route=queue_name,
-            consumer_role=NAMED_WORKER_CONSUMER_ROLE,
-            owner_agent_id=self.id,
-            fetch_policy=policy,
-            ready=lambda: not is_contract_draining(self) and ready(),
-        )
-        if is_contract_draining(self):
-            await drain_agent(self, self._contract_drain.reason)
-            return
-        self._logger.info(
-            "[%s] NATS type queue ready for %s. event=agent_type_queue_ready "
-            "agent_type=%s fetch_policy=%s",
-            self.id,
-            queue_name,
-            named_type,
-            policy.value,
-        )
-
     async def _connect_nats(self) -> None:
-        """Connect using NATS/JetStream."""
+        """Connect using NATS/JetStream and attach to this process's protocol 1 host."""
 
         self._runtime_loop = asyncio.get_running_loop()
         if self._activity_client:
             await self._activity_client.start()
         adapter = self._ensure_nats_transport_adapter()
-        await adapter.connect(
-            reconcile_topology=self.is_team_lead and not self.instance_config_path
-        )
-        # Draw auto-generated lead/startup agent IDs inside an owned partition before subscribing.
+        await adapter.connect()
+        # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
         await assign_partition_agent_id(self, adapter)
         # This process's protocol 1 host gives the agent a session; it never waits for it.
         attach_agent(self, adapter)
         self._bind_task_manager_authority_verifier()
         try:
-            # A durable subscription can deliver before its setup await returns.
             # Prepare shared schedule state first; start the scheduler only after
             # bootstrap below, and retain any store opened by earlier setup.
             self._ensure_schedule_store()
-            # Before any subscription: every agent refreshes its own status row
-            # here (custom_agents.agent_liveness); who else is on the team comes
-            # from the team's agent records (custom_agents.team_directory).
+            # Every agent refreshes its own status row here (custom_agents.agent_liveness);
+            # who else is on the team comes from the team's agent records (custom_agents.team_directory).
             self._agent_state_store = AgentStateStore(
                 db_path=self.task_manager._db_path,
                 logger=self._logger,
                 storage_settings=self.task_manager.storage_settings,
             )
             self._scheduler_wake = asyncio.Event()
-            if self.is_team_lead and getattr(self, "_local_team_runtime", None) is not None:
-                # Before the lead's own consumers and before anything can start
-                # a worker: leftovers of gone workers can fill the work stream's
-                # consumer limit (custom_agents.worker_consumer_cleanup).
-                from custom_agents.worker_consumer_cleanup import sweep_worker_consumers_at_start
-
-                await sweep_worker_consumers_at_start(self)
-            direct_durable = self._nats_mapper().durable_name(f"agent_{self.id}")
-            await adapter.subscribe_route(
-                name=f"{self.id}:direct",
-                routing_key=self.id,
-                handler=self.on_nats_delivery,
-                durable_name=direct_durable,
-                consumer_scope=_agent_consumer_scope(self),
-                consumer_role=AGENT_DIRECT_ROLE,
-                owner_agent_id=self.id,
-                # A mailbox stops asking while its deferred inbox is full.
-                ready=lambda: mailbox_has_room(self),
-            )
-            self._logger.info("[%s] NATS direct route ready for %s.", self.id, self.id)
-
-            await _subscribe_manager_control_route(self, adapter)
-
-            if self.is_team_lead and self.named_agent_type:
-                # The lead is the only TeamArchitect; work addressed to its type
-                # (manager escalations) is admitted to its own queue like any
-                # mailbox message.
-                await self._subscribe_type_queue(
-                    adapter, policy=FetchPolicy.CONTINUOUS, ready=lambda: mailbox_has_room(self)
-                )
 
             user_name_postfix = getattr(self, "user_name_postfix", "user")
             user_queue_postfix = getattr(self, "user_queue_postfix", "user_queue")
@@ -4836,8 +4574,6 @@ class UniversalAgent(BaseModel):
                         "[%s] Manager-owned bootstrap failed. event=manager_bootstrap_failed",
                         self.id,
                     )
-            if self.named_agent_type == INTERNAL_IMPROVEMENT_AGENT_TYPE:
-                await publish_internal_improvement_schedule_ensure(self)
             await self._refresh_self_agent_state()
 
             # Before recovery, which can end tasks: their delegated work stops too,
@@ -4868,16 +4604,6 @@ class UniversalAgent(BaseModel):
 
             update_runtime_launch(self, state=AgentLaunchState.READY)
             self._worker_ready = True
-            if (
-                not self.is_team_lead
-                and self.named_agent_type
-                and getattr(self, "_protocol1_work_bridge", None) is None
-            ):
-                # Legacy <P>_WORK pool intake is only used when no protocol 1 bridge is attached;
-                # protocol 1 workers pull exclusively from UA1_POOL_WORK_<team> (pool~<team>~<type>).
-                await self._subscribe_type_queue(
-                    adapter, policy=FetchPolicy.WHEN_READY, ready=lambda: may_take_pool_task(self)
-                )
             from custom_agents.agent_team_runtime import register_local_worker
             from custom_agents.schedule_worker_controller import local_schedule_runtime_loop
 
@@ -4942,10 +4668,10 @@ class UniversalAgent(BaseModel):
                     "[%s] Failed to stop the team's local workers: %s", self.id, exc
                 )
 
-        # Its protocol 1 session closes while the connection is still up.
+        # Its protocol 1 session closes while the connection is still up;
+        # Protocol1DurableReceiver.stop() joins any in-flight delivery callback before
+        # clearing replay state and returning, so adapter.close() closes a quiescent client.
         await detach_agent(self)
-        # Delivery callbacks can still be committing task state while shutdown
-        # starts. Join them before releasing their provider and state resources.
         await adapter.close()
 
         # Every agent, the lead included, writes only its own status row as it
@@ -5006,120 +4732,6 @@ class UniversalAgent(BaseModel):
         register_pool_root_finalizer_hook()
         register_confirmation_timeout_handback_hook()
         await self._connect_nats()
-
-    async def on_nats_delivery(self, delivery: InboundDelivery) -> None:
-        """Process a structured message delivered by the NATS transport adapter."""
-
-        msg_envelope = delivery.envelope
-        msg_header = msg_envelope.msg_header
-        msg_content = msg_envelope.msg_content
-        msg_meta = msg_envelope.msg_meta or MessageMeta()
-
-        if msg_header.from_agent_id == self.id:
-            # An agent never works on a message it sent itself.
-            await delivery.ack()
-            return
-
-        if self._message_targets_other_team(msg_envelope):
-            self._logger.warning(
-                "[%s] Ignoring NATS message %s intended for another team. Current team=%s route=%s.",
-                self.id,
-                msg_header.message_id,
-                self.team_id,
-                delivery.logical_route,
-            )
-            await delivery.ack()
-            return
-
-        if _is_legacy_moved_gateway_delivery(
-            msg_content,
-            msg_meta,
-            msg_header,
-            is_team_lead=bool(getattr(self, "is_team_lead", False)),
-            transport_subject=str(getattr(delivery, "transport_subject", "") or ""),
-        ):
-            self._logger.warning(
-                "Refused an obsolete gateway wrapper message on the legacy agent queue; "
-                "this message kind moved to protocol 1. "
-                "event=agent_legacy_moved_kind_refused agent_id=%s message_class=%s "
-                "message_id=%s task_id=%s",
-                self.id,
-                type(msg_content).__name__,
-                msg_header.message_id,
-                getattr(msg_content, "task_id", None) or getattr(msg_content, "parent_task_id", None),
-            )
-            await delivery.ack()
-            return
-
-        effective_to_routing_path = msg_header.to_routing_path or delivery.logical_route
-        is_for_me = (
-            effective_to_routing_path == self.id or delivery.logical_route == self.id
-        )
-        is_for_my_type = (
-            effective_to_routing_path in self.named_agent_type_queue_map.values()
-            or delivery.logical_route in self.named_agent_type_queue_map.values()
-        )
-
-        # Nothing is broadcast to every agent's mailbox any more (message contract step 7d),
-        # and the obsolete lead_<team> consumer is deleted in step 6a: a legacy delivery is
-        # only this agent's or its type's.
-        should_process = is_for_me or is_for_my_type
-        if not should_process:
-            self._logger.warning(
-                "NATS delivery does not target this agent. "
-                "event=agent_nats_delivery_target_rejected agent_id=%s "
-                "team_id=%s message_id=%s task_id=%s routing_key=%s "
-                "logical_route=%s subject=%s",
-                self.id,
-                self.team_id,
-                msg_header.message_id,
-                getattr(msg_content, "task_id", None),
-                effective_to_routing_path,
-                delivery.logical_route,
-                delivery.transport_subject,
-            )
-            await delivery.ack()
-            return
-
-        if await divert_request_during_wind_down(self, delivery):
-            return
-
-        requires_execution_slot = self._requires_execution_slot(msg_envelope)
-        try:
-            # A message that may resume a model turn is saved for its task's
-            # execution lane and acknowledged; it never runs a turn here, where
-            # the mailbox would wait for it (task_admission_runtime).
-            if await handle_busy_delivery(self, delivery, requires_execution_slot):
-                return
-            scope = self._execution_scope() if requires_execution_slot else contextlib.nullcontext()
-            async with scope:
-                await self._dispatch_message(
-                    msg_header=msg_header,
-                    msg_content=msg_content,
-                    msg_meta=msg_meta,
-                    message_handled_at=datetime.now(timezone.utc).isoformat(),
-                    source_queue_name=delivery.source_queue_name or delivery.logical_route,
-                    message_stored_at=delivery.stored_at,
-                )
-            await delivery.ack()
-        except Exception as exc:
-            self._logger.exception(
-                "[%s] Exception processing NATS delivery: %s", self.id, exc
-            )
-            if (
-                delivery.redelivery_count is not None
-                and delivery.redelivery_count
-                >= max(0, (delivery.max_deliver or self.nats_max_deliver) - 1)
-            ):
-                # The transport owns final failure settlement: it preserves
-                # this delivery before ending it. Returning here would bypass
-                # PullRunner's failed-handler path and lose the message.
-                raise
-            else:
-                await delivery.nak()
-        finally:
-            await self._refresh_self_agent_state(is_exiting=self._should_exit.is_set())
-            schedule_pending_work(self)
 
     def get_self_status(
         self,
@@ -5805,20 +5417,6 @@ class UniversalAgent(BaseModel):
     # If you change any of the methods below,
     # you MUST update the documentation to stay in sync.
     # ──────────────────────────────────────────────────────────────────────
-
-    async def _handle_scheduled_message(
-        self,
-        msg: ScheduledMessage,
-        *,
-        msg_header: Optional[MessageHeader] = None,
-        msg_meta: Optional[MessageMeta] = None,
-    ) -> None:
-        await handle_scheduled_message(
-            self,
-            msg,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
-        )
 
     def _is_heartbeat_launcher(self, scheduled_message: ScheduledMessage) -> bool:
         return is_heartbeat_launcher(scheduled_message)

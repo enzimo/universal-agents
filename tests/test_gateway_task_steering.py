@@ -194,7 +194,6 @@ async def test_user_message_during_credential_workflow_stays_with_running_reques
     team_services = _NotStartedTeamServices()
     gateway = UserGateway(
         _config(tmp_path),
-        manager_transport=transport,
         team_services=team_services,
     )
     session = gateway.application.resolve_session(
@@ -285,7 +284,6 @@ async def test_guidance_for_a_task_the_lead_has_not_admitted_is_held_without_new
     gateway = UserGateway(
         config,
         state_store=store,
-        manager_transport=transport,
         team_services=team_services,
     )
     user = store.create_gateway_user(

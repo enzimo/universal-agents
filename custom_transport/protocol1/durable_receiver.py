@@ -2,7 +2,7 @@
 
 Every durable protocol 1 work consumer (``edge~<team>~<edge>``, ``agent~<agent>``,
 ``control~<agent>``, ``team~<team>``) is owned by ``InstallationAuthority``. Hosts
-bind to existing consumers via ``PullRunner(..., bind_only=True)`` — never calling
+bind to existing consumers via ``PullRunner`` — never calling
 ``add_consumer`` — and apply pull gating:
 
 - ``FetchPolicy.CONTINUOUS`` with ``ready=ready_fn`` for agent inboxes (``agent~<agent>``):
@@ -213,11 +213,6 @@ class DurableConsumerSpec:
         """Duck-typed attribute expected by ``PullRunner``."""
         return self.consumer
 
-    @property
-    def inactive_threshold(self) -> None:
-        """Protocol 1 authority-owned consumers have no process-owned inactivity threshold."""
-        return None
-
 
 @dataclass(frozen=True)
 class DurableDelivery:
@@ -306,7 +301,7 @@ def _delivery_refused_body(verified: VerifiedFrame, refused: DeliveryRefused) ->
 
 
 class Protocol1DurableReceiver:
-    """Protocol 1 durable work receiver wrapping ``PullRunner(bind_only=True)``."""
+    """Protocol 1 durable work receiver wrapping ``PullRunner``."""
 
     def __init__(
         self,
@@ -322,6 +317,7 @@ class Protocol1DurableReceiver:
         outbox: Optional[Protocol1DurableOutbox] = None,
         signer_agent_id: Optional[str] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+        on_started: Optional[Callable[[str], None]] = None,
         is_closing: Callable[[], bool] = lambda: False,
         is_draining: Optional[Callable[[], bool]] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
@@ -346,6 +342,7 @@ class Protocol1DurableReceiver:
         self._hold_tracker = hold_tracker or DeadLetterHoldTracker(dead_letter_setter)
         self._outbox = outbox
         self._on_stopped = on_stopped
+        self._on_started = on_started
         self._is_closing = is_closing
         self._refresh_trust_fn = refresh_trust_fn
         self._pause_on_revocations_seconds = max(0.1, float(pause_on_revocations_seconds))
@@ -373,7 +370,6 @@ class Protocol1DurableReceiver:
             is_closed=self._is_connection_closed,
             logger=logger,
             on_stopped=on_stopped,
-            bind_only=True,
             on_handler_error=self._on_handler_error,
             is_draining=is_draining,
         )
@@ -467,20 +463,30 @@ class Protocol1DurableReceiver:
 
         self._stop.clear()
         await self._runner.start()
+        if self._on_started is not None:
+            self._on_started(self.spec.name)
 
-    async def stop(self, *, drain_holds: bool = True) -> None:
-        """Stop pulling; optionally wait for in-flight DLQ holds to settle."""
+    def mark_stopping(self) -> None:
+        """Mark the receiver and its pull runner as deliberately stopping before awaiting teardown."""
 
         self._stop.set()
+        self._runner.mark_stopping()
+
+    async def stop(self, *, drain_holds: bool = True, join_timeout_seconds: float = 3.0) -> None:
+        """Stop pulling, join any in-flight handler, and optionally wait for DLQ holds to settle."""
+
+        self.mark_stopping()
         if self._refresh_task is not None and not self._refresh_task.done():
             self._refresh_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._refresh_task
         self._refresh_task = None
-        await self._runner.unsubscribe()
-        if drain_holds:
-            await self._hold_tracker.drain()
-        self._verified_in_flight.clear()
+        try:
+            await self._runner.unsubscribe(join_timeout_seconds=join_timeout_seconds)
+            if drain_holds:
+                await self._hold_tracker.drain()
+        finally:
+            self._verified_in_flight.clear()
 
     async def run_until_empty(
         self,

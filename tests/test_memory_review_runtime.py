@@ -540,6 +540,8 @@ async def test_memory_review_dispatch_is_fire_and_forget(monkeypatch) -> None:
 
     # Whom the review works for is tested in tests/test_memory_review_signing.py.
     monkeypatch.setattr(strands_agent, "sign_memory_review", lambda agent, meta, **_: meta)
+    send_outbound = AsyncMock(return_value=None)
+    monkeypatch.setattr("custom_agents.protocol1_work.send_agent_outbound", send_outbound)
     team_comms = SimpleNamespace(send_message=AsyncMock())
     agent = SimpleNamespace(
         id="agent_team",
@@ -564,8 +566,8 @@ async def test_memory_review_dispatch_is_fire_and_forget(monkeypatch) -> None:
         "team_test_MemReviewAgent",
     )
 
-    team_comms.send_message.assert_awaited_once()
-    call = team_comms.send_message.await_args
+    send_outbound.assert_awaited_once()
+    call = send_outbound.await_args
     envelope = call.kwargs["message"]
     assert call.kwargs["routing_key"] == "team_test_MemReviewAgent"
     assert call.kwargs["ttl_seconds"] == 600.0

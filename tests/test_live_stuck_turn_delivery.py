@@ -38,7 +38,7 @@ from custom_messages.enums import (
     RequesterType,
 )
 from custom_tools.comms_tools import TeamComms
-from test_live_nats_replacement_semantics import _adapter, _team
+from tests.live_nats_support import live_nats_adapter as _adapter, live_team_id as _team
 from test_turn_action_outbox import _make_agent
 
 
@@ -154,7 +154,7 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
             start_live_agent_protocol1_work,
         )
 
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
         assert adapter._js is not None
         p1_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])

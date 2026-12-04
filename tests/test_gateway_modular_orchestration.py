@@ -252,7 +252,6 @@ async def test_manager_command_authorization_denies_before_publication(
     gateway = UserGateway(
         config,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         private_authorizer=authorizer,
     )
     called: list[tuple[str, dict[str, Any]]] = []

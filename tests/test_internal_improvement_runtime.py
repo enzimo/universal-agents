@@ -12,9 +12,11 @@ from custom_agents.internal_improvement_runtime import (
     INTERNAL_IMPROVEMENT_DELIVERY_MODE,
     build_internal_improvement_schedule,
     enqueue_internal_improvement_job,
+    ensure_internal_improvement_schedule_for_manager,
     internal_improvement_schedule_id,
     prepare_internal_improvement_schedule_for_manager,
 )
+from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
 from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
@@ -24,7 +26,6 @@ from custom_agents.schedule_management import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
-from custom_agents.scheduled_runtime import handle_scheduled_message
 from custom_messages.enums import RequesterType
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
@@ -76,8 +77,11 @@ class _Manager:
     is_team_lead = True
     default_request_timezone = "America/Chicago"
 
-    def __init__(self, db_path=None) -> None:
+    def __init__(self, db_path=None, interval_seconds: float = 21600) -> None:
         self.task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime())
+        self.schedule_maintenance = {
+            "internal_improvement_review_interval_seconds": interval_seconds,
+        }
         self.bootstrap_config = {
             "instance_name": "nova",
             "canonical_user_id": "user_123",
@@ -127,20 +131,14 @@ def test_schedule_builder_uses_stable_team_singleton_and_configured_interval() -
 
 
 @pytest.mark.asyncio
-async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_operator_state(
+async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_operator_state(
     tmp_path,
 ) -> None:
-    manager = _Manager(tmp_path / "schedules.db")
-    first = build_internal_improvement_schedule(
-        _Worker("worker_first", interval_seconds=60)
-    )
-    second = build_internal_improvement_schedule(
-        _Worker("worker_second", interval_seconds=5)
-    )
-    assert first is not None and second is not None
+    manager = _Manager(tmp_path / "schedules.db", interval_seconds=60)
+    expected_id = internal_improvement_schedule_id(manager.team_id)
 
-    await handle_scheduled_message(manager, first)
-    original = manager._schedule_store.get_scheduled_message(first.schedule_id)
+    assert ensure_internal_improvement_schedule_for_manager(manager) is True
+    original = manager._schedule_store.get_scheduled_message(expected_id)
     assert original is not None
     original_next_fire_at = original.next_fire_at
     disabled = original.model_copy(deep=True)
@@ -155,12 +153,12 @@ async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_op
         candidate=disabled,
     )
     assert manager._schedule_store.set_enabled(
-        first.schedule_id,
+        expected_id,
         False,
         system_mutation_permit=disable_permit,
     )
     paused_until = "2026-07-20T12:00:00+00:00"
-    disabled = manager._schedule_store.get_scheduled_message(first.schedule_id)
+    disabled = manager._schedule_store.get_scheduled_message(expected_id)
     assert disabled is not None
     paused = disabled.model_copy(deep=True)
     paused.paused_until = paused_until
@@ -174,15 +172,17 @@ async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_op
         candidate=paused,
     )
     assert manager._schedule_store.set_paused_until(
-        first.schedule_id,
+        expected_id,
         paused_until,
         system_mutation_permit=pause_permit,
     )
 
-    await handle_scheduled_message(manager, second)
+    # Second startup with a different interval preserves the operator-paused/disabled row.
+    manager.schedule_maintenance["internal_improvement_review_interval_seconds"] = 5
+    assert ensure_internal_improvement_schedule_for_manager(manager) is False
 
     rows = manager._schedule_store.get_all()
-    restored = manager._schedule_store.get_scheduled_message(first.schedule_id)
+    restored = manager._schedule_store.get_scheduled_message(expected_id)
     assert len(rows) == 1
     assert restored is not None
     assert restored.interval_ms == 60_000
@@ -199,6 +199,39 @@ async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_op
         == INTERNAL_IMPROVEMENT_DELIVERY_MODE
     )
     assert manager._scheduler_wake.was_set is True
+
+
+def test_run_manager_bootstrap_installs_internal_improvement_schedule_even_without_bootstrap_config(
+    tmp_path,
+) -> None:
+    """C01: run_manager_bootstrap ensures the schedule before bootstrap_config/owner early returns."""
+
+    manager = _Manager(tmp_path / "schedules.db", interval_seconds=120)
+    manager.bootstrap_config = {}
+    manager._schedule_store = None
+    store = ScheduleStore(db_path=str(tmp_path / "schedules.db"))
+    manager._ensure_schedule_store = lambda: store
+
+    run_manager_bootstrap(manager)
+
+    saved = store.get_scheduled_message(internal_improvement_schedule_id(manager.team_id))
+    assert saved is not None
+    assert saved.interval_ms == 120_000
+    assert manager._scheduler_wake.was_set is True
+
+
+def test_run_manager_bootstrap_skips_internal_improvement_schedule_cleanly_without_store(
+    caplog,
+) -> None:
+    """C01: minimal manager stubs without a schedule store return cleanly without raising."""
+
+    manager = _Manager(db_path=None, interval_seconds=120)
+    manager.bootstrap_config = {}
+
+    with caplog.at_level(logging.WARNING):
+        run_manager_bootstrap(manager)
+
+    assert "event=internal_improvement_schedule_store_missing" in caplog.text
 
 
 def test_manager_rejects_non_singleton_internal_schedule() -> None:
@@ -472,3 +505,44 @@ async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_a
     assert "removed 1 context debug dumps" in problem
     assert "removed 1 expired never-applied skill plans and 1 quarantine folders" in problem
     assert "removed 1 finished team-import review folders" in problem
+
+
+def test_ensure_internal_improvement_schedule_retries_after_transient_db_failure(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """F3 (CON-2): DB failure (add_if_absent returning None) logs a warning and retries on scheduler ticks."""
+    from custom_agents.internal_improvement_runtime import (
+        ensure_internal_improvement_schedule_for_manager,
+        retry_internal_improvement_schedule_ensure_if_pending,
+    )
+
+    manager = _Manager(tmp_path / "schedules.db")
+    real_add = manager._schedule_store.add_if_absent
+    calls = {"n": 0}
+
+    def _flaky_add(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # Transient DB failure
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(manager._schedule_store, "add_if_absent", _flaky_add)
+
+    with caplog.at_level(logging.WARNING):
+        assert ensure_internal_improvement_schedule_for_manager(manager, retry_interval_seconds=10.0) is False
+    assert "event=internal_improvement_schedule_ensure_failed" in caplog.text
+    assert getattr(manager, "_internal_improvement_schedule_ensured", False) is False
+
+    # Throttled before retry deadline: does not hit the DB again yet.
+    next_retry = float(getattr(manager, "_internal_improvement_schedule_next_retry_at"))
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry - 1.0) is False
+    assert calls["n"] == 1
+
+    # Once retry window elapses, retries and succeeds, marking ensured=True.
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry + 1.0) is True
+    assert calls["n"] == 2
+    assert getattr(manager, "_internal_improvement_schedule_ensured", False) is True
+
+    # Subsequent scheduler passes are a zero-DB no-op.
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry + 100.0) is False
+    assert calls["n"] == 2

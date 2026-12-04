@@ -122,6 +122,8 @@ async def _run(args: dict[str, str]) -> None:
             same_role_takeover=True,
         )
         set_agent_ref(agent)
+        from nats.js.api import StorageType
+
         from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
         from tests.broker_access_support import broker_people_store, broker_trust_store
         from tests.live_protocol1_work_support import (
@@ -138,7 +140,10 @@ async def _run(args: dict[str, str]) -> None:
             js = agent._ensure_nats_transport_adapter()._js
             assert js is not None
             await ensure_live_protocol1_streams(
-                js, args["team_id"], agent_ids=[agent_id, args["reply_route"]]
+                js,
+                args["team_id"],
+                agent_ids=[agent_id, args["reply_route"]],
+                storage=StorageType.FILE,
             )
             await start_live_agent_protocol1_work(
                 agent,

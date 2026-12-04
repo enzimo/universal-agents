@@ -32,7 +32,7 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.comms_tools import TeamComms
 from custom_tools.runtime_context import bound_task_id
 from runtime_hosting.agent_execution import MAIN_LANE, current_lane
-from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
+from tests.live_nats_support import live_nats_adapter as _adapter, live_team_id as _team
 from test_turn_action_outbox import _make_agent
 
 
@@ -121,7 +121,6 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
     monkeypatch.setattr(task_message_runtime, "_apply_task_processing_result", apply_result)
     object.__setattr__(agent, "_drain_due_turn_action_outbox", AsyncMock(return_value=False))
     agent._nats_transport_adapter = adapter
-    reply = f"{team}_requester_response"
     p1_handle = None
     p1_streams: list[str] = []
     try:
@@ -133,8 +132,7 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
             start_live_agent_protocol1_work,
         )
 
-        await adapter.connect(reconcile_topology=True)
-        await _subscribe_queue(adapter, name="responses", routing_key=reply, durable_name=adapter.mapper.durable_name("responses"))
+        await adapter.connect()
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
         assert adapter._js is not None
         p1_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])

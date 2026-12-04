@@ -299,7 +299,6 @@ async def _run_scheduler_pass_with_claiming(
     monkeypatch.setattr(scheduled_runtime, "report_stuck_schedules", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "report_failing_scheduled_runs", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "report_stuck_tasks", AsyncMock())
-    monkeypatch.setattr(scheduled_runtime, "report_dead_letters", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "keep_storage_usage_measured", lambda _a: None)
     monkeypatch.setattr(scheduled_runtime, "release_orphaned_slot_when_idle", AsyncMock())
     monkeypatch.setattr("custom_agents.delegation_wake.send_progress_notes", AsyncMock())

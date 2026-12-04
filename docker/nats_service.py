@@ -317,8 +317,8 @@ def _port_taken_message(address: str, store_dir: Path) -> str:
     return (
         f"The local NATS server cannot start: {address} is already in use. Run `ps -ef | grep nats-server` "
         f"to list the running nats-server processes. One started with `-sd {store_dir}` belongs to this team. "
-        "If this team is running, stop the team first, and do not stop that nats-server by hand; a command that "
-        "starts its own NATS server, such as the consumer reconciler with --start-local-nats, runs only while the "
+        "If this team is running, stop the team first, and do not stop that nats-server by hand; a maintenance "
+        "command that starts its own local NATS server runs only while the "
         "team is stopped. If nothing of this team is running, that nats-server was left over from a start that "
         "ended abruptly: stop it, then start again. If no nats-server shows that directory, another team or "
         "program holds the address, so do not stop it from here: free the port deliberately, or set "

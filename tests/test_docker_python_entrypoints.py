@@ -22,7 +22,7 @@ CONTAINER_ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"
 # resolve_python_entrypoint, never by naming a .py file directly.
 LAUNCHER_MODULES = ("docker/launch_headless.py", "docker/run_bundle.py")
 RESOLVER_NAME = resolve_python_entrypoint.__name__
-CONSUMER_CHECK_PROGRAM = "scripts/reconcile_nats_consumers.py"
+REMOVED_ENTRYPOINT = "assistant_cli.py"
 
 
 def test_resolve_python_entrypoint_uses_legacy_pyc_when_source_is_stripped(tmp_path: Path) -> None:
@@ -138,7 +138,7 @@ def test_every_program_the_image_starts_runs_from_a_source_stripped_tree(tmp_pat
     assert not list(app_root.rglob("*.py"))
 
     programs = _programs_started_by_path()
-    assert CONSUMER_CHECK_PROGRAM in programs
+    assert REMOVED_ENTRYPOINT in programs
     for relative in sorted(programs):
         source = app_root / relative
         assert source.with_suffix(".pyc").is_file(), (
@@ -150,13 +150,13 @@ def test_every_program_the_image_starts_runs_from_a_source_stripped_tree(tmp_pat
 
 def test_the_image_build_stops_when_a_required_entrypoint_is_missing(tmp_path: Path) -> None:
     app_root = tmp_path / "app"
-    present = [relative for relative in _required_entrypoints() if relative != CONSUMER_CHECK_PROGRAM]
+    present = [relative for relative in _required_entrypoints() if relative != REMOVED_ENTRYPOINT]
     _copy_sources(app_root, present)
 
     result = _strip(app_root, tmp_path / "bin")
 
     assert result.returncode == 2
     assert "Missing compiled Python entrypoint" in result.stderr
-    assert str(app_root / "scripts" / "reconcile_nats_consumers.pyc") in result.stderr
+    assert str(app_root / "assistant_cli.pyc") in result.stderr
     # The build stops before deleting anything, so the sources stay for diagnosis.
     assert (app_root / present[0]).is_file()

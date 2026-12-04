@@ -10,21 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
+import sys
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
-from live_nats_client import LiveNatsClient, resolve_live_transport_settings
 
 from custom_agents import task_message_runtime
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from id_generation import new_id
 from runtime_settings.projection import _project_transport
+from tests.live_nats_client import LiveNatsClient, resolve_live_transport_settings
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -80,7 +81,6 @@ async def test_live_exit_during_resumed_drain_joins_before_transport_close(tmp_p
     monkeypatch.setattr(task_message_runtime, "_check_and_process_next_task", turn_until_stopped)
     team_id = new_id("live_pending")
     agent = _worker(tmp_path, team_id)
-    # The client creates the team's streams, as the launcher does before agents start.
     async with LiveNatsClient(team_id, transport=resolve_live_transport_settings()):
         run = asyncio.create_task(agent.connect())
         try:
@@ -137,10 +137,28 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
         dispatched.append(getattr(content, "task_id", None) or content.payload.task_id)
 
     object.__setattr__(agent, "_dispatch_message", record_dispatch)
+    from custom_agents.protocol1_work import build_task_result_body
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from tests.broker_access_support import TEST_INSTALLATION
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        live_agent_identity,
+        start_live_agent_protocol1_work,
+    )
+
+    p1_handle = None
+    p1_streams: list[str] = []
     async with LiveNatsClient(team_id, transport=resolve_live_transport_settings()) as client:
+        js = client.adapter._js
+        assert js is not None
+        p1_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=(agent.id,))
         run = asyncio.create_task(agent.connect())
         try:
             await _wait_until(lambda: getattr(agent, "_worker_ready", False), what="the agent to finish NATS setup")
+            p1_handle = await start_live_agent_protocol1_work(
+                agent, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True, enable_custody=True
+            )
             await _wait_until(
                 lambda: agent._pending_work_task is None or agent._pending_work_task.done(),
                 what="the startup drain to finish",
@@ -150,30 +168,232 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
             await asyncio.wait_for(holding.wait(), timeout=10)
             assert agent.is_executing, "the drain holds the slot for its empty check"
 
+            from storage.delegated_task_repository import DelegatedTaskRepository
+
             result_task_id = new_id("task_id")
-            result = ScheduledMessage(
-                schedule_id=f"sched_{result_task_id}",
-                payload=Task(
-                    task_type=MessageMetaType.REQUEST,
-                    task_id=result_task_id,
-                    parent_task_id="task_parent",
-                    problem_statement="done",
-                ),
+            now_utc = datetime.now(timezone.utc)
+            delegated_repo = DelegatedTaskRepository(agent.task_manager.storage_settings)
+            delegated_repo.record_published(
+                team_id=team_id,
+                task_id=result_task_id,
+                parent_task_id="task_parent",
+                root_task_id="task_parent",
+                requester_agent_id=agent.id,
+                named_agent_type="WebResearchAgent",
+                target_agent_name=None,
+                publish_sequence=1,
             )
-            await client.publish(
-                agent.id,
-                MessageEnvelope(
-                    msg_content=result,
-                    msg_header=MessageHeader(from_agent_id="agent_other", to_routing_path=agent.id),
-                    msg_meta=MessageMeta(),
-                ),
+            delegated_repo.record_claim(
+                team_id=team_id,
+                task_id=result_task_id,
+                worker_agent_id="agent_other",
+                worker_agent_name="OtherWorker",
+                claimed_at=now_utc,
             )
+            result_task = Task(
+                task_type=MessageMetaType.RESPONSE,
+                task_id=result_task_id,
+                parent_task_id="task_parent",
+                problem_statement="done",
+                answer="done",
+            )
+            sender_identity = live_agent_identity(
+                team_id, "agent_other", is_lead=False, agent_type="WebResearchAgent"
+            )
+            signed = sign_durable_frame(
+                identity=sender_identity,
+                kind="task.result",
+                body=build_task_result_body(
+                    task=result_task,
+                    delivery_ref=None,
+                    require_delivery_ref=False,
+                ),
+                audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": agent.id},
+                team=team_id,
+                agent="agent_other",
+                authority=None,
+                issued_at=now_utc,
+            )
+            await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
             await _wait_until(lambda: len(agent.deferred_inbox) == 1, what="the result to be saved")
             release.set()
             await _wait_until(lambda: dispatched == [result_task_id], what="the saved result to be handled")
             assert len(agent.deferred_inbox) == 0
         finally:
             release.set()
+            if p1_handle is not None:
+                with contextlib.suppress(Exception):
+                    await p1_handle.close()
             agent.set_exit_flag()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(run, timeout=15)
+            if p1_streams:
+                with contextlib.suppress(Exception):
+                    await delete_live_protocol1_streams(js, p1_streams)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the flushed file's name from /proc")
+async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypatch) -> None:
+    """Decision 78 (TST-3): an agent's task records skip per-commit flushes and are on disk before its protocol 1 reply leaves."""
+
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+    from nats.js.client import JetStreamContext
+
+    from custom_agents import commit_flushes
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport import send_barrier
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from storage import sqlite_connection
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        publish_live_protocol1_task_request,
+        start_live_agent_protocol1_work,
+    )
+
+    class _FakeAgentResult:
+        def __init__(self, structured_output: StructuredAgentTurnDecision):
+            self.structured_output = structured_output
+
+        def __str__(self) -> str:
+            return self.structured_output.model_dump_json()
+
+    class _FakeStrandsAgent:
+        def __init__(self, *responses: StructuredAgentTurnDecision):
+            self._responses = list(responses)
+            self.messages: list[object] = []
+
+        async def invoke_async(self, prompt: str, **_: object) -> _FakeAgentResult:
+            del prompt
+            if not self._responses:
+                raise AssertionError("_FakeStrandsAgent received more invocations than expected.")
+            return _FakeAgentResult(self._responses.pop(0))
+
+    database = os.path.realpath(str(tmp_path / "nats-agent.db"))
+    events: list[tuple[str, str]] = []
+    monkeypatch.setattr(sqlite_connection, "_FLUSHES_DEFERRED", True)
+    monkeypatch.setattr(sqlite_connection, "_UNFLUSHED", {})
+    monkeypatch.setattr(sqlite_connection, "_FOLDER_FLUSHED", set())
+    note = sqlite_connection._note_unflushed_commit
+    monkeypatch.setattr(
+        sqlite_connection, "_note_unflushed_commit", lambda path: (events.append(("note", path)), note(path))
+    )
+    flush_descriptor = sqlite_connection._flush_descriptor
+
+    def recording_flush(fd: int) -> None:
+        flush_descriptor(fd)
+        events.append(("flush", os.readlink(f"/proc/self/fd/{fd}")))
+
+    monkeypatch.setattr(sqlite_connection, "_flush_descriptor", recording_flush)
+
+    async def barrier() -> None:
+        events.append(("barrier", ""))
+        await commit_flushes._flush_before_send()
+
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", barrier)
+    publish = JetStreamContext.publish
+
+    async def recording_publish(self, subject, *args, **kwargs):
+        events.append(("publish", subject))
+        return await publish(self, subject, *args, **kwargs)
+
+    monkeypatch.setattr(JetStreamContext, "publish", recording_publish)
+
+    team_id = new_id("nf")
+    fake_model = _FakeStrandsAgent(
+        StructuredAgentTurnDecision(
+            actions=[
+                TaskResponseAction(
+                    task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="flushed reply"),
+                )
+            ]
+        )
+    )
+    agent_task = None
+    transport = resolve_live_transport_settings()
+    async with LiveNatsClient(team_id, transport=transport) as client:
+        with (
+            patch("custom_agents.strands_agent.Agent", return_value=fake_model),
+            patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        ):
+            agent = UniversalAgent(
+                **_project_transport(transport_cfg=transport.model_dump()),
+                role="NATS integration agent",
+                tools=[],
+                team_id=team_id,
+                named_agent_type="TeamArchitect",
+                is_team_lead=True,
+                skills_enabled=False,
+                task_manager=TaskManager(db_path=database),
+            )
+            created_streams: list[str] = []
+            lead_p1 = None
+            edge_sub = None
+            try:
+                agent_task = asyncio.create_task(agent.connect())
+                deadline = asyncio.get_running_loop().time() + 10
+                while not getattr(agent, "_worker_ready", False):
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise AssertionError("Agent did not finish NATS setup.")
+                    await asyncio.sleep(0.05)
+                js = agent._ensure_nats_transport_adapter()._js
+                created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=(agent.id,))
+                lead_p1 = await start_live_agent_protocol1_work(
+                    agent, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+                )
+                tr = contract_transport()
+                cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await js.pull_subscribe(
+                    cons.config["filter_subject"],
+                    durable=cons.config["durable_name"],
+                    stream=edge_stream_name(tr, team_id),
+                    config=ConsumerConfig(
+                        durable_name=cons.config["durable_name"],
+                        filter_subject=cons.config["filter_subject"],
+                        ack_policy=AckPolicy.EXPLICIT,
+                        deliver_policy=DeliverPolicy.ALL,
+                    ),
+                )
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=agent.id,
+                    task_id=new_id("task"),
+                    instructions="Reply.",
+                    delivery_ref="dr_" + "F" * 43,
+                )
+                [msg] = await edge_sub.fetch(batch=1, timeout=20)
+                frame = json.loads(msg.data.decode("utf-8"))
+                await msg.ack()
+                assert frame["body"]["outcome"]["answer"]["text"] == "flushed reply"
+            finally:
+                if edge_sub is not None:
+                    with contextlib.suppress(Exception):
+                        await edge_sub.unsubscribe()
+                if lead_p1 is not None:
+                    with contextlib.suppress(Exception):
+                        await lead_p1.stop()
+                if created_streams:
+                    with contextlib.suppress(Exception):
+                        await delete_live_protocol1_streams(client.adapter._js, created_streams)
+                if agent_task is not None:
+                    agent.set_exit_flag()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(agent_task, timeout=10)
+
+    kinds = [(kind, value) for kind, value in events]
+    received = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and ".work.agent." in value)
+    replied = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and ".work.edge." in value)
+    handling = kinds[received:replied]
+    assert sum(1 for kind, value in handling if kind == "note" and value == database) >= 10
+    last_note = max(i for i, (kind, value) in enumerate(kinds[:replied]) if kind == "note" and value == database)
+    assert ("barrier", "") in kinds[last_note:replied]
+    assert ("flush", f"{database}-wal") in kinds[last_note:replied]
+    assert sum(1 for kind, _value in handling if kind == "flush") <= 8

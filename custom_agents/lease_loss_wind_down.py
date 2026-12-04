@@ -87,7 +87,6 @@ from custom_messages.contracts.worker_handback_v1 import (
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE
 from custom_agents.structured_llm_messages import TaskResponseAction
 
 WIND_DOWN_POLL_SECONDS = 5.0
@@ -287,24 +286,6 @@ async def hand_back_new_request(
     )
 
 
-async def divert_request_during_wind_down(agent: Any, delivery: Any) -> bool:
-    """Settle a delivery that a winding-down worker must not accept itself.
-
-    Returns True when the delivery was acknowledged (handed back to the lead)
-    or refused for redelivery (the handback failed), so the caller stops.
-    """
-    if not is_winding_down(agent):
-        return False
-    handed_back = await hand_back_new_request(agent, delivery.envelope)
-    if handed_back is None:
-        return False
-    if handed_back:
-        await delivery.ack()
-    else:
-        await delivery.nak()
-    return True
-
-
 async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
     try:
         await _leave_shared_queue(agent)
@@ -415,8 +396,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
 
 
 async def _leave_shared_queue(agent: Any) -> None:
-    adapter = agent._ensure_nats_transport_adapter()
-    stopped = await adapter.unsubscribe_consumer_role(NAMED_WORKER_CONSUMER_ROLE)
+    stopped = 0
     work_bridge = getattr(agent, "_protocol1_work_bridge", None)
     stop_pool = getattr(work_bridge, "stop_pool_receiver", None)
     if callable(stop_pool):

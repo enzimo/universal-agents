@@ -20,7 +20,6 @@ from custom_agents.schedule_management import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import (
-    GATEWAY_MANAGER_CONTROL_TYPES,
     CommsMessage,
     MessageEnvelope,
 )
@@ -117,17 +116,6 @@ async def send_message(message_json: str) -> str:
                 agent.id,
             )
             return "Error: Task requests must use delegate_task, not send_message."
-        if isinstance(comms_obj.msg_content, GATEWAY_MANAGER_CONTROL_TYPES):
-            logger.warning(
-                "Agent-authored gateway manager control message rejected. "
-                "event=reserved_gateway_manager_message_rejected agent_id=%s content_type=%s",
-                agent.id,
-                type(comms_obj.msg_content).__name__,
-            )
-            return (
-                "Error: Manager control messages are reserved for the authenticated "
-                "gateway and cannot be sent by an agent."
-            )
         if isinstance(
             comms_obj.msg_content, ScheduledMessage
         ) and is_system_managed_schedule(comms_obj.msg_content):

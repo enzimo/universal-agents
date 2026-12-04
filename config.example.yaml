@@ -103,7 +103,7 @@ transport:
   max_deliver: 5                                # Maximum redelivery attempts before termination.
   duplicate_window_seconds: 600.0               # JetStream duplicate message-id window.
   work_max_age_seconds: 604800.0                # Durable work/reply retention age.
-  process_consumer_inactive_threshold_seconds: 300.0  # Delete unbound process-scoped JetStream consumers after this delay.
+  process_consumer_inactive_threshold_seconds: 300.0  # Legacy 0.9 process-scoped consumer expiry (unused on authority-owned protocol 1 consumers).
   nats_user: null                               # NATS username. For the managed local server, leave NATS_USER/NATS_PASSWORD unset to use generated credentials stored under the NATS service root; prefer NATS_USER or NATS_USER_FILE when setting your own.
   credentials_file: null                        # Optional NATS user credentials file.
   nats:                                         # NATS operator-mode account and user credential settings.
@@ -635,7 +635,7 @@ agent:
       waiting_on_person_after_seconds: 86400    # Waiting this long on an access decision or the person's answer (a reminder; such waits may last two days).
       no_progress_after_seconds: 7200           # In progress with no new history entry this long, or not running with nothing left that could continue it.
       handback_unclaimed_after_seconds: 1800    # Handed back by a worker that lost its lease, sent out again, and not picked up.
-    internal_improvement_review_interval_seconds: 21600  # Manager-owned InternalImprovement review cadence (6 hours); each worker startup ensures one shared team schedule. Set <= 0 to disable installation and the stale-schedule check.
+    internal_improvement_review_interval_seconds: 21600  # Manager-owned InternalImprovement review cadence (6 hours); TeamArchitect bootstrap ensures one shared team schedule in-process. Set <= 0 to disable installation and the stale-schedule check.
 
   # Conversation compaction policy for durable conversation history.
   conversation_compactor:

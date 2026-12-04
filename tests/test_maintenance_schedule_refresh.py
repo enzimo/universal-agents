@@ -57,6 +57,7 @@ from custom_agents.internal_improvement_runtime import (
     build_internal_improvement_schedule,
     enqueue_internal_improvement_job,
     internal_improvement_schedule_id,
+    ensure_internal_improvement_schedule_for_manager,
     internal_improvement_schedule_name,
     prepare_internal_improvement_schedule_for_manager,
 )
@@ -65,7 +66,6 @@ from custom_agents.schedule_management import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
-from custom_agents.scheduled_runtime import handle_scheduled_message
 from custom_agents.task_context_runtime import sign_system_escalation
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -224,11 +224,9 @@ async def _gateway_start(gateway: GatewayMaintenanceScheduleApplication, route: 
 
 
 async def _install_maintenance(manager: _Manager) -> None:
-    """How an InternalImprovementAgent's startup creates the schedule (ensure)."""
+    """How manager bootstrap creates the schedule (ensure-only)."""
 
-    schedule = build_internal_improvement_schedule(_Worker("worker_install"))
-    assert schedule is not None
-    await handle_scheduled_message(manager, schedule)
+    ensure_internal_improvement_schedule_for_manager(manager)
 
 
 def _verified(world, gateway_context: Any) -> Any:

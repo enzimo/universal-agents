@@ -454,7 +454,6 @@ async def _publish_task_response(
         agent_id=self.id,
         repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
-    publish_team_id = self._extract_team_id_from_routing_value(routing_key)
     out_envelope = MessageEnvelope(
         msg_content=response_task,
         msg_meta=response_meta,
@@ -466,11 +465,6 @@ async def _publish_task_response(
         self,
         message=out_envelope,
         routing_key=routing_key,
-        team_id=(
-            publish_team_id
-            if publish_team_id and publish_team_id != self.team_id
-            else None
-        ),
     )
     return response_task
 

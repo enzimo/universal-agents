@@ -1310,28 +1310,13 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
 
 
 def test_legacy_delegate_credential_refusal_path_removed_in_step7a() -> None:
-    """Step 7a (A5): is_legacy_delegate_credential_refusal is deleted and all credential/signup wrappers are refused on legacy NATS."""
+    """Step 7a (A5): is_legacy_delegate_credential_refusal is deleted and legacy NATS delivery is removed."""
 
     import custom_messages.contracts.credentials_v1 as creds_mod
-    from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.enums import RequesterType
+    from custom_agents.strands_agent import UniversalAgent
 
     assert not hasattr(creds_mod, "is_legacy_delegate_credential_refusal")
-    content = SecureCredentialCollectionResult(
-        credential_request_id="cred_ref_1",
-        status="credential_unavailable",
-        credential_key="svc.key",
-        service_name="Svc",
-        parent_task_id="sub_1",
-        message=creds_mod.DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        error=creds_mod.DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        continue_task=True,
-    )
-    meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
-    header = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1")
-    assert _is_legacy_moved_gateway_delivery(content, meta, header, is_team_lead=False) is True
-    assert _is_legacy_moved_gateway_delivery(content, meta, header, is_team_lead=True) is True
+    assert not hasattr(UniversalAgent, "on_nats_delivery")
 
 
 @pytest.mark.asyncio

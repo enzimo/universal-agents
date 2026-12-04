@@ -44,7 +44,6 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.protocol1.contract_files import transport
-from custom_transport.subjects import NatsSubjectMapper
 from tests.own_nats_server import own_nats_server
 from tests.queue_limits_support import queue_limits
 from tests.test_live_message_contract import nats_server
@@ -402,7 +401,7 @@ def test_the_stream_list_is_read_page_by_page_with_the_teams_subject_filter() ->
         asked.append((subject, json.loads(payload)))
         return SimpleNamespace(data=json.dumps(pages[len(asked) - 1]).encode())
 
-    adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id=TEAM))
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id=TEAM)
     adapter._nc, adapter._js = SimpleNamespace(request=request), object()
 
     listed = asyncio.run(adapter.jetstream_streams(subject=f"ua.v1.{TEAM}.>"))
@@ -434,7 +433,7 @@ def test_streams_a_cluster_names_as_missing_are_returned_by_name_and_the_next_pa
         offsets.append(json.loads(payload)["offset"])
         return SimpleNamespace(data=json.dumps(pages[len(offsets) - 1]).encode())
 
-    adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id=TEAM))
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id=TEAM)
     adapter._nc, adapter._js = SimpleNamespace(request=request), object()
 
     listed = asyncio.run(adapter.jetstream_streams(subject=f"ua.v1.{TEAM}.>"))
@@ -453,11 +452,11 @@ def test_a_stream_list_error_raises_and_no_jetstream_lists_nothing() -> None:
         return SimpleNamespace(data=json.dumps({"error": {"code": 503, "err_code": 10039,
                                                           "description": "jetstream not enabled"}}).encode())
 
-    adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id=TEAM))
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id=TEAM)
     adapter._nc, adapter._js = SimpleNamespace(request=refused), object()
     with pytest.raises(ServiceUnavailableError):
         asyncio.run(adapter.jetstream_streams(subject=f"ua.v1.{TEAM}.>"))
-    absent = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id=TEAM))
+    absent = NatsTransportAdapter(config=NatsTransportConfig(), team_id=TEAM)
     assert asyncio.run(absent.jetstream_streams(subject=f"ua.v1.{TEAM}.>")) is None
 
 
@@ -507,8 +506,8 @@ def test_the_gateway_lists_its_teams_streams_on_a_real_server_and_finds_the_full
         finally:
             await nc.close()
         adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=[url], storage="file"),
-                                       mapper=NatsSubjectMapper(team_id=TEAM))
-        await adapter.connect(reconcile_topology=True)  # the gateway's 0.9 streams too: none is listed
+                                       team_id=TEAM)
+        await adapter.connect()
         try:
             config = _config(tmp_path)
             runtime = NatsGatewayManagerRuntime(

@@ -62,9 +62,7 @@ async def handoff(tmp_path, monkeypatch):
     ensure_delivery_ref_key(config.layout)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     transport = _CaptureGatewayManagerTransport()
-    gateway = UserGateway(
-        config, output_sink=None, state_store=store, manager_transport=transport
-    )
+    gateway = UserGateway(config, output_sink=None, state_store=store)
     from tests.protocol1_work_support import attach_gateway_protocol1_work
 
     attach_gateway_protocol1_work(gateway)

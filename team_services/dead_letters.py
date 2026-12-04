@@ -107,7 +107,7 @@ from team_services.service import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
 
-# Notice watch limits matching custom_agents/dead_letter_watch.py.
+# Notice watch batching and quiet-window limits for administrator dead-letter reports.
 WATCH_BATCH = 200
 REPORT_QUIET_MINUTES = 15
 LISTED_IN_NOTICE = 10
@@ -458,7 +458,7 @@ def format_dlq_admin_notice(
     dlq_stream: str,
     waiting_after: int = 0,
 ) -> FormattedAdminNotice:
-    """Build plain-language title and body for administrators matching ``custom_agents/dead_letter_watch.py``."""
+    """Build plain-language title and body for administrators reporting set-aside messages."""
 
     total = len(verified) + len(invalid)
     lines: list[str] = []
