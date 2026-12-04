@@ -3817,6 +3817,54 @@ credential and signup escalations routed to an agent travel as signed protocol 1
 `SecureCredentialCollectionRequest`, `SignupAutomationRequest`, and
 `SecureCredentialCollectionResult` wrapper paths were removed in Step 7a.
 
+**Presentation-only turn-decision schema trimming.** All five model-facing
+turn-decision models (`ModelAgentTurnDecision`, `ModelWorkerTurnDecision`,
+`CompatibleModelAgentTurnDecision`, `CompatibleWorkerTurnDecision`, and
+`FireworksModelAgentTurnDecision`) inherit `_ModelTurnSchemaBase`, whose
+`model_json_schema` defaults to `_TurnDecisionJsonSchema`
+(`custom_agents/structured_llm_messages.py`). Because Strands and the provider
+adapters call `model_json_schema()` with no arguments, overriding the default
+schema generator on the model-facing base keeps presentation trimming in one
+place while leaving internal message contracts (`custom_messages/contracts/`),
+`data/schemas/`, and Pydantic validation unchanged:
+
+- Automatic JSON Schema `title` annotations are stripped while preserving
+  property/definition names and literal data (`default`, `const`, `enum`,
+  `examples`).
+- OpenAPI `discriminator` blocks (whose `#/$defs/...` mapping pointers break
+  when Strands flattens `$defs`) and redundant `default` values beside each
+  `oneOf` variant's `action_type` `const` are omitted, and `action_type` is
+  added to every `oneOf` variant's `required` list so every variant remains
+  strictly and uniquely identified by `action_type.const`.
+- Runtime-owned or constant fields are hidden from JSON Schema only via
+  `_HIDDEN_CONTRACT_SCHEMA_FIELDS` (validated fail-fast at import time, with
+  orphaned `$defs` pruned) and `SkipJsonSchema` (`ModelTaskAnswer.message_class`,
+  `ModelScheduledMessagePayload.created_at`). `turn_action_outbox_runtime._supply_reply_linkage`
+  enforces the batch's source task (`_history_task_id_for_content`, regardless
+  of incoming message type) as `parent_task_id` on
+  `SecureCredentialCollectionAction` and `SignupAutomationAction` before durable
+  outbox serialization and before dispatch: missing or empty values are filled
+  quietly, and a non-empty supplied value that differs is overwritten with a
+  `*_parent_task_id_corrected` repair anomaly.
+- Embedded contract descriptions are shortened for the model schema via
+  `_CONTRACT_SCHEMA_DESCRIPTIONS` (validated fail-fast against real, visible
+  fields, and pinned in `tests/test_turn_decision_schema_trim.py` against the
+  underlying contract docstrings and `Field` descriptions so contract edits
+  cannot drift silently) without altering internal contracts.
+- Role-scoped schema differences: TeamLead hides `manager_escalation` on
+  `delegate_task` (`SkipJsonSchema` on `ModelDelegateTaskAction`,
+  `FireworksModelTurnAction`, and `CompatibleModelTurnAction`) because TeamLead
+  never escalates to itself, while `ModelWorkerDelegateTaskAction` and
+  `CompatibleWorkerTurnAction` keep `manager_escalation` visible for specialists
+  that pass explicit `attachment_ids` when escalating. Both roles keep
+  `after_action_report` visible on `task_response` because TeamArchitect also
+  answers delegated worker escalations. `CompatibleWorkerTurnDecision` validates
+  its action batch against `ModelWorkerTurnDecision` via
+  `_canonical_decision_model`, and its recovery prompt names
+  `ModelWorkerTurnDecision`.
+- `scripts/measure_turn_decision_schemas.py` reports the exact Strands-flattened
+  `inputSchema.json` and per-variant character counts for all five models.
+
 **Effortless tool setup (owner's decision 2026-09-28).** TeamLead sets up the
 tools a request needs itself, in one trusted call, instead of telling the
 person which command to run or asking whether to start:

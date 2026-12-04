@@ -4438,38 +4438,6 @@ class UniversalAgent(BaseModel):
                 if generated_content.query_type == MessageMetaType.RESPONSE:
                     generated_content.task_query_id = incoming_content.task_query_id
 
-        elif isinstance(generated_content, SecureCredentialCollectionRequest):
-            if (
-                isinstance(incoming_content, Task)
-                and not generated_content.parent_task_id
-            ):
-                await self._record_runtime_repair_anomaly(
-                    "secure_credential_request_parent_task_id_filled",
-                    "Secure credential collection request omitted parent_task_id; runtime filled it from the inbound task.",
-                    related_task_id=incoming_content.task_id,
-                    details={
-                        "credential_request_id": generated_content.credential_request_id,
-                        "expected_parent_task_id": incoming_content.task_id,
-                    },
-                )
-                generated_content.parent_task_id = incoming_content.task_id
-
-        elif isinstance(generated_content, SignupAutomationRequest):
-            if (
-                isinstance(incoming_content, Task)
-                and not generated_content.parent_task_id
-            ):
-                await self._record_runtime_repair_anomaly(
-                    "signup_automation_request_parent_task_id_filled",
-                    "Signup automation request omitted parent_task_id; runtime filled it from the inbound task.",
-                    related_task_id=incoming_content.task_id,
-                    details={
-                        "signup_request_id": generated_content.signup_request_id,
-                        "expected_parent_task_id": incoming_content.task_id,
-                    },
-                )
-                generated_content.parent_task_id = incoming_content.task_id
-
         return generated_content
 
     def set_exit_flag(self):
