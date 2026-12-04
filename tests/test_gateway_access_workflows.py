@@ -65,15 +65,6 @@ class Identity:
 
 
 @dataclass
-class Manager:
-    connected: bool = True
-    published: list[tuple[str, Any]] = field(default_factory=list)
-
-    async def publish_durable(self, envelope: Any, *, routing_key: str) -> None:
-        self.published.append((routing_key, envelope))
-
-
-@dataclass
 class FakeProtocol1Work:
     dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
 
@@ -90,7 +81,6 @@ MEMBER_REF = "p-Member0000000000000001"
 class Harness:
     page: GatewayAccessWorkflowPage
     agents: AccessRequests
-    manager: Manager
     protocol1: FakeProtocol1Work
     workflow_id: str
     change_request: Any
@@ -111,7 +101,6 @@ def change(change_id: str = "generated_agent_crawler") -> ChangeProposalV1:
 @pytest.fixture
 def harness(tmp_path: Path):
     storage = storage_settings(tmp_path)
-    manager = Manager()
     protocol1 = FakeProtocol1Work()
 
     async def emit(_event: Any) -> None:
@@ -121,7 +110,6 @@ def harness(tmp_path: Path):
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type="TeamArchitect",
             inbox_url="/webchat",
             instance_root=None,
@@ -130,7 +118,6 @@ def harness(tmp_path: Path):
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(Identity({"owner-1": "owner", "member-1": "member"})),
-        manager_client=manager,
         session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
         proactive_session=lambda: None,
         emit_delivery_event=emit,
@@ -170,7 +157,7 @@ def harness(tmp_path: Path):
     ).request
     page = GatewayAccessWorkflowPage(service=AccessWorkflowService(AccessWorkflowRepository(storage)), access_inbox=inbox,
                                      team_id=TEAM)
-    yield Harness(page, agents, manager, protocol1, record.workflow_id, change_request, worker_request)
+    yield Harness(page, agents, protocol1, record.workflow_id, change_request, worker_request)
     inbox.close()
     service.cedar.close()
 
@@ -234,7 +221,6 @@ def test_decisions_go_through_the_access_inbox_and_a_denial_closes_its_step(harn
 
     assert result["all_saved"] is True
     assert {item["review"]["status"] for item in result["results"]} == {"granted", "denied"}
-    assert harness.manager.published == []
     told = {dispatch.request_id for dispatch in harness.protocol1.dispatches}
     assert told == {harness.change_request.request_id, harness.worker_request.request_id}
     payload = read(harness)
@@ -377,7 +363,6 @@ def test_an_approval_refused_when_applied_is_saved_with_its_reason_and_keeps_the
     [saved] = result["results"]
     assert saved["saved"] is True
     assert saved["review"]["status"] == "refused" and saved["review"]["apply_error"] == reason
-    assert harness.manager.published == []
     told = [dispatch.request_id for dispatch in harness.protocol1.dispatches]
     assert told == [harness.worker_request.request_id]
     research = step(read(harness), "research")

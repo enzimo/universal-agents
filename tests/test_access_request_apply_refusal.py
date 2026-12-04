@@ -133,7 +133,6 @@ def _gateway_source(layout: InstanceLayout, storage: Any) -> tuple[GatewayAccess
     settings = GatewayAccessInboxSettings(
         team_id=TEAM,
         instance_name="test-inst",
-        response_route="resp",
         lead_agent_type="TeamArchitect",
         inbox_url="/webchat",
         instance_root=layout.root,

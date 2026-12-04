@@ -80,15 +80,6 @@ class Identity:
 
 
 @dataclass
-class Manager:
-    connected: bool = True
-    published: list[tuple[str, Any]] = field(default_factory=list)
-
-    async def publish_durable(self, envelope: Any, *, routing_key: str) -> None:
-        self.published.append((routing_key, envelope))
-
-
-@dataclass
 class FakeProtocol1Work:
     connected: bool = True
     dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
@@ -124,7 +115,6 @@ def session(owner: str, conversation_id: str, key: str) -> Any:
 class Harness:
     inbox: GatewayAccessInbox
     agents: AccessRequests
-    manager: Manager
     protocol1: FakeProtocol1Work
     emitted: list[Any]
     person_refs: dict[str, str]
@@ -135,7 +125,6 @@ def harness(tmp_path: Path):
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     identity = Identity({"owner-1": "owner", "member-1": "member"})
     sessions = {"conv-1": session("owner-1", "conv-1", "s-owner"), "conv-2": session("member-1", "conv-2", "s-member")}
-    manager = Manager()
     protocol1 = FakeProtocol1Work()
     person_refs = {"owner-1": OWNER_REF, "member-1": MEMBER_REF}
     emitted: list[Any] = []
@@ -147,7 +136,6 @@ def harness(tmp_path: Path):
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type=LEAD,
             inbox_url="https://ua.example/webchat",
             instance_root=None,
@@ -156,7 +144,6 @@ def harness(tmp_path: Path):
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(identity),
-        manager_client=manager,
         session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
         proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
         emit_delivery_event=emit,
@@ -172,7 +159,7 @@ def harness(tmp_path: Path):
         agent_role_of=agent_role_resolver(LEAD),
     )
     agents = AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD)
-    yield Harness(inbox, agents, manager, protocol1, emitted, person_refs)
+    yield Harness(inbox, agents, protocol1, emitted, person_refs)
     inbox.close()
     service.cedar.close()
 
@@ -294,7 +281,6 @@ def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: 
     )
 
     assert decided["status"] == "granted"
-    assert harness.manager.published == [], "no legacy AccessRequestResolvedV1 is published"
     [sent] = harness.protocol1.dispatches
     assert sent.request_id == first.request_id
     assert sent.choice == "approve_read"
@@ -312,7 +298,6 @@ def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: 
     assert harness.protocol1.dispatches[-1].request_id == second.request_id
     assert harness.protocol1.dispatches[-1].choice == "deny"
     assert harness.protocol1.dispatches[-1].note == "No thanks"
-    assert harness.manager.published == []
     assert store.unsent_resolutions(TEAM) == []
     assert store.get_request(second.request_id).status is AccessRequestStatus.DENIED
 
@@ -338,7 +323,6 @@ def test_a_decision_saved_while_the_message_server_reconnects_wakes_the_agent_la
     harness.protocol1.error = None
     asyncio.run(harness.inbox.run_once())
     assert harness.protocol1.dispatches[-1].request_id == request.request_id
-    assert harness.manager.published == []
     assert store.unsent_resolutions(TEAM) == []
 
 
@@ -421,7 +405,7 @@ def test_notices_are_listed_silently_marked_read_and_offer_a_revoke(harness: Har
     assert handed.grant is not None and handed.grant.status is GrantStatus.ACTIVE
 
     asyncio.run(harness.inbox.run_once())
-    assert harness.emitted == [] and harness.manager.published == [], "notices are silent; nobody waits"
+    assert harness.emitted == [] and harness.protocol1.dispatches == [], "notices are silent; nobody waits"
     inbox = asyncio.run(harness.inbox.inbox("owner-1"))
     [notice] = inbox["notices"]
     assert inbox["unread_notices"] == 1 and notice["grant_id"] == handed.grant.grant_id
@@ -660,7 +644,6 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
     assert view["follow_up_links"][0]["label"] == "Choose the credential for Portainer"
     assert watched["request_id"] == request.request_id and len(watched["forms"]) == 1
     assert harness.protocol1.dispatches == [], "the agent is not told while the approver's form is open"
-    assert harness.manager.published == []
 
     asyncio.run(watched["then"]())
 
@@ -669,7 +652,6 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
     assert dispatch.keep is True
     assert dispatch.keep_hours == 6
     assert dispatch.hand_on is False
-    assert harness.manager.published == []
 
 
 def test_proposal_follow_up_links_persist_across_reads_and_dismiss_as_each_form_ends(
@@ -1216,7 +1198,6 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     identity = Identity({"owner-1": "owner", "member-1": "member"})
     sessions = {"conv-1": session("owner-1", "conv-1", "s-owner")}
-    manager = Manager()
     protocol1 = FakeProtocol1Work()
     emitted: list[Any] = []
 
@@ -1227,7 +1208,6 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type=LEAD,
             inbox_url="https://ua.example/webchat",
             instance_root=instance_root,
@@ -1236,7 +1216,6 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(identity),
-        manager_client=manager,
         session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
         proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
         emit_delivery_event=emit,
@@ -1344,7 +1323,6 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         assert store.get("g_tool").status is GrantStatus.REVOKED  # type: ignore[union-attr]
         assert store.get("b_op").status is GrantStatus.REVOKED  # type: ignore[union-attr]
         assert store.get_link("l_gate").status is AccountLinkStatus.REVOKED  # type: ignore[union-attr]
-        assert manager.published == []
         assert any(dispatch.request_id == request_id for dispatch in protocol1.dispatches)
     finally:
         inbox.close()
@@ -1383,7 +1361,6 @@ def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     identity = Identity({"owner-1": "owner", "member-1": "member", "member-2": "member"})
     sessions = {"conv-1": session("member-1", "conv-1", "s-member")}
-    manager = Manager()
 
     async def emit(_event: Any) -> None:
         return None
@@ -1392,7 +1369,6 @@ def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type=LEAD,
             inbox_url="https://ua.example/webchat",
             instance_root=instance_root,
@@ -1401,7 +1377,6 @@ def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(identity),
-        manager_client=manager,
         session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
         proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
         emit_delivery_event=emit,

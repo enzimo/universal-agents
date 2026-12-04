@@ -1543,7 +1543,6 @@ class UserGateway:
         self.access_inbox = build_gateway_access_inbox(
             config,
             identity_repository=self.identity_repository,
-            manager_client=self._manager_client,
             session_repository=self.session_repository,
             proactive_sessions=self.proactive_delivery,
             event_output=self._event_output,

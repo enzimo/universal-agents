@@ -72,6 +72,7 @@ from storage.protocol1_durable_repository import Protocol1DurableOutboxRepositor
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
+from team_services.access_decisions import TeamAccessDecisionService
 from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
@@ -619,6 +620,17 @@ def team_operations(
             logger=_LOGGER,
         )
         families.append(objective_operations.family())
+        access_decisions = TeamAccessDecisionService(
+            team_id=team_id,
+            access_repository=access_repo,
+            people=people,
+            custody_repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            replay_ledger=replay_ledger,
+            clock=clock,
+            logger=_LOGGER,
+        )
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,
@@ -628,6 +640,7 @@ def team_operations(
             blobs=blob_service,
             custody=custody_service,
             person_steering=person_steering,
+            access_decisions=access_decisions,
             outbox=shared_outbox,
             on_expired=_on_team_outbox_expired,
             refresh_trust_fn=host.refresh_trust,

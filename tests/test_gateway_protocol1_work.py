@@ -4655,3 +4655,114 @@ def test_send_access_resolved_signs_verifies_and_respects_outbox_backoff_c07(tmp
     asyncio.run(_run())
 
 
+def test_send_access_resolved_rolls_over_expired_outbox_entry_after_outage_c09(tmp_path: Path) -> None:
+    """Step 9 C09: after an outage past AUTHORITY_TOKEN_MAX_SECONDS, the expired entry rolls over cleanly."""
+
+    from datetime import datetime, timezone
+
+    from nats.errors import TimeoutError as NatsTimeoutError
+
+    from assistant_gateway.domain.protocol1_ports import (
+        GatewayAccessResolvedDispatch,
+        deterministic_access_decision_id,
+    )
+    from custom_transport.protocol1.authority_tokens import AUTHORITY_TOKEN_MAX_SECONDS
+    from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PUBLISHED
+    from tests import message_contract_support as fixtures
+
+    clock = _FakeClock()
+    stack = _setup_gateway_stack(tmp_path, clock)
+    bridge: GatewayProtocol1WorkBridge = stack["bridge"]
+    js = stack["js"]
+    trust = stack["trust"]
+    outbox_repo = stack["outbox_repo"]
+
+    real_identity_provider = bridge._identity_provider
+    identity_calls = 0
+
+    def _counting_identity():
+        nonlocal identity_calls
+        identity_calls += 1
+        return real_identity_provider()
+
+    bridge._identity_provider = _counting_identity  # noqa: SLF001
+
+    decided_at = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+    decision_id = deterministic_access_decision_id(
+        "access_req_rollover", decided_at_utc=decided_at, choice="approve", decided_by_id="usr_owner"
+    )
+    dispatch = GatewayAccessResolvedDispatch(
+        request_id="access_req_rollover",
+        decision_id=decision_id,
+        choice="approve",
+        person_ref="p-AbCdEfGhIjKlMnOpQrStUv",
+        task_id="task_rollover",
+    )
+
+    async def _run() -> None:
+        orig_publish = js.publish
+        fail_publish = True
+
+        async def _flaky_publish(subject: str, payload: bytes, **kwargs: Any) -> Any:
+            if fail_publish:
+                raise NatsTimeoutError("prolonged outage")
+            return await orig_publish(subject, payload, **kwargs)
+
+        js.publish = _flaky_publish  # type: ignore[method-assign]
+
+        # 1. Initial send fails while NATS is down; one active entry is queued in the outbox.
+        first = await bridge.send_access_resolved(dispatch)
+        assert first.published is False
+        assert first.status == "retry_scheduled"
+        assert identity_calls == 1
+
+        # 2. Advance past AUTHORITY_TOKEN_MAX_SECONDS (prolonged outage past token/frame expiry).
+        #    Even if next_attempt_at_utc were still in the future or elapsed, effective_expires_at_utc <= now
+        #    forces send_access_resolved to call publish_entry, transitioning the stale entry to STATUS_EXPIRED.
+        clock.advance(AUTHORITY_TOKEN_MAX_SECONDS + 5.0)
+        fail_publish = False
+        expired_result = await bridge.send_access_resolved(dispatch)
+        assert expired_result.published is False
+        assert expired_result.expired is True
+        assert expired_result.status == STATUS_EXPIRED
+        assert expired_result.entry.message_id == first.entry.message_id
+        assert identity_calls == 1, "expiring the stale entry must not sign yet"
+        stored_first = outbox_repo.get(first.entry.message_id)
+        assert stored_first is not None and stored_first.status == STATUS_EXPIRED
+        assert len(js.published) == 0
+
+        # 3. Next run_once() retry sees no published or active entry, signs ONE fresh token + frame
+        #    with the exact same idempotency key, and publishes it cleanly.
+        rolled_over = await bridge.send_access_resolved(dispatch)
+        assert rolled_over.published is True
+        assert rolled_over.expired is False
+        assert rolled_over.status == STATUS_PUBLISHED
+        assert rolled_over.entry.message_id != first.entry.message_id
+        assert rolled_over.entry.primary_idempotency_key == first.entry.primary_idempotency_key
+        assert identity_calls == 2
+        assert len(js.published) == 1
+
+        # 4. Refresh revocations at the advanced clock and verify the rolled-over frame as team_services.
+        trust.add(fixtures.current_revocations(clock.now), now=clock.now)
+        subject, raw_bytes, headers = js.published[0]
+        assert headers[HEADER_KIND] == "access.resolved"
+        assert headers[HEADER_MSG_ID] == rolled_over.entry.primary_idempotency_key
+        verified = verify_frame(
+            raw_bytes,
+            arrived_on=subject,
+            trust=trust,
+            receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services"),
+            replay=lambda _key: None,
+            now=clock.now,
+            stored_at=clock.now,
+        )
+        assert verified.frame.kind == "access.resolved"
+        assert verified.frame.message_id == rolled_over.entry.message_id
+        assert verified.authority is not None
+        assert verified.authority.token.person == "p-AbCdEfGhIjKlMnOpQrStUv"
+        assert verified.authority.token.bound_to.type == "access_request"
+        assert verified.authority.token.bound_to.id == "access_req_rollover"
+
+    asyncio.run(_run())
+
+

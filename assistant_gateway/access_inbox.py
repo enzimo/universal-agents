@@ -149,7 +149,6 @@ LIFETIME_WORDS = {
 class GatewayAccessInboxSettings:
     team_id: str
     instance_name: str
-    response_route: str
     lead_agent_type: str
     inbox_url: str  # the web chat page; the Inbox view is ?view=inbox
     instance_root: Any
@@ -258,7 +257,6 @@ class GatewayAccessInbox:
         *,
         settings: GatewayAccessInboxSettings,
         memberships: MembershipRoles,
-        manager_client: Any = None,
         session_repository: Any,
         proactive_session: Callable[[], Any],
         emit_delivery_event: Callable[[GatewayDeliveryEvent], Awaitable[None]],
@@ -268,7 +266,6 @@ class GatewayAccessInbox:
     ) -> None:
         self._settings = settings
         self._memberships = memberships
-        self._manager_client = manager_client
         self._sessions = session_repository
         self._proactive_session = proactive_session
         self._emit = emit_delivery_event
@@ -1380,7 +1377,6 @@ def access_inbox_settings(config: Any) -> GatewayAccessInboxSettings:
     return GatewayAccessInboxSettings(
         team_id=config.manager.team_id,
         instance_name=config.instance_name,
-        response_route=config.manager.response_queue_name,
         lead_agent_type=config.manager.named_agent_type,
         inbox_url=_inbox_url(config.internal_website_base_url),
         instance_root=config.instance_root_path,
@@ -1400,7 +1396,6 @@ def build_gateway_access_inbox(
     config: Any,
     *,
     identity_repository: Any,
-    manager_client: Any = None,
     session_repository: Any,
     proactive_sessions: Any,
     event_output: Any,
@@ -1411,7 +1406,6 @@ def build_gateway_access_inbox(
     return GatewayAccessInbox(
         settings=access_inbox_settings(config),
         memberships=MembershipRoles(identity_repository),
-        manager_client=manager_client,
         session_repository=session_repository,
         proactive_session=proactive_sessions.resolve_session,
         emit_delivery_event=event_output.emit,
