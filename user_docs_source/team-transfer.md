@@ -342,96 +342,44 @@ kept as they were:
 
 ## An external NATS server
 
-The team's processes send their messages through NATS. Usually the container
-or native bundle runs its own NATS server and makes its own login, so the new
-instance needs nothing from the old one. If the old instance uses an external
-NATS server, its user and password (`NATS_USER` and `NATS_PASSWORD`) move with
-the other operator secrets. These do not move:
+The team's processes send their messages through NATS in operator mode, where
+every process authenticates with its own short-lived user JWT issued by the
+installation authority (shared `NATS_USER` and `NATS_PASSWORD` login was
+removed in 0.10). Usually the container or native bundle runs its own bundled
+NATS server and manages its own operator keys under `trust/authority/`, so the
+new instance needs nothing from the old one.
+
+Because NATS operator and account signing keys belong to the installation
+rather than a team export, team transfer never exports or imports NATS login
+credentials. These installation settings do not move:
 
 - `TEAM_LOCAL_NATS_ENABLED=false`, which stops the image from starting its own
   NATS server.
-- The server's address or credentials file, when `team.env` or the
-  container's environment sets it (`NATS_URL`, `NATS_SERVERS` or
-  `NATS_CREDENTIALS_FILE`). An address saved in `instance_config.yaml` moves
-  with the settings.
-- The credentials file itself. An instance that signs in with one has no user
-  and password to move.
+- `NATS_URL` or `NATS_SERVERS` when `team.env` or the container's environment
+  sets them (an address saved in `instance_config.yaml` moves with the
+  settings).
+- The installation's `trust/authority/` NKeys (including
+  `nats-account-signing.json` for an external operator-mode server).
 - `transport.nats.credential_lifetime_seconds` (the installation's NATS user
   credential lifetime, 900 seconds by default), which stays tied to each
   installation's broker deployment alongside `transport.queues.partitions`.
 
-The export decides from the old instance's own settings: `instance_config.yaml`
-and its `team.env`, or its environment when it takes secrets from there. It
-moves the user and password only when those settings name an external server.
-It prints at most two lines about this, each starting with `NATS:` and naming
-variables, never their values (`/upgrade` shows them on its page and in the
-chat, and the launcher's log has them):
+When the old instance used an external NATS server, prepare the new instance
+before starting it:
 
-- Whenever those settings name an external server: the login that moved
-  (`NATS_USER`, `NATS_PASSWORD`, or none) and what to set on the new instance
-  before importing (the steps below).
-- With secrets in `team.env`, the export does not use NATS variables set only
-  in the container's environment or your shell, but the instance runs with the
-  container's values laid over `team.env`. When the instance would then use
-  NATS variables the export did not, a line names them: when they would decide
-  local or external otherwise, or, with an external server, when they set
-  another address, user or password. An address there that the export cannot
-  read, such as a mistyped `NATS_URL`, is named the same way; the export did
-  not use it. `/upgrade` runs the export in the instance's own environment,
-  so there this line means the running instance does use those variables,
-  for example a `NATS_URL` its compose file sets that differs from
-  `team.env`.
+1. Set `TEAM_LOCAL_NATS_ENABLED=false` in its `team.env` or container
+   environment. Without it, the new instance starts its own bundled NATS
+   server.
+2. Set `NATS_URL` or `NATS_SERVERS` in the new `team.env` or container
+   environment to point at the external NATS server.
+3. Run `python -m assistant_cli nats external-account-setup --config <path> --account-public-key <A...>`
+   on the new instance and register the printed account signing key and
+   partition mappings in your external NATS operator
+   ([Message host trust](docker.md#message-host-trust)).
 
-If the instance really runs with the variables that line names (for example
-from its container's environment in a compose file), put them in its
-`team.env` and export again: the server's address together with the
-`NATS_USER` and `NATS_PASSWORD` the instance runs with, in place of the lines
-onboarding wrote. When you give the user or password as a file (`NATS_USER_FILE`
-or `NATS_PASSWORD_FILE`), delete the plain `NATS_USER` or `NATS_PASSWORD` line:
-the export reads a plain value before its file, while the instance does the
-reverse, so the export would move onboarding's unused login. If the variables
-are left over from another setup, nothing was lost.
-
-Before importing, set these on the new instance:
-
-1. `TEAM_LOCAL_NATS_ENABLED=false`, in its `team.env` or its environment (for
-   Docker, the container's). Without it, the new instance starts its own NATS
-   server and stops using the external server. The import names this setting
-   only when it refuses the user and password; otherwise only the export does.
-2. If the old instance set the server's address or credentials file in
-   `team.env` or its environment, the same `NATS_URL`, `NATS_SERVERS` or
-   `NATS_CREDENTIALS_FILE` in the new `team.env`. Put the file
-   `NATS_CREDENTIALS_FILE` names at that path on the new instance too (for
-   Docker, the same secret mount). When the new instance takes its secrets
-   from the environment, set the variables in its environment instead, and
-   also in the environment the import runs in: the new container for
-   onboarding's Import, or your shell for the host command.
-
-The login keeps the rights the external server gives it. Since 0.10 it needs
-more of them; see [Message host trust](docker.md#message-host-trust) in the
-Docker guide.
-
-While the new instance's settings still name its own local server (the
-default), the import refuses `NATS_USER` and `NATS_PASSWORD`, says what to set
-and where, and a reviewed import stops. "Where" is the new `team.env`, or,
-when the new instance takes its secrets from the environment, the environment
-the import runs in: the new container for onboarding's Import, or your shell
-for the host command, where a value already set wins over one from `--env`.
-Set the values and choose **Validate selected records** again, or unselect
-the two records so that the new instance makes its own login.
-
-If the import cannot read `NATS_URL` or `NATS_SERVERS` in that same place, for
-example a mistyped address, it cannot tell whether the new instance's server
-is external. It then stops before writing anything, whichever records are
-selected, and names the variable and where it read it, never its value.
-Correct the value or unset the variable, then validate again.
-
-If the new instance already started without these settings, stop it and set
-them by hand in its `team.env` or environment: `TEAM_LOCAL_NATS_ENABLED=false`,
-the server's address or credentials file (and the file itself), and, if the
-import refused them, the old `NATS_USER` and `NATS_PASSWORD` in place of the
-ones it made. Later batches keep the values already in the new `team.env`, so
-they do not fix this.
+Make sure neither `team.env` nor the container environment contains removed
+`NATS_USER` or `NATS_PASSWORD` (or `*_FILE`) variables, which 0.10 refuses at
+startup.
 
 ## CLI and Docker
 

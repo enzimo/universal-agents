@@ -71,7 +71,13 @@ async def test_gateway_reviews_notes_and_restores_archives_over_nats(
         await installation(stack, broker, config.layout, team_services_profile(TEAM), gateway_profile(TEAM))
         host = MessageHost(config.layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         serving = asyncio.create_task(
-            serve_team(host, TEAM, stop, team_operations(config, host.clock, js=host.nc.jetstream()))
+            serve_team(
+                host,
+                TEAM,
+                stop,
+                team_operations(config, host.clock, js=host.nc.jetstream()),
+                credentials_enforced=False,
+            )
         )
         # The gateway service's runtime: the one process that runs the gateway's protocol 1 host.
         gateway = UserGateway(config, output_sink=None, state_store=GatewayStateStore(str(gateway_db)),

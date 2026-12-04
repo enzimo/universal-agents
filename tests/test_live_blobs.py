@@ -626,7 +626,13 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
         stop = asyncio.Event()
         ts_host = MessageHost(config.layout, team_services_profile(LIVE_TEAM), ts_nc)
         serving = asyncio.create_task(
-            serve_team(ts_host, LIVE_TEAM, stop, team_operations(config, ts_host.clock, js=js, host=ts_host))
+            serve_team(
+                ts_host,
+                LIVE_TEAM,
+                stop,
+                team_operations(config, ts_host.clock, js=js, host=ts_host),
+                credentials_enforced=False,
+            )
         )
         try:
             await until_team_services_serve(ts_host, serving)

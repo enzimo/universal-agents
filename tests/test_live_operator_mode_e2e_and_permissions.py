@@ -842,8 +842,8 @@ async def test_live_operator_mode_full_lifecycle_handover_step2_rotation_and_cro
                 )
 
             # Active receiver on worker-1 STILL receives traffic on its retained partition over K2!
-            if kept_part in w1_after_parts:
-                await _send_and_expect("after-handover-key-rotation")
+            assert kept_part in w1_after_parts
+            await _send_and_expect("after-handover-key-rotation")
     finally:
         _stop_proc(proc)
 

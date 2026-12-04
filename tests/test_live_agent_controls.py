@@ -105,7 +105,7 @@ async def test_the_lead_asks_pauses_and_probes_a_worker_and_sees_it_leave(
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), lead_profile, worker_profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, credentials_enforced=False))
 
         lead_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS),
                                      event_handlers={"skills.changed": skills_changed})
@@ -258,7 +258,7 @@ async def test_a_worker_on_another_contract_gets_no_new_work_still_answers_probe
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), lead_profile, worker_profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, credentials_enforced=False))
         js = (await connect(stack, broker, "work-queue")).jetstream()
         await js.add_stream(StreamConfig(name="WORK_Researcher", subjects=["work.Researcher"],
                                          retention=RetentionPolicy.WORK_QUEUE))

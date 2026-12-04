@@ -51,7 +51,7 @@ async def test_signed_pause_holds_direct_work_until_signed_resume(
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), lead_profile, worker_profile)
         services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
         connection = await boundary._connect_nats(TEAM)
         try:
             channel = await connection.channel()

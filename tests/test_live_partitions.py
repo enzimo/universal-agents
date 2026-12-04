@@ -157,7 +157,7 @@ async def test_live_partition_ownership_balance_not_owned_refusal_and_scoped_age
             )
             await authority.start(await _connect(stack, url, AUTHORITY_RUNTIME), teams=[TEAM_A])
             services = MessageHost(layout, svc_profile, await _connect(stack, url, TEAM_SERVICES_RUNTIME))
-            serving = asyncio.create_task(serve_team(services, TEAM_A, stop))
+            serving = asyncio.create_task(serve_team(services, TEAM_A, stop, credentials_enforced=False))
 
             lead_host = AgentProcessHost(layout, lead_profile, TEAM_A)
             worker_host = AgentProcessHost(layout, worker_profile, TEAM_A)

@@ -102,7 +102,7 @@ async def _exit_while(broker_url: str, tmp_path: Path, *, connection_down: bool,
         await installation(stack, broker_url, layout, team_services_profile(TEAM), lead_profile, worker_profile)
         services_host = MessageHost(layout, team_services_profile(TEAM),
                                     await connect(stack, broker_url, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, credentials_enforced=False))
         lead_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
         worker_host = AgentProcessHost(layout, worker_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
         lead_connection = await nats.connect(proxy_url, inbox_prefix=f"_INBOX.{LEAD_HOST_RUNTIME}".encode(),
@@ -272,7 +272,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             clock=utc_now,
             logger=ts_logger,
         )
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, families=(work_inbox.family(),)))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, families=(work_inbox.family(),), credentials_enforced=False))
 
         lead_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))
         worker_host = AgentProcessHost(layout, worker_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))

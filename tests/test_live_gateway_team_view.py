@@ -45,7 +45,7 @@ async def _serve(stack: AsyncExitStack, services_host: MessageHost, stop: asynci
     """Run the team services until the test ends, however it ends (review F10: a failed check must not leave them
     running and hang the test)."""
 
-    serving = asyncio.create_task(serve_team(services_host, TEAM, stop, *args))
+    serving = asyncio.create_task(serve_team(services_host, TEAM, stop, *args, credentials_enforced=False))
 
     async def stop_serving() -> None:
         stop.set()

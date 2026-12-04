@@ -7352,7 +7352,14 @@ Step 10 deleted the 0.9 message wrapper completely (dead wire-only models, `tran
 subjects, consumers, dead-letter watch, worker consumer cleanup, retired gateway command
 handler, and offline reconciler) and advanced `instance_upgrades.gateway_work` to Stage 7
 so upgrading instances drain every remaining message from `<PREFIX>_WORK` into `UA1_DLQ_<team>`
-and delete both legacy streams.
+and delete both legacy streams. Step 11 switched the bundled NATS server to strict operator mode
+(`FULL` resolver + `resolver_preload` with `iat=1`, 0600 operator/account/system keys in
+`trust/authority/`), gave every supervised process, `TrustReader`, CLI inspector, and one-shot
+upgrade command its own short-lived scoped NATS user JWT, deleted shared `NATS_USER`/`NATS_PASSWORD`
+login with explicit startup refusal, added `assistant_cli nats external-account-setup` for
+external operator-mode servers, replaced `PartitionService`'s in-process revocation hook with the
+signed cross-process `trust/nats-revocations.json` signal, and added bounded JetStream KV
+`NoRespondersError` retry during `$SYS.REQ.CLAIMS.UPDATE` account reloads.
 Who a task or command works for is verified only from protocol 1 authority tokens
 (`access_control.authority_verifier`, `access_control.task_identity`). Task
 custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
@@ -7682,10 +7689,22 @@ renamed secrets included). The authority:
 
 Hosts join with `custom_transport.protocol1.joining`, which waits for an authority that
 is still starting and checks the returned certificate against the bundle's authority
-keys. Normal startup still shares one NATS login until step 11 switches processes to per-process
-user JWTs, so a join returns no NATS credential unless the authority is configured with an
-account signing key. That shared login therefore needs every right a host uses; for an external
-NATS server, the Docker guide's "Message host trust" says how to set it up.
+keys. Every process authenticates in NATS operator mode with its own short-lived user JWT
+(`custom_transport.protocol1.nats_operator`, `NatsJwtCredentialSource`): hosts reuse an
+unexpired persisted `nats-credential.json` or perform a two-phase bootstrap join over a
+short-lived `joining_host` connection (`_INBOX.<runtime>.join`) before connecting their main
+`NatsTransportAdapter` on `_INBOX.<runtime>` and rotating credentials in-place via
+`NatsTransportAdapter.rotate_credentials` on routine renewals and partition handovers. On
+the bundled server, `installation_authority` confirms `$SYS.REQ.CLAIMS.UPDATE` revocations
+and writes the signed cross-process signal `trust/nats-revocations.json`
+(`custom_transport.protocol1.nats_revocations_signal`, retained across the 30-day host
+certificate lifetime) so `team_services`'s `PartitionService` (`credentials_enforced=True`)
+completes handovers promptly; on an external operator-mode server without an operator key
+(`assistant_cli nats external-account-setup`), `supports_instant_revocation` is `false` and
+`PartitionService` waits `credential_lifetime_seconds + CLOCK_SKEW_SECONDS`. JetStream KV
+reads, writes, watches, and locks wrap transient `NoRespondersError` during account reloads
+in `custom_transport.protocol1.bucket_reads.retry_kv_no_responders`. For an external NATS
+server, the Docker guide's "Message host trust" says how to set it up.
 
 **Every host's upkeep** (`custom_transport.protocol1.host_runtime.MessageHost`): it joins,
 reads the authority's newest revocations record at start and every half hour, renews its

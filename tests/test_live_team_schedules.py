@@ -61,7 +61,7 @@ async def test_signed_schedule_paging_and_controls(broker: str, tmp_path: Path) 
         host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         schedules = ScheduleOperations(store, PeopleDirectory(access, TEAM), refs, lambda person: False,
                                         host.clock, logging.getLogger("test"))
-        serving = asyncio.create_task(serve_team(host, TEAM, stop, [schedules.family()]))
+        serving = asyncio.create_task(serve_team(host, TEAM, stop, [schedules.family()], credentials_enforced=False))
         stack.push_async_callback(lambda: serving)
         stack.callback(stop.set)
         gateway = GatewayMessageHost(layout, TEAM)
