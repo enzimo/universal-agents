@@ -31,7 +31,7 @@ from custom_messages.wire.buckets import bucket_name
 from custom_messages.wire.kinds import PROTOCOL, STATE_RECORDS
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import VerifiedRecord, sign_state
-from custom_transport.protocol1.bucket_reads import list_keys, watch_keys
+from custom_transport.protocol1.bucket_reads import list_keys, retry_kv_no_responders, watch_keys
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from custom_transport.send_barrier import before_send
@@ -107,7 +107,13 @@ class StateRecords:
     async def _bucket(self, record: str, key: Optional[str] = None, *, team: Optional[str] = None) -> Any:
         """Bind the contract's bucket for single-key reads and writes."""
 
-        return await self._js.key_value(self._bucket_name(record, key, team=team))
+        name = self._bucket_name(record, key, team=team)
+        return await retry_kv_no_responders(
+            lambda: self._js.key_value(name),
+            bucket=name,
+            action="key_value",
+            key=key,
+        )
 
     def signed(self, record: str, key: str, body: Mapping[str, Any], *, sequence: int, issued_at: datetime,
                expires_at: Optional[datetime] = None) -> dict[str, Any]:
@@ -139,14 +145,36 @@ class StateRecords:
         ``KeyWrongLastSequenceError``, so a placement writer never overwrites another.
         """
 
+        bucket_name_text = self._bucket_name(record, key)
         bucket = await self._bucket(record, key)
         data = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         await before_send()
         if last_revision is None:
-            return int(await bucket.put(key, data))
+            return int(
+                await retry_kv_no_responders(
+                    lambda: bucket.put(key, data),
+                    bucket=bucket_name_text,
+                    action="put",
+                    key=key,
+                )
+            )
         if last_revision == 0:
-            return int(await bucket.create(key, data))
-        return int(await bucket.update(key, data, last=last_revision))
+            return int(
+                await retry_kv_no_responders(
+                    lambda: bucket.create(key, data),
+                    bucket=bucket_name_text,
+                    action="create",
+                    key=key,
+                )
+            )
+        return int(
+            await retry_kv_no_responders(
+                lambda: bucket.update(key, data, last=last_revision),
+                bucket=bucket_name_text,
+                action="update",
+                key=key,
+            )
+        )
 
     async def read_report(self, record: str, key: str, *, now: datetime,
                           held: Optional[tuple[int, str]] = None) -> Optional[StoredRecord]:
@@ -217,9 +245,15 @@ class StateRecords:
     async def revision(self, record: str, key: str) -> int:
         """The key's current revision whatever it holds, so a compare-and-set can replace it; 0 when absent or deleted."""
 
+        bucket_name_text = self._bucket_name(record, key)
         bucket = await self._bucket(record, key)
         try:
-            entry = await bucket.get(key)
+            entry = await retry_kv_no_responders(
+                lambda: bucket.get(key),
+                bucket=bucket_name_text,
+                action="get",
+                key=key,
+            )
         except KeyNotFoundError:
             return 0
         return int(entry.revision)
@@ -227,10 +261,16 @@ class StateRecords:
     async def delete(self, record: str, key: str, *, last_revision: int) -> bool:
         """Delete the key only while it is at ``last_revision``; ``False`` when another write came first."""
 
+        bucket_name_text = self._bucket_name(record, key)
         bucket = await self._bucket(record, key)
         await before_send()
         try:
-            await bucket.delete(key, last=last_revision)
+            await retry_kv_no_responders(
+                lambda: bucket.delete(key, last=last_revision),
+                bucket=bucket_name_text,
+                action="delete",
+                key=key,
+            )
         except BadRequestError as error:
             if not wrong_revision(error):
                 raise
@@ -248,9 +288,15 @@ class StateRecords:
         return await list_keys(self._js, self._bucket_name(record, team=team), prefix)
 
     async def _get(self, record: str, key: str) -> Any:
+        bucket_name_text = self._bucket_name(record, key)
         bucket = await self._bucket(record, key)
         try:
-            entry = await bucket.get(key)
+            entry = await retry_kv_no_responders(
+                lambda: bucket.get(key),
+                bucket=bucket_name_text,
+                action="get",
+                key=key,
+            )
         except KeyNotFoundError:
             return None
         return entry if entry.value else None

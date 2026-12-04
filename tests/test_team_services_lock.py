@@ -26,6 +26,7 @@ from nats.js.errors import (
     ServiceUnavailableError,
 )
 
+from custom_transport.protocol1.bucket_reads import KV_NO_RESPONDERS_ATTEMPTS
 from team_services import lock as lock_module
 from team_services.lock import (
     LEASE,
@@ -252,8 +253,18 @@ async def test_a_removed_lock_is_a_lost_lock(world) -> None:
 @pytest.mark.asyncio
 async def test_taking_the_lock_tries_again_while_nats_fails_and_logs_each_kind_of_error_once(world, caplog) -> None:
     now, bucket, held = world
-    errors = [NatsTimeoutError(), NatsTimeoutError(), NatsTimeoutError(), NoRespondersError(), ServiceUnavailableError(),
-              ConnectionRefusedError(111, "Connection refused")]
+    # Transient 503 No Responders is retried boundedly inside try_acquire() (#192 F16), so a sustained
+    # NoRespondersError outage (KV_NO_RESPONDERS_ATTEMPTS consecutive failures) and a JetStream 503 API error
+    # (with server err_code) still bubble to acquire()'s outer 2-second retry loop.
+    outer_errors = 6
+    errors: list[Exception] = [
+        NatsTimeoutError(),
+        NatsTimeoutError(),
+        NatsTimeoutError(),
+        *[NoRespondersError() for _ in range(KV_NO_RESPONDERS_ATTEMPTS)],
+        ServiceUnavailableError(code=503, err_code=10008, description="no jetstream"),
+        ConnectionRefusedError(111, "Connection refused"),
+    ]
     bucket.create_failure = lambda number: errors[number - 1] if number <= len(errors) else None
 
     with caplog.at_level(logging.INFO):
@@ -261,7 +272,7 @@ async def test_taking_the_lock_tries_again_while_nats_fails_and_logs_each_kind_o
 
     # Tried again every 2 seconds, and served only after its own create succeeded.
     assert bucket.creates == len(errors) + 1
-    assert now[0] - START == RETRY_EVERY * len(errors)
+    assert now[0] - START == RETRY_EVERY * outer_errors
     assert _holder(bucket)["instance"] == held.instance
     assert held.revision == bucket.entries[lock_key(TEAM)].revision and held.lease_ends_at == now[0] + LEASE
     # Logged the first time and when the error changed, not on every attempt.
@@ -269,7 +280,7 @@ async def test_taking_the_lock_tries_again_while_nats_fails_and_logs_each_kind_o
     assert [line.split("error=")[1].split(":")[0] for line in failed] == [
         "TimeoutError", "NoRespondersError", "ServiceUnavailableError", "ConnectionRefusedError"]
     assert "attempt=1 " in failed[0] and "attempt=4 " in failed[1]
-    assert "event=team_services_lock_acquire_recovered" in caplog.text and f"failed_attempts={len(errors)}" in caplog.text
+    assert "event=team_services_lock_acquire_recovered" in caplog.text and f"failed_attempts={outer_errors}" in caplog.text
     assert "event=team_services_lock_held" in caplog.text
 
 

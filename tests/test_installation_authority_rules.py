@@ -709,6 +709,29 @@ def test_c26_run_installation_authority_starts_on_postgres_without_postgres_dsn(
     assert started == ["connected", "started:team_pg", "closed"]
 
 
+def test_c15_missing_or_damaged_bootstrap_bundle_exits_cleanly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C15: BootstrapError from missing or corrupt trust/bootstrap.json logs start_refused and exits 1."""
+
+    cfg = _config(tmp_path)
+    _seed_authority_operator_files(cfg.layout, partitions=cfg.transport.queues.partitions)
+    cfg.layout.trust_bootstrap_path.unlink()
+
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(SystemExit) as exited:
+        asyncio.run(authority_process.run_installation_authority(cfg))
+    assert exited.value.code == 1
+    assert "event=installation_authority_start_refused reason=BootstrapError" in caplog.text
+
+    caplog.clear()
+    cfg.layout.trust_bootstrap_path.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exited2:
+        asyncio.run(authority_process.run_installation_authority(cfg))
+    assert exited2.value.code == 1
+    assert "event=installation_authority_start_refused reason=BootstrapError" in caplog.text
+
+
 @pytest.mark.parametrize("changed", ["key_id", "public_key", "expired", "absent"])
 def test_held_agent_types_require_the_same_live_certificate_key(changed) -> None:
     from installation_authority.service import _held_agent_types

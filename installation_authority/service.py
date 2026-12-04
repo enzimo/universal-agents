@@ -108,7 +108,7 @@ from custom_messages.wire.trust import (
 )
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.bootstrap import BootstrapBundle, read_bundle, write_bundle
-from custom_transport.protocol1.bucket_reads import list_keys
+from custom_transport.protocol1.bucket_reads import list_keys, retry_kv_no_responders
 from custom_transport.protocol1.contract_files import max_credential_bytes, role_permissions, transport
 from custom_transport.protocol1.dead_letters import (
     DEFAULT_NEAR_EXPIRY_MARGIN_SECONDS,
@@ -130,8 +130,13 @@ from custom_transport.protocol1.joining import (
 )
 from custom_transport.protocol1.live import LiveHost, ReplyWithAfterFlush, Unsupported, utc_now
 from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt, user_credential_bytes
+from custom_transport.protocol1.nats_revocations_signal import (
+    NatsRevocationsSignalError,
+    read_verified_nats_revocations_signal,
+    write_nats_revocations_signal,
+)
 from custom_transport.protocol1.nkeys import public_key_bytes
-from custom_transport.protocol1.state_records import StateRecords, require_record_key
+from custom_transport.protocol1.state_records import StateRecords, require_record_key, rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from default_values import TRANSPORT_DEFAULTS
 from installation_authority.expected_hosts import (
@@ -299,6 +304,8 @@ class InstallationAuthority:
         self._pending_flush_revocations: dict[str, int] = {}
         # Whether startup re-sync of unexpired confirmed NATS key revocations succeeded (C01).
         self._startup_revocations_synced: bool = True
+        # Monotonic sequence for trust/nats-revocations.json across restarts (C07).
+        self._nats_revocations_signal_sequence: int = 0
         # Monotonic (sequence, digest) replay protection for partition_owner records (F13/SEC-07).
         self._held_partition_owners: dict[str, tuple[int, str]] = {}
         self._forgotten_at: Optional[datetime] = None
@@ -391,6 +398,7 @@ class InstallationAuthority:
         self._sync_expected_bootstrap_keys(expected_hosts, now)
         trust = self._trust = PersistentTrustStore.open(bundle, self.layout.host_trust_dir(AUTHORITY_RUNTIME), now)
         trust.store.contract_sha256 = self.contract_sha256
+        self._seed_nats_revocations_signal_sequence()
         revocations = await self._sign_revocations(now)
         self._own = await self._own_certificate(teams, int(revocations["body"]["revocation_epoch"]), now)
         certificate = self._held_certificate(self._own)
@@ -419,6 +427,8 @@ class InstallationAuthority:
                     self.installation,
                     exc_info=True,
                 )
+        async with self._issue_lock:
+            self._write_nats_revocations_signal(now)
         await self.live.serve(_INSTALLATION_ADDRESS, Receiver(self.installation, INSTALLATION_SCOPE, "installation_service",
                                                               AUTHORITY_SERVICE_ID, AUTHORITY_RUNTIME), self._handle_live)
         await nc.flush()
@@ -791,6 +801,7 @@ class InstallationAuthority:
             target_key,
             revoke_until=valid_active[target_key],
             now=now,
+            mark_startup_synced=True,
         )
         if outcome.revoked:
             self._startup_revocations_synced = True
@@ -879,12 +890,57 @@ class InstallationAuthority:
             if not outcome.revoked:
                 break
 
+    def _seed_nats_revocations_signal_sequence(self) -> None:
+        """Seed the monotonic signal sequence from any existing verified ``trust/nats-revocations.json`` (C07)."""
+
+        if self._trust is None:
+            return
+        path = self.layout.trust_nats_revocations_path
+        try:
+            existing = read_verified_nats_revocations_signal(path, self._trust, self.installation)
+        except FileNotFoundError:
+            return
+        except NatsRevocationsSignalError as exc:
+            self.logger.warning(
+                "Existing NATS revocations signal file could not be verified on startup; advancing sequence from wall clock. "
+                "event=nats_revocations_signal_seed_failed path=%s installation=%s error=%s",
+                path,
+                self.installation,
+                exc,
+            )
+            return
+        self._nats_revocations_signal_sequence = max(self._nats_revocations_signal_sequence, existing.sequence)
+
+    def _write_nats_revocations_signal(self, now: datetime) -> None:
+        """Sign and write ``trust/nats-revocations.json`` with a strictly rising sequence (caller holds ``_issue_lock``)."""
+
+        self._nats_revocations_signal_sequence = rising_sequence(self._nats_revocations_signal_sequence, now)
+        confirmed: dict[str, int] = {}
+        if self.supports_instant_revocation and self._startup_revocations_synced:
+            for key, confirmed_ts in self._ledger.confirmed_nats_revocations.items():
+                if not self._ledger.is_nats_revocation_confirmed(key):
+                    continue
+                try:
+                    public_key_bytes(key)
+                except ValueError:
+                    continue
+                confirmed[key] = confirmed_ts
+        write_nats_revocations_signal(
+            self.layout.trust_nats_revocations_path,
+            self.authority,
+            sequence=self._nats_revocations_signal_sequence,
+            supports_instant_revocation=self.supports_instant_revocation,
+            confirmed_revocations=confirmed,
+            now=now,
+        )
+
     async def _revoke_nats_key(
         self,
         nats_public_key: str,
         *,
         revoke_until: int,
         now: datetime,
+        mark_startup_synced: bool = False,
     ) -> RevocationOutcome:
         """Permanently ban ``nats_public_key`` in the ledger and push revocation to the server if supported."""
 
@@ -911,7 +967,10 @@ class InstallationAuthority:
                 for confirmed_key, confirmed_ts in outcome.confirmed_revocations.items():
                     self._ledger.record_confirmed_nats_revocation(confirmed_key, confirmed_ts)
                 self._ledger.record_confirmed_nats_revocation(nats_public_key, outcome.revoked_at)
+                if mark_startup_synced:
+                    self._startup_revocations_synced = True
                 self._ledger.save(now)
+                self._write_nats_revocations_signal(now)
         return outcome
 
     async def _host_certificates_for_revocation(
@@ -1027,7 +1086,7 @@ class InstallationAuthority:
                         self._trust.add(_encoded(record), now=ts)
                         self._ledger.keep_revocations(record)
                         self._ledger.save(ts)
-                        await (await self._records()).put(revocations_key(self.installation), _encoded(record))
+                        await self._put_cert_record(revocations_key(self.installation), _encoded(record))
                         self._revocations = record
                         if self._own:
                             self._publish_bundle()
@@ -1062,11 +1121,33 @@ class InstallationAuthority:
         return outcomes
 
     async def _records(self) -> Any:
-        return await self._js.key_value(CERTIFICATES_BUCKET)
+        return await retry_kv_no_responders(
+            lambda: self._js.key_value(CERTIFICATES_BUCKET),
+            bucket=CERTIFICATES_BUCKET,
+            action="key_value",
+            logger=self.logger,
+        )
+
+    async def _put_cert_record(self, key: str, data: bytes) -> None:
+        bucket = await self._records()
+        await retry_kv_no_responders(
+            lambda: bucket.put(key, data),
+            bucket=CERTIFICATES_BUCKET,
+            action="put",
+            key=key,
+            logger=self.logger,
+        )
 
     async def _stored_data(self, key: str) -> Optional[bytes]:
+        bucket = await self._records()
         try:
-            entry = await (await self._records()).get(key)
+            entry = await retry_kv_no_responders(
+                lambda: bucket.get(key),
+                bucket=CERTIFICATES_BUCKET,
+                action="get",
+                key=key,
+                logger=self.logger,
+            )
         except KeyNotFoundError:
             return None
         return entry.value or None
@@ -1199,7 +1280,7 @@ class InstallationAuthority:
                     "folder from the backup taken with the NATS data.")
             self._ledger.keep_revocations(record)
             self._ledger.save(now)
-            await (await self._records()).put(revocations_key(self.installation), _encoded(record))
+            await self._put_cert_record(revocations_key(self.installation), _encoded(record))
             self._revocations = record
             if self._own:
                 self._publish_bundle()
@@ -1471,7 +1552,13 @@ class InstallationAuthority:
             body = document["body"]
             if self._listed(body):
                 continue
-            await bucket.delete(key)
+            await retry_kv_no_responders(
+                lambda: bucket.delete(key),
+                bucket=CERTIFICATES_BUCKET,
+                action="delete",
+                key=key,
+                logger=self.logger,
+            )
             if isinstance(body, Mapping) and body.get("certificate_id"):
                 self._ledger.forget_certificate_partitions(str(body["certificate_id"]))
             deleted += 1
@@ -1616,7 +1703,7 @@ class InstallationAuthority:
         except ValueError:
             same = False
         if not same:
-            await (await self._records()).put(key, _encoded(record))
+            await self._put_cert_record(key, _encoded(record))
 
     async def _issue(
         self,
@@ -1661,7 +1748,7 @@ class InstallationAuthority:
                 connection=connection,
             )
         self._ledger.save(now)
-        await (await self._records()).put(certificate_key(self.installation, request.runtime, epoch), _encoded(record))
+        await self._put_cert_record(certificate_key(self.installation, request.runtime, epoch), _encoded(record))
         self.logger.info("Issued a host certificate. event=host_certificate_issued runtime=%s membership_epoch=%s "
                          "key_id=%s replaces=%s", request.runtime, epoch, request.key_id, replaces)
         return record
@@ -1694,12 +1781,23 @@ class InstallationAuthority:
             return {}, {}
         owned: dict[str, dict[int, int]] = {}
         released: dict[str, dict[int, tuple[int, str]]] = {}
-        bucket = await self._js.key_value(PLACEMENT_BUCKET)
+        bucket = await retry_kv_no_responders(
+            lambda: self._js.key_value(PLACEMENT_BUCKET),
+            bucket=PLACEMENT_BUCKET,
+            action="key_value",
+            logger=self.logger,
+        )
         for team in sorted(set(teams)):
             keys = await list_keys(self._js, PLACEMENT_BUCKET, f"{team}.partition.")
             for key in keys:
                 try:
-                    entry = await bucket.get(key)
+                    entry = await retry_kv_no_responders(
+                        lambda: bucket.get(key),
+                        bucket=PLACEMENT_BUCKET,
+                        action="get",
+                        key=key,
+                        logger=self.logger,
+                    )
                 except KeyNotFoundError:
                     continue
                 if not entry.value:

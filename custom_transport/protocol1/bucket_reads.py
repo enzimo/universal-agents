@@ -71,15 +71,22 @@ import logging
 import re
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Collection, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Collection, Optional, TypeVar
 
-from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError
+from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError, NoRespondersError
 from nats.js.api import DeliverPolicy
+from nats.js.errors import NoStreamResponseError, ServiceUnavailableError
 from nats.js.kv import KV_DEL, KV_MARKER_REASON, KV_OP, KV_PURGE
 
 from custom_messages.wire.buckets import bucket_stream_name, bucket_subject
 
 _LOGGER = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+# Bounded retry on transient JetStream 503 No Responders during NATS account reloads (#192 F16).
+KV_NO_RESPONDERS_ATTEMPTS = 4
+KV_NO_RESPONDERS_BASE_DELAY_SECONDS = 0.05
+KV_NO_RESPONDERS_MAX_DELAY_SECONDS = 0.25
 
 # How long a read may wait for messages before its first values have all arrived.
 FIRST_VALUES_SECONDS = 10.0
@@ -105,6 +112,72 @@ _MARKER_DELETIONS = frozenset({"MaxAge", "Purge", "Remove"})
 # A key prefix that names whole tokens ("team_one.", "session.install.team."): a listing
 # can then ask the server for those keys only (``<prefix>>``), without wildcards.
 _TOKEN_PREFIX = re.compile(r"[-/_=a-zA-Z0-9]+(?:\.[-/_=a-zA-Z0-9]+)*\.")
+
+
+def is_transient_kv_no_responders(exc: BaseException) -> bool:
+    """Whether ``exc`` is a transient JetStream 503 No Responders error during an account reload (#192 F16).
+
+    nats-py maps a 503 No Responders reply in three ways depending on the KV call path:
+    - ``NoRespondersError`` from direct gets (``bucket.get`` -> ``js.get_msg(direct=True)``)
+    - ``NoStreamResponseError`` from publishes (``bucket.put`` / ``create`` / ``update`` / ``delete``)
+    - bare ``ServiceUnavailableError`` (``err_code is None``) from ``js._api_request``
+      (``js.key_value``, ``js.subscribe``, ``stream_info``, ``_subjects_page``).
+    JetStream API errors with a server ``err_code`` (e.g. 10008), CAS conflicts, missing keys,
+    authorization errors, and closed connections are never retried.
+    """
+
+    if isinstance(exc, (NoRespondersError, NoStreamResponseError)):
+        return True
+    return isinstance(exc, ServiceUnavailableError) and exc.err_code is None
+
+
+async def retry_kv_no_responders(
+    operation: Callable[[], Awaitable[_T]],
+    *,
+    bucket: str,
+    action: str,
+    key: Optional[str] = None,
+    attempts: int = KV_NO_RESPONDERS_ATTEMPTS,
+    base_delay_seconds: float = KV_NO_RESPONDERS_BASE_DELAY_SECONDS,
+    max_delay_seconds: float = KV_NO_RESPONDERS_MAX_DELAY_SECONDS,
+    logger: logging.Logger = _LOGGER,
+) -> _T:
+    """Run one JetStream KV operation with bounded exponential backoff on transient 503 No Responders (#192 F16)."""
+
+    max_attempts = max(1, int(attempts))
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await operation()
+        except Exception as exc:
+            if not is_transient_kv_no_responders(exc):
+                raise
+            if attempt >= max_attempts:
+                logger.warning(
+                    "JetStream KV operation exhausted transient 503 No Responders retries. "
+                    "event=protocol1_kv_no_responders_exhausted bucket=%s action=%s key=%s "
+                    "attempts=%d error=%s",
+                    bucket,
+                    action,
+                    key or "-",
+                    max_attempts,
+                    type(exc).__name__,
+                )
+                raise
+            delay = min(max_delay_seconds, base_delay_seconds * (2 ** (attempt - 1)))
+            logger.warning(
+                "JetStream KV operation hit transient 503 No Responders; retrying. "
+                "event=protocol1_kv_no_responders_retry bucket=%s action=%s key=%s "
+                "attempt=%d max_attempts=%d delay_seconds=%.3f error=%s",
+                bucket,
+                action,
+                key or "-",
+                attempt,
+                max_attempts,
+                delay,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 class BucketReadTimedOut(Exception):
@@ -164,10 +237,20 @@ async def watch_keys(js: Any, bucket: str, keys: str = ">", *,
     subject = bucket_subject(bucket, keys)
     key_start = len(bucket_subject(bucket, ""))
     queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=QUEUE_SIZE)
-    subscription = await js.subscribe(
-        subject, stream=bucket_stream_name(bucket), cb=queue.put, ordered_consumer=True,
-        deliver_policy=DeliverPolicy.LAST_PER_SUBJECT, headers_only=not values,
-        inactive_threshold=WATCH_INACTIVE_SECONDS if values else None)
+    subscription = await retry_kv_no_responders(
+        lambda: js.subscribe(
+            subject,
+            stream=bucket_stream_name(bucket),
+            cb=queue.put,
+            ordered_consumer=True,
+            deliver_policy=DeliverPolicy.LAST_PER_SUBJECT,
+            headers_only=not values,
+            inactive_threshold=WATCH_INACTIVE_SECONDS if values else None,
+        ),
+        bucket=bucket,
+        action="subscribe",
+        key=keys,
+    )
     try:
         # Asked only now that the consumer exists: every key held at this moment is sent.
         awaited = await _held_keys(js, bucket, subject)
@@ -284,7 +367,12 @@ async def _subjects_page(js: Any, stream: str, subject: str, offset: int) -> tup
     """
 
     request = json.dumps({"subjects_filter": subject, "offset": offset}).encode()
-    reply = await js._api_request(f"{js._prefix}.STREAM.INFO.{stream}", request, timeout=js._timeout)
+    reply = await retry_kv_no_responders(
+        lambda: js._api_request(f"{js._prefix}.STREAM.INFO.{stream}", request, timeout=js._timeout),
+        bucket=stream,
+        action="stream_info",
+        key=subject,
+    )
     return (reply.get("state") or {}).get("subjects") or {}, int(reply.get("total") or 0)
 
 

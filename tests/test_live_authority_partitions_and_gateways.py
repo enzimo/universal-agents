@@ -1616,7 +1616,7 @@ async def test_f6_live_end_to_end_cr4_credential_too_large_recovery(tmp_path: Pa
                     asyncio.Lock(),
                     clock,
                     credentials_enforced=True,
-                    is_nats_key_revoked=authority.is_nats_key_revocation_confirmed,
+                    nats_revocations_path=layout.trust_nats_revocations_path,
                     max_credential_bytes=two_part_size * PARTITIONS,
                 )
                 await ps.reconcile()

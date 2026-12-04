@@ -233,9 +233,8 @@ async def test_live_connected_four_step_handover_with_operator_mode_revocation(t
     - Step 4 writes ``owned`` for ``host-b``, moves the agent's placement to ``host-b``, and
       ``host-b`` renews its credential naming ``p`` and opens a session for the moved agent.
 
-    Note: ``PartitionService(..., is_nats_key_revoked=authority._ledger.is_nats_revocation_confirmed)``
-    uses an in-process test seam to exercise step 2b's operator-mode revocation contract before
-    step 11 introduces the cross-process revocation signal between separate OS processes.
+    Uses the real cross-process signed ``layout.trust_nats_revocations_path`` signal between
+    ``InstallationAuthority`` and ``PartitionService``.
     """
 
     nats_dir = tmp_path / "nats"
@@ -288,7 +287,7 @@ async def test_live_connected_four_step_handover_with_operator_mode_revocation(t
                 services_host.clock,
                 credential_lifetime_seconds=300,
                 credentials_enforced=True,
-                is_nats_key_revoked=authority._ledger.is_nats_revocation_confirmed,
+                nats_revocations_path=layout.trust_nats_revocations_path,
                 reconcile_interval_seconds=0.2,
             )
             sessions.ensure_partitions = partitions.ensure_unowned_assigned
@@ -466,9 +465,8 @@ async def test_live_cutoff_and_retired_host_bulk_release_and_lifetime_wait_fallb
        ``credential_lifetime_seconds + clock_skew_seconds`` passes, then reassign as a group to
        host-c along with its placed agents.
 
-    Note: Part 1 passes ``is_nats_key_revoked=authority._ledger.is_nats_revocation_confirmed`` as
-    an in-process test seam verifying step 2b's operator-mode revocation contract pending step 11's
-    cross-process revocation signal.
+    Part 1 exercises the real cross-process signed ``layout.trust_nats_revocations_path`` signal;
+    Part 2 exercises external-server mode where ``supports_instant_revocation`` is ``False``.
     """
 
     import json
@@ -524,7 +522,7 @@ async def test_live_cutoff_and_retired_host_bulk_release_and_lifetime_wait_fallb
                 services_host.clock,
                 credential_lifetime_seconds=300,
                 credentials_enforced=True,
-                is_nats_key_revoked=authority._ledger.is_nats_revocation_confirmed,
+                nats_revocations_path=layout.trust_nats_revocations_path,
                 cut_off_grace_seconds=0.0,
             )
             sessions.ensure_partitions = partitions.ensure_unowned_assigned
@@ -688,7 +686,7 @@ async def test_live_cutoff_and_retired_host_bulk_release_and_lifetime_wait_fallb
                 fake_clock,
                 credential_lifetime_seconds=60,
                 credentials_enforced=True,
-                is_nats_key_revoked=None,
+                nats_revocations_path=layout2.trust_nats_revocations_path,
                 cut_off_grace_seconds=0.0,
             )
             sessions2.ensure_partitions = ext_partitions.ensure_unowned_assigned

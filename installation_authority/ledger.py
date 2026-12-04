@@ -214,6 +214,12 @@ class IssueLedger:
 
         return dict(self._revoked_nats_keys)
 
+    @property
+    def confirmed_nats_revocations(self) -> dict[str, int]:
+        """NATS user keys whose server revocation has been confirmed, mapped to their confirmed ``revoke_until``."""
+
+        return dict(self._confirmed_nats_revocations)
+
     def is_nats_key_revoked(self, nats_public_key: str) -> bool:
         return nats_public_key in self._revoked_nats_keys
 

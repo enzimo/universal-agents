@@ -185,29 +185,57 @@ async def bootstrap_join_connection(
     *,
     name: Optional[str] = None,
     connect_timeout: Optional[float] = None,
+    max_connect_attempts: int = 10,
+    retry_delay_seconds: float = 0.25,
 ) -> AsyncIterator[Any]:
     """Open a short-lived ``joining_host`` NATS connection on ``_INBOX.<runtime>.join`` and always close it.
 
     Enforces contract README line 1687: a joined host never reuses ``_INBOX.<runtime>.join.>``
-    after ``host.join`` completes.
+    after ``host.join`` completes. Boundedly retries transient TCP/connect errors while NATS
+    is starting (C16), while failing immediately on credential refusals.
     """
 
     from nats.aio.client import Client as NatsClient
 
     source = NatsJwtCredentialSource(bootstrap_cred.jwt, bootstrap_cred.signing_key())
-    kwargs: dict[str, Any] = {
-        "servers": list(servers),
-        "allow_reconnect": False,
-        "inbox_prefix": f"_INBOX.{runtime}.join".encode("ascii"),
-        "user_jwt_cb": source.user_jwt_cb,
-        "signature_cb": source.signature_cb,
-    }
-    if name:
-        kwargs["name"] = name
-    if connect_timeout is not None:
-        kwargs["connect_timeout"] = connect_timeout
-    nc = NatsClient()
-    await nc.connect(**kwargs)
+    attempts = max(1, int(max_connect_attempts))
+    nc: Any = None
+    last_error: Optional[BaseException] = None
+    for attempt in range(attempts):
+        auth_refused = False
+
+        async def _on_error(exc: Exception) -> None:
+            nonlocal auth_refused
+            if _is_credential_refusal(exc):
+                auth_refused = True
+
+        kwargs: dict[str, Any] = {
+            "servers": list(servers),
+            "allow_reconnect": False,
+            "inbox_prefix": f"_INBOX.{runtime}.join".encode("ascii"),
+            "user_jwt_cb": source.user_jwt_cb,
+            "signature_cb": source.signature_cb,
+            "error_cb": _on_error,
+        }
+        if name:
+            kwargs["name"] = name
+        if connect_timeout is not None:
+            kwargs["connect_timeout"] = connect_timeout
+        candidate = NatsClient()
+        try:
+            await candidate.connect(**kwargs)
+            nc = candidate
+            break
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await candidate.close()
+            if isinstance(exc, asyncio.CancelledError) or auth_refused or _is_credential_refusal(exc):
+                raise
+            last_error = exc
+            if attempt + 1 >= attempts:
+                raise
+            await asyncio.sleep(retry_delay_seconds)
+    assert nc is not None, f"bootstrap_join_connection failed: {last_error}"
     try:
         yield nc
     finally:
@@ -478,6 +506,9 @@ class NatsTransportAdapter:
                 or self._closing
             ):
                 raise RuntimeError("NATS connection is closed and cannot rotate credentials.")
+            options = getattr(nc, "options", None)
+            if isinstance(options, dict) and options.get("allow_reconnect") is False:
+                raise RuntimeError("NATS connection has allow_reconnect=False and cannot rotate credentials.")
             lifecycle.auth_refusals_since_connected = 0
             lifecycle.credential_rotating = True
             deadline = time.monotonic() + timeout
@@ -498,6 +529,10 @@ class NatsTransportAdapter:
                         raise RuntimeError("NATS connection closed while rotating credentials.")
                     if self._credential_source.last_presented_generation >= target_gen:
                         break
+                if self._credential_source.last_presented_generation < target_gen:
+                    raise RuntimeError(
+                        "NATS reconnect completed without presenting the updated credentials."
+                    )
             finally:
                 lifecycle.credential_rotating = False
                 if lifecycle.reconnect_event is event:

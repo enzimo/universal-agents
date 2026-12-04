@@ -121,6 +121,7 @@ TRUST_READERS_DIRNAME = "readers"
 TRUST_BOOTSTRAP_FILENAME = "bootstrap.json"
 TRUST_EXPECTED_HOSTS_FILENAME = "expected-hosts.json"
 TRUST_DELIVERY_REF_KEY_FILENAME = "delivery-ref.key.json"
+TRUST_NATS_REVOCATIONS_FILENAME = "nats-revocations.json"
 # A host's runtime id names its key folder: one subject token, so it can never climb out.
 _RUNTIME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # Long tool output offloaded from conversation turns (not chat messages); each
@@ -512,6 +513,18 @@ class InstanceLayout:
         """The hosts the launcher started and their public keys; the authority approves their joins."""
 
         return self.trust_dir / TRUST_EXPECTED_HOSTS_FILENAME
+
+    @property
+    def trust_nats_revocations_path(self) -> Path:
+        """Authority-signed signal of confirmed NATS user key revocations (``custom_transport.protocol1.nats_revocations_signal``).
+
+        Written by the installation authority (0600) and verified by ``team_services.partitions``
+        so partition handovers can complete promptly on the bundled NATS server without an
+        in-process hook, while failing closed to the credential-lifetime wait on external servers
+        or when damaged.
+        """
+
+        return self.trust_dir / TRUST_NATS_REVOCATIONS_FILENAME
 
     def host_trust_dir(self, runtime: str) -> Path:
         """One host's keys and the trust records it keeps across restarts."""

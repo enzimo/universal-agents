@@ -2636,6 +2636,8 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         return
     if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
         return
+    if host.adapter is None:
+        host.adapter = adapter
     try:
         nc = adapter.nats_connection
     except RuntimeError:
@@ -2741,6 +2743,8 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                         agent, envelope=env, routing_key=route
                     )
                 )
+        if host.adapter is None:
+            host.adapter = adapter
         try:
             nc = adapter.nats_connection
         except RuntimeError:

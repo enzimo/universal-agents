@@ -217,6 +217,9 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
     await preparing
     assert host.records is not None  # start() made them
     sessions = SessionService(host.records, live.trust, live.identity.installation, host.clock, host.logger)
+    nats_revocations_path = (
+        host.layout.trust_nats_revocations_path if getattr(host, "layout", None) is not None else None
+    )
     partitions = PartitionService(
         host.records,
         live.trust,
@@ -226,6 +229,7 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         host.clock,
         host.logger,
         credential_lifetime_seconds=credential_lifetime_seconds,
+        nats_revocations_path=nats_revocations_path,
         held_partition_owners=getattr(sessions, "held_partition_owners", None),
     )
     sessions.ensure_partitions = partitions.ensure_unowned_assigned

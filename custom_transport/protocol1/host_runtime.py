@@ -77,6 +77,7 @@ from custom_transport.nats_adapter import (
 )
 from custom_transport.protocol1.bootstrap import read_bundle
 from custom_transport.protocol1.host_keys import (
+    KeyFileError,
     discard_pending_nats_key,
     load_host_keys,
     promote_pending_nats_key,
@@ -86,6 +87,7 @@ from custom_transport.protocol1.host_keys import (
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.nats_operator import (
+    host_bootstrap_nats_path,
     load_host_bootstrap_nats_credential,
     load_host_nats_credential,
     write_host_nats_credential,
@@ -272,11 +274,24 @@ class MessageHost:
 
         assert self.adapter is not None
         runtime = self.profile.runtime
-        persisted = load_host_nats_credential(self.layout, runtime)
+        try:
+            persisted = load_host_nats_credential(self.layout, runtime)
+        except KeyFileError as exc:
+            self.logger.warning(
+                "Persisted NATS host credential is damaged; falling back to bootstrap join. "
+                "event=protocol1_persisted_nats_cred_damaged runtime=%s error=%s",
+                runtime,
+                exc,
+            )
+            persisted = None
+        has_bootstrap = host_bootstrap_nats_path(self.layout, runtime).exists()
+        # Require at least 30s remaining when a fresh bootstrap credential is available so host.join
+        # cannot expire mid-handshake; when no bootstrap file exists, allow down to 5s (C16).
+        min_margin = timedelta(seconds=30 if has_bootstrap else 5)
         if (
             persisted is not None
             and persisted.nats_public_key == keys.nats_public_key
-            and persisted.expires_at > now + timedelta(seconds=5)
+            and persisted.expires_at > now + min_margin
         ):
             self.adapter.set_credential_source(NatsJwtCredentialSource(persisted.jwt, keys.nats_signing_key()))
             try:

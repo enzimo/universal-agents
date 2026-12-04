@@ -816,6 +816,11 @@ class TrustStore:
                                at="/writer/key_id")
         return certificate.public_key, certificate
 
+    def authority_anchor_key(self, key_id: str) -> Optional[Ed25519PublicKey]:
+        """The trusted public key for ``key_id`` of this installation's authority, or ``None`` if unknown."""
+
+        return self._anchors.get(key_id)
+
     def _authority_key(self, installation: str, key_id: str, record: str) -> Ed25519PublicKey:
         if installation == self.installation:
             key = self._anchors.get(key_id)

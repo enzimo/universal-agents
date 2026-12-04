@@ -189,6 +189,247 @@ async def test_c06_rotate_credentials_fails_fast_when_closed_and_downgrades_rota
     assert any("event=nats_reconnected_credential_rotation" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_c14_rotate_credentials_refuses_no_reconnect_and_unpresented_generation() -> None:
+    """C14: fail fast if allow_reconnect=False or reconnect finishes without presenting the new JWT."""
+
+    key1 = NatsSigningKey.generate("user")
+    key2 = NatsSigningKey.generate("user")
+    source = NatsJwtCredentialSource("jwt-one", key1)
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"], name="c14-test", credential_source=source)
+    )
+
+    class NoReconnectClient:
+        is_closed = False
+        is_connected = True
+        options = {"allow_reconnect": False}
+
+    adapter._nc = NoReconnectClient()
+    with pytest.raises(RuntimeError, match="allow_reconnect=False"):
+        await adapter.rotate_credentials("jwt-two", key2, timeout=0.5)
+
+    class StaleReconnectClient:
+        is_closed = False
+        is_connected = True
+        connected_url = "nats://127.0.0.1:4222"
+        last_error = None
+        options = {"allow_reconnect": True}
+        stats = {"reconnects": 1}
+
+        async def force_reconnect(self) -> None:
+            # Simulates a reconnect that never invokes signature_cb/user_jwt_cb with the new generation.
+            await adapter._handle_nats_reconnected(adapter._lifecycle)
+
+    adapter._nc = StaleReconnectClient()
+    with pytest.raises(RuntimeError, match="without presenting the updated credentials"):
+        await adapter.rotate_credentials("jwt-three", key2, timeout=1.0)
+    assert adapter._lifecycle.credential_rotating is False
+
+
+@pytest.mark.asyncio
+async def test_c16_bootstrap_join_connection_retries_transient_errors_but_not_auth_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C16: transient TCP errors retry boundedly; credential refusals fail immediately on attempt 1."""
+
+    import nats.aio.client as nats_client
+    from nats.errors import Error as NatsError
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    _, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    boot_cred = write_host_bootstrap_nats_credential(layout, signing_keys, runtime="team-services", lifetime_seconds=300)
+
+    attempts = 0
+
+    class FlakyClient:
+        async def connect(self, **_kwargs: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise ConnectionRefusedError("NATS still starting")
+
+        async def close(self) -> None:
+            return
+
+    monkeypatch.setattr(nats_client, "Client", FlakyClient)
+    async with bootstrap_join_connection(
+        ["nats://127.0.0.1:4222"],
+        "team-services",
+        boot_cred,
+        max_connect_attempts=5,
+        retry_delay_seconds=0.01,
+    ) as nc:
+        assert isinstance(nc, FlakyClient)
+    assert attempts == 3
+
+    auth_attempts = 0
+
+    class AuthRefusingClient:
+        async def connect(self, **_kwargs: Any) -> None:
+            nonlocal auth_attempts
+            auth_attempts += 1
+            raise NatsError("nats: 'Authorization Violation'")
+
+        async def close(self) -> None:
+            return
+
+    monkeypatch.setattr(nats_client, "Client", AuthRefusingClient)
+    with pytest.raises(NatsError, match="Authorization Violation"):
+        async with bootstrap_join_connection(
+            ["nats://127.0.0.1:4222"],
+            "team-services",
+            boot_cred,
+            max_connect_attempts=5,
+            retry_delay_seconds=0.01,
+        ):
+            pass
+    assert auth_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_c17_credential_upkeep_loop_rotates_main_sys_and_trust_readers(tmp_path: Path) -> None:
+    """C05/C17: _credential_upkeep_loop proactively rotates authority main, $SYS, and TrustReader JWTs."""
+
+    from custom_transport.protocol1.nats_operator import (
+        ensure_trust_reader_nats_key,
+        load_authority_nats_credential,
+        load_trust_reader_nats_credential,
+        write_trust_reader_nats_credential,
+    )
+    from installation_authority.process import _credential_upkeep_loop
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    ensure_trust_reader_nats_key(layout, "secure-tool-broker")
+    old_time = datetime.now(timezone.utc) - timedelta(seconds=50)
+    write_trust_reader_nats_credential(
+        layout, signing_keys, reader_id="secure-tool-broker", lifetime_seconds=60, now=old_time
+    )
+
+    rotated_main: list[str] = []
+    rotated_sys: list[str] = []
+
+    class FakeAdapter:
+        def __init__(self, bucket: list[str]) -> None:
+            self._bucket = bucket
+
+        async def rotate_credentials(self, new_jwt: str, _key: Any, **_kwargs: Any) -> None:
+            self._bucket.append(new_jwt)
+
+    stop = asyncio.Event()
+    # Pretend main and $SYS JWTs were issued 50s ago with a 60s lifetime (> 2/3 = 40s).
+    stale_mono = time.monotonic() - 50.0
+    main_issued_at = [stale_mono]
+    sys_issued_at = [stale_mono]
+
+    task = asyncio.create_task(
+        _credential_upkeep_loop(
+            stop=stop,
+            layout=layout,
+            account_signing_keys=signing_keys,
+            operator_keys=op_keys,
+            host_keys=auth_host_keys,
+            installation="inst-c17",
+            teams=("team_a",),
+            credential_lifetime_seconds=6,
+            main_adapter=FakeAdapter(rotated_main),  # type: ignore[arg-type]
+            sys_adapter=FakeAdapter(rotated_sys),  # type: ignore[arg-type]
+            main_issued_at=main_issued_at,
+            sys_issued_at=sys_issued_at,
+        )
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while (not rotated_main or not rotated_sys) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+    finally:
+        stop.set()
+        await task
+
+    assert len(rotated_main) >= 1
+    assert len(rotated_sys) >= 1
+    assert load_authority_nats_credential(layout).jwt == rotated_main[-1]
+    assert load_trust_reader_nats_credential(layout, "secure-tool-broker").expires_at > datetime.now(timezone.utc)
+
+
+def test_c17_run_installation_authority_bundled_wires_sys_adapter_and_operator_revoker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: run_installation_authority connects sys_adapter and passes OperatorModeRevoker in bundled mode."""
+
+    from types import SimpleNamespace
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    import installation_authority.process as authority_process
+
+    config = GatewayInstanceConfig.create(
+        instance_name="bundled-auth",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_b",
+        timezone="UTC",
+    )
+    layout = config.layout
+    ensure_bundled_nats_operator_keys(layout)
+    authority_keys, _ = ensure_authority_keys(layout, "inst-bundled")
+    ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    write_bundle(
+        layout.trust_bootstrap_path,
+        BootstrapBundle(
+            authority_keys.installation,
+            ((authority_keys.key_id, authority_keys.public_key_text),),
+            partitions=config.transport.queues.partitions,
+        ),
+    )
+
+    created_adapters: list[Any] = []
+    captured_authority_kwargs: dict[str, Any] = {}
+
+    class RecordingAdapter:
+        def __init__(self, *, config: Any, **_kwargs: Any) -> None:
+            self.config = config
+            self.nats_connection = SimpleNamespace(name=config.name)
+            self.connected_flag = False
+            self.closed_flag = False
+            created_adapters.append(self)
+
+        async def connect(self) -> None:
+            self.connected_flag = True
+
+        async def close(self) -> None:
+            self.closed_flag = True
+
+    class RecordingAuthority:
+        def __init__(self, *_args: Any, **kwargs: Any) -> None:
+            captured_authority_kwargs.update(kwargs)
+
+        async def start(self, _nc: Any, *, teams: Any) -> None:
+            assert list(teams) == ["team_b"]
+
+        async def keep_current(self) -> None:
+            await asyncio.Event().wait()
+
+        async def follow_placements(self, stop: asyncio.Event) -> None:
+            stop.set()
+
+        async def watch_delivery_advisories(self, stop: asyncio.Event) -> None:
+            await stop.wait()
+
+    monkeypatch.setattr(authority_process, "NatsTransportAdapter", RecordingAdapter)
+    monkeypatch.setattr(authority_process, "InstallationAuthority", RecordingAuthority)
+
+    asyncio.run(authority_process.run_installation_authority(config))
+
+    assert len(created_adapters) == 2
+    assert all(a.connected_flag and a.closed_flag for a in created_adapters)
+    assert created_adapters[0].config.name.endswith("-installation-authority")
+    assert created_adapters[1].config.name.endswith("-installation-authority-sys")
+    assert isinstance(captured_authority_kwargs["revoker"], OperatorModeRevoker)
+    assert captured_authority_kwargs["nats_account_public_key"]
+    assert captured_authority_kwargs["nats_account_signing_key"] is not None
+
+
 @pytest.mark.parametrize(
     ("lifetime", "expected_max"),
     [
@@ -209,9 +450,10 @@ def test_c05_credential_rotation_tick_always_beats_two_thirds_lifetime(
 def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_closing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C02: a thread worker on another loop inside the lead process reuses host.adapter."""
+    """C02/C17: UniversalAgent._connect_nats() on a worker thread reuses host.adapter without connect/close."""
 
     import threading
+    from types import SimpleNamespace
 
     from custom_agents.agent_host import AgentProcessHost
     from custom_agents.agent_requests import configure_process_host
@@ -233,58 +475,104 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
         )
         configure_process_host(host)
         try:
-            # Verify the C02 branch directly using a minimal stand-in agent on a worker thread.
             worker_seen: dict[str, Any] = {}
 
             class MinimalWorker:
                 id = "agent_worker_1"
                 team_id = "team_a"
                 is_team_lead = False
+                user_name_postfix = "user"
+                user_queue_postfix = "user_queue"
+                named_agent_type_queue_map: dict[str, str] = {}
                 _activity_client = None
                 _runtime_loop = None
-                _should_exit = None
                 _local_schedule_task = None
                 _self_refresh_task = None
                 _scheduler_task = None
+                _local_team_runtime = None
+                _protocol1_work_bridge = None
+                _worker_ready = False
                 _logger = logging.getLogger("test_c02")
 
                 def __init__(self) -> None:
-                    self.team_comms = type("Comms", (), {"nats_adapter": None})()
+                    self.team_comms = SimpleNamespace(
+                        nats_adapter=None,
+                        _ensure_nats_adapter=lambda *_a, **_kw: (_ for _ in ()).throw(
+                            AssertionError("worker must not create a new NatsTransportAdapter")
+                        ),
+                    )
+                    self.task_manager = SimpleNamespace(_db_path=str(tmp_path / "db.sqlite"), storage_settings=None)
                     self._should_exit = asyncio.Event()
+
+                def _bind_task_manager_authority_verifier(self) -> None:
+                    return
+
+                def _ensure_schedule_store(self) -> None:
+                    return
 
                 def _cancel_scheduler_pass(self) -> None:
                     return
 
                 async def _refresh_self_agent_state(self, *, is_exiting: bool = False) -> None:
-                    worker_seen["refreshed_exit"] = is_exiting
+                    if is_exiting:
+                        worker_seen["refreshed_exit"] = True
 
+                async def _recover_runtime_after_restart(self) -> None:
+                    return
+
+                async def _self_refresh_loop(self) -> None:
+                    await self._should_exit.wait()
+
+                async def _scheduler_loop(self) -> None:
+                    await self._should_exit.wait()
+
+                async def _cleanup_nats_runtime_on_exit(
+                    self, adapter: Any, *, close_adapter: bool = True
+                ) -> None:
+                    worker_seen["cleanup_close_adapter"] = close_adapter
+                    await UniversalAgent._cleanup_nats_runtime_on_exit(
+                        self, adapter, close_adapter=close_adapter  # type: ignore[arg-type]
+                    )
+
+            def _fake_attach(agent: Any, adapter: Any) -> None:
+                worker_seen["attached_adapter"] = adapter
+                # Signal immediate clean exit right after attach_agent runs.
+                agent._should_exit.set()
+
+            monkeypatch.setattr("custom_agents.strands_agent.assign_partition_agent_id", AsyncMock())
+            monkeypatch.setattr("custom_agents.strands_agent.attach_agent", _fake_attach)
+            monkeypatch.setattr("custom_agents.strands_agent.AgentStateStore", lambda **_kw: SimpleNamespace())
+            monkeypatch.setattr("custom_agents.strands_agent.install_custody_listeners", lambda *_a, **_kw: None)
+            monkeypatch.setattr("custom_agents.strands_agent.schedule_pending_work", lambda *_a, **_kw: None)
+            monkeypatch.setattr("custom_agents.strands_agent.report_agent_state", lambda *_a, **_kw: None)
+            monkeypatch.setattr("custom_agents.strands_agent.report_restored_work", lambda *_a, **_kw: None)
             monkeypatch.setattr("custom_agents.strands_agent.close_pending_work", AsyncMock())
             monkeypatch.setattr("custom_agents.strands_agent.unregister_local_worker", lambda _id: None)
             monkeypatch.setattr("custom_agents.strands_agent._stop_local_team_members", AsyncMock())
             monkeypatch.setattr("custom_agents.strands_agent.detach_agent", AsyncMock())
-
-            async def _exercise_worker_cleanup() -> None:
-                worker = MinimalWorker()
-                worker._runtime_loop = asyncio.get_running_loop()
-                assert host.loop is not worker._runtime_loop
-                # Simulate C02 adapter reuse and exit cleanup with close_adapter=False.
-                worker.team_comms.nats_adapter = host.adapter
-                await UniversalAgent._cleanup_nats_runtime_on_exit(worker, shared_adapter, close_adapter=False)  # type: ignore[arg-type]
-                worker_seen["adapter"] = worker.team_comms.nats_adapter
+            monkeypatch.setattr("custom_agents.delegated_work_runtime.register_delegated_task_endings", lambda *_a: None)
+            monkeypatch.setattr("custom_agents.delegated_work_runtime.report_held_delegated_tasks", AsyncMock())
+            monkeypatch.setattr("custom_agents.orphaned_subtasks.register_parent_end_stops", lambda *_a: None)
+            monkeypatch.setattr("custom_agents.agent_instantiation_service.update_runtime_launch", lambda *_a, **_kw: None)
+            monkeypatch.setattr("custom_agents.agent_team_runtime.register_local_worker", lambda *_a: None)
 
             errors: list[BaseException] = []
 
             def _thread_target() -> None:
                 try:
-                    asyncio.run(_exercise_worker_cleanup())
+                    worker = MinimalWorker()
+                    asyncio.run(UniversalAgent._connect_nats(worker))  # type: ignore[arg-type]
+                    worker_seen["adapter"] = worker.team_comms.nats_adapter
                 except BaseException as exc:
                     errors.append(exc)
 
             t = threading.Thread(target=_thread_target)
             t.start()
             t.join(timeout=10)
-            assert not errors
+            assert not errors, errors
+            assert worker_seen["attached_adapter"] is shared_adapter
             assert worker_seen["adapter"] is shared_adapter
+            assert worker_seen["cleanup_close_adapter"] is False
             assert worker_seen["refreshed_exit"] is True
             assert shared_adapter.connect.await_count == 0
             assert shared_adapter.close.await_count == 0

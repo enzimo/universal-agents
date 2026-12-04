@@ -32,7 +32,7 @@ from custom_transport.nats_adapter import (
     NatsTransportAdapter,
     NatsTransportConfig,
 )
-from custom_transport.protocol1.bootstrap import read_bundle
+from custom_transport.protocol1.bootstrap import BootstrapError, read_bundle
 from custom_transport.protocol1.host_keys import KeyFileError, load_authority_keys, load_host_keys
 from custom_transport.protocol1.joining import certificate_agent_types
 from custom_transport.protocol1.nats_operator import (
@@ -224,7 +224,7 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
         authority_keys = load_authority_keys(layout)
         host_keys = load_host_keys(layout, AUTHORITY_RUNTIME)
         bundle = read_bundle(layout.trust_bootstrap_path)
-    except (KeyFileError, FileNotFoundError, ValueError) as exc:
+    except (BootstrapError, KeyFileError, FileNotFoundError, ValueError) as exc:
         _LOGGER.error(
             "The installation authority cannot start without valid NATS operator-mode keys and bootstrap bundle. "
             "event=installation_authority_start_refused reason=%s %s",
