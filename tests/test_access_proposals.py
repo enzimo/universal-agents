@@ -17,7 +17,6 @@ import json
 from pathlib import Path
 
 import pytest
-from strands.interrupt import InterruptException
 
 from access_catalog.catalog import CatalogSource
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
@@ -27,7 +26,7 @@ from access_control.entities import agent_role_resolver
 from access_control.identity import ContextVerifier
 from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.requests import AccessRequests
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     AccessReviewChoice,
@@ -42,8 +41,8 @@ from custom_messages.contracts.access_v2 import (
     SubjectKind,
     SubjectRefV1,
 )
-from custom_tools.providers import access as access_tools
 from custom_tools.providers.access_proposals import get_proposal_status, propose_access_change
+from custom_tools.runtime_context import get_agent_ref, task_work
 from tests.task_work_support import set_agent_ref
 from secure_tool_broker.access_gate import REASON_ACCOUNT_LINK_MISSING, REASON_UNLISTED_HOST, BrokerAccessGate
 from storage.access_repository import AccessRepository
@@ -125,9 +124,9 @@ def test_an_unconfirmed_proposal_is_reconciled_after_reopening_the_store(world, 
     lead, requests, _gate, instance, service = world
     set_agent_ref(lead)
     context = Context("tooluse-uncertain-proposal")
-    with pytest.raises(InterruptException):
-        propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = propose(context)
+    assert waiting["status"] == "waiting"
+    request_id = waiting["request_id"]
     with uncertain_store(monkeypatch, service.store, "apply_together", committed=committed):
         with pytest.raises(DecisionOutcomeUnknown, match="could not yet confirm"):
             requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE)
@@ -156,9 +155,9 @@ def test_failed_proposal_cleanup_keeps_its_record_until_a_retry_succeeds(world, 
     lead, requests, _gate, instance, service = world
     set_agent_ref(lead)
     context = Context("tooluse-proposal-cleanup-retry")
-    with pytest.raises(InterruptException):
-        propose(context)
-    request_id = context.raised[0]["access_request_id"]
+    waiting = propose(context)
+    assert waiting["status"] == "waiting"
+    request_id = waiting["request_id"]
     with uncertain_store(monkeypatch, service.store, "apply_together"):
         with pytest.raises(HandDownRefused):
             requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE)
@@ -193,23 +192,28 @@ def boa(gate: BrokerAccessGate, method: str, url: str):
     )
 
 
+def _run_proposal(coro) -> dict:
+    agent = get_agent_ref()
+    task_id = getattr(agent, "test_task_id", "task-TeamArchitect")
+    with task_work(task_id, can_pause=True):
+        return json.loads(asyncio.run(coro))
+
+
 def propose(context: Context, **extra) -> dict:
-    return json.loads(
-        asyncio.run(
-            propose_access_change(
-                title="Restart the Control Center stack from Portainer",
-                reason="BOA must restart the Control Center stack when its health check fails.",
-                tool_context=context,
-                tools=[PORTAINER],
-                # Workers keep no lasting access: TeamArchitect keeps it and hands it
-                # on to BackgroundOperationsAgent's tasks ("access follows the work").
-                grants=[
-                    {"agent_type": "TeamArchitect", "target": {"kind": "tool", "id": "http:portainer"},
-                     "level": "write", "delegation_depth": 1, "reason": "BOA restarts stacks"},
-                ],
-                account_links=[{"tool_id": "http:portainer", "owner": "team", "purpose": "Restart the stack"}],
-                **extra,
-            )
+    return _run_proposal(
+        propose_access_change(
+            title="Restart the Control Center stack from Portainer",
+            reason="BOA must restart the Control Center stack when its health check fails.",
+            tool_context=context,
+            tools=[PORTAINER],
+            # Workers keep no lasting access: TeamArchitect keeps it and hands it
+            # on to BackgroundOperationsAgent's tasks ("access follows the work").
+            grants=[
+                {"agent_type": "TeamArchitect", "target": {"kind": "tool", "id": "http:portainer"},
+                 "level": "write", "delegation_depth": 1, "reason": "BOA restarts stacks"},
+            ],
+            account_links=[{"tool_id": "http:portainer", "owner": "team", "purpose": "Restart the stack"}],
+            **extra,
         )
     )
 
@@ -220,10 +224,9 @@ def test_teamlead_goes_from_no_portainer_tool_to_boa_restarting_a_stack(world) -
     set_agent_ref(lead)
     context = Context("tooluse-propose")
 
-    with pytest.raises(InterruptException):
-        propose(context)
-    [paused] = context.raised
-    request = service.store.get_request(paused["access_request_id"])
+    waiting = propose(context)
+    assert waiting["status"] == "waiting"
+    request = service.store.get_request(waiting["request_id"])
     rows = {row.item_id: row for row in request.change.items}
     assert request.status is AccessRequestStatus.WAITING and request.change.kind == ACCESS_PROPOSAL_KIND
     assert "new_host" in rows["tool-0"].flags and "can_hand_on" in rows["grant-0"].flags
@@ -240,11 +243,8 @@ def test_teamlead_goes_from_no_portainer_tool_to_boa_restarting_a_stack(world) -
     assert grant.delegation_depth == 1 and grant.for_person_id == OWNER.person_id
     assert holder_links(world) == ["http:portainer"], "the gateway opens this form for the approver"
 
-    # The resumed tool call reports what was applied.
-    context.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
-        service.store.get_request(request.request_id)
-    )
-    result = propose(context)
+    # Checking proposal status (or re-checking the proposal) reports what was applied.
+    result = json.loads(get_proposal_status(waiting["proposal_id"]))
     assert result["status"] == "applied" and set(result["grant_ids"]) == set(decided.grant_ids)
     # The gateway sends the decision after the approver's form ended; it says what was linked.
     assert result["account_links"] == [{"tool_id": "http:portainer", "owner": "team", "linked": False}]
@@ -284,21 +284,21 @@ def test_a_failure_while_storing_leaves_no_tool_and_no_grants(world, monkeypatch
     lead, requests, gate, instance, service = world
     set_agent_ref(lead)
     context = Context("tooluse-propose-2")
-    with pytest.raises(InterruptException):
-        propose(context)
-    [paused] = context.raised
+    waiting = propose(context)
+    assert waiting["status"] == "waiting"
+    request_id = waiting["request_id"]
 
     def broken(*_args, **_kwargs):
         raise ValueError("disk full")
 
     monkeypatch.setattr(service.store, "apply_together", broken)
     with pytest.raises(HandDownRefused, match="nothing changed"):
-        requests().decide(paused["access_request_id"], OWNER, AccessReviewChoice.APPROVE)
+        requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE)
 
     tools_dir = instance / "control" / "access" / "tools"
     assert not any(tools_dir.glob("*.yaml")) if tools_dir.exists() else True
     assert service.store.list_team(TEAM) == []
-    assert service.store.get_request(paused["access_request_id"]).status is AccessRequestStatus.WAITING
+    assert service.store.get_request(request_id).status is AccessRequestStatus.WAITING
     assert boa(gate, "post", RESTART).reason_code == REASON_UNLISTED_HOST
 
 
@@ -307,9 +307,9 @@ def test_proposals_are_decided_by_administrators_and_checked_before_review(world
     set_agent_ref(lead)
     member = type(OWNER)("member-1", TEAM, ("member",))
     context = Context("tooluse-propose-3")
-    with pytest.raises(InterruptException):
-        propose(context)
-    request = service.store.get_request(context.raised[0]["access_request_id"])
+    waiting = propose(context)
+    assert waiting["status"] == "waiting"
+    request = service.store.get_request(waiting["request_id"])
     assert not requests().may_decide(member, request)
 
     refused = json.loads(
@@ -350,15 +350,13 @@ def test_proposals_are_decided_by_administrators_and_checked_before_review(world
 
 
 def _propose_tool_change(context: Context, changed_tool: dict, **extra) -> dict:
-    return json.loads(
-        asyncio.run(
-            propose_access_change(
-                title="Update Portainer hosts and add gate credential",
-                reason="Portainer moved behind a Cloudflare gate and gained a mirror host.",
-                tool_context=context,
-                tool_changes=[changed_tool],
-                **extra,
-            )
+    return _run_proposal(
+        propose_access_change(
+            title="Update Portainer hosts and add gate credential",
+            reason="Portainer moved behind a Cloudflare gate and gained a mirror host.",
+            tool_context=context,
+            tool_changes=[changed_tool],
+            **extra,
         )
     )
 
@@ -371,11 +369,9 @@ def test_tool_change_proposal_end_to_end_replaces_file_enforces_gate_and_outdate
 
     # 1. Create the initial Portainer tool via proposal and link its team account.
     c1 = Context("tooluse-initial-portainer")
-    with pytest.raises(InterruptException):
-        propose(c1)
-    r1 = requests().decide(
-        c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",)
-    )
+    w1 = propose(c1)
+    assert w1["status"] == "waiting"
+    r1 = requests().decide(w1["request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
     assert r1.applied_at_utc is not None
     service.store.create_link(
         AccountLinkV1(
@@ -404,20 +400,20 @@ def test_tool_change_proposal_end_to_end_replaces_file_enforces_gate_and_outdate
         ],
     }
     c2 = Context("tooluse-change-portainer")
-    with pytest.raises(InterruptException):
-        _propose_tool_change(
-            c2,
-            updated_portainer,
-            account_links=[
-                {
-                    "tool_id": "http:portainer",
-                    "owner": "team",
-                    "purpose": "Pass the Cloudflare gate.",
-                    "link_purpose": "gate",
-                }
-            ],
-        )
-    req2 = service.store.get_request(c2.raised[0]["access_request_id"])
+    w2 = _propose_tool_change(
+        c2,
+        updated_portainer,
+        account_links=[
+            {
+                "tool_id": "http:portainer",
+                "owner": "team",
+                "purpose": "Pass the Cloudflare gate.",
+                "link_purpose": "gate",
+            }
+        ],
+    )
+    assert w2["status"] == "waiting"
+    req2 = service.store.get_request(w2["request_id"])
     rows = {row.item_id: row for row in req2.change.items}
     assert "change-0" in rows and "change-0-host-added-0" in rows
     assert "new_host" in rows["change-0-host-added-0"].flags
@@ -432,21 +428,7 @@ def test_tool_change_proposal_end_to_end_replaces_file_enforces_gate_and_outdate
     # 3. Approve: file is replaced atomically and catalog reloads.
     decided = requests().decide(req2.request_id, OWNER, AccessReviewChoice.APPROVE)
     assert decided.applied_at_utc is not None
-    c2.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
-        service.store.get_request(req2.request_id)
-    )
-    resumed = _propose_tool_change(
-        c2,
-        updated_portainer,
-        account_links=[
-            {
-                "tool_id": "http:portainer",
-                "owner": "team",
-                "purpose": "Pass the Cloudflare gate.",
-                "link_purpose": "gate",
-            }
-        ],
-    )
+    resumed = json.loads(get_proposal_status(w2["proposal_id"]))
     assert resumed["status"] == "applied"
     assert resumed["account_links"] == [
         {"tool_id": "http:portainer", "owner": "team", "linked": False, "link_purpose": "gate"}
@@ -483,18 +465,18 @@ def test_tool_change_rollback_on_same_open_repository_and_conflict_after_review(
     set_agent_ref(lead)
 
     c1 = Context("tooluse-seed-portainer")
-    with pytest.raises(InterruptException):
-        propose(c1)
-    requests().decide(c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
+    w1 = propose(c1)
+    assert w1["status"] == "waiting"
+    requests().decide(w1["request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
 
     tool_file = instance / "control" / "access" / "tools" / "proposed-http-portainer.yaml"
     original_bytes = tool_file.read_bytes()
 
     updated = {**PORTAINER, "hosts": ["portainer.example.test", "portainer-v2.example.test"]}
     c2 = Context("tooluse-change-rollback")
-    with pytest.raises(InterruptException):
-        _propose_tool_change(c2, updated)
-    req_id = c2.raised[0]["access_request_id"]
+    w2 = _propose_tool_change(c2, updated)
+    assert w2["status"] == "waiting"
+    req_id = w2["request_id"]
 
     # Simulate apply_together failure on the SAME open AccessRepository (C18: no reopen before reconcile).
     def broken(*_args, **_kwargs):
@@ -527,17 +509,17 @@ def test_unconfirmed_tool_change_is_reconciled_after_reopening_the_store(world, 
     lead, requests, _gate, instance, service = world
     set_agent_ref(lead)
     c1 = Context("tooluse-seed-reopen")
-    with pytest.raises(InterruptException):
-        propose(c1)
-    requests().decide(c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
+    w1 = propose(c1)
+    assert w1["status"] == "waiting"
+    requests().decide(w1["request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
     tool_file = instance / "control" / "access" / "tools" / "proposed-http-portainer.yaml"
     original_bytes = tool_file.read_bytes()
 
     updated = {**PORTAINER, "hosts": ["portainer.example.test", "portainer-reopen.example.test"]}
     c2 = Context("tooluse-change-reopen")
-    with pytest.raises(InterruptException):
-        _propose_tool_change(c2, updated)
-    req_id = c2.raised[0]["access_request_id"]
+    w2 = _propose_tool_change(c2, updated)
+    assert w2["status"] == "waiting"
+    req_id = w2["request_id"]
 
     with uncertain_store(monkeypatch, service.store, "apply_together", committed=committed):
         with pytest.raises(DecisionOutcomeUnknown, match="could not yet confirm"):
@@ -653,24 +635,24 @@ def test_tool_change_removing_blocked_route_warns_on_card_and_reports_stale_bloc
         ],
     }
     c1 = Context("tooluse-seed-block-route")
-    with pytest.raises(InterruptException):
-        asyncio.run(
-            propose_access_change(
-                title="Add Portainer with routes",
-                reason="Manage stacks",
-                tool_context=c1,
-                tools=[portainer_with_route],
-                grants=[
-                    {
-                        "agent_type": "TeamArchitect",
-                        "target": {"kind": "tool", "id": "http:portainer"},
-                        "level": "write",
-                        "delegation_depth": 1,
-                    }
-                ],
-            )
+    w1 = _run_proposal(
+        propose_access_change(
+            title="Add Portainer with routes",
+            reason="Manage stacks",
+            tool_context=c1,
+            tools=[portainer_with_route],
+            grants=[
+                {
+                    "agent_type": "TeamArchitect",
+                    "target": {"kind": "tool", "id": "http:portainer"},
+                    "level": "write",
+                    "delegation_depth": 1,
+                }
+            ],
         )
-    requests().decide(c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
+    )
+    assert w1["status"] == "waiting"
+    requests().decide(w1["request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
 
     # Administrator blocks one route for a worker type.
     block = GrantV1(
@@ -693,9 +675,9 @@ def test_tool_change_removing_blocked_route_warns_on_card_and_reports_stale_bloc
         ],
     }
     c2 = Context("tooluse-remove-blocked-route")
-    with pytest.raises(InterruptException):
-        _propose_tool_change(c2, updated)
-    req_id = c2.raised[0]["access_request_id"]
+    w2 = _propose_tool_change(c2, updated)
+    assert w2["status"] == "waiting"
+    req_id = w2["request_id"]
 
     waiting = service.store.get_request(req_id)
     assert waiting is not None and waiting.change is not None
@@ -750,16 +732,16 @@ def test_proposal_link_states_reports_not_linked_when_old_links_are_outdated_aft
         "gate_injections": [{"placement": "header", "name": "X-Gate-Old", "field": "gate_secret"}],
     }
     c1 = Context("tooluse-f2-seed")
-    with pytest.raises(InterruptException):
-        asyncio.run(
-            propose_access_change(
-                title="Add gated Portainer",
-                reason="Manage stacks",
-                tool_context=c1,
-                tools=[initial],
-            )
+    w1 = _run_proposal(
+        propose_access_change(
+            title="Add gated Portainer",
+            reason="Manage stacks",
+            tool_context=c1,
+            tools=[initial],
         )
-    requests().decide(c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE)
+    )
+    assert w1["status"] == "waiting"
+    requests().decide(w1["request_id"], OWNER, AccessReviewChoice.APPROVE)
 
     service.store.create_link(
         AccountLinkV1(
@@ -801,37 +783,29 @@ def test_proposal_link_states_reports_not_linked_when_old_links_are_outdated_aft
         "gate_injections": [{"placement": "header", "name": "X-Gate-V2", "field": "gate_secret"}],
     }
     c2 = Context("tooluse-f2-update")
-    with pytest.raises(InterruptException):
-        asyncio.run(
-            propose_access_change(
-                title="Rotate Portainer headers",
-                reason="Proxy moved to new headers",
-                tool_context=c2,
-                tool_changes=[updated],
-                account_links=[
-                    {"tool_id": "http:portainer", "owner": "team", "purpose": "Re-link team account"},
-                    {
-                        "tool_id": "http:portainer",
-                        "owner": "team",
-                        "purpose": "Re-link team gate",
-                        "link_purpose": "gate",
-                    },
-                ],
-            )
-        )
-    requests().decide(c2.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE)
-
-    # Approver declined/expired both follow-up forms so only the old links remain ACTIVE.
-    resumed = json.loads(
-        asyncio.run(
-            propose_access_change(
-                title="Rotate Portainer headers",
-                reason="Proxy moved to new headers",
-                tool_context=c2,
-                tool_changes=[updated],
-            )
+    w2 = _run_proposal(
+        propose_access_change(
+            title="Rotate Portainer headers",
+            reason="Proxy moved to new headers",
+            tool_context=c2,
+            tool_changes=[updated],
+            account_links=[
+                {"tool_id": "http:portainer", "owner": "team", "purpose": "Re-link team account"},
+                {
+                    "tool_id": "http:portainer",
+                    "owner": "team",
+                    "purpose": "Re-link team gate",
+                    "link_purpose": "gate",
+                },
+            ],
         )
     )
+    assert w2["status"] == "waiting"
+    requests().decide(w2["request_id"], OWNER, AccessReviewChoice.APPROVE)
+
+    # Approver declined/expired both follow-up forms so only the old links remain ACTIVE.
+    # On the resumed turn, the agent reads the proposal status with get_proposal_status.
+    resumed = json.loads(get_proposal_status(w2["proposal_id"]))
     assert resumed["status"] == "applied"
     assert resumed["account_links"] == [
         {"tool_id": "http:portainer", "owner": "team", "linked": False},
@@ -871,16 +845,7 @@ def test_proposal_link_states_reports_not_linked_when_old_links_are_outdated_aft
             created_at_utc=service.clock(),
         )
     )
-    resumed_after = json.loads(
-        asyncio.run(
-            propose_access_change(
-                title="Rotate Portainer headers",
-                reason="Proxy moved to new headers",
-                tool_context=c2,
-                tool_changes=[updated],
-            )
-        )
-    )
+    resumed_after = json.loads(get_proposal_status(w2["proposal_id"]))
     assert resumed_after["account_links"] == [
         {"tool_id": "http:portainer", "owner": "team", "linked": True},
         {"tool_id": "http:portainer", "owner": "team", "link_purpose": "gate", "linked": True},
@@ -1066,3 +1031,61 @@ def test_apply_by_agreement_rolls_back_mcp_servers_batches_data_folders_and_isol
     finally:
         access_runtime._runtime_access.cache_clear()
         set_agent_ref(None)
+
+
+def test_f4_submit_and_wait_refuses_before_building_mcp_or_saving_proposal_on_unpausable_or_incompatible_wait(
+    world,
+) -> None:
+    """F4: on an unpausable turn or an incompatible existing wait, both mcp_connections(action='propose')
+    and propose_access_change refuse before creating any PENDING MCP connection or saving any Inbox request."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.providers.mcp_connections import MCPConnectionAdministration
+    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
+    from custom_tools.providers.capabilities import mcp_connections
+    from custom_tools.runtime_context import task_work
+
+    lead, _requests, _gate, instance, service = world
+    config = GatewayInstanceConfig.create(
+        instance_name="f4-test", instance_root=str(instance), team_id=TEAM, timezone="UTC"
+    )
+    config_path = instance / "instance_config.yaml"
+    config.save(config_path)
+    lead.instance_config_path = config_path
+    set_agent_ref(lead)
+    mcp_store = MCPConnectionAdministration.for_instance_config(
+        GatewayInstanceConfig.load_for_process(str(lead.instance_config_path))
+    ).store
+
+    for case_name, ctx_kwargs in (
+        ("unpausable", {"can_pause": False}),
+        ("incompatible_wait", {"can_pause": True, "existing_wait_kind": TOOL_SETUP_RUN_KIND}),
+    ):
+        with task_work("task-lead-1", **ctx_kwargs):
+            mcp_res = json.loads(
+                asyncio.run(
+                    mcp_connections(
+                        action="propose",
+                        connection_name=f"leaked_{case_name}",
+                        endpoint=f"https://{case_name}.example.test/mcp",
+                        reason="Should refuse before creating pending MCP record",
+                        tool_context=Context(f"tu-mcp-{case_name}"),
+                    )
+                )
+            )
+        assert mcp_res["status"] == "refused", (case_name, mcp_res)
+        assert list(mcp_store.list_records()) == [], f"PENDING MCP connection leaked in {case_name}"
+
+        with task_work("task-lead-1", **ctx_kwargs):
+            prop_res = json.loads(
+                asyncio.run(
+                    propose_access_change(
+                        title=f"Should refuse ({case_name})",
+                        reason="Should refuse before saving proposal",
+                        tool_context=Context(f"tu-prop-{case_name}"),
+                        tools=[PORTAINER],
+                    )
+                )
+            )
+        assert prop_res["status"] == "refused", (case_name, prop_res)
+        assert service.store.list_requests(TEAM) == [], f"Proposal request leaked in {case_name}"

@@ -214,8 +214,6 @@ agent:                                # Agent runtime defaults and workspace loc
   mid_turn_steering:                        # Mid turn steering settings.
     enabled: true                                 # Enabled setting.
     proactive_guidance_ttl_seconds: 1800.0        # Proactive guidance ttl seconds setting.
-    interrupt_response_timeout_seconds: 86400.0   # Interrupt response timeout seconds setting.
-    allow_restart_fallback: true                  # Allow restart fallback setting.
     apply_proactive_guidance_before_tools: true   # Apply proactive guidance before tools setting.
     apply_proactive_guidance_after_model: true    # Apply proactive guidance after model setting.
   inner_loop_context:                       # Active Strands transcript management before model calls.

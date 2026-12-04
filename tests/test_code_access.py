@@ -22,7 +22,7 @@ import pytest
 
 from access_control.folders import DataFolder
 from access_control.standard_grants import INTERNET_SET, INTERNET_TOOL_ID
-from custom_agents import access_request_runtime, access_runtime, folder_access
+from custom_agents import access_runtime, folder_access
 from custom_agents.code_access import (
     CODE_SHELL_TOOL_ID,
     REASON_UNCONFINED_UNAVAILABLE,
@@ -93,7 +93,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         instance_root=str(layout.root),
         workspace_dir=str(layout.workspaces_dir),
         test_task_id="task-1",
-        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
@@ -318,23 +317,20 @@ def test_running_outside_the_sandbox_needs_an_approved_request_which_changes_the
     sandboxed = _run(world, read_secret)
     assert "runtime-secret" not in sandboxed["output"]
 
-    context = Context()
-    with pytest.raises(Exception):  # the task pauses until a person decides
-        access_tools.request_access(
-            tool_id="code:unconfined", level="full", reason="Install a system package", tool_context=context
-        )
-    requests = access_runtime.runtime_requests(world.agent)
-    request_id = context.raised[0]["access_request_id"]
-    requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
-    context.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
-        requests.service.store.get_request(request_id)
+    from tests.test_access_request_tools import request_and_wait
+
+    waiting, _pending = request_and_wait(
+        world.agent, tool_id="code:unconfined", level="full", reason="Install a system package"
     )
+    requests = access_runtime.runtime_requests(world.agent)
+    request_id = waiting["request_id"]
+    requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
     resumed = json.loads(
         access_tools.request_access(
-            tool_id="code:unconfined", level="full", reason="Install a system package", tool_context=context
+            tool_id="code:unconfined", level="full", reason="Install a system package", tool_context=Context("tu-2")
         )
     )
-    assert resumed["status"] == "granted"
+    assert resumed["status"] == "already_held"
 
     unconfined = _run(world, read_secret, unconfined=True)
     assert unconfined["status"] == "success", unconfined

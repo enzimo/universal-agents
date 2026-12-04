@@ -9,7 +9,7 @@ picked them up.
 A real ``UniversalAgent`` runs on real NATS (``agent.connect()``: its
 subscriptions, scheduler and pending-work loop), with the real turn runtime,
 turn-action outbox and ``tool_setup_run_runtime``. Only the Strands agent is
-scripted: it pauses A on the setup-run interrupt and answers every other turn
+scripted: it pauses A on a durable setup-run wait and answers every other turn
 with a structured task response. The gateway's ``ToolSetupResultV1`` arrives
 over NATS like the real one.
 
@@ -29,6 +29,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from custom_agents import tool_setup_run_runtime
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, WAITING, RunPieceV1, ToolSetupRunV1
 from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
@@ -37,6 +38,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_agents.provider_error_runtime import PROVIDER_TIMEOUT_USER_MESSAGE, ModelStreamTimeoutError
+from custom_tools.runtime_context import request_durable_wait
 from id_generation import new_id
 from test_live_multi_agent_state_boundaries import (
     FakeAgentResult,
@@ -63,7 +65,7 @@ class _Script:
         self.prompts: list[str] = []
 
     def result_for(self, prompt) -> object:
-        if isinstance(prompt, list):  # the resumed turn: interruptResponse blocks
+        if isinstance(prompt, str) and tool_setup_run_runtime.RUN_ENDED_NOTE in prompt:
             self.prompts.append("resume A")
             if self.resumed_turn_fails:
                 raise ModelStreamTimeoutError(
@@ -72,13 +74,14 @@ class _Script:
                 )
             return FakeAgentResult(_task_response("Gmail is ready."))
         self.prompts.append(prompt)
-        if len(self.prompts) == 1:  # A's first turn calls set_up_tools
-            interrupt = SimpleNamespace(
-                id="interrupt_setup_1",
-                name=TOOL_SETUP_RUN_KIND,
+        if len(self.prompts) == 1:  # A's first turn calls set_up_tools (durable wait)
+            request_durable_wait(
+                kind=TOOL_SETUP_RUN_KIND,
+                wait_id=self.run_id,
                 reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": self.run_id, "summary": "Google sign-in"},
+                tool_name="set_up_tools",
             )
-            return SimpleNamespace(stop_reason="interrupt", interrupts=[interrupt], structured_output=None)
+            return SimpleNamespace(stop_reason="end_turn", interrupts=[], structured_output=None)
         return FakeAgentResult(_task_response("Answered."))
 
 

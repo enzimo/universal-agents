@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
+from custom_tools.runtime_context import bound_task_id, get_agent_ref, pending_durable_wait, task_work
 from tests.tool_result_support import tool_json
-from strands.interrupt import InterruptException
 
 from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
@@ -313,7 +313,13 @@ def lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fixtur
 
 
 async def _apply(change_id: str, call: ToolCall, *, confirmed: bool = False) -> dict[str, Any]:
-    return tool_json(await apply_change._tool_func(change_id, "Run the deployment commands", call, confirmed=confirmed))
+    active_task_id = bound_task_id() or getattr(get_agent_ref(), "test_task_id", None)
+    with task_work(active_task_id, can_pause=True):
+        result = tool_json(await apply_change._tool_func(change_id, "Run the deployment commands", call, confirmed=confirmed))
+        wait = pending_durable_wait()
+        if wait is not None:
+            call.reasons.append(dict(wait.reason))
+    return result
 
 
 async def _type(session_id: str, text: str) -> dict[str, Any]:
@@ -353,11 +359,11 @@ async def test_typing_waits_for_a_persons_approval_and_revoking_access_stops_the
     assert staged["change_id"].startswith("ssh_interaction_")
     assert any(host_key_fingerprint() in line for line in staged["effect"])
     call = ToolCall("tooluse_ssh")
-    with pytest.raises(InterruptException):
-        await _apply(staged["change_id"], call)
+    waiting = await _apply(staged["change_id"], call)
+    assert waiting["status"] == "waiting", waiting
     assert stored_request(lead, call).change.kind == "execution_ssh_interaction"
     decide(lead, call)
-    applied = await _apply(staged["change_id"], call)
+    applied = await _apply(staged["change_id"], ToolCall("tooluse_ssh_resumed"))
     assert applied["status"] == "applied", applied
     assert applied["result"]["interaction"]["approval"]["mode"] == "person_approval"
 

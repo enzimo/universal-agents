@@ -2048,8 +2048,9 @@ assistant_cli.py access drop-old-tables --config /data/instance_config.yaml --ye
 
 Deleting cannot be undone, so back up the databases first if you may want the
 old records. The command removes only the listed tables of the older system
-(its approvals, reviews, grants, policies, Inbox items, version 1 workflows and
-old schedule and credential-binding records); your conversations, tasks,
+(its approvals, reviews, grants, policies, Inbox items, version 1 workflows,
+old schedule and credential-binding records, and the retired
+`access_grant_uses` table); your conversations, tasks,
 schedules, memory and current access stay as they are. You can run it while
 Universal Agents is running, and running it again reports nothing left.
 

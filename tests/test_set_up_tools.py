@@ -30,16 +30,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 from strands import Agent
-from strands.interrupt import InterruptException
 from strands.models.model import Model as _StrandsModel
 
-from custom_agents import access_runtime
+from custom_agents import access_runtime, durable_wait_runtime, timed_wait_runtime
 from custom_agents.access_workflows import workflow_service_for
-from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker, answer_held
+from custom_agents.sdk.strands.changes_first import DurableWaitStopHook
+from custom_agents.task_human_interaction_blockers import TIMED_WAIT_BLOCKER, get_human_interaction_blocker
 from custom_agents import tool_setup_run_runtime
 from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.task_manager import TaskManager
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
 from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
 from custom_messages.enums import ProgressState
 from access_catalog.catalog import CatalogSource
@@ -48,7 +48,9 @@ from access_control.proposals import ProposalCompiler
 from custom_messages.contracts.access_v2 import AccessProposalV1, ProposedHttpToolV1
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1, ToolSetupSpecV1
 from custom_tools.providers import access_workflows as workflow_tools
+from custom_tools.providers import timed_waits
 from custom_tools.providers.tool_setup import set_up_tools
+from custom_tools.runtime_context import DurableWaitRequest, pending_durable_wait, task_work
 from tests.task_work_support import set_agent_ref
 from tests.access_workflow_support import TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
 from tests.tool_setup_run_support import (
@@ -78,13 +80,26 @@ def call(agent, tool_ids, tool_call: ToolCall, **kwargs) -> dict:
     return run_tool(agent, set_up_tools, tool_ids, tool_call, **kwargs)
 
 
-def start(agent, tool_ids, **kwargs) -> tuple[ToolCall, InterruptException]:
-    """The first call: it pauses the turn."""
+def start(agent, tool_ids, **kwargs) -> tuple[ToolCall, DurableWaitRequest]:
+    """The first call: it requests a durable wait."""
 
     tool_call = ToolCall("tooluse-setup", "set_up_tools")
-    with pytest.raises(InterruptException) as raised:
-        call(agent, tool_ids, tool_call, **kwargs)
-    return tool_call, raised.value
+    waiting = call(agent, tool_ids, tool_call, **kwargs)
+    assert waiting["status"] == "waiting", waiting
+    assert len(tool_call.waits) == 1
+    return tool_call, tool_call.waits[0]
+
+
+def resumed_outcome(agent, task_id: str = "task-lead") -> dict:
+    """Assert the task resumed onto a fresh turn and return the outcome JSON carried in its resume note."""
+
+    manager = agent.task_manager
+    assert get_human_interaction_blocker(manager, task_id) is None
+    assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = manager.read_runtime_resume_directive(task_id)
+    assert directive is not None and tool_setup_run_runtime.RUN_ENDED_NOTE in directive
+    raw = directive.split(tool_setup_run_runtime.RUN_ENDED_NOTE, 1)[1]
+    return json.loads(raw)
 
 
 def store(agent):
@@ -96,7 +111,7 @@ async def test_repos_in_github_with_access_and_sign_in_missing(tmp_path: Path, m
     lead = lead_agent(tmp_path)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
 
-    tool_call, raised = start(lead, [GITHUB], purpose="list the repos you can access in GitHub")
+    tool_call, wait_req = start(lead, [GITHUB], purpose="list the repos you can access in GitHub")
 
     [reason] = tool_call.reasons
     assert reason["kind"] == TOOL_SETUP_RUN_KIND
@@ -108,7 +123,7 @@ async def test_repos_in_github_with_access_and_sign_in_missing(tmp_path: Path, m
     assert [step.step_id for step in record.steps] == ["access_github", "sign_in_github", "do_the_work"]
     assert record.step("access_github").request_ids == (request.request_id,)
 
-    await pause_turn(lead, raised.interrupt)
+    await pause_turn(lead, wait_req)
     [page] = sent_pages(lead)
     assert (page.tool_id, page.kind) == (GITHUB, "sign_in")
     assert "list the repos you can access in GitHub" in page.reason
@@ -116,18 +131,10 @@ async def test_repos_in_github_with_access_and_sign_in_missing(tmp_path: Path, m
     assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING
 
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
-    assert not lead._pending_interrupt_responses, "the sign-in still waits"
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING, "the sign-in still waits"
     await gateway_result(lead, page, "completed", account_label="exampleuser")
 
-    steering = lead._pending_interrupt_responses["task-lead"]
-    [answer] = steering.interrupt_responses
-    assert answer["response"]["kind"] == TOOL_SETUP_RUN_RESPONSE_KIND
-    # The record stays, marked, until the paused turn really resumes: the
-    # answer waits for the task's lane (test_setup_run_resume_wait).
-    blocker = get_human_interaction_blocker(lead.task_manager, "task-lead")
-    assert blocker["run_id"] == run.run_id and answer_held(blocker, lead.id)
-    tool_call.response = answer["response"]
-    result = call(lead, [GITHUB], tool_call, purpose="list the repos you can access in GitHub")
+    result = resumed_outcome(lead)
     assert result["status"] == "ready"
     [github] = result["tools"]
     assert github["ready"] is True
@@ -144,11 +151,11 @@ async def test_repos_in_github_with_access_and_sign_in_missing(tmp_path: Path, m
 
 
 class _ScriptedTeamLead(_StrandsModel):
-    """TeamLead's model, scripted: it calls set_up_tools at once, then answers from its result."""
+    """TeamLead's model, scripted: calls set_up_tools on turn 1, answers from the resume note on turn 2."""
 
     def __init__(self) -> None:
         self.config: dict = {}
-        self.tool_results: list[dict] = []
+        self.outcomes: list[dict] = []
 
     def update_config(self, **model_config) -> None:
         self.config.update(model_config)
@@ -161,17 +168,23 @@ class _ScriptedTeamLead(_StrandsModel):
         yield {}
 
     async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
-        results = [block["toolResult"] for message in messages for block in message.get("content", []) if "toolResult" in block]
+        texts = [
+            block["text"]
+            for message in messages
+            for block in message.get("content", [])
+            if isinstance(block, dict) and "text" in block
+        ]
+        joined = "\n".join(texts)
         yield {"messageStart": {"role": "assistant"}}
-        if not results:
+        if tool_setup_run_runtime.RUN_ENDED_NOTE not in joined:
             call = {"tool_ids": [GITHUB], "purpose": "see which repositories you can access in GitHub"}
             yield {"contentBlockStart": {"start": {"toolUse": {"name": "set_up_tools", "toolUseId": "call-setup"}}}}
             yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(call)}}}}
             yield {"contentBlockStop": {}}
             yield {"messageStop": {"stopReason": "tool_use"}}
             return
-        outcome = json.loads(results[-1]["content"][0]["text"])
-        self.tool_results.append(outcome)
+        outcome = json.loads(joined.split(tool_setup_run_runtime.RUN_ENDED_NOTE, 1)[1])
+        self.outcomes.append(outcome)
         github = outcome["tools"][0]
         answer = f"{' '.join(github['what_happened'])} Checking your repositories now."
         yield {"contentBlockDelta": {"delta": {"text": answer}}}
@@ -186,26 +199,30 @@ async def test_the_github_example_end_to_end_with_a_scripted_team_lead(tmp_path:
     lead = lead_agent(tmp_path)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
     model = _ScriptedTeamLead()
-    team_lead = Agent(model=model, tools=[set_up_tools], callback_handler=None)
+    team_lead = Agent(model=model, tools=[set_up_tools], hooks=[DurableWaitStopHook()], callback_handler=None)
     set_agent_ref(lead)
 
-    paused = await asyncio.to_thread(team_lead, "What repos can you access in GitHub?")
+    def _run_first_turn():
+        with task_work("task-lead", can_pause=True):
+            result = team_lead("What repos can you access in GitHub?")
+            return result, pending_durable_wait()
 
-    assert paused.stop_reason == "interrupt", "no question to the person: the call pauses on the setup"
-    [interrupt] = paused.interrupts
-    await pause_turn(lead, interrupt)
+    paused, wait_req = await asyncio.to_thread(_run_first_turn)
+
+    assert paused.stop_reason == "end_turn" and wait_req is not None
+    assert wait_req.kind == TOOL_SETUP_RUN_KIND
+    await pause_turn(lead, wait_req)
     [request] = store(lead).list_requests(TEAM)
     [page] = sent_pages(lead)
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
     await gateway_result(lead, page, "completed", account_label="exampleuser")
-    steering = lead._pending_interrupt_responses.pop("task-lead")
-    [answer] = steering.interrupt_responses
+    directive = lead.task_manager.read_runtime_resume_directive("task-lead")
+    assert directive is not None
 
-    resumed = await asyncio.to_thread(
-        team_lead, [{"interruptResponse": {"interruptId": answer["interrupt_id"], "response": answer["response"]}}]
-    )
+    fresh_team_lead = Agent(model=model, tools=[set_up_tools], hooks=[DurableWaitStopHook()], callback_handler=None)
+    resumed = await asyncio.to_thread(fresh_team_lead, directive)
 
-    [outcome] = model.tool_results
+    [outcome] = model.outcomes
     assert outcome["status"] == "ready" and outcome["workflow_url"].startswith("/workflows/")
     assert str(resumed).strip() == (
         "TeamLead may use GitHub. Signed in to GitHub as exampleuser. Checking your repositories now."
@@ -218,20 +235,19 @@ async def test_work_a_worker_does_asks_once_for_access_the_team_lead_may_hand_on
     lead = lead_agent(tmp_path)
     broker_states(monkeypatch, {GITHUB: {"sign_in": {"state": "signed_in", "account": "exampleuser"}}})
 
-    tool_call, raised = start(lead, [GITHUB], agent_type="WebResearchAgent", purpose="triage the GitHub issues")
+    _tool_call, wait_req = start(lead, [GITHUB], agent_type="WebResearchAgent", purpose="triage the GitHub issues")
 
     # Workers keep no access: one request, for TeamLead, which it may hand on to the worker's tasks.
     run = the_run(lead)
     assert [piece.kind for piece in run.pieces] == ["access"] and run.workflow_id is None
     [request] = store(lead).list_requests(TEAM)
     assert request.subject.id == f"{TEAM}/TeamArchitect" and request.hand_on is True
-    await pause_turn(lead, raised.interrupt)
+    await pause_turn(lead, wait_req)
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
 
     [grant] = [store(lead).get(grant_id) for grant_id in store(lead).get_request(request.request_id).grant_ids]
     assert grant.delegation_depth == 1, "the card's hand-on box starts ticked"
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
-    result = call(lead, [GITHUB], tool_call, agent_type="WebResearchAgent", purpose="triage the GitHub issues")
+    result = resumed_outcome(lead)
     [github] = result["tools"]
     assert github["what_happened"][0] == "TeamLead may use GitHub and hand it on to WebResearchAgent's tasks."
 
@@ -262,8 +278,8 @@ def test_a_ready_tool_is_used_at_once(tmp_path: Path, monkeypatch) -> None:
 async def test_expired_pages_are_offered_again_and_the_third_expiry_stops(tmp_path: Path, monkeypatch) -> None:
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    tool_call, raised = start(lead, [GITHUB])
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB])
+    await pause_turn(lead, wait_req)
 
     for attempt in (1, 2, 3):
         pages = sent_pages(lead)
@@ -271,8 +287,7 @@ async def test_expired_pages_are_offered_again_and_the_third_expiry_stops(tmp_pa
         await gateway_result(lead, pages[-1], "expired", attempt=attempt)
 
     assert len(sent_pages(lead)) == 3, "no fourth page"
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
-    result = call(lead, [GITHUB], tool_call)
+    result = resumed_outcome(lead)
     assert result["status"] == "not_ready"
     [line] = result["tools"][0]["what_happened"]
     assert "/link cli:github" in line and "Tell the person plainly" in result["next_step"]
@@ -282,15 +297,13 @@ async def test_expired_pages_are_offered_again_and_the_third_expiry_stops(tmp_pa
 async def test_a_closed_page_stops_the_setup_and_is_not_asked_again(tmp_path: Path, monkeypatch) -> None:
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT, "cli:google": SIGNED_OUT | {"team_sign_in_app": "configured"}})
-    tool_call, raised = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
+    await pause_turn(lead, wait_req)
     github, google = sent_pages(lead)
 
     await gateway_result(lead, github, "declined")
 
-    assert "task-lead" in lead._pending_interrupt_responses, "a closed page ends the wait at once"
-    tool_call.response = {"kind": TOOL_SETUP_RUN_RESPONSE_KIND}
-    result = call(lead, [GITHUB, "cli:google"], tool_call)
+    result = resumed_outcome(lead)
     lines = {tool["tool_id"]: tool["what_happened"] for tool in result["tools"]}
     assert "closed it without finishing; do not ask again" in lines[GITHUB][0]
     await gateway_result(lead, google, "completed", account_label="me@acme.example")
@@ -345,14 +358,14 @@ async def test_a_proposed_web_tool_with_setup_data_works_with_no_code_change(tmp
     write_instance_tool(root, tool)  # what approving the proposal writes
     lead = lead_agent(tmp_path, enabled=False, instance_root=root)
     broker_states(monkeypatch, {"http:gitea": UNLINKED})
-    tool_call, raised = start(lead, ["http:gitea"], purpose="list the Gitea repos")
+    _tool_call, wait_req = start(lead, ["http:gitea"], purpose="list the Gitea repos")
 
     run = the_run(lead)
     assert [(piece.kind, piece.step_id) for piece in run.pieces] == [("external_step", "create_token"), ("account_link", None)]
     record = workflow_service_for(lead).repository.get(run.workflow_id)
     assert [step.step_id for step in record.steps] == ["gitea_create_token", "account_link_gitea", "do_the_work"]
     assert record.step("account_link_gitea").depends_on == ("gitea_create_token",)
-    await pause_turn(lead, raised.interrupt)
+    await pause_turn(lead, wait_req)
     [token_step] = sent_pages(lead)
     assert (token_step.kind, token_step.step_id) == ("external_step", "create_token"), "the link waits for the token"
 
@@ -366,8 +379,7 @@ async def test_a_proposed_web_tool_with_setup_data_works_with_no_code_change(tmp
     record = workflow_service_for(lead).repository.get(run.workflow_id)
     assert record.step("gitea_create_token").setups[0].step_title == "Create a Gitea token"
     assert record.step("gitea_create_token").state.value == "complete"
-    tool_call.response = {"kind": TOOL_SETUP_RUN_RESPONSE_KIND}
-    result = call(lead, ["http:gitea"], tool_call)
+    result = resumed_outcome(lead)
     assert result["status"] == "ready"
     assert result["tools"][0]["what_happened"] == ["Gitea: Create a Gitea token: done.", "Link your account to Gitea: done."]
 
@@ -380,10 +392,10 @@ async def test_prerequisite_tools_are_set_up_first(tmp_path: Path, monkeypatch) 
     lead = lead_agent(tmp_path, enabled=False, instance_root=root)
     broker_states(monkeypatch, {"http:gitea": UNLINKED, "http:gitea-ci": UNLINKED})
 
-    _call, raised = start(lead, ["http:gitea-ci"])
+    _call, wait_req = start(lead, ["http:gitea-ci"])
 
     assert the_run(lead).tool_ids == ("http:gitea", "http:gitea-ci"), "the prerequisite joins, first"
-    await pause_turn(lead, raised.interrupt)
+    await pause_turn(lead, wait_req)
     [first] = sent_pages(lead)
     assert first.tool_id == "http:gitea"
     await gateway_result(lead, first, "completed")
@@ -394,10 +406,9 @@ async def test_prerequisite_tools_are_set_up_first(tmp_path: Path, monkeypatch) 
 async def test_after_an_agent_restart_the_task_resumes_from_a_directive(tmp_path: Path, monkeypatch) -> None:
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    _call, raised = start(lead, [GITHUB])
-    await pause_turn(lead, raised.interrupt)
+    _call, wait_req = start(lead, [GITHUB])
+    await pause_turn(lead, wait_req)
     [page] = sent_pages(lead)
-    lead._interrupted_turn_sessions.clear()  # the paused turn is gone after a restart
 
     await gateway_result(lead, page, "completed", account_label="exampleuser")
 
@@ -420,8 +431,6 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
         **{
             **state,
             "task_manager": manager,
-            "_interrupted_turn_sessions": {},
-            "_pending_interrupt_responses": {},
             "_pending_work_task": None,
             "_logger": logging.getLogger("test.set_up_tools.restart"),
             # What restart recovery reads (runtime_recovery.recover_runtime_after_restart).
@@ -439,23 +448,26 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-async def test_a_restart_while_the_answer_waits_for_its_lane_resumes_the_task_with_the_result(
+async def test_a_restart_after_a_lost_resume_recovers_the_task_with_the_result(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:
-    """The run ended with the paused turn live, the lane stayed busy, and the agent restarted.
+    """The run ended on disk before the process stopped without resuming the task.
 
-    The answer lived only in memory. Restart recovery keeps the task waiting
-    because of its record, then the setup-run recovery resumes it from a note
-    with the run's result, once, without waking the drain before startup ends.
+    Restart recovery keeps the task waiting because of its record, then the
+    setup-run recovery resumes it from a note with the run's result, once,
+    without waking the drain before startup ends.
     """
     lead = lead_agent(tmp_path, enabled=False, instance_root=tmp_path)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    _call, raised = start(lead, [GITHUB])
-    await pause_turn(lead, raised.interrupt)
+    _call, wait_req = start(lead, [GITHUB])
+    await pause_turn(lead, wait_req)
     [page] = sent_pages(lead)
+    # Simulate a crash right after the run settled on disk, before _resume ran.
+    monkeypatch.setattr(tool_setup_run_runtime, "_resume", AsyncMock(return_value=False))
     await gateway_result(lead, page, "completed", account_label="exampleuser")
-    assert answer_held(get_human_interaction_blocker(lead.task_manager, "task-lead"), lead.id)
-    await asyncio.wait_for(lead._pending_work_task, 2)  # the busy lane never ran the answer
+    assert the_run(lead).status == "finished"
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING
+    monkeypatch.undo()
 
     agent = _restarted(lead, tmp_path)
     with caplog.at_level(logging.WARNING):
@@ -487,18 +499,82 @@ async def test_a_restart_while_the_answer_waits_for_its_lane_resumes_the_task_wi
 async def test_a_denied_access_request_stops_the_setup(tmp_path: Path, monkeypatch) -> None:
     lead = lead_agent(tmp_path)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    tool_call, raised = start(lead, [GITHUB])
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB])
+    await pause_turn(lead, wait_req)
     [request] = store(lead).list_requests(TEAM)
 
     await decide(lead, request.request_id, AccessReviewChoice.DENY)
 
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
-    result = call(lead, [GITHUB], tool_call)
+    result = resumed_outcome(lead)
     assert result["status"] == "not_ready"
     assert "The person denied access to GitHub; do not ask again." in result["tools"][0]["what_happened"]
     record = workflow_service_for(lead).repository.get(the_run(lead).workflow_id)
     assert record.step("access_github").blocked_by_person
+
+
+@pytest.mark.asyncio
+async def test_c01_setup_run_settled_before_waiting_persists_resumes_immediately_in_start_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C01: if the setup run's access request is decided before WAITING commits, pause_for_durable_wait still resumes."""
+    lead = lead_agent(tmp_path)
+    broker_states(monkeypatch, {GITHUB: {"sign_in": {"state": "signed_in", "account": "exampleuser"}}})
+    _tool_call, wait_req = start(lead, [GITHUB], purpose="list repos")
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, "2026-09-25T00:00:00+00:00")
+    [request] = store(lead).list_requests(TEAM)
+
+    # Decision arrives while task is still IN_PROGRESS (before pause_for_durable_wait saves WAITING).
+    await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
+    assert the_run(lead).status == "finished"
+
+    # Now pause_for_durable_wait stages blocker, commits WAITING, flushes, and start_run sees settled run and resumes!
+    await pause_turn(lead, wait_req)
+    result = resumed_outcome(lead)
+    assert result["status"] == "ready"
+    assert result["tools"][0]["ready"] is True
+
+
+@pytest.mark.asyncio
+async def test_c11_set_up_tools_settles_then_fresh_turn_wait_pauses_and_resumes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C11: set_up_tools pauses durably -> settles -> fresh turn calls wait -> pauses durably & wakes when due."""
+    from datetime import timedelta, timezone
+    from custom_agents import timed_waits as timed_waits_rules
+
+    base = datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc)
+    now = [base]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now[0])
+
+    lead = lead_agent(tmp_path, enabled=False)
+    lead._wake_scheduler = lambda: None
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    _tool_call, setup_wait = start(lead, [GITHUB], purpose="list repos")
+    await pause_turn(lead, setup_wait)
+    [page] = sent_pages(lead)
+    await gateway_result(lead, page, "completed", account_label="exampleuser")
+    assert resumed_outcome(lead)["status"] == "ready"
+
+    # Fresh resumed turn now calls wait(minutes=5, reason="Wait for repo sync").
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, base.isoformat())
+    set_agent_ref(lead)
+    with task_work("task-lead", can_pause=True):
+        raw = await timed_waits.wait(
+            minutes=5, reason="Wait for repo sync", tool_context=ToolCall("tu-wait-after-setup", "wait")
+        )
+        timer_wait = pending_durable_wait()
+    assert json.loads(raw)["status"] == "waiting" and timer_wait is not None
+    info = lead.task_manager.get_task_info("task-lead")
+    await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=timer_wait, task=info.task, msg_meta=info.meta
+    )
+    assert get_human_interaction_blocker(lead.task_manager, "task-lead")["kind"] == TIMED_WAIT_BLOCKER
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING
+
+    now[0] = base + timedelta(minutes=6)
+    assert await timed_wait_runtime.resume_due_timed_waits(lead) == 1
+    assert lead.task_manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(lead.task_manager, "task-lead") is None
 
 
 def _no_sharing_choices():
@@ -540,8 +616,8 @@ async def test_a_second_copy_of_a_page_result_is_ignored_even_after_the_task_end
     answers = AsyncMock()
     monkeypatch.setattr(tool_setup_runtime, "_publish_task_response", answers)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT, "cli:google": SIGNED_OUT | {"team_sign_in_app": "configured"}})
-    _tool_call, raised = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
+    await pause_turn(lead, wait_req)
     github, google = sent_pages(lead)
     workflow_id = the_run(lead).workflow_id
 
@@ -594,8 +670,8 @@ async def test_a_copy_of_an_expired_pages_result_is_recognised_after_the_page_wa
     answers = AsyncMock()
     monkeypatch.setattr(tool_setup_runtime, "_publish_task_response", answers)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
-    _tool_call, raised = start(lead, [GITHUB])
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB])
+    await pause_turn(lead, wait_req)
     [first] = sent_pages(lead)
 
     await gateway_result(lead, first, "expired", attempt=1)
@@ -630,8 +706,8 @@ async def test_a_result_replayed_into_a_run_stored_by_the_previous_version_is_ha
 
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT, "cli:google": SIGNED_OUT | {"team_sign_in_app": "configured"}})
-    _tool_call, raised = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
+    await pause_turn(lead, wait_req)
     github, _google = sent_pages(lead)
     await gateway_result(lead, github, "completed", account_label="exampleuser")
     run = the_run(lead)
@@ -685,8 +761,8 @@ async def _github_page_after_google(tmp_path: Path, monkeypatch):
 
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT, "cli:google": SIGNED_OUT | {"team_sign_in_app": "configured"}})
-    _tool_call, raised = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB, "cli:google"], purpose="check your GitHub and Gmail for Acme")
+    await pause_turn(lead, wait_req)
     github, google = sent_pages(lead)
     await gateway_result(lead, google, "completed", account_label="me@acme.example")
     return lead, github
@@ -749,7 +825,7 @@ async def test_a_result_whose_first_handling_failed_continues_the_task_when_disp
 
     assert "event=tool_setup_result_handled_again" in caplog.text
     assert "event=tool_setup_result_duplicate" not in caplog.text
-    assert "task-lead" in lead._pending_interrupt_responses, "the task resumes"
+    assert resumed_outcome(lead)["status"] == "ready", "the task resumes"
     assert the_run(lead).status == "finished"
     assert _page_on_its_step(lead, github.setup_request_id)[1] == "completed", "its workflow step records the page"
     assert 1 <= len(_github_history(lead)) <= 2, "at most one repeated history entry"
@@ -807,8 +883,8 @@ async def test_a_first_result_for_a_piece_whose_page_send_failed_is_not_a_duplic
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
     lead.team_comms.send_message.side_effect = TimeoutError("nats: timeout")
-    _tool_call, raised = start(lead, [GITHUB], purpose="list the repos")
-    await pause_turn(lead, raised.interrupt)
+    _tool_call, wait_req = start(lead, [GITHUB], purpose="list the repos")
+    await pause_turn(lead, wait_req)
     [page] = sent_pages(lead)
     lead.team_comms.send_message.side_effect = None
 
@@ -844,7 +920,7 @@ async def test_recovery_and_a_copy_of_a_result_whose_handling_failed_resume_the_
     monkeypatch.setattr(run_runtime, "RECENT_RUN_SECONDS", -1.0)
 
     assert await run_runtime.resume_ended_setup_runs(lead) == 1
-    assert "task-lead" in lead._pending_interrupt_responses and len(wakes) == 1, "recovery resumed the task"
+    assert resumed_outcome(lead)["status"] == "ready" and len(wakes) == 1, "recovery resumed the task"
     assert _page_on_its_step(lead, github.setup_request_id)[1] != "completed", "recovery does not record the page"
 
     with caplog.at_level("INFO"):
@@ -855,3 +931,220 @@ async def test_recovery_and_a_copy_of_a_result_whose_handling_failed_resume_the_
     assert _page_on_its_step(lead, github.setup_request_id)[1] == "completed"
     assert _github_history(lead) == ["Setup page (sign_in) for cli:github: completed."]
     assert github.setup_request_id in the_run(lead).results_handled
+
+
+# -- C22 & C23: unpausable turns and wait-pair compatibility ----------------------------------
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["auth_on", "auth_off"])
+def test_c23_set_up_tools_in_unpausable_turn_refuses_without_side_effects(
+    tmp_path: Path, monkeypatch, enabled: bool
+) -> None:
+    """C23: in a non-pausable (question) turn, set_up_tools refuses before creating a run, workflow, or Inbox request."""
+
+    from custom_agents.tool_setup_run_runtime import run_repository
+
+    lead = lead_agent(tmp_path, enabled=enabled)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    set_agent_ref(lead)
+    tool_call = ToolCall("tu-c23", "set_up_tools")
+    with task_work("task-lead", can_pause=False):
+        out = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], purpose="list repos", tool_context=tool_call))
+        wait_req = pending_durable_wait()
+
+    assert out["status"] == "refused"
+    assert "cannot wait" in out["reason"].lower()
+    assert "authorization is off" not in out["reason"].lower()
+    assert wait_req is None
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+    if enabled:
+        assert store(lead).list_requests(TEAM) == []
+    assert workflow_service_for(lead).repository.for_task(team_id=TEAM, task_id="task-lead") == []
+
+
+def test_c23_set_up_tools_in_unpausable_turn_returns_ready_when_no_setup_needed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C23: read-only planning still runs in a non-pausable turn, so already-ready tools return ready."""
+
+    lead = lead_agent(tmp_path, enabled=False)
+    broker_states(monkeypatch, {GITHUB: {"sign_in": {"state": "signed_in", "account": "exampleuser"}}})
+    set_agent_ref(lead)
+    tool_call = ToolCall("tu-c23-ready", "set_up_tools")
+    with task_work("task-lead", can_pause=False):
+        out = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], tool_context=tool_call))
+        wait_req = pending_durable_wait()
+
+    assert out["status"] == "ready"
+    assert wait_req is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing_kind", "existing_blocker"),
+    [
+        ("access_request", {"kind": "access_request", "access_request_id": "req-existing", "access_request_ids": ["req-existing"]}),
+        (TOOL_SETUP_RUN_KIND, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-existing"}),
+    ],
+    ids=["existing_access_request", "existing_setup_run"],
+)
+async def test_c22_set_up_tools_refuses_when_incompatible_wait_already_held(
+    tmp_path: Path, monkeypatch, existing_kind: str, existing_blocker: dict
+) -> None:
+    """C22: while a task already holds an access or setup-run wait, set_up_tools refuses cleanly without side effects,
+    and durable_wait_runtime raises if an incompatible pair ever reaches it directly."""
+
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.tool_setup_run_runtime import run_repository
+
+    lead = lead_agent(tmp_path, enabled=True)
+    mgr = lead.task_manager
+    mgr.get_next_task_to_process()
+    mgr.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    record_human_interaction_blocker(mgr, "task-lead", existing_blocker)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    set_agent_ref(lead)
+    tool_call = ToolCall("tu-c22", "set_up_tools")
+    with task_work("task-lead", existing_wait_kind=existing_kind):
+        out = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], purpose="list repos", tool_context=tool_call))
+        wait_req = pending_durable_wait()
+
+    assert out["status"] == "refused"
+    assert wait_req is None
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+    assert store(lead).list_requests(TEAM) == []
+    assert workflow_service_for(lead).repository.for_task(team_id=TEAM, task_id="task-lead") == []
+    assert get_human_interaction_blocker(mgr, "task-lead") == existing_blocker
+
+    # Defense-in-depth: direct runtime call with the incompatible pair raises RuntimeError.
+    info = mgr.get_task_info("task-lead")
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await durable_wait_runtime.pause_for_durable_wait(
+            lead,
+            wait_request=DurableWaitRequest(
+                kind=TOOL_SETUP_RUN_KIND,
+                wait_id="run-impossible",
+                reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-impossible"},
+                tool_name="set_up_tools",
+            ),
+            task=info.task,
+            msg_meta=info.meta,
+        )
+    assert get_human_interaction_blocker(mgr, "task-lead") == existing_blocker
+
+
+@pytest.mark.asyncio
+async def test_c22_setup_run_and_timed_wait_pairs_behave_cleanly(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """C22: a timer yields to an existing setup run (0 minutes charged), and a setup run replaces an existing timer."""
+
+    from datetime import timezone
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.timed_waits import WaitLedger, timed_wait_record
+
+    # 1. Existing tool_setup_run + new timed_wait -> timer yields, setup run stays, 0 minutes charged.
+    lead1 = lead_agent(tmp_path / "case1", enabled=False)
+    mgr1 = lead1.task_manager
+    mgr1.get_next_task_to_process()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    mgr1.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, now_iso)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    _tc1, wait_setup1 = start(lead1, [GITHUB])
+    await pause_turn(lead1, wait_setup1)
+    run_id_1 = the_run(lead1).run_id
+    # Simulate a wake-up turn running while the setup run still waits.
+    mgr1.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, now_iso)
+
+    set_agent_ref(lead1)
+    with task_work("task-lead", existing_wait_kind=TOOL_SETUP_RUN_KIND):
+        out_tw = json.loads(await timed_waits.wait._tool_func(minutes=5, reason="Wait for CI", tool_context=ToolCall("tu-tw", "wait")))
+        wait_tw = pending_durable_wait()
+    assert out_tw["status"] == "waiting" and wait_tw is not None
+    info1 = mgr1.get_task_info("task-lead")
+    with caplog.at_level(logging.INFO):
+        await durable_wait_runtime.pause_for_durable_wait(
+            lead1, wait_request=wait_tw, task=info1.task, msg_meta=info1.meta
+        )
+    assert "event=timed_wait_deferred" in caplog.text and "active_kind=tool_setup_run" in caplog.text
+    blocker1 = get_human_interaction_blocker(mgr1, "task-lead")
+    assert blocker1 is not None and blocker1["kind"] == TOOL_SETUP_RUN_KIND and blocker1["run_id"] == run_id_1
+    assert mgr1.get_task_info("task-lead").state == ProgressState.WAITING
+    assert WaitLedger.from_history(mgr1.get_task_info("task-lead")).total_minutes == 0
+
+    # 2. Existing timed_wait + new tool_setup_run -> setup run replaces timer cleanly.
+    caplog.clear()
+    lead2 = lead_agent(tmp_path / "case2", enabled=False)
+    mgr2 = lead2.task_manager
+    mgr2.get_next_task_to_process()
+    mgr2.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, now_iso)
+    record_human_interaction_blocker(
+        mgr2,
+        "task-lead",
+        timed_wait_record(
+            wait_id="tw-old",
+            tool="wait",
+            tool_use_id="tu-old",
+            minutes=30,
+            reason="Wait for build",
+            requested_at=now_iso,
+            resume_at=now_iso,
+        ),
+    )
+    set_agent_ref(lead2)
+    with task_work("task-lead", existing_wait_kind=TIMED_WAIT_BLOCKER):
+        out_s2 = json.loads(set_up_tools._tool_func(tool_ids=[GITHUB], tool_context=ToolCall("tu-s2", "set_up_tools")))
+        wait_s2 = pending_durable_wait()
+    assert out_s2["status"] == "waiting" and wait_s2 is not None
+    with caplog.at_level(logging.INFO):
+        await pause_turn(lead2, wait_s2)
+    assert (
+        "event=durable_wait_existing_blocker_replaced" in caplog.text
+        and "previous_kind=timed_wait new_kind=tool_setup_run" in caplog.text
+    )
+    blocker2 = get_human_interaction_blocker(mgr2, "task-lead")
+    assert blocker2 is not None and blocker2["kind"] == TOOL_SETUP_RUN_KIND
+    assert mgr2.get_task_info("task-lead").state == ProgressState.WAITING
+
+
+@pytest.mark.asyncio
+async def test_c22_llm_turn_executor_populates_existing_wait_kind_from_task_blocker() -> None:
+    """C22: LLMTurnExecutor._prepare_invocation reads the task's current blocker kind onto TaskWork."""
+
+    from collections import deque
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_tools.runtime_context import current_task_work
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    observed: list[str | None] = []
+    decision = StructuredAgentTurnDecision(
+        actions=[TaskResponseAction(task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="done"))]
+    )
+
+    async def invoke(prompt, **kwargs):
+        work = current_task_work()
+        observed.append(work.existing_wait_kind if work is not None else None)
+        return SimpleNamespace(stop_reason="end_turn", structured_output=decision)
+
+    executor, _ = build_turn_owner(
+        invoke=invoke,
+        guidance=deque(["", ""]),
+        committed=[],
+        cleared=[],
+        task_operations={
+            "get_human_interaction_blocker": lambda _task_id: {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-xyz"},
+        },
+    )
+    task = Task(task_id="task-c22-exec", task_type=MessageMetaType.REQUEST, problem_statement="Continue")
+    with task_work(task.task_id):
+        await executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
+
+    assert observed == [TOOL_SETUP_RUN_KIND]

@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from strands.interrupt import Interrupt, InterruptException, _InterruptState
 from strands.types.tools import ToolContext
 
 from access_control.identity import ENV_SCHEDULER_SIGNING_KEY, ISSUER_GATEWAY, ISSUER_SCHEDULER, ContextSigner
@@ -23,7 +22,6 @@ from custom_agents.timed_waits import (
     LONG_WAIT_TOOL_NAME,
     OVERDUE_GRACE_SECONDS,
     TIMED_WAIT_KIND,
-    TIMED_WAIT_RESPONSE_KIND,
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
     WaitLedger,
@@ -49,7 +47,7 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from custom_tools.providers.timed_waits import long_wait, wait
-from custom_tools.runtime_context import set_agent_ref, task_work
+from custom_tools.runtime_context import DurableWaitRequest, pending_durable_wait, set_agent_ref, task_work
 from runtime_settings.timed_waits import TimedWaitLimits
 from tests.broker_access_support import (
     TEST_TEAM,
@@ -66,22 +64,11 @@ AGENT_ID = "agent-worker-1"
 def _make_tool_context(
     tool_use_id: str,
     *,
-    interrupt_state: _InterruptState | None = None,
-    step_tracking_id: str | None = None,
     tool_name_str: str = "wait",
     messages: list[dict[str, Any]] | None = None,
 ) -> ToolContext:
-    state = interrupt_state if interrupt_state is not None else _InterruptState()
     msg_list = list(messages) if messages is not None else []
-    if step_tracking_id is not None:
-        msg_list.append(
-            {
-                "role": "assistant",
-                "tracking_id": step_tracking_id,
-                "content": [{"toolUse": {"toolUseId": tool_use_id, "name": tool_name_str, "input": {}}}],
-            }
-        )
-    fake_strands = SimpleNamespace(_interrupt_state=state, messages=msg_list)
+    fake_strands = SimpleNamespace(messages=msg_list)
     return ToolContext(
         tool_use={"toolUseId": tool_use_id, "name": tool_name_str, "input": {}},
         agent=fake_strands,  # type: ignore[arg-type]
@@ -95,7 +82,7 @@ def _record_started_wait(
     *,
     tool_use_id: str,
     minutes: int,
-    call_id: str | None = None,
+    wait_id: str | None = None,
     tool: str = WAIT_TOOL_NAME,
     requested_at: datetime = BASE_TIME,
     reason: str = "wait for deploy",
@@ -110,8 +97,8 @@ def _record_started_wait(
         "resume_at": resume_at.isoformat(),
         "reason": reason,
     }
-    if call_id:
-        details["call_id"] = call_id
+    if wait_id:
+        details["wait_id"] = wait_id
     manager.append_history_entry(
         task_id,
         f"Waiting {minutes} minutes.",
@@ -203,12 +190,11 @@ def test_wait_ledger_counts_both_tools_deduplicates_tool_use_id_and_survives_res
     restarted = _reload_manager(db_path)
     restarted_ledger = WaitLedger.from_history(restarted.get_task_info(TASK_ID))
     assert restarted_ledger.total_minutes == 38
-    assert restarted_ledger.entry_for("tu-2") is not None
-    assert restarted_ledger.entry_for("tu-2").minutes == 30  # type: ignore[union-attr]
+    assert restarted_ledger.entries_by_wait_id["tu-2"].minutes == 30
 
 
 def test_budget_refusal_messages_match_auth_mode_and_limits() -> None:
-    ledger = WaitLedger(entries_by_call_id={}, total_minutes=15)
+    ledger = WaitLedger(entries_by_wait_id={}, total_minutes=15)
     limits = TimedWaitLimits(without_approval=20, with_approval=1440)
 
     assert budget_refusal(ledger, 5, WAIT_TOOL_NAME, limits) is None
@@ -245,7 +231,7 @@ def test_budget_refusal_messages_match_auth_mode_and_limits() -> None:
     assert "request_access" not in msg_auth_off_missing
 
     # long_wait ceiling.
-    heavy_ledger = WaitLedger(entries_by_call_id={}, total_minutes=1430)
+    heavy_ledger = WaitLedger(entries_by_wait_id={}, total_minutes=1430)
     assert budget_refusal(heavy_ledger, 10, LONG_WAIT_TOOL_NAME, limits) is None
     msg_ceiling = budget_refusal(heavy_ledger, 11, LONG_WAIT_TOOL_NAME, limits)
     assert msg_ceiling is not None
@@ -305,7 +291,7 @@ def test_next_run_refusal_rules_and_boundaries() -> None:
 def test_timer_running_is_due_summary_and_resume_note() -> None:
     resume_at = BASE_TIME + timedelta(minutes=10)
     record = timed_wait_record(
-        interrupt_id="i-1",
+        wait_id="w-1",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-1",
         minutes=10,
@@ -314,18 +300,14 @@ def test_timer_running_is_due_summary_and_resume_note() -> None:
         resume_at=resume_at.isoformat(),
     )
     assert record["kind"] == TIMED_WAIT_KIND
+    assert record["wait_id"] == "w-1"
     assert wait_summary(record) == "Waiting until 2026-11-26 12:10:00 UTC (10-minute wait: Portainer redeploy)."
     assert (
-        wait_status_summary(record, now=BASE_TIME + timedelta(minutes=2), held=False)
+        wait_status_summary(record, now=BASE_TIME + timedelta(minutes=2))
         == "Waiting until 2026-11-26 12:10:00 UTC (10-minute wait: Portainer redeploy)."
     )
     assert (
-        wait_status_summary(record, now=BASE_TIME + timedelta(minutes=50), held=True)
-        == "The 10-minute wait (Portainer redeploy) ended at 2026-11-26 12:10:00 UTC; "
-        "the task continues when the agent finishes its current work."
-    )
-    assert (
-        wait_status_summary(record, now=BASE_TIME + timedelta(minutes=11), held=False)
+        wait_status_summary(record, now=BASE_TIME + timedelta(minutes=11))
         == "The 10-minute wait (Portainer redeploy) ended at 2026-11-26 12:10:00 UTC; "
         "waiting for the agent to resume the task."
     )
@@ -357,7 +339,7 @@ def test_timer_running_is_due_summary_and_resume_note() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wait_raises_interrupt_and_resumed_call_returns_waited_time(
+async def test_wait_requests_durable_wait_and_returns_paused_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now_box = [BASE_TIME]
@@ -365,60 +347,41 @@ async def test_wait_raises_interrupt_and_resumed_call_returns_waited_time(
 
     mgr = _make_manager(tmp_path / "manager.db")
     agent = _make_agent(mgr)
-    state = _InterruptState()
-    ctx = _make_tool_context("tu-pause-1", interrupt_state=state, step_tracking_id="step-1")
+    ctx = _make_tool_context("tu-pause-1")
 
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work(TASK_ID):
-            with pytest.raises(InterruptException) as exc_info:
-                await wait(10, "Portainer redeploy", ctx)
-    finally:
-        set_agent_ref(None)
-
-    interrupt = exc_info.value.interrupt
-    assert interrupt.name == TIMED_WAIT_KIND
-    assert interrupt.reason["kind"] == TIMED_WAIT_KIND
-    assert interrupt.reason["tool"] == WAIT_TOOL_NAME
-    assert interrupt.reason["tool_use_id"] == "tu-pause-1"
-    assert interrupt.reason["call_id"].startswith("tool_call:")
-    assert interrupt.reason["minutes"] == 10
-    assert interrupt.reason["reason"] == "Portainer redeploy"
-    assert interrupt.reason["requested_at"] == BASE_TIME.isoformat()
-    assert interrupt.reason["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
-
-    # Simulate stage_timed_wait recording the start entry and the timer answering the interrupt 10m later.
-    _record_started_wait(
-        mgr,
-        TASK_ID,
-        tool_use_id="tu-pause-1",
-        call_id=interrupt.reason["call_id"],
-        minutes=10,
-        requested_at=BASE_TIME,
-    )
-    interrupt.response = {"kind": TIMED_WAIT_RESPONSE_KIND, "interrupt_id": interrupt.id}
-    now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
-
-    set_agent_ref(agent)  # type: ignore[arg-type]
-    try:
-        with task_work(TASK_ID):
+        with task_work(TASK_ID, can_pause=True):
             raw = await wait(10, "Portainer redeploy", ctx)
+            req = pending_durable_wait()
     finally:
         set_agent_ref(None)
+
+    assert isinstance(req, DurableWaitRequest)
+    assert req.kind == TIMED_WAIT_KIND
+    assert req.wait_id.startswith("timed_wait_")
+    assert req.reason["kind"] == TIMED_WAIT_KIND
+    assert req.reason["tool"] == WAIT_TOOL_NAME
+    assert req.reason["tool_use_id"] == "tu-pause-1"
+    assert req.reason["wait_id"] == req.wait_id
+    assert req.reason["minutes"] == 10
+    assert req.reason["reason"] == "Portainer redeploy"
+    assert req.reason["requested_at"] == BASE_TIME.isoformat()
+    assert req.reason["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
 
     result = json.loads(raw)
-    assert result["status"] == "waited"
+    assert result["status"] == "waiting"
+    assert result["wait_id"] == req.wait_id
     assert result["minutes"] == 10
-    assert result["waited_minutes"] == 10.1
-    assert result["now_utc"] == now_box[0].isoformat()
-    assert result["next_step"]
+    assert result["reason"] == "Portainer redeploy"
+    assert result["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
 
 
 @pytest.mark.asyncio
 async def test_repeated_tool_use_id_in_later_step_pauses_and_charges_separately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C14: a model server that repeats toolUseId in a later step gets a distinct call_id and charge."""
+    """C14: a model server that repeats toolUseId in a later step gets a distinct wait_id and charge."""
 
     now_box = [BASE_TIME]
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
@@ -426,20 +389,21 @@ async def test_repeated_tool_use_id_in_later_step_pauses_and_charges_separately(
     agent = _make_agent(mgr)
 
     # Step 1: wait(8, "first redeploy") with toolUseId="call_0".
-    ctx_step1 = _make_tool_context("call_0", step_tracking_id="step-uuid-1")
+    ctx_step1 = _make_tool_context("call_0")
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work(TASK_ID), pytest.raises(InterruptException) as first_exc:
-            await wait(8, "first redeploy", ctx_step1)
+        with task_work(TASK_ID, can_pause=True):
+            raw1 = await wait(8, "first redeploy", ctx_step1)
+            req1 = pending_durable_wait()
     finally:
         set_agent_ref(None)
 
-    first_reason = first_exc.value.interrupt.reason
+    assert req1 is not None and json.loads(raw1)["status"] == "waiting"
     _record_started_wait(
         mgr,
         TASK_ID,
         tool_use_id="call_0",
-        call_id=first_reason["call_id"],
+        wait_id=req1.wait_id,
         minutes=8,
         requested_at=BASE_TIME,
         reason="first redeploy",
@@ -447,66 +411,68 @@ async def test_repeated_tool_use_id_in_later_step_pauses_and_charges_separately(
 
     # Step 2 (2 hours later): server reuses toolUseId="call_0" for wait(12, "second redeploy").
     now_box[0] = BASE_TIME + timedelta(hours=2)
-    ctx_step2 = _make_tool_context(
-        "call_0",
-        step_tracking_id="step-uuid-2",
-        messages=ctx_step1.agent.messages,  # step 1 still in transcript, step 2 appended
-    )
+    ctx_step2 = _make_tool_context("call_0")
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work(TASK_ID), pytest.raises(InterruptException) as second_exc:
-            await wait(12, "second redeploy", ctx_step2)
+        with task_work(TASK_ID, can_pause=True):
+            raw2 = await wait(12, "second redeploy", ctx_step2)
+            req2 = pending_durable_wait()
     finally:
         set_agent_ref(None)
 
-    second_reason = second_exc.value.interrupt.reason
-    assert second_reason["call_id"] != first_reason["call_id"]
-    assert second_reason["minutes"] == 12
-    assert second_reason["reason"] == "second redeploy"
-    assert second_reason["resume_at"] == (now_box[0] + timedelta(minutes=12)).isoformat()
+    assert req2 is not None and json.loads(raw2)["status"] == "waiting"
+    assert req2.wait_id != req1.wait_id
+    assert req2.reason["minutes"] == 12
+    assert req2.reason["reason"] == "second redeploy"
+    assert req2.reason["resume_at"] == (now_box[0] + timedelta(minutes=12)).isoformat()
 
     _record_started_wait(
         mgr,
         TASK_ID,
         tool_use_id="call_0",
-        call_id=second_reason["call_id"],
+        wait_id=req2.wait_id,
         minutes=12,
         requested_at=now_box[0],
         reason="second redeploy",
     )
     ledger = WaitLedger.from_history(mgr.get_task_info(TASK_ID))
     assert ledger.total_minutes == 20
-    assert ledger.entry_for(first_reason["call_id"]) is not None
-    assert ledger.entry_for(second_reason["call_id"]) is not None
+    assert ledger.has_started(req1.wait_id)
+    assert ledger.has_started(req2.wait_id)
 
 
 @pytest.mark.asyncio
-async def test_wait_resumed_with_non_timer_answer_returns_ended_early_and_logs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_wait_refused_when_turn_cannot_pause_or_wait_already_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    now_box = [BASE_TIME + timedelta(minutes=3)]
-    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
-
+    """C05/C06: non-pausable turns (TaskQuery) and duplicate waits in one turn refuse cleanly without charging."""
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
     mgr = _make_manager(tmp_path / "manager.db")
-    _record_started_wait(mgr, TASK_ID, tool_use_id="tu-early", minutes=10, requested_at=BASE_TIME)
     agent = _make_agent(mgr)
-    state = _InterruptState()
-    ctx = _make_tool_context("tu-early", interrupt_state=state)
-    interrupt_id = ctx._interrupt_id(TIMED_WAIT_KIND)
-
-    state.interrupts[interrupt_id] = Interrupt(interrupt_id, TIMED_WAIT_KIND, reason={}, response="human message")
 
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work(TASK_ID), caplog.at_level(logging.WARNING):
-            raw = await wait(10, "Portainer redeploy", ctx)
+        # Non-pausable turn (e.g. TaskQuery): refuses cleanly before charging.
+        with task_work(TASK_ID, can_pause=False):
+            refused = json.loads(await wait(5, "cannot pause here", _make_tool_context("tu-query")))
+            assert refused["status"] == "refused"
+            assert "cannot pause" in refused["reason"].lower()
+            assert pending_durable_wait() is None
+
+        # Second wait inside the same pausable turn refuses without overwriting the first.
+        with task_work(TASK_ID, can_pause=True):
+            first = json.loads(await wait(5, "first pause", _make_tool_context("tu-first")))
+            first_req = pending_durable_wait()
+            second = json.loads(await wait(7, "second pause", _make_tool_context("tu-second")))
+            after_req = pending_durable_wait()
+            assert first["status"] == "waiting"
+            assert second["status"] == "refused"
+            assert "already pending" in second["reason"].lower()
+            assert after_req is first_req
     finally:
         set_agent_ref(None)
 
-    result = json.loads(raw)
-    assert result["status"] == "ended_early"
-    assert result["waited_minutes"] == 3.0
-    assert "event=timed_wait_answered_by_other" in caplog.text
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 0
 
 
 @pytest.mark.asyncio
@@ -563,17 +529,20 @@ async def test_wait_and_long_wait_share_persisted_budget_across_restart_and_auth
             assert "request_access" in refused["reason"]
 
             # 12 + 8 = 20 -> allowed.
-            with pytest.raises(InterruptException):
-                await wait(8, "fits exactly", _make_tool_context("tu-fit"))
+            paused = json.loads(await wait(8, "fits exactly", _make_tool_context("tu-fit")))
+            assert paused["status"] == "waiting"
+            assert pending_durable_wait() is not None
 
+        with task_work(TASK_ID, can_pause=True):
             # long_wait counts the 12 minutes already used by wait.
             refused_long = json.loads(await long_wait(1429, "over 24h", _make_tool_context("tu-long-over")))
             assert refused_long["status"] == "refused"
             assert "12 minutes already used" in refused_long["reason"]
             assert "1428 minutes left" in refused_long["reason"]
 
-            with pytest.raises(InterruptException):
-                await long_wait(1428, "fits 24h", _make_tool_context("tu-long-fit"))
+            paused_long = json.loads(await long_wait(1428, "fits 24h", _make_tool_context("tu-long-fit")))
+            assert paused_long["status"] == "waiting"
+            assert pending_durable_wait() is not None
     finally:
         set_agent_ref(None)
 
@@ -704,7 +673,7 @@ async def test_recurring_interval_and_cron_schedules_refuse_overlapping_wait_via
 
         set_agent_ref(agent)  # type: ignore[arg-type]
         try:
-            with task_work("task-int"):
+            with task_work("task-int", can_pause=True):
                 # 11 minutes is definitely >= next_fire_at (~10 minutes away).
                 refused = json.loads(await wait(11, "too long for interval", _make_tool_context("tu-int-over")))
                 assert refused["status"] == "refused"
@@ -712,8 +681,9 @@ async def test_recurring_interval_and_cron_schedules_refuse_overlapping_wait_via
                 assert "next run" in refused["reason"]
 
                 # 5 minutes fits well before the next fire.
-                with pytest.raises(InterruptException):
-                    await wait(5, "fits before next interval", _make_tool_context("tu-int-ok"))
+                paused = json.loads(await wait(5, "fits before next interval", _make_tool_context("tu-int-ok")))
+                assert paused["status"] == "waiting"
+                assert pending_durable_wait() is not None
         finally:
             set_agent_ref(None)
 
@@ -796,22 +766,22 @@ async def test_one_time_schedule_chat_and_missing_or_unreadable_schedule(
         set_agent_ref(agent)  # type: ignore[arg-type]
         try:
             # One-time schedule allows waiting.
-            with task_work("task-once"), pytest.raises(InterruptException):
-                await wait(15, "one-time wait", _make_tool_context("tu-once"))
+            with task_work("task-once", can_pause=True):
+                assert json.loads(await wait(15, "one-time wait", _make_tool_context("tu-once")))["status"] == "waiting"
 
             # Chat task allows waiting.
-            with task_work("task-chat"), pytest.raises(InterruptException):
-                await wait(15, "chat wait", _make_tool_context("tu-chat"))
+            with task_work("task-chat", can_pause=True):
+                assert json.loads(await wait(15, "chat wait", _make_tool_context("tu-chat")))["status"] == "waiting"
 
             # Non-scheduler signed context naming a schedule_id is ignored.
-            with task_work("task-forged-sched"), caplog.at_level(logging.WARNING), pytest.raises(InterruptException):
-                await wait(15, "ignored schedule id", _make_tool_context("tu-forged"))
+            with task_work("task-forged-sched", can_pause=True), caplog.at_level(logging.WARNING):
+                assert json.loads(await wait(15, "ignored schedule id", _make_tool_context("tu-forged")))["status"] == "waiting"
             assert "event=schedule_id_from_non_scheduler_ignored" in caplog.text
 
             # Missing schedule row allows waiting and logs schedule_id at INFO (C06).
             caplog.clear()
-            with task_work("task-missing"), caplog.at_level(logging.INFO), pytest.raises(InterruptException):
-                await wait(10, "deleted schedule", _make_tool_context("tu-missing"))
+            with task_work("task-missing", can_pause=True), caplog.at_level(logging.INFO):
+                assert json.loads(await wait(10, "deleted schedule", _make_tool_context("tu-missing")))["status"] == "waiting"
             assert "event=timed_wait_schedule_missing" in caplog.text
             assert "schedule_id=sched-does-not-exist" in caplog.text
 
@@ -851,8 +821,9 @@ def test_real_final_run_allows_wait_and_first_of_two_interval_runs_refuses(
         async def _call_final() -> None:
             set_agent_ref(agent_final)  # type: ignore[arg-type]
             try:
-                with task_work(run_final.task.task_id), pytest.raises(InterruptException):
-                    await wait(15, "final run wait", _make_tool_context("tu-real-final"))
+                with task_work(run_final.task.task_id, can_pause=True):
+                    res = json.loads(await wait(15, "final run wait", _make_tool_context("tu-real-final")))
+                    assert res["status"] == "waiting"
             finally:
                 set_agent_ref(None)
 
@@ -867,10 +838,10 @@ def test_real_final_run_allows_wait_and_first_of_two_interval_runs_refuses(
         async def _call_first_of_two() -> dict[str, Any]:
             set_agent_ref(agent_two)  # type: ignore[arg-type]
             try:
-                with task_work(run_first.task.task_id):
+                with task_work(run_first.task.task_id, can_pause=True):
                     refused = json.loads(await wait(11, "past second run", _make_tool_context("tu-two-over")))
-                    with pytest.raises(InterruptException):
-                        await wait(5, "fits before second run", _make_tool_context("tu-two-ok"))
+                    ok = json.loads(await wait(5, "fits before second run", _make_tool_context("tu-two-ok")))
+                    assert ok["status"] == "waiting"
                     return refused
             finally:
                 set_agent_ref(None)
@@ -905,7 +876,7 @@ async def test_bubbled_child_wait_does_not_count_against_parent_budget(
         )
         is not None
     )
-    _record_started_wait(mgr, "child-task", tool_use_id="tu-child", call_id="call-child", minutes=15)
+    _record_started_wait(mgr, "child-task", tool_use_id="tu-child", wait_id="wait-child", minutes=15)
     child_info = mgr.get_task_info("child-task")
     assert child_info is not None
     child_info.task.answer = "child done"
@@ -928,8 +899,9 @@ async def test_bubbled_child_wait_does_not_count_against_parent_budget(
     agent = _make_agent(mgr)
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work("parent-task"), pytest.raises(InterruptException):
-            await wait(10, "parent waits after child finished", _make_tool_context("tu-parent-wait"))
+        with task_work("parent-task", can_pause=True):
+            res = json.loads(await wait(10, "parent waits after child finished", _make_tool_context("tu-parent-wait")))
+            assert res["status"] == "waiting"
     finally:
         set_agent_ref(None)
 

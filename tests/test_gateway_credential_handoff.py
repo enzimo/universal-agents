@@ -23,7 +23,7 @@ from assistant_gateway.interactive_apps.website_handlers.workflows import Websit
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
+from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1
 from custom_messages.enums import ControlType, MessageMetaType, TaskSteeringType
 from custom_messages.contracts.routing_v1 import (
@@ -137,21 +137,15 @@ async def test_resumed_setup_page_delivered_through_authenticated_polling(
     handoff, caplog, monkeypatch
 ):
     gateway, envelope, create, transport = handoff
-    # A steering interrupt has closed this queue before the request arrives.
-    interrupt = envelope.model_copy(deep=True)
-    interrupt.msg_content = TaskSteering(
-        steering_type=TaskSteeringType.INTERRUPT_REQUEST,
+    # A steering status update has closed this queue before the request arrives.
+    steering_update = envelope.model_copy(deep=True)
+    steering_update.msg_content = TaskSteering(
+        steering_type=TaskSteeringType.STATUS,
         target_task_id="task_binding",
         status_reason="The task is waiting.",
-        interrupts=[
-            TaskSteeringInterruptRecord(
-                interrupt_id="steering_interrupt",
-                reason={"kind": "question"},
-            )
-        ],
     )
     async with gateway._manager_client.response_channel("correlation_binding"):
-        await gateway._manager_client.handle_response(interrupt)
+        await gateway._manager_client.handle_response(steering_update)
         steering = await gateway._response_coordinator.await_terminal_response(
             correlation_id="correlation_binding",
             session_key="session_binding",

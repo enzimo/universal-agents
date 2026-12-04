@@ -193,6 +193,24 @@ setup.
 
 ## Changes in this release
 
+- A task that waits for a decision, a tool setup, or a timer (`request_access`,
+  `apply_change`, `request_access_workflow_approvals`, `propose_access_change`,
+  `mcp_connections(action="propose")`, `set_up_tools`, `wait`, `long_wait`) now
+  ends its turn cleanly and starts a fresh turn when the wait ends, the same way
+  as after a restart. **Before upgrading:** let every unfinished task finish or
+  cancel it, or move to a fresh instance with `team_transfer` — especially any
+  task waiting on a timer or on a tool setup, and any unfinished task that has
+  already used `set_up_tools` (even if its setup finished). **If you upgrade
+  with those tasks still open:** a task left waiting on a timer or a tool setup
+  does not resume; for an unfinished task that carries an older setup record,
+  new access decisions raise a validation error and then continue up to a minute
+  late with an error in the log, while new setup page results raise a validation
+  error and stay stuck (stop the task and ask again). Existing databases keep the unused `access_grant_uses`
+  table and the unused nullable `access_requests.tool_use_key` column without
+  requiring a migration. To inspect and remove retired tables, run
+  `assistant_cli.py access drop-old-tables --config <instance_config.yaml>` to
+  list them and `assistant_cli.py access drop-old-tables --config <instance_config.yaml> --yes`
+  to delete them.
 - A task whose answer was held back for unfinished plan steps now runs again
   at once. Before, it could stop for good without telling you, and messages
   you sent to it were accepted but never read. A repeated answer without

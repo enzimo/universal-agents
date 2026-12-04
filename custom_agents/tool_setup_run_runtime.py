@@ -1,18 +1,19 @@
 """Driving ``set_up_tools`` runs in the team lead's process (owner's decision 2026-09-28).
 
 ``set_up_tools`` (``custom_tools.providers.tool_setup``) plans a run, publishes
-its workflow, raises its access requests, stores the run and pauses
-TeamLead's turn with a local Strands interrupt (``TOOL_SETUP_RUN_KIND``); it
+its workflow, raises its access requests, stores the run and requests a durable
+pause (``TOOL_SETUP_RUN_KIND``, ``custom_agents.durable_wait_runtime``); it
 never asks the person whether to start. This module does the rest, in trusted
 code:
 
 - **Begin** (``stage_run`` before ``ProgressState.WAITING`` and ``start_run``
-  after it, from ``task_steering_runtime`` when the turn pauses): ``stage_run``
-  persists the task's blocker record and updates ``run.interrupt_id`` before
+  after it, from ``durable_wait_runtime`` when the turn pauses): ``stage_run``
+  persists the task's blocker record and history entry atomically before
   ``WAITING`` so a crash around pausing never leaves an unblocked waiting task;
   ``start_run`` then announces the workflow link and opens every piece that may
-  start now. If a crash skips ``start_run``, recovery announces the workflow
-  once before advancing or waiting.
+  start now (or resumes immediately via ``_resume`` if the run already settled).
+  If a crash skips ``start_run``, recovery announces the workflow once before
+  advancing or waiting.
 - **Open pieces** (``advance``): each setup page or external step is one
   ``ToolSetupRequestV1`` sent to the gateway's route for the person's chat,
   the same route the removed ``tool_setup_request`` model action used
@@ -42,37 +43,15 @@ code:
   paths change only the task's record, so recovery never overwrites the
   marks.
 - **Resume** (``_resume``): once every piece is done, or the run stopped, the
-  paused turn gets its interrupt answered and ``set_up_tools`` returns the
-  compact per-tool result; with no live turn (after an agent restart) the
-  task resumes from a note that states the same result.
-
-  The task's record of the wait (its ``tool_setup_run`` blocker) is the only
-  saved record of it, so it stays until the wait really ends. A live turn's
-  answer waits in memory until the task's lane is free and the agent is not
-  paused (``execution_lanes_runtime``), so the record is first marked as
-  holding the answer (``mark_answer_held``), and the resumed turn
-  removes it just before it runs (``task_steering_runtime``). Until
-  2026-11-19 the record was deleted when the run ended, and a task whose
-  answer waited for a busy lane was reported as stuck. A note is saved
-  before the record is removed; a restart between the two saves the same
-  note again, which is not added twice, and a failure after the removal puts
-  the record back, so recovery tries again. Both decisions are made under
-  the run's lock, after reading the record again, so a task is resumed once.
-- **Answers a paused turn cannot take** (``resume_without_paused_turn``): the
-  paused turn ended after its answer was held, or the answer could not be
-  given to the SDK. The task then resumes from the note too, so the answer
-  is not lost with the turn; a paused turn that can never take its answer is
-  dropped, and the record loses its mark at once, so a resume that then
-  fails leaves a task the stuck-task check can report. A run that is not
-  stored resumes the task with a note saying the setup was not found
-  (``_resume_missing_run``).
+  task resumes onto a fresh turn via the single durable ``resume_from_note``
+  path with a continuation note stating the compact per-tool result (matching
+  restart recovery identically). A run that is not stored resumes the task with
+  a note saying the setup was not found (``_resume_missing_run``).
 - **Recovery** (``resume_ended_setup_runs``, at agent start after restart
   recovery and on every scheduler pass): a task whose run ended without
   resuming it (a restart between the run's end and the resume, a lost
   wake-up, a run that is not stored, a result whose ``advance`` was lost) is
-  found from its record and resumed. A restart leaves no paused turn, so
-  start recovery first removes every held-answer mark and the task resumes
-  from a note with the run's result. Only the agent's own tasks are read;
+  found from its record and resumed. Only the agent's own tasks are read;
   another agent's are left to that agent, or to the takeover of a gone
   agent's work.
 
@@ -94,21 +73,17 @@ from typing import Any
 
 from custom_agents.access_workflow_setup_hooks import link_setup_request, record_setup_result
 from custom_agents.paused_wait_resume import (
-    WaitLogSpec,
     append_wait_history,
-    drop_paused_turn,
-    hand_answer_to_paused_turn,
-    paused_turn_waits,
     resume_from_note,
 )
 from custom_agents.task_human_interaction_blockers import (
+    DURABLE_WAIT_STARTED_EVENT,
     SETUP_RUN_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
     is_setup_run_blocker,
-    record_human_interaction_blocker,
-    remove_answer_mark,
 )
+from custom_agents.task_runtime_state import TurnStartNotes
+from custom_agents.task_state_transitions import record_blocker_with_history
 from custom_agents.tool_setup_runs import (
     ACCESS_APPROVED_CODE,
     FAILED,
@@ -118,7 +93,6 @@ from custom_agents.tool_setup_runs import (
     RUN_WAITING,
     SETTLED,
     TOOL_SETUP_RUN_KIND,
-    TOOL_SETUP_RUN_RESPONSE_KIND,
     WAITING,
     RunPieceV1,
     ToolSetupRunV1,
@@ -141,21 +115,13 @@ from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSet
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import TaskSteering
-from custom_messages.enums import (
-    TaskSteeringStatus,
-    TaskSteeringType,
-)
+from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 from id_generation import new_id
 from storage.tool_setup_run_repository import ToolSetupRunRepository
 
 logger = logging.getLogger(__name__)
 # The UserNotification reason of the setup workflow's notice (audit and delivery routing).
 WORKFLOW_NOTICE_REASON = "tool_setup_workflow"
-_SETUP_WAIT_LOG = WaitLogSpec(
-    label="setup-run",
-    dropped_event="tool_setup_paused_turn_dropped",
-)
 
 
 # -- storage and locking ------------------------------------------------------------------
@@ -205,38 +171,67 @@ def _names(agent: Any, run: ToolSetupRunV1) -> dict[str, str]:
 
 
 async def stage_run(
-    agent: Any, *, task_id: str, interrupt_id: str, reason: dict[str, Any], msg_meta: Any
-) -> str:
-    """Persist the setup-run blocker and interrupt id before ``ProgressState.WAITING`` is saved.
+    agent: Any,
+    *,
+    task_id: str,
+    reason: dict[str, Any],
+    msg_meta: Any,
+    release_notes: TurnStartNotes | None = None,
+) -> tuple[str, bool]:
+    """Persist the setup-run blocker, history entry, and optional start-note release before ``WAITING``.
 
-    Saving the record before ``WAITING`` (matching access requests and timed waits)
-    prevents a crash right after ``WAITING`` from leaving an unblocked task that
-    recovery immediately re-queues. Workflow announcement and opening pages stay
-    in ``start_run`` after ``WAITING`` so an immediately settled run cannot wake
+    Returns ``(run_id, recorded)`` where ``recorded`` is False if the task left
+    this agent's custody or became terminal during the write. Saving the record
+    before ``WAITING`` (matching access requests and timed waits) prevents a
+    crash right after ``WAITING`` from leaving an unblocked task that recovery
+    immediately re-queues. Workflow announcement and opening pages stay in
+    ``start_run`` after ``WAITING`` so an immediately settled run cannot wake
     the task before the state transition completes.
     """
 
     run_id = str(reason.get("run_id") or "")
-    await agent.task_manager.operations_runtime.run(
-        partial(record_human_interaction_blocker, agent.task_manager),
-        task_id,
-        {
-            "kind": TOOL_SETUP_RUN_KIND,
-            "run_id": run_id,
-            "interrupt_id": interrupt_id,
-            "summary": str(reason.get("summary") or ""),
-            "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
-            "conversation_id": getattr(msg_meta, "conversation_id", None),
-        },
+    summary = str(reason.get("summary") or "Waiting for tool setup to finish.")
+    blocker = {
+        "kind": TOOL_SETUP_RUN_KIND,
+        "run_id": run_id,
+        "summary": summary,
+        "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
+        "conversation_id": getattr(msg_meta, "conversation_id", None),
+    }
+    recorded = bool(
+        await agent.task_manager.operations_runtime.run(
+            partial(
+                record_blocker_with_history,
+                agent.task_manager,
+                task_id,
+                blocker,
+                history_summary=summary,
+                history_details={
+                    "event": DURABLE_WAIT_STARTED_EVENT,
+                    "wait_kind": SETUP_RUN_BLOCKER,
+                    "wait_id": run_id,
+                    "run_id": run_id,
+                },
+                entry_type=TaskHistoryType.QUERY_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                release_notes=release_notes,
+            )
+        )
     )
-    async with _lock(agent, run_id):
-        run = await _load(agent, run_id)
-        if run is None:
-            logger.warning("A paused turn names no stored setup run. event=tool_setup_run_missing run_id=%s", run_id)
-            return run_id
-        if run.interrupt_id != interrupt_id:
-            await _save(agent, run.model_copy(update={"interrupt_id": interrupt_id}))
-    return run_id
+    if recorded and await _load(agent, run_id) is None:
+        logger.warning("A paused turn names no stored setup run. event=tool_setup_run_missing run_id=%s", run_id)
+    return run_id, recorded
+
+
+async def resume_if_settled(agent: Any, *, task_id: str, run_id: str) -> bool:
+    """Resume ``task_id`` if ``run_id`` already settled before ``WAITING`` committed."""
+
+    if not run_id:
+        return False
+    run = await _load(agent, run_id)
+    if run is None or run.task_id != task_id or run.status == RUN_WAITING:
+        return False
+    return await _resume(agent, run, None, None)
 
 
 def _workflow_announce_attempted(agent: Any) -> set[str]:
@@ -430,6 +425,7 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
     """
 
     manager = agent.task_manager
+    deferred = False
     async with _lock(agent, run_id):
         run = await _load(agent, run_id)
         if run is None or run.status != RUN_WAITING:
@@ -439,13 +435,31 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
             await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": "task_ended"}))
             logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
             return False
-        for piece in openable(run):
-            run = await _open(agent, run, piece, task_info)
-        settled = settle(run)
-        if settled.status != run.status:
-            run = await _save(agent, settled)
+        is_executing = await manager.operations_runtime.run(manager.is_executing_state, task_info.state)
+        blocker = await manager.operations_runtime.run(
+            partial(get_human_interaction_blocker, manager), run.task_id
+        )
+        if is_executing or not is_setup_run_blocker(blocker, run_id):
+            settled = settle(run)
+            if settled.status != run.status:
+                run = await _save(agent, settled)
+            logger.info(
+                "Deferred setup-run page opening while pausing turn is still committing WAITING. "
+                "event=tool_setup_run_advance_deferred run_id=%s task_id=%s state=%s has_blocker=%s",
+                run_id,
+                run.task_id,
+                task_info.state.value,
+                is_setup_run_blocker(blocker, run_id),
+            )
+            deferred = True
+        else:
+            for piece in openable(run):
+                run = await _open(agent, run, piece, task_info)
+            settled = settle(run)
+            if settled.status != run.status:
+                run = await _save(agent, settled)
     await asyncio.to_thread(complete_access_steps, agent, run)
-    if run.status == RUN_WAITING:
+    if deferred or run.status == RUN_WAITING:
         return False
     return await _resume(agent, run, header, meta, wake=wake)
 
@@ -665,7 +679,7 @@ async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, m
 # -- resume --------------------------------------------------------------------------------
 
 
-# The note a task resumes from when no paused turn can take the run's answer.
+# The note a task resumes from when its setup run finishes.
 RUN_ENDED_NOTE = (
     "The tool setup this task paused for ended while the task was paused. Continue the task using this "
     "result; do the work if every tool is ready, otherwise tell the person plainly what is not set up: "
@@ -673,20 +687,15 @@ RUN_ENDED_NOTE = (
 
 
 async def _resume(agent: Any, run: ToolSetupRunV1, header: Any, meta: Any, *, wake: bool = True) -> bool:
-    """Answer the paused turn, or resume the task from a note (module docstring).
+    """Resume the task onto a fresh turn via the single durable ``resume_from_note`` path.
 
     True when this call resumed the task. Runs under the run's lock and reads
     the task's record again inside it, so callers that see the run ended at
     the same time resume the task once. ``wake=False`` (recovery at agent
-    start) queues the task without waking the drain; a live turn, which
-    cannot exist then, is always woken.
+    start) queues the task without waking the drain.
     """
 
     manager = agent.task_manager
-    # "Once" rests on the record, read again here under the lock: a held
-    # answer stops a second caller below, and each path's own record change
-    # (the mark's compare-and-set, the note path's conditional removal) lets
-    # only one caller through even without the lock.
     async with _lock(agent, run.run_id):
         current = await _load(agent, run.run_id) or run
         blocker = await manager.operations_runtime.run(
@@ -696,16 +705,11 @@ async def _resume(agent: Any, run: ToolSetupRunV1, header: Any, meta: Any, *, wa
         if not is_setup_run_blocker(blocker, current.run_id):
             logger.info("No task waits on this setup run. event=tool_setup_run_not_waited run_id=%s", current.run_id)
             return False
-        if paused_turn_waits(agent, current.task_id, current.interrupt_id):
-            if answer_held(blocker):
-                return False  # answered already: the answer waits for the lane, or the lane is resuming it
-            return await _answer_paused_turn(agent, current)
         task_info = await manager.operations_runtime.run(manager.get_task_info, current.task_id)
         if task_info is not None and await manager.operations_runtime.run(manager.is_executing_state, task_info.state):
-            logger.warning(
-                "Task is still in an executing state with a setup-run record and no matching paused turn; "
-                "leaving for recovery pass. event=tool_setup_run_executing_with_blocker "
-                "run_id=%s task_id=%s state=%s",
+            logger.info(
+                "Task is executing while setup run ended; post-WAITING check or recovery will resume it. "
+                "event=tool_setup_run_executing_with_blocker run_id=%s task_id=%s state=%s",
                 current.run_id,
                 current.task_id,
                 task_info.state.value,
@@ -732,45 +736,6 @@ async def _resume(agent: Any, run: ToolSetupRunV1, header: Any, meta: Any, *, wa
     return resumed
 
 
-async def _answer_paused_turn(agent: Any, run: ToolSetupRunV1) -> bool:
-    """Mark the record, then hand the answer to the paused turn; it runs when the task's lane is free.
-
-    The mark is saved before the answer exists in memory, so the answer is
-    never held without its record; the resumed turn removes the record
-    (``task_steering_runtime``). The turn reads the stored run.
-    """
-
-    steering = TaskSteering(
-        steering_id=f"tool_setup_resume_{run.run_id}",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=run.task_id,
-        target_agent_id=agent.id,
-        interrupt_responses=[
-            {"interrupt_id": run.interrupt_id, "response": {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": run.run_id}}
-        ],
-        status=TaskSteeringStatus.PENDING,
-        idempotency_key=f"tool_setup_resume:{run.interrupt_id}",
-    )
-    held = await hand_answer_to_paused_turn(
-        agent,
-        task_id=run.task_id,
-        kind=SETUP_RUN_BLOCKER,
-        wait_id=run.run_id,
-        steering=steering,
-        interrupt_id=run.interrupt_id,
-    )
-    if not held:
-        return False
-    logger.info(
-        "A setup run ended; its answer waits for the task's lane. event=tool_setup_answer_held run_id=%s task_id=%s "
-        "status=%s",
-        run.run_id,
-        run.task_id,
-        run.status,
-    )
-    return True
-
-
 # The note a task resumes from when the run its record names is not stored.
 RUN_NOT_FOUND_NOTE = (
     "The tool setup this task paused for could not be found, so its result is unknown. Continue the task: "
@@ -779,80 +744,14 @@ RUN_NOT_FOUND_NOTE = (
 )
 
 
-def _setup_answer(steering: TaskSteering) -> tuple[str, str] | None:
-    """The (interrupt id, run id) of a ``set_up_tools`` answer (``_answer_paused_turn``), or None for any other."""
-
-    for item in steering.interrupt_responses or []:
-        response = item.get("response")
-        if isinstance(response, dict) and response.get("kind") == TOOL_SETUP_RUN_RESPONSE_KIND and response.get("run_id"):
-            return str(item.get("interrupt_id") or ""), str(response["run_id"])
-    return None
-
-
-async def resume_without_paused_turn(agent: Any, task_id: str, steering: TaskSteering, *, why: str) -> bool:
-    """A ``set_up_tools`` answer its paused turn could not take: resume the task from a note (module docstring).
-
-    ``why`` is ``paused_turn_gone`` or ``answer_not_converted``
-    (``task_steering_runtime._resume_interrupted_task_turn``). Returns False,
-    doing nothing, for any other answer, which keeps its own handling.
-
-    It runs in the drain, so a failure is logged and not raised: raising
-    would hold back every other task of the agent, and repeating it would
-    not help, because the answer is already taken. The task keeps its
-    record, which recovery finishes (``resume_ended_setup_runs``).
-    """
-
-    answer = _setup_answer(steering)
-    if answer is None:
-        return False
-    interrupt_id, run_id = answer
-    logger.warning(
-        "A paused turn could not take its setup answer; the task resumes from a note. "
-        "event=tool_setup_answer_not_taken task_id=%s run_id=%s why=%s",
-        task_id,
-        run_id,
-        why,
-    )
-    drop_paused_turn(agent, task_id, interrupt_id, why=why, log=_SETUP_WAIT_LOG)
-    manager = agent.task_manager
-    try:
-        # No paused turn waits for the answer any more, so the record must not
-        # claim one is held: if the resume below fails, the task can be reported.
-        await manager.operations_runtime.run(
-            partial(remove_answer_mark, manager), task_id, SETUP_RUN_BLOCKER, run_id
-        )
-        run = await _load(agent, run_id)
-        if run is None or run.task_id != task_id:
-            return await _resume_missing_run(agent, task_id, run_id)
-        return await _resume(agent, run, None, None)
-    except Exception as exc:  # noqa: BLE001 - recovery resumes the task from its record (docstring)
-        logger.warning(
-            "Could not resume a task whose paused turn could not take its setup answer; recovery will. "
-            "event=tool_setup_answer_not_taken_failed task_id=%s run_id=%s why=%s error_type=%s",
-            task_id,
-            run_id,
-            why,
-            type(exc).__name__,
-            exc_info=exc,
-        )
-        return False
-
-
 async def _resume_missing_run(agent: Any, task_id: str, run_id: str, *, wake: bool = True) -> bool:
-    """The run the task's record names is not stored: resume the task saying the setup was not found (logged).
-
-    A paused turn still waiting on it is dropped: its answer can never come,
-    and ``set_up_tools`` would quietly plan a new run if it were answered.
-    """
+    """The run the task's record names is not stored: resume the task saying the setup was not found (logged)."""
 
     manager = agent.task_manager
     async with _lock(agent, run_id):
         blocker = await manager.operations_runtime.run(partial(get_human_interaction_blocker, manager), task_id)
         if blocker is None or not is_setup_run_blocker(blocker, run_id):
             return False
-        drop_paused_turn(
-            agent, task_id, str(blocker.get("interrupt_id") or ""), why="setup_run_not_found", log=_SETUP_WAIT_LOG
-        )
         resumed = await resume_from_note(
             agent,
             task_id=task_id,
@@ -908,8 +807,6 @@ def _recovery_step(agent: Any, blocker: dict[str, Any], run: ToolSetupRunV1) -> 
 
     if run.status == RUN_WAITING:
         return None if still_waits(run) else RECOVER_ADVANCE
-    if answer_held(blocker) and paused_turn_waits(agent, run.task_id, run.interrupt_id):
-        return None  # the answer waits for the task's lane
     return RECOVER_RESUME
 
 
@@ -1009,11 +906,10 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
     if resumed:
         logger.warning(
             "Found a setup run that ended without resuming its task; resumed it. event=tool_setup_run_recovered "
-            "run_id=%s task_id=%s status=%s why=%s",
+            "run_id=%s task_id=%s status=%s why=not_resumed",
             run_id,
             task_id,
             run.status,
-            "answer_mark_stale" if answer_held(blocker) else "not_resumed",
         )
     return int(resumed)
 
@@ -1035,7 +931,7 @@ __all__ = [
     "on_access_decided",
     "outcome_for",
     "resume_ended_setup_runs",
-    "resume_without_paused_turn",
+    "resume_if_settled",
     "run_repository",
     "send_setup_request",
     "stage_run",

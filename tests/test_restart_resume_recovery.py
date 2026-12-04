@@ -22,14 +22,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.runtime_recovery import recover_runtime_after_restart
-from custom_agents.access_request_runtime import _resume_without_live_turn
+from custom_agents.access_request_runtime import _resume_waiting_task
 from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.task_steering_runtime import handle_task_steering_message
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, ProgressState
 from storage.config import resolve_storage_settings
 from custom_messages.contracts.access_v2 import AccessRequestStatus
 
@@ -192,9 +191,15 @@ async def test_restart_outcome_survives_another_access_wait(tmp_path: Path, save
     assert "Check the loaded settings" in pending
     # Another approval adds its own continuation; it cannot replace the
     # restart result before the next model invocation consumes it.
-    decision = SimpleNamespace(task_id=TASK_ID, request_id="another_request",
-                               status=AccessRequestStatus.GRANTED, decision_note="Continue")
-    await _resume_without_live_turn(agent, decision)
+    decision = SimpleNamespace(
+        task_id=TASK_ID,
+        request_id="another_request",
+        status=AccessRequestStatus.GRANTED,
+        decision=None,
+        decision_note="Continue",
+        change=None,
+    )
+    await _resume_waiting_task(agent, decision)
     directive = agent.task_manager.read_runtime_resume_directive(TASK_ID)
     assert directive is not None
     assert "runtime_restart_aaaaaaaaaaaa" in directive
@@ -235,65 +240,6 @@ def test_only_the_task_manager_writes_notes_for_the_next_turn() -> None:
         if path.name not in allowed and "runtime_resume_directives" in path.read_text(encoding="utf-8")
     )
     assert writers == []
-
-
-@pytest.mark.parametrize("first_response", [
-    "Only send it to Alice and Bob.",
-    "Only send it to Alice\n\nInclude Bob as well.",
-])
-@pytest.mark.asyncio
-async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_next_turn(
-    tmp_path: Path, first_response: str
-) -> None:
-    """Accept both replies before running, including a shorter correction."""
-
-    _interrupted_task(tmp_path, "TeamArchitect")
-    agent = _restarted_agent(tmp_path)
-    agent.paused = True
-    agent._interrupted_turn_sessions = {}
-    agent._processed_task_steering_ids = set()
-    agent._agent_id_by_name = {}
-    agent.named_agent_type_queue_map = {}
-    agent.name = "Manager"
-    agent.team_comms = SimpleNamespace(send_message=AsyncMock())
-    await recover_runtime_after_restart(agent)
-    second_response = "Only send it to Alice"
-
-    replies = [
-        ("steer_first", first_response),
-        ("steer_second", second_response),
-        ("steer_second", second_response),  # Redelivery must not add another note.
-    ]
-    for steering_id, response in replies:
-        await handle_task_steering_message(
-            agent,
-            TaskSteering(
-                steering_id=steering_id,
-                steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-                target_task_id=TASK_ID,
-                guidance_text=response,
-            ),
-            MessageHeader(from_agent_id="gateway", response_routing_key="gateway_response"),
-            MessageMeta(is_response_requested=True),
-        )
-
-    statuses = [call.kwargs["message"].msg_content for call in agent.team_comms.send_message.await_args_list]
-    assert [(status.steering_id, status.status) for status in statuses] == [
-        ("steer_first", TaskSteeringStatus.ACCEPTED),
-        ("steer_second", TaskSteeringStatus.ACCEPTED),
-        ("steer_second", TaskSteeringStatus.ACCEPTED),
-    ]
-    # Read the persisted notes through a new manager, as another restart would.
-    restored = _manager(tmp_path, "TeamArchitect")
-    restored.restore_runtime_state()
-    directive = restored.read_runtime_resume_directive(TASK_ID)
-    assert directive is not None
-    assert "A directive saved before the restart." in directive
-    assert directive.count("Runtime mid-turn interrupt response") == 2
-    assert first_response in directive
-    assert directive.endswith(second_response)
-    restored.release_turn_start_notes(TurnStartNotes(TASK_ID, resume_directive=directive))
-    assert restored.read_runtime_resume_directive(TASK_ID) is None
 
 
 def test_resume_note_deduplication_matches_whole_blocks(tmp_path: Path) -> None:

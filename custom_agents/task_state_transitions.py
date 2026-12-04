@@ -1,34 +1,25 @@
 """Shared task history and atomic state-transition helpers outside the TaskManager facade.
 
-Extracted so single-write persistence paths (atomic timed-wait staging, atomic
-note-based wait resume, and atomic live-turn timed-wait blocker clearing) share
-the exact same task-link resolution and in-memory state-transition rules as
-``TaskManager`` without growing the facade class.
+Extracted so single-write persistence paths (atomic wait staging and atomic
+note-based wait resume) share the exact same task-link resolution and in-memory
+state-transition rules as ``TaskManager`` without growing the facade class.
 """
 
 from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.execution_lanes import lane_for_task
-from custom_agents.task_human_interaction_blockers import (
-    clear_human_interaction_blocker,
-    is_timed_wait_blocker,
-    is_wait_blocker,
-    should_clear_answered_blocker,
-    unmark_wait_record,
-)
+from custom_agents.task_human_interaction_blockers import is_wait_blocker
 from custom_agents.task_queue_safety import is_ready
 from custom_agents.task_runtime_state import (
+    TurnStartNotes,
     add_runtime_resume_directive,
-    drop_resume_directive_blocks,
-    restore_runtime_resume_directive,
-    snapshot_runtime_resume_directive,
+    release_turn_start_notes,
+    restore_turn_start_notes,
+    snapshot_turn_start_notes,
 )
 from custom_messages.contracts.task_v1 import TaskHistoryEntry
 from custom_messages.enums import (
@@ -132,6 +123,63 @@ def apply_task_state_tracking(
         manager.task_state.waiting_top_level_task_ids.discard(task_id)
 
 
+def rollback_task_state_change(
+    manager: Any,
+    task_info: Any,
+    *,
+    previous_state: ProgressState,
+    attempted_state: ProgressState,
+    previous_states_count: int,
+    checkpoint: Any,
+    previous_queue: Optional[deque[str]] = None,
+    previous_waiting: Optional[set[str]] = None,
+    previous_final_review: Optional[set[str]] = None,
+    previous_history_count: Optional[int] = None,
+    notes_task_id: Optional[str] = None,
+    previous_notes: Any = None,
+    tracking_only: bool = False,
+) -> None:
+    """Roll back in-memory task state mutations when persistence fails.
+
+    Kept outside ``TaskManager`` beside ``apply_task_state_tracking`` so both
+    ``_save_task_state_change`` and atomic single-write transitions in
+    ``update_main_task_state`` share one rollback path without growing the
+    ``TaskManager`` facade.
+    """
+
+    task_id = task_info.task.task_id
+    if manager.get_task_info(task_id) is task_info:
+        task_info.state = previous_state
+        del task_info.task.task_state[previous_states_count:]
+        if previous_history_count is not None:
+            del task_info.task.execution_history[previous_history_count:]
+        manager.runtime_snapshot_coordinator.state.restore(checkpoint)
+        if previous_queue is not None:
+            manager.task_state.task_queue = previous_queue
+        if previous_waiting is not None:
+            manager.task_state.waiting_top_level_task_ids = previous_waiting
+        if previous_final_review is not None:
+            manager.plan_state.final_review_pending_task_ids = previous_final_review
+        if notes_task_id is not None and previous_notes is not None:
+            restore_turn_start_notes(manager.task_state, notes_task_id, previous_notes)
+        if tracking_only:
+            manager._logger.warning(
+                "Task state was saved, but execution tracking persistence failed; "
+                "rolled back tracking state. event=task_state_tracking_rolled_back "
+                "task_id=%s state=%s",
+                task_id,
+                attempted_state.value,
+            )
+        else:
+            manager._logger.warning(
+                "Task state change was not saved; retained its previous state. "
+                "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
+                task_id,
+                previous_state.value,
+                attempted_state.value,
+            )
+
+
 def record_blocker_with_history(
     host: Any,
     task_id: str,
@@ -141,10 +189,11 @@ def record_blocker_with_history(
     history_details: dict[str, Any],
     entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
     importance: TaskHistoryImportance = TaskHistoryImportance.HIGH,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
-    """Persist a task history entry and blocker record together in one runtime-state write.
+    """Persist a task history entry, blocker record, and optional start-note release in one write.
 
-    Rolls back both in-memory mutations if persistence raises (while this agent
+    Rolls back every in-memory mutation if persistence raises (while this agent
     still holds the same ``TaskInfo``), and returns ``False`` if custody of this
     task was released during the write (``TaskCustodyTakenOver``).
     """
@@ -165,8 +214,16 @@ def record_blocker_with_history(
 
     had_blocker = task_id in host.task_state.human_interaction_blockers
     previous_blocker = host.task_state.human_interaction_blockers.get(task_id)
+    notes_task_id = release_notes.task_id if release_notes is not None else task_id
+    previous_notes = (
+        snapshot_turn_start_notes(host.task_state, notes_task_id)
+        if release_notes is not None
+        else None
+    )
     task_info.task.execution_history.append(entry)
     host.task_state.human_interaction_blockers[task_id] = dict(blocker)
+    if release_notes is not None:
+        release_turn_start_notes(host.task_state, release_notes, host._logger)
     try:
         host._persist_runtime_state()
     except Exception:
@@ -177,48 +234,76 @@ def record_blocker_with_history(
                 host.task_state.human_interaction_blockers[task_id] = previous_blocker
             else:
                 host.task_state.human_interaction_blockers.pop(task_id, None)
+            if previous_notes is not None:
+                restore_turn_start_notes(host.task_state, notes_task_id, previous_notes)
         raise
     return bool(host.get_task_info(task_id) is task_info)
 
 
-def resume_wait_from_note(
+def _commit_note_accept_and_enqueue(
     manager: Any,
     task_id: str,
     *,
-    kind: str,
-    wait_id: str,
     note: str,
     history: str,
     history_details: dict[str, Any],
     timestamp: str,
     front: bool = True,
+    entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
+    wait_kind: str | None = None,
+    wait_id: str | None = None,
+    release_notes: TurnStartNotes | None = None,
 ) -> bool:
-    """Atomically clear a wait record, save its note and history, move to ACCEPTED, and enqueue.
+    """Single-write atomic transition: optional blocker clear + directive + history + ACCEPTED + enqueue.
 
-    Commits every mutation in a single ``_persist_runtime_state()`` write so a
-    crash or transient DB failure leaves no partial state (no saved note with a
-    still-present blocker, no removed blocker with an unqueued WAITING task, and
-    no duplicate notes on retry). If the task is not ready to queue after
-    removing the wait (for example, a pending recoverable pause), rolls back
-    every mutation, logs, and returns ``False``. Also guards rollback and return
-    value against both ``TaskCustodyTakenOver`` and ``RuntimeCustodyLost``.
+    When ``wait_kind`` and ``wait_id`` are given, verifies that the task holds
+    that exact wait blocker and is neither executing nor terminal before
+    removing it. Refusing while executing protects against an early decision
+    or timer firing before the pausing turn commits ``WAITING`` (the turn's
+    post-``WAITING`` check picks it up right after flush), while accepting
+    ``WAITING`` and runnable states (such as ``ACCEPTED`` after a wake-up
+    turn's answer was held back by a workflow or late guidance) ensures a
+    re-queued task that still holds its wait record resumes cleanly when the
+    wait ends. Otherwise requires a non-terminal tracked task. Commits every
+    mutation in one ``_persist_runtime_state()`` write and rolls back all state
+    cleanly on readiness failure, storage error, or custody loss.
     """
 
     task_info = manager.get_task_info(task_id)
     if task_info is None:
         return False
-    blocker = manager.task_state.human_interaction_blockers.get(task_id)
-    if blocker is None or not is_wait_blocker(blocker, kind, wait_id):
+    previous_blocker: dict[str, Any] | None = None
+    if wait_kind is not None:
+        if wait_id is None:
+            return False
+        blocker = manager.task_state.human_interaction_blockers.get(task_id)
+        if blocker is None or not is_wait_blocker(blocker, wait_kind, wait_id):
+            return False
+        if manager.is_terminal_state(task_info.state):
+            return False
+        if manager.is_executing_state(task_info.state):
+            logger.info(
+                "Skipped wait resume while task is executing (will be picked up once WAITING is durable). "
+                "event=wait_resume_not_waiting task_id=%s kind=%s wait_id=%s state=%s",
+                task_id,
+                wait_kind,
+                wait_id,
+                task_info.state.value,
+            )
+            return False
+        previous_blocker = dict(blocker)
+    elif manager.is_terminal_state(task_info.state):
         return False
+
     if not manager.can_transition_task_state(task_id, ProgressState.ACCEPTED):
         return False
 
     previous_state = task_info.state
-    wait_entry = build_task_history_entry(
+    note_entry = build_task_history_entry(
         manager,
         task_id,
         history,
-        entry_type=TaskHistoryType.QUERY_EVENT,
+        entry_type=entry_type,
         importance=TaskHistoryImportance.HIGH,
         timestamp=timestamp,
         details=history_details,
@@ -232,11 +317,20 @@ def resume_wait_from_note(
         timestamp=timestamp,
         details={"from_state": previous_state.value, "to_state": ProgressState.ACCEPTED.value},
     )
-    if wait_entry is None or state_entry is None:
+    if note_entry is None or state_entry is None:
         return False
 
-    previous_blocker = dict(blocker)
-    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
+    previous_notes = snapshot_turn_start_notes(manager.task_state, task_id)
+    extra_notes_task_id = (
+        release_notes.task_id
+        if release_notes is not None and release_notes.task_id != task_id
+        else None
+    )
+    previous_extra_notes = (
+        snapshot_turn_start_notes(manager.task_state, extra_notes_task_id)
+        if extra_notes_task_id is not None
+        else None
+    )
     previous_states_count = len(task_info.task.task_state)
     previous_history_count = len(task_info.task.execution_history)
     previous_queue = deque(manager.task_state.task_queue)
@@ -247,8 +341,11 @@ def resume_wait_from_note(
     def _rollback() -> None:
         if manager.get_task_info(task_id) is not task_info:
             return
-        manager.task_state.human_interaction_blockers[task_id] = previous_blocker
-        restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
+        if previous_blocker is not None:
+            manager.task_state.human_interaction_blockers[task_id] = previous_blocker
+        restore_turn_start_notes(manager.task_state, task_id, previous_notes)
+        if extra_notes_task_id is not None and previous_extra_notes is not None:
+            restore_turn_start_notes(manager.task_state, extra_notes_task_id, previous_extra_notes)
         task_info.state = previous_state
         del task_info.task.task_state[previous_states_count:]
         del task_info.task.execution_history[previous_history_count:]
@@ -258,22 +355,33 @@ def resume_wait_from_note(
         manager.plan_state.final_review_pending_task_ids = previous_final_review
 
     try:
-        manager.task_state.human_interaction_blockers.pop(task_id, None)
+        if previous_blocker is not None:
+            manager.task_state.human_interaction_blockers.pop(task_id, None)
+        if release_notes is not None:
+            release_turn_start_notes(manager.task_state, release_notes, manager._logger)
         add_runtime_resume_directive(manager.task_state, task_id, note)
-        task_info.task.execution_history.append(wait_entry)
+        task_info.task.execution_history.append(note_entry)
         task_info.update_state(ProgressState.ACCEPTED, timestamp)
         task_info.task.execution_history.append(state_entry)
         apply_task_state_tracking(manager, task_info, ProgressState.ACCEPTED, timestamp)
         if not is_ready(manager, task_id):
             _rollback()
-            logger.warning(
-                "Could not queue task after wait ended because another hold blocks readiness; "
-                "rolled back resume. event=wait_resume_not_ready task_id=%s kind=%s wait_id=%s state=%s",
-                task_id,
-                kind,
-                wait_id,
-                previous_state.value,
-            )
+            if wait_kind is not None:
+                logger.warning(
+                    "Could not queue task after wait ended because another hold blocks readiness; "
+                    "rolled back resume. event=wait_resume_not_ready task_id=%s kind=%s wait_id=%s state=%s",
+                    task_id,
+                    wait_kind,
+                    wait_id,
+                    previous_state.value,
+                )
+            else:
+                logger.warning(
+                    "Could not re-queue task with note because another hold blocks readiness; "
+                    "rolled back. event=requeue_with_note_not_ready task_id=%s state=%s",
+                    task_id,
+                    previous_state.value,
+                )
             return False
         if task_id not in manager.task_state.task_queue:
             if front:
@@ -289,117 +397,85 @@ def resume_wait_from_note(
     try:
         manager._sync_plan_from_task(task_id, create=False)
     except Exception:
-        logger.warning(
-            "Task was resumed and queued, but plan sync failed. "
-            "event=wait_resume_plan_sync_failed task_id=%s kind=%s wait_id=%s",
-            task_id,
-            kind,
-            wait_id,
-            exc_info=True,
-        )
+        if wait_kind is not None:
+            logger.warning(
+                "Task was resumed and queued, but plan sync failed. "
+                "event=wait_resume_plan_sync_failed task_id=%s kind=%s wait_id=%s",
+                task_id,
+                wait_kind,
+                wait_id,
+                exc_info=True,
+            )
+        else:
+            logger.warning(
+                "Task was re-queued with note, but plan sync failed. "
+                "event=requeue_with_note_plan_sync_failed task_id=%s",
+                task_id,
+                exc_info=True,
+            )
     return True
 
 
-def clear_answered_blocker_with_resume_note(
+def resume_wait_from_note(
     manager: Any,
     task_id: str,
-    answers: Iterable[tuple[str, Mapping[str, Any]]],
     *,
-    resumed_interrupt_ids: Iterable[str] = (),
-    answered_interrupt_ids: Iterable[str] = (),
-    replace_directives: tuple[str, ...] = (),
-    now: datetime | None = None,
-) -> tuple[bool, Optional[str]]:
-    """Consume an answered wait blocker; for a timed wait, save its resume note in the same write.
+    kind: str,
+    wait_id: str,
+    note: str,
+    history: str,
+    history_details: dict[str, Any],
+    timestamp: str,
+    front: bool = True,
+    entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
+) -> bool:
+    """Atomically clear a wait record, save its note and history, move to ACCEPTED, and enqueue."""
 
-    For a live paused turn resuming after a timed wait, clearing the blocker and
-    persisting ``resume_note(blocker, now=...)`` atomically closes both crash
-    windows (between blocker clear and ``IN_PROGRESS``, and during the resumed
-    turn before a decision batch is recorded): if the worker crashes before the
-    resumed turn records a decision, restart recovery delivers the note so the
-    next turn knows the wait already finished; when the live turn records its
-    decision normally, ``TurnStartNotes`` releases that note cleanly.
-
-    Any prior live-wait directives named in ``replace_directives`` are removed
-    in the same write so repeated waits inside one turn keep only the latest
-    wait note. If persistence raises, the directive slot is rolled back and the
-    blocker is restored *unmarked* (matching ``mark_answer_held`` /
-    ``remove_answer_mark``) because the caller already popped the pending
-    answer from memory: leaving a held-answer mark without an answer would hide
-    the task from both the next timed-wait pass and the stuck-task check.
-
-    Returns ``(cleared, added_timed_wait_note)``.
-    """
-
-    blocker = manager.task_state.human_interaction_blockers.get(task_id)
-    if not should_clear_answered_blocker(
-        blocker,
-        answers,
-        resumed_interrupt_ids=resumed_interrupt_ids,
-        answered_interrupt_ids=answered_interrupt_ids,
-    ):
-        return False, None
-    assert blocker is not None
-    if not is_timed_wait_blocker(blocker):
-        return clear_human_interaction_blocker(manager, task_id), None
-
-    task_info = manager.get_task_info(task_id)
-    moment = (now or timed_waits_rules.utc_now()).astimezone(timezone.utc)
-    now_iso = moment.isoformat()
-    note = timed_waits_rules.resume_note(blocker, now=moment)
-    raw_minutes = blocker.get("minutes")
-    fallback_minutes = raw_minutes if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) else 0
-    elapsed = timed_waits_rules.waited_minutes(blocker.get("requested_at"), moment, fallback_minutes)
-    ended_entry = (
-        build_task_history_entry(
-            manager,
-            task_id,
-            f"Timed wait ended after {elapsed} minutes; resuming paused turn.",
-            entry_type=TaskHistoryType.QUERY_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            timestamp=now_iso,
-            details={
-                "event": timed_waits_rules.TIMED_WAIT_ENDED_EVENT,
-                "interrupt_id": blocker.get("interrupt_id"),
-                "call_id": blocker.get("call_id"),
-                "tool": blocker.get("tool"),
-                "tool_use_id": blocker.get("tool_use_id"),
-                "minutes": blocker.get("minutes"),
-                "waited_minutes": elapsed,
-                "resumed_at": now_iso,
-                "how": "live_turn",
-            },
-        )
-        if task_info is not None
-        else None
+    return _commit_note_accept_and_enqueue(
+        manager,
+        task_id,
+        note=note,
+        history=history,
+        history_details=history_details,
+        timestamp=timestamp,
+        front=front,
+        entry_type=entry_type,
+        wait_kind=kind,
+        wait_id=wait_id,
     )
-    unmarked_blocker = unmark_wait_record(blocker)
-    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
-    previous_history_count = len(task_info.task.execution_history) if task_info is not None else 0
-    manager.task_state.human_interaction_blockers.pop(task_id, None)
-    if replace_directives:
-        drop_resume_directive_blocks(manager.task_state, task_id, replace_directives)
-    added = add_runtime_resume_directive(manager.task_state, task_id, note)
-    if task_info is not None and ended_entry is not None:
-        task_info.task.execution_history.append(ended_entry)
-    try:
-        manager._persist_runtime_state()
-    except Exception:
-        if task_info is None or manager.get_task_info(task_id) is task_info:
-            manager.task_state.human_interaction_blockers[task_id] = unmarked_blocker
-            restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
-            if task_info is not None:
-                del task_info.task.execution_history[previous_history_count:]
-        raise
-    if task_info is not None and manager.get_task_info(task_id) is not task_info:
-        return False, None
-    return True, (note if added else None)
+
+
+def requeue_task_with_note(
+    manager: Any,
+    task_id: str,
+    *,
+    note: str,
+    history: str,
+    history_details: dict[str, Any],
+    timestamp: str,
+    front: bool = True,
+    entry_type: TaskHistoryType = TaskHistoryType.QUERY_EVENT,
+    release_notes: TurnStartNotes | None = None,
+) -> bool:
+    """Atomically save a directive and history entry, release start notes, move to ACCEPTED, and enqueue."""
+
+    return _commit_note_accept_and_enqueue(
+        manager,
+        task_id,
+        note=note,
+        history=history,
+        history_details=history_details,
+        timestamp=timestamp,
+        front=front,
+        entry_type=entry_type,
+        release_notes=release_notes,
+    )
 
 
 __all__ = [
     "apply_task_state_tracking",
     "build_task_history_entry",
-    "clear_answered_blocker_with_resume_note",
     "record_blocker_with_history",
+    "requeue_task_with_note",
     "resume_wait_from_note",
 ]

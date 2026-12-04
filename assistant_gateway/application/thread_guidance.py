@@ -52,7 +52,6 @@ from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_REQUEST_FINISHED,
     REQUEST_KIND_TASK_STEERING,
-    REQUEST_STATUS_WAITING_FOR_STEERING,
     RUN_STATE_RUNNING,
     HeldGuidanceRecord,
     RequestRecord,
@@ -175,11 +174,7 @@ class GatewayThreadGuidance:
         """The held copy of one message for ``running``; the caller saves it with the message."""
 
         steering = TaskSteering(
-            steering_type=(
-                TaskSteeringType.INTERRUPT_RESPONSE
-                if running.status == REQUEST_STATUS_WAITING_FOR_STEERING
-                else TaskSteeringType.PROACTIVE_GUIDANCE
-            ),
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
             conversation_id=running.conversation_id,
             guidance_text=text,
             attachments=list(attachments),

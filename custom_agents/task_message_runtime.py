@@ -12,7 +12,7 @@ from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Union
 
 
-from custom_tools.runtime_context import task_work
+from custom_tools.runtime_context import DurableWaitPaused, task_work
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_agents.control_runtime import handle_interrupted_turn
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -1773,12 +1773,15 @@ async def _apply_task_processing_result(
         )
         return
 
-    if isinstance(task_result, TaskSteering):
+    if isinstance(task_result, DurableWaitPaused):
         self._logger.info(
-            "Task %s generated TaskSteering: %s", task_id, task_result.steering_id
+            "Task %s paused on durable wait (%s: %s).",
+            task_id,
+            task_result.kind,
+            task_result.wait_id,
         )
-        # send_interrupt_request_for_result persisted WAITING before publication.
-        # A fast delegated decision may already have resumed this task.
+        # durable_wait_runtime.pause_for_durable_wait persisted WAITING before
+        # post-WAITING hooks ran; a fast resolution may already have resumed it.
         return
 
 

@@ -52,7 +52,9 @@ page for two or more things (each page shows on its step, and trusted code
 marks the step from the page result), and pauses the task until the pages end
 instead of treating tool approval as a set-up account. An expired page is
 offered again by itself, up to three pages per tool and kind; a closed page or
-a denial ends the setup, and the call returns per tool whether it is ready.
+a denial ends the setup, and the task resumes on a fresh turn with a note
+reporting per tool whether it is ready (or the call returns immediately if
+everything was already ready).
 
 A published access workflow belongs to its source Task and is a view over its
 access requests. Staging its changes or closing the local execution plan does
@@ -413,8 +415,10 @@ once. Include the refused `tool_id`, operation, and level, the exact target and
 observed state, dependent work, the resume condition, and a fresh resource
 version or digest while checkpoint reserve remains; observe the target first if
 you lack fresh state. Keep the source task non-terminal. Do not poll or retry
-while waiting. A resumed call returns the saved decision without asking again.
-Retry only when the result says `granted`. Re-observe the exact resource
+while waiting. When the person decides, the runtime resumes the task on a fresh
+turn with a note stating the decision; do not call `request_access` again (a
+second call submits a new request). Retry the blocked operation only when the
+decision says `granted`. Re-observe the exact resource
 identity, state, and digest first, because they may have changed during the
 wait, and verify the resulting state after the operation. When the path closes,
 record the access's level and lifetime from `list_my_access`. After a denial,

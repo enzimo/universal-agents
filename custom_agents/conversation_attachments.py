@@ -3,7 +3,7 @@
 A person's files reach the team through the gateway, which stores the bytes
 in this host's upload folders and puts a ``UserTaskAttachment`` record on the
 task's messages: the request's own files on ``Task.attachments``, files sent
-while it runs on its guidance and interrupt answers (``TaskSteering``), and
+while it runs on its guidance messages (``TaskSteering``), and
 files sent with an answer to one of its questions (``TaskQuery``). Trusted
 runtime code keeps those records in two places: the task's own history (one
 ``TASK_FILES_EVENT`` entry per accepted guidance or answer with files, written
@@ -22,7 +22,7 @@ Which files are kept at all, before anything is saved:
   the message's key and its file records
   (``access_control.ownership.sent_files_access``, checked by
   ``admit_request_files`` at admission, ``steering_files_check`` for guidance
-  and interrupt answers and ``answer_files_check`` for answers to
+  messages and ``answer_files_check`` for answers to
   questions). Other agent processes also send tasks and steering
   messages, every worker of a request holds a copy of its signed context,
   and every agent process receives each guidance's context; the rule's
@@ -208,7 +208,7 @@ REQUEST_FILES_NOT_KEPT_KEY = "not_kept_count"
 # any of them has them dropped (``without_incoming_files_entries``).
 _RUNTIME_FILE_EVENTS = frozenset({TASK_FILES_EVENT, REQUEST_FILES_NOT_KEPT_EVENT})
 # The ``message_type`` of a files entry for a person's answer to a question
-# (``TaskQuery``); guidance and interrupt answers use their steering type.
+# (``TaskQuery``); guidance messages use their steering type.
 QUESTION_ANSWER_MESSAGE_TYPE = "question_answer"
 # The ``message_type`` of a worker's files entry for the files the team lead's
 # result for its escalation brought (``sent_files_runtime.keep_escalation_result_files``).
@@ -238,7 +238,7 @@ _NOT_VOUCHED_TEXT = "the gateway does not vouch that it sent it for this task"
 # no task (``CONTEXT_NAMES_NO_TASK``): the gateway before the update that
 # started keeping each message's files signed a request's context without one,
 # so this is a request still queued for the lead across that update. Only a
-# request gets this text. Guidance and interrupt answers are signed again each
+# request gets this text. Guidance messages are signed again each
 # time the gateway sends them, and that gateway sent no files with answers to
 # questions, so on those messages the reason means a context taken from another
 # message, such as the gateway's status check, and gets ``_NOT_VOUCHED_TEXT``.
@@ -272,7 +272,7 @@ def task_files_details(
 ) -> dict[str, Any]:
     """History ``details`` that make ``attachments`` part of the task's own files.
 
-    For the files of one accepted guidance, interrupt answer or question
+    For the files of one accepted guidance message or question
     answer (``message_id``: its steering id or the question's
     ``task_query_id``), after ``keep_upload_files`` checked them. The records
     are full, because ``TaskAttachments`` reads where the bytes are from them;
@@ -307,7 +307,7 @@ def describe_file(summary: dict[str, Any]) -> str:
 def sent_file_lines(attachments: Sequence[UserTaskAttachment], *, subject: str) -> list[str]:
     """Lines naming the files sent with a guidance or an answer (``subject``), for the model.
 
-    Used for guidance and interrupt answers (``task_steering_runtime``) and
+    Used for guidance messages (``task_steering_runtime``) and
     for answers to questions (``TaskManager.render_task_query_history_markdown``).
 
     Empty without files. Names each file by id, name, type and size only.
@@ -717,7 +717,7 @@ def _unique(attachments: Iterable[UserTaskAttachment]) -> tuple[UserTaskAttachme
 def kept_message_files(task: Any, message_id: str) -> tuple[UserTaskAttachment, ...]:
     """The files this task's own files entries record for one message (``message_id``), one per id.
 
-    For a guidance or an interrupt answer the id is its ``steering_id``,
+    For a guidance message the id is its ``steering_id``,
     which the gateway keeps across resends, so a resend can tell that an
     earlier delivery already kept its files
     (``custom_agents.task_steering_runtime``).

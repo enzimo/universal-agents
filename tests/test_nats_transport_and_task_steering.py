@@ -1,26 +1,18 @@
 from __future__ import annotations
 
-from custom_tools.runtime_context import task_work
-from tests.task_work_support import bind_turn, strands_parts
 from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_runtime_state import TaskRuntimeState
 
-from datetime import datetime
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_agents import control_runtime, task_message_runtime
+from custom_agents import task_message_runtime
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_steering_runtime import (
     handle_task_steering_message,
-    StrandsInterruptedTurnSession,
-    _build_interrupt_response_blocks,
     _send_steering_status_response,
-    ensure_fresh_strands_agent_for_new_turn,
-    send_interrupt_request_for_result,
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
@@ -31,7 +23,6 @@ from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import (
     Task,
     TaskSteering,
-    TaskSteeringInterruptRecord,
 )
 from custom_messages.enums import (
     MessageMetaType,
@@ -87,198 +78,6 @@ async def test_steering_status_retries_keep_effect_identity_and_publish_changed_
     assert len({keys[0], keys[2], keys[4]}) == 3
     assert {message.msg_content.idempotency_key for message in messages} == {"guidance_1"}
     assert {message.msg_meta.msg_correlation_id for message in messages} == {"guidance_1"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reply_route", ["gateway", "agent_requester", None])
-async def test_input_interrupt_needs_an_external_requester_route(reply_route) -> None:
-    """A turn paused for input (not an access request) asks its requester, if it has one."""
-
-    task = Task(
-        task_id="task_input_interrupt",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement="Ask which account to use.",
-    )
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        _persist_runtime_state=lambda: None,
-        append_history_entry=MagicMock(),
-        update_main_task_state=MagicMock(),
-        task_state=TaskRuntimeState(
-            tasks={task.task_id: object()}, human_interaction_blockers={}
-        ),
-    )
-    agent = SimpleNamespace(
-        id="agent_requester",
-        name="Requester",
-        named_agent_type="TeamArchitect",
-        team_id="team_1",
-        task_manager=task_manager,
-        _interrupted_turn_sessions={},
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        _logger=MagicMock(),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    result = SimpleNamespace(
-        interrupts=[
-            SimpleNamespace(id="interrupt_input", name="ask_person", reason={"kind": "question"})
-        ]
-    )
-
-    bind_turn(task.task_id)
-    invocation = send_interrupt_request_for_result(
-        agent,
-        result=result,
-        task=task,
-        msg_header=MessageHeader(
-            from_agent_id=reply_route,
-            response_routing_key=reply_route,
-        ),
-        msg_meta=MessageMeta(
-            msg_correlation_id="corr_input",
-            conversation_id="conversation_input",
-        ),
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="prompt",
-    )
-
-    if reply_route != "gateway":
-        with pytest.raises(RuntimeError, match="No input request was delivered"):
-            await invocation
-        assert not agent._interrupted_turn_sessions
-        assert not task_manager.task_state.human_interaction_blockers
-        task_manager.update_main_task_state.assert_not_called()
-        agent.team_comms.send_message.assert_not_awaited()
-        return
-    steering = await invocation
-
-    # Only an access request records a blocker; this one waits on the requester.
-    assert not task_manager.task_state.human_interaction_blockers
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "gateway"
-    assert sent["message"].msg_content.steering_id == steering.steering_id
-    assert task.task_id in agent._interrupted_turn_sessions
-
-
-def test_new_turn_rotates_away_from_live_interrupted_strands_agent() -> None:
-    interrupted = strands_parts(object())
-    replacement = strands_parts(object())
-    interrupted.replace_before_next_turn = True  # a session holds it
-    session = StrandsInterruptedTurnSession(
-        task_id="task_waiting",
-        strands=interrupted,
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="prompt",
-        msg_content=Task(
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="wait for permission",
-        ),
-        msg_header=MessageHeader(from_agent_id="gateway"),
-        msg_meta=MessageMeta(msg_correlation_id="corr_waiting"),
-        created_at="2026-08-19T00:00:00+00:00",
-        interrupts=[TaskSteeringInterruptRecord(interrupt_id="interrupt_waiting")],
-    )
-    agent = SimpleNamespace(
-        id="manager",
-        _strands_parts=interrupted,
-        _strands_agent=interrupted.agent,
-        _interrupted_turn_sessions={"task_waiting": session},
-        _logger=MagicMock(),
-    )
-
-    def create_replacement() -> None:
-        agent._strands_parts, agent._strands_agent = replacement, replacement.agent
-
-    agent._create_strands_agent = create_replacement
-
-    with task_work("task_new") as work:
-        assert ensure_fresh_strands_agent_for_new_turn(agent, task_id="task_new")
-    # The new turn calls the new agent; the paused turn keeps its own.
-    assert work.strands is replacement
-    assert agent._strands_agent is replacement.agent
-    assert agent._interrupted_turn_sessions["task_waiting"].strands is interrupted
-
-
-@pytest.mark.asyncio
-async def test_stop_cancellation_discards_live_interrupt_session(monkeypatch) -> None:
-    task_id = "task_stopped"
-    task_info = TaskInfo(
-        Task(
-            task_id=task_id,
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="stop this task",
-        ),
-        MessageHeader(from_agent_id="gateway"),
-        MessageMeta(msg_correlation_id="corr_stopped"),
-        owner_person_id=None,
-    )
-    task_info.update_state(ProgressState.WAITING, "2026-08-19T00:00:00+00:00")
-    interrupted = strands_parts(object())
-    session = StrandsInterruptedTurnSession(
-        task_id=task_id,
-        strands=interrupted,
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="prompt",
-        msg_content=task_info.task,
-        msg_header=task_info.header,
-        msg_meta=task_info.meta,
-        created_at="2026-08-19T00:00:00+00:00",
-        interrupts=[TaskSteeringInterruptRecord(interrupt_id="interrupt_stopped")],
-    )
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        _persist_runtime_state=lambda: None,
-        resolve_root_task_id=lambda candidate: candidate,
-        get_execution_graph_task_infos=lambda candidate: (
-            [task_info] if candidate == task_id else []
-        ),
-        get_parent_task_id=lambda _task_id: None,
-        is_terminal_state=lambda state: (
-            state
-            in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}
-        ),
-        get_pending_subtasks=lambda _task_id: [],
-        get_subtasks=lambda _task_id: [],
-        get_task_info=lambda candidate: task_info if candidate == task_id else None,
-        append_history_entry=MagicMock(),
-        cancel_task=MagicMock(),
-        task_state=TaskRuntimeState(human_interaction_blockers={}),
-    )
-    agent = SimpleNamespace(
-        id="manager",
-        task_manager=task_manager,
-        _strands_agent=interrupted.agent,
-        _interrupted_turn_sessions={task_id: session},
-        _pending_interrupt_responses={},
-        _pending_proactive_task_steering={},
-        _finalize_conversation_turn=AsyncMock(),
-        _logger=MagicMock(),
-    )
-    send_cancel = AsyncMock()
-    monkeypatch.setattr(control_runtime, "send_task_cancel_response", send_cancel)
-
-    result = await control_runtime.cancel_task_tree_locally(
-        agent,
-        task_info=task_info,
-        reason="Stop requested by user.",
-        signal_pending_subtasks=True,
-    )
-
-    assert result["cancelled_task_count"] == 1
-    assert agent._interrupted_turn_sessions == {}
-    # Its agent still holds the interrupt, so no later turn may reuse it.
-    assert interrupted.replace_before_next_turn is True
-    task_manager.cancel_task.assert_called_once()
-    assert task_manager.cancel_task.call_args.args[:2] == (
-        task_id,
-        "Stop requested by user.",
-    )
-    datetime.fromisoformat(task_manager.cancel_task.call_args.args[2])
-    send_cancel.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -404,38 +203,6 @@ async def test_missing_task_steering_returns_structured_stale_status() -> None:
     assert status.status == TaskSteeringStatus.STALE
     assert status.status_code == TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND
     assert status.status_reason == "Target task was not found."
-
-
-def test_interrupt_response_blocks_fill_missing_interrupt_ids_from_live_session() -> (
-    None
-):
-    interrupt = TaskSteeringInterruptRecord(interrupt_id="intr_1", name="approval")
-    session = StrandsInterruptedTurnSession(
-        task_id="task_123",
-        strands=strands_parts(object()),
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="prompt",
-        msg_content=Task(
-            task_type=MessageMetaType.REQUEST, problem_statement="do work"
-        ),
-        msg_header=MessageHeader(from_agent_id="agent_1", to_routing_path="agent_2"),
-        msg_meta=MessageMeta(msg_correlation_id="corr_123"),
-        created_at="2026-05-28T00:00:00+00:00",
-        interrupts=[interrupt],
-    )
-    steering = TaskSteering(
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id="task_123",
-        guidance_text="approved",
-        interrupt_responses=[{"response": "approved"}],
-    )
-
-    blocks = _build_interrupt_response_blocks(session, steering)
-
-    assert blocks == [
-        {"interruptResponse": {"response": "approved", "interruptId": "intr_1"}}
-    ]
 
 
 @pytest.mark.asyncio
@@ -591,3 +358,18 @@ async def test_terminal_task_response_is_deferred_when_pending_guidance_exists()
     )
     task_manager.enqueue_task.assert_called_once_with(task_id, front=True)
     assert agent._pending_proactive_task_steering == {}
+
+
+def test_task_steering_contract_and_defaults_exclude_removed_interrupt_paths() -> None:
+    """Dead INTERRUPT_REQUEST / INTERRUPT_RESPONSE transport, gateway, and config paths stay removed."""
+    import assistant_gateway.domain.request_state as request_state
+    import custom_messages.contracts.task_v1 as task_v1
+    from default_values import AGENT_DEFAULTS
+
+    assert {item.value for item in TaskSteeringType} == {"proactive_guidance", "status"}
+    assert not hasattr(task_v1, "TaskSteeringInterruptRecord")
+    assert not {"interrupts", "interrupt_responses", "requesting_task_id"} & set(TaskSteering.model_fields)
+    assert not hasattr(request_state, "REQUEST_STATUS_WAITING_FOR_STEERING")
+    mid_turn_defaults = AGENT_DEFAULTS.mid_turn_steering.value
+    assert "interrupt_response_timeout_seconds" not in mid_turn_defaults
+    assert "allow_restart_fallback" not in mid_turn_defaults

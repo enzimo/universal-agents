@@ -244,13 +244,11 @@ def test_a_failed_receipt_puts_back_the_file_and_the_running_cap(lead, monkeypat
 
 
 def test_with_authorization_on_only_an_administrator_approves_the_raise(lead) -> None:
-    from strands.interrupt import InterruptException
-
     from access_control.entities import PersonPrincipal
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_tools.providers.changes import apply_change
-    from custom_tools.runtime_context import _agent_ctx
+    from custom_tools.runtime_context import _agent_ctx, bound_task_id, pending_durable_wait, task_work
     from tests.test_runtime_settings_tools import CEDAR_BINARY, _authorization_on, _PausingToolCall
 
     if not CEDAR_BINARY.is_file():
@@ -258,18 +256,25 @@ def test_with_authorization_on_only_an_administrator_approves_the_raise(lead) ->
     agent, _config_path = lead
     _authorization_on(agent)
     call = _PausingToolCall()
+    task_id = bound_task_id() or getattr(agent, "test_task_id", "task_settings_1")
     try:
         plan = stage(160)
-        with pytest.raises(InterruptException):
-            asyncio.run(apply_change._tool_func(plan["change_id"], "More tools at once", call))
+        with task_work(task_id, can_pause=True):
+            waiting = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "More tools at once", call)))
+            wait = pending_durable_wait()
+            assert wait is not None
+            call.reasons.append(dict(wait.reason))
+        assert waiting["status"] == "waiting", waiting
         assert agent.provider_model.sent == [160], "only the staging test before a person decides"
         requests = access_runtime.runtime_requests(agent)
         request = requests.service.store.get_request(call.reasons[0]["access_request_id"])
         asker_as_member = PersonPrincipal("user_1", "test_team", ("member",))
         assert not requests.may_decide(asker_as_member, request), "the person who asked cannot approve it"
         requests.decide(request.request_id, PersonPrincipal("admin_1", "test_team", ("owner",)), AccessReviewChoice.APPROVE)
-        call.response = {"kind": "access_request_decision", "status": "granted"}
-        applied = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "More tools at once", call)))
+        with task_work(task_id, can_pause=True):
+            applied = tool_json(
+                asyncio.run(apply_change._tool_func(plan["change_id"], "More tools at once", _PausingToolCall("tooluse_2")))
+            )
     finally:
         _agent_ctx.set(None)
 

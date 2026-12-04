@@ -51,7 +51,6 @@ is decided again when it is made.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Literal
@@ -59,6 +58,7 @@ from typing import Any, Iterable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from custom_messages.contracts.access_workflow_v2 import utc_now
+from id_generation import new_id
 from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_ACCOUNT_LINK,
     TOOL_SETUP_COMPLETED,
@@ -73,11 +73,8 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
 )
 from custom_messages.contracts.tool_setup_spec_v1 import EXTERNAL_STEP_BY_ADMINISTRATOR
+from custom_tools.runtime_context import TOOL_SETUP_RUN_KIND
 from secure_tools.auth_methods import tool_sign_in
-
-# The interrupt that pauses TeamLead's turn, and the task blocker it records.
-TOOL_SETUP_RUN_KIND = "tool_setup_run"
-TOOL_SETUP_RUN_RESPONSE_KIND = "tool_setup_run_finished"
 
 PIECE_ACCESS = "access"
 PAGE_KINDS = frozenset({TOOL_SETUP_SIGN_IN, TOOL_SETUP_ACCOUNT_LINK, TOOL_SETUP_TEAM_SIGN_IN_APP, TOOL_SETUP_EXTERNAL_STEP})
@@ -147,7 +144,6 @@ class ToolSetupRunV1(BaseModel):
     workflow_id: str | None = None
     # The person was told about the workflow in chat, once (tool_setup_run_runtime).
     workflow_announced: bool = False
-    interrupt_id: str | None = None
     status: RunStatus = RUN_WAITING
     stop_reason: str = ""
     pieces: tuple[RunPieceV1, ...] = ()
@@ -168,11 +164,10 @@ class ToolSetupRunV1(BaseModel):
         return self.model_copy(update={"pieces": pieces})
 
 
-def run_id_for(team_id: str, task_id: str, tool_use_id: str) -> str:
-    """A stable id for one tool call, so a resumed call finds its run."""
+def new_run_id() -> str:
+    """Fresh unique id for one tool setup run."""
 
-    digest = hashlib.sha256(f"{team_id}\n{task_id}\n{tool_use_id}".encode("utf-8")).hexdigest()
-    return f"tool_setup_run_{digest[:24]}"
+    return new_id("tool_setup_run")
 
 
 def service_name(tool_id: str, catalog_name: str = "") -> str:
@@ -606,7 +601,6 @@ __all__ = [
     "RUN_WAITING",
     "RunPieceV1",
     "TOOL_SETUP_RUN_KIND",
-    "TOOL_SETUP_RUN_RESPONSE_KIND",
     "ToolSetupRunV1",
     "WORK_STEP_ID",
     "needs_workflow",
@@ -620,7 +614,7 @@ __all__ = [
     "record_page_result",
     "result_applied",
     "result_handled",
-    "run_id_for",
+    "new_run_id",
     "service_name",
     "settle",
     "still_waits",

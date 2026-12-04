@@ -8,10 +8,12 @@ from custom_agents.task_runtime_state import (
     TurnStartNotes,
     add_runtime_resume_directive,
     release_turn_start_notes,
+    snapshot_turn_start_notes,
 )
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
     build_task_history_entry,
+    rollback_task_state_change,
 )
 from custom_agents.task_manager_ports import (
     AfterActionReportCoordinatorOperations,
@@ -3568,7 +3570,12 @@ class TaskManager(
         return task_info.meta if task_info else None
 
     def _save_task_state_change(
-        self, task_info: TaskInfo, new_state: ProgressState, timestamp: str
+        self,
+        task_info: TaskInfo,
+        new_state: ProgressState,
+        timestamp: str,
+        *,
+        history_event: Optional[str] = None,
     ) -> ProgressState:
         """Save the state and its history before running the transition's effects.
 
@@ -3583,6 +3590,12 @@ class TaskManager(
         checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
         previous_state = task_info.state
         previous_states_count = len(task_info.task.task_state)
+        entry_details: Dict[str, Any] = {
+            "from_state": previous_state.value,
+            "to_state": new_state.value,
+        }
+        if history_event:
+            entry_details["event"] = history_event
         try:
             if not self.is_runnable_state(new_state):
                 from custom_agents.task_queue_safety import remove_queue_entry
@@ -3595,18 +3608,17 @@ class TaskManager(
                 entry_type=TaskHistoryType.STATE_CHANGE,
                 importance=TaskHistoryImportance.NORMAL,
                 timestamp=timestamp,
-                details={"from_state": previous_state.value, "to_state": new_state.value},
+                details=entry_details,
             )
         except Exception:
-            if self.get_task_info(task_id) is task_info:
-                task_info.state = previous_state
-                del task_info.task.task_state[previous_states_count:]
-                self.runtime_snapshot_coordinator.state.restore(checkpoint)
-                self._logger.warning(
-                    "Task state change was not saved; retained its previous state. "
-                    "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
-                    task_id, previous_state.value, new_state.value,
-                )
+            rollback_task_state_change(
+                self,
+                task_info,
+                previous_state=previous_state,
+                attempted_state=new_state,
+                previous_states_count=previous_states_count,
+                checkpoint=checkpoint,
+            )
             raise
         return previous_state
 
@@ -3636,7 +3648,13 @@ class TaskManager(
         self.task_state.current_in_progress_task_id = task_id
 
     def update_main_task_state(
-        self, task_id: str, new_state: ProgressState, timestamp: str
+        self,
+        task_id: str,
+        new_state: ProgressState,
+        timestamp: str,
+        *,
+        release_notes: Optional[TurnStartNotes] = None,
+        history_event: Optional[str] = None,
     ) -> bool:
         """
         Updates a task's state and manages local execution tracking.
@@ -3655,18 +3673,102 @@ class TaskManager(
         if not self.can_transition_task_state(task_id, new_state):
             return False
 
-        previous_state = self._save_task_state_change(task_info, new_state, timestamp)
-        if self.get_task_info(task_id) is not task_info:
-            return False
+        if release_notes is not None:
+            previous_state = task_info.state
+            checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
+            previous_queue = deque(self.task_state.task_queue)
+            previous_waiting = set(self.task_state.waiting_top_level_task_ids)
+            previous_final_review = set(self.plan_state.final_review_pending_task_ids)
+            previous_states_count = len(task_info.task.task_state)
+            previous_history_count = len(task_info.task.execution_history)
+            notes_task_id = release_notes.task_id
+            previous_notes = snapshot_turn_start_notes(self.task_state, notes_task_id)
+            entry_details: Dict[str, Any] = {
+                "from_state": previous_state.value,
+                "to_state": new_state.value,
+            }
+            if history_event:
+                entry_details["event"] = history_event
+            state_entry = build_task_history_entry(
+                self,
+                task_id,
+                f"State changed from {previous_state.value} to {new_state.value}.",
+                entry_type=TaskHistoryType.STATE_CHANGE,
+                importance=TaskHistoryImportance.NORMAL,
+                timestamp=timestamp,
+                details=entry_details,
+            )
+            if state_entry is None:
+                return False
+            try:
+                if not self.is_runnable_state(new_state):
+                    from custom_agents.task_queue_safety import remove_queue_entry
 
-        apply_task_state_tracking(self, task_info, new_state, timestamp)
+                    remove_queue_entry(self, task_id)
+                release_turn_start_notes(self.task_state, release_notes, self._logger)
+                task_info.update_state(new_state, timestamp)
+                task_info.task.execution_history.append(state_entry)
+                apply_task_state_tracking(self, task_info, new_state, timestamp)
+                self._persist_runtime_state()
+            except Exception:
+                rollback_task_state_change(
+                    self,
+                    task_info,
+                    previous_state=previous_state,
+                    attempted_state=new_state,
+                    previous_states_count=previous_states_count,
+                    checkpoint=checkpoint,
+                    previous_queue=previous_queue,
+                    previous_waiting=previous_waiting,
+                    previous_final_review=previous_final_review,
+                    previous_history_count=previous_history_count,
+                    notes_task_id=notes_task_id,
+                    previous_notes=previous_notes,
+                )
+                raise
+        else:
+            previous_state = self._save_task_state_change(
+                task_info, new_state, timestamp, history_event=history_event
+            )
+            if self.get_task_info(task_id) is not task_info:
+                return False
 
-        self._sync_plan_from_task(task_id, create=False)
-        self._persist_runtime_state()
+            tracking_checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
+            previous_queue = deque(self.task_state.task_queue)
+            previous_waiting = set(self.task_state.waiting_top_level_task_ids)
+            previous_final_review = set(self.plan_state.final_review_pending_task_ids)
+            committed_states_count = len(task_info.task.task_state)
+            try:
+                apply_task_state_tracking(self, task_info, new_state, timestamp)
+                self._persist_runtime_state()
+            except Exception:
+                rollback_task_state_change(
+                    self,
+                    task_info,
+                    previous_state=task_info.state,
+                    attempted_state=new_state,
+                    previous_states_count=committed_states_count,
+                    checkpoint=tracking_checkpoint,
+                    previous_queue=previous_queue,
+                    previous_waiting=previous_waiting,
+                    previous_final_review=previous_final_review,
+                    tracking_only=True,
+                )
+                raise
         # Saving may release just this task while successfully saving the rest.
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
             return False
+        try:
+            self._sync_plan_from_task(task_id, create=False)
+        except Exception:
+            self._logger.warning(
+                "Plan sync failed after task state persisted. event=plan_sync_after_state_change_failed "
+                "task_id=%s state=%s",
+                task_id,
+                new_state.value,
+                exc_info=True,
+            )
         if self.is_terminal_state(new_state) and not self.is_terminal_state(
             previous_state
         ):

@@ -5,19 +5,21 @@ Plan tools stage exact changes and return a ``change_id``. This tool:
 - with authorization on, applies at once when the agent and its person
   already hold the change's level (team-owned or administrator-only changes,
   such as team skills and model choice); otherwise it
-  stores a change request, pauses the task with the same local interrupt as
-  ``request_access``, and, after a person approves the exact plan, claims the
-  approval once and applies the plan in this process;
+  stores a change request, pauses the task durably (``durable_wait_runtime``)
+  without an in-process Strands interrupt, and, after a person approves the
+  exact plan and the task resumes on a fresh turn, claims the approval once
+  and applies the plan in this process;
 - with authorization off, applies when the person agreed in conversation
   (``confirmed=true``).
 
-Resumed calls find their request by the tool call's id, as ``request_access``
-does; a request made by another call for the same exact plan (a workflow's
-batch of approvals, ``request_access_workflow_approvals``) is found by its
-change id, so the batch's approval is applied and never asked for twice. Each
-service checks that its plan can still apply (not applied yet,
-sources unchanged) before a person is asked and again when applying; a plan
-that changed or went stale is refused, and the agent stages it again.
+A fresh turn after approval (or after a workflow's batch of approvals,
+``request_access_workflow_approvals``) finds the standing request for the exact
+``(change_id, plan_digest)`` through the shared
+``change_approvals.latest_change_request_for_task`` lookup, so an approved
+change is applied once and never asked for twice. Each service checks that its
+plan can still apply (not applied yet, sources unchanged) before a person is
+asked and again when applying; a plan that changed or went stale is refused,
+and the agent stages it again.
 
 The person's note from the Inbox (``decision_note``) is returned with every
 decided outcome: applied, denied, or refused because the approved plan could
@@ -36,7 +38,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from strands import tool
-from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.changes import ChangeAdapter, ChangeApproval
@@ -52,8 +53,13 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
 from custom_tools.provider_contract import ToolProvider
-from custom_tools.providers.access import ACCESS_REQUEST_INTERRUPT_NAME
-from custom_tools.runtime_context import active_task_context, get_agent_ref
+from custom_tools.runtime_context import (
+    DurableWaitRefused,
+    active_task_context,
+    durable_wait_reservation,
+    get_agent_ref,
+    request_durable_wait,
+)
 from custom_tools.tool_results import failed
 
 logger = logging.getLogger(__name__)
@@ -85,6 +91,13 @@ class _Applied:
     result: dict[str, Any]
 
 
+@dataclass
+class _Waiting:
+    """A change request was submitted and the turn paused durably for approval."""
+
+    payload: dict[str, Any]
+
+
 def _applied(result: dict[str, Any], approval: ChangeApproval) -> str | dict[str, Any]:
     payload = {
         "status": "failed" if result.get("error") else "applied",
@@ -108,81 +121,86 @@ def _agreement_needed(proposal: ChangeProposalV1) -> dict[str, Any]:
 
 
 def _request_for_change(
-    requests: AccessRequests, agent_id: str, task_id: str | None, proposal: ChangeProposalV1
+    requests: AccessRequests,
+    agent_id: str,
+    task_id: str | None,
+    proposal: ChangeProposalV1,
+    *,
+    agent_type: str | None = None,
 ) -> AccessRequestV1 | None:
-    """A request another call of this agent and task made for this exact plan.
+    """Find the standing request for this exact plan via ``change_approvals.latest_change_request_for_task``."""
 
-    A workflow's batch of approvals (``request_access_workflow_approvals``)
-    submits one change request per change; the agent then applies each with
-    ``apply_change``. The latest request for the same change id and plan
-    digest counts when it still waits, is approved and not yet applied, or
-    was denied (reported, never asked again). A withdrawn or already used one
-    does not, and a new request is made.
-    """
+    from custom_agents.change_approvals import latest_change_request_for_task
 
-    if not task_id:
-        return None
-    candidates = [
-        request
-        for request in requests.service.store.change_requests_for_task(
-            team_id=requests.service.team_id, agent_id=agent_id, task_id=task_id, change_id=proposal.change_id
-        )
-        if request.change is not None and request.change.plan_digest == proposal.plan_digest
-    ]
-    latest = candidates[-1] if candidates else None
-    if latest is None or latest.status is AccessRequestStatus.WITHDRAWN:
-        return None
-    if latest.status is AccessRequestStatus.GRANTED and latest.applied_at_utc is not None:
-        return None
-    logger.info(
-        "Found the request for this change made by another call. event=change_request_found_by_change_id "
-        "request_id=%s change_id=%s status=%s",
-        latest.request_id,
-        proposal.change_id,
-        latest.status.value,
+    latest = latest_change_request_for_task(
+        requests,
+        agent_id=agent_id,
+        agent_type=agent_type,
+        task_id=task_id,
+        proposal=proposal,
     )
+    if latest is not None:
+        logger.info(
+            "Found the request for this change made by another call. event=change_request_found_by_change_id "
+            "request_id=%s change_id=%s status=%s",
+            latest.request_id,
+            proposal.change_id,
+            latest.status.value,
+        )
     return latest
 
 
-def _waiting_request(
-    agent: Any, requests: AccessRequests, proposal: ChangeProposalV1, reason: str, tool_context: ToolContext
-) -> AccessRequestV1 | ChangeApproval:
-    """The change request for this tool call, or an approval when access is already held.
-
-    Found by the tool call's id first (a resumed call), then by the change id
-    (a request a workflow's batch made); otherwise a new request is made.
-    """
-
+def _existing_request_for_call(
+    agent: Any, requests: AccessRequests, proposal: ChangeProposalV1, tool_context: ToolContext
+) -> tuple[Any, Any, str | None, str | None, AccessRequestV1 | None]:
     from custom_agents.access_runtime import runtime_access, task_access
 
     principal, person, task_id = task_access(agent, runtime_access(agent))
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
-    if tool_use_id:
-        existing = requests.service.store.request_for_tool_use(
-            team_id=requests.service.team_id, agent_id=principal.agent_id, task_id=task_id, tool_use_id=tool_use_id
-        )
-        if existing is not None:
-            return existing
-    found = _request_for_change(requests, principal.agent_id, task_id, proposal)
-    if found is not None:
-        return found
-    _task, meta = active_task_context(agent)
-    outcome = requests.submit_change(
-        requester=principal,
-        person=person,
-        proposal=proposal,
-        reason=reason,
-        task_id=task_id,
-        conversation_id=getattr(meta, "conversation_id", None),
-        tool_use_id=tool_use_id,
+    found = _request_for_change(
+        requests, principal.agent_id, task_id, proposal, agent_type=principal.agent_type
     )
-    if outcome.already_held or outcome.request is None:
-        return ChangeApproval(ChangeApprovalMode.HELD_ACCESS, principal.agent_type, datetime.now(timezone.utc))
-    return outcome.request
+    return principal, person, task_id, tool_use_id, found
+
+
+def _consume_changes_access(
+    agent: Any,
+    change_id: str,
+    *,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    """Atomically consume one-time ``apply_change`` access right before applying a change.
+
+    ``AccessDecisionHook`` checks ``apply_change`` with ``consume=False``
+    (``DEFERRED_CONSUME_FUNCTIONS``) so a call that only pauses for Inbox
+    approval preserves its one-time grant across the durable wait and restarts.
+    Routing consumption through ``decide_call(..., consume=True)`` keeps
+    identity, ``work_id``, and ``hand_on_for_task`` in one place and produces an
+    intentional second decision record when the grant is spent right before
+    claiming the approval and calling ``adapter.apply``.
+    """
+
+    from custom_agents.access_runtime import decide_call
+
+    decision = decide_call(agent, "apply_change", {"change_id": change_id}, consume=True)
+    if decision is None or decision.allowed:
+        return None
+    refusal: dict[str, Any] = {
+        "status": "access_denied",
+        "reason": decision.reason,
+        "next_step": decision.next_step,
+    }
+    if note:
+        refusal["note"] = note
+    return refusal
 
 
 def _apply_approved(
-    agent: Any, adapter: ChangeAdapter, requests: AccessRequests, request: AccessRequestV1, proposal: ChangeProposalV1
+    agent: Any,
+    adapter: ChangeAdapter,
+    requests: AccessRequests,
+    request: AccessRequestV1,
+    proposal: ChangeProposalV1,
 ) -> dict[str, Any] | _Applied:
     change = request.change
     assert change is not None
@@ -193,6 +211,9 @@ def _apply_approved(
             "reason": "The plan changed after it was approved. Stage it again and call apply_change for the new change_id.",
             "note": note,
         }
+    denied = _consume_changes_access(agent, proposal.change_id, note=note)
+    if denied is not None:
+        return denied
     claimed = requests.claim_change(request.request_id)
     approval = ChangeApproval(
         ChangeApprovalMode.PERSON_APPROVAL,
@@ -243,24 +264,22 @@ def _close_stale_request(agent: Any, tool_context: ToolContext, change_id: str, 
 
     from custom_agents.access_runtime import agent_principal, runtime_access, runtime_requests, task_person
 
-    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
     try:
         access = runtime_access(agent)
         if not access.enabled:
             return None
         requests = runtime_requests(agent)
         _person, task_id = task_person(agent, access)
-        agent_id = agent_principal(agent).agent_id
-        request = (
-            requests.service.store.request_for_tool_use(
-                team_id=requests.service.team_id, agent_id=agent_id, task_id=task_id, tool_use_id=tool_use_id
-            )
-            if tool_use_id
-            else None
-        )
-        if request is None and task_id:
+        principal = agent_principal(agent)
+        agent_id = principal.agent_id
+        request = None
+        if task_id:
             batch = requests.service.store.change_requests_for_task(
-                team_id=requests.service.team_id, agent_id=agent_id, task_id=task_id, change_id=change_id
+                team_id=requests.service.team_id,
+                agent_id=agent_id,
+                task_id=task_id,
+                change_id=change_id,
+                agent_type=principal.agent_type,
             )
             request = batch[-1] if batch else None
         if request is None or request.status is not AccessRequestStatus.GRANTED or request.applied_at_utc is not None:
@@ -280,7 +299,7 @@ def _close_stale_request(agent: Any, tool_context: ToolContext, change_id: str, 
 
 def _decide_and_apply(
     change_id: str, reason: str, tool_context: ToolContext, confirmed: bool
-) -> dict[str, Any] | _Applied:
+) -> dict[str, Any] | _Applied | _Waiting:
     """The blocking part (plan checks, store, Cedar), run in a worker thread."""
 
     from custom_agents.access_runtime import runtime_access, runtime_requests
@@ -303,20 +322,57 @@ def _decide_and_apply(
         approval = ChangeApproval(ChangeApprovalMode.AGREEMENT, "agreement", datetime.now(timezone.utc))
         return _Applied(agent, adapter, approval, adapter.apply(agent, change_id, approval))
     requests = runtime_requests(agent)
-    found = _waiting_request(agent, requests, proposal, str(reason or "").strip() or proposal.title, tool_context)
-    if isinstance(found, ChangeApproval):
-        return _Applied(agent, adapter, found, adapter.apply(agent, change_id, found))
-    request = found
-    if request.status is AccessRequestStatus.WAITING:
-        tool_context.interrupt(
-            ACCESS_REQUEST_INTERRUPT_NAME,
-            reason={
-                "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                "access_request_id": request.request_id,
-                "summary": f"Waiting for a person to approve: {proposal.title}.",
-            },
-        )
-        request = requests.service.store.get_request(request.request_id) or request
+    principal, person, task_id, tool_use_id, request = _existing_request_for_call(
+        agent, requests, proposal, tool_context
+    )
+    if request is not None and request.status is AccessRequestStatus.GRANTED:
+        return _apply_approved(agent, adapter, requests, request, proposal)
+    if request is not None and request.status is not AccessRequestStatus.WAITING:
+        return _decided(request)
+    with durable_wait_reservation():
+        created_request = False
+        if request is None:
+            _task, meta = active_task_context(agent)
+            outcome = requests.submit_change(
+                requester=principal,
+                person=person,
+                proposal=proposal,
+                reason=str(reason or "").strip() or proposal.title,
+                task_id=task_id,
+                conversation_id=getattr(meta, "conversation_id", None),
+                tool_use_id=tool_use_id,
+            )
+            if outcome.already_held or outcome.request is None:
+                denied = _consume_changes_access(agent, change_id)
+                if denied is not None:
+                    return denied
+                approval = ChangeApproval(
+                    ChangeApprovalMode.HELD_ACCESS, principal.agent_type, datetime.now(timezone.utc)
+                )
+                return _Applied(agent, adapter, approval, adapter.apply(agent, change_id, approval))
+            request = outcome.request
+            created_request = True
+        if request.status is AccessRequestStatus.WAITING:
+            try:
+                request_durable_wait(
+                    kind=ACCESS_REQUEST_INTERRUPT_KIND,
+                    wait_id=request.request_id,
+                    reason={
+                        "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                        "access_request_id": request.request_id,
+                        "summary": f"Waiting for a person to approve: {proposal.title}.",
+                    },
+                    tool_name="apply_change",
+                    tool_use_id=tool_use_id or "",
+                )
+            except DurableWaitRefused as exc:
+                if created_request:
+                    try:
+                        requests.withdraw(request.request_id, why=str(exc))
+                    except HandDownRefused:
+                        pass
+                raise
+            return _Waiting(_decided(request))
     if request.status is AccessRequestStatus.GRANTED:
         return _apply_approved(agent, adapter, requests, request, proposal)
     return _decided(request)
@@ -329,16 +385,15 @@ async def apply_change(
     """Apply a staged change: the change_id a plan tool returned.
 
     With authorization on, a person approves the exact change in the Inbox:
-    your task pauses until they decide, then the change is applied and this
-    returns the result. `note` is what the person wrote with their decision;
-    follow it. A change you already hold access for (such as a
-    model choice for an administrator who gave you model choice) applies at
-    once. A change already approved through
-    request_access_workflow_approvals is applied without asking again.
-    `confirmed` does not count as approval then. With
-    authorization off, explain the change, get the person's agreement in the
-    conversation, and call with confirmed=true. Give a plain reason people
-    will read.
+    your task pauses until they decide, then resumes so you can call
+    apply_change again to apply the approved plan (or follow a denial).
+    `note` is what the person wrote with their decision; follow it. A change
+    you already hold access for (such as a model choice for an administrator
+    who gave you model choice) applies at once. A change already approved
+    through request_access_workflow_approvals is applied without asking again.
+    `confirmed` does not count as approval then. With authorization off,
+    explain the change, get the person's agreement in the conversation, and
+    call with confirmed=true. Give a plain reason people will read.
     """
 
     from custom_agents.access_runtime import AuthorizationOff
@@ -346,10 +401,10 @@ async def apply_change(
     refusals: tuple[type[Exception], ...] = (AuthorizationOff, *_REFUSALS)
     try:
         outcome = await asyncio.to_thread(_decide_and_apply, change_id, reason, tool_context, confirmed)
-    except InterruptException:
-        raise
     except refusals as exc:
         return failed({"status": "refused", "reason": str(exc)})
+    if isinstance(outcome, _Waiting):
+        return _json(outcome.payload)
     if isinstance(outcome, dict):
         # Staging already succeeded in the plan tool. This call did not
         # apply the change, so later calls chosen on that assumption stop.

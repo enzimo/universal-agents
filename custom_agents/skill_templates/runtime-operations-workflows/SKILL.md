@@ -445,9 +445,11 @@ skill with generic file, shell, GitHub, or Python tools.
     change, not a retry.
 4. After presenting the report, call `apply_change(change_id, reason)`. Team
    skills are the team's: if an administrator let you manage them, the skill
-   installs at once and administrators get a notice; otherwise your task
-   waits until a person approves the exact install in the Inbox, and then it
-   installs. With authorization off, get the person's agreement in the
+   installs at once and administrators get a notice; otherwise the call returns
+   `status: "waiting"` and your task pauses until a person approves the exact
+   install in the Inbox, then resumes on a fresh turn with a note telling you
+   to call `apply_change(change_id, reason)` again to apply the approved
+   install. With authorization off, get the person's agreement in the
    conversation and pass `confirmed=true`.
 5. A denied install stays denied; stage a new plan only when the person asks
    for something different.
@@ -559,9 +561,11 @@ Use `installed_permissions(action="list")` to discover installed definitions and
 one. Arguments must match the trusted object schema. Each call is checked as the
 catalog tool `procedure:<handler_id>` at the level trusted code set. If the call
 is refused with `access_denied`, call `request_access` with the `tool_id` and
-`level` it names and a plain reason, and retry only when the result says
-`granted`. A worker's task gets that access from you when you hold it and may
-hand it on.
+`level` it names and a plain reason. If the call returns `status: "waiting"`,
+the task pauses until a person decides in the Inbox and resumes on a fresh turn
+with a note stating the decision; retry the blocked call only when the decision
+says `granted`. A worker's task gets that access from you when you hold it and
+may hand it on.
 
 ## Runtime Settings Changes
 
@@ -606,10 +610,12 @@ control files manually:
    on). Takes effect now.") with Approve and Deny in their chat, and the full
    detail in the Inbox; you do not write that summary.
 5. Call `apply_change(change_id, reason)`. With authorization on, a person
-   approves the exact plan in the Inbox and your task waits; the change is
-   applied when they approve, and the call returns the result. With
-   authorization off, get the person's agreement in the conversation first and
-   call `apply_change(change_id, reason, confirmed=true)`. `confirmed` is your
+   approves the exact plan in the Inbox and your task pauses with
+   `status: "waiting"`. When they approve, the task resumes on a fresh turn
+   with a note telling you to call `apply_change(change_id, reason)` again;
+   that call finds the saved approval by `change_id`, applies the plan once,
+   and returns the result. With authorization off, get the person's agreement
+   in the conversation first and call `apply_change(change_id, reason, confirmed=true)`. `confirmed` is your
    statement that they agreed; it never counts as approval when
    authorization is on.
    Model choice is the exception: a plan that changes only an agent's
@@ -1024,19 +1030,20 @@ provide one.
 
 Branch on the `request_access` result:
 
+- `waiting`: the task pauses now; the decision arrives in a note when the task
+  resumes on a fresh turn.
 - `granted`: retry the original call. Read `message` first; an approval for
   reading only or for this task only may not cover what you planned next.
 - `denied`: do not retry. Find another way or tell the person.
 - `already_held`: you already hold that access; retry the call.
 - `withdrawn`: the task ended before a person decided.
 
-While a person decides, the task waits in **Settings → Inbox**. The runtime
-returns the decision to the same call; after a restart (even when another agent
-of your type took the task over), the task resumes with a note that states the
-decision. A resumed call returns the saved decision
-without asking again. Do not ask for
-approval in chat, poll the Inbox, ask for broader access, or retry while
-waiting.
+While a person decides, the task waits in **Settings → Inbox**. When the
+decision is saved (whether the same agent continues or another agent takes over
+after a restart), the task resumes on a fresh turn with a runtime note stating
+the decision. Do not call `request_access` a second time after resuming (a
+second call submits a new request), and do not ask for approval in chat, poll
+the Inbox, ask for broader access, or retry while waiting.
 
 After access is granted, call `hosted_mcp_servers(action="list")` before retrying a
 hosted-server operation. Match the exact server id, lifecycle, and definition
@@ -1084,8 +1091,11 @@ Who decides what:
   (`authorization_expired`). Do not imply that a completed creation workflow
   guarantees a later run.
 - Managed services and typing into an SSH session are exact changes a person approves
-  in the Inbox (an administrator). Your task waits in `apply_change` until they
-  decide. If the service, revision, profile, or session changes first, the plan is
+  in the Inbox (an administrator). `apply_change(change_id, reason)` returns
+  `status: "waiting"` and pauses your task until they decide; when approved, the
+  task resumes on a fresh turn with a note telling you to call
+  `apply_change(change_id, reason)` again to apply the approved plan once. If
+  the service, revision, profile, or session changes first, the plan is
   refused; stage it again.
 - With authorization off, explain the exact revision, schedule, service, or session,
   get the person's agreement, and pass `confirmed=true` (to `create_execution_job`
@@ -1149,8 +1159,11 @@ digest from another schedule.
 - **A schedule the runtime manages** (memory review, heartbeat, Objective work
   sessions, other system timers) returns `status="approval_required"` with a
   `change_id`, the exact `effect`, and nothing changed yet. Explain the change,
-  then call `apply_change(change_id, reason)`: a person approves it in the Inbox
-  and your call resumes with the result. With authorization off, get the
+  then call `apply_change(change_id, reason)`: with authorization on, the call
+  returns `status: "waiting"` and your task pauses until a person approves it in
+  the Inbox, then resumes on a fresh turn with a note telling you to call
+  `apply_change(change_id, reason)` again to apply the approved change once.
+  With authorization off, get the
   person's agreement and pass `confirmed=true`. A refused change ("the schedule
   changed after this change was staged", because someone changed its settings)
   needs a fresh read and a fresh call of the same tool; never retry the old
@@ -1564,8 +1577,11 @@ schedule or task controls when the intent is to pause work or cancel execution.
 
 ### Report the actual access decision
 
-`request_access` returns the decision itself. Report what was decided,
-including a narrower approval such as read only or this task only. Check
+`request_access` returns immediately when TeamLead can hand the access on, or
+returns `status: "waiting"` and pauses the task until a person decides in the
+Inbox, at which point the task resumes on a fresh turn with a note stating the
+decision. Report what was decided, including a narrower approval such as read
+only or this task only. Check
 `list_my_access` before a later retry; a past approval does not prove current
 access, because access can expire or be revoked.
 

@@ -28,13 +28,12 @@ from custom_messages.contracts.runtime_v1 import (
 from access_control.changes import ChangeApproval
 from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
-from strands.interrupt import Interrupt, InterruptException
 from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import AccessReviewChoice, ChangeApprovalMode
 from custom_agents.runtime_settings_service import RuntimeSettingsService
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import context_signer, context_verify_keys
-from custom_tools.runtime_context import _agent_ctx
+from custom_tools.runtime_context import _agent_ctx, bound_task_id, pending_durable_wait, task_work
 from tests.task_work_support import bind_task, set_agent_ref
 from custom_tools.providers.runtime_control import (
     plan_runtime_restart,
@@ -1312,18 +1311,21 @@ def test_staging_a_setting_without_a_model_call_skips_the_test(tmp_path: Path) -
 
 
 class _PausingToolCall:
-    """A Strands tool context whose interrupt pauses until a response is set."""
+    """A Strands tool context capturing durable wait reasons."""
 
-    def __init__(self) -> None:
-        self.tool_use = {"toolUseId": "tooluse_person_approval", "name": "apply_change"}
-        self.response = None
+    def __init__(self, tool_use_id: str = "tooluse_person_approval") -> None:
+        self.tool_use = {"toolUseId": tool_use_id, "name": "apply_change"}
         self.reasons: list[dict] = []
 
-    def interrupt(self, name, reason=None):
-        if self.response is not None:
-            return self.response
-        self.reasons.append(reason)
-        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
+
+def _run_apply(agent, change_id: str, reason: str, call: _PausingToolCall, **kwargs) -> dict:
+    task_id = bound_task_id() or getattr(agent, "test_task_id", "task_settings_1")
+    with task_work(task_id, can_pause=True):
+        result = tool_json(asyncio.run(apply_change._tool_func(change_id, reason, call, **kwargs)))
+        wait = pending_durable_wait()
+        if wait is not None:
+            call.reasons.append(dict(wait.reason))
+    return result
 
 
 def _authorization_on(agent) -> None:
@@ -1348,14 +1350,13 @@ def test_runtime_settings_with_authorization_on_wait_for_a_person_then_apply_onc
                 reason="Temporarily capture debug context dumps.",
             )
         )
-        with pytest.raises(InterruptException):
-            asyncio.run(apply_change._tool_func(plan["change_id"], "Capture dumps", call, confirmed=True))
+        waiting = _run_apply(agent, plan["change_id"], "Capture dumps", call, confirmed=True)
+        assert waiting["status"] == "waiting", waiting
         requests = access_runtime.runtime_requests(agent)
         request = requests.service.store.get_request(call.reasons[0]["access_request_id"])
         requests.decide(request.request_id, PersonPrincipal("user_1", "test_team", ("owner",)), AccessReviewChoice.APPROVE)
-        call.response = {"kind": "access_request_decision", "status": "granted"}
-        applied = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Capture dumps", call)))
-        again = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Capture dumps", call)))
+        applied = _run_apply(agent, plan["change_id"], "Capture dumps", _PausingToolCall("tooluse_resumed"))
+        again = _run_apply(agent, plan["change_id"], "Capture dumps", _PausingToolCall("tooluse_replay"))
     finally:
         _agent_ctx.set(None)
 
@@ -1388,15 +1389,14 @@ def test_runtime_settings_denied_change_is_not_applied(tmp_path: Path) -> None:
         plan = json.loads(
             plan_runtime_setting_change._tool_func(path="heartbeat.enabled", value=True, reason="Enable heartbeat.")
         )
-        with pytest.raises(InterruptException):
-            asyncio.run(apply_change._tool_func(plan["change_id"], "Enable heartbeat", call))
+        waiting = _run_apply(agent, plan["change_id"], "Enable heartbeat", call)
+        assert waiting["status"] == "waiting", waiting
         requests = access_runtime.runtime_requests(agent)
         request_id = call.reasons[0]["access_request_id"]
         with pytest.raises(HandDownRefused, match="approved as it is or denied"):
             requests.decide(request_id, PersonPrincipal("user_1", "test_team", ("owner",)), AccessReviewChoice.APPROVE_READ)
         requests.decide(request_id, PersonPrincipal("user_1", "test_team", ("owner",)), AccessReviewChoice.DENY)
-        call.response = {"kind": "access_request_decision", "status": "denied"}
-        result = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Enable heartbeat", call)))
+        result = _run_apply(agent, plan["change_id"], "Enable heartbeat", _PausingToolCall("tooluse_denied"))
     finally:
         _agent_ctx.set(None)
 

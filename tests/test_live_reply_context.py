@@ -22,11 +22,9 @@ import re
 import pytest
 
 from custom_agents.prompt_context_sanitization import render_current_request_context
-from custom_agents.task_steering_runtime import _build_interrupt_response_blocks
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, TaskSteeringType
-from types import SimpleNamespace
+from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.enums import MessageMetaType
 from tests.test_live_tool_loading import answered, ask, team_lead
 
 pytestmark = [
@@ -53,22 +51,18 @@ def _request(replied: RepliedMessage | None) -> str:
     return render_current_request_context(task, None)
 
 
-@pytest.mark.parametrize("path", ["request", "clarification", "interrupt"])
+@pytest.mark.parametrize("path", ["request", "clarification"])
 def test_a_reply_to_the_report_is_understood(tmp_path, monkeypatch, path) -> None:
     agent, watch = team_lead(tmp_path, monkeypatch, authorization=False)
     replied = RepliedMessage(author="assistant", text=REPORT, sent_at="2026-10-12T13:03:00+00:00")
     if path == "request":
         prompt = _request(replied)
-    elif path == "clarification":
+    else:
         agent.task_manager.add_task_query(
             "task-live",
             TaskQuery(query_type=MessageMetaType.RESPONSE, message="expected", parent_task_id="task-live", replied_message=replied),
         )
         prompt = agent.task_manager.summarize_task_history_markdown("task-live")
-    else:
-        steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, guidance_text="expected", replied_message=replied)
-        [block] = _build_interrupt_response_blocks(SimpleNamespace(interrupts=[]), steering)
-        prompt = block["interruptResponse"]["response"]
 
     answer = answered(
         ask(

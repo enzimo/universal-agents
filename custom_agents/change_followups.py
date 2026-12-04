@@ -11,8 +11,6 @@ from contextlib import contextmanager
 from logging import Logger
 from typing import Any
 
-from strands.interrupt import InterruptException
-
 
 @contextmanager
 def after_saved_change(
@@ -22,8 +20,6 @@ def after_saved_change(
 
     try:
         yield
-    except InterruptException:
-        raise
     except Exception:
         logger.exception(
             "A change was saved but its follow-up failed. event=change_followup_failed record_id=%s step=%s",

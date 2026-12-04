@@ -42,9 +42,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from strands.interrupt import InterruptException
 
 from access_catalog.catalog import CatalogSource
+from custom_tools.runtime_context import get_agent_ref, task_work
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
 from access_control import cli_binaries
 from access_control.cli_binaries import ProgramRefused, fetch_https, workspaces_root
@@ -157,25 +157,27 @@ def served():
 
 
 def propose(context: Context, cli: dict) -> dict:
-    return json.loads(asyncio.run(propose_access_change(
-        title="Add the Gitea CLI",
-        reason="List and triage the team's Gitea issues.",
-        tool_context=context,
-        clis=[cli],
-        # TeamArchitect keeps it and hands it on to WebResearchAgent's tasks ("access follows the work").
-        grants=[{"agent_type": "TeamArchitect", "target": {"kind": "tool", "id": "cli:tea"}, "level": "read",
-                 "delegation_depth": 1}],
-    )))
+    agent = get_agent_ref()
+    task_id = getattr(agent, "test_task_id", "task-TeamArchitect")
+    with task_work(task_id, can_pause=True):
+        return json.loads(asyncio.run(propose_access_change(
+            title="Add the Gitea CLI",
+            reason="List and triage the team's Gitea issues.",
+            tool_context=context,
+            clis=[cli],
+            # TeamArchitect keeps it and hands it on to WebResearchAgent's tasks ("access follows the work").
+            grants=[{"agent_type": "TeamArchitect", "target": {"kind": "tool", "id": "cli:tea"}, "level": "read",
+                     "delegation_depth": 1}],
+        )))
 
 
 def approve(world_tuple, cli: dict, served: Served):
     lead, requests, _gate, _instance, service = world_tuple
     set_agent_ref(lead)
     context = Context("tooluse-tea")
-    with pytest.raises(InterruptException):
-        propose(context, cli)
-    [paused] = context.raised
-    request = service.store.get_request(paused["access_request_id"])
+    waiting = propose(context, cli)
+    assert waiting["status"] == "waiting", waiting
+    request = service.store.get_request(waiting["request_id"])
     requests().appliers[ACCESS_PROPOSAL_KIND].download = served.download
     return request, lambda: requests().decide(request.request_id, OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
 
@@ -572,12 +574,13 @@ def test_a_decision_that_lost_its_claim_keeps_a_program_the_winning_approval_use
     tea2["installed_cli"] = {**tea2["installed_cli"], "binary_path": "team/tools/tea2/tea2", "source_url": second_source}
     set_agent_ref(lead)
     context = Context("tooluse-tea-two")
-    with pytest.raises(InterruptException):
-        json.loads(asyncio.run(propose_access_change(
+    with task_work(lead.test_task_id, can_pause=True):
+        waiting = json.loads(asyncio.run(propose_access_change(
             title="Add two Gitea CLIs", reason="Triage issues.", tool_context=context, clis=[tea(), tea2],
             grants=[{"agent_type": "TeamArchitect", "target": {"kind": "tool", "id": "cli:tea"}, "level": "read"}],
         )))
-    request_id = context.raised[0]["access_request_id"]
+    assert waiting["status"] == "waiting", waiting
+    request_id = waiting["request_id"]
     applier = requests().appliers[ACCESS_PROPOSAL_KIND]
     first_program = program_path(instance)
     seen: dict = {}

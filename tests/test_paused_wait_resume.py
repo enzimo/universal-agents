@@ -12,28 +12,19 @@ import pytest
 from custom_agents import paused_wait_resume
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
-    ANSWER_HELD_AT_KEY,
-    ANSWER_HELD_BY_KEY,
     SETUP_RUN_BLOCKER,
     TIMED_WAIT_BLOCKER,
-    answer_held,
-    clear_answer_marks,
-    clear_answered_blocker,
     clear_human_interaction_blocker,
     get_human_interaction_blocker,
     is_setup_run_blocker,
     is_timed_wait_blocker,
     is_wait_blocker,
-    mark_answer_held,
     record_human_interaction_blocker,
-    remove_answer_mark,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.timed_waits import TIMED_WAIT_RESPONSE_KIND
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, ProgressState
 
 TASK = "task-wait"
 AGENT_ID = "agent-worker"
@@ -58,337 +49,62 @@ def manager(tmp_path: Path) -> TaskManager:
     return mgr
 
 
-def _timed_record(interrupt_id: str = "i-wait", *, held_by: str | None = None) -> dict:
-    record = {
+def _timed_record(wait_id: str = "w-wait") -> dict:
+    return {
         "kind": TIMED_WAIT_BLOCKER,
-        "interrupt_id": interrupt_id,
+        "wait_id": wait_id,
         "minutes": 10,
         "resume_at": "2026-11-26T06:00:00+00:00",
         "reason": "wait for redeploy",
     }
-    if held_by is not None:
-        record |= {ANSWER_HELD_AT_KEY: _now(), ANSWER_HELD_BY_KEY: held_by}
-    return record
 
 
-def test_wait_blocker_predicates_and_mark_lifecycle_for_timed_wait(manager: TaskManager) -> None:
-    record = _timed_record("i-wait")
+def _setup_record(run_id: str = "run-1") -> dict:
+    return {
+        "kind": SETUP_RUN_BLOCKER,
+        "run_id": run_id,
+    }
+
+
+def test_wait_blocker_predicates_and_lifecycle(manager: TaskManager) -> None:
+    record = _timed_record("w-wait")
     assert is_timed_wait_blocker(record)
-    assert is_timed_wait_blocker(record, "i-wait")
-    assert not is_timed_wait_blocker(record, "i-other")
+    assert is_timed_wait_blocker(record, "w-wait")
+    assert not is_timed_wait_blocker(record, "w-other")
     assert not is_setup_run_blocker(record)
     assert not is_wait_blocker(record, ACCESS_REQUEST_BLOCKER)
 
-    record_human_interaction_blocker(manager, TASK, record)
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-
-    # Wrong kind or wrong wait id refuses to mark.
-    assert not mark_answer_held(manager, TASK, SETUP_RUN_BLOCKER, "i-wait", holder_id=AGENT_ID, at=_now())
-    assert not mark_answer_held(manager, TASK, TIMED_WAIT_BLOCKER, "i-other", holder_id=AGENT_ID, at=_now())
-
-    # Compare-and-set marks once.
-    assert mark_answer_held(manager, TASK, TIMED_WAIT_BLOCKER, "i-wait", holder_id=AGENT_ID, at=_now())
-    assert not mark_answer_held(manager, TASK, TIMED_WAIT_BLOCKER, "i-wait", holder_id=AGENT_ID, at=_now())
-
-    stored = get_human_interaction_blocker(manager, TASK)
-    assert answer_held(stored)
-    assert answer_held(stored, AGENT_ID)
-    assert not answer_held(stored, "agent-other")
-
-    # Removing the mark keeps the record unmarked.
-    assert remove_answer_mark(manager, TASK, TIMED_WAIT_BLOCKER, "i-other") is None
-    unmarked = remove_answer_mark(manager, TASK, TIMED_WAIT_BLOCKER, "i-wait")
-    assert unmarked == record
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-
+    setup = _setup_record("run-1")
+    record_human_interaction_blocker(manager, TASK, setup)
+    assert is_setup_run_blocker(get_human_interaction_blocker(manager, TASK), "run-1")
     assert clear_human_interaction_blocker(manager, TASK)
     assert get_human_interaction_blocker(manager, TASK) is None
 
 
-def test_clear_answer_marks_clears_both_setup_and_timed_wait_marks(manager: TaskManager) -> None:
-    task_two = "task-setup"
-    assert manager.add_task(
-        Task(task_id=task_two, task_type=MessageMetaType.REQUEST),
-        MessageHeader(from_agent_id="gateway"),
-        MessageMeta(),
-        owner_person_id=None,
-    )
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait", held_by=AGENT_ID))
-    record_human_interaction_blocker(
-        manager,
-        task_two,
-        {
-            "kind": SETUP_RUN_BLOCKER,
-            "run_id": "run-1",
-            "interrupt_id": "i-setup",
-            ANSWER_HELD_AT_KEY: _now(),
-            ANSWER_HELD_BY_KEY: AGENT_ID,
-        },
-    )
-
-    cleared = clear_answer_marks(manager)
-    assert set(cleared) == {TASK, task_two}
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not answer_held(get_human_interaction_blocker(manager, task_two))
-
-
-@pytest.mark.parametrize(
-    ("record", "answers", "resumed_ids", "answered_ids", "expected"),
-    [
-        # Unmarked timed wait cleared by any answer to its interrupt id (including stray text answers).
-        (_timed_record("i1"), [], ["i1"], ["i1"], True),
-        (_timed_record("i1"), [("i1", {"kind": TIMED_WAIT_RESPONSE_KIND})], [], [], True),
-        # Unmarked timed wait NOT cleared when another interrupt in the same step is answered.
-        (_timed_record("i1"), [("i2", {"access_request_id": "req-1"})], ["i1", "i2"], ["i2"], False),
-        # Marked timed wait cleared when its session resumes, even if another answer replaced the held one (C01).
-        (_timed_record("i1", held_by=AGENT_ID), [], ["i1", "i2"], ["i2"], True),
-        # Marked timed wait NOT cleared if its interrupt is not in the resumed session.
-        (_timed_record("i1", held_by=AGENT_ID), [], ["i2"], ["i2"], False),
-        # Unmarked setup run is NOT cleared by answered_interrupt_ids alone (must match its run answer).
-        ({"kind": SETUP_RUN_BLOCKER, "run_id": "run-1", "interrupt_id": "i1"}, [], ["i1"], ["i1"], False),
-        (
-            {"kind": SETUP_RUN_BLOCKER, "run_id": "run-1", "interrupt_id": "i1"},
-            [("i1", {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": "run-1"})],
-            ["i1"],
-            ["i1"],
-            True,
-        ),
-        # Access request is NOT cleared by answered_interrupt_ids alone.
-        (
-            {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": "req-1", "access_request_ids": ["req-1"], "interrupt_id": "i1"},
-            [],
-            ["i1"],
-            ["i1"],
-            False,
-        ),
-    ],
-)
-def test_clear_answered_blocker_timed_wait_and_existing_rules(
-    manager: TaskManager,
-    record: dict,
-    answers: list,
-    resumed_ids: list[str],
-    answered_ids: list[str],
-    expected: bool,
-) -> None:
-    record_human_interaction_blocker(manager, TASK, record)
-    removed = clear_answered_blocker(
-        manager,
-        TASK,
-        answers,
-        resumed_interrupt_ids=resumed_ids,
-        answered_interrupt_ids=answered_ids,
-    )
-    assert removed is expected
-    assert (get_human_interaction_blocker(manager, TASK) is None) is expected
-
-
-# -- shared paused_wait_resume helpers (Unit 9) ---------------------------------------------
-
-
-def _fake_agent(manager: TaskManager, *, interrupt_id: str | None = "i-wait") -> SimpleNamespace:
-    sessions = {}
-    if interrupt_id is not None:
-        sessions[TASK] = SimpleNamespace(
-            task_id=TASK,
-            interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
-            strands=SimpleNamespace(replace_before_next_turn=False),
-        )
+def _fake_agent(manager: TaskManager, **_kwargs) -> SimpleNamespace:
     return SimpleNamespace(
         id=AGENT_ID,
         task_manager=manager,
-        _interrupted_turn_sessions=sessions,
-        _pending_interrupt_responses={},
-    )
-
-
-def _timed_steering(interrupt_id: str = "i-wait") -> TaskSteering:
-    return TaskSteering(
-        steering_id=f"timed_wait_resume_{interrupt_id}",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=TASK,
-        target_agent_id=AGENT_ID,
-        interrupt_responses=[{"interrupt_id": interrupt_id, "response": {"kind": TIMED_WAIT_RESPONSE_KIND}}],
-        status=TaskSteeringStatus.PENDING,
     )
 
 
 @pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_refuses_to_overwrite_when_replace_pending_is_false(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """C01: the timed-wait path never replaces an answer already pending for the task."""
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait"))
-    agent = _fake_agent(manager, interrupt_id="i-wait")
-    existing = TaskSteering(
-        steering_id="existing-answer",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=TASK,
-        guidance_text="already pending",
-        status=TaskSteeringStatus.PENDING,
-    )
-    agent._pending_interrupt_responses[TASK] = existing
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=TIMED_WAIT_BLOCKER,
-        wait_id="i-wait",
-        steering=_timed_steering("i-wait"),
-        replace_pending=False,
-    )
-
-    assert held is False
-    assert agent._pending_interrupt_responses[TASK] is existing
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not woken
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_unmarks_if_other_answer_arrives_during_save(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """C11: if another answer arrives while mark_answer_held is saving, undo the mark and leave it."""
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait"))
-    agent = _fake_agent(manager, interrupt_id="i-wait")
-    arrived = TaskSteering(
-        steering_id="person-answer-mid-save",
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=TASK,
-        guidance_text="arrived while marking",
-        status=TaskSteeringStatus.PENDING,
-    )
-    original_run = manager.operations_runtime.run
-    placed = False
-
-    async def racing_run(fn, *args, **kwargs):
-        nonlocal placed
-        result = await original_run(fn, *args, **kwargs)
-        if not placed and result is True:
-            placed = True
-            agent._pending_interrupt_responses[TASK] = arrived
-        return result
-
-    monkeypatch.setattr(manager.operations_runtime, "run", racing_run)
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=TIMED_WAIT_BLOCKER,
-        wait_id="i-wait",
-        steering=_timed_steering("i-wait"),
-        replace_pending=False,
-    )
-
-    assert placed is True
-    assert held is False
-    assert agent._pending_interrupt_responses[TASK] is arrived
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not woken
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_unmarks_if_turn_stops_during_save(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If the paused turn disappears while mark_answer_held is saving, remove the mark and leave no orphan answer."""
-
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait"))
-    agent = _fake_agent(manager, interrupt_id="i-wait")
-    original_run = manager.operations_runtime.run
-    stopped = False
-
-    async def racing_stop(fn, *args, **kwargs):
-        nonlocal stopped
-        result = await original_run(fn, *args, **kwargs)
-        if not stopped and result is True:
-            stopped = True
-            agent._interrupted_turn_sessions.pop(TASK, None)
-        return result
-
-    monkeypatch.setattr(manager.operations_runtime, "run", racing_stop)
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=TIMED_WAIT_BLOCKER,
-        wait_id="i-wait",
-        steering=_timed_steering("i-wait"),
-        interrupt_id="i-wait",
-        replace_pending=False,
-    )
-
-    assert stopped is True
-    assert held is False
-    assert TASK not in agent._pending_interrupt_responses
-    assert not answer_held(get_human_interaction_blocker(manager, TASK))
-    assert not woken
-
-
-@pytest.mark.asyncio
-async def test_hand_answer_to_paused_turn_marks_and_wakes_for_timed_wait(
+async def test_resume_from_note_for_timed_wait(
     manager: TaskManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     woken: list = []
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait"))
-    agent = _fake_agent(manager, interrupt_id="i-wait")
-    steering = _timed_steering("i-wait")
-
-    assert paused_wait_resume.paused_turn_waits(agent, TASK, "i-wait")
-    assert not paused_wait_resume.paused_turn_waits(agent, TASK, "")
-    assert not paused_wait_resume.paused_turn_waits(agent, TASK, "i-other")
-
-    held = await paused_wait_resume.hand_answer_to_paused_turn(
-        agent,
-        task_id=TASK,
-        kind=TIMED_WAIT_BLOCKER,
-        wait_id="i-wait",
-        steering=steering,
-        replace_pending=False,
-    )
-
-    assert held is True
-    assert agent._pending_interrupt_responses[TASK] is steering
-    assert answer_held(get_human_interaction_blocker(manager, TASK), AGENT_ID)
-    assert woken == [agent]
-
-
-@pytest.mark.asyncio
-async def test_drop_paused_turn_and_resume_from_note_for_timed_wait(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    woken: list = []
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
-    log_spec = paused_wait_resume.WaitLogSpec(
-        label="timed-wait",
-        dropped_event="timed_wait_paused_turn_dropped",
-    )
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait", held_by=AGENT_ID))
-    agent = _fake_agent(manager, interrupt_id="i-wait")
-    session = agent._interrupted_turn_sessions[TASK]
-
-    with caplog.at_level(logging.WARNING):
-        dropped = paused_wait_resume.drop_paused_turn(agent, TASK, "i-wait", why="paused_turn_gone", log=log_spec)
-    assert dropped is True
-    assert TASK not in agent._interrupted_turn_sessions
-    assert session.strands.replace_before_next_turn is True
-    assert "event=timed_wait_paused_turn_dropped" in caplog.text
+    record_human_interaction_blocker(manager, TASK, _timed_record("w-wait"))
+    agent = _fake_agent(manager, interrupt_id=None)
 
     resumed = await paused_wait_resume.resume_from_note(
         agent,
         task_id=TASK,
         kind=TIMED_WAIT_BLOCKER,
-        wait_id="i-wait",
+        wait_id="w-wait",
         note="The 10-minute wait ended at 2026-11-26T06:00:00Z.",
         history="Timed wait ended; the task resumes.",
-        history_details={"event": "timed_wait_ended", "interrupt_id": "i-wait", "how": "note"},
+        history_details={"event": "timed_wait_ended", "wait_id": "w-wait", "how": "note"},
         wake=True,
     )
 
@@ -601,177 +317,122 @@ def test_c03_resume_wait_from_note_handles_custody_loss_and_persist_error(
     assert list(mgr_lost.task_state.task_queue) == []
 
 
-def test_c01_clear_answered_blocker_with_resume_note_and_turn_start_notes_release(
-    manager: TaskManager,
+def test_c01_resume_wait_from_note_refuses_while_task_is_not_waiting(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C01: clearing a timed-wait blocker saves its resume note atomically, and TurnStartNotes releases only it."""
-    from custom_agents.task_runtime_state import TurnStartNotes
-    from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
+    """C01: resume_wait_from_note refuses while IN_PROGRESS, keeping the blocker intact until WAITING commits."""
+    from custom_agents.task_state_transitions import resume_wait_from_note
 
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait", held_by=AGENT_ID))
-    manager.append_runtime_resume_directive(TASK, "Earlier restart note.")
-    manager.append_runtime_resume_directive(TASK, "Mid-pause correction.")
-
-    cleared, note = clear_answered_blocker_with_resume_note(
-        manager,
-        TASK,
-        answers=[("i-wait", {"kind": TIMED_WAIT_RESPONSE_KIND})],
-        resumed_interrupt_ids=["i-wait"],
-        answered_interrupt_ids=["i-wait"],
-        now=datetime(2026, 11, 26, 6, 10, 0, tzinfo=timezone.utc),
+    mgr = TaskManager(db_path=str(tmp_path / "c01.db"))
+    mgr.set_owner_identity(AGENT_ID, "Worker", "team", "Worker")
+    assert mgr.add_task(
+        Task(task_id=TASK, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
     )
-    assert cleared is True
-    assert note is not None and "10-minute wait (wait for redeploy) ended" in note
-    assert get_human_interaction_blocker(manager, TASK) is None
-    stored = manager.read_runtime_resume_directive(TASK) or ""
-    assert "Earlier restart note." in stored and "Mid-pause correction." in stored and note in stored
+    assert mgr.get_next_task_to_process() == TASK
+    mgr.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
+    # Task is IN_PROGRESS (pause has saved its blocker, not yet transitioned to WAITING).
+    record_human_interaction_blocker(mgr, TASK, _timed_record("w-early"))
+    before = mgr._export_runtime_state()
 
-    # Releasing start notes removes what the turn read + the live-resumed timed-wait note, keeping the mid-pause note.
-    start_notes = TurnStartNotes.with_live_wait_directive(
-        TurnStartNotes.read(TASK, "Earlier restart note.", None),
-        TASK,
-        note,
+    with caplog.at_level(logging.INFO):
+        assert (
+            resume_wait_from_note(
+                mgr,
+                TASK,
+                kind=TIMED_WAIT_BLOCKER,
+                wait_id="w-early",
+                note="Too early",
+                history="Too early",
+                history_details={"event": "timed_wait_ended"},
+                timestamp=_now(),
+            )
+            is False
+        )
+    assert "event=wait_resume_not_waiting" in caplog.text
+    assert mgr._export_runtime_state() == before
+    assert get_human_interaction_blocker(mgr, TASK) is not None
+
+    # Once WAITING is saved, the same resume succeeds cleanly in one write.
+    mgr.update_main_task_state(TASK, ProgressState.WAITING, _now())
+    assert (
+        resume_wait_from_note(
+            mgr,
+            TASK,
+            kind=TIMED_WAIT_BLOCKER,
+            wait_id="w-early",
+            note="Wait ended.",
+            history="Wait ended.",
+            history_details={"event": "timed_wait_ended"},
+            timestamp=_now(),
+        )
+        is True
     )
-    assert start_notes is not None
-    manager.release_turn_start_notes(start_notes)
-    assert manager.read_runtime_resume_directive(TASK) == "Mid-pause correction."
+    assert mgr.get_task_info(TASK).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [TASK]
+    assert get_human_interaction_blocker(mgr, TASK) is None
 
 
-def test_c17_repeated_live_waits_keep_only_the_latest_live_wait_note(
-    manager: TaskManager,
+def test_c06_requeue_task_with_note_is_atomic_and_rolls_back_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C17: consecutive live waits inside one turn replace the earlier live-wait note instead of accumulating."""
-    from custom_agents.task_runtime_state import TurnStartNotes
-    from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
+    """C06: requeue_task_with_note commits note+history+ACCEPTED+queue in one write and rolls back on failure."""
+    from custom_agents.task_state_transitions import requeue_task_with_note
 
-    manager.append_runtime_resume_directive(TASK, "Earlier restart note.")
-    start_notes = TurnStartNotes.read(TASK, "Earlier restart note.", None)
-
-    record_human_interaction_blocker(manager, TASK, _timed_record("i-wait-1", held_by=AGENT_ID))
-    cleared_1, note_1 = clear_answered_blocker_with_resume_note(
-        manager,
-        TASK,
-        answers=[("i-wait-1", {"kind": TIMED_WAIT_RESPONSE_KIND})],
-        resumed_interrupt_ids=["i-wait-1"],
-        answered_interrupt_ids=["i-wait-1"],
-        replace_directives=start_notes.trailing_resume_directives if start_notes is not None else (),
-        now=datetime(2026, 11, 26, 6, 10, 0, tzinfo=timezone.utc),
+    mgr = TaskManager(db_path=str(tmp_path / "c06.db"))
+    mgr.set_owner_identity(AGENT_ID, "Worker", "team", "Worker")
+    assert mgr.add_task(
+        Task(task_id=TASK, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
     )
-    assert cleared_1 is True and note_1 is not None
-    start_notes = TurnStartNotes.with_live_wait_directive(start_notes, TASK, note_1)
-    assert start_notes is not None and start_notes.trailing_resume_directives == (note_1,)
+    assert mgr.get_next_task_to_process() == TASK
+    mgr.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
 
-    # Second live wait in the same paused turn replaces note_1 with note_2 in the same write.
-    record_human_interaction_blocker(
-        manager,
-        TASK,
-        {
-            "kind": TIMED_WAIT_BLOCKER,
-            "interrupt_id": "i-wait-2",
-            "minutes": 5,
-            "requested_at": "2026-11-26T06:10:00+00:00",
-            "resume_at": "2026-11-26T06:15:00+00:00",
-            "reason": "second poll",
-            ANSWER_HELD_AT_KEY: _now(),
-            ANSWER_HELD_BY_KEY: AGENT_ID,
-        },
-    )
-    cleared_2, note_2 = clear_answered_blocker_with_resume_note(
-        manager,
-        TASK,
-        answers=[("i-wait-2", {"kind": TIMED_WAIT_RESPONSE_KIND})],
-        resumed_interrupt_ids=["i-wait-2"],
-        answered_interrupt_ids=["i-wait-2"],
-        replace_directives=start_notes.trailing_resume_directives,
-        now=datetime(2026, 11, 26, 6, 15, 0, tzinfo=timezone.utc),
-    )
-    assert cleared_2 is True and note_2 is not None
-    start_notes = TurnStartNotes.with_live_wait_directive(start_notes, TASK, note_2)
-    stored = manager.read_runtime_resume_directive(TASK) or ""
-    assert "Earlier restart note." in stored
-    assert note_1 not in stored
-    assert note_2 in stored
-    assert stored.count("the task was resumed at") == 1
+    before = mgr._export_runtime_state()
+    orig_persist = mgr._persist_runtime_state
+    calls = [0]
 
-
-@pytest.mark.asyncio
-async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
-    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """C15: a failed save while clearing a live timer answer leaves the record unmarked so the next pass hands a fresh answer."""
-    from datetime import timedelta
-    from unittest.mock import AsyncMock
-
-    from custom_agents import task_steering_runtime, timed_wait_runtime, timed_waits as timed_waits_rules
-    from custom_tools.tool_stop import ToolStop
-
-    base = datetime(2026, 11, 26, 6, 0, 0, tzinfo=timezone.utc)
-    now_box = [base + timedelta(minutes=10)]
-    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
-    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
-
-    record_human_interaction_blocker(
-        manager,
-        TASK,
-        {
-            "kind": TIMED_WAIT_BLOCKER,
-            "interrupt_id": "i-c15",
-            "call_id": "call-c15",
-            "tool": "wait",
-            "tool_use_id": "tu-c15",
-            "minutes": 10,
-            "reason": "c15 retry",
-            "requested_at": base.isoformat(),
-            "resume_at": (base + timedelta(minutes=10)).isoformat(),
-        },
-    )
-    agent = _fake_agent(manager, interrupt_id="i-c15")
-    agent._interrupted_turn_sessions[TASK].start_notes = None
-    agent._set_active_execution_context = lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid)
-    agent._clear_active_execution_context = lambda: None
-    agent._refresh_self_agent_state = AsyncMock()
-    agent._logger = logging.getLogger("test.c15")
-
-    # 1. First pass marks the record and hands the answer to the live paused turn.
-    assert await timed_wait_runtime.resume_due_timed_waits(agent) == 1
-    assert answer_held(get_human_interaction_blocker(manager, TASK), AGENT_ID)
-    assert TASK in agent._pending_interrupt_responses
-
-    # 2. The live resume pops the answer, then fails while persisting the clear+note write.
-    orig_persist = manager._persist_runtime_state
-    fail_once = [True]
-
-    def fail_clear(*args, **kwargs):
-        if fail_once[0]:
-            fail_once[0] = False
-            raise RuntimeError("database is locked")
+    def fail_once(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("disk busy")
         return orig_persist(*args, **kwargs)
 
-    monkeypatch.setattr(manager, "_persist_runtime_state", fail_clear)
-    with pytest.raises(RuntimeError, match="database is locked"):
-        await task_steering_runtime.resume_interrupted_task_turn(agent, TASK)
+    monkeypatch.setattr(mgr, "_persist_runtime_state", fail_once)
+    with pytest.raises(RuntimeError, match="disk busy"):
+        requeue_task_with_note(
+            mgr,
+            TASK,
+            note="Wait refused at start.",
+            history="Timed wait refused at start.",
+            history_details={"event": "timed_wait_refused"},
+            timestamp=_now(),
+            front=True,
+        )
+    assert mgr._export_runtime_state() == before
+    assert mgr.get_task_info(TASK).state == ProgressState.IN_PROGRESS
+    assert mgr.read_runtime_resume_directive(TASK) is None
 
-    # Record is back UNMARKED (not hidden from recovery or stuck-task check), no note saved, no pending answer.
-    blocker_after_fail = get_human_interaction_blocker(manager, TASK)
-    assert blocker_after_fail is not None and not answer_held(blocker_after_fail)
-    assert TASK not in agent._pending_interrupt_responses
-    assert manager.read_runtime_resume_directive(TASK) is None
-
-    # 3. Next pass finds the unmarked due record and hands a fresh answer; live turn then resumes once with one note.
-    now_box[0] = base + timedelta(minutes=11)
-    assert await timed_wait_runtime.resume_due_timed_waits(agent) == 1
-    assert answer_held(get_human_interaction_blocker(manager, TASK), AGENT_ID)
-    assert TASK in agent._pending_interrupt_responses
-
-    ran: list[str] = []
-
-    async def fake_run(_agent, session, _steering, _task_info, _blocks, _stop):
-        ran.append(session.task_id)
-        return "ok"
-
-    monkeypatch.setattr(task_steering_runtime, "_run_resumed_turn", fake_run)
-    assert await task_steering_runtime.resume_interrupted_task_turn(agent, TASK) == "ok"
-    assert ran == [TASK]
-    assert get_human_interaction_blocker(manager, TASK) is None
-    stored_note = manager.read_runtime_resume_directive(TASK) or ""
-    assert stored_note.count("c15 retry") == 1
+    # Retry succeeds in one persist call.
+    calls[0] = 0
+    monkeypatch.setattr(mgr, "_persist_runtime_state", lambda *a, **k: (calls.__setitem__(0, calls[0] + 1), orig_persist(*a, **k)))
+    assert (
+        requeue_task_with_note(
+            mgr,
+            TASK,
+            note="Wait refused at start.",
+            history="Timed wait refused at start.",
+            history_details={"event": "timed_wait_refused"},
+            timestamp=_now(),
+            front=True,
+        )
+        is True
+    )
+    assert calls[0] == 1
+    assert mgr.get_task_info(TASK).state == ProgressState.ACCEPTED
+    assert list(mgr.task_state.task_queue) == [TASK]
+    assert mgr.read_runtime_resume_directive(TASK) == "Wait refused at start."

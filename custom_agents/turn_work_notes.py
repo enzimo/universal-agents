@@ -43,6 +43,7 @@ import json
 from typing import Any, Iterable, Mapping, Optional
 
 from custom_agents.structured_llm_messages import is_worker_result_escalation
+from custom_agents.tool_step_results import is_not_run_tool_result
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
 from custom_messages.enums import MessageMetaType
@@ -142,7 +143,10 @@ def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
         return
     call = by_id.get(str(tool_result.get("toolUseId") or ""))
     if call is not None:
-        call["status"] = str(tool_result.get("status") or "unknown")
+        if is_not_run_tool_result(tool_result):
+            call["status"] = "not_run"
+        else:
+            call["status"] = str(tool_result.get("status") or "unknown")
 
 
 def _action_content(action: Any) -> Any:

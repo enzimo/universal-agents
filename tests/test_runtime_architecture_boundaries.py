@@ -13,6 +13,31 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# Folders that never hold project runtime code, even when they are tracked.
+NON_RUNTIME_PARTS = frozenset({".venv", "tests", "target", "node_modules", "deleteme"})
+
+
+@cache
+def _project_python_files() -> tuple[Path, ...]:
+    """Return the project's own Python files: tracked, or new and not ignored.
+
+    Asking git instead of walking the folder keeps virtualenvs and caches that
+    tools create inside the checkout (CI builds ``.ci-skillspector`` here) out of
+    every whole-repository check, while a new module a contributor has not
+    committed yet is still checked.
+    """
+
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    paths = (REPO_ROOT / relative for relative in sorted(set(filter(None, listed.split("\0")))))
+    # A tracked file deleted in the working tree is still listed until staged.
+    return tuple(path for path in paths if path.is_file())
+
 # Services whose staged plans are applied through apply_change
 # (access_control.changes): they describe a plan and apply it with the
 # approval they are given, and never decide authority themselves.
@@ -147,14 +172,7 @@ def _loads_agent_catalog_composition(path: Path) -> bool:
 
 @cache
 def _runtime_module_graph() -> dict[str, set[str]]:
-    paths = [
-        path
-        for path in REPO_ROOT.rglob("*.py")
-        if not any(
-            part in {".venv", "tests", "target", "node_modules", "deleteme"}
-            for part in path.relative_to(REPO_ROOT).parts
-        )
-    ]
+    paths = _production_python_files()
     modules = {
         (
             ".".join(path.relative_to(REPO_ROOT).parts[:-1])
@@ -549,8 +567,8 @@ def test_moved_endpoint_primitives_are_not_imported_from_model_providers() -> No
         "endpoint_address",
     }
     violations: list[tuple[str, str]] = []
-    for path in REPO_ROOT.rglob("*.py"):
-        if any(part in {".venv", "target", "node_modules", "deleteme"} for part in path.relative_to(REPO_ROOT).parts):
+    for path in _project_python_files():
+        if any(part in NON_RUNTIME_PARTS - {"tests"} for part in path.relative_to(REPO_ROOT).parts):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -940,11 +958,8 @@ NATS_CLIENT_NAMES = ("_js", "js", "jetstream", "_nc", "nc", "nats_client")
 def _production_python_files() -> list[Path]:
     return [
         path
-        for path in REPO_ROOT.rglob("*.py")
-        if not any(
-            part in {".venv", "tests", "target", "node_modules", "deleteme"}
-            for part in path.relative_to(REPO_ROOT).parts
-        )
+        for path in _project_python_files()
+        if not any(part in NON_RUNTIME_PARTS for part in path.relative_to(REPO_ROOT).parts)
     ]
 
 
@@ -1025,3 +1040,153 @@ def test_turns_call_strands_only_through_invoke_with_tool_stop() -> None:
                 callers.add(path.relative_to(REPO_ROOT).as_posix())
     assert callers - _INVOCATIONS_WITHOUT_TOOL_STOP == set()
     assert callers == _INVOCATIONS_WITHOUT_TOOL_STOP
+
+
+# Phase 2 durable-wait boundary: waiting tools persist durable waits and end
+# their turns normally into ProgressState.WAITING; in-process Strands SDK
+# interrupts and their sticky session / re-entry deduplication machinery are
+# permanently deleted.
+_REMOVED_STRANDS_INTERRUPT_SYMBOLS = frozenset(
+    {
+        "InterruptException",
+        "PausedToolCalls",
+        "StrandsInterruptedTurnSession",
+        "_interrupted_turn_sessions",
+        "_pending_interrupt_responses",
+        "mark_paused",
+        "hand_answer_to_paused_turn",
+        "drop_paused_turn",
+        "paused_turn_waits",
+        "interrupt_responses_in_lane",
+        "send_interrupt_request_for_result",
+        "INTERRUPT_REQUEST",
+        "INTERRUPT_RESPONSE",
+        "TaskSteeringInterruptRecord",
+        "call_operation_id",
+        "step_tool_call_id",
+        "request_for_tool_use",
+        "tool_use_key",
+        "use_held",
+    }
+)
+_REMOVED_STRANDS_INTERRUPT_MODULES = frozenset({"paused_tool_calls"})
+_REMOVED_STRANDS_INTERRUPT_STRINGS = _REMOVED_STRANDS_INTERRUPT_SYMBOLS | frozenset(
+    {"interrupt_request", "interrupt_response"}
+)
+# storage/old_access_tables.py intentionally names the retired table so
+# ``assistant_cli access drop-old-tables`` can drop it from upgraded databases.
+_OLD_ACCESS_GRANT_USES_ALLOWED = frozenset({"storage/old_access_tables.py"})
+# custom_agents/sdk/strands/turn.py inspects ``getattr(exc, "interrupt", None)``
+# inside ``_is_unexpected_strands_interrupt`` to detect and replace a corrupted
+# Strands agent if an unexpected interrupt is raised directly.
+_GETATTR_INTERRUPT_ALLOWED = frozenset({"custom_agents/sdk/strands/turn.py"})
+
+
+def _find_removed_strands_interrupt_violations(source: str, relative: str) -> list[str]:
+    """Return any AST violations of the durable-wait (no Strands interrupt) boundary."""
+
+    tree = ast.parse(source)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "interrupt"
+            and relative not in _GETATTR_INTERRUPT_ALLOWED
+        ):
+            violations.append(f"{relative}:{node.lineno} call getattr(..., 'interrupt')")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} def {node.name}")
+        elif isinstance(node, ast.arg):
+            if node.arg in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} arg {node.arg}")
+        elif isinstance(node, ast.keyword):
+            if node.arg in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} kw {node.arg}")
+        elif isinstance(node, ast.Name):
+            if node.id in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} name {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "interrupt":
+                violations.append(f"{relative}:{node.lineno} attr .interrupt")
+            elif node.attr in _REMOVED_STRANDS_INTERRUPT_SYMBOLS:
+                violations.append(f"{relative}:{node.lineno} attr .{node.attr}")
+        elif isinstance(node, ast.ImportFrom):
+            module_parts = set((node.module or "").split("."))
+            if module_parts & _REMOVED_STRANDS_INTERRUPT_MODULES:
+                violations.append(f"{relative}:{node.lineno} import {node.module}")
+            for alias in node.names:
+                if (
+                    alias.name in _REMOVED_STRANDS_INTERRUPT_SYMBOLS
+                    or alias.name in _REMOVED_STRANDS_INTERRUPT_MODULES
+                ):
+                    violations.append(f"{relative}:{node.lineno} import {alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if set(alias.name.split(".")) & _REMOVED_STRANDS_INTERRUPT_MODULES:
+                    violations.append(f"{relative}:{node.lineno} import {alias.name}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _REMOVED_STRANDS_INTERRUPT_STRINGS:
+                violations.append(f"{relative}:{node.lineno} string {node.value!r}")
+            elif (
+                "access_grant_uses" in node.value
+                and relative not in _OLD_ACCESS_GRANT_USES_ALLOWED
+            ):
+                violations.append(f"{relative}:{node.lineno} string access_grant_uses")
+            elif "tool_use_key" in node.value:
+                violations.append(f"{relative}:{node.lineno} string tool_use_key")
+    return violations
+
+
+def test_production_code_uses_durable_waits_with_no_strands_interrupts() -> None:
+    """Enforce permanently that waiting tools use durable waits and removed Strands interrupt machinery stays deleted."""
+
+    assert not (REPO_ROOT / "custom_agents/sdk/strands/paused_tool_calls.py").exists()
+    violations: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(
+            _find_removed_strands_interrupt_violations(
+                path.read_text(encoding="utf-8"), relative
+            )
+        )
+    assert violations == []
+
+
+def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None:
+    """Self-test: prove the AST boundary checker catches every class of planted Strands-interrupt violation."""
+
+    planted = [
+        ("custom_tools/providers/sample.py", "def f(tool_context):\n    tool_context.interrupt('id', reason={})\n"),
+        ("custom_tools/providers/sample.py", "async def f(tool_context):\n    await asyncio.to_thread(tool_context.interrupt, 'id')\n"),
+        ("custom_tools/providers/sample.py", "def f(tool_context):\n    getattr(tool_context, 'interrupt')('id', reason={})\n"),
+        ("custom_agents/sample.py", "from strands.types.exceptions import InterruptException\n"),
+        ("custom_agents/sample.py", "from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls\n"),
+        ("custom_agents/sample.py", "from custom_agents.sdk.strands import paused_tool_calls\n"),
+        ("custom_agents/sample.py", "x = agent._interrupted_turn_sessions\n"),
+        ("custom_agents/sample.py", "x = getattr(agent, '_pending_interrupt_responses', None)\n"),
+        ("custom_agents/sample.py", "x = getattr(agent, '_interrupted_turn_sessions', {})\n"),
+        ("custom_agents/sample.py", "strands_parts.mark_paused(agent)\n"),
+        ("custom_agents/sample.py", "k = TaskSteeringType.INTERRUPT_REQUEST\n"),
+        ("custom_agents/sample.py", "payload = {'type': 'interrupt_request'}\n"),
+        ("custom_agents/sample.py", "op = call_operation_id(agent, strands_agent, 'tu_1')\n"),
+        ("custom_agents/sample.py", "def f(call_operation_id=None):\n    return None\n"),
+        ("custom_agents/sample.py", "decide(call_operation_id='x')\n"),
+        ("storage/access_repository.py", "SQL = 'CREATE TABLE access_grant_uses (grant_id TEXT)'\n"),
+        ("storage/access_repository.py", "SQL = 'SELECT tool_use_key FROM access_requests'\n"),
+    ]
+    for relative, snippet in planted:
+        found = _find_removed_strands_interrupt_violations(snippet, relative)
+        assert found, f"Planted violation was not caught in {relative}: {snippet!r}"
+
+    # Verify the retired-table cleanup allowlist works as intended.
+    assert (
+        _find_removed_strands_interrupt_violations(
+            "OLD = ('access_grant_uses',)\n", "storage/old_access_tables.py"
+        )
+        == []
+    )

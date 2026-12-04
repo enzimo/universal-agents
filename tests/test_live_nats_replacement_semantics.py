@@ -136,11 +136,6 @@ def _steering(
             target_correlation_id="corr_live_steering",
             target_agent_id=route,
             guidance_text=text,
-            interrupt_responses=(
-                [{"interrupt_id": "interrupt_1", "response": text}]
-                if steering_type == TaskSteeringType.INTERRUPT_RESPONSE
-                else []
-            ),
             status=TaskSteeringStatus.PENDING,
             idempotency_key=f"steering_{steering_type.value}_{task_id}",
         ),
@@ -713,7 +708,6 @@ async def test_live_presence_replays_last_status_to_late_joiner_but_core_broadca
     ("steering_type", "guidance"),
     [
         (TaskSteeringType.PROACTIVE_GUIDANCE, "apply this new constraint"),
-        (TaskSteeringType.INTERRUPT_RESPONSE, "approved"),
     ],
 )
 async def test_live_task_steering_routes_to_active_agent(
@@ -741,11 +735,6 @@ async def test_live_task_steering_routes_to_active_agent(
         assert isinstance(delivered.envelope.msg_content, TaskSteering)
         assert delivered.envelope.msg_content.steering_type == steering_type
         assert delivered.envelope.msg_content.guidance_text == guidance
-        if steering_type == TaskSteeringType.INTERRUPT_RESPONSE:
-            assert (
-                delivered.envelope.msg_content.interrupt_responses[0]["response"]
-                == guidance
-            )
     finally:
         await adapter.close()
 

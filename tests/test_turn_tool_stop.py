@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
 import time
 from pathlib import Path
@@ -35,7 +34,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_tools.runtime_context import task_work
-from tests.task_work_support import TurnHost, register_turn, set_agent_ref, strands_parts
+from tests.task_work_support import TurnHost, register_turn, set_agent_ref
 from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop, tracked_tool_call
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
@@ -459,98 +458,4 @@ async def test_a_stop_after_the_model_call_still_ends_background_processes(work_
         await running
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("during_error_handler", [False, True], ids=["applying_result", "settling_failure"])
-async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_processes(
-    tmp_path: Path, monkeypatch, during_error_handler: bool
-) -> None:
-    """Resumed turns end leftovers on a stop, including while settling a failure."""
 
-    import subprocess
-    from datetime import datetime, timezone
-    from unittest.mock import AsyncMock
-
-    from custom_agents.task_manager import TaskManager
-    from custom_agents.task_steering_runtime import StrandsInterruptedTurnSession, resume_interrupted_task_turn
-    from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
-    from custom_messages.enums import TaskSteeringType
-    from custom_tools.tool_stop import TOOL_STOP_STATE_KEY
-
-    manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
-    manager.set_owner_identity("manager", "Manager", "team", "TeamArchitect")
-    task = Task(task_id="resumed", task_type=MessageMetaType.REQUEST, problem_statement="resume")
-    manager.add_task(task, MessageHeader(from_agent_id="gateway"), MessageMeta(), owner_person_id=None)
-    background: list[int] = []
-    in_post_processing, hold = asyncio.Event(), asyncio.Event()
-
-    async def invoke(prompt, **kwargs):
-        # Stands in for a resumed Strands call whose command left a server running.
-        record = kwargs["invocation_state"][TOOL_STOP_STATE_KEY].process_group_recorder("shell")
-        leader = subprocess.Popen(
-            ["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE, start_new_session=True
-        )
-        record(leader.pid)
-        background.append(int(leader.stdout.readline()))
-        leader.wait()
-        return SimpleNamespace(stop_reason="end_turn")
-
-    async def dispatch(**kwargs):
-        if during_error_handler:
-            raise ValueError("Invalid result after the resumed command returned")
-        await wait_for_stop()
-
-    async def wait_for_stop(*args, **kwargs):
-        in_post_processing.set()
-        await hold.wait()
-
-    monkeypatch.setattr("custom_agents.task_steering_runtime.settle_failed_turn", wait_for_stop)
-
-    now = datetime.now(timezone.utc).isoformat()
-    session = StrandsInterruptedTurnSession(
-        task.task_id, strands_parts(SimpleNamespace(invoke_async=invoke)), {}, lambda **_: None, "prompt", task,
-        MessageHeader(from_agent_id="gateway"), MessageMeta(), now,
-        [TaskSteeringInterruptRecord(interrupt_id="interrupt_1", reason={"access_request_id": "areq_1"})],
-    )
-    steering = TaskSteering(
-        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-        target_task_id=task.task_id,
-        interrupt_responses=[{"interrupt_id": "interrupt_1", "response": {"access_request_id": "areq_1", "status": "granted"}}],
-    )
-    stops: list[ToolStop] = []
-    agent = SimpleNamespace(
-        id="manager",
-        name="Manager",
-        task_manager=manager,
-        _interrupted_turn_sessions={task.task_id: session},
-        _pending_interrupt_responses={task.task_id: steering},
-        _strands_agent=None,
-        _strands_agent_replacement_required=False,
-        _set_active_execution_context=lambda task_id: stops.append(ToolStop(agent_id="manager", task_id=task_id))
-        or stops[-1],
-        _clear_active_execution_context=lambda: None,
-        _refresh_self_agent_state=AsyncMock(),
-        _apply_task_processing_result=AsyncMock(),
-        _execute_turn_decision_outbox=dispatch,
-        _logger=LOGGER,
-        turn_executor=SimpleNamespace(
-            _apply_agent_result_transformer=lambda _, result: result,
-            yield_for_missing_work_skills=AsyncMock(return_value=None),  # no work session
-            decode_result=lambda **_: SimpleNamespace(decision=None, structured_output_details=None),
-        ),
-    )
-    resumed = asyncio.create_task(resume_interrupted_task_turn(agent, task.task_id))
-    try:
-        await asyncio.wait_for(in_post_processing.wait(), 10)
-        [pid] = background
-        assert process_alive(pid)
-
-        resumed.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await resumed
-
-        assert not process_alive(pid)
-        assert stops[0].reason == "turn_cancelled"
-    finally:
-        for leftover in background:
-            if process_alive(leftover):
-                os.kill(leftover, 9)

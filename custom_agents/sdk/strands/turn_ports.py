@@ -14,6 +14,7 @@ from custom_agents.task_records import TaskInfo
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.tool_call_limits import ToolCallLimitExceeded
+from custom_tools.runtime_context import DurableWaitPaused, DurableWaitRequest
 from custom_tools.tool_stop import ToolStop
 from custom_messages.contracts.envelope_v1 import (
     CommsMessage,
@@ -25,7 +26,6 @@ from custom_messages.contracts.task_v1 import (
     Task,
     TaskHistoryEntry,
     TaskQuery,
-    TaskSteering,
 )
 from custom_messages.enums import (
     RecoverablePauseTrigger,
@@ -288,8 +288,8 @@ class EmitActivityEventOperation(Protocol):
     ) -> None: ...
 
 
-class EnsureFreshStrandsAgentForNewTurnOperation(Protocol):
-    def __call__(self, *, task_id: Optional[str]) -> bool: ...
+class BindTurnStrandsAgentOperation(Protocol):
+    def __call__(self, *, task_id: Optional[str]) -> None: ...
 
 
 class GetTaskInfoOperation(Protocol):
@@ -328,19 +328,19 @@ class RequeueTaskAfterFailoverOperation(Protocol):
     ) -> bool: ...
 
 
-class SendInterruptRequestForResultOperation(Protocol):
+class PauseForDurableWaitOperation(Protocol):
     async def __call__(
         self,
         *,
-        result: Any,
+        wait_request: DurableWaitRequest,
         task: Task,
-        msg_header: MessageHeader,
         msg_meta: MessageMeta,
-        invoke_kwargs: Dict[str, Any],
-        callback_handler: Callable[..., None],
-        full_prompt: str,
         start_notes: Optional[TurnStartNotes] = ...,
-    ) -> TaskSteering: ...
+    ) -> DurableWaitPaused: ...
+
+
+class ReplaceCorruptedStrandsAgentOperation(Protocol):
+    def __call__(self) -> None: ...
 
 
 class ShouldNotifyUserOperation(Protocol):
@@ -389,15 +389,16 @@ class TurnRuntimeEffects:
         ConsumePendingProactiveGuidanceMessageOperation
     )
     emit_activity_event: EmitActivityEventOperation
-    ensure_fresh_strands_agent_for_new_turn: EnsureFreshStrandsAgentForNewTurnOperation
+    bind_turn_strands_agent: BindTurnStrandsAgentOperation
     handle_provider_failure: HandleProviderFailureOperation
     refresh_persistent_llm_override: RefreshPersistentLlmOverrideOperation
     refresh_runtime_llm_selection: RefreshRuntimeLlmSelectionOperation
     requeue_task_after_failover: RequeueTaskAfterFailoverOperation
-    send_interrupt_request_for_result: SendInterruptRequestForResultOperation
     should_notify_user: ShouldNotifyUserOperation
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
+    pause_for_durable_wait: PauseForDurableWaitOperation
+    replace_corrupted_strands_agent: ReplaceCorruptedStrandsAgentOperation
 
 
 class PublishTurnMessage(Protocol):
@@ -422,3 +423,4 @@ class TurnTaskOperations:
     is_plan_step_task: IsPlanStepTaskOperation
     summarize_task_history_markdown: SummarizeTaskHistoryMarkdownOperation
     objective_work_coordinator: ObjectiveWorkSessionCoordinator | None
+    get_human_interaction_blocker: Callable[[str], Optional[Dict[str, Any]]]

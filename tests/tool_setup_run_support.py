@@ -8,8 +8,8 @@
 - ``gateway_result`` and ``decide``: what the gateway sends back when a page
   ends and when a person decides an access request, delivered through the
   agent's real handlers.
-- ``pause_turn``: what the runtime does when a turn stops on an interrupt
-  (``task_steering_runtime.send_interrupt_request_for_result``).
+- ``pause_turn``: what the runtime does when a turn pauses durably
+  (``durable_wait_runtime.pause_for_durable_wait``).
 """
 
 from __future__ import annotations
@@ -26,8 +26,7 @@ import pytest
 from access_control.entities import PersonPrincipal
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from tests.task_work_support import bind_turn
-from custom_agents import access_request_runtime, access_runtime, task_steering_runtime, tool_setup_runtime
+from custom_agents import access_request_runtime, access_runtime, durable_wait_runtime, tool_setup_runtime
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1, AccessReviewChoice
@@ -71,8 +70,6 @@ def lead_agent(
         instance_root=str(instance_root) if instance_root else None,
         instance_config_path=None,
         test_task_id=task_id,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
         _pending_work_task=None,
         _should_exit=asyncio.Event(),
         paused=False,
@@ -80,7 +77,6 @@ def lead_agent(
         main_lane_busy=False,
         _continue_pending_work=AsyncMock(),
         _access_workflow_limits_loaded=True,
-        # What the steering runtime needs to record an interrupt.
         mid_turn_steering={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},
@@ -107,14 +103,15 @@ def sent_pages(agent: Any) -> list[ToolSetupRequestV1]:
     return pages
 
 
-async def pause_turn(agent: Any, interrupt: Any, task_id: str = "task-lead") -> None:
-    """The runtime pauses the turn on the tool's interrupt (and trusted code starts the run)."""
+async def pause_turn(agent: Any, wait_request: Any, task_id: str = "task-lead") -> None:
+    """The runtime pauses the turn durably on the tool's wait request (and trusted code starts the run)."""
 
     info = agent.task_manager.get_task_info(task_id)
-    bind_turn(info.task.task_id)
-    await task_steering_runtime.send_interrupt_request_for_result(
-        agent, result=SimpleNamespace(interrupts=[interrupt]), task=info.task, msg_header=info.header,
-        msg_meta=info.meta, invoke_kwargs={}, callback_handler=lambda **_: None, full_prompt="",
+    await durable_wait_runtime.pause_for_durable_wait(
+        agent,
+        wait_request=wait_request,
+        task=info.task,
+        msg_meta=info.meta,
     )
 
 

@@ -21,13 +21,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from strands.interrupt import Interrupt, InterruptException
 
 from access_control.changes import ChangeApproval
 from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import AccessRequestV1, AccessReviewChoice, ChangeApprovalMode
 from custom_tools.providers.changes import apply_change
+from custom_tools.runtime_context import bound_task_id, pending_durable_wait, task_work
 from tests.task_work_support import bind_task, set_agent_ref
 from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
 from tests.tool_result_support import tool_json
@@ -140,18 +140,11 @@ def owner(agent: Any) -> PersonPrincipal:
 
 
 class ToolCall:
-    """A Strands tool context for apply_change; its interrupt pauses until answered."""
+    """A Strands tool context for apply_change; captures durable wait reasons."""
 
     def __init__(self, tool_use_id: str = "tooluse_change") -> None:
         self.tool_use = {"toolUseId": tool_use_id, "name": "apply_change"}
-        self.response: dict[str, Any] | None = None
         self.reasons: list[dict[str, Any]] = []
-
-    def interrupt(self, name: str, reason: Any = None) -> Any:
-        if self.response is not None:
-            return self.response
-        self.reasons.append(reason)
-        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
 
     @property
     def request_id(self) -> str:
@@ -161,11 +154,19 @@ class ToolCall:
 def run_apply_change(
     agent: Any, change_id: str, call: ToolCall | None = None, *, confirmed: bool = False, reason: str = "test change"
 ) -> dict[str, Any]:
-    """Call apply_change as the agent (raises InterruptException when it pauses)."""
+    """Call apply_change as the agent in a fresh pausable turn."""
+
+    active_call = call or ToolCall()
+    active_task_id = getattr(agent, "test_task_id", None) or bound_task_id() or TASK_ID
 
     def call_tool() -> str | dict[str, Any]:
         set_agent_ref(agent)
-        return asyncio.run(apply_change._tool_func(change_id, reason, call or ToolCall(), confirmed=confirmed))
+        with task_work(active_task_id, can_pause=True):
+            result = asyncio.run(apply_change._tool_func(change_id, reason, active_call, confirmed=confirmed))
+            wait = pending_durable_wait()
+            if wait is not None:
+                active_call.reasons.append(dict(wait.reason))
+            return result
 
     return tool_json(contextvars.copy_context().run(call_tool))
 
@@ -177,21 +178,20 @@ def stored_request(agent: Any, call: ToolCall) -> AccessRequestV1:
 
 
 def decide(agent: Any, call: ToolCall, choice: AccessReviewChoice = AccessReviewChoice.APPROVE) -> AccessRequestV1:
-    """The owner decides the change request the paused call waits on; the call can resume."""
+    """The owner decides the change request the paused call waits on."""
 
-    decided = access_runtime.runtime_requests(agent).decide(call.request_id, owner(agent), choice)
-    call.response = {"kind": "access_request_decision", "status": decided.status.value}
-    return decided
+    return access_runtime.runtime_requests(agent).decide(call.request_id, owner(agent), choice)
 
 
 def apply_with_person_approval(agent: Any, change_id: str, *, reason: str = "test change") -> tuple[dict[str, Any], str]:
-    """Pause for review, let the owner approve, resume; returns the result and the request id."""
+    """Pause for review, let the owner approve, call apply_change on a fresh turn; returns result and request id."""
 
     call = ToolCall()
-    with pytest.raises(InterruptException):
-        run_apply_change(agent, change_id, call, reason=reason)
+    waiting = run_apply_change(agent, change_id, call, reason=reason)
+    assert waiting["status"] == "waiting"
     decide(agent, call)
-    return run_apply_change(agent, change_id, call, reason=reason), call.request_id
+    resumed_call = ToolCall(f"{call.tool_use['toolUseId']}_resumed")
+    return run_apply_change(agent, change_id, resumed_call, reason=reason), call.request_id
 
 
 __all__ = [

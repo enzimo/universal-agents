@@ -399,7 +399,7 @@ def _power_loss_agent(
     agent.authorization_config = {"enabled": False}
     agent.tools = [wait]
     agent.same_role_runtime_takeover_enabled = same_role_takeover
-    agent._strands_parts.replace_before_next_turn = True
+    agent._create_strands_agent()
     return agent
 
 

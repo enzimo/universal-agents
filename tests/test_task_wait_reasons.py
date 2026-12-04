@@ -17,7 +17,6 @@ from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
-from custom_agents.task_steering_runtime import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
 from custom_agents.task_wait_reasons import (
     IDLE_STATES,
     PLAN_STORE,
@@ -32,7 +31,6 @@ from custom_agents.task_wait_reasons import (
     saved_wait_reason,
     wait_reason,
 )
-from custom_agents.task_human_interaction_blockers import ANSWER_HELD_AT_KEY, ANSWER_HELD_BY_KEY
 from custom_agents.timed_waits import TIMED_WAIT_KIND, WAIT_TOOL_NAME, timed_wait_record
 from custom_agents.tool_setup_runs import RUN_FINISHED, RUN_STOPPED, RUN_WAITING, RunPieceV1, ToolSetupRunV1
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -79,30 +77,22 @@ def entry(minutes: float, **details: Any) -> TaskHistoryEntry:
     return TaskHistoryEntry(summary="event", timestamp=at(minutes), details=details)
 
 
-OWNER = "agent-lead"  # the agent process that saved the work
-
-
 def work(*records: TaskSnapshotRecord, now: datetime | None = None, **sections: Any) -> SavedWork:
     return SavedWork.from_snapshot(
         RuntimeSnapshotV3(schema_version=3, tasks=list(records), **sections),
-        owner_agent_id=OWNER,
         now=now or START,
     )
 
 
-def setup_record(run_id: str = "run-1", *, held_by: str | None = None) -> dict[str, dict[str, Any]]:
-    """The task's set_up_tools record; ``held_by`` marks its answer as held for the lane by that process."""
-    record = {"kind": "tool_setup_run", "run_id": run_id, "interrupt_id": "i1"}
-    if held_by is not None:
-        record |= {ANSWER_HELD_AT_KEY: at(3), ANSWER_HELD_BY_KEY: held_by}
-    return {"t": record}
+def setup_record(run_id: str = "run-1") -> dict[str, dict[str, Any]]:
+    """The task's set_up_tools record."""
+    return {"t": {"kind": "tool_setup_run", "run_id": run_id}}
 
 
-def timed_record(resume_at_minutes: float, *, held_by: str | None = None) -> dict[str, dict[str, Any]]:
+def timed_record(resume_at_minutes: float) -> dict[str, dict[str, Any]]:
     """The task's timed_wait record; ``resume_at_minutes`` is relative to START."""
     rec = timed_wait_record(
-        interrupt_id="int-tw",
-        call_id="call-tw",
+        wait_id="wait-tw",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-tw",
         minutes=10,
@@ -110,13 +100,7 @@ def timed_record(resume_at_minutes: float, *, held_by: str | None = None) -> dic
         requested_at=at(resume_at_minutes - 10),
         resume_at=at(resume_at_minutes),
     )
-    if held_by is not None:
-        rec |= {ANSWER_HELD_AT_KEY: at(0), ANSWER_HELD_BY_KEY: held_by}
     return {"t": rec}
-
-
-def interrupt(minutes: float, *, waits_on_requester: bool) -> TaskHistoryEntry:
-    return entry(minutes, event=INTERRUPT_REQUEST_EVENT, **{INTERRUPT_WAITS_ON_REQUESTER_KEY: waits_on_requester})
 
 
 def lease(status: str = "active", root: str = "t") -> dict[str, TaskRuntimeLeaseRecord]:
@@ -174,14 +158,6 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
         WaitReason.PERSON_DECISION,
         lambda: work(record(), human_interaction_blockers={"t": {"kind": "access_request", "access_request_id": "req-1"}}),
     ),
-    # A setup-run or timed-wait record whose answer this process holds for the lane.
-    "setup answer held for the lane": (
-        WaitReason.ANSWER_HELD, lambda: work(record(), human_interaction_blockers=setup_record(held_by=OWNER))
-    ),
-    "timed wait answer held for the lane": (
-        WaitReason.ANSWER_HELD,
-        lambda: work(record(), human_interaction_blockers=timed_record(-30, held_by=OWNER)),
-    ),
     "timed wait in the future": (
         WaitReason.TIMED_WAIT,
         lambda: work(record(), human_interaction_blockers=timed_record(10)),
@@ -189,10 +165,6 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
     "timed wait overdue within grace": (
         WaitReason.TIMED_WAIT,
         lambda: work(record(), human_interaction_blockers=timed_record(-4)),
-    ),
-    "timed wait with stale mark while timer still running": (
-        WaitReason.TIMED_WAIT,
-        lambda: work(record(), human_interaction_blockers=timed_record(10, held_by="agent-before-restart")),
     ),
     "outside result": (
         WaitReason.OUTSIDE_RESULT,
@@ -204,9 +176,6 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
             record(history=[entry(1.2, event=SECURE_CREDENTIAL_RESULT_EVENT)]),
             turn_action_batches=dict([batch("b1", BATCH_WAITING_EXTERNAL_RESULT, 1.5)]),
         ),
-    ),
-    "requester answer": (
-        WaitReason.REQUESTER_ANSWER, lambda: work(record(history=[interrupt(1.5, waits_on_requester=True)]))
     ),
     "isolated recovery": (
         WaitReason.ISOLATED_RECOVERY,
@@ -245,32 +214,14 @@ ENDED: dict[str, Callable[[], SavedWork]] = {
     "a received record of an event handled when it arrived": lambda: work(
         record(), runtime_mailbox_events=event("received")
     ),
-    # An access or setup-run interrupt waits through its blocker; once that is
-    # cleared its history entry explains nothing (review C01).
-    "an access or setup-run interrupt whose blocker is cleared": lambda: work(
-        record(history=[interrupt(1.5, waits_on_requester=False)])
-    ),
-    "a requester interrupt answered before the task ran again": lambda: work(
-        record(
-            states=[(ProgressState.IN_PROGRESS, at(1)), (W, at(1.5)), (ProgressState.IN_PROGRESS, at(3)), (W, at(4))],
-            history=[interrupt(1.4, waits_on_requester=True)],
-        )
-    ),
     "a merged recovery": lambda: work(record(), record("rec", ProgressState.IN_PROGRESS), recovery_links=recovery("resumed")),
-    # Saved work alone cannot tell whether a setup run still waits (the store
-    # decides), and a mark from an earlier process of the agent is stale (C01).
-    "a setup-run record with no held answer": lambda: work(record(), human_interaction_blockers=setup_record()),
-    "a setup answer held by an earlier process": lambda: work(
-        record(), human_interaction_blockers=setup_record(held_by="agent-before-restart")
-    ),
+    # Saved work alone cannot tell whether a setup run still waits (the store decides).
+    "a setup-run record": lambda: work(record(), human_interaction_blockers=setup_record()),
     "an overdue timed wait past grace": lambda: work(
         record(), human_interaction_blockers=timed_record(-6)
     ),
-    "an overdue timed wait held by an earlier process": lambda: work(
-        record(), human_interaction_blockers=timed_record(-6, held_by="agent-before-restart")
-    ),
     "a timed wait with no resume time": lambda: work(
-        record(), human_interaction_blockers={"t": {"kind": TIMED_WAIT_KIND, "interrupt_id": "int-tw"}}
+        record(), human_interaction_blockers={"t": {"kind": TIMED_WAIT_KIND, "wait_id": "wait-tw"}}
     ),
     "a finished recovery task": lambda: work(record(), record("rec", ProgressState.COMPLETED), recovery_links=recovery()),
     "a queue pause marker from an earlier pause": lambda: work(queue_paused_at(at(0.5))),
@@ -292,7 +243,7 @@ def test_the_incidents_stranded_task_has_no_reason() -> None:
         (ProgressState.ACCEPTED, at(0)), (ProgressState.IN_PROGRESS, at(1)), (W, at(2)),
         (ProgressState.IN_PROGRESS, at(3)), (ProgressState.ACCEPTED, at(4)), (W, at(4.1)),
     ]
-    stranded = record(states=states, history=[interrupt(1.9, waits_on_requester=False)])
+    stranded = record(states=states)
     saved = work(
         stranded,
         turn_action_batches=dict([batch("b1", BATCH_WAITING_EXTERNAL_RESULT, 1.5), batch("b2", "completed", 3.5)]),
@@ -485,9 +436,6 @@ def test_store_records_that_no_longer_hold_the_task_explain_nothing(readers) -> 
         pytest.param(setup_record(), [run(RUN_WAITING, run_id="run-2")], id="only another run waits"),
         pytest.param(setup_record(), [run(RUN_WAITING, page="done")], id="its run waits with every page done"),
         pytest.param(setup_record(), [run(RUN_WAITING, page="pending")], id="its run waits with a page not opened"),
-        pytest.param(
-            setup_record(held_by="agent-before-restart"), [run(RUN_FINISHED)], id="an earlier process held its answer"
-        ),
     ],
 )
 def test_a_setup_run_record_explains_nothing_once_its_run_no_longer_waits(record_section, runs) -> None:

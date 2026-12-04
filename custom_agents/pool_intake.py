@@ -47,8 +47,6 @@ def may_take_pool_task(agent: Any) -> bool:
     state = manager.task_state
     if state.current_in_progress_task_id or state.task_queue:
         return False
-    if getattr(agent, "_pending_interrupt_responses", None):
-        return False
     if len(agent.deferred_inbox):
         return False
     return not manager.is_buffer_full()

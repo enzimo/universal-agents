@@ -1391,7 +1391,7 @@ class AccessRequestV1(AccessContractModel):
     # access approved for it is kept for that schedule's runs only.
     schedule_id: str | None = Field(default=None, max_length=240)
     conversation_id: str | None = Field(default=None, max_length=240)
-    # The tool call that asked; a resumed call finds its request by it.
+    # The tool call that asked; kept for the record.
     tool_use_id: str | None = Field(default=None, max_length=240)
     status: AccessRequestStatus = AccessRequestStatus.WAITING
     person_lacks_access: bool = False  # the person must be given it too (dual check)

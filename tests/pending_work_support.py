@@ -166,7 +166,6 @@ class DrainAgent:
         self._pending_work_retry: asyncio.TimerHandle | None = None
         self._pending_work_timers: set[asyncio.TimerHandle] = set()
         self._owned_tasks: set[asyncio.Task] = set()
-        self._pending_interrupt_responses: dict[str, Any] = {}
         self._execution_lanes = AgentExecutionLanes(on_release=partial(release_lane, self))
         self._parallel_lanes = ParallelLanes()
         self._running_turns: dict[Any, Any] = {}

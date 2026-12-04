@@ -10,8 +10,9 @@ Which database held what:
 
 - the manager database: permission requests, reviews, decisions, grants,
   policies and snapshots (16 tables), the human-review Inbox (3 tables), the
-  version 1 access workflows (2 tables; version 2 uses ``*_v2`` tables), and
-  two schedule tables of the old schedule permits;
+  version 1 access workflows (2 tables; version 2 uses ``*_v2`` tables), two
+  schedule tables of the old schedule permits, and the retired Strands-interrupt
+  one-time grant re-entry table (``access_grant_uses``);
 - the gateway database never held them, but it is checked too, because an
   operator may point both at one database;
 - the broker's credential catalog: the credential-binding tables removed in
@@ -69,11 +70,15 @@ OLD_SCHEDULE_ACCESS_TABLES: tuple[str, ...] = (
     "schedule_pause_mutation_receipts",
     "schedule_access_preparations",
 )
+# Retired Strands-interrupt re-entry tracking for one-time grants (removed when
+# waiting tools moved onto durable waits).
+OLD_ONE_TIME_GRANT_TABLES: tuple[str, ...] = ("access_grant_uses",)
 OLD_STATE_TABLES: tuple[str, ...] = (
     *OLD_HUMAN_INTERACTION_TABLES,
     *OLD_PERMISSION_TABLES,
     *OLD_ACCESS_WORKFLOW_TABLES,
     *OLD_SCHEDULE_ACCESS_TABLES,
+    *OLD_ONE_TIME_GRANT_TABLES,
 )
 OLD_CREDENTIAL_CATALOG_TABLES: tuple[str, ...] = (
     "credential_capability_bindings",

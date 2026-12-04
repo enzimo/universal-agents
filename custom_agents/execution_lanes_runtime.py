@@ -94,12 +94,6 @@ async def messages_in_lane(agent: Any, lane: str) -> set[str]:
 
 
 
-async def interrupt_responses_in_lane(agent: Any, lane: str) -> list[str]:
-    """Tasks of the given lane whose paused turns can resume now (an answer arrived)."""
-
-    return [task_id for task_id in list(agent._pending_interrupt_responses) if await lane_of(agent, task_id) == lane]
-
-
 async def drainable_mailbox_roots(agent: Any) -> list[str]:
     """Root tasks whose runtime mailbox events can be handled now.
 
@@ -166,10 +160,6 @@ async def continue_main_lane(agent: Any) -> bool:
     """
 
     while agent._can_continue_pending_work():
-        resumable = await interrupt_responses_in_lane(agent, MAIN_LANE)
-        if resumable:
-            await agent._resume_interrupted_task_turn(resumable[0])
-            continue
         drained = await drain_lane_messages(agent, MAIN_LANE, available=agent._can_continue_pending_work)
         if drained is False:
             return False
@@ -201,8 +191,6 @@ async def parallel_lanes_with_work(agent: Any) -> list[str]:
         if is_parallel_lane(lane) and lane not in lanes:
             lanes.append(lane)
 
-    for task_id in list(agent._pending_interrupt_responses):
-        add(await lane_of(agent, task_id))
     if agent.deferred_inbox:
         contents = [
             (envelope.msg_header.message_id, envelope.msg_content) for envelope in agent.deferred_inbox.messages
@@ -318,7 +306,7 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
                 steps += 1
             _note_idle_start(agent, lane, idle=steps == 0)
     finally:
-        # Its Strands agent goes with it; an interrupted session keeps its own.
+        # Drop the parallel lane's Strands agent when its worker finishes.
         state.parts.pop(lane, None)
 
 
@@ -350,10 +338,6 @@ def _note_idle_start(agent: Any, lane: str, *, idle: bool) -> None:
 async def run_lane_step(agent: Any, lane: str) -> bool:
     """Do the lane's next piece of work in the order the main drain uses; False when none is left."""
 
-    resumable = await interrupt_responses_in_lane(agent, lane)
-    if resumable:
-        await agent._resume_interrupted_task_turn(resumable[0])
-        return True
     drained = await drain_lane_messages(
         agent, lane, available=lambda: not (agent.paused or agent._should_exit.is_set())
     )
@@ -399,12 +383,11 @@ def release_lane(agent: Any, owner: asyncio.Task[Any], lane: str) -> None:
 def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
     """The Strands agent a turn in ``lane`` calls: the agent's main one, or the parallel lane's own.
 
-    A parallel lane builds its own when it has none, when the model was rebuilt
-    since, or when its agent still holds an interrupt (a paused turn keeps it
-    for its resume). It is dropped when the lane's worker ends
+    A parallel lane builds its own when it has none or when the model was
+    rebuilt since. It is dropped when the lane's worker ends
     (``run_parallel_lane``), or when another holder releases the lane while no
-    worker runs for it (``release_lane``). The main agent is rotated at a turn's start
-    instead (``task_steering_runtime.ensure_fresh_strands_agent_for_new_turn``).
+    worker runs for it (``release_lane``). The main agent is bound at a turn's
+    start instead (``task_steering_runtime.bind_turn_strands_agent``).
     """
 
     main: StrandsParts = agent._strands_parts
@@ -412,13 +395,9 @@ def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
         return main
     state: ParallelLanes = agent._parallel_lanes
     parts = state.parts.get(lane)
-    held = parts is not None and any(
-        session.strands is parts for session in agent._interrupted_turn_sessions.values()
-    )
-    if parts is None or parts.generation != agent._strands_generation or parts.replace_before_next_turn or held:
-        # A rebuild after a model change keeps the request's loaded tool groups
-        # (PR #57 review: they were dropped); a paused turn keeps its own.
-        carried = parts.loaded if parts is not None and not held else None
+    if parts is None or parts.generation != agent._strands_generation:
+        # A rebuild after a model change keeps the request's loaded tool groups.
+        carried = parts.loaded if parts is not None else None
         parts = agent._new_strands_parts(loaded=carried)
         state.parts[lane] = parts
         agent._logger.info(
@@ -436,7 +415,6 @@ __all__ = [
     "drain_lane_messages",
     "drainable_mailbox_roots",
     "forget_lane_worker",
-    "interrupt_responses_in_lane",
     "lane_of",
     "lanes_in_use",
     "mailbox_roots_in_lane",

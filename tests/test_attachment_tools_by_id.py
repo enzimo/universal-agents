@@ -94,7 +94,6 @@ def _verify_keys(monkeypatch: pytest.MonkeyPatch):
 def _quiet_runtime(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the turns itself: no queue drain, and steering statuses are not published.
     monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
 
     async def no_status(*_args, **_kwargs):
         return None
@@ -565,16 +564,16 @@ async def test_an_id_from_a_turn_saved_before_files_were_recorded_says_so(earlie
 
 
 @pytest.mark.asyncio
-async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversation_store(
+async def test_a_guidances_files_open_by_id_after_a_restart_without_a_conversation_store(
     tmp_path: Path, layout: InstanceLayout
 ) -> None:
     from tests.test_turn_files_recording import TASK
 
     lead = _lead(tmp_path, layout)
     await _admit(lead, task_id=TASK, text="Which pan should I use?", attachments=[])
-    lead._conversation_store = None  # the task's history is the only record of the answer's files
+    lead._conversation_store = None  # the task's history is the only record of the guidance's files
     pan = _stored(layout, "pan.png", PHOTO_BYTES, "image/png")
-    await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [pan], "answer_pan", "This pan."))
+    await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [pan], "guidance_pan", "Use this pan."))
 
     restarted = _lead(tmp_path, layout)
     restarted._conversation_store = None

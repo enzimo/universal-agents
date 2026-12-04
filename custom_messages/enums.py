@@ -57,8 +57,6 @@ class MessageMetaType(StrEnum):
 class TaskSteeringType(StrEnum):
     """Runtime-control message kinds for active task steering."""
 
-    INTERRUPT_REQUEST = "interrupt_request"
-    INTERRUPT_RESPONSE = "interrupt_response"
     PROACTIVE_GUIDANCE = "proactive_guidance"
     STATUS = "status"
 

@@ -348,7 +348,6 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
         task_manager=SimpleNamespace(
             parallel_lanes_enabled=True, operations_runtime=_Operations(), due_turn_action_retry_records=list
         ),
-        _pending_interrupt_responses={},
         deferred_inbox=None,
         _pending_work_task=None,
         _pending_work_requested=False,
@@ -485,15 +484,21 @@ async def test_at_the_limit_a_request_under_way_goes_before_a_new_one_and_other_
         return False
 
     new_requests = [parallel_lane(f"new-{index}") for index in range(MAX_PARALLEL_LANES)]
-    host = _lane_host(monkeypatch, queued=new_requests, next_task=next_task)
-    # A worker's result waits for the request under way.
-    host._pending_interrupt_responses = {"under-way": object()}
+    # A deferred event waits for the request under way.
+    under_way_roots = ["under-way"]
+    mailbox = _Mailbox(under_way_roots)
 
-    async def resume(_task_id):
-        host._pending_interrupt_responses.clear()
-        started.append(parallel_lane("under-way"))
+    async def drain_under_way(root: str) -> bool:
+        if root in under_way_roots:
+            under_way_roots.remove(root)
+            mailbox.runtime.list_deferred_runtime_event_root_ids = lambda: list(under_way_roots)
+            started.append(parallel_lane(root))
+            await finish.wait()
+            return True
+        return False
 
-    host._resume_interrupted_task_turn = resume
+    mailbox.drain_deferred_events = drain_under_way
+    host = _lane_host(monkeypatch, queued=new_requests, next_task=next_task, mailbox=mailbox)
     # The scheduler's resume of another request holds its lane outside any worker.
     held, release_held = asyncio.Event(), asyncio.Event()
 
@@ -541,14 +546,13 @@ def test_a_lanes_rebuilt_strands_agent_keeps_the_requests_loaded_tool_groups():
 
     def new_parts(loaded=None):
         built.append(loaded)
-        return SimpleNamespace(generation=2, replace_before_next_turn=False, loaded=loaded or LoadedTools())
+        return SimpleNamespace(generation=2, loaded=loaded or LoadedTools())
 
     lane = parallel_lane("request")
-    old = SimpleNamespace(generation=1, replace_before_next_turn=False, loaded=LoadedTools())
+    old = SimpleNamespace(generation=1, loaded=LoadedTools())
     host = SimpleNamespace(
         _strands_parts=object(),
         _parallel_lanes=ParallelLanes(parts={lane: old}),
-        _interrupted_turn_sessions={},
         _strands_generation=2,
         _new_strands_parts=new_parts,
         _logger=logging.getLogger("test_execution_lanes"),
@@ -556,11 +560,7 @@ def test_a_lanes_rebuilt_strands_agent_keeps_the_requests_loaded_tool_groups():
     )
     rebuilt = execution_lanes_runtime.strands_parts_for_lane(host, lane)
     assert rebuilt.loaded is old.loaded
-
-    # A paused turn keeps its parts and loaded groups; the next turn starts with its own.
-    host._interrupted_turn_sessions = {"paused": SimpleNamespace(strands=rebuilt)}
-    fresh = execution_lanes_runtime.strands_parts_for_lane(host, lane)
-    assert built[-1] is None and fresh.loaded is not rebuilt.loaded
+    assert built[-1] is old.loaded
 
 
 @pytest.mark.asyncio
