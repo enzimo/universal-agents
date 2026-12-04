@@ -588,6 +588,8 @@ class PullRunner:
     ) -> Optional[asyncio.CancelledError]:
         if task.done():
             return None
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
         task.cancel()
         try:
             if wait_timeout is None:
@@ -595,8 +597,7 @@ class PullRunner:
             else:
                 await asyncio.wait_for(asyncio.shield(task), timeout=wait_timeout)
         except asyncio.CancelledError as exc:
-            current = asyncio.current_task()
-            if current is not None and current.cancelling() > 0:
+            if current is not None and current.cancelling() > cancelling_before:
                 return exc
         except (asyncio.TimeoutError, Exception):
             pass

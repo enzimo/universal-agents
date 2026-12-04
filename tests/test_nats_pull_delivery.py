@@ -510,3 +510,45 @@ async def test_pull_runner_unsubscribe_cancels_and_unsubscribes_after_join_timeo
     assert pull_task.done()
     assert handler_cancelled.is_set()
     assert sub.unsubscribed is True
+
+
+@pytest.mark.asyncio
+async def test_pull_runner_unsubscribe_completes_cleanly_inside_cancelled_task_finally():
+    """C16: Calling unsubscribe() from a cancelled task's finally block does not raise spurious CancelledError."""
+
+    sub = _Subscription([])
+    js = _BindJetStream(sub)
+    runner = PullRunner(
+        name="p1:finally-cleanup",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~worker"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=lambda _msg: asyncio.sleep(0),
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.finally_cleanup"),
+    )
+
+    started = asyncio.Event()
+    after_unsubscribe = False
+
+    async def session() -> None:
+        nonlocal after_unsubscribe
+        await runner.start()
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await runner.unsubscribe()
+            after_unsubscribe = True
+
+    session_task = asyncio.create_task(session())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    session_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await session_task
+
+    assert after_unsubscribe is True
+    assert runner.task is not None and runner.task.done()
+    assert sub.unsubscribed is True
