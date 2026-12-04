@@ -599,6 +599,12 @@ class NatsTransportAdapter:
             self._rotation_lock_loop = loop
         return self._rotation_lock
 
+    @property
+    def planned_rotation_armed(self) -> bool:
+        """Whether a planned key-rotating credential swap is currently in flight (C31)."""
+
+        return self._lifecycle.rotation_pending
+
     @contextlib.asynccontextmanager
     async def planned_credential_rotation(self) -> AsyncIterator[None]:
         """Arm the connection for an in-flight key-rotating renewal/join whose old key may be revoked (F1).

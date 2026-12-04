@@ -5948,12 +5948,14 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
         raise SystemExit(f"Could not read instance config {config_path}: {exc}") from None
     if not isinstance(raw, dict):
         raise SystemExit(f"Instance config {config_path} must contain a YAML mapping.")
-    instance_root_raw = str(raw.get("instance_root_path") or "").strip()
-    instance_root = (
-        Path(instance_root_raw).expanduser().resolve()
-        if instance_root_raw
-        else config_path.parent.resolve()
-    )
+    instance_root_raw = str(raw.get("instance_root") or "").strip()
+    if instance_root_raw:
+        root_candidate = Path(instance_root_raw).expanduser()
+        if not root_candidate.is_absolute():
+            root_candidate = config_path.parent / root_candidate
+        instance_root = root_candidate.resolve()
+    else:
+        instance_root = config_path.parent.resolve()
     transport = raw.get("transport") if isinstance(raw.get("transport"), dict) else {}
     queues = transport.get("queues") if isinstance(transport.get("queues"), dict) else {}
     raw_partitions = queues.get("partitions")

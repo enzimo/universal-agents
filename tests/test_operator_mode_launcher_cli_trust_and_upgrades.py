@@ -987,6 +987,91 @@ def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
     assert not (instance_root / "protocol1-ids.json").exists()
 
 
+def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_secrets_source_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C30: without --env, launch_headless.main() reads YAML `instance_root` and `launch.env_file_path`
+    (or `<instance_root>/team.env`), refuses removed NATS env vars before any disk mutation, and
+    skips reading a stale team.env when `launch.secrets_source: environment`."""
+
+    import sys
+    from docker import launch_headless
+
+    for var in ("NATS_USER", "NATS_PASSWORD", "NATS_USER_FILE", "NATS_PASSWORD_FILE", "NATS_CREDENTIALS_FILE"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Case 1: split config + launch.env_file_path pointing to custom env file with NATS_USER.
+    cfg_dir = tmp_path / "cfg_case1"
+    cfg_dir.mkdir()
+    root1 = tmp_path / "inst_case1"
+    root1.mkdir()
+    custom_env = tmp_path / "custom_team.env"
+    custom_env.write_text("NATS_USER=legacy-from-env-file-path\n", encoding="utf-8")
+    cfg1 = cfg_dir / "instance_config.yaml"
+    yaml1 = (
+        "schema_version: 12\n"
+        "instance_name: split-case1\n"
+        f"instance_root: {root1}\n"
+        "team_id: team_c30_1\n"
+        "timezone: UTC\n"
+        "launch:\n"
+        "  secrets_source: env_file\n"
+        f"  env_file_path: {custom_env}\n"
+    )
+    cfg1.write_text(yaml1, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg1)])
+    assert launch_headless.main() == 2
+    assert cfg1.read_text(encoding="utf-8") == yaml1
+    assert not (root1 / "trust").exists()
+    assert not (root1 / "protocol1-ids.json").exists()
+
+    # Case 2: split config + env_file_path omitted -> falls back to <instance_root>/team.env.
+    cfg_dir2 = tmp_path / "cfg_case2"
+    cfg_dir2.mkdir()
+    root2 = tmp_path / "inst_case2"
+    root2.mkdir()
+    (root2 / "team.env").write_text("NATS_PASSWORD=legacy-default-team-env\n", encoding="utf-8")
+    cfg2 = cfg_dir2 / "instance_config.yaml"
+    yaml2 = (
+        "schema_version: 12\n"
+        "instance_name: split-case2\n"
+        f"instance_root: {root2}\n"
+        "team_id: team_c30_2\n"
+        "timezone: UTC\n"
+    )
+    cfg2.write_text(yaml2, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg2)])
+    assert launch_headless.main() == 2
+    assert cfg2.read_text(encoding="utf-8") == yaml2
+    assert not (root2 / "trust").exists()
+
+    # Case 3: launch.secrets_source: environment ignores a stale team.env in instance_root!
+    root3 = tmp_path / "inst_case3"
+    root3.mkdir()
+    (root3 / "team.env").write_text("NATS_USER=ignored-stale-file\n", encoding="utf-8")
+    cfg3 = root3 / "instance_config.yaml"
+    yaml3 = (
+        "schema_version: 12\n"
+        "instance_name: env-source-case3\n"
+        f"instance_root: {root3}\n"
+        "team_id: team_c30_3\n"
+        "timezone: UTC\n"
+        "launch:\n"
+        "  secrets_source: environment\n"
+    )
+    cfg3.write_text(yaml3, encoding="utf-8")
+    reached_protocol1_check: list[bool] = []
+
+    def _sentinel_id_check(*_a: object, **_kw: object) -> str:
+        reached_protocol1_check.append(True)
+        return "sentinel stop after passing early env check"
+
+    monkeypatch.setattr(launch_headless, "check_protocol1_ids", _sentinel_id_check)
+    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg3)])
+    assert launch_headless.main() == 2
+    assert reached_protocol1_check == [True]
+
+
 # -- F6 (F-06, SEC-07): refresh_due_trust_reader_credentials error isolation & symlink safety -----
 
 

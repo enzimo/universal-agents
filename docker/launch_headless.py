@@ -3077,17 +3077,27 @@ def main() -> int:
 
             raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
             if isinstance(raw_saved, dict):
-                saved_root = str(raw_saved.get("instance_root_path") or "").strip()
-                saved_env_ref = str((raw_saved.get("launch") or {}).get("env_file") or "").strip() if isinstance(raw_saved.get("launch"), dict) else ""
-                if saved_env_ref:
-                    candidate = Path(saved_env_ref).expanduser()
-                    if not candidate.is_absolute() and saved_root:
-                        candidate = Path(saved_root).expanduser() / candidate
-                    early_env_path = candidate.resolve()
-                elif saved_root:
-                    default_env = (Path(saved_root).expanduser() / "team.env").resolve()
-                    if default_env.is_file():
-                        early_env_path = default_env
+                saved_root_raw = str(raw_saved.get("instance_root") or "").strip()
+                if saved_root_raw:
+                    root_candidate = Path(saved_root_raw).expanduser()
+                    if not root_candidate.is_absolute():
+                        root_candidate = config_path.parent / root_candidate
+                    saved_root = root_candidate.resolve()
+                else:
+                    saved_root = config_path.parent.resolve()
+                launch_raw = raw_saved.get("launch") if isinstance(raw_saved.get("launch"), dict) else {}
+                secrets_source = str(launch_raw.get("secrets_source") or "").strip().lower()
+                if secrets_source != "environment":
+                    saved_env_ref = str(launch_raw.get("env_file_path") or "").strip()
+                    if saved_env_ref:
+                        candidate = Path(saved_env_ref).expanduser()
+                        if not candidate.is_absolute():
+                            candidate = saved_root / candidate
+                        early_env_path = candidate.resolve()
+                    else:
+                        default_env = (saved_root / "team.env").resolve()
+                        if default_env.is_file():
+                            early_env_path = default_env
         if early_env_path is not None and early_env_path.is_file():
             early_env.update(load_env_file_values(early_env_path))
         early_env.update(os.environ)

@@ -633,3 +633,47 @@ def test_f9_external_account_setup_reads_unmigrated_09_config_without_mutating_a
     with pytest.raises(SystemExit):
         _nats_external_account_setup(bad_args)
     assert load_nats_account_signing_keys(layout).signing_key.public_key != bad_seed.public_key
+
+
+def test_c30_external_account_setup_uses_instance_root_when_config_is_split(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C30: `nats external-account-setup` reads YAML key `instance_root` (not `instance_root_path`),
+    so when --config lives outside instance_root, keys are written under instance_root/trust/authority/."""
+
+    config_dir = tmp_path / "external_configs"
+    config_dir.mkdir(parents=True)
+    actual_root = tmp_path / "actual_instance_data"
+    actual_root.mkdir(parents=True)
+    config_path = config_dir / "instance_config.yaml"
+    original_yaml = (
+        "schema_version: 12\n"
+        "instance_name: split-config-09\n"
+        f"instance_root: {actual_root}\n"
+        "team_id: team_split\n"
+        "timezone: UTC\n"
+        "transport:\n"
+        "  queues:\n"
+        "    partitions: 12\n"
+    )
+    config_path.write_text(original_yaml, encoding="utf-8")
+    external_account = NatsSigningKey.generate("account")
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "nats",
+            "external-account-setup",
+            "--config",
+            str(config_path),
+            "--account-public-key",
+            external_account.public_key,
+        ]
+    )
+    _nats_external_account_setup(args)
+    out = capsys.readouterr().out
+    assert "partition(12,1,3)" in out
+    assert config_path.read_text(encoding="utf-8") == original_yaml
+    assert account_signing_keys_path(InstanceLayout.at(actual_root)).exists()
+    assert not account_signing_keys_path(InstanceLayout.at(config_dir)).exists()
+    assert load_nats_account_signing_keys(InstanceLayout.at(actual_root)).account_public_key == external_account.public_key

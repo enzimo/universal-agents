@@ -93,6 +93,7 @@ from custom_transport.protocol1.nats_operator import (
     write_host_nats_credential,
 )
 from custom_transport.protocol1.joining import (
+    AUTHORITY_RUNTIME,
     AUTHORITY_SERVICE_ID,
     HostProfile,
     JoinRefused,
@@ -338,6 +339,8 @@ class MessageHost:
         self.records = StateRecords.on_connection(
             self.nc, lambda: self.identity, trust, fetch_trust=self.fetch_trust
         )
+        # Pre-load any refreshed authority cert from trust/bootstrap.json before persisted-cred join (C31).
+        self._load_local_bootstrap_trust(trust, now)
         # Arm planned rotation so if persisted-cred join recovers a revoked NATS key (K1 -> K2),
         # immediate revocation of K1 reconnects cleanly instead of closing the client (F1).
         planned = (
@@ -561,6 +564,24 @@ class MessageHost:
             )
             return certificate, promoted, True
 
+    def _load_local_bootstrap_trust(self, trust: PersistentTrustStore, now: datetime) -> bool:
+        """Load any newer verified trust records from local ``trust/bootstrap.json`` without network I/O (F1/C31)."""
+
+        if self.layout is None:
+            return False
+        taken = False
+        try:
+            bundle = read_bundle(self.layout.trust_bootstrap_path)
+            for record_doc in bundle.records:
+                try:
+                    if trust.add(json.dumps(record_doc).encode(), now=now):
+                        taken = True
+                except FrameRefused:
+                    pass
+        except Exception:  # noqa: BLE001 - best-effort local fallback only
+            pass
+        return taken
+
     async def fetch_trust(self, data: bytes) -> bool:
         """Read the certificate and session a frame or a host's record of this installation names.
 
@@ -601,6 +622,14 @@ class MessageHost:
                 revocations_current = bool(check_revocations(installation, now))
             if not revocations_current:
                 wanted.append(("revocations", f"revocations.{installation}"))
+        # During a planned credential rotation (when _OperatorNatsClient._process_err may be parked
+        # on a 5s timer) or when verifying an authority-issued reply, check local trust/bootstrap.json
+        # FIRST so we do not stall for 5s on a JetStream KV get over a revoked/blocked socket (C31).
+        rotation_armed = bool(
+            self.adapter is not None and getattr(self.adapter, "planned_rotation_armed", False)
+        )
+        if (rotation_armed or runtime == AUTHORITY_RUNTIME) and self._load_local_bootstrap_trust(self._trust, now):
+            return True
         taken = False
         for record, key in wanted:
             try:
@@ -613,19 +642,9 @@ class MessageHost:
                 self.logger.warning("A record named by a frame or record could not be read. "
                                     "event=protocol1_trust_lookup_failed runtime=%s key=%s error=%s: %s",
                                     self.profile.runtime, key, type(error).__name__, error)
-        if not taken and self.layout is not None:
-            # Zero-network fallback: if the authority rotated its self-certificate right as our
-            # old NATS key was revoked during a planned rotation, read its refreshed bundle on disk (F1).
-            try:
-                bundle = read_bundle(self.layout.trust_bootstrap_path)
-                for record_doc in bundle.records:
-                    try:
-                        if self._trust.add(json.dumps(record_doc).encode(), now=now):
-                            taken = True
-                    except FrameRefused:
-                        pass
-            except Exception:  # noqa: BLE001 - best-effort local fallback only
-                pass
+        if not taken:
+            # Zero-network fallback if KV lookup failed or lacked a freshly published bundle record (F1).
+            taken = self._load_local_bootstrap_trust(self._trust, now)
         return taken
 
     def trust_state(self) -> Optional[tuple[Any, Any]]:
@@ -913,13 +932,7 @@ class MessageHost:
             # renewed authority certificate does not need a post-reply fetch_trust() on the outgoing key (F1).
             with contextlib.suppress(Exception):
                 await self.refresh_trust()
-            if self.layout is not None:
-                with contextlib.suppress(Exception):
-                    bundle = read_bundle(self.layout.trust_bootstrap_path)
-                    now_ts = self.clock()
-                    for record_doc in bundle.records:
-                        with contextlib.suppress(FrameRefused):
-                            self.live.trust.add(json.dumps(record_doc).encode(), now=now_ts)
+            self._load_local_bootstrap_trust(self.live.trust, self.clock())
 
         planned_ctx = (
             self.adapter.planned_credential_rotation()
@@ -1031,6 +1044,7 @@ class MessageHost:
             profile = replace(self.profile, agent_types=tuple(sorted(asked)))
             self._join_connection_recorded = None
             old_keys = self.identity.keys
+            self._load_local_bootstrap_trust(self.live.trust, self.clock())
             planned_ctx = (
                 self.adapter.planned_credential_rotation()
                 if self.adapter is not None and hasattr(self.adapter, "planned_credential_rotation")

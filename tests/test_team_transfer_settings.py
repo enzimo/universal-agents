@@ -1043,4 +1043,3 @@ def test_version_24_export_drops_retired_nats_auth_settings_in_v25(
     assert "nats_user" not in saved_transport
     assert "nats_password" not in saved_transport
     assert "credentials_file" not in saved_transport
-

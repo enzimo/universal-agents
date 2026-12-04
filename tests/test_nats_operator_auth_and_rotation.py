@@ -1342,3 +1342,108 @@ async def test_f6_credential_source_guards_host_start_rollback_and_manager_conne
     with pytest.raises(RuntimeError, match="could not authenticate and connect"):
         await runtime.connect()
     assert mh_closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_c31_fetch_trust_checks_local_bootstrap_before_network_kv_when_rotation_armed(
+    tmp_path: Path,
+) -> None:
+    """C31: During a planned credential rotation (or for AUTHORITY_RUNTIME issuers),
+    MessageHost.fetch_trust() loads newer records from local trust/bootstrap.json BEFORE
+    attempting a 5-second network KV get over a potentially revoked/blocked socket."""
+
+    import json
+    from types import SimpleNamespace
+    from custom_messages.wire.queues import QueueLimits
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
+    from installation_authority.service import CertificateRequest, InstallationAuthority
+    from runtime_settings.transport import QueueSettings
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    authority_keys, _ = ensure_authority_keys(layout, "inst_c31")
+    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+    # Initial bootstrap bundle has NO authority certificate yet.
+    initial_bundle = BootstrapBundle(
+        authority_keys.installation,
+        ((authority_keys.key_id, authority_keys.public_key_text),),
+        partitions=4,
+    )
+    write_bundle(layout.trust_bootstrap_path, initial_bundle)
+    trust = PersistentTrustStore.open(initial_bundle, layout.host_trust_dir("gateway"), now)
+
+    # Authority later writes a freshly signed self-certificate (epoch 2) to trust/bootstrap.json.
+    q_cfg = QueueSettings(partitions=4)
+    q_limits = QueueLimits(
+        max_bytes=q_cfg.max_bytes.model_dump(),
+        max_messages_per_subject=q_cfg.max_messages_per_subject,
+        replicas=1,
+    )
+    authority = InstallationAuthority(
+        layout,
+        authority_keys,
+        auth_host_keys,
+        partitions=4,
+        queues=q_limits,
+        clock=lambda: now,
+    )
+    cert_doc = authority.certificate_record(
+        CertificateRequest(
+            runtime=AUTHORITY_RUNTIME,
+            teams=("team_c31",),
+            roles=("installation_authority",),
+            agent_types=(),
+            session_limit=0,
+            connection_class="connected",
+            key_id=auth_host_keys.key_id,
+            public_key=auth_host_keys.public_key_text,
+            nats_public_key=auth_host_keys.nats_public_key,
+            deployment="local",
+        ),
+        epoch=2,
+        revocation_epoch=0,
+        issued=now,
+    )
+    write_bundle(
+        layout.trust_bootstrap_path,
+        BootstrapBundle(
+            authority_keys.installation,
+            ((authority_keys.key_id, authority_keys.public_key_text),),
+            records=(cert_doc,),
+            partitions=4,
+        ),
+    )
+
+    kv_calls: list[tuple[str, str]] = []
+
+    class _ForbidKvRecords:
+        async def take_trust_record(self, record: str, key: str, *, now: datetime) -> bool:
+            kv_calls.append((record, key))
+            raise AssertionError("fetch_trust must check local trust/bootstrap.json before network KV")
+
+    adapter_stub = SimpleNamespace(planned_rotation_armed=True)
+    host = MessageHost(
+        layout,
+        HostProfile("gateway", ("team_c31",), ("gateway",)),
+        nc=None,
+        adapter=adapter_stub,
+        clock=lambda: now,
+    )
+    host._trust = trust
+    host.records = _ForbidKvRecords()  # type: ignore[assignment]
+
+    frame = json.dumps(
+        {
+            "issuer": {
+                "type": "host",
+                "installation": authority_keys.installation,
+                "runtime": AUTHORITY_RUNTIME,
+                "team": "_installation",
+                "membership_epoch": 2,
+            }
+        }
+    ).encode("utf-8")
+    assert await host.fetch_trust(frame) is True
+    assert kv_calls == []
+    assert trust.store.certificates_of_runtime(authority_keys.installation, AUTHORITY_RUNTIME)
