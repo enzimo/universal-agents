@@ -263,7 +263,16 @@ _HIDDEN_CONTRACT_SCHEMA_FIELDS: Mapping[type[BaseModel], frozenset[str]] = {
             "source_named_agent_type",
         }
     ),
-    ManagerEscalationContext: frozenset({"escalation_id"}),
+    # The reply_* fields are set by trusted code when a worker's protocol 1
+    # task.question opens a lead escalation turn; the model never supplies them.
+    ManagerEscalationContext: frozenset(
+        {
+            "escalation_id",
+            "reply_question_id",
+            "reply_worker_agent_id",
+            "reply_worker_task_id",
+        }
+    ),
     SecureCredentialCollectionRequest: frozenset(
         {
             "message_class",
