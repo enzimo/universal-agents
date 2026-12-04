@@ -6,10 +6,10 @@ contract (``custom_messages.wire.queues``: a stream per partition, the pool, edg
 team-services and dead-letter streams) with the byte limits, per-subject cap and replica
 count of the instance's settings, the key-value buckets' streams (``custom_messages.wire.
 buckets``: the installation's and each team's), and the consumers that exist once per team
-(the team services' inbox and dead-letter notices). Agents' consumers follow placements
+(the team services' inbox and dead-letter notices), plus each team's declared edge and
+worker-pool consumers. Agents' consumers follow placements
 (``installation_authority.placements`` decides when; this module makes, inspects and
-removes them), pools' and edges' come with the steps that name them. Nothing publishes to
-the work streams or reads them yet.
+removes them).
 
 ``QueueTopology.ensure`` first reads every stream it wants and refuses the start, changing
 nothing, when
@@ -52,7 +52,6 @@ server sent it, naming no setting.
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional
 
@@ -86,7 +85,11 @@ from custom_messages.wire.queues import (
     team_consumers,
     team_queue_streams,
 )
-from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, reported_bytes, request_account_info
+from custom_transport.jetstream_account import (
+    bundled_free_and_stored_needed,
+    reported_bytes,
+    request_account_info,
+)
 from installation_authority.refusals import AuthorityStartRefused
 
 _LOGGER = logging.getLogger(__name__)
@@ -212,6 +215,8 @@ class AccountRoom:
     stream_limit: int  # 0 or below: none
     # Consumers per stream (measured on 2.15.1: a cap on each stream, not a total); 0 or below: none.
     consumer_limit: int = -1
+    # Stored bytes in the account's (or tier's) file streams (``storage`` in ``$JS.API.INFO``).
+    stored: int = 0
 
     @property
     def copies(self) -> int:
@@ -246,10 +251,12 @@ class AccountRoom:
         # FA-1), and NATS's own refusal (10047) still names storage if the room was needed. The
         # Status page reads the same missing figure as unknown and raises no room warning.
         reserved = reported_bytes(part, "reserved_storage")
+        stored = reported_bytes(part, "storage")
         return cls(replicas=replicas, tier=tier, storage_limit=int(limits.get("max_storage", -1)),
                    reported=0 if reserved is None else reserved, streams=int(part.get("streams", 0)),
                    stream_limit=int(limits.get("max_streams", -1)),
-                   consumer_limit=int(limits.get("max_consumers", -1)))
+                   consumer_limit=int(limits.get("max_consumers", -1)),
+                   stored=0 if stored is None else stored)
 
     def reserve_of(self, change: StreamChange) -> int:
         """What ``change`` adds to ``used``: each copy on a flat account; a stream entering the tier adds its limit."""
@@ -452,10 +459,8 @@ class QueueTopology:
     async def _check_cap(self, stream: QueueStream, current: StreamConfig, cap: int) -> None:
         """Refuse to lower the per-subject cap below what one of the stream's subjects holds: NATS would drop the oldest.
 
-        The stream is read just before it is changed. Until senders publish to these streams
-        (step 6) nothing can arrive in between; from then on a sender at the old cap between
-        the read and the update could lose its oldest message, which the step that adds the
-        senders weighs.
+        The stream is read just before it is changed, while the authority starts before other
+        team processes connect.
         """
 
         before = int(current.max_msgs_per_subject if current.max_msgs_per_subject is not None else -1)
@@ -939,14 +944,42 @@ class QueueTopology:
         """What the bundled server needs on its disk for ``set_aside`` bytes; nothing for an account with a limit.
 
         The bundled server's account has no storage limit of its own, so the server's storage,
-        measured from the disk when it starts, is what refuses.
+        measured from three quarters of the disk's free space plus three quarters of what its
+        streams already store when it starts (``finalizeDynamicMaxStore``,
+        ``bundled_free_and_stored_needed``), is what refuses. Matches
+        ``assistant_gateway.storage_capacity.MessageRoom``: when streams store more than
+        ``set_aside``, a start accepts new messages only once free space exceeds a third of what
+        is stored, which also provides room for ``set_aside``.
         """
 
         if room.storage_limit >= 0:
             return ""
-        return (f" On the bundled NATS server JetStream gets three quarters of the disk's free space, measured each "
-                f"time NATS starts, so for {set_aside:,} bytes set aside the disk needs about "
-                f"{math.ceil(set_aside / BUNDLED_STORAGE_SHARE):,} bytes free at every start.")
+        needed = bundled_free_and_stored_needed(set_aside)
+        intro = (
+            " On the bundled NATS server JetStream gets three quarters of the disk's free space plus "
+            "three quarters of what its streams already store, measured each time NATS starts, so for "
+            f"{set_aside:,} bytes set aside it needs about {needed:,} bytes of free space plus stored "
+            "messages at every start"
+        )
+        if room.stored > set_aside:
+            min_free = (room.stored // 3) + 1
+            return (
+                f"{intro} (its streams already store {room.stored:,} bytes, more than what is set "
+                f"aside, so the next start needs more than a third of that — about {min_free:,} bytes "
+                "free on disk from files other than the message store — to accept new streams and "
+                "messages)."
+            )
+        if room.stored > 0:
+            free_needed = max(0, needed - room.stored)
+            return (
+                f"{intro} (with {room.stored:,} bytes already stored, about {free_needed:,} bytes "
+                "free on disk from files other than the message store; removing messages does not "
+                "add room because NATS counts stored messages back into its room at start)."
+            )
+        return (
+            f"{intro} (about {needed:,} bytes free when nothing is stored; removing messages does "
+            "not add room because NATS counts stored messages back into its room at start)."
+        )
 
     def _team_count(self) -> str:
         """How many streams a team needs at this partition count, buckets and object stores included."""

@@ -11,8 +11,9 @@ nats-server of its own, so a test chooses the server's storage and its partition
   with lower limits finishes the team; no host can join meanwhile; a start lowers limits
   before it raises others, so room moved between them fits a nearly full store;
 - after NATS restarts with less storage than its streams set aside (the bundled server
-  measures its storage from the disk's free space at every start), the same settings still
-  serve and a changed limit is refused saying that lowering cannot help;
+  measures its storage from three quarters of the disk's free space plus what its streams
+  already store at every start), the same settings still serve and a changed limit is
+  refused saying that lowering cannot help;
 - an account whose limits are kept per replica tier is checked against its tier, and one
   that allows too few streams, or fewer consumers per stream than the contract's streams
   take, refuses the start before any change;
@@ -232,7 +233,7 @@ def test_no_host_can_join_while_the_streams_do_not_fit(tmp_path):
 
 
 def test_after_nats_restarts_with_less_storage_than_is_set_aside_the_same_settings_still_serve(tmp_path):
-    """C21 of the step 2a run: the bundled server's storage is three quarters of the disk's free space at each start.
+    """C21 of the step 2a run + #167 F13: the bundled server's storage is three quarters of free space plus stored bytes at each start.
 
     A server whose storage is now below what its streams set aside keeps serving them and
     takes new messages, but refuses every new or changed stream, a lowered limit too. So a
@@ -261,7 +262,13 @@ def test_after_nats_restarts_with_less_storage_than_is_set_aside_the_same_settin
     assert message.startswith(f"NATS refused to lower the limit of stream UA1_PART_{AUTHORITY_TEAM}~0: JetStream error "
                               "10047, insufficient storage resources available.")
     assert "Lowering a limit cannot help then." in message
-    assert "for 106,954,752 bytes set aside the disk needs about 142,606,336 bytes free at every start." in message
+    assert (
+        "for 106,954,752 bytes set aside it needs about 142,606,336 bytes of free space plus stored "
+        "messages at every start" in message
+    )
+    # start_authority already wrote KV_UA1_CERTS and KV_UA1_HOSTS records, so real NATS reports stored > 0.
+    assert "bytes already stored, about " in message
+    assert "bytes free on disk from files other than the message store" in message
     assert "Free disk space and restart the instance" in message
     authority_starts(300 * MIB, queues=queue_limits(partition=MIB // 4))  # disk space freed, NATS restarted
 

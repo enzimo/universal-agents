@@ -147,7 +147,7 @@ from assistant_gateway.storage_growth import (
 )
 from assistant_gateway.storage_usage import readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
-from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE
+from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, bundled_free_and_stored_needed
 from custom_transport.nats_adapter import JetStreamAccountUsage
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
@@ -413,7 +413,7 @@ class MessageRoom:
 def _free_and_stored_needed(set_aside: int) -> int:
     """The free space and stored bytes whose share (``BUNDLED_STORAGE_SHARE``) equals ``set_aside``."""
 
-    return math.ceil(set_aside / BUNDLED_STORAGE_SHARE)
+    return bundled_free_and_stored_needed(set_aside)
 
 
 def refuses_now(*, running: int, reserved: int) -> bool:

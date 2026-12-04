@@ -72,9 +72,11 @@ class StandInJetStream:
     """
 
     def __init__(self, *, room: Optional[int] = None, account_limit: int = -1, account_streams: int = -1,
-                 account_consumers: int = -1, tiers: Optional[dict[str, tuple[int, int]]] = None) -> None:
+                 account_consumers: int = -1, tiers: Optional[dict[str, tuple[int, int]]] = None,
+                 stored: int = 0) -> None:
         self.room, self.account_limit, self.account_streams, self.tiers = room, account_limit, account_streams, tiers
         self.account_consumers = account_consumers
+        self.stored = stored
         self.streams: dict[str, StreamConfig] = {}
         self.consumers: dict[tuple[str, str], ConsumerConfig] = {}
         self.subjects: dict[str, dict[str, int]] = {}
@@ -179,7 +181,7 @@ class StandInConnection:
         assert subject == "$JS.API.INFO"
         self.requests += 1
         js = self.js
-        info: dict[str, Any] = {"reserved_storage": js.reserved, "streams": len(js.streams),
+        info: dict[str, Any] = {"reserved_storage": js.reserved, "storage": js.stored, "streams": len(js.streams),
                                 "limits": {"max_storage": js.account_limit, "max_streams": js.account_streams,
                                            "max_consumers": js.account_consumers}}
         if js.tiers is not None:
@@ -188,6 +190,7 @@ class StandInConnection:
             for tier, (storage, streams) in js.tiers.items():
                 held = [config for config in js.streams.values() if f"R{config.num_replicas or 1}" == tier]
                 info["tiers"][tier] = {"reserved_storage": sum(max(config.max_bytes or 0, 0) for config in held),
+                                       "storage": js.stored,
                                        "streams": len(held), "limits": {"max_storage": storage, "max_streams": streams}}
         return SimpleNamespace(data=json.dumps(info).encode())
 
@@ -341,9 +344,12 @@ def test_the_servers_storage_refusal_names_the_stream_and_setting_and_the_next_s
     assert "JetStream error 10047, insufficient storage resources available" in message
     assert "the NATS account sets aside 4,194,304 bytes now (it has no limit of its own; the server's storage " \
            "applies)" in message
-    # 4 MiB set aside and 4 MiB more to come (2 team streams + advisory + OBJ_UA1_BLOBS): bundled server needs 4/3 free disk.
-    assert ("On the bundled NATS server JetStream gets three quarters of the disk's free space, measured each time "
-            "NATS starts, so for 8,388,608 bytes set aside the disk needs about 11,184,811 bytes free at every start."
+    # 4 MiB set aside and 4 MiB more to come (2 team streams + advisory + OBJ_UA1_BLOBS): bundled server needs 4/3 free + stored.
+    assert ("On the bundled NATS server JetStream gets three quarters of the disk's free space plus "
+            "three quarters of what its streams already store, measured each time NATS starts, so for "
+            "8,388,608 bytes set aside it needs about 11,184,811 bytes of free space plus stored "
+            "messages at every start (about 11,184,811 bytes free when nothing is stored; removing "
+            "messages does not add room because NATS counts stored messages back into its room at start)."
             in message)
     assert "If NATS started with less room than its streams had already set aside, it refuses every change" in message
     assert "The streams made so far stay; once the limits fit, the next start finishes the team." in message
@@ -382,7 +388,8 @@ def test_after_nats_restarts_with_less_room_than_is_set_aside_the_same_settings_
     assert "NATS refuses every new or changed stream while its streams set aside more than the storage it has" \
         in message
     assert "Lowering a limit cannot help then." in message
-    assert "for 8,388,608 bytes set aside the disk needs about 11,184,811 bytes free at every start." in message
+    assert ("for 8,388,608 bytes set aside it needs about 11,184,811 bytes of free space plus stored "
+            "messages at every start (about 11,184,811 bytes free when nothing is stored;" in message)
     assert "Free disk space and restart the instance" in message
 
     with pytest.raises(StreamStorageRefused) as new_team:
@@ -878,3 +885,90 @@ def test_c18_ensure_warns_on_stored_messages_for_deleted_undeclared_edge(caplog)
     assert "messages=3" in caplog.text
     assert "consumer_present=false" in caplog.text
     assert "edge=telegram" not in caplog.text
+
+
+def test_account_room_reads_stored_bytes_and_defaults_missing_or_invalid_to_zero() -> None:
+    """#167 F13: AccountRoom.read extracts file storage bytes from $JS.API.INFO on flat and tiered accounts."""
+
+    from installation_authority.queues import AccountRoom
+
+    flat = AccountRoom.read({"reserved_storage": 4_000, "storage": 1_234, "streams": 2, "limits": {}}, replicas=1)
+    assert flat.stored == 1_234 and flat.reported == 4_000
+
+    tiered = AccountRoom.read(
+        {
+            "tiers": {
+                "R1": {
+                    "reserved_storage": 8_000,
+                    "storage": 2_500,
+                    "streams": 3,
+                    "limits": {"max_storage": -1},
+                }
+            }
+        },
+        replicas=1,
+    )
+    assert tiered.tier == "R1" and tiered.stored == 2_500
+
+    for bad in (None, -5, True, "100"):
+        reply: dict[str, Any] = {"reserved_storage": 1_000, "streams": 1, "limits": {}}
+        if bad is not None:
+            reply["storage"] = bad
+        room = AccountRoom.read(reply, replicas=1)
+        assert room.stored == 0
+
+
+def test_bundled_room_uses_add_back_rule_and_agrees_with_storage_capacity() -> None:
+    """#167 F13: _bundled_room applies NATS's 3/4 * (free + stored) add-back rule across all regimes."""
+
+    from assistant_gateway.storage_capacity import MessageRoom, SpaceUse, StoreDisk, _free_and_stored_needed
+    from custom_transport.jetstream_account import bundled_free_and_stored_needed
+    from installation_authority.queues import AccountRoom
+
+    # Exact agreement with storage_capacity._free_and_stored_needed and MessageRoom.need across sizes.
+    for set_aside in (0, 1, 3, 4, 900_000, 8_388_608, 2_281_701_376):
+        needed = bundled_free_and_stored_needed(set_aside)
+        assert needed == _free_and_stored_needed(set_aside)
+        disk = StoreDisk(space=SpaceUse(key="d", label="d", used=0, capacity=10 << 30), free=10 << 30)
+        assert needed == MessageRoom(disk=disk, reserved=set_aside, stored=0).need
+
+    # Account with its own storage limit gets no bundled-server advice.
+    limited = AccountRoom(replicas=1, tier=None, storage_limit=10 << 20, reported=0, streams=0, stream_limit=-1, stored=500)
+    assert QueueTopology._bundled_room(limited, 8_388_608) == ""
+
+    # stored == 0: needs needed bytes free on disk.
+    empty = AccountRoom(replicas=1, tier=None, storage_limit=-1, reported=0, streams=0, stream_limit=-1, stored=0)
+    text_empty = QueueTopology._bundled_room(empty, 8_388_608)
+    assert "8,388,608 bytes set aside it needs about 11,184,811 bytes of free space plus stored messages" in text_empty
+    assert "about 11,184,811 bytes free when nothing is stored" in text_empty
+
+    # 0 < stored <= set_aside: free needed is reduced by stored bytes, and advice names files other than the store.
+    partial = AccountRoom(replicas=1, tier=None, storage_limit=-1, reported=8_388_608, streams=4, stream_limit=-1, stored=2_000_000)
+    text_partial = QueueTopology._bundled_room(partial, 8_388_608)
+    assert "11,184,811 bytes of free space plus stored messages" in text_partial
+    assert "with 2,000,000 bytes already stored, about 9,184,811 bytes free on disk from files other than the message store" in text_partial
+    assert "removing messages does not add room" in text_partial
+
+    # set_aside < stored < needed (C02): free_needed would be below stored / 3, so free > stored / 3 governs.
+    above_set_aside = AccountRoom(replicas=1, tier=None, storage_limit=-1, reported=900_000, streams=4, stream_limit=-1, stored=1_050_000)
+    text_mid = QueueTopology._bundled_room(above_set_aside, 900_000)
+    assert "already store 1,050,000 bytes, more than what is set aside" in text_mid
+    assert "about 350,001 bytes free on disk from files other than the message store" in text_mid
+
+    # stored >= needed: also triggers the free > stored / 3 rule without negative free space.
+    above_needed = AccountRoom(replicas=1, tier=None, storage_limit=-1, reported=900_000, streams=4, stream_limit=-1, stored=1_500_000)
+    text_high = QueueTopology._bundled_room(above_needed, 900_000)
+    assert "already store 1,500,000 bytes, more than what is set aside" in text_high
+    assert "about 500,001 bytes free on disk from files other than the message store" in text_high
+
+
+def test_server_storage_refusal_with_stored_bytes_reports_add_back_free_space() -> None:
+    """#167 F13: end-to-end 10047 refusal with stored > 0 reports the reduced free-space requirement."""
+
+    js = StandInJetStream(room=4 << 20, stored=1 << 20)
+    with pytest.raises(StreamStorageRefused) as refused:
+        ensured(js)
+    message = str(refused.value)
+    # 8,388,608 set aside -> 11,184,811 free+stored needed; with 1,048,576 already stored -> 10,136,235 free needed.
+    assert "for 8,388,608 bytes set aside it needs about 11,184,811 bytes of free space plus stored messages" in message
+    assert "with 1,048,576 bytes already stored, about 10,136,235 bytes free on disk from files other than the message store" in message

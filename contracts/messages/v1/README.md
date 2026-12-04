@@ -1328,16 +1328,23 @@ room: see "Control messages share their stream's room" below. These settings are
   sender still stored all 8 of its own (11,319,729 bytes in the end).
 - **The room is needed at every start of NATS.** A server that does not set
   `max_file_store`, as the bundled one does not, gives JetStream three quarters of the
-  disk's free space, measured each time it starts (measured: 0.750). So the disk needs a
-  third more free space than the streams set aside, at the first start and at every later
-  one. A server that starts with less storage than its streams already set aside (or an
-  account whose limit was lowered below it) keeps serving those streams and takes new
-  messages, but refuses every new or changed stream with 10047, an unchanged update and a
-  lowered limit included, so lowering a limit cannot help then: only more room can, which
-  on the bundled server means freeing disk space and restarting the instance. A start that
-  asks NATS for no change still serves there, which is why every start changes only what
-  differs (below). The authority's refusals say which case applies and, without an account
-  limit, the free disk space the bundled server needs.
+  disk's free space plus three quarters of what its streams already store, measured each
+  time it starts (nats-server `finalizeDynamicMaxStore`; measured: 0.750). So the disk's
+  free space plus stored messages together need to be a third more than what the streams
+  set aside, at the first start and at every later one (free space alone when nothing is
+  stored; removing stored messages does not add room for the next start because NATS adds
+  stored bytes back, so space must be freed from files other than the message store). When
+  streams without a byte limit store more than the bounded streams set aside, the next
+  start needs free space above a third of what is stored to accept new streams and
+  messages. A server that starts with less storage than its streams already set aside (or
+  an account whose limit was lowered below it) keeps serving those streams and takes new
+  messages (until stored bytes exceed its room), but refuses every new or changed stream
+  with 10047, an unchanged update and a lowered limit included, so lowering a limit cannot
+  help then: only more room can, which on the bundled server means freeing disk space from
+  other files and restarting the instance. A start that asks NATS for no change still
+  serves there, which is why every start changes only what differs (below). The
+  authority's refusals say which case applies and, without an account limit, the combined
+  free space plus stored bytes and remaining free disk space the bundled server needs.
 - **Lowering a limit drops nothing.** A stream that holds more than a lowered byte limit keeps
   every message and refuses new ones until it falls below the limit. The per-subject cap is
   the exception: NATS drops the oldest messages of a subject above a lowered
