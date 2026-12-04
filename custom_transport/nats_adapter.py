@@ -390,7 +390,6 @@ class NatsTransportConfig:
     duplicate_window_seconds: float = 600.0
     work_max_age_seconds: Optional[float] = 604800.0
     process_consumer_inactive_threshold_seconds: float = 300.0
-    credentials_file: Optional[str] = None
     # Dynamic operator-mode JWT + NKey source for user_jwt_cb/signature_cb auth and live rotation.
     credential_source: Optional[NatsJwtCredentialSource] = None
     # This process's protocol 1 runtime id: its NATS reply inbox becomes
@@ -622,8 +621,6 @@ class NatsTransportAdapter:
         if self._credential_source is not None:
             kwargs["user_jwt_cb"] = self._credential_source.user_jwt_cb
             kwargs["signature_cb"] = self._credential_source.signature_cb
-        elif self.config.credentials_file:
-            kwargs["user_credentials"] = self.config.credentials_file
         if self.config.reply_inbox_runtime:
             # Imported here: the contract's generated module costs about half a second to
             # load, which only protocol 1 hosts, which use it anyway, should pay.

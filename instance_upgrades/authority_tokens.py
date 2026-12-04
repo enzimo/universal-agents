@@ -1925,7 +1925,6 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
             name=f"{config.instance_name}-authority-upgrade-{runtime_name}",
             subject_prefix=transport.subject_prefix,
             jetstream_enabled=False,
-            credentials_file=transport.credentials_file,
             reply_inbox_runtime=runtime_name,
         )
         adapter = NatsTransportAdapter(config=cfg, team_id=team_id, logger=LOGGER)
@@ -1933,14 +1932,14 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
             host_bootstrap_nats_path(config.layout, runtime_name).exists()
             or host_nats_credential_path(config.layout, runtime_name).exists()
         )
+        if not has_operator_creds:
+            raise RuntimeError(
+                f"Operator-mode NATS credentials for host {runtime_name!r} are missing; "
+                "refusing unauthenticated authority-token upgrade connection."
+            )
         try:
-            if has_operator_creds:
-                host = MessageHost(config.layout, profile, None, adapter=adapter, logger=LOGGER)
-                live = await host.start(report=False)
-            else:
-                await adapter.connect()
-                host = MessageHost(config.layout, profile, adapter.nats_connection, logger=LOGGER)
-                live = await host.start(report=False)
+            host = MessageHost(config.layout, profile, None, adapter=adapter, logger=LOGGER)
+            live = await host.start(report=False)
             return live.identity
         finally:
             with contextlib.suppress(Exception):

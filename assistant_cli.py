@@ -4543,12 +4543,15 @@ async def _run_secure_tool_broker_service(
             async def _connect_trust_nats() -> Any:
                 assert trust_adapter is not None
                 await trust_adapter.close()
-                if not trust_adapter.has_credential_source:
-                    refreshed_source = build_file_trust_reader_credential_source(
-                        config.layout, "secure-tool-broker"
+                refreshed_source = build_file_trust_reader_credential_source(
+                    config.layout, "secure-tool-broker"
+                )
+                if refreshed_source is None:
+                    raise RuntimeError(
+                        "Operator-mode NATS credentials for trust reader 'secure-tool-broker' are missing; "
+                        "refusing unauthenticated NATS connection."
                     )
-                    if refreshed_source is not None:
-                        trust_adapter.set_credential_source(refreshed_source)
+                trust_adapter.set_credential_source(refreshed_source)
                 await trust_adapter.connect()
                 return trust_adapter.nats_connection
 

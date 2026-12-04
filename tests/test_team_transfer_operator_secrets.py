@@ -153,7 +153,6 @@ SHELL_NATS_PASSWORD = "shell-nats-password"
 SHELL_EXTERNAL_NATS = f"nats://{SHELL_NATS_USER}:{SHELL_NATS_PASSWORD}@shell-nats.example.invalid:4222"
 MALFORMED_NATS = "nats://[::1"
 INSTANCE_NATS_LOGIN = "NATS_USER=nats-user-value\nNATS_PASSWORD=nats-password-value\n"
-CREDENTIALS_FILE_ENV = "NATS_CREDENTIALS_FILE=/run/secrets/nats.creds\n"
 DIFFERS, UNREADABLE = "team_transfer_nats_environment_differs", "team_transfer_nats_environment_unreadable"
 SWITCH = "TEAM_LOCAL_NATS_ENABLED=false"
 
@@ -248,12 +247,6 @@ NEEDS_URL = f"{SWITCH}, NATS_URL"
             Says("NATS_SERVERS, NATS_URL", "local", event=DIFFERS),
             id="local-external-shell-servers-and-url",
         ),
-        pytest.param(
-            {},
-            {"NATS_CREDENTIALS_FILE": "/run/secrets/shell-nats.creds"},
-            Says("NATS_CREDENTIALS_FILE", "local", event=DIFFERS),
-            id="local-shell-credentials-file",
-        ),
         pytest.param({}, {"NATS_URL": MALFORMED_NATS}, Says("NATS_URL", "local", event=UNREADABLE), id="unreadable-shell-url"),
         pytest.param(
             {"team_env": EXTERNAL_ENV},
@@ -286,21 +279,9 @@ NEEDS_URL = f"{SWITCH}, NATS_URL"
             Says("NATS_URL", "external", f"{SWITCH}, NATS_SERVERS", DIFFERS),
             id="team-env-servers-outrank-the-shells-url",
         ),
-        pytest.param(
-            {"team_env": CREDENTIALS_FILE_ENV},
-            {"NATS_URL": LOCAL_NATS},
-            Says("NATS_URL", "external", f"{SWITCH}, NATS_CREDENTIALS_FILE", DIFFERS),
-            id="team-env-credentials-file-outranks-the-shells-url",
-        ),
         # No line 1: both sides agree or both local.
         pytest.param({"team_env": EXTERNAL_ENV}, {}, Says(needed=NEEDS_URL), id="clean-shell"),
         pytest.param({}, {"NATS_URL": "nats://localhost:4222"}, Says(), id="both-local"),
-        pytest.param(
-            {"team_env": f"{CREDENTIALS_FILE_ENV}{SWITCH}\n", "nats_login": ""},
-            {},
-            Says(needed=f"{SWITCH}, NATS_CREDENTIALS_FILE"),
-            id="credentials-file",
-        ),
         pytest.param(
             {"saved_nats_url": EXTERNAL_NATS, "nats_login": ""},
             {},
@@ -410,6 +391,7 @@ def test_legacy_carried_nats_user_and_password_records_are_refused_with_operator
         {"kind": "environment", "name": "TELEGRAM_BOT_TOKEN", "value": BOT_TOKEN},
         {"kind": "environment", "name": "NATS_USER", "value": "legacy-user"},
         {"kind": "environment", "name": "NATS_PASSWORD", "value": "legacy-password"},
+        {"kind": "environment", "name": "NATS_CREDENTIALS_FILE", "value": "/run/secrets/nats.creds"},
     ]
     planned = {record.key: record for record in OperatorSecretsSection().plan(records, context)}
 

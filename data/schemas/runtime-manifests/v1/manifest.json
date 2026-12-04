@@ -6,7 +6,7 @@
     {
       "filename": "GatewayRuntimeManifestV1.schema.json",
       "model": "GatewayRuntimeManifestV1",
-      "sha256": "4e1a5422ef941abc9da49843469862c15cb5655bcb54dd17ed756d18fa8dbe14"
+      "sha256": "71d64d9c42736cfe2f8acac292cc3da0d39ce49db1a1a71c044499af6490725c"
     },
     {
       "filename": "ActivityCollectorRuntimeManifestV1.schema.json",
@@ -21,7 +21,7 @@
     {
       "filename": "ExecutionControllerRuntimeManifestV1.schema.json",
       "model": "ExecutionControllerRuntimeManifestV1",
-      "sha256": "1f495cb1eec88616d6a335aba5842ba6a1061c87a4b7176fb12afc5485c36d2b"
+      "sha256": "9deb4789826bc8d858e713eee3f0f1d785759f71ad555fb862b886528e64c190"
     },
     {
       "filename": "AdapterHostRuntimeManifestV1.schema.json",

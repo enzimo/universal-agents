@@ -9,6 +9,7 @@ from custom_agents.conversation_delivery_states import MODEL_VISIBLE_TIMER_DELIV
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.prompt_context_sanitization import extract_display_request_text
 from custom_agents.token_estimation import estimate_tokens
+from storage.conversation_repository import is_memory_review_turn
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -211,6 +212,8 @@ class BudgetedThreadContextRenderer:
         return list(reversed(kept_reversed)), sorted(set(duplicate_task_ids))
 
     def _is_model_visible_turn(self, turn: dict[str, Any]) -> bool:
+        if is_memory_review_turn(turn):
+            return False
         if (
             turn.get("requester_type") == "timer_req"
             and turn.get("delivery_state") not in MODEL_VISIBLE_TIMER_DELIVERY_STATES

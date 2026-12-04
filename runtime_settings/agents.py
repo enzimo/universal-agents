@@ -6,7 +6,14 @@ from functools import lru_cache
 from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 from runtime_settings.knowledge import KnowledgeSettings
-from runtime_settings.memory import MemoryConfig
+from runtime_settings.memory import (
+    DEFAULT_FACT_SUMMARY_MAX_CHARS,
+    DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    MAX_FACT_SUMMARY_MAX_CHARS,
+    MIN_FACT_SUMMARY_MAX_CHARS,
+    MIN_FACT_SUMMARY_MIN_CHARS,
+    MemoryConfig,
+)
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from runtime_settings.review_cleanup import ReviewCleanupSettings
@@ -81,7 +88,13 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     default_request_timezone: str = AGENT_DEFAULTS.default_request_timezone.value
     memory_graph_enabled: bool = AGENT_DEFAULTS.memory_graph_enabled.value
     memory: MemoryConfig = Field(
-        default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value)
+        default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value),
+        description=(
+            "Memory plugin, pinned-memory, domain-topic, and review settings, including "
+            f"review.fact_summary_min_chars (default {DEFAULT_FACT_SUMMARY_MIN_CHARS}, min {MIN_FACT_SUMMARY_MIN_CHARS}) and "
+            f"review.fact_summary_max_chars (default {DEFAULT_FACT_SUMMARY_MAX_CHARS}, min {MIN_FACT_SUMMARY_MAX_CHARS}, "
+            f"max {MAX_FACT_SUMMARY_MAX_CHARS}, strictly less than min_chars)."
+        ),
     )
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     schedule_maintenance: Dict[str, Any] = Field(

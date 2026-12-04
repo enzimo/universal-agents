@@ -125,7 +125,7 @@ def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:
     servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
     return NatsTransportConfig(servers=servers, name=f"{config.instance_name}-team-services",
                                subject_prefix=transport.subject_prefix, jetstream_enabled=False,
-                               credentials_file=transport.credentials_file, reply_inbox_runtime=TEAM_SERVICES_RUNTIME)
+                               reply_inbox_runtime=TEAM_SERVICES_RUNTIME)
 
 
 async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
@@ -764,17 +764,22 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
         or host_nats_credential_path(config.layout, TEAM_SERVICES_RUNTIME).exists()
     )
     if not has_operator_creds:
-        await adapter.connect()
+        _LOGGER.error(
+            "Team services cannot start without operator-mode NATS credentials (bootstrap-nats.json "
+            "or nats-credential.json); refusing unauthenticated NATS connection. "
+            "event=team_services_start_refused reason=missing_nats_credentials runtime=%s",
+            TEAM_SERVICES_RUNTIME,
+        )
+        raise SystemExit(1)
     try:
         host = MessageHost(
             config.layout,
             team_services_profile(team),
-            nc=None if has_operator_creds else adapter.nats_connection,
+            nc=None,
             adapter=adapter,
             logger=_LOGGER,
         )
-        if has_operator_creds:
-            await host.start(report=False)
+        await host.start(report=False)
         relays = Relays(host, team, config.manager.named_agent_type, _LOGGER)
         nc = getattr(host, "nc", None)
         js = blob_store_handle(nc) if nc is not None else None

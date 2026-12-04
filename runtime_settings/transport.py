@@ -63,17 +63,24 @@ def refuse_retired_presence_setting(config: Any) -> None:
         )
 
 
-# Shared NATS user/password login was deleted in 0.10 (owner decisions 88 and 89): every
-# installation runs in NATS operator mode with one short-lived user JWT per process.
-REMOVED_NATS_AUTH_ENV_VARS: Final[tuple[str, ...]] = ("NATS_USER", "NATS_PASSWORD")
+# Shared NATS user/password login and static .creds files were deleted in 0.10 (owner
+# decisions 88 and 89): every installation runs in NATS operator mode with one short-lived
+# user JWT per process.
+REMOVED_NATS_AUTH_ENV_VARS: Final[tuple[str, ...]] = (
+    "NATS_USER",
+    "NATS_PASSWORD",
+    "NATS_CREDENTIALS_FILE",
+)
 RETIRED_NATS_AUTH_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
     ("transport", "nats_user"),
     ("transport", "nats_password"),
+    ("transport", "credentials_file"),
 )
 _REMOVED_NATS_AUTH_GUIDANCE: Final = (
-    "Shared NATS_USER/NATS_PASSWORD login was removed in 0.10: every process now logs in with its "
-    "own short-lived user JWT in NATS operator mode. For the bundled NATS server, remove NATS_USER "
-    "and NATS_PASSWORD (and their _FILE forms or transport.nats_user/transport.nats_password fields) "
+    "Shared NATS_USER/NATS_PASSWORD and static NATS_CREDENTIALS_FILE login were removed in 0.10: "
+    "every process now logs in with its own short-lived user JWT in NATS operator mode. For the "
+    "bundled NATS server, remove NATS_USER, NATS_PASSWORD, and NATS_CREDENTIALS_FILE (and their "
+    "_FILE forms or transport.nats_user/transport.nats_password/transport.credentials_file fields) "
     "from team.env, Docker secrets, and config files—keys are managed automatically. For an external "
     "NATS server, configure operator mode with `assistant_cli nats external-account-setup --config "
     "<path> --account-public-key <A...>` (see the upgrading guide at /docs/upgrading/)."
@@ -400,7 +407,6 @@ class TransportSettings(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    credentials_file: Optional[str] = TRANSPORT_DEFAULTS.credentials_file.value
     nats: NatsAccountSettings = Field(default_factory=NatsAccountSettings)
     queues: QueueSettings = Field(default_factory=QueueSettings)
 

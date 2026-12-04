@@ -206,6 +206,7 @@ def _fact_view(bank: str, owner: dict[str, str], wire: dict[str, Any]) -> Pinned
         canonical_user_id=owner["canonical_user_id"],
         memory_id=wire["memory_id"],
         fact_text=wire["fact_text"]["text"],
+        summary_text=wire.get("summary_text"),
         valid_from_utc=wire["valid_from"],
         invalid_after_utc=wire.get("expires"),
         tags=list(wire.get("tags") or []),

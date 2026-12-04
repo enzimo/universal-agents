@@ -2038,30 +2038,30 @@ async def _drain_legacy_work_stream_live(
     if not servers:
         return 0, 0, 0, []
 
-    use_authority_operator_auth = account_signing_keys_path(config.layout).exists()
-    credential_source: NatsJwtCredentialSource | None = None
-    reply_inbox_runtime = GATEWAY_RUNTIME
-    if use_authority_operator_auth:
-        bundle = read_bundle(config.layout.trust_bootstrap_path)
-        signing_keys = load_nats_account_signing_keys(config.layout)
-        upgrade_user_key = NatsSigningKey.generate("user")
-        upgrade_jwt, _exp = sign_authority_user_jwt(
-            signing_keys,
-            user_public_key=upgrade_user_key.public_key,
-            installation=bundle.installation,
-            teams=(team_id,),
-            lifetime_seconds=300,
-            runtime=AUTHORITY_RUNTIME,
+    if not account_signing_keys_path(config.layout).exists():
+        raise RuntimeError(
+            "NATS operator-mode account signing keys are missing "
+            f"({account_signing_keys_path(config.layout)}); refusing unauthenticated gateway-work upgrade."
         )
-        credential_source = NatsJwtCredentialSource(upgrade_jwt, upgrade_user_key)
-        reply_inbox_runtime = AUTHORITY_RUNTIME
+    bundle = read_bundle(config.layout.trust_bootstrap_path)
+    signing_keys = load_nats_account_signing_keys(config.layout)
+    upgrade_user_key = NatsSigningKey.generate("user")
+    upgrade_jwt, _exp = sign_authority_user_jwt(
+        signing_keys,
+        user_public_key=upgrade_user_key.public_key,
+        installation=bundle.installation,
+        teams=(team_id,),
+        lifetime_seconds=300,
+        runtime=AUTHORITY_RUNTIME,
+    )
+    credential_source = NatsJwtCredentialSource(upgrade_jwt, upgrade_user_key)
+    reply_inbox_runtime = AUTHORITY_RUNTIME
 
     cfg = NatsTransportConfig(
         servers=servers,
         name=f"{config.instance_name}-gateway-work-upgrade",
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=True,
-        credentials_file=transport.credentials_file,
         credential_source=credential_source,
         reply_inbox_runtime=reply_inbox_runtime,
     )
@@ -2077,31 +2077,22 @@ async def _drain_legacy_work_stream_live(
 
         async def _build_live_setter() -> DeadLetterSetter:
             nonlocal temp_trust_dir
-            if use_authority_operator_auth:
-                bundle_now = read_bundle(config.layout.trust_bootstrap_path)
-                temp_trust_dir = tempfile.TemporaryDirectory(prefix="ua-stage7-trust-")
-                trust = PersistentTrustStore.open(bundle_now, Path(temp_trust_dir.name), now)
-                certs = trust.store.certificates_of_runtime(bundle_now.installation, AUTHORITY_RUNTIME)
-                if not certs:
-                    raise RuntimeError(
-                        f"Bootstrap bundle {config.layout.trust_bootstrap_path} does not hold an active "
-                        f"{AUTHORITY_RUNTIME!r} certificate for Stage-7 dead-letter signing."
-                    )
-                auth_keys = load_host_keys(config.layout, AUTHORITY_RUNTIME)
-                live = LiveHost(
-                    adapter.nats_connection,
-                    HostIdentity(auth_keys, certs[-1]),
-                    trust,
-                    logger=LOGGER,
+            bundle_now = read_bundle(config.layout.trust_bootstrap_path)
+            temp_trust_dir = tempfile.TemporaryDirectory(prefix="ua-stage7-trust-")
+            trust = PersistentTrustStore.open(bundle_now, Path(temp_trust_dir.name), now)
+            certs = trust.store.certificates_of_runtime(bundle_now.installation, AUTHORITY_RUNTIME)
+            if not certs:
+                raise RuntimeError(
+                    f"Bootstrap bundle {config.layout.trust_bootstrap_path} does not hold an active "
+                    f"{AUTHORITY_RUNTIME!r} certificate for Stage-7 dead-letter signing."
                 )
-                return DeadLetterSetter(live, logger=LOGGER)
-            host = MessageHost(
-                config.layout,
-                gateway_profile(team_id),
+            auth_keys = load_host_keys(config.layout, AUTHORITY_RUNTIME)
+            live = LiveHost(
                 adapter.nats_connection,
+                HostIdentity(auth_keys, certs[-1]),
+                trust,
                 logger=LOGGER,
             )
-            live = await host.start(report=False)
             return DeadLetterSetter(live, logger=LOGGER)
 
         return await _drain_and_delete_legacy_streams(

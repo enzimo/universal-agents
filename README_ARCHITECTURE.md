@@ -1390,11 +1390,89 @@ knowledge base), plus task history:
   (`custom_agents/pinned_memory_runtime.py`, `public_pinned_memory_fact`: text,
   validity, tags, metadata, the importer key trusted imports use, timestamps,
   revision digest). The reserved `metadata.imported_from` record also stays in
-  storage; tool and review views and context hydration keep ordinary skill
-  metadata, including onboarding progress. People's memory commands and the
-  Settings memory controls get the same view without metadata
+  storage; tool and review views (including `read_memory_facts`) keep ordinary
+  skill metadata, including onboarding progress, while compact context hydration
+  omits tags and metadata. People's memory commands and the Settings memory
+  controls get the same full-text view without metadata
   (`team_services.memory.wire_fact`).
   A Signal chat id is a phone number, so it never reaches a model or a reply.
+  - **Compact context hydration and on-demand full reads.** Each turn's
+    `## Core Memory` and `## User Memory` sections
+    (`custom_agents/memory_plugins/hydration.py`) render one compact line per
+    active fact: `[memory_id] text (since <date>)`, with `, until <date>` only
+    when `invalid_after_utc` is set, formatted in the request's timezone via
+    `time_presentation.format_user_date`. Tags, metadata, and raw UTC timestamps
+    stay out of prompt context, and each section header tells agents to call
+    `read_memory_facts(bank="...", memory_ids=[...])` for full text, tags, or
+    metadata. Facts longer than `agent.memory.review.fact_summary_min_chars`
+    (default `400`) display their version-bound summary marked `[summary]` when
+    a current summary exists and shortens the rendered line; otherwise the full
+    fact text is rendered with no mechanical truncation. Every agent holds
+    `read_memory_facts` (`fn:memory_read`, read level in `agent_runtime`,
+    `custom_tools/providers/memory_read.py`), which returns full fact text,
+    dates, tags, public metadata, `summary_text`, and `record_digest` per id
+    (reporting unknown ids in `not_found`); `usermem` reads only the task's
+    verified person (`custom_tools.providers._user_scope`) and refuses system or
+    unverified tasks, and calls are refused when the requested bank is disabled
+    or not hydrated for the calling agent (`enabled` / `hydrate_into_context`).
+  - **Version-bound derived summaries and background summarizing.**
+    `pinned_memory_facts_active` stores derived summary and attempt columns
+    (`summary_text`, `summary_source_sha256`, `summary_attempt_sha256`,
+    `summary_attempt_count`, `summary_attempt_job_id`,
+    `summary_declined_sha256`, added via `ensure_column` on existing SQLite and
+    PostgreSQL tables). Only `MemReviewAgent` working an active in-scope
+    `fact_summary` review job that lists the target fact and exact text hash may
+    write summaries through `memory(action="summarize")`
+    (`custom_tools/providers/memory.py`, `storage/pinned_memory_repository.py`):
+    the write takes the store's write lock, verifies `expected_record_digest`
+    and the job's listed text hash inside the same transaction, refuses empty,
+    over-limit (`fact_summary_max_chars`, default `240`), or non-shorter
+    summaries, updates only the derived summary columns without changing
+    `updated_at_utc`, `record_digest`, `pinned_memory_fact_events`, undo
+    eligibility, or `change_ledger`, and logs `event=pinned_memory_summary_saved`
+    (with team, person, agent, task, review job, fact UUID, digest, text hash,
+    and length) or `event=pinned_memory_summary_refused`. Current summaries are
+    visible read-only in people's `/coremem` and `/usermem` views, Settings
+    memory payloads, and `coremem_audit`/`usermem_audit` review payloads.
+    Replacing a fact with new text or undoing a text change clears the derived
+    summary and tracking columns so full text renders again; tag-, metadata-, or
+    date-only edits (and undos that leave text unchanged) keep the summary and
+    decline marker intact. After a team lead's completed top-level turn for a
+    verified person, trusted code (`FactSummaryReviewPlugin` ->
+    `enqueue_fact_summary_review_job` in `custom_agents/memory_review_runtime.py`)
+    queues up to 10 unsummarized long facts per bank into `memory_review_jobs`
+    when review is enabled and the bank is hydrated and open to agent writes,
+    enforcing at most one active pending job per `(team, bank)` for `coremem`
+    (`fact_summary:{team}:coremem`) and per `(team, bank, person)` for `usermem`
+    (`fact_summary:{team}:usermem:{person}`) atomically under the review-store
+    write lock, superseding stale-queued (> 2h) or expired-claim jobs in the
+    same transaction with a warning log. Post-turn dispatch
+    (`strands_agent._publish_memory_review_task`) marks all memory review work
+    with `delivery_mode="memory_review"`, sends `fact_summary` jobs outside the
+    person's conversation (`conversation_id=None`, `followup_to_task_id=None`)
+    so `MemReviewAgent` never reads, compacts, or modifies the person's thread,
+    and runs as fire-and-forget background work on Protocol 1 (`is_response_requested=False`,
+    prunable `delivery_state`, no parentless response returned) so quiet-run
+    retention prunes finished memory review turns and ephemeral review threads.
+    Memory review turns (identified solely by trusted fields
+    `owner_named_agent_type="MemReviewAgent"` or `delivery_mode="memory_review"`
+    in `is_memory_review_turn`, never by user text) are hidden from every
+    agent's rendered conversation context, conversation compaction, context
+    epochs, `get_latest_task_link`, thread record updates, overlap-window
+    counting, and conversation history tools while `MemReviewAgent` receives its
+    review window or trimmed fact entries (`memory_id`, `record_digest`,
+    `fact_text`) directly in the job payload. Scheduled pickup
+    (`prepare_memory_review_schedule`) bounds unresolved queued review jobs
+    across all review kinds to 3 pickups (`pickup_count`), failing them at cap
+    and updating conversation turns or fact attempt counts. Summarized or
+    reviewer-declined fact versions (declined only for facts whose
+    `summary_attempt_job_id` matches the resolving job) are not queued again
+    until their text changes; only ended unsuccessful jobs count toward the 3-attempt
+    retry cap per exact fact text version. Derived summaries are intentionally
+    omitted from `pinned_memory` team transfers (like the learned memory graph;
+    regenerated on the destination instance), while team transfer `settings`
+    schema version 24 carries `fact_summary_min_chars` and
+    `fact_summary_max_chars`.
   Several requests can change the same memory, and a model's change can arrive
   long after it read the fact (`storage/pinned_memory_repository.py`):
   - **A change names the version it read.** A fact's revision digest
@@ -3816,6 +3894,54 @@ credential and signup escalations routed to an agent travel as signed protocol 1
 (`custom_agents/protocol1_delegation.py`); legacy agent-to-agent
 `SecureCredentialCollectionRequest`, `SignupAutomationRequest`, and
 `SecureCredentialCollectionResult` wrapper paths were removed in Step 7a.
+
+**Presentation-only turn-decision schema trimming.** All five model-facing
+turn-decision models (`ModelAgentTurnDecision`, `ModelWorkerTurnDecision`,
+`CompatibleModelAgentTurnDecision`, `CompatibleWorkerTurnDecision`, and
+`FireworksModelAgentTurnDecision`) inherit `_ModelTurnSchemaBase`, whose
+`model_json_schema` defaults to `_TurnDecisionJsonSchema`
+(`custom_agents/structured_llm_messages.py`). Because Strands and the provider
+adapters call `model_json_schema()` with no arguments, overriding the default
+schema generator on the model-facing base keeps presentation trimming in one
+place while leaving internal message contracts (`custom_messages/contracts/`),
+`data/schemas/`, and Pydantic validation unchanged:
+
+- Automatic JSON Schema `title` annotations are stripped while preserving
+  property/definition names and literal data (`default`, `const`, `enum`,
+  `examples`).
+- OpenAPI `discriminator` blocks (whose `#/$defs/...` mapping pointers break
+  when Strands flattens `$defs`) and redundant `default` values beside each
+  `oneOf` variant's `action_type` `const` are omitted, and `action_type` is
+  added to every `oneOf` variant's `required` list so every variant remains
+  strictly and uniquely identified by `action_type.const`.
+- Runtime-owned or constant fields are hidden from JSON Schema only via
+  `_HIDDEN_CONTRACT_SCHEMA_FIELDS` (validated fail-fast at import time, with
+  orphaned `$defs` pruned) and `SkipJsonSchema` (`ModelTaskAnswer.message_class`,
+  `ModelScheduledMessagePayload.created_at`). `turn_action_outbox_runtime._supply_reply_linkage`
+  enforces the batch's source task (`_history_task_id_for_content`, regardless
+  of incoming message type) as `parent_task_id` on
+  `SecureCredentialCollectionAction` and `SignupAutomationAction` before durable
+  outbox serialization and before dispatch: missing or empty values are filled
+  quietly, and a non-empty supplied value that differs is overwritten with a
+  `*_parent_task_id_corrected` repair anomaly.
+- Embedded contract descriptions are shortened for the model schema via
+  `_CONTRACT_SCHEMA_DESCRIPTIONS` (validated fail-fast against real, visible
+  fields, and pinned in `tests/test_turn_decision_schema_trim.py` against the
+  underlying contract docstrings and `Field` descriptions so contract edits
+  cannot drift silently) without altering internal contracts.
+- Role-scoped schema differences: TeamLead hides `manager_escalation` on
+  `delegate_task` (`SkipJsonSchema` on `ModelDelegateTaskAction`,
+  `FireworksModelTurnAction`, and `CompatibleModelTurnAction`) because TeamLead
+  never escalates to itself, while `ModelWorkerDelegateTaskAction` and
+  `CompatibleWorkerTurnAction` keep `manager_escalation` visible for specialists
+  that pass explicit `attachment_ids` when escalating. Both roles keep
+  `after_action_report` visible on `task_response` because TeamArchitect also
+  answers delegated worker escalations. `CompatibleWorkerTurnDecision` validates
+  its action batch against `ModelWorkerTurnDecision` via
+  `_canonical_decision_model`, and its recovery prompt names
+  `ModelWorkerTurnDecision`.
+- `scripts/measure_turn_decision_schemas.py` reports the exact Strands-flattened
+  `inputSchema.json` and per-variant character counts for all five models.
 
 **Effortless tool setup (owner's decision 2026-09-28).** TeamLead sets up the
 tools a request needs itself, in one trusted call, instead of telling the

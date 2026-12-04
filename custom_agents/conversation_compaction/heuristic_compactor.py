@@ -19,6 +19,7 @@ from custom_agents.conversation_compaction.synopsis import (
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.output_retention import with_deleted_outputs_marked
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
+from storage.conversation_repository import is_memory_review_turn
 
 
 def _utc_now() -> str:
@@ -380,6 +381,7 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 include_pending_delivery=False,
                 after_turn_index=summarized_through,
             )
+            turns = [turn for turn in turns if not is_memory_review_turn(turn)]
             if exclude_task_id:
                 turns = [turn for turn in turns if turn["task_id"] != exclude_task_id]
             raw_turns = [turn for turn in turns if int(turn["turn_index"]) > summarized_through]
@@ -469,6 +471,7 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 include_pending_delivery=False,
                 after_turn_index=refreshed_through,
             )
+            refreshed_turns = [turn for turn in refreshed_turns if not is_memory_review_turn(turn)]
             if exclude_task_id:
                 refreshed_turns = [turn for turn in refreshed_turns if turn["task_id"] != exclude_task_id]
             refreshed_raw_turns = [

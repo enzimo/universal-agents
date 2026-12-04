@@ -44,10 +44,9 @@ ENVIRONMENT_SECRETS_DOCS = "/docs/docker/#secrets-from-the-environment"
 
 # The environment variables that determine whether an instance points at a local
 # or external NATS server: NATS_SERVERS, then NATS_URL, ahead of the saved addresses.
-ENV_NATS_CREDENTIALS_FILE = "NATS_CREDENTIALS_FILE"
 ENV_NATS_SERVERS = "NATS_SERVERS"
 ENV_NATS_URL = "NATS_URL"
-NATS_DECISION_ENV_NAMES = (ENV_NATS_CREDENTIALS_FILE, ENV_NATS_SERVERS, ENV_NATS_URL)
+NATS_DECISION_ENV_NAMES = (ENV_NATS_SERVERS, ENV_NATS_URL)
 
 # Generated names the environment does not have to hold: only Google Workspace sign-in
 # needs the keyring password (the broker says so when it is missing).
@@ -81,8 +80,6 @@ class SecretRequirement:
 def uses_local_nats_endpoint(config: GatewayInstanceConfig, env: Mapping[str, str]) -> bool:
     """Whether ``config`` overlaid with ``NATS_DECISION_ENV_NAMES`` from ``env`` targets a local NATS server."""
 
-    if env.get(ENV_NATS_CREDENTIALS_FILE):
-        return False
     explicit_servers = _split_nats_servers(env.get(ENV_NATS_SERVERS))
     explicit_url = _split_nats_servers(env.get(ENV_NATS_URL))
     if explicit_servers or explicit_url:
@@ -302,7 +299,6 @@ def ensure_instance_sealbox_material(config: GatewayInstanceConfig, *, rotate_to
 
 __all__ = [
     "ENVIRONMENT_SECRETS_DOCS",
-    "ENV_NATS_CREDENTIALS_FILE",
     "ENV_NATS_SERVERS",
     "ENV_NATS_URL",
     "NATS_DECISION_ENV_NAMES",

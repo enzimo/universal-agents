@@ -22,6 +22,10 @@ Why these choices:
   original author and creation time in ``imported_from`` metadata, as the
   memory import does.
 - The learned memory graph is not carried; the new instance learns it again.
+- Derived fact summaries (``summary_text`` and summary tracking state) are
+  intentionally omitted from the transfer; the destination instance regenerates
+  summaries in the background according to its own ``agent.memory.review``
+  settings.
 """
 
 from __future__ import annotations

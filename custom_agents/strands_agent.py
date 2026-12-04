@@ -25,7 +25,6 @@ from custom_agents.task_runtime_ports import RuntimeMailboxDispatch
 import asyncio
 import contextlib
 import copy
-import json
 import logging
 import os
 import re
@@ -100,7 +99,11 @@ from custom_agents.memory_graph_embedding_profile_runtime import (
     build_embedding_profile_spec,
     ensure_memory_graph_embedding_profile,
 )
-from custom_agents.memory_review_runtime import memory_review_notification_instruction
+from custom_agents.memory_review_runtime import (
+    DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS,
+    memory_review_dispatch_conversation,
+    memory_review_task_problem_statement,
+)
 from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
@@ -320,6 +323,7 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import (
     AFTER_ACTION_REPORT_REVIEW_SCHEDULE_NAME_PREFIX,
+    MEMORY_REVIEW_DELIVERY_MODE,
     PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX,
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
@@ -504,9 +508,6 @@ class UniversalAgent(BaseModel):
     nats_process_consumer_inactive_threshold_seconds: float = Field(
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
-    )
-    nats_credentials_file: Optional[str] = Field(
-        default=TRANSPORT_DEFAULTS.credentials_file.value
     )
 
     # Queue mappings
@@ -1415,7 +1416,6 @@ class UniversalAgent(BaseModel):
             nats_process_consumer_inactive_threshold_seconds=(
                 self.nats_process_consumer_inactive_threshold_seconds
             ),
-            nats_credentials_file=self.nats_credentials_file,
         )
 
         self._strands_model = self._configure_model()
@@ -1516,6 +1516,7 @@ class UniversalAgent(BaseModel):
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 verified_person_of=verified_person_of,
+                is_team_lead=self.is_team_lead,
                 config=dict(self.memory_config or {}),
                 logger=self._logger,
                 memory_review_store=self._memory_review_store,
@@ -3705,7 +3706,7 @@ class UniversalAgent(BaseModel):
                     self._dispatch_memory_review_job, review_job
                 )
                 return
-        if getattr(review_job, "plugin_id", None) != "pinned_memory_review":
+        if getattr(review_job, "plugin_id", None) not in DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS:
             return
         if self.named_agent_type == MEM_REVIEW_AGENT_TYPE:
             return
@@ -3762,6 +3763,21 @@ class UniversalAgent(BaseModel):
     async def _publish_memory_review_task(
         self, review_job: Any, payload: dict[str, Any], routing_key: str
     ) -> None:
+        dispatch_conversation_id, dispatch_followup_to_task_id, can_dispatch = (
+            memory_review_dispatch_conversation(review_job, payload)
+        )
+        if not can_dispatch:
+            self._logger.info(
+                "[%s] Deferring post-turn memory review dispatch for %s to scheduled pickup "
+                "because the turn has no stored source conversation thread. "
+                "event=memory_review_dispatch_deferred reason=no_source_conversation_turn "
+                "plugin_id=%s review_kind=%s",
+                self.id,
+                getattr(review_job, "job_id", None),
+                getattr(review_job, "plugin_id", None),
+                payload.get("review_kind"),
+            )
+            return
         if not await self._verify_delegation_target(MEM_REVIEW_AGENT_TYPE):
             self._logger.warning(
                 "[%s] Skipping memory review task dispatch for %s because no %s worker "
@@ -3781,20 +3797,16 @@ class UniversalAgent(BaseModel):
                 gateway_context = GatewayContext.model_validate(raw_gateway_context)
             except Exception:
                 gateway_context = None
-        notification_instruction = memory_review_notification_instruction(
-            self.memory_config
-        )
+        if gateway_context is None:
+            gateway_context = GatewayContext()
+        # Every post-turn memory review task is fire-and-forget background work,
+        # never an interactive user turn awaiting a response.
+        gateway_context.delivery_mode = MEMORY_REVIEW_DELIVERY_MODE
         task = Task(
             task_type=MessageMetaType.REQUEST,
-            problem_statement=(
-                "Review the queued memory job below. For conversation_window jobs, inspect the sliding "
-                "window, use overlap turns only as context, create or replace coremem/usermem only for "
-                "durable facts, and add per-turn topic tags with topic_tags(action='tag_turn') when useful. For coremem_audit "
-                "or usermem_audit jobs, inspect all supplied facts for validity, conflicts, and overlap; "
-                "replace or delete outdated facts through the memory tools so the event archive preserves "
-                f"the prior fact text and UTC validity dates. {notification_instruction} "
-                "Mark the review job complete, skipped, or failed when done.\n\n"
-                f"Memory review job:\n{json.dumps(payload, indent=2, sort_keys=True)}"
+            problem_statement=memory_review_task_problem_statement(
+                payload,
+                memory_config=self.memory_config,
             ),
         )
         review_job_id = str(getattr(review_job, "job_id", "") or "")
@@ -3805,8 +3817,8 @@ class UniversalAgent(BaseModel):
             from_agent_name=self.name,
             to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
             msg_correlation_id=new_id("memory_review"),
-            conversation_id=payload.get("conversation_id"),
-            followup_to_task_id=payload.get("task_id"),
+            conversation_id=dispatch_conversation_id,
+            followup_to_task_id=dispatch_followup_to_task_id,
             requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=False,
             gateway_context=gateway_context,
@@ -4434,38 +4446,6 @@ class UniversalAgent(BaseModel):
                 if generated_content.query_type == MessageMetaType.RESPONSE:
                     generated_content.task_query_id = incoming_content.task_query_id
 
-        elif isinstance(generated_content, SecureCredentialCollectionRequest):
-            if (
-                isinstance(incoming_content, Task)
-                and not generated_content.parent_task_id
-            ):
-                await self._record_runtime_repair_anomaly(
-                    "secure_credential_request_parent_task_id_filled",
-                    "Secure credential collection request omitted parent_task_id; runtime filled it from the inbound task.",
-                    related_task_id=incoming_content.task_id,
-                    details={
-                        "credential_request_id": generated_content.credential_request_id,
-                        "expected_parent_task_id": incoming_content.task_id,
-                    },
-                )
-                generated_content.parent_task_id = incoming_content.task_id
-
-        elif isinstance(generated_content, SignupAutomationRequest):
-            if (
-                isinstance(incoming_content, Task)
-                and not generated_content.parent_task_id
-            ):
-                await self._record_runtime_repair_anomaly(
-                    "signup_automation_request_parent_task_id_filled",
-                    "Signup automation request omitted parent_task_id; runtime filled it from the inbound task.",
-                    related_task_id=incoming_content.task_id,
-                    details={
-                        "signup_request_id": generated_content.signup_request_id,
-                        "expected_parent_task_id": incoming_content.task_id,
-                    },
-                )
-                generated_content.parent_task_id = incoming_content.task_id
-
         return generated_content
 
     def set_exit_flag(self):
@@ -4540,72 +4520,74 @@ class UniversalAgent(BaseModel):
         adapter.team_id = self.team_id or DEFAULT_TEAM_ID
         return adapter
 
-    async def _connect_nats(self) -> None:
-        """Connect using NATS/JetStream and attach to this process's protocol 1 host."""
+    async def _acquire_host_adapter(self) -> tuple[Optional[NatsTransportAdapter], bool]:
+        """Connect or reuse this process's NATS adapter under operator mode (C02/C03/SEC-01/ARCH-05).
+
+        Returns ``(adapter, shared_host_adapter)``; returns ``(None, False)`` if the agent exited
+        before the host completed its initial join.
+        """
 
         from custom_agents.agent_host import AgentProcessHost
+
+        host = process_host()
+        if isinstance(host, AgentProcessHost):
+            if host.adapter is not None and host.loop is not None:
+                # C02: dynamically spawned workers inside the lead process reuse the host's
+                # single authenticated, rotated NatsTransportAdapter rather than opening
+                # separate per-worker connections.
+                adapter = host.adapter
+                self.team_comms.nats_adapter = adapter
+                return adapter, True
+            if host.has_operator_credentials():
+                # C03: connect the primary host adapter only after two-phase bootstrap join
+                # obtains the scoped host JWT (or reuses a valid persisted nats-credential.json).
+                adapter = self._ensure_nats_transport_adapter()
+                host.ensure_started(None, adapter=adapter)
+                join_task = asyncio.create_task(host.wait_until_joined())
+                exit_task = asyncio.create_task(self._should_exit.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {join_task, exit_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    joined = join_task in done and not join_task.cancelled() and bool(join_task.result())
+                except BaseException:
+                    join_task.cancel()
+                    exit_task.cancel()
+                    await asyncio.gather(join_task, exit_task, return_exceptions=True)
+                    raise
+                if not joined or self._should_exit.is_set():
+                    return None, False
+                return adapter, False
+            if host.layout is not None and host.layout.trust_bootstrap_path.exists():
+                raise RuntimeError(
+                    "Operator-mode NATS credentials (bootstrap-nats.json or nats-credential.json) "
+                    f"are missing for agent host {host.runtime!r}; refusing unauthenticated NATS connection."
+                )
+        adapter = self._ensure_nats_transport_adapter()
+        await adapter.connect()
+        return adapter, False
+
+    async def _connect_nats(self) -> None:
+        """Connect using NATS/JetStream and attach to this process's protocol 1 host."""
 
         self._runtime_loop = asyncio.get_running_loop()
         if self._activity_client:
             await self._activity_client.start()
-        host = process_host()
+        adapter: Optional[NatsTransportAdapter] = None
         shared_host_adapter = False
-        if (
-            isinstance(host, AgentProcessHost)
-            and host.adapter is not None
-            and host.loop is not None
-            and host.loop is not self._runtime_loop
-        ):
-            # C02: dynamically spawned thread workers inside the lead process reuse the
-            # host's single authenticated, rotated NatsTransportAdapter rather than opening
-            # separate per-worker connections.
-            adapter = host.adapter
-            self.team_comms.nats_adapter = adapter
-            shared_host_adapter = True
-        elif (
-            isinstance(host, AgentProcessHost)
-            and host.loop is None
-            and host.has_operator_credentials()
-        ):
-            # C03: connect the primary host adapter only after two-phase bootstrap join
-            # obtains the scoped host JWT (or reuses a valid persisted nats-credential.json).
-            adapter = self._ensure_nats_transport_adapter()
-            host.ensure_started(None, adapter=adapter)
-            join_task = asyncio.create_task(host.wait_until_joined())
-            exit_task = asyncio.create_task(self._should_exit.wait())
-            try:
-                done, pending = await asyncio.wait(
-                    {join_task, exit_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                joined = join_task in done and not join_task.cancelled() and bool(join_task.result())
-            except BaseException:
-                join_task.cancel()
-                exit_task.cancel()
-                await asyncio.gather(join_task, exit_task, return_exceptions=True)
-                await self._cleanup_nats_runtime_on_exit(adapter, close_adapter=True)
-                if self._activity_client:
-                    await self._activity_client.close()
-                self._runtime_loop = None
-                raise
-            if not joined or self._should_exit.is_set():
-                await self._cleanup_nats_runtime_on_exit(adapter, close_adapter=True)
-                if self._activity_client:
-                    await self._activity_client.close()
-                self._runtime_loop = None
-                return
-        else:
-            adapter = self._ensure_nats_transport_adapter()
-            await adapter.connect()
-        # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
-        await assign_partition_agent_id(self, adapter)
-        # This process's protocol 1 host gives the agent a session; it never waits for it.
-        attach_agent(self, adapter)
-        self._bind_task_manager_authority_verifier()
         try:
+            adapter, shared_host_adapter = await self._acquire_host_adapter()
+            if adapter is None:
+                return
+            # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
+            await assign_partition_agent_id(self, adapter)
+            # This process's protocol 1 host gives the agent a session; it never waits for it.
+            attach_agent(self, adapter)
+            self._bind_task_manager_authority_verifier()
             # Prepare shared schedule state first; start the scheduler only after
             # bootstrap below, and retain any store opened by earlier setup.
             self._ensure_schedule_store()
@@ -4688,7 +4670,12 @@ class UniversalAgent(BaseModel):
             )
             await self._should_exit.wait()
         finally:
-            await self._cleanup_nats_runtime_on_exit(adapter, close_adapter=not shared_host_adapter)
+            cleanup_adapter = adapter or self.team_comms.nats_adapter
+            if cleanup_adapter is not None:
+                await self._cleanup_nats_runtime_on_exit(
+                    cleanup_adapter,
+                    close_adapter=not shared_host_adapter,
+                )
             if self._activity_client:
                 await self._activity_client.close()
             self._runtime_loop = None

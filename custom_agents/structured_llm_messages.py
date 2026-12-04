@@ -4,10 +4,18 @@ Structured payload contracts used for Strands structured output.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from collections.abc import Mapping
+from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import (
+    DEFAULT_REF_TEMPLATE,
+    GenerateJsonSchema,
+    JsonSchemaMode,
+    JsonSchemaValue,
+    SkipJsonSchema,
+)
+from pydantic_core import CoreSchema, core_schema
 
 from custom_messages.enums import (
     RecoverablePauseTrigger,
@@ -20,6 +28,7 @@ from custom_messages.contracts.control_v1 import AgentStatus, ControlInstruction
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
+    SecureCredentialFieldSpec,
     SignupAutomationRequest,
     SignupAutomationResult,
 )
@@ -205,10 +214,11 @@ identity, and transport metadata.
 """.strip()
     if compatible:
         label = "Fireworks compatibility" if tool_name == "FireworksModelAgentTurnDecision" else "compatibility"
+        canonical_name = "ModelAgentTurnDecision" if is_team_lead else "ModelWorkerTurnDecision"
         prompt += (
             f"\nThis {label} tool uses a simpler provider-facing schema, "
             "but the runtime still validates the returned action batch through the "
-            "canonical ModelAgentTurnDecision contract before executing any action. "
+            f"canonical {canonical_name} contract before executing any action. "
             "For task_response actions, put the user-visible answer in "
             "`actions[].task.answer`; never use `actions[].task.response`."
         )
@@ -232,6 +242,450 @@ COMPATIBLE_WORKER_TURN_DECISION_FORCE_PROMPT = _turn_decision_force_prompt(
 )
 
 
+_SCHEMA_IDENTIFIER_MAP_KEYS = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties", "mapping"}
+)
+_SCHEMA_LITERAL_DATA_KEYS = frozenset({"default", "const", "enum", "examples"})
+
+# Contract fields hidden from model-facing JSON Schemas only (Pydantic validation,
+# defaults, and internal contracts stay unchanged). Each entry must name an optional
+# or defaulted field on the contract class; _validate_hidden_contract_schema_fields
+# fails fast if a contract field is renamed, removed, or becomes required.
+_HIDDEN_CONTRACT_SCHEMA_FIELDS: Mapping[type[BaseModel], frozenset[str]] = {
+    AfterActionReport: frozenset(
+        {
+            "report_id",
+            "message_class",
+            "source_task_id",
+            "parent_task_id",
+            "source_agent_id",
+            "source_agent_name",
+            "source_named_agent_type",
+        }
+    ),
+    # The reply_* fields are set by trusted code when a worker's protocol 1
+    # task.question opens a lead escalation turn; the model never supplies them.
+    ManagerEscalationContext: frozenset(
+        {
+            "escalation_id",
+            "reply_question_id",
+            "reply_worker_agent_id",
+            "reply_worker_task_id",
+        }
+    ),
+    SecureCredentialCollectionRequest: frozenset(
+        {
+            "message_class",
+            "credential_request_id",
+            "request_type",
+            "parent_task_id",
+        }
+    ),
+    SignupAutomationRequest: frozenset(
+        {
+            "message_class",
+            "signup_request_id",
+            "request_type",
+            "parent_task_id",
+        }
+    ),
+}
+
+
+def _validate_hidden_contract_schema_fields(
+    hidden_fields_by_model: Mapping[type[BaseModel], frozenset[str]],
+) -> None:
+    """Fail fast if a presentation-only hide entry names a missing or required field."""
+
+    for model_cls, field_names in hidden_fields_by_model.items():
+        for field_name in sorted(field_names):
+            field_info = model_cls.model_fields.get(field_name)
+            if field_info is None:
+                raise ValueError(
+                    f"Hidden schema field {model_cls.__name__}.{field_name} does not exist."
+                )
+            if field_info.is_required():
+                raise ValueError(
+                    f"Hidden schema field {model_cls.__name__}.{field_name} is required and cannot be hidden."
+                )
+
+
+_validate_hidden_contract_schema_fields(_HIDDEN_CONTRACT_SCHEMA_FIELDS)
+
+# Presentation-only concise descriptions for embedded contract models in
+# model-facing turn-decision JSON Schemas. Internal contracts under
+# custom_messages/contracts/ and their schemas remain unchanged.
+# Each value is (optional_class_description, {field_name: field_description}).
+_CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
+    type[BaseModel], tuple[Optional[str], Mapping[str, str]]
+] = {
+    AfterActionReport: (
+        "Optional advisory non-blocking follow-up context for the manager.",
+        {
+            "summary": "Summary of proposed durable context.",
+            "durable_context_candidates": "Durable lessons or constraints.",
+            "risks_or_followups": "Risks or follow-ups.",
+            "evidence_refs": "Supporting task-history, file, or URL refs.",
+            "recommended_importance": "Suggested importance.",
+        },
+    ),
+    ManagerEscalationContext: (
+        None,
+        {
+            "escalation_type": "Escalation reason.",
+            "source_task_id": "Source task id.",
+            "source_schedule_id": "Source schedule id.",
+            "source_agent_name": "Worker name.",
+            "source_named_agent_type": "Worker agent type.",
+            "original_requester": "Work origin class.",
+            "target_specialist_type": "Target specialist for needs_specialist_support.",
+            "choice_mode": "Choice mode for needs_user_input.",
+            "choices": "Choice options for needs_user_input.",
+            "proposed_config_changes": "Non-secret proposed config changes.",
+        },
+    ),
+    TaskQueryChoiceOption: (
+        "Choice option.",
+        {
+            "option_id": "Option id.",
+            "label": "Option label.",
+            "description": "Option explanation.",
+            "recommended": "Recommended option.",
+            "selected_by_default": "Start selected.",
+        },
+    ),
+    SecureCredentialFieldSpec: (
+        "Non-secret credential field spec.",
+        {
+            "name": "Field name (e.g. username).",
+            "kind": "username, email, password, token, api_key, or custom.",
+            "required": "Field is required.",
+            "value": "Metadata value only; never secrets.",
+            "generation_policy": "Secret generation policy.",
+            "label": "Form field label.",
+            "description": "Non-secret field help.",
+            "placeholder": "Non-secret placeholder.",
+            "form": "Form rendering hints.",
+        },
+    ),
+    SecureCredentialCollectionRequest: (
+        None,
+        {
+            "service_name": "Target service or site.",
+            "signup_url": "Account/signup URL.",
+            "credential_key": "Stable catalog key.",
+            "display_name": "Display name.",
+            "purpose": "Why the credential is needed.",
+            "store_target": "Store target or source name.",
+            "source": "Live source for credential_deletion.",
+            "source_item_id": "Source item id for credential_deletion.",
+            "source_item_name": "Source item name for credential_deletion when id is unavailable.",
+            "template_reference": "Template reference.",
+            "template_variant": "Non-secret template variant candidate.",
+            "save_template_variant_on_approval": "Save template variant after approval.",
+            "automation_steps": "Approved non-secret signup steps.",
+            "user_approved": "User approved this request.",
+            "continue_task": (
+                "True to resume this task after form submission; "
+                "false when the form completes the request and the runtime answers the person itself."
+            ),
+            "expires_at": (
+                "Proposed timezone-aware UTC ISO-8601 auto-delete time with offset (e.g. Z) "
+                "for temporary credentials (convert user time to UTC to pre-fill the form; "
+                "person decides final expiry; never offer a reminder instead; "
+                "omit for lasting credentials or deletions)."
+            ),
+        },
+    ),
+    SignupAutomationRequest: (
+        "Approved signup automation request (no secrets).",
+        {},
+    ),
+}
+
+
+def _validate_contract_schema_descriptions(
+    descriptions_by_model: Mapping[
+        type[BaseModel], tuple[Optional[str], Mapping[str, str]]
+    ],
+    hidden_fields_by_model: Mapping[type[BaseModel], frozenset[str]],
+) -> None:
+    """Fail fast if a presentation-only description override names a missing or hidden field."""
+
+    for model_cls, (_class_desc, field_descs) in descriptions_by_model.items():
+        hidden = hidden_fields_by_model.get(model_cls, frozenset())
+        for field_name in sorted(field_descs):
+            if field_name not in model_cls.model_fields:
+                raise ValueError(
+                    f"Schema description override {model_cls.__name__}.{field_name} does not exist."
+                )
+            if field_name in hidden:
+                raise ValueError(
+                    f"Schema description override {model_cls.__name__}.{field_name} targets a hidden field."
+                )
+
+
+_validate_contract_schema_descriptions(
+    _CONTRACT_SCHEMA_DESCRIPTIONS, _HIDDEN_CONTRACT_SCHEMA_FIELDS
+)
+
+
+def _strip_schema_titles_value(node: Any, *, in_identifier_map: bool = False) -> Any:
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if not in_identifier_map and key == "title":
+                continue
+            if not in_identifier_map and key in _SCHEMA_LITERAL_DATA_KEYS:
+                out[key] = value
+                continue
+            out[key] = _strip_schema_titles_value(
+                value,
+                in_identifier_map=(
+                    not in_identifier_map and key in _SCHEMA_IDENTIFIER_MAP_KEYS
+                ),
+            )
+        return out
+    if isinstance(node, list):
+        return [_strip_schema_titles_value(item, in_identifier_map=False) for item in node]
+    return node
+
+
+def _strip_schema_titles(schema: JsonSchemaValue) -> JsonSchemaValue:
+    """Remove JSON Schema ``title`` annotations without touching names or literal data."""
+
+    out: JsonSchemaValue = {}
+    for key, value in schema.items():
+        if key == "title":
+            continue
+        if key in _SCHEMA_LITERAL_DATA_KEYS:
+            out[key] = value
+            continue
+        out[key] = _strip_schema_titles_value(
+            value,
+            in_identifier_map=(key in _SCHEMA_IDENTIFIER_MAP_KEYS),
+        )
+    return out
+
+
+def _record_schema_ref(node: dict[str, Any], seen: set[str], *, ref_prefix: str) -> None:
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith(ref_prefix):
+        seen.add(ref[len(ref_prefix) :])
+
+
+def _collect_def_refs(
+    node: Any,
+    seen: set[str],
+    *,
+    ref_prefix: str,
+    in_identifier_map: bool = False,
+) -> None:
+    if isinstance(node, dict):
+        if not in_identifier_map:
+            _record_schema_ref(node, seen, ref_prefix=ref_prefix)
+        for key, value in node.items():
+            if not in_identifier_map and key in _SCHEMA_LITERAL_DATA_KEYS:
+                continue
+            _collect_def_refs(
+                value,
+                seen,
+                ref_prefix=ref_prefix,
+                in_identifier_map=(
+                    not in_identifier_map and key in _SCHEMA_IDENTIFIER_MAP_KEYS
+                ),
+            )
+    elif isinstance(node, list):
+        for item in node:
+            _collect_def_refs(
+                item, seen, ref_prefix=ref_prefix, in_identifier_map=False
+            )
+
+
+def _prune_unreferenced_defs(
+    schema: JsonSchemaValue, *, ref_prefix: str
+) -> JsonSchemaValue:
+    """Drop ``$defs`` entries no longer reachable after presentation-only field hiding."""
+
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict) or not defs:
+        return schema
+
+    root_without_defs = {key: value for key, value in schema.items() if key != "$defs"}
+    reachable: set[str] = set()
+    pending: set[str] = set()
+    _collect_def_refs(root_without_defs, pending, ref_prefix=ref_prefix)
+    while pending:
+        name = pending.pop()
+        if name in reachable or name not in defs:
+            continue
+        reachable.add(name)
+        _collect_def_refs(defs[name], pending, ref_prefix=ref_prefix)
+
+    if len(reachable) == len(defs):
+        return schema
+
+    out: JsonSchemaValue = dict(schema)
+    kept_defs = {name: value for name, value in defs.items() if name in reachable}
+    if kept_defs:
+        out["$defs"] = kept_defs
+    else:
+        out.pop("$defs", None)
+    return out
+
+
+def _hide_schema_fields(target: JsonSchemaValue, hidden: frozenset[str]) -> None:
+    """Remove presentation-hidden fields from a resolved object JSON Schema."""
+
+    properties = target.get("properties")
+    if isinstance(properties, dict):
+        for field_name in hidden:
+            properties.pop(field_name, None)
+    required = target.get("required")
+    if isinstance(required, list):
+        kept_required = [name for name in required if name not in hidden]
+        if kept_required:
+            target["required"] = kept_required
+        else:
+            target.pop("required", None)
+
+
+def _apply_schema_descriptions(
+    target: JsonSchemaValue,
+    desc_override: tuple[Optional[str], Mapping[str, str]],
+) -> None:
+    """Apply concise model-facing descriptions on a resolved object JSON Schema."""
+
+    class_desc, field_descs = desc_override
+    if class_desc is not None:
+        target["description"] = class_desc
+    properties = target.get("properties")
+    if not isinstance(properties, dict):
+        return
+    for field_name, field_desc in field_descs.items():
+        prop = properties.get(field_name)
+        if isinstance(prop, dict):
+            prop["description"] = field_desc
+
+
+def _normalize_union_variant_tag(target: JsonSchemaValue, prop_name: str) -> None:
+    """Drop redundant tag default beside const and require the tag property."""
+
+    props = target.get("properties")
+    if not isinstance(props, dict):
+        return
+    tag_schema = props.get(prop_name)
+    if not (isinstance(tag_schema, dict) and "const" in tag_schema):
+        return
+    if tag_schema.get("default") == tag_schema["const"]:
+        tag_schema.pop("default", None)
+    required = target.get("required")
+    if isinstance(required, list):
+        if prop_name not in required:
+            required.append(prop_name)
+    else:
+        target["required"] = [prop_name]
+
+
+class _TurnDecisionJsonSchema(GenerateJsonSchema):
+    """Presentation-only JSON Schema generator for model-facing turn decisions.
+
+    Strips Pydantic's automatic ``title`` annotations, hides runtime-owned
+    fields on embedded contract models (``_HIDDEN_CONTRACT_SCHEMA_FIELDS``),
+    shortens embedded contract descriptions (``_CONTRACT_SCHEMA_DESCRIPTIONS``),
+    drops OpenAPI ``discriminator`` blocks plus redundant ``default`` beside
+    each union variant's ``action_type`` ``const``, and marks ``action_type``
+    required on every union variant, while leaving internal message contracts
+    and Pydantic validation unchanged.
+    """
+
+    hidden_contract_fields: Mapping[type[BaseModel], frozenset[str]] = (
+        _HIDDEN_CONTRACT_SCHEMA_FIELDS
+    )
+    contract_descriptions: Mapping[
+        type[BaseModel], tuple[Optional[str], Mapping[str, str]]
+    ] = _CONTRACT_SCHEMA_DESCRIPTIONS
+
+    def model_schema(self, schema: core_schema.ModelSchema) -> JsonSchemaValue:
+        json_schema = super().model_schema(schema)
+        model_cls = schema["cls"]
+        if not (isinstance(model_cls, type) and issubclass(model_cls, BaseModel)):
+            return json_schema
+        hidden = self.hidden_contract_fields.get(model_cls)
+        desc_override = self.contract_descriptions.get(model_cls)
+        if not hidden and desc_override is None:
+            return json_schema
+        target = self.resolve_ref_schema(json_schema)
+        if hidden:
+            _validate_hidden_contract_schema_fields({model_cls: hidden})
+            _hide_schema_fields(target, hidden)
+        if desc_override is not None:
+            _apply_schema_descriptions(target, desc_override)
+        return json_schema
+
+    def tagged_union_schema(
+        self, schema: core_schema.TaggedUnionSchema
+    ) -> JsonSchemaValue:
+        json_schema = super().tagged_union_schema(schema)
+        # Strands inlines and removes $defs when building tool specs, leaving
+        # OpenAPI discriminator.mapping pointers dangling; oneOf + each variant's
+        # action_type const still identifies every variant uniquely.
+        discriminator = json_schema.pop("discriminator", None)
+        prop_name = (
+            discriminator.get("propertyName")
+            if isinstance(discriminator, dict)
+            else None
+        )
+        if isinstance(prop_name, str):
+            for choice in json_schema.get("oneOf", ()):
+                if isinstance(choice, dict):
+                    _normalize_union_variant_tag(
+                        self.resolve_ref_schema(choice), prop_name
+                    )
+        return json_schema
+
+    def generate(
+        self,
+        schema: CoreSchema,
+        mode: JsonSchemaMode = "validation",
+    ) -> JsonSchemaValue:
+        json_schema = super().generate(schema, mode=mode)
+        if "{model}" in self.ref_template:
+            ref_prefix = self.ref_template.split("{model}", 1)[0]
+            json_schema = _prune_unreferenced_defs(json_schema, ref_prefix=ref_prefix)
+        return _strip_schema_titles(json_schema)
+
+
+class _ModelTurnSchemaBase(BaseModel):
+    """Base class for model-facing turn-decision models using ``_TurnDecisionJsonSchema``.
+
+    Strands (``convert_pydantic_to_tool_spec``) and the provider libraries
+    (Anthropic, Bedrock, Gemini) call ``cls.model_json_schema()`` with no
+    arguments, so swapping the default generator on the class is the only way
+    the trimmed schema reaches every provider path. Every model-facing
+    turn-decision and payload class must inherit from this base so it receives
+    the presentation-only generator.
+    """
+
+    @classmethod
+    def model_json_schema(
+        cls,
+        by_alias: bool = True,
+        ref_template: str = DEFAULT_REF_TEMPLATE,
+        schema_generator: type[GenerateJsonSchema] = _TurnDecisionJsonSchema,
+        mode: JsonSchemaMode = "validation",
+        *,
+        union_format: Literal["any_of", "primitive_type_array"] = "any_of",
+    ) -> Dict[str, Any]:
+        return super().model_json_schema(
+            by_alias=by_alias,
+            ref_template=ref_template,
+            schema_generator=schema_generator,
+            mode=mode,
+            union_format=union_format,
+        )
+
+
 def _require_agent_turn_decision_selector(schema: Dict[str, Any]) -> None:
     """Keep the compatibility selector required and provider-constrained."""
 
@@ -249,16 +703,16 @@ def _require_agent_turn_decision_selector(schema: Dict[str, Any]) -> None:
         required.append("selected_message_type")
 
 
-class ModelTaskRequestPayload(BaseModel):
-    """Slim model-facing task request payload."""
+class ModelTaskRequestPayload(_ModelTurnSchemaBase):
+    """Task request payload."""
 
     model_config = ConfigDict(extra="forbid")
 
-    problem_statement: str = Field(description="Required task instructions for the delegated worker.")
-    task_plan: Optional[str] = Field(default=None, description="Optional high-level execution plan.")
+    problem_statement: str = Field(description="Task instructions.")
+    task_plan: Optional[str] = Field(default=None, description="High-level plan.")
     thoughts_info: Optional[Union[List[Any], str]] = Field(
         default=None,
-        description="Optional concise notes relevant to the task.",
+        description="Task notes.",
     )
 
     def to_structured_task_payload(self) -> StructuredTaskPayload:
@@ -270,34 +724,34 @@ class ModelTaskRequestPayload(BaseModel):
         )
 
 
-class ModelTaskAnswer(BaseModel):
-    """Model-facing task answer without runtime-only attachment fields."""
+class ModelTaskAnswer(_ModelTurnSchemaBase):
+    """Structured task answer."""
 
     model_config = ConfigDict(extra="forbid")
 
-    message_class: Literal["TaskAnswer"] = Field(
+    message_class: SkipJsonSchema[Literal["TaskAnswer"]] = Field(
         default="TaskAnswer", description="Task Answer"
     )
-    answer: str = Field(description="The final answer string.")
+    answer: str = Field(description="Final answer text.")
     tools_used: List[str] = Field(
-        default_factory=list, description="List of tools used to produce the answer."
+        default_factory=list, description="Tools used."
     )
 
     def to_task_answer(self) -> TaskAnswer:
         return TaskAnswer(answer=self.answer, tools_used=list(self.tools_used))
 
 
-class ModelTaskResponsePayload(BaseModel):
-    """Slim model-facing task response payload."""
+class ModelTaskResponsePayload(_ModelTurnSchemaBase):
+    """Task response payload."""
 
     model_config = ConfigDict(extra="forbid")
 
-    answer: Union[ModelTaskAnswer, str] = Field(description="Required user-visible answer text or TaskAnswer.")
-    errors: Optional[List[str]] = Field(default=None, description="Optional error list.")
-    task_plan: Optional[str] = Field(default=None, description="Optional high-level plan summary.")
+    answer: Union[ModelTaskAnswer, str] = Field(description="User-visible answer or TaskAnswer.")
+    errors: Optional[List[str]] = Field(default=None, description="Errors.")
+    task_plan: Optional[str] = Field(default=None, description="Plan summary.")
     thoughts_info: Optional[Union[List[Any], str]] = Field(
         default=None,
-        description="Optional concise notes relevant to the response.",
+        description="Response notes.",
     )
 
     @field_validator("answer", mode="before")
@@ -320,43 +774,43 @@ class ModelTaskResponsePayload(BaseModel):
         )
 
 
-class ModelTaskQueryPayload(BaseModel):
-    """Slim model-facing TaskQuery payload."""
+class ModelTaskQueryPayload(_ModelTurnSchemaBase):
+    """TaskQuery payload."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    query_type: MessageMetaType = Field(description="Required. `request` or `response`.")
+    query_type: MessageMetaType = Field(description="`request` or `response`.")
     message: str = Field(
         min_length=1,
-        description="Required non-empty clarification request or clarification response text.",
+        description="Non-empty query or response text.",
     )
     query_reason: Optional[TaskQueryReason] = Field(
         default=None,
-        description="Optional machine-readable query reason.",
+        description="Query reason.",
     )
     allowed_decisions: Optional[List[TaskQueryDecision]] = Field(
         default=None,
-        description="Optional allowed structured decisions for recoverable pauses.",
+        description="Allowed pause decisions.",
     )
     recoverable_pause_trigger: Optional[RecoverablePauseTrigger] = Field(
         default=None,
-        description="Optional recoverable runtime pause trigger.",
+        description="Recoverable pause trigger.",
     )
     choice_mode: Optional[Literal["single", "multiple"]] = Field(
         default=None,
-        description="Optional first-class choice UI mode.",
+        description="Choice mode.",
     )
     choices: Optional[List[TaskQueryChoiceOption]] = Field(
         default=None,
-        description="Optional first-class choices to render to the requester.",
+        description="Choice options.",
     )
     allow_free_text: Optional[bool] = Field(
         default=None,
-        description="Whether free-form text responses are allowed in addition to choices.",
+        description="Allow free-text replies with choices.",
     )
     selected_choice_ids: Optional[List[str]] = Field(
         default=None,
-        description="Selected option ids when this is a TaskQuery response.",
+        description="Selected option ids (for responses).",
     )
 
     def to_task_query(self) -> TaskQuery:
@@ -364,31 +818,34 @@ class ModelTaskQueryPayload(BaseModel):
         return TaskQuery(**query_kwargs)
 
 
-class ModelScheduledMessagePayload(BaseModel):
-    """Slim model-facing ScheduledMessage payload: a new schedule.
-
-    It has no schedule id, so the action can only create. Before 2026-10-20 it
-    took one and the store saved over the schedule with that id, owner
-    included, so one person's request could replace another person's
-    schedule. Existing schedules change only through the schedule tools,
-    which check the owner and the version the model read.
-    """
+# It has no schedule id, so the action can only create. Before 2026-10-20 it
+# took one and the store saved over the schedule with that id, owner included,
+# so one person's request could replace another person's schedule. Existing
+# schedules change only through the schedule tools, which check the owner and
+# the version the model read.
+class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
+    """New schedule payload; use schedule tools to edit existing schedules."""
 
     model_config = ConfigDict(extra="forbid")
 
-    payload: ModelTaskRequestPayload = Field(description="Required task request to run when the schedule fires.")
+    payload: ModelTaskRequestPayload = Field(description="Task to run when fired.")
     interval_ms: Optional[int] = Field(
         default=None,
-        description="Optional fixed repeat interval in milliseconds.",
+        description="Repeat interval in ms.",
     )
     cron_expression: Optional[str] = Field(
         default=None,
-        description="Optional cron expression.",
+        description="Cron expression.",
     )
-    repeat_count: Optional[int] = Field(default=1, description="Optional repeat count. `null` means infinite.")
-    next_fire_at: Optional[str] = Field(default=None, description="Optional next-fire timestamp.")
-    created_at: Optional[str] = Field(default=None, description="Optional created-at timestamp.")
-    enabled: Optional[bool] = Field(default=True, description="Optional enabled flag.")
+    repeat_count: Optional[int] = Field(default=1, description="Repeat count (`null` = infinite).")
+    next_fire_at: Optional[str] = Field(
+        default=None,
+        description="ISO-8601 UTC next or one-time fire time.",
+    )
+    created_at: SkipJsonSchema[Optional[str]] = Field(
+        default=None, description="Optional created-at timestamp."
+    )
+    enabled: Optional[bool] = Field(default=True, description="Enabled flag.")
 
     def to_structured_scheduled_message_payload(self) -> StructuredScheduledMessagePayload:
         # The runtime names the new schedule before the outbox saves the action,
@@ -685,34 +1142,36 @@ class StructuredLLMResponse(BaseModel):
 # the model names attachment ids only, never records or storage paths. The same
 # text on every model-facing delegation variant and the runtime action.
 DELEGATION_ATTACHMENT_IDS_DESCRIPTION = (
-    "Optional. Which files the delegated task gets, by attachment_id: ids from Current Request Attachments, "
-    "Conversation Attachments, or the files named with guidance and answers. Leave it out to send this task's "
-    "own files (its request's files and those sent with guidance or answers); [] sends none; a list sends "
-    f"exactly those files (at most {INVENTORY_LIMIT}). An id that is not a file this task may use fails the "
-    "delegation with the list of ids it may use. Never put file paths here."
+    f"Attachment ids for the delegated task (never file paths, max {INVENTORY_LIMIT}). "
+    "Leave it out to send this task's own files; [] sends none; a list sends exactly those files. "
+    "An id this task may not use fails the delegation."
+)
+_SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION = (
+    "Gateway credential collection, signup, or deletion request. "
+    "Use flow='credential_deletion' for user-confirmed deletion forms."
 )
 # One id as a model names it: surrounding spaces removed, never empty.
 DelegatedAttachmentId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
-class ModelDelegateTaskAction(BaseModel):
-    """Slim model-facing runtime action for delegated Task requests."""
+class ModelDelegateTaskAction(_ModelTurnSchemaBase):
+    """Delegate a task."""
 
     model_config = ConfigDict(extra="forbid")
 
     action_type: Literal["delegate_task"] = "delegate_task"
-    task: ModelTaskRequestPayload = Field(description="Task request payload to delegate.")
-    target_named_agent_type: Optional[str] = Field(default=None, description="Named specialist queue to receive the task.")
-    target_agent_name: Optional[str] = Field(default=None, description="Specific agent name to receive the task.")
+    task: ModelTaskRequestPayload = Field(description="Task to delegate.")
+    target_named_agent_type: Optional[str] = Field(default=None, description="Target specialist type.")
+    target_agent_name: Optional[str] = Field(default=None, description="Specific target agent name.")
     check_back_after_minutes: Optional[float] = Field(
         default=None,
         ge=1,
         le=10080,
-        description="Optional. Minutes after which you want to look at this request's delegated tasks again even if not all are done (for example to answer with partial results or stop slow ones). Without it you are woken when every delegated task has ended, or earlier if one fails after automatic retries.",
+        description="Minutes before waking to check unfinished delegated tasks; omit to wait until all end or one fails.",
     )
-    manager_escalation: Optional[ManagerEscalationContext] = Field(
+    manager_escalation: SkipJsonSchema[Optional[ManagerEscalationContext]] = Field(
         default=None,
-        description="Optional worker-origin metadata when delegating to TeamArchitect.",
+        description="Worker escalation metadata for TeamArchitect.",
     )
     attachment_ids: Optional[List[DelegatedAttachmentId]] = Field(
         default=None,
@@ -734,16 +1193,30 @@ class ModelDelegateTaskAction(BaseModel):
         )
 
 
-class ModelManagerEscalationAction(BaseModel):
-    """Worker-facing shortcut for manager-mediated escalation."""
+# TeamLead never escalates to itself, so ModelDelegateTaskAction hides
+# manager_escalation from TeamLead's JSON Schema (while still accepting it if
+# supplied). Specialists use delegate_task with manager_escalation when they
+# must pass explicit attachment_ids to TeamArchitect, so the worker subclass
+# keeps the field visible in the schema.
+class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
+    """Delegate a task."""
+
+    manager_escalation: Optional[ManagerEscalationContext] = Field(
+        default=None,
+        description="Worker escalation metadata for TeamArchitect.",
+    )
+
+
+class ModelManagerEscalationAction(_ModelTurnSchemaBase):
+    """For specialists: escalate to TeamArchitect."""
 
     model_config = ConfigDict(extra="forbid")
 
     action_type: Literal["manager_escalation"] = "manager_escalation"
     task: ModelTaskRequestPayload = Field(
-        description="Task request for TeamArchitect describing the required decision, help, or worker result."
+        description="Task for TeamArchitect describing the decision, help, or result."
     )
-    escalation: ManagerEscalationContext = Field(description="Worker-origin escalation metadata.")
+    escalation: ManagerEscalationContext = Field(description="Escalation metadata.")
 
     def to_runtime_action(self) -> "DelegateTaskAction":
         return DelegateTaskAction(
@@ -754,8 +1227,8 @@ class ModelManagerEscalationAction(BaseModel):
         )
 
 
-class ModelTaskResponseAction(BaseModel):
-    """Slim model-facing runtime action for terminal Task responses."""
+class ModelTaskResponseAction(_ModelTurnSchemaBase):
+    """Return final task answer."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -764,10 +1237,8 @@ class ModelTaskResponseAction(BaseModel):
     suppress_outbound_dispatch: bool = Field(
         default=False,
         description=(
-            "Set true only for top-level timer/scheduled task checks that completed successfully "
-            "and require no user-visible message. Never set true for delegated subtasks, direct "
-            "user requests, or follow-up work. The runtime completes valid silent timer tasks "
-            "locally and suppresses gateway/user delivery."
+            "True only for silent top-level timer/scheduled checks; "
+            "never for subtasks, direct user requests, or follow-ups."
         ),
     )
     after_action_report: Optional[AfterActionReport] = None
@@ -808,8 +1279,8 @@ class ModelTaskResponseAction(BaseModel):
         )
 
 
-class ModelTaskQueryAction(BaseModel):
-    """Slim model-facing runtime action for TaskQuery traffic."""
+class ModelTaskQueryAction(_ModelTurnSchemaBase):
+    """Send or answer a TaskQuery."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -820,8 +1291,8 @@ class ModelTaskQueryAction(BaseModel):
         return TaskQueryAction(task_query=self.task_query.to_task_query())
 
 
-class ModelScheduleMessageAction(BaseModel):
-    """Slim model-facing runtime action that creates a new schedule (never changes one)."""
+class ModelScheduleMessageAction(_ModelTurnSchemaBase):
+    """Create a new schedule."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -834,18 +1305,14 @@ class ModelScheduleMessageAction(BaseModel):
         )
 
 
-class ModelSecureCredentialCollectionAction(BaseModel):
-    """Model-facing action for gateway-assisted credential collection or deletion forms."""
+class ModelSecureCredentialCollectionAction(_ModelTurnSchemaBase):
+    """Open a gateway credential or deletion form."""
 
     model_config = ConfigDict(extra="forbid")
 
     action_type: Literal["secure_credential_collection_request"] = "secure_credential_collection_request"
     secure_credential_collection_request: SecureCredentialCollectionRequest = Field(
-        description=(
-            "Secure credential request to send to the gateway. Use flow='credential_deletion' "
-            "for user-confirmed broker deletion forms. For temporary credentials, set `expires_at` "
-            "(UTC) to pre-fill automatic deletion on the form; never offer a reminder instead."
-        )
+        description=_SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION
     )
 
     def to_runtime_action(self) -> "SecureCredentialCollectionAction":
@@ -854,8 +1321,8 @@ class ModelSecureCredentialCollectionAction(BaseModel):
         )
 
 
-class ModelSignupAutomationAction(BaseModel):
-    """Model-facing action for approved signup automation or manual fallback."""
+class ModelSignupAutomationAction(_ModelTurnSchemaBase):
+    """Run approved signup automation."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -866,8 +1333,8 @@ class ModelSignupAutomationAction(BaseModel):
         return SignupAutomationAction(signup_automation_request=self.signup_automation_request)
 
 
-class ModelNoOpAction(BaseModel):
-    """Model-facing action that records no outbound effect is required."""
+class ModelNoOpAction(_ModelTurnSchemaBase):
+    """No outbound action."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -893,22 +1360,29 @@ ModelTurnAction = Annotated[
 ]
 
 
-class ModelAgentTurnDecision(BaseModel):
-    """Slim model-facing structured-output contract for one ordered runtime action batch."""
+_SUMMARY_FOR_HISTORY_DESCRIPTION = "Brief reason these actions were chosen."
+_COMPATIBLE_TASK_QUERY_DESCRIPTION = (
+    "Required for task_query (non-empty message, query_type request/response); "
+    "never an empty object."
+)
+
+
+class ModelAgentTurnDecision(_ModelTurnSchemaBase):
+    """Ordered runtime action batch."""
 
     model_config = ConfigDict(extra="forbid")
 
     selected_message_type: Literal["AgentTurnDecision"] = Field(
         default="AgentTurnDecision",
-        description="Always `AgentTurnDecision` for runtime action decisions.",
+        description="Always `AgentTurnDecision`.",
     )
     actions: List[ModelTurnAction] = Field(
         min_length=1,
-        description="Ordered runtime actions. Each action completes before the next action begins.",
+        description="Ordered actions run sequentially.",
     )
     summary_for_history: Optional[str] = Field(
         default=None,
-        description="Optional concise runtime-visible summary of why these actions were selected.",
+        description=_SUMMARY_FOR_HISTORY_DESCRIPTION,
     )
 
     @model_validator(mode="after")
@@ -944,7 +1418,7 @@ WORKER_EXCLUDED_ACTION_TYPES = frozenset(
 
 ModelWorkerTurnAction = Annotated[
     Union[
-        ModelDelegateTaskAction,
+        ModelWorkerDelegateTaskAction,
         ModelManagerEscalationAction,
         ModelTaskResponseAction,
         ModelTaskQueryAction,
@@ -956,57 +1430,63 @@ ModelWorkerTurnAction = Annotated[
 
 
 class ModelWorkerTurnDecision(ModelAgentTurnDecision):
-    """``ModelAgentTurnDecision`` for specialists: no credential-form or signup actions."""
+    """Ordered runtime action batch for specialists (no credential-form or signup actions)."""
 
     actions: List[ModelWorkerTurnAction] = Field(  # type: ignore[assignment]
         min_length=1,
-        description="Ordered runtime actions. Each action completes before the next action begins.",
+        description="Ordered actions run sequentially.",
     )
 
 
-class FireworksModelTaskPayload(BaseModel):
-    """Simple Fireworks-facing task payload without unions or discriminators."""
+class FireworksModelTaskPayload(_ModelTurnSchemaBase):
+    """Task payload."""
 
     model_config = ConfigDict(extra="forbid")
 
-    problem_statement: Optional[str] = Field(default=None, description="Required for delegated task requests.")
-    answer: Optional[str] = Field(default=None, description="Required user-visible answer text for task responses.")
-    errors: Optional[List[str]] = Field(default=None, description="Optional response error list.")
-    task_plan: Optional[str] = Field(default=None, description="Optional high-level plan summary.")
-    thoughts_info: Optional[str] = Field(default=None, description="Optional concise notes relevant to the task.")
+    problem_statement: Optional[str] = Field(
+        default=None,
+        description="Required for delegate_task and manager_escalation: task instructions.",
+    )
+    answer: Optional[str] = Field(
+        default=None,
+        description="Required for task_response: user-visible answer.",
+    )
+    errors: Optional[List[str]] = Field(default=None, description="Errors.")
+    task_plan: Optional[str] = Field(default=None, description="Plan summary.")
+    thoughts_info: Optional[str] = Field(default=None, description="Task notes.")
 
 
-class FireworksModelTaskQueryPayload(BaseModel):
-    """Simple Fireworks-facing TaskQuery payload with required semantic fields."""
+class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
+    """TaskQuery payload."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    query_type: Literal["request", "response"] = Field(description="Required. `request` or `response`.")
-    message: str = Field(description="Required non-empty clarification request or clarification response text.")
-    query_reason: Optional[TaskQueryReason] = Field(default=None, description="Optional machine-readable query reason.")
+    query_type: Literal["request", "response"] = Field(description="`request` or `response`.")
+    message: str = Field(description="Non-empty query or response text.")
+    query_reason: Optional[TaskQueryReason] = Field(default=None, description="Query reason.")
     allowed_decisions: Optional[List[TaskQueryDecision]] = Field(
         default=None,
-        description="Optional allowed structured decisions for recoverable pauses.",
+        description="Allowed pause decisions.",
     )
     recoverable_pause_trigger: Optional[RecoverablePauseTrigger] = Field(
         default=None,
-        description="Optional recoverable runtime pause trigger.",
+        description="Recoverable pause trigger.",
     )
     choice_mode: Optional[Literal["single", "multiple"]] = Field(
         default=None,
-        description="Optional first-class choice UI mode.",
+        description="Choice mode.",
     )
     choices: Optional[List[TaskQueryChoiceOption]] = Field(
         default=None,
-        description="Optional first-class choices to render to the requester.",
+        description="Choice options.",
     )
     allow_free_text: Optional[bool] = Field(
         default=None,
-        description="Whether free-form text responses are allowed in addition to choices.",
+        description="Allow free-text replies with choices.",
     )
     selected_choice_ids: Optional[List[str]] = Field(
         default=None,
-        description="Selected option ids when this is a TaskQuery response.",
+        description="Selected option ids (for responses).",
     )
 
     @model_validator(mode="after")
@@ -1017,11 +1497,11 @@ class FireworksModelTaskQueryPayload(BaseModel):
 
 
 class CompatibleModelTaskPayload(FireworksModelTaskPayload):
-    """Provider-compatible task payload without unions or discriminators."""
+    """Task payload."""
 
 
 class CompatibleModelTaskQueryPayload(FireworksModelTaskQueryPayload):
-    """Provider-compatible TaskQuery payload with required semantic fields."""
+    """TaskQuery payload."""
 
 
 CompatibleTurnActionType = Literal[
@@ -1036,58 +1516,49 @@ CompatibleTurnActionType = Literal[
 ]
 
 
-class FireworksModelTurnAction(BaseModel):
-    """Fireworks-compatible schema wrapper for one model-facing runtime action.
-
-    Fireworks rejects `oneOf` and also rejects schema properties that lose their
-    `type` during Strands' schema flattening. This wrapper keeps the provider
-    schema simple, then validates the returned payload through
-    `ModelAgentTurnDecision` before the runtime executes anything.
-    """
+# Fireworks rejects `oneOf` and also rejects schema properties that lose their
+# `type` during Strands' schema flattening. This wrapper keeps the provider
+# schema simple, then validates the returned payload through
+# `ModelAgentTurnDecision` before the runtime executes anything.
+class FireworksModelTurnAction(_ModelTurnSchemaBase):
+    """One runtime action."""
 
     model_config = ConfigDict(extra="forbid")
 
-    action_type: CompatibleTurnActionType = Field(
-        description=(
-            "Required action type: delegate_task, manager_escalation, task_response, "
-            "task_query, schedule_message, secure_credential_collection_request, "
-            "signup_automation_request, or noop."
-        )
-    )
+    action_type: CompatibleTurnActionType = Field(description="Action type.")
     task: Optional[FireworksModelTaskPayload] = Field(default=None, description="Task request or response payload.")
-    target_named_agent_type: Optional[str] = Field(default=None, description="Named specialist queue for delegation.")
-    target_agent_name: Optional[str] = Field(default=None, description="Specific agent name for delegation.")
+    target_named_agent_type: Optional[str] = Field(default=None, description="Target specialist type.")
+    target_agent_name: Optional[str] = Field(default=None, description="Specific target agent name.")
     check_back_after_minutes: Optional[float] = Field(
         default=None,
-        description="Optional minutes after which to look at delegated work again before all of it ends.",
+        description="Minutes before waking to check unfinished delegated tasks; omit to wait until all end or one fails.",
     )
-    manager_escalation: Optional[Dict[str, Any]] = Field(default=None, description="Optional manager escalation metadata.")
-    escalation: Optional[Dict[str, Any]] = Field(default=None, description="Manager escalation payload.")
-    suppress_outbound_dispatch: Optional[bool] = Field(default=None, description="Suppress eligible timer reply delivery.")
-    after_action_report: Optional[Dict[str, Any]] = Field(default=None, description="Optional follow-up report payload.")
+    manager_escalation: SkipJsonSchema[Optional[Dict[str, Any]]] = Field(
+        default=None, description="Worker escalation metadata for TeamArchitect."
+    )
+    escalation: Optional[Dict[str, Any]] = Field(default=None, description="Escalation metadata.")
+    suppress_outbound_dispatch: Optional[bool] = Field(
+        default=None,
+        description="True only for silent top-level timer/scheduled checks.",
+    )
+    after_action_report: Optional[Dict[str, Any]] = Field(default=None, description="Advisory follow-up report.")
     task_query: Optional[FireworksModelTaskQueryPayload] = Field(
         default=None,
-        description=(
-            "Required when action_type is task_query. Must contain query_type (`request` or `response`) "
-            "and a non-empty message. Never provide an empty object."
-        ),
+        description=_COMPATIBLE_TASK_QUERY_DESCRIPTION,
     )
-    scheduled_message: Optional[Dict[str, Any]] = Field(default=None, description="ScheduledMessage payload.")
+    scheduled_message: Optional[Dict[str, Any]] = Field(default=None, description="New schedule payload.")
     secure_credential_collection_request: Optional[SecureCredentialCollectionRequest] = Field(
         default=None,
-        description=(
-            "Secure credential collection or deletion request payload. Set `expires_at` (UTC) to "
-            "propose automatic deletion on the form for temporary credentials; never offer a reminder instead."
-        ),
+        description=_SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION,
     )
     signup_automation_request: Optional[Dict[str, Any]] = Field(
         default=None,
-        description="Signup automation request payload.",
+        description="Approved signup automation request.",
     )
-    reason: Optional[str] = Field(default=None, description="Reason for noop actions. Omit for all other action types.")
+    reason: Optional[str] = Field(default=None, description="Reason for noop only.")
     attachment_ids: Optional[List[str]] = Field(
         default=None,
-        description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION + " Only for action_type delegate_task.",
+        description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION + " Only for delegate_task.",
     )
 
     @model_validator(mode="after")
@@ -1117,31 +1588,28 @@ class FireworksModelTurnAction(BaseModel):
         return self
 
 
+# Keeps action selection as a simple required string instead of exposing a
+# discriminated union to providers that reject or follow that schema poorly.
+# Runtime validation still passes through the canonical `ModelAgentTurnDecision`.
 class CompatibleModelTurnAction(FireworksModelTurnAction):
-    """Provider-compatible schema wrapper for one model-facing runtime action.
-
-    This keeps action selection as a simple required string instead of exposing
-    a discriminated union to providers that reject or follow that schema poorly.
-    Runtime validation still passes through the canonical `ModelAgentTurnDecision`.
-    """
+    """One runtime action."""
 
     task: Optional[CompatibleModelTaskPayload] = Field(default=None, description="Task request or response payload.")
     task_query: Optional[CompatibleModelTaskQueryPayload] = Field(
         default=None,
-        description=(
-            "Required when action_type is task_query. Must contain query_type (`request` or `response`) "
-            "and a non-empty message. Never provide an empty object."
-        ),
+        description=_COMPATIBLE_TASK_QUERY_DESCRIPTION,
     )
 
 
-class FireworksModelAgentTurnDecision(BaseModel):
-    """Fireworks-compatible wrapper for `ModelAgentTurnDecision`.
+# Fireworks-compatible wrapper for `ModelAgentTurnDecision`. Not a relaxed
+# transport contract: only avoids provider-unsupported JSON Schema constructs;
+# the returned object is immediately validated through the canonical model.
+class FireworksModelAgentTurnDecision(_ModelTurnSchemaBase):
+    """Ordered runtime action batch."""
 
-    This is not a relaxed transport contract. It only avoids provider-unsupported
-    JSON Schema constructs; the returned object is immediately validated through
-    the canonical model-facing turn decision.
-    """
+    _canonical_decision_model: ClassVar[type[ModelAgentTurnDecision]] = (
+        ModelAgentTurnDecision
+    )
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1150,14 +1618,14 @@ class FireworksModelAgentTurnDecision(BaseModel):
 
     selected_message_type: str = Field(
         default="AgentTurnDecision",
-        description="Always `AgentTurnDecision` for runtime action decisions.",
+        description="Always `AgentTurnDecision`.",
     )
     actions: List[FireworksModelTurnAction] = Field(
-        description="Ordered runtime actions. Each action completes before the next action begins.",
+        description="Ordered actions run sequentially.",
     )
     summary_for_history: Optional[str] = Field(
         default=None,
-        description="Optional concise runtime-visible summary of why these actions were selected.",
+        description=_SUMMARY_FOR_HISTORY_DESCRIPTION,
     )
 
     @model_validator(mode="after")
@@ -1167,33 +1635,32 @@ class FireworksModelAgentTurnDecision(BaseModel):
         if not self.actions:
             raise ValueError("actions must contain at least one action.")
         try:
-            ModelAgentTurnDecision.model_validate(self.model_dump(exclude_none=True))
+            self._canonical_decision_model.model_validate(
+                self.model_dump(exclude_none=True)
+            )
         except ValidationError as exc:
             raise ValueError(
-                "Action batch does not satisfy the canonical ModelAgentTurnDecision contract: "
+                f"Action batch does not satisfy the canonical {self._canonical_decision_model.__name__} contract: "
                 f"{exc}"
             ) from exc
         return self
 
     def to_model_agent_turn_decision(self) -> ModelAgentTurnDecision:
-        return ModelAgentTurnDecision.model_validate(self.model_dump(exclude_none=True))
+        return self._canonical_decision_model.model_validate(
+            self.model_dump(exclude_none=True)
+        )
 
     def to_runtime_decision(self) -> "StructuredAgentTurnDecision":
         return self.to_model_agent_turn_decision().to_runtime_decision()
 
 
+# Provider-compatible wrapper for `ModelAgentTurnDecision` for OpenAI-compatible
+# routes that follow flat action schemas better than discriminated unions.
 class CompatibleModelAgentTurnDecision(FireworksModelAgentTurnDecision):
-    """Provider-compatible wrapper for `ModelAgentTurnDecision`.
-
-    Some OpenAI-compatible routes accept the canonical schema but follow it
-    poorly when action selection is represented as a discriminated union. This
-    wrapper keeps the provider-facing action schema flat, then validates the
-    returned object through `ModelAgentTurnDecision` before any runtime side
-    effect executes.
-    """
+    """Ordered runtime action batch."""
 
     actions: List[CompatibleModelTurnAction] = Field(
-        description="Ordered runtime actions. Each action completes before the next action begins.",
+        description="Ordered actions run sequentially.",
     )
 
 
@@ -1207,28 +1674,32 @@ CompatibleWorkerTurnActionType = Literal[
 ]
 
 
+# Keeps manager_escalation visible for specialists that attach explicit
+# attachment_ids when escalating via delegate_task, while hiding the two
+# TeamLead-only credential/signup fields (kept as SkipJsonSchema[None] because
+# the parent's validator reads them).
 class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
-    """``CompatibleModelTurnAction`` for specialists (see ``ModelWorkerTurnDecision``).
-
-    The two payload fields stay on the class (the parent's validator reads
-    them) but accept only ``None`` and are left out of the provider schema.
-    """
+    """One runtime action for specialists."""
 
     action_type: CompatibleWorkerTurnActionType = Field(  # type: ignore[assignment]
-        description=(
-            "Required action type: delegate_task, manager_escalation, task_response, "
-            "task_query, schedule_message, or noop."
-        )
+        description="Action type."
+    )
+    manager_escalation: Optional[Dict[str, Any]] = Field(
+        default=None, description="Worker escalation metadata for TeamArchitect."
     )
     secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
     signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
-    """``CompatibleModelAgentTurnDecision`` for specialists."""
+    """Ordered runtime action batch for specialists."""
+
+    _canonical_decision_model: ClassVar[type[ModelAgentTurnDecision]] = (
+        ModelWorkerTurnDecision
+    )
 
     actions: List[CompatibleWorkerTurnAction] = Field(  # type: ignore[assignment]
-        description="Ordered runtime actions. Each action completes before the next action begins.",
+        description="Ordered actions run sequentially.",
     )
 
 

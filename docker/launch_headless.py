@@ -571,7 +571,6 @@ def build_instance_env_defaults(
         "NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS": str(
             config.transport.process_consumer_inactive_threshold_seconds
         ),
-        "NATS_CREDENTIALS_FILE": config.transport.credentials_file or "",
         "DEFAULT_TEAM_ID": config.manager.team_id,
         "DEFAULT_REQUEST_TIMEZONE": config.user.timezone,
         # Local time for every process (log times, local clocks). An ambient

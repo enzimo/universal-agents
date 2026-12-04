@@ -422,6 +422,8 @@ def wire_fact(fact: dict[str, Any]) -> dict[str, Any]:
     }
     if fact.get("invalid_after_utc"):
         wire["expires"] = _timestamp(fact["invalid_after_utc"])
+    if fact.get("summary_text"):
+        wire["summary_text"] = str(fact["summary_text"])
     return wire
 
 

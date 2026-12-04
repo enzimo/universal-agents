@@ -32,6 +32,7 @@ from custom_messages.enums import (
     AfterActionReportReviewStatus,
     ProgressState,
 )
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from knowledge_base.vocabulary import ContributionStatus, NoteStatus
 from storage.config import StorageSettings
 from storage.delegated_task_repository import (
@@ -219,12 +220,13 @@ def _prune_quiet_scheduled_runs(
     delivery_in = _placeholders(dialect, len(QUIET_TIMER_DELIVERY_STATES))
     status_in = _placeholders(dialect, len(FINISHED_TURN_STATUSES))
     where_sql = (
-        f"requester_type = 'timer_req' "
+        f"(requester_type = 'timer_req' OR delivery_mode = {p}) "
         f"AND (delivery_state IN ({delivery_in}) OR delivery_state IS NULL) "
         f"AND task_status IN ({status_in}) "
         f"AND (updated_at < {p} OR (updated_at IS NULL AND created_at < {p}))"
     )
     where_params: tuple[Any, ...] = (
+        MEMORY_REVIEW_DELIVERY_MODE,
         *QUIET_TIMER_DELIVERY_STATES,
         *FINISHED_TURN_STATUSES,
         ctx.cutoff_iso,

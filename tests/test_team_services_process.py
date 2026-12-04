@@ -70,22 +70,35 @@ class _Adapter:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost", [LockLost("another instance took the lock"), LockConnectionClosed("NATS closed")])
-async def test_losing_the_lock_ends_the_process_with_exit_code_1(monkeypatch, caplog, lost: LockLost) -> None:
+async def test_losing_the_lock_ends_the_process_with_exit_code_1(monkeypatch, caplog, tmp_path, lost: LockLost) -> None:
     """The launcher's supervisor sees the exit and stops the team, rather than two instances serving."""
 
     async def serve_team(_host, _team, _stop, _families, **_kwargs) -> None:
         raise lost
 
+    async def _fake_start(report: bool = False) -> None:
+        return None
+
     monkeypatch.setattr(process, "NatsTransportAdapter", _Adapter)
-    monkeypatch.setattr(process, "MessageHost", lambda *_args, **_kwargs: SimpleNamespace(clock=None, nc=None))
+    monkeypatch.setattr(
+        process,
+        "MessageHost",
+        lambda *_args, **_kwargs: SimpleNamespace(clock=None, nc=None, start=_fake_start),
+    )
     monkeypatch.setattr(process, "team_operations", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(process, "serve_team", serve_team)
+    from runtime_settings.instance_layout import InstanceLayout
+    from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
+
+    layout = InstanceLayout.at(tmp_path)
+    boot_path = host_bootstrap_nats_path(layout, process.TEAM_SERVICES_RUNTIME)
+    boot_path.parent.mkdir(parents=True, exist_ok=True)
+    boot_path.write_text("{}", encoding="utf-8")
     transport = SimpleNamespace(nats_servers=["nats://127.0.0.1:4222"], nats_url=None, subject_prefix="ua",
-                                nats_user=None, nats_password=None, credentials_file=None,
                                 nats=SimpleNamespace(credential_lifetime_seconds=3600))
     config = SimpleNamespace(manager=SimpleNamespace(team_id="team_one", named_agent_type="TeamArchitect"),
                              transport=transport, instance_name="test",
-                             layout=None)
+                             layout=layout)
     with pytest.raises(SystemExit) as exited:
         await process.run_team_services(config)  # type: ignore[arg-type]
     assert exited.value.code == 1
@@ -677,7 +690,7 @@ async def test_c20_dead_letter_family_does_not_block_svc_team_serving_on_large_s
 
 
 @pytest.mark.asyncio
-async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_code_1(monkeypatch, caplog) -> None:
+async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_code_1(monkeypatch, caplog, tmp_path) -> None:
     """The adapter's unexpected-close handler stops serving at once; the adapter still closes."""
 
     adapters: list[Any] = []
@@ -692,17 +705,30 @@ async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_co
         adapters[0].on_unexpected_close(RuntimeError("nats: 'Authorization Violation'"))
         await asyncio.wait_for(stop.wait(), timeout=5)
 
+    async def _fake_start(report: bool = False) -> None:
+        return None
+
     monkeypatch.setattr(process, "NatsTransportAdapter", ClosingAdapter)
-    monkeypatch.setattr(process, "MessageHost", lambda *_args, **_kwargs: SimpleNamespace(clock=None, nc=None))
+    monkeypatch.setattr(
+        process,
+        "MessageHost",
+        lambda *_args, **_kwargs: SimpleNamespace(clock=None, nc=None, start=_fake_start),
+    )
     monkeypatch.setattr(process, "team_operations", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(process, "serve_team", serve_team)
     # The forced-exit watchdog would call os._exit in the test process after the grace.
     monkeypatch.setattr(process, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+    from runtime_settings.instance_layout import InstanceLayout
+    from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
+
+    layout = InstanceLayout.at(tmp_path)
+    boot_path = host_bootstrap_nats_path(layout, process.TEAM_SERVICES_RUNTIME)
+    boot_path.parent.mkdir(parents=True, exist_ok=True)
+    boot_path.write_text("{}", encoding="utf-8")
     transport = SimpleNamespace(nats_servers=["nats://127.0.0.1:4222"], nats_url=None, subject_prefix="ua",
-                                nats_user=None, nats_password=None, credentials_file=None,
                                 nats=SimpleNamespace(credential_lifetime_seconds=3600))
     config = SimpleNamespace(manager=SimpleNamespace(team_id="team_one", named_agent_type="TeamArchitect"),
-                             transport=transport, instance_name="test", layout=None)
+                             transport=transport, instance_name="test", layout=layout)
     with pytest.raises(SystemExit) as exited:
         await process.run_team_services(config)  # type: ignore[arg-type]
     assert exited.value.code == 1

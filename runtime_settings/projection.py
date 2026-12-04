@@ -65,9 +65,6 @@ def _project_transport(*, transport_cfg: dict[str, Any]) -> dict[str, Any]:
             "process_consumer_inactive_threshold_seconds",
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         ),
-        "nats_credentials_file": transport_cfg.get(
-            "credentials_file", TRANSPORT_DEFAULTS.credentials_file.value
-        ),
     }
 
 

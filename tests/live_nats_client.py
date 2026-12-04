@@ -83,18 +83,12 @@ def nats_transport_config_from_env(
 
 
 def nats_connect_options(config: NatsTransportConfig) -> dict[str, Any]:
-    """``nats.connect`` arguments for ``config``'s servers and login, as the transport adapter passes them.
-
-    For a test helper's own plain connection to the live server. The credentials file counts
-    too: a server that accepts only that file refuses a connection without it.
-    """
+    """``nats.connect`` arguments for ``config``'s servers and operator-mode JWT credential source."""
 
     options: dict[str, Any] = {"servers": list(config.servers)}
     if config.credential_source is not None:
         options["user_jwt_cb"] = config.credential_source.user_jwt_cb
         options["signature_cb"] = config.credential_source.signature_cb
-    elif config.credentials_file:
-        options["user_credentials"] = config.credentials_file
     return options
 
 

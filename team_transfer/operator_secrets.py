@@ -120,8 +120,8 @@ def _saved_config(source: ExportSource) -> Any:
 
     Whether the instance targets a local or external NATS server is decided from
     these settings plus the instance's environment (``_environment``):
-    ``uses_local_nats_endpoint`` reads ``NATS_CREDENTIALS_FILE``, ``NATS_SERVERS``,
-    and ``NATS_URL`` ahead of the saved addresses.
+    ``uses_local_nats_endpoint`` reads ``NATS_SERVERS`` and ``NATS_URL`` ahead of
+    the saved addresses.
     """
 
     from assistant_gateway.config import GatewayInstanceConfig

@@ -1447,6 +1447,482 @@ def test_model_facing_query_response_defaults_are_not_repairs_after_outbox_stora
     )
 
 
+@pytest.mark.parametrize(
+    ("action_payload", "payload_key", "repair_code"),
+    [
+        (
+            {
+                "action_type": "secure_credential_collection_request",
+                "secure_credential_collection_request": {
+                    "service_name": "Acme Cloud",
+                    "credential_key": "acme_api_token",
+                    "purpose": "Query Acme Cloud.",
+                },
+            },
+            "secure_credential_collection_request",
+            "secure_credential_request_parent_task_id_filled",
+        ),
+        (
+            {
+                "action_type": "signup_automation_request",
+                "signup_automation_request": {
+                    "service_name": "Acme Cloud",
+                    "signup_url": "https://acme.example.com/signup",
+                    "credential_key": "acme_signup",
+                },
+            },
+            "signup_automation_request",
+            "signup_automation_request_parent_task_id_filled",
+        ),
+    ],
+    ids=["secure_credential_collection", "signup_automation"],
+)
+def test_credential_and_signup_actions_persist_parent_task_id_across_restart_without_repair(
+    tmp_path,
+    action_payload,
+    payload_key,
+    repair_code,
+) -> None:
+    """_supply_reply_linkage persists parent_task_id in the outbox and avoids repair anomalies."""
+    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    info = manager.get_task_info(parent.task_id)
+    assert info is not None
+    agent = _make_agent(
+        tmp_path,
+        task_manager=manager,
+        turn_action_outbox={
+            "max_auto_attempts": 3,
+            "initial_retry_delay_seconds": 0.0,
+            "max_retry_delay_seconds": 0.0,
+            "retry_jitter_ratio": 0.0,
+        },
+    )
+    agent.team_comms.send_message = AsyncMock(
+        side_effect=TimeoutError("broker publish timed out before restart")
+    )
+
+    model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
+    decision = agent._turn_decision_from_structured_output(model_decision)
+    assert decision is not None
+
+    with pytest.raises(TurnActionRecoveryScheduled):
+        asyncio.run(
+            agent._execute_turn_decision_outbox(
+                decision=decision,
+                incoming_content=parent,
+                incoming_header=info.header,
+                incoming_meta=info.meta,
+            )
+        )
+
+    batch = next(iter(manager.execution_state.turn_action_batches.values()))
+    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
+    assert repair_code not in agent._runtime_repair_anomaly_counts
+
+    # Simulate a process restart: reload the same SQLite outbox DB on a fresh TaskManager/agent.
+    restarted_manager = _make_task_manager(tmp_path)
+    restarted_manager.restore_runtime_state()
+    restarted_record = restarted_manager.get_turn_action_record(stored.action_id)
+    assert restarted_record is not None
+    assert (
+        restarted_record.payload_json["action"][payload_key]["parent_task_id"]
+        == parent.task_id
+    )
+    restarted_manager.mark_turn_action_record(
+        restarted_record.action_id,
+        next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    )
+    restarted_agent = _make_agent(tmp_path, task_manager=restarted_manager)
+    published_messages = []
+
+    async def record_send_message(*, message, routing_key):
+        published_messages.append((message, routing_key))
+
+    restarted_agent.team_comms.send_message = AsyncMock(side_effect=record_send_message)
+
+    retried = asyncio.run(restarted_agent._drain_due_turn_action_outbox())
+
+    assert retried is True
+    assert len(published_messages) == 1
+    dispatched_envelope, _ = published_messages[0]
+    assert dispatched_envelope.msg_content.parent_task_id == parent.task_id
+    assert repair_code not in restarted_agent._runtime_repair_anomaly_counts
+    completed_record = restarted_manager.get_turn_action_record(stored.action_id)
+    assert completed_record is not None
+    assert completed_record.status == "completed"
+
+
+@pytest.mark.parametrize(
+    ("action_payload", "payload_key"),
+    [
+        (
+            {
+                "action_type": "secure_credential_collection_request",
+                "secure_credential_collection_request": {
+                    "service_name": "Acme Cloud",
+                    "credential_key": "acme_api_token",
+                    "purpose": "Query Acme Cloud.",
+                },
+            },
+            "secure_credential_collection_request",
+        ),
+        (
+            {
+                "action_type": "signup_automation_request",
+                "signup_automation_request": {
+                    "service_name": "Acme Cloud",
+                    "signup_url": "https://acme.example.com/signup",
+                    "credential_key": "acme_signup",
+                },
+            },
+            "signup_automation_request",
+        ),
+    ],
+    ids=["secure_credential_collection", "signup_automation"],
+)
+def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent(
+    tmp_path,
+    action_payload,
+    payload_key,
+) -> None:
+    """Non-Task incoming messages (TaskQuery and SecureCredentialCollectionResult) fill parent_task_id from source_task_id; first attempt and replay agree."""
+    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+
+    # Part 1: incoming TaskQuery — _supply_reply_linkage fills parent_task_id from
+    # _history_task_id_for_content before outbox save (even though _validate_task_turn_llm_output
+    # then rejects non-TaskQuery responses on a TaskQuery turn).
+    tq_dir = tmp_path / "task_query"
+    tq_dir.mkdir()
+    manager_tq = _make_task_manager(tq_dir)
+    parent_tq = _add_active_parent_task(manager_tq)
+    info_tq = manager_tq.get_task_info(parent_tq.task_id)
+    assert info_tq is not None
+    incoming_query = TaskQuery(
+        task_query_id="query_worker_direct",
+        parent_task_id=parent_tq.task_id,
+        query_type=MessageMetaType.REQUEST,
+        message="Need Acme credentials before continuing.",
+    )
+    agent_tq = _make_agent(tq_dir, task_manager=manager_tq)
+    single_model_decision = ModelAgentTurnDecision.model_validate(
+        {"actions": [action_payload]}
+    )
+    decision_tq = agent_tq._turn_decision_from_structured_output(single_model_decision)
+    assert decision_tq is not None
+
+    with pytest.raises(TurnActionRecoveryScheduled):
+        asyncio.run(
+            agent_tq._execute_turn_decision_outbox(
+                decision=decision_tq,
+                incoming_content=incoming_query,
+                incoming_header=info_tq.header,
+                incoming_meta=info_tq.meta,
+            )
+        )
+    tq_batch = next(iter(manager_tq.execution_state.turn_action_batches.values()))
+    (tq_stored,) = manager_tq.list_turn_action_records(tq_batch.batch_id)
+    assert tq_stored.payload_json["action"][payload_key]["parent_task_id"] == parent_tq.task_id
+    assert agent_tq._runtime_repair_anomaly_counts == {}
+
+    # Part 2: non-Task incoming message that dispatches through the outbox
+    # (SecureCredentialCollectionResult): first attempt succeeds with parent_task_id
+    # and activates the external wait barrier, and a failed first attempt replays with
+    # the exact same parent_task_id.
+    direct_dir = tmp_path / "direct_non_task"
+    direct_dir.mkdir()
+    manager_direct = _make_task_manager(direct_dir)
+    parent_direct = _add_active_parent_task(manager_direct)
+    info_direct = manager_direct.get_task_info(parent_direct.task_id)
+    assert info_direct is not None
+    incoming_result_direct = SecureCredentialCollectionResult(
+        credential_request_id="cred_prev_1",
+        parent_task_id=parent_direct.task_id,
+        service_name="Prev Service",
+        credential_key="prev_key",
+        status="credential_stored",
+    )
+    agent_direct = _make_agent(direct_dir, task_manager=manager_direct)
+    direct_published = []
+
+    async def capture_direct(*, message, routing_key):
+        direct_published.append((message, routing_key))
+
+    agent_direct.team_comms.send_message = AsyncMock(side_effect=capture_direct)
+    multi_model_decision = ModelAgentTurnDecision.model_validate(
+        {
+            "actions": [
+                action_payload,
+                {
+                    "action_type": "noop",
+                    "reason": "Trailing action blocked by external wait barrier.",
+                },
+            ]
+        }
+    )
+    decision_direct = agent_direct._turn_decision_from_structured_output(multi_model_decision)
+    assert decision_direct is not None
+
+    asyncio.run(
+        agent_direct._execute_turn_decision_outbox(
+            decision=decision_direct,
+            incoming_content=incoming_result_direct,
+            incoming_header=info_direct.header,
+            incoming_meta=info_direct.meta,
+        )
+    )
+    assert len(direct_published) == 1
+    first_attempt_env, _ = direct_published[0]
+    assert first_attempt_env.msg_content.parent_task_id == parent_direct.task_id
+    assert agent_direct._runtime_repair_anomaly_counts == {}
+    direct_batch = next(iter(manager_direct.execution_state.turn_action_batches.values()))
+    direct_records = manager_direct.list_turn_action_records(direct_batch.batch_id)
+    assert direct_records[0].payload_json["action"][payload_key]["parent_task_id"] == parent_direct.task_id
+    assert direct_records[0].status == "completed"
+    assert direct_records[1].status == "blocked"
+
+    # Part 3: failed first attempt on a non-Task incoming message and restart replay
+    # agree on parent_task_id.
+    replay_dir = tmp_path / "replay_non_task"
+    replay_dir.mkdir()
+    manager_replay = _make_task_manager(replay_dir)
+    parent_replay = _add_active_parent_task(manager_replay)
+    info_replay = manager_replay.get_task_info(parent_replay.task_id)
+    assert info_replay is not None
+    incoming_result_replay = SecureCredentialCollectionResult(
+        credential_request_id="cred_prev_2",
+        parent_task_id=parent_replay.task_id,
+        service_name="Prev Service",
+        credential_key="prev_key",
+        status="credential_stored",
+    )
+    agent_replay = _make_agent(
+        replay_dir,
+        task_manager=manager_replay,
+        turn_action_outbox={
+            "max_auto_attempts": 3,
+            "initial_retry_delay_seconds": 0.0,
+            "max_retry_delay_seconds": 0.0,
+            "retry_jitter_ratio": 0.0,
+        },
+    )
+    agent_replay.team_comms.send_message = AsyncMock(
+        side_effect=TimeoutError("broker publish timed out on non-Task turn")
+    )
+    decision_replay = agent_replay._turn_decision_from_structured_output(single_model_decision)
+    assert decision_replay is not None
+
+    with pytest.raises(TurnActionRecoveryScheduled):
+        asyncio.run(
+            agent_replay._execute_turn_decision_outbox(
+                decision=decision_replay,
+                incoming_content=incoming_result_replay,
+                incoming_header=info_replay.header,
+                incoming_meta=info_replay.meta,
+            )
+        )
+    replay_batch = next(iter(manager_replay.execution_state.turn_action_batches.values()))
+    (stored,) = manager_replay.list_turn_action_records(replay_batch.batch_id)
+    assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent_replay.task_id
+    assert agent_replay._runtime_repair_anomaly_counts == {}
+
+    restarted_manager = _make_task_manager(replay_dir)
+    restarted_manager.restore_runtime_state()
+    restarted_manager.mark_turn_action_record(
+        stored.action_id,
+        next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    )
+    restarted_agent = _make_agent(replay_dir, task_manager=restarted_manager)
+    replayed_messages = []
+
+    async def capture_replay(*, message, routing_key):
+        replayed_messages.append((message, routing_key))
+
+    restarted_agent.team_comms.send_message = AsyncMock(side_effect=capture_replay)
+    assert asyncio.run(restarted_agent._drain_due_turn_action_outbox()) is True
+    assert len(replayed_messages) == 1
+    replayed_env, _ = replayed_messages[0]
+    assert replayed_env.msg_content.parent_task_id == parent_replay.task_id
+    assert restarted_agent._runtime_repair_anomaly_counts == {}
+
+
+@pytest.mark.parametrize(
+    ("action_payload", "payload_key"),
+    [
+        (
+            {
+                "action_type": "secure_credential_collection_request",
+                "secure_credential_collection_request": {
+                    "parent_task_id": "",
+                    "service_name": "Acme Cloud",
+                    "credential_key": "acme_api_token",
+                    "purpose": "Query Acme Cloud.",
+                },
+            },
+            "secure_credential_collection_request",
+        ),
+        (
+            {
+                "action_type": "signup_automation_request",
+                "signup_automation_request": {
+                    "parent_task_id": "   ",
+                    "service_name": "Acme Cloud",
+                    "signup_url": "https://acme.example.com/signup",
+                    "credential_key": "acme_signup",
+                },
+            },
+            "signup_automation_request",
+        ),
+    ],
+    ids=["secure_credential_empty", "signup_whitespace"],
+)
+def test_credential_and_signup_empty_parent_task_id_filled_without_anomaly(
+    tmp_path,
+    action_payload,
+    payload_key,
+) -> None:
+    """Empty or whitespace parent_task_id is treated like missing (no repair anomaly)."""
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    info = manager.get_task_info(parent.task_id)
+    assert info is not None
+    agent = _make_agent(tmp_path, task_manager=manager)
+    published = []
+
+    async def capture(*, message, routing_key):
+        published.append((message, routing_key))
+
+    agent.team_comms.send_message = AsyncMock(side_effect=capture)
+    model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
+    decision = agent._turn_decision_from_structured_output(model_decision)
+    assert decision is not None
+
+    asyncio.run(
+        agent._execute_turn_decision_outbox(
+            decision=decision,
+            incoming_content=parent,
+            incoming_header=info.header,
+            incoming_meta=info.meta,
+        )
+    )
+    assert len(published) == 1
+    assert published[0][0].msg_content.parent_task_id == parent.task_id
+    batch = next(iter(manager.execution_state.turn_action_batches.values()))
+    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
+    assert agent._runtime_repair_anomaly_counts == {}
+
+
+@pytest.mark.parametrize(
+    ("action_payload", "payload_key", "expected_event", "request_id_key"),
+    [
+        (
+            {
+                "action_type": "secure_credential_collection_request",
+                "secure_credential_collection_request": {
+                    "credential_request_id": "cred_req_injected_1",
+                    "parent_task_id": "task_other_person_or_task",
+                    "service_name": "Acme Cloud",
+                    "credential_key": "acme_api_token",
+                    "purpose": "Query Acme Cloud.",
+                },
+            },
+            "secure_credential_collection_request",
+            "secure_credential_request_parent_task_id_corrected",
+            "credential_request_id",
+        ),
+        (
+            {
+                "action_type": "signup_automation_request",
+                "signup_automation_request": {
+                    "signup_request_id": "signup_req_injected_1",
+                    "parent_task_id": "task_other_person_or_task",
+                    "service_name": "Acme Cloud",
+                    "signup_url": "https://acme.example.com/signup",
+                    "credential_key": "acme_signup",
+                },
+            },
+            "signup_automation_request",
+            "signup_automation_request_parent_task_id_corrected",
+            "signup_request_id",
+        ),
+    ],
+    ids=["secure_credential_mismatch", "signup_mismatch"],
+)
+def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorded(
+    tmp_path,
+    action_payload,
+    payload_key,
+    expected_event,
+    request_id_key,
+) -> None:
+    """Supplied mismatched parent_task_id is overwritten from source task, recorded once, and replay agrees."""
+    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    info = manager.get_task_info(parent.task_id)
+    assert info is not None
+    agent = _make_agent(
+        tmp_path,
+        task_manager=manager,
+        turn_action_outbox={
+            "max_auto_attempts": 3,
+            "initial_retry_delay_seconds": 0.0,
+            "max_retry_delay_seconds": 0.0,
+            "retry_jitter_ratio": 0.0,
+        },
+    )
+    agent.team_comms.send_message = AsyncMock(
+        side_effect=TimeoutError("broker publish timed out")
+    )
+    model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
+    decision = agent._turn_decision_from_structured_output(model_decision)
+    assert decision is not None
+
+    with pytest.raises(TurnActionRecoveryScheduled):
+        asyncio.run(
+            agent._execute_turn_decision_outbox(
+                decision=decision,
+                incoming_content=parent,
+                incoming_header=info.header,
+                incoming_meta=info.meta,
+            )
+        )
+
+    batch = next(iter(manager.execution_state.turn_action_batches.values()))
+    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
+    assert agent._runtime_repair_anomaly_counts == {expected_event: 1}
+    recorded = agent._runtime_repair_anomalies[-1]
+    assert recorded["event"] == expected_event
+    assert recorded["related_task_id"] == parent.task_id
+    assert recorded["details"][request_id_key] == action_payload[payload_key][request_id_key]
+    assert recorded["details"]["supplied_parent_task_id"] == "task_other_person_or_task"
+    assert recorded["details"]["expected_parent_task_id"] == parent.task_id
+
+    restarted_manager = _make_task_manager(tmp_path)
+    restarted_manager.restore_runtime_state()
+    restarted_manager.mark_turn_action_record(
+        stored.action_id,
+        next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    )
+    restarted_agent = _make_agent(tmp_path, task_manager=restarted_manager)
+    published = []
+
+    async def capture(*, message, routing_key):
+        published.append((message, routing_key))
+
+    restarted_agent.team_comms.send_message = AsyncMock(side_effect=capture)
+    assert asyncio.run(restarted_agent._drain_due_turn_action_outbox()) is True
+    assert len(published) == 1
+    assert published[0][0].msg_content.parent_task_id == parent.task_id
+    assert restarted_agent._runtime_repair_anomaly_counts == {}
+
+
 def test_model_facing_task_response_preserves_gateway_metadata_and_route(
     tmp_path,
 ) -> None:
@@ -2869,3 +3345,72 @@ def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> 
     reloaded.restore_runtime_state()
     assert reloaded.get_turn_action_batch(batch.batch_id) is not None
     assert reloaded.read_runtime_resume_directive(parent.task_id) is None
+
+
+@pytest.mark.parametrize("explicit_suppress", [False, True])
+@pytest.mark.parametrize(
+    "requester_type",
+    [RequesterType.AGENT_REQUESTER, RequesterType.TIMER_REQUESTER],
+)
+def test_suppressed_memory_review_outbox_closes_protocol1_custody(
+    tmp_path,
+    explicit_suppress: bool,
+    requester_type: RequesterType,
+) -> None:
+    """Outbox execution of a no-reply memory review task closes Protocol 1 custody without legacy transport."""
+    from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
+
+    manager = _make_task_manager(tmp_path, owner_id="memreview_1")
+    task = Task(
+        task_id="task_memory_review_outbox",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Summarize long facts.",
+    )
+    header = MessageHeader(
+        from_agent_id="lead_1",
+        to_routing_path="memreview_1",
+        response_routing_key="lead_1",
+    )
+    meta = MessageMeta(
+        from_agent_name="lead_1",
+        requester_type=requester_type,
+        is_response_requested=False,
+        gateway_context=GatewayContext(delivery_mode=MEMORY_REVIEW_DELIVERY_MODE),
+    )
+    assert manager.add_task(task, header, meta, owner_person_id=None)
+    assert manager.get_next_task_to_process() == task.task_id
+    assert manager.update_main_task_state(task.task_id, ProgressState.IN_PROGRESS, _now())
+    bind_task(task.task_id)
+
+    agent = _make_agent(tmp_path, task_manager=manager)
+    sent_results: list[dict] = []
+    closed_tasks: list[str] = []
+
+    async def _send_result(**kwargs) -> None:
+        sent_results.append(kwargs)
+
+    agent._protocol1_work_bridge = SimpleNamespace(send_delegated_task_result=_send_result)
+    agent._protocol1_custody_coordinator = SimpleNamespace(record_task_closed=closed_tasks.append)
+
+    action: dict = {"action_type": "task_response", "task": {"answer": "Done."}}
+    if explicit_suppress:
+        action["suppress_outbound_dispatch"] = True
+    decision = ModelAgentTurnDecision.model_validate({"actions": [action]}).to_runtime_decision()
+    info = manager.get_task_info(task.task_id)
+    assert info is not None
+
+    asyncio.run(
+        agent._execute_turn_decision_outbox(
+            decision=decision,
+            incoming_content=task,
+            incoming_header=info.header,
+            incoming_meta=info.meta,
+        )
+    )
+
+    assert len(sent_results) == 1
+    assert sent_results[0]["requester_agent_id"] == "lead_1"
+    assert sent_results[0]["task"].task_id == task.task_id
+    assert closed_tasks == [task.task_id]
+    assert agent.team_comms.send_message.await_count == 0
+    assert manager.get_task_info(task.task_id) is None

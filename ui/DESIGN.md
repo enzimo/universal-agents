@@ -994,7 +994,10 @@ that leads to it (owner's request 2026-10-12).
   (**Full** or **Basic**).
 - Memories uses compact secondary tabs for **Personal** and **Team**. Render
   active facts as a readable list with tags, a local-time update label, optional
-  expiration, and actions aligned to the right. Personal facts expose **Edit**
+  expiration, and actions aligned to the right. When a fact has a current
+  background summary, show it as a read-only muted secondary line beneath the
+  full fact text labeled `Short version agents see: <summary>` (omitted when
+  absent, and not editable in the inline editor). Personal facts expose **Edit**
   and **Delete** to their owner. Team facts remain readable to active team
   members, but only administrators receive mutation actions from the gateway;
   the browser must not infer administrator access from client state.

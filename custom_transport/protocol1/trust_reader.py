@@ -118,7 +118,6 @@ def trust_reader_transport_config(
         name=f"{config.instance_name}-{reader_id}",
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=False,
-        credentials_file=transport.credentials_file,
         credential_source=credential_source,
         reply_inbox_runtime=reader_id,
         connect_timeout=2.0,

@@ -1400,6 +1400,7 @@ class WebsiteOperationsApplication:
             scope=scope,
             memory_id=fact.memory_id,
             fact_text=fact.fact_text,
+            summary_text=fact.summary_text,
             tags=tuple(fact.tags),
             valid_from_utc=fact.valid_from_utc,
             invalid_after_utc=fact.invalid_after_utc,

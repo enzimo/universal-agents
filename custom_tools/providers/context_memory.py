@@ -36,6 +36,7 @@ from custom_tools.tool_results import failed
 from id_generation import (
     new_id,
 )
+from storage.conversation_repository import is_memory_review_turn
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +172,9 @@ def get_conversation_turns(
             limit=limit,
             created_after=created_after or None,
             created_before=created_before or None,
+            include_memory_review_turns=False,
         )
+        turns = [turn for turn in turns if not is_memory_review_turn(turn)]
         return json.dumps(
             {
                 "conversation_id": conversation_id,
@@ -405,9 +408,12 @@ def create_focused_conversation(
             conversation_id=resolved_source_conversation_id,
             start_turn=1,
             limit=200,
+            include_memory_review_turns=False,
         )
         source_turns = [
-            turn for turn in source_turns if turn.get("task_id") != current_task_id
+            turn
+            for turn in source_turns
+            if turn.get("task_id") != current_task_id and not is_memory_review_turn(turn)
         ]
         if selected_indexes is not None:
             selected_turns = [
@@ -559,7 +565,9 @@ def get_conversation_context_slice(
             conversation_id=conversation_id,
             start_turn=safe_start,
             limit=safe_limit + 1,
+            include_memory_review_turns=False,
         )
+        rows = [turn for turn in rows if not is_memory_review_turn(turn)]
         has_more = len(rows) > safe_limit
         visible_rows = rows[:safe_limit]
         next_start_turn = None
@@ -691,6 +699,7 @@ def compact_conversation_context(
                 include_pending_delivery=False,
                 after_turn_index=summarized_through,
             )
+            turns = [turn for turn in turns if not is_memory_review_turn(turn)]
             latest_turn = max(
                 [int(turn.get("turn_index") or 0) for turn in turns]
                 or [summarized_through]

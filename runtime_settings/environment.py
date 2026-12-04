@@ -198,8 +198,6 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         config["transport"]["process_consumer_inactive_threshold_seconds"] = float(
             env_value or "0"
         )
-    if env_value := os.getenv("NATS_CREDENTIALS_FILE"):
-        config["transport"]["credentials_file"] = env_value
 
     # LLM settings
     if env_value := os.getenv("LLM_PROVIDER"):

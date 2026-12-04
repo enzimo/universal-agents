@@ -32,6 +32,7 @@ from custom_tools.providers.changes import PROVIDER as CHANGES_PROVIDER
 from custom_tools.providers.communication import PROVIDER as COMMUNICATION_PROVIDER
 from custom_tools.providers.context_memory import CONVERSATIONS_PROVIDER, OWN_CONTEXT_PROVIDER
 from custom_tools.providers.memory import PROVIDER as MEMORY_PROVIDER
+from custom_tools.providers.memory_read import PROVIDER as MEMORY_READ_PROVIDER
 from custom_tools.providers.diagnostics import PROVIDER as DIAGNOSTICS_PROVIDER
 from custom_tools.providers.execution_control import PROVIDER as EXECUTION_CONTROL_PROVIDER
 from custom_tools.providers.execution_plan import PROVIDER as EXECUTION_PLAN_PROVIDER
@@ -104,6 +105,7 @@ TOOL_PROVIDERS = (
     COMMUNICATION_PROVIDER,
     OWN_CONTEXT_PROVIDER,
     CONVERSATIONS_PROVIDER,
+    MEMORY_READ_PROVIDER,
     MEMORY_PROVIDER,
     KNOWLEDGE_PROVIDER,
     KNOWLEDGE_CURATION_PROVIDER,

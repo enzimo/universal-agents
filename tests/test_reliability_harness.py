@@ -13,14 +13,19 @@ def test_live_nats_transport_config_uses_standard_auth_environment(monkeypatch) 
     monkeypatch.delenv("NATS_USER_FILE", raising=False)
     monkeypatch.delenv("NATS_PASSWORD", raising=False)
     monkeypatch.delenv("NATS_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("NATS_CREDENTIALS_FILE", raising=False)
+    monkeypatch.delenv("NATS_CREDENTIALS_FILE_FILE", raising=False)
     monkeypatch.setenv("NATS_URL", "nats://nats.example.test:4222")
-    monkeypatch.setenv("NATS_CREDENTIALS_FILE", "/run/secrets/live-nats.creds")
 
     config = nats_transport_config_from_env()
 
     assert config.servers == ["nats://nats.example.test:4222"]
-    assert config.credentials_file == "/run/secrets/live-nats.creds"
 
+    monkeypatch.setenv("NATS_CREDENTIALS_FILE", "/run/secrets/live-nats.creds")
+    with pytest.raises(ValueError, match="Removed shared NATS login variable"):
+        nats_transport_config_from_env()
+
+    monkeypatch.delenv("NATS_CREDENTIALS_FILE", raising=False)
     monkeypatch.setenv("NATS_USER", "live-user")
     monkeypatch.setenv("NATS_PASSWORD", "live-password")
     with pytest.raises(ValueError, match="Removed shared NATS login variable"):

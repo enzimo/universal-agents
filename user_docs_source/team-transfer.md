@@ -34,7 +34,9 @@ same and can also bring more records from the same backup later
   After the move, a person's next message continues in the session that was
   current in the old instance, even when an older session of the same chat
   moves too.
-- **Pinned memories**, selected and editable one fact at a time.
+- **Pinned memories**, selected and editable one fact at a time (derived
+  summaries of long facts are not exported and are regenerated on the new
+  instance).
 - **Knowledge pages**: the team's pages and each imported person's own pages,
   with every revision, notes, links, the names of merged pages and pending
   contributions. Pages of people who are not imported stay behind. Selected

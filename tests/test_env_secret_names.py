@@ -23,6 +23,7 @@ import subprocess
 
 from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS, REMOVED_TOOL_CREDENTIAL_ENV_VARS
 from runtime_settings.services import REMOVED_LINKED_KEY_ENV_VARS
+from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
 from env_secrets import (
     DEFAULT_SECRET_FILE_ENV_VARS,
     LISTED_VARIABLES,
@@ -101,11 +102,14 @@ READ_ONLY_BY_BROKER_TOOLS: dict[str, str] = {
 # store, and onboarding names them only to hand an imported key over. Task
 # context signing keys (REMOVED_SIGNING_KEY_ENV_VARS) were replaced by
 # installation-authority host certificates and are read only during the
-# one-time first-start conversion, then refused at startup.
+# one-time first-start conversion, then refused at startup. Shared NATS logins
+# and static credentials files (REMOVED_NATS_AUTH_ENV_VARS) were replaced by
+# operator-mode per-process user JWTs and are refused at startup.
 REFUSED_AT_STARTUP = (
     frozenset(REMOVED_TOOL_CREDENTIAL_ENV_VARS)
     | frozenset(REMOVED_LINKED_KEY_ENV_VARS)
     | frozenset(REMOVED_SIGNING_KEY_ENV_VARS)
+    | frozenset(REMOVED_NATS_AUTH_ENV_VARS)
 )
 # Third-party servers and tools that must receive no listed variable.
 RECEIVE_NOTHING = frozenset({PROCESS_NATS, PROCESS_OPENSHELL_CLI, PROCESS_SEALBOX, PROCESS_POSTGRES})

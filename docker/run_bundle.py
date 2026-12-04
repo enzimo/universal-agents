@@ -319,9 +319,6 @@ def build_bundle_runtime_env(
         env["NATS_JETSTREAM_ENABLED"] = "true"
     reject_removed_nats_auth_env_vars(base_env)
     reject_removed_nats_auth_env_vars(env)
-    env["NATS_CREDENTIALS_FILE"] = _first_value(
-        base_env.get("NATS_CREDENTIALS_FILE"), config.transport.credentials_file
-    )
     _bundle_postgres_env(config, env, base_env)
     return env
 

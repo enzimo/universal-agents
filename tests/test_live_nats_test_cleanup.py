@@ -425,14 +425,19 @@ async def test_the_cleanup_logs_in_as_the_live_transport_does_and_names_a_refuse
     assert cause is not None and cause.__cause__ is not cause  # not chained to itself
 
 
-async def test_the_connect_options_carry_the_credentials_file() -> None:
-    """A server that accepts only a credentials file refuses a connection without it (not run here: it needs an operator setup)."""
+async def test_the_connect_options_carry_the_operator_credential_source() -> None:
+    """Operator-mode connect options carry user_jwt_cb and signature_cb from credential_source."""
 
-    config = NatsTransportConfig(servers=["nats://a:4222", "nats://b:4222"], credentials_file="/run/secrets/team.creds")
+    from custom_transport.nats_adapter import NatsJwtCredentialSource
+    from custom_transport.protocol1.nats_jwt import NatsSigningKey
+
+    source = NatsJwtCredentialSource("dummy.jwt.token", NatsSigningKey.generate("user"))
+    config = NatsTransportConfig(servers=["nats://a:4222", "nats://b:4222"], credential_source=source)
 
     assert nats_connect_options(config) == {
         "servers": ["nats://a:4222", "nats://b:4222"],
-        "user_credentials": "/run/secrets/team.creds",
+        "user_jwt_cb": source.user_jwt_cb,
+        "signature_cb": source.signature_cb,
     }
 
 

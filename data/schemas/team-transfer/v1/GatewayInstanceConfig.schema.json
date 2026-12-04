@@ -428,6 +428,7 @@
         },
         "memory": {
           "additionalProperties": true,
+          "description": "Memory plugin, pinned-memory, domain-topic, and review settings, including review.fact_summary_min_chars (default 400, min 50) and review.fact_summary_max_chars (default 240, min 20, max 4000, strictly less than min_chars).",
           "title": "Memory",
           "type": "object"
         },
@@ -4354,18 +4355,6 @@
           "default": 3600.0,
           "title": "Ack Wait Seconds",
           "type": "number"
-        },
-        "credentials_file": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Credentials File"
         },
         "duplicate_window_seconds": {
           "default": 600.0,

@@ -500,8 +500,7 @@ def _config(tmp_path: Path) -> Any:
     return SimpleNamespace(layout=InstanceLayout.at(tmp_path), instance_name="test",
                            manager=SimpleNamespace(team_id="team_one"),
                            transport=SimpleNamespace(replicas=3, nats_servers=["nats://127.0.0.1:1"], nats_url=None,
-                                                     subject_prefix="team", nats_user=None, nats_password=None,
-                                                     credentials_file=None,
+                                                     subject_prefix="team",
                                                      queues=QueueSettings(partitions=7, max_bytes={"pool": 5 << 20})))
 
 

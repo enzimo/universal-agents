@@ -44,7 +44,6 @@ class TeamComms(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    nats_credentials_file: Optional[str] = Field(default=TRANSPORT_DEFAULTS.credentials_file.value)
     nats_adapter: Optional[NatsTransportAdapter] = None
     _logger: logging.Logger = PrivateAttr(default_factory=lambda: logging.getLogger(__name__))
     _protocol1_outbound_dispatcher: Optional[
@@ -91,7 +90,6 @@ class TeamComms(BaseModel):
         nats_process_consumer_inactive_threshold_seconds: float = (
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value
         ),
-        nats_credentials_file: Optional[str] = TRANSPORT_DEFAULTS.credentials_file.value,
     ) -> None:
         self.team_id = team_id
         self.named_agent_type_queue_map = dict(named_agent_type_queue_map or {})
@@ -111,7 +109,6 @@ class TeamComms(BaseModel):
         self.nats_process_consumer_inactive_threshold_seconds = float(
             nats_process_consumer_inactive_threshold_seconds
         )
-        self.nats_credentials_file = nats_credentials_file
         if self.nats_adapter is not None:
             self.nats_adapter.team_id = team_id or self.team_id or "NO_TEAM"
 
@@ -132,7 +129,6 @@ class TeamComms(BaseModel):
                     process_consumer_inactive_threshold_seconds=(
                         self.nats_process_consumer_inactive_threshold_seconds
                     ),
-                    credentials_file=self.nats_credentials_file,
                     # Protocol 1 replies to this process's host arrive under its own inbox
                     # (_INBOX.<host>.): the host joins and opens sessions on this connection.
                     reply_inbox_runtime=_process_host_runtime(),

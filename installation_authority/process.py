@@ -81,7 +81,6 @@ def transport_config(
         subject_prefix=transport.subject_prefix,
         # It uses protocol 1's streams and buckets only, not the team's old work streams.
         jetstream_enabled=False,
-        credentials_file=transport.credentials_file,
         credential_source=credential_source,
         reply_inbox_runtime=AUTHORITY_RUNTIME,
     )

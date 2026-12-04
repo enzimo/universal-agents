@@ -54,8 +54,6 @@ def _apply_transport(config: "GatewayInstanceConfig", env: Mapping[str, str]) ->
         transport.process_consumer_inactive_threshold_seconds = float(
             env["NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS"]
         )
-    if env.get("NATS_CREDENTIALS_FILE"):
-        transport.credentials_file = env["NATS_CREDENTIALS_FILE"]
 
 
 def _apply_website(config: "GatewayInstanceConfig", env: Mapping[str, str]) -> None:

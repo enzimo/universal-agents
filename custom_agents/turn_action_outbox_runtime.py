@@ -30,6 +30,7 @@ from custom_agents.conversation_delivery_states import (
     DELIVERY_STATE_SUPPRESSED,
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -218,32 +219,150 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
     return None
 
 
-def _supply_reply_linkage(action: TurnAction, incoming: ContentType) -> None:
-    """Set omitted runtime ids before durable serialization and before dispatch.
+def _supply_task_query_reply_linkage(query: TaskQuery, incoming: ContentType) -> None:
+    if isinstance(incoming, Task) and query.parent_task_id is None:
+        query.parent_task_id = incoming.task_id
+        return
+    if not isinstance(incoming, TaskQuery):
+        return
+    if query.parent_task_id is None:
+        query.parent_task_id = incoming.parent_task_id
+    if (
+        query.query_type == MessageMetaType.RESPONSE
+        and "task_query_id" not in query.model_fields_set
+    ):
+        query.task_query_id = incoming.task_query_id
 
-    The outbox must retain known reply ids across restarts. Explicitly supplied
-    mismatches stay visible to the later correction and anomaly recorder.
+
+async def _record_parent_task_id_correction(
+    *,
+    event: str,
+    summary: str,
+    request_id_key: str,
+    request_id: str,
+    supplied_parent_task_id: str,
+    expected_parent_task_id: str,
+    repair_recorder: Any = None,
+    logger: Any = None,
+    agent_id: Optional[str] = None,
+) -> None:
+    details = {
+        request_id_key: request_id,
+        "supplied_parent_task_id": supplied_parent_task_id,
+        "expected_parent_task_id": expected_parent_task_id,
+    }
+    if callable(repair_recorder):
+        await repair_recorder(
+            event,
+            summary,
+            related_task_id=expected_parent_task_id,
+            details=details,
+        )
+    elif logger is not None:
+        logger.warning(
+            "[%s] event=runtime_repair_anomaly repair_event=%s summary=%s details=%s",
+            agent_id or "unknown",
+            event,
+            summary,
+            _compact_debug_preview(details, max_chars=1200),
+        )
+
+
+async def _enforce_runtime_parent_task_id(
+    *,
+    request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+    source_task_id: Optional[str],
+    event: str,
+    summary: str,
+    request_id_key: str,
+    request_id: str,
+    repair_recorder: Any = None,
+    logger: Any = None,
+    agent_id: Optional[str] = None,
+) -> None:
+    if not source_task_id:
+        return
+    raw_supplied = request.parent_task_id
+    supplied = raw_supplied.strip() if isinstance(raw_supplied, str) else ""
+    if supplied and supplied != source_task_id:
+        await _record_parent_task_id_correction(
+            event=event,
+            summary=summary,
+            request_id_key=request_id_key,
+            request_id=request_id,
+            supplied_parent_task_id=raw_supplied or "",
+            expected_parent_task_id=source_task_id,
+            repair_recorder=repair_recorder,
+            logger=logger,
+            agent_id=agent_id,
+        )
+    request.parent_task_id = source_task_id
+
+
+async def _supply_reply_linkage(
+    action: TurnAction,
+    incoming: ContentType,
+    *,
+    source_task_id: Optional[str] = None,
+    repair_recorder: Any = None,
+    logger: Any = None,
+    agent_id: Optional[str] = None,
+) -> None:
+    """Set runtime-owned reply linkage before durable serialization and dispatch.
+
+    For ``TaskResponseAction`` and ``TaskQueryAction``, omitted ids are filled
+    from the inbound message while explicitly supplied mismatches stay visible
+    to ``_apply_runtime_content_defaults``. For
+    ``SecureCredentialCollectionAction`` and ``SignupAutomationAction``,
+    ``parent_task_id`` is runtime-owned: empty or missing values are filled
+    from the batch's source task regardless of incoming message type, and any
+    non-empty supplied value that differs is overwritten with a repair anomaly.
     """
 
-    if isinstance(action, TaskResponseAction) and isinstance(incoming, Task):
+    if isinstance(action, TaskQueryAction):
+        _supply_task_query_reply_linkage(action.task_query, incoming)
+        return
+    if isinstance(action, TaskResponseAction):
+        if not isinstance(incoming, Task):
+            return
         if action.task.task_id is None:
             action.task.task_id = incoming.task_id
         if incoming.parent_task_id and action.task.parent_task_id is None:
             action.task.parent_task_id = incoming.parent_task_id
         return
-    if not isinstance(action, TaskQueryAction):
+    if isinstance(action, SecureCredentialCollectionAction):
+        cred_req = action.secure_credential_collection_request
+        await _enforce_runtime_parent_task_id(
+            request=cred_req,
+            source_task_id=source_task_id,
+            event="secure_credential_request_parent_task_id_corrected",
+            summary=(
+                "Secure credential collection request parent_task_id did not match "
+                "the source task; runtime replaced it."
+            ),
+            request_id_key="credential_request_id",
+            request_id=cred_req.credential_request_id,
+            repair_recorder=repair_recorder,
+            logger=logger,
+            agent_id=agent_id,
+        )
         return
-    query = action.task_query
-    if isinstance(incoming, Task) and query.parent_task_id is None:
-        query.parent_task_id = incoming.task_id
-    elif isinstance(incoming, TaskQuery):
-        if query.parent_task_id is None:
-            query.parent_task_id = incoming.parent_task_id
-        if (
-            query.query_type == MessageMetaType.RESPONSE
-            and "task_query_id" not in query.model_fields_set
-        ):
-            query.task_query_id = incoming.task_query_id
+    if isinstance(action, SignupAutomationAction):
+        signup_req = action.signup_automation_request
+        await _enforce_runtime_parent_task_id(
+            request=signup_req,
+            source_task_id=source_task_id,
+            event="signup_automation_request_parent_task_id_corrected",
+            summary=(
+                "Signup automation request parent_task_id did not match "
+                "the source task; runtime replaced it."
+            ),
+            request_id_key="signup_request_id",
+            request_id=signup_req.signup_request_id,
+            repair_recorder=repair_recorder,
+            logger=logger,
+            agent_id=agent_id,
+        )
 
 
 def _enum_value(value: Any) -> Any:
@@ -661,9 +780,13 @@ def _should_suppress_unrequested_agent_response(
         and (incoming_content.parent_task_id is None or is_worker_result_report(incoming_meta))
     ):
         return False
+    if getattr(incoming_meta, "is_response_requested", None) is not False:
+        return False
+    requester_type = getattr(incoming_meta, "requester_type", None)
+    delivery_mode = getattr(getattr(incoming_meta, "gateway_context", None), "delivery_mode", None)
     return (
-        getattr(incoming_meta, "requester_type", None) == RequesterType.AGENT_REQUESTER
-        and getattr(incoming_meta, "is_response_requested", None) is False
+        requester_type == RequesterType.AGENT_REQUESTER
+        or delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
     )
 
 
@@ -1301,7 +1424,16 @@ async def _execute_turn_action_record(
         )
         return await _complete_published_delegation(self, record=record, action=action)
 
-    _supply_reply_linkage(action, incoming_content)
+    await _supply_reply_linkage(
+        action,
+        incoming_content,
+        source_task_id=(
+            record.source_task_id or self._history_task_id_for_content(incoming_content)
+        ),
+        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
+        logger=self._logger,
+        agent_id=self.id,
+    )
     _validate_manager_mediated_worker_delegation(self, action)
     comms_message = self._comms_message_from_turn_action(action)
     if comms_message is None:
@@ -1799,6 +1931,18 @@ async def _execute_turn_action_record(
             getattr(content, "task_id", None),
             record_id,
         )
+        if local_finalization_task_id is not None:
+            from custom_agents.protocol1_work import close_suppressed_protocol1_task_if_needed
+
+            await close_suppressed_protocol1_task_if_needed(
+                self,
+                incoming_content=incoming_content,
+                incoming_meta=incoming_meta,
+                response_task=content,
+                response_header=header,
+                response_meta=meta,
+                routing_key=routing_key,
+            )
     else:
         if (
             _is_waiting_delegation(content, meta)
@@ -2247,7 +2391,14 @@ async def _execute_turn_decision_outbox(
 
     action_payloads = []
     for action in decision.actions:
-        _supply_reply_linkage(action, incoming_content)
+        await _supply_reply_linkage(
+            action,
+            incoming_content,
+            source_task_id=source_task_id,
+            repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
+            logger=self._logger,
+            agent_id=self.id,
+        )
         action_payload = action.model_dump(mode="json", exclude_none=True)
         task_id = None
         if isinstance(action, (DelegateTaskAction, TaskResponseAction)):

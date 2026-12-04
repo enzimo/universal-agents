@@ -49,7 +49,6 @@ class NatsGatewayManagerRuntimeSettings:
     duplicate_window_seconds: float
     work_max_age_seconds: float | None
     process_consumer_inactive_threshold_seconds: float
-    credentials_file: str | None
     layout_root: Path | None = None
 
     @classmethod
@@ -79,7 +78,6 @@ class NatsGatewayManagerRuntimeSettings:
             process_consumer_inactive_threshold_seconds=(
                 transport.process_consumer_inactive_threshold_seconds
             ),
-            credentials_file=transport.credentials_file,
             layout_root=config.instance_root_path,
         )
 
@@ -119,7 +117,6 @@ class NatsGatewayManagerRuntime:
                     process_consumer_inactive_threshold_seconds=(
                         settings.process_consumer_inactive_threshold_seconds
                     ),
-                    credentials_file=settings.credentials_file,
                     # The host's requests take their replies on its own inbox, which its
                     # credential may be limited to (custom_transport.protocol1.live).
                     reply_inbox_runtime=(
@@ -207,7 +204,6 @@ class NatsGatewayManagerRuntime:
                 return
             if (
                 not self._adapter.has_credential_source
-                and self._adapter.config.credentials_file is None
                 and self.settings.layout_root is not None
             ):
                 # Lazy imports keep command-line gateway imports free of protocol 1 host/model code.
@@ -238,6 +234,11 @@ class NatsGatewayManagerRuntime:
                     self._adapter.set_credential_source(
                         NatsJwtCredentialSource(token, user_key)
                     )
+                elif layout.trust_bootstrap_path.exists():
+                    raise RuntimeError(
+                        "NATS operator-mode account signing keys are missing "
+                        f"({account_signing_keys_path(layout)}); refusing unauthenticated CLI connection."
+                    )
             await self._adapter.connect()
 
     async def connect(self) -> None:
@@ -246,15 +247,27 @@ class NatsGatewayManagerRuntime:
         if self._lazy_cli_connect:
             self._connected = True
             return
-        if self.message_host is not None and getattr(
-            self.message_host, "has_operator_credentials", lambda: False
-        )():
-            # C03: connect the main adapter only after obtaining a scoped host JWT via bootstrap
-            # join (or reusing a valid persisted nats-credential.json).
-            self.message_host.start(None, adapter=self._adapter)
-            await self.message_host.wait_until_connected(timeout=10.0)
-            self._connected = True
-            return
+        if self.message_host is not None:
+            if getattr(
+                self.message_host, "has_operator_credentials", lambda: False
+            )():
+                # C03: connect the main adapter only after obtaining a scoped host JWT via bootstrap
+                # join (or reusing a valid persisted nats-credential.json).
+                self.message_host.start(None, adapter=self._adapter)
+                if not await self.message_host.wait_until_connected(timeout=10.0):
+                    await self.message_host.close()
+                    raise RuntimeError(
+                        "Gateway message host could not authenticate and connect to NATS in time."
+                    )
+                self._connected = True
+                return
+            host_layout = getattr(self.message_host, "layout", None)
+            if host_layout is not None and host_layout.trust_bootstrap_path.exists():
+                raise RuntimeError(
+                    "Operator-mode NATS credentials (bootstrap-nats.json or nats-credential.json) "
+                    f"are missing for gateway host {self.message_host.runtime!r}; refusing "
+                    "unauthenticated NATS connection."
+                )
         await self._adapter.connect()
         self._connected = True
         if self.message_host is not None:

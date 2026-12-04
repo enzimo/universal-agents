@@ -2869,12 +2869,9 @@ def test_load_cli_env_file_allows_onboarding_template_to_use_nats_env_overrides(
         "schema_version: 1\ntransport: {}\nagent: {}\nllm: {}\nworkspace: {}\n",
         encoding="utf-8",
     )
-    creds_path = tmp_path / "nats.creds"
-    creds_path.write_text("creds-placeholder\n", encoding="utf-8")
     env_path = tmp_path / "debug.env"
     env_path.write_text(
-        "NATS_SERVERS=nats://nats-a.example.com:4222,nats://nats-b.example.com:4222\n"
-        f"NATS_CREDENTIALS_FILE={creds_path}\n",
+        "NATS_SERVERS=nats://nats-a.example.com:4222,nats://nats-b.example.com:4222\n",
         encoding="utf-8",
     )
 
@@ -2907,7 +2904,6 @@ def test_load_cli_env_file_allows_onboarding_template_to_use_nats_env_overrides(
             "nats://nats-a.example.com:4222",
             "nats://nats-b.example.com:4222",
         ]
-        assert loaded.transport.credentials_file == str(creds_path)
     finally:
         for key, value in original_env.items():
             if value is None:
@@ -3934,11 +3930,9 @@ def test_load_gateway_instance_config_applies_env_nats_overrides(monkeypatch, tm
         timezone="America/Chicago",
     )
     config.save()
-    creds_path = tmp_path / "broker.creds"
     env_path = tmp_path / "debug.env"
     env_path.write_text(
-        "NATS_SERVERS=nats://broker-a.internal:4222,nats://broker-b.internal:4222\n"
-        f"NATS_CREDENTIALS_FILE={creds_path}\n",
+        "NATS_SERVERS=nats://broker-a.internal:4222,nats://broker-b.internal:4222\n",
         encoding="utf-8",
     )
 
@@ -3964,7 +3958,6 @@ def test_load_gateway_instance_config_applies_env_nats_overrides(monkeypatch, tm
             "nats://broker-a.internal:4222",
             "nats://broker-b.internal:4222",
         ]
-        assert loaded.transport.credentials_file == str(creds_path)
     finally:
         for key, value in original_env.items():
             if value is None:
