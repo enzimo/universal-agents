@@ -7042,7 +7042,7 @@ the desktop app never offers an older version.
 - **Ids protocol 1 carries, checked first.** Protocol 1 puts the team id, each
   agent's type and each agent's id into NATS subjects, consumer names, record
   keys and host credentials, with caps of 24, 24 and 32 characters (plan
-  decisions 56 and 98, `custom_messages.wire.ids`). Phase 3's later upgrade
+  decisions 56 and 98, `custom_messages.wire.ids`). The 0.9-to-0.10 upgrade
   steps convert the records that hold agent ids and move queued work into the
   partition streams, so an id over its cap would fail part-way through. The
   launchers therefore check every id before anything changes
@@ -7053,7 +7053,7 @@ the desktop app never offers an older version.
   longer upgrades the file before loading it. The check reads the team id, the
   agent catalog's types (with the file that defines each), the types
   `gateway.startup_agents` names and agent ids over 32 characters in the records
-  phase 3 converts: running tasks and their saved progress, waiting messages,
+  the upgrade converts: running tasks and their saved progress, waiting messages,
   task custody and handbacks the team lead has not dealt with (settled handbacks
   stay as history, which nothing on 0.9 removes). The configuration refuses a
   startup agent type that does not fit, so both launchers load the file with
@@ -7442,7 +7442,7 @@ The message contract (`contracts/messages/v1`, protocol 1) has every process tha
 its messages sign them as a host, with a key of its own, and every receiver check who
 signed against records that chain to the installation's authority keys.
 
-**Where each kind of traffic runs (through message contract phase 3, step 11).** Phase 2 moved to
+**Where each kind of traffic runs (message contract phase 3 complete).** Phase 2 moved to
 protocol 1 what the team services answer from shared stores, what an agent answers about
 itself, and who is live; phase 3 steps 1–9 added partitions, blobs, dead letters, and
 protocol 1 authority tokens, moved the scheduler role (`run_context.sign` on `svc.scheduler`
@@ -7478,7 +7478,18 @@ upgrade command its own short-lived scoped NATS user JWT, deleted shared `NATS_U
 login with explicit startup refusal, added `assistant_cli nats external-account-setup` for
 external operator-mode servers, replaced `PartitionService`'s in-process revocation hook with the
 signed cross-process `trust/nats-revocations.json` signal, and added bounded JetStream KV
-`NoRespondersError` retry during `$SYS.REQ.CLAIMS.UPDATE` account reloads.
+`NoRespondersError` retry during `$SYS.REQ.CLAIMS.UPDATE` account reloads. Step 12 aligned
+`installation_authority/queues.py` (`QueueTopology._bundled_room`) with NATS's start-time room
+add-back rule (`custom_transport.jetstream_account.bundled_free_and_stored_needed`, `#167 F13`)
+and added the full live operator-mode parity, wire-tap privacy, 0.9 upgrade fixture, 500,000-character
+Knowledge blob, and max-capacity JWT size verification suite (`tests/test_live_phase3_parity.py`),
+completing all 24 items of the message contract plan's Appendix A parity checklist across pull-only
+mailboxes and pools, ack timing, admission classes, record-before-publish withdrawal and targeted
+stops, `team_services` custody and redispatch checks, idempotency/replay suppression, dead letters,
+correlation/steering/cancellation, deleted reply-routing repair fallbacks, local gateway
+`delivery_ref` resolution, delivery receipts, digest-bound controls, signed host/agent records,
+exiting-agent probes, schedule installs/permits/run-context signing, credential forms, skill hints,
+person-standing sweeps, and unchanged adapter/broker boundaries.
 Who a task or command works for is verified only from protocol 1 authority tokens
 (`access_control.authority_verifier`, `access_control.task_identity`). Task
 custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
@@ -7503,9 +7514,11 @@ custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIE
 The presence stream, the heartbeat broadcast, the broadcast subject and the gateway's
 discovery of the lead are gone ("The end of presence and fan-out" below). Upgrading in
 place from 0.9: the launcher creates the trust folder and keys, and the installation
-authority creates the `UA1_*` key-value buckets, which NATS lists as streams named
-`KV_UA1_*` (the authority's list below). The contract's work and dead-letter streams come
-in phase 3. Startup leaves the team's old presence stream alone and needs no right to
+authority creates the `UA1_*` key-value buckets (which NATS lists as streams named
+`KV_UA1_*`) plus each team's protocol 1 work, pool, edge, dead-letter, advisory, and blob
+streams (Stage-7 `instance_upgrades.gateway_work` drains any remaining 0.9 work stream
+messages into `UA1_DLQ_<team>` and deletes the legacy work and dead-letter streams). Startup
+leaves the team's old presence stream alone and needs no right to
 it: nothing uses the stream any more, so it can stay ("The end of presence and fan-out"
 below). What an external NATS server needs is in the user docs: the server version and settings in the configuration guide's "Surviving a power
 loss", and what the NATS login needs in the Docker guide's "Message host trust".
@@ -7704,11 +7717,15 @@ NATS with short-lived per-process user JWTs signed directly from
   stream whose fields the contract sets already
   match is not sent to NATS, so a restart with the same settings asks for no change: a
   server whose storage is now smaller than what its streams set aside (the bundled server
-  measures it from the disk's free space and what its streams store at every start) keeps
-  serving the streams it has
-  but refuses every new or changed one. The Status page warns before the bundled server
-  would start that short and shows a problem once it runs that short (the storage findings
-  above). Per-team buckets use
+  measures it at every start as three quarters of free disk space plus three quarters of
+  what its streams already store; `QueueTopology._bundled_room` shares
+  `custom_transport.jetstream_account.bundled_free_and_stored_needed` with
+  `assistant_gateway.storage_capacity` so `stored` bytes are added back rather than
+  double-counted when `stored <= set_aside`, while requiring `free > stored / 3` when
+  unbounded or oversized streams store more than `set_aside`, `#167 F13`) keeps serving the
+  streams it has but refuses every new or changed one. The Status page warns before the
+  bundled server would start that short and shows a problem once it runs that short (the
+  storage findings above). Per-team buckets use
   `custom_messages.wire.buckets.bucket_name` and every bucket's stream `bucket_stream`.
   The contract disables rollup, stream deletion and purge, so writing one key cannot
   erase the bucket. Repeated setup reconciles those settings without discarding records;
@@ -7721,8 +7738,10 @@ NATS with short-lived per-process user JWTs signed directly from
   the agent consumers of agents with no placement by the same rule, which covers placements
   that ended while the authority was down. One lock serialises every consumer change, and
   each change acts on the placement key as it is then, so an answer read earlier never
-  undoes a newer placement. Pools' and edges' consumers come with the steps that name
-  them, and nothing publishes to the work streams or reads them yet;
+  undoes a newer placement. Pools' (`pool~<team>~<type>` on `UA1_POOL_WORK_<team>`) and
+  edges' (`edge~<team>~<edge>` on `UA1_EDGE_<team>`) consumers are reconciled alongside
+  agent consumers, and all protocol 1 work, control, pool, edge, and dead-letter streams
+  carry live traffic;
 - keeps its records current by the wall clock, checking every minute (`keep_current`), so
   a laptop or a paused virtual machine that slept wakes to a current record within a
   minute: it signs the revocations record again once it is six hours old (it lasts a day,
@@ -7971,9 +7990,10 @@ They serve the team's address (`svc.team`) and answer, so far:
   placement unless the agent is handed over, never a newer placement of the agent; a session
   that has already ended is not signed again (the answer is its recorded end), so a
   repeated or late close changes nothing, while a retry still finishes a close whose
-  removal failed. A handover to another host comes with phase 3's custody windows: until
-  then a placement a `handed_over` close kept still names the old host, and only that host
-  may place the agent again. Every refusal is logged (`agent_session_refused`, with the
+  removal failed. Handover to another host is coordinated with protocol 1 custody windows
+  (`custody.decide`, `custody.confirmed(reassigned)`, `custody.moved(adopted_elsewhere)`):
+  a placement a `handed_over` close kept names the prior host until custody moves or the
+  custody window expires. Every refusal is logged (`agent_session_refused`, with the
   outcome, agent and host).
   A host whose record names another contract digest gets no new placement (`sessions.open`
   answers `not_allowed`, logged with both digests as `agent_session_refused_other_contract`);
@@ -7997,7 +8017,7 @@ They serve the team's address (`svc.team`) and answer, so far:
   (`access_control.ownership`). A person's command no longer records the chat it came
   from with the fact's events. Replies fit the contract's limits (README "Reply size"): a
   list returns as many facts as fit in one frame and says where to continue. Fact text
-  travels inline, at most 32,768 characters, until phase 3's blob references; a longer
+  travels inline, at most 32,768 characters (`INLINE_TEXT_MAX_CHARS`); a longer
   fact (only agents and imports write one) is never cut or skipped, as plan decision 77
   has it for knowledge: showing it explains why it cannot be shown, a list page ends just
   before it (or explains it and where to continue), a change whose reply would carry it
@@ -8016,8 +8036,8 @@ They serve the team's address (`svc.team`) and answer, so far:
   with the team's knowledge settings (`agent.knowledge`; agent types cannot override
   them), which also decide whether the gateway shows the Knowledge page. Replies name
   a person editor by reference, and an agent by its type (from `verified.session.agent_type`
-  on `knowledge.merge`); a type longer than the contract's 24 characters (the runtime
-  allows 64 until phase 3, plan decision 56) is shown as "Agent" and logged once.
+  on `knowledge.merge`); a historical type longer than the contract's 24-character cap
+  (plan decision 56) is shown as "Agent" and logged once.
   Text up to 32,768 characters (`custom_messages.wire.sizes.INLINE_TEXT_MAX_CHARS`)
   travels inline when it fits within one frame (262,144 bytes); longer text (up to
   `agent.knowledge.limits.max_body_chars`, 24,000 by default and at most 500,000, and
@@ -8098,10 +8118,11 @@ They serve the team's address (`svc.team`) and answer, so far:
   `protocol1_dlq_reported_originals` so cross-runtime duplicates never repeat alerts)
   and the owner's configured chat (holding on Inbox+receipt store outages without re-sending
   chat; a crash between committing Inbox+receipts and sending chat loses that batch's chat
-  copy while keeping the durable Inbox notice, and until step 6 moves gateway notifications
-  onto `person.notify` the live dead-letter tests prove administrator alerting through the
-  Inbox store only while `LegacyNatsChatNoticeSender` relies on the current startup user's
-  configured route),
+  copy while keeping the durable Inbox notice, and `Protocol1AdminNoticeSender` in
+  `team_services/dead_letters.py` sends administrator chat copies as durable signed
+  `person.notify` frames with `recipient: {"type": "administrators"}` and a C36 loop guard
+  suppressing chat re-alerts when every set-aside item is itself an administrator
+  `person.notify`),
   names the person (by `PeopleDirectory` display name or `"a person not in the team's records"`)
   and validated task/request ids for `upgrade_old_format` copies without quoting personal
   request text, recovers exhausted notices from `UA1_DLQ_<team>` using persisted scan
@@ -8149,7 +8170,8 @@ They serve the team's address (`svc.team`) and answer, so far:
   when a regular run advanced the next fire time during the permission check.
   Storage failures answer `runtime_error` without storing a refusal; a lost commit
   acknowledgement is answered from the stored outcome. A chat's own list names the chat by its
-  delivery reference (below). Creating schedules stays on the queued path until phase 3.
+  delivery reference (below). Creating schedules runs on `svc.team` via `schedules.install`,
+  with the same modes and system-schedule permit checks.
   The team lead's scheduler wakes at once for its own changes; a change made here reaches
   it at its next pass, within a minute.
   Lists read a snapshot without pruning, restrict rows to the person's team and
@@ -8563,7 +8585,7 @@ the row is the heartbeat the liveness rules read, and the check picks up a misse
 the publish options for them and the JetStream push listener that only presence used are
 removed, so nothing on JetStream is pushed. Startup reconciles current streams only and
 never inspects or deletes the retired `<PREFIX>_PRESENCE` stream, which keeps obsolete
-stream access out of phase 3's per-host runtime permissions. Nothing reads or writes the
+stream access out of the per-host operator-mode runtime permissions. Nothing reads or writes the
 stream, so an upgraded installation may keep it; an operator with an administrator login
 on an external NATS server may remove it, and its old consumer, when convenient.
 `transport.presence_max_age_seconds` is retired

@@ -103,7 +103,6 @@ from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.attachments import stage_verified_blob_attachment
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
 from assistant_gateway.domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayDeliveryReceiptDispatch,
@@ -390,20 +389,6 @@ class _SimpleIdGen:
         return f"att_parity_{self._n}"
 
 
-class _ImmediatePolicyProvider:
-    def current_delivery_policy(self) -> GatewayDeliveryPolicy:
-        return GatewayDeliveryPolicy(
-            quiet_hours=GatewayQuietHoursPolicy(
-                enabled=False,
-                start_hour_local=22,
-                end_hour_local=7,
-                allow_urgent_delivery=True,
-            ),
-            digest_delivery_hour_local=8,
-            urgent_keywords=(),
-        )
-
-
 @dataclass
 class _CapturedFrame:
     subject: str
@@ -444,10 +429,12 @@ class _WireTap:
                 if token in raw:
                     self.legacy_hits.append((subject, token.decode("utf-8", errors="replace")))
 
-        # Scan raw bytes of all non-$JS traffic AND $O.UA1_BLOBS.* chunks/metadata for planted PII.
+        # Scan raw bytes AND subject string of all non-$JS traffic plus $O.UA1_BLOBS.* chunks for planted PII.
         if not subject.startswith(("$JS.API.", "$JS.ACK.", "$JS.EVENT.")):
+            subject_bytes = subject.encode("utf-8")
             for planted in PLANTED_IDENTIFIERS:
-                if planted.encode("utf-8") in raw:
+                planted_bytes = planted.encode("utf-8")
+                if planted_bytes in raw or planted_bytes in subject_bytes:
                     self.pii_leaks.append((subject, planted))
 
         # Enforce explicit JetStream system subject allowlist vs protocol 1 signed frames.
@@ -790,11 +777,19 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
         delivery_refs = DeliveryRefs.load(gw_layout, TEAM)
         alice_delivery_ref = delivery_refs.ref(PLANTED_RAW_SESSION_KEY)
         assert alice_delivery_ref.startswith("dr_")
+        # C08: also plant PLANTED_RAW_PHONE in a second WhatsApp gateway session and hash through DeliveryRefs.
+        whatsapp_session_key = f"whatsapp:{PLANTED_RAW_PHONE}"
+        phone_delivery_ref = delivery_refs.ref(whatsapp_session_key)
+        assert phone_delivery_ref.startswith("dr_")
+        assert phone_delivery_ref != alice_delivery_ref
 
         gw_state_repo = create_gateway_state_repository(gw_storage)
         root_task_id = "task_parity_root_1"
         conv_id = "conv_parity_1"
         corr_id = "corr_parity_root_1"
+        phone_task_id = "task_parity_phone_1"
+        phone_conv_id = "conv_parity_phone_1"
+        phone_corr_id = "corr_parity_phone_1"
         gw_state_repo.upsert_session(
             session_key=PLANTED_RAW_SESSION_KEY,
             channel_name="telegram",
@@ -805,6 +800,39 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
             conversation_id=conv_id,
             last_task_id=None,
             manager_agent_id=LEAD_AGENT_ID,
+        )
+        gw_state_repo.upsert_session(
+            session_key=whatsapp_session_key,
+            channel_name="whatsapp",
+            user_id=PLANTED_RAW_PHONE,
+            owner_canonical_user_id=ALICE_ID,
+            chat_id=PLANTED_RAW_PHONE,
+            thread_id=None,
+            conversation_id=phone_conv_id,
+            last_task_id=None,
+            manager_agent_id=LEAD_AGENT_ID,
+        )
+        # C09: seed the conversation turn so team_services applies delivery.receipt cleanly without warning.
+        conversations.ensure_thread(
+            conversation_id=conv_id,
+            team_id=TEAM,
+            owner_agent_id=LEAD_AGENT_ID,
+            owner_agent_name="TeamArchitect",
+            requester_name="Alice",
+            requester_id=ALICE_ID,
+            root_task_id=root_task_id,
+            owner_canonical_user_id=ALICE_ID,
+        )
+        conversations.append_turn(
+            conversation_id=conv_id,
+            task_id=root_task_id,
+            followup_to_task_id=None,
+            owner_agent_id=LEAD_AGENT_ID,
+            requester_name="Alice",
+            requester_id=ALICE_ID,
+            correlation_id=corr_id,
+            problem_text="Summarize the attached quarterly report.",
+            owner_canonical_user_id=ALICE_ID,
         )
 
         def _make_client_blob_store(nc: Any, live: LiveHost) -> ClientBlobStore:
@@ -862,8 +890,6 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
             on_unsolicited=lambda env: _append_async(received_gw_envelopes, env),
         )
         inbound_att_bytes = b"Quarterly operational report body (synthetic, no personal details)."
-        staged_outbound_dir = tmp_path / "gw_outbound_staged"
-        staged_outbound_dir.mkdir()
 
         def _stage_outbound_blob(
             data: bytes,
@@ -1218,6 +1244,8 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
                 conversation_id=conv_id,
             )
             await _wait_until(lambda: any(isinstance(e.msg_content, TaskQuery) for e in received_gw_envelopes))
+            q_env = next(e for e in received_gw_envelopes if isinstance(e.msg_content, TaskQuery))
+            assert q_env.msg_header.to_routing_path == PLANTED_RAW_SESSION_KEY
 
             await gw_bridge.send_task_answer(
                 GatewayTaskAnswerDispatch(
@@ -1253,7 +1281,105 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
                 conversation_id=conv_id,
                 authority=root_auth_raw,
             )
-            await _wait_until(lambda: any(isinstance(e.msg_content, UserNotification) for e in received_gw_envelopes))
+            await _wait_until(
+                lambda: any(
+                    isinstance(e.msg_content, UserNotification) and e.msg_content.notification_id == "notif_parity_1"
+                    for e in received_gw_envelopes
+                )
+            )
+            notif_env = next(
+                e
+                for e in received_gw_envelopes
+                if isinstance(e.msg_content, UserNotification) and e.msg_content.notification_id == "notif_parity_1"
+            )
+            assert notif_env.msg_header.to_routing_path == PLANTED_RAW_SESSION_KEY
+
+            # Flow 1B (C08): WhatsApp phone-number session gateway -> broker -> lead -> broker -> gateway round-trip.
+            gw_requests.record(
+                correlation_id=phone_corr_id,
+                session_key=whatsapp_session_key,
+                request_kind=REQUEST_KIND_INTERACTIVE,
+                request_text="Send a quick status update on the phone channel.",
+                conversation_id=phone_conv_id,
+                followup_to_task_id=None,
+                owner_canonical_user_id=ALICE_ID,
+                active_task_id=phone_task_id,
+                run_state=RUN_STATE_RUNNING,
+                original_message_id="orig_parity_phone_1",
+            )
+            phone_task = Task(
+                task_id=phone_task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Send a quick status update on the phone channel.",
+            )
+            phone_req_id = request_context_id(phone_task)
+            phone_pub = await gw_bridge.send_task_request(
+                GatewayTaskRequestDispatch(
+                    task_id=phone_task_id,
+                    manager_id=LEAD_AGENT_ID,
+                    instructions=phone_task.problem_statement or "",
+                    delivery_ref=phone_delivery_ref,
+                    person_ref=ALICE_REF,
+                    request_id=phone_req_id,
+                    correlation_id=phone_corr_id,
+                    delivery_mode="interactive",
+                    conversation_id=phone_conv_id,
+                )
+            )
+            assert phone_pub.published is True
+            await _wait_until(
+                lambda: any(r.task_id == phone_task_id for r in lead_requests)
+                and lead_confirmed.get(phone_task_id) == 1
+            )
+            decoded_phone = next(r for r in lead_requests if r.task_id == phone_task_id)
+            assert decoded_phone.delivery_ref == phone_delivery_ref
+            phone_decoded_task = decoded_phone.envelope.msg_content
+            phone_decoded_meta = decoded_phone.envelope.msg_meta
+            assert isinstance(phone_decoded_task, Task) and phone_decoded_meta is not None
+            assert phone_decoded_meta.gateway_context is not None
+            assert phone_decoded_meta.gateway_context.task_context is not None
+            phone_auth_raw = phone_decoded_meta.gateway_context.task_context.model_dump(mode="json", exclude_none=True)
+            phone_rendered_prompt = "\n\n".join(
+                part
+                for part in (
+                    build_request_time_context(phone_decoded_meta),
+                    build_request_conversation_context(
+                        phone_decoded_meta,
+                        request_text=phone_decoded_task.problem_statement,
+                    ),
+                    render_current_request_context(phone_decoded_task, phone_decoded_meta),
+                )
+                if part
+            )
+            for planted in PLANTED_IDENTIFIERS:
+                assert planted not in phone_rendered_prompt, f"PII leak {planted!r} in phone rendered agent prompt"
+                assert planted not in phone_decoded_task.model_dump_json()
+                assert planted not in phone_decoded_meta.model_dump_json()
+
+            await lead_bridge.send_person_notify(
+                notification=UserNotification(
+                    notification_id="notif_parity_phone_1",
+                    text="Status update ready on phone channel.",
+                ),
+                reply_edge="web",
+                delivery_ref=phone_delivery_ref,
+                conversation_id=phone_conv_id,
+                authority=phone_auth_raw,
+            )
+            await _wait_until(
+                lambda: any(
+                    isinstance(e.msg_content, UserNotification)
+                    and e.msg_content.notification_id == "notif_parity_phone_1"
+                    for e in received_gw_envelopes
+                )
+            )
+            phone_notif_env = next(
+                e
+                for e in received_gw_envelopes
+                if isinstance(e.msg_content, UserNotification)
+                and e.msg_content.notification_id == "notif_parity_phone_1"
+            )
+            assert phone_notif_env.msg_header.to_routing_path == whatsapp_session_key
 
             # ------------------------------------------------------------------
             # Flow 2: Credential form (with UA1_BLOBS template_variant) & tool setup
@@ -1285,12 +1411,17 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
             await _wait_until(
                 lambda: any(isinstance(e.msg_content, SecureCredentialCollectionRequest) for e in received_gw_envelopes)
             )
+            cform_env = next(
+                e for e in received_gw_envelopes if isinstance(e.msg_content, SecureCredentialCollectionRequest)
+            )
+            assert cform_env.msg_header.to_routing_path == PLANTED_RAW_SESSION_KEY
+            # C08: pass delivery_ref=None so _delivery_ref_for_result exercises session_key -> opaque ref mapping.
             await gw_bridge.send_credential_form_result(
                 GatewayCredentialFormResultDispatch(
                     manager_id=LEAD_AGENT_ID,
                     correlation_id=corr_id,
                     session_key=PLANTED_RAW_SESSION_KEY,
-                    delivery_ref=alice_delivery_ref,
+                    delivery_ref=None,
                     result=SecureCredentialCollectionResult(
                         credential_request_id="cform_parity_1",
                         status="credential_stored",
@@ -1322,6 +1453,8 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
             await _wait_until(
                 lambda: any(isinstance(e.msg_content, ToolSetupRequestV1) for e in received_gw_envelopes)
             )
+            tsetup_env = next(e for e in received_gw_envelopes if isinstance(e.msg_content, ToolSetupRequestV1))
+            assert tsetup_env.msg_header.to_routing_path == PLANTED_RAW_SESSION_KEY
             await gw_bridge.send_tool_setup_result(
                 GatewayToolSetupResultDispatch(
                     manager_id=LEAD_AGENT_ID,
@@ -1621,6 +1754,12 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
                     for e in received_gw_envelopes
                 )
             )
+            result_env = next(
+                e
+                for e in received_gw_envelopes
+                if isinstance(e.msg_content, Task) and e.msg_content.task_type == MessageMetaType.RESPONSE
+            )
+            assert result_env.msg_header.to_routing_path == PLANTED_RAW_SESSION_KEY
             await gw_bridge.send_delivery_receipt(
                 GatewayDeliveryReceiptDispatch(
                     receipt_id="receipt_parity_1",
@@ -1630,10 +1769,13 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
                     via="immediate",
                 )
             )
+            # C09: wait deterministically until team_services applies delivery.receipt to the seeded turn.
+            await _wait_until(
+                lambda: (conversations.get_turn_by_task_id(root_task_id) or {}).get("delivery_state") == "delivered"
+            )
 
         # Drain wire-tap observer so all in-flight messages arrive.
         await _obs_nc.flush(timeout=5)
-        await asyncio.sleep(0.15)
 
         # ------------------------------------------------------------------
         # Wire-tap audit assertions & recorded metrics
@@ -2056,29 +2198,29 @@ async def test_live_operator_09_upgrade_fixture_end_to_end_and_idempotent_second
             )
         )
         await auth_adapter.connect()
-        await sys_adapter.connect()
-        revoker = OperatorModeRevoker(
-            op_keys.operator_signing_key,
-            AccountBaseClaims(
-                account_public_key=signing_keys.account_public_key,
-                signing_keys=(signing_keys.signing_key.public_key,),
-                mappings=account_mappings(partitions),
-            ),
-            sys_adapter.nats_connection,
-        )
-        authority = InstallationAuthority(
-            layout,
-            authority_keys,
-            auth_host_keys,
-            partitions=partitions,
-            queues=_queue_limits_for(partitions),
-            nats_account_public_key=signing_keys.account_public_key,
-            nats_account_signing_key=signing_keys.signing_key,
-            credential_lifetime_seconds=300,
-            revoker=revoker,
-        )
-        await authority.start(auth_adapter.nats_connection, teams=[upgrade_team])
         try:
+            await sys_adapter.connect()
+            revoker = OperatorModeRevoker(
+                op_keys.operator_signing_key,
+                AccountBaseClaims(
+                    account_public_key=signing_keys.account_public_key,
+                    signing_keys=(signing_keys.signing_key.public_key,),
+                    mappings=account_mappings(partitions),
+                ),
+                sys_adapter.nats_connection,
+            )
+            authority = InstallationAuthority(
+                layout,
+                authority_keys,
+                auth_host_keys,
+                partitions=partitions,
+                queues=_queue_limits_for(partitions),
+                nats_account_public_key=signing_keys.account_public_key,
+                nats_account_signing_key=signing_keys.signing_key,
+                credential_lifetime_seconds=300,
+                revoker=revoker,
+            )
+            await authority.start(auth_adapter.nats_connection, teams=[upgrade_team])
             # C04: run synchronous upgrade entry points via asyncio.to_thread while authority serves on loop.
             tok_res = await asyncio.to_thread(
                 upgrade_authority_tokens,
@@ -2098,6 +2240,7 @@ async def test_live_operator_09_upgrade_fixture_end_to_end_and_idempotent_second
                 now=now,
             )
             assert gw_res.already_done is False
+            assert gw_res.counts.chat_contexts_converted >= 1
             assert gw_res.counts.queued_messages_set_aside >= 1
             assert gw_res.counts.legacy_streams_deleted >= 1
             assert not legacy_global_dir.exists(), "Legacy bundled jetstream/$G directory must be removed"
@@ -2133,13 +2276,17 @@ async def test_live_operator_09_upgrade_fixture_end_to_end_and_idempotent_second
             )
             assert resolved.person_id == "ada" and "owner" in resolved.person_roles
 
-            # Verify schedules retained vouched owner and converted permit.
+            # Verify schedules retained vouched owner and converted permit, runtime_task_custody is dropped,
+            # and agent_deferred_messages no longer holds raw chat_ada_09 (C09).
             with sqlite3.connect(str(manager_db)) as conn:
                 sched_row = conn.execute(
                     "SELECT owner_canonical_user_id, run_permit_json FROM scheduled_messages WHERE schedule_id = ?",
                     ("sched_ada_active",),
                 ).fetchone()
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                deferred_payloads = [
+                    str(r[0]) for r in conn.execute("SELECT messages_json FROM agent_deferred_messages").fetchall()
+                ]
             assert sched_row is not None and sched_row[0] == "ada" and sched_row[1]
             permit_doc = json.loads(sched_row[1])
             verified_permit = verify_authority_token(
@@ -2147,6 +2294,10 @@ async def test_live_operator_09_upgrade_fixture_end_to_end_and_idempotent_second
             )
             assert verified_permit.token.person == ada.person_ref
             assert "runtime_task_custody" not in tables
+            assert len(deferred_payloads) >= 1
+            assert not any("chat_ada_09" in payload for payload in deferred_payloads), (
+                f"Raw chat_ada_09 must be stripped from agent_deferred_messages: {deferred_payloads}"
+            )
 
             # Verify queued 0.9 message landed in UA1_DLQ_<team> with administrator Access Inbox notice.
             dlq_stream = f"UA1_DLQ_{upgrade_team}"
