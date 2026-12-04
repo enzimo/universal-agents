@@ -36,7 +36,6 @@ from custom_agents.conversation_attachments import (
     admit_request_files,
     answer_files_check,
     log_refused_files,
-    without_incoming_files_entries,
 )
 from custom_agents.sent_files_runtime import keep_escalation_result_files, keep_sent_files
 from custom_agents.conversation_delivery_runtime import handle_delivery_receipt
@@ -1337,6 +1336,55 @@ async def _drop_finished_copy(
         log_dropped_copy(self, finished.task_id, CUSTODY_FINISHED_MEANWHILE, finished.finished_by)
 
 
+_MAX_LOGGED_DROPPED_HISTORY_EVENTS = 5
+_MAX_DROPPED_HISTORY_EVENT_CHARS = 60
+
+
+def _format_dropped_history_events(entries: list[Any]) -> str:
+    """Return a bounded, single-line sample of dropped incoming history labels."""
+
+    labels: set[str] = set()
+    for entry in entries:
+        details = getattr(entry, "details", None) or {}
+        raw_event = details.get("event") if isinstance(details, dict) else None
+        if raw_event is not None and raw_event != "":
+            text = str(raw_event)
+            if len(text) > _MAX_DROPPED_HISTORY_EVENT_CHARS:
+                text = text[:_MAX_DROPPED_HISTORY_EVENT_CHARS] + "..."
+            labels.add(repr(text))
+        else:
+            entry_type = getattr(entry, "entry_type", None)
+            entry_type_value = getattr(entry_type, "value", None)
+            label = str(entry_type_value if entry_type_value is not None else (entry_type or "unknown"))
+            labels.add(repr(label[:_MAX_DROPPED_HISTORY_EVENT_CHARS]))
+    ordered = sorted(labels)
+    sample = ordered[:_MAX_LOGGED_DROPPED_HISTORY_EVENTS]
+    if len(ordered) > _MAX_LOGGED_DROPPED_HISTORY_EVENTS:
+        sample.append(f"(+{len(ordered) - _MAX_LOGGED_DROPPED_HISTORY_EVENTS} more)")
+    return ",".join(sample)
+
+
+def _drop_incoming_task_history(agent: Any, task_request: Task) -> Task:
+    """Drop any execution_history entries arriving on an incoming task request.
+
+    Task requests arrive with no trusted runtime history; only the holding
+    runtime writes files, guidance, turn-work, wait, and queue-safety entries.
+    """
+
+    history = list(task_request.execution_history or [])
+    if not history:
+        return task_request
+    agent._logger.warning(
+        "[%s] A task request arrived with execution_history entries; they were dropped at admission. "
+        "event=incoming_task_history_entries_dropped task_id=%s count=%d events=%s",
+        agent.id,
+        task_request.task_id,
+        len(history),
+        _format_dropped_history_events(history),
+    )
+    return task_request.model_copy(update={"execution_history": []})
+
+
 async def _handle_task_request(
     self,
     task_request: Task,
@@ -1363,8 +1411,7 @@ async def _handle_task_request(
             f"Invalid task request content type: {type(task_request)}. Discarding."
         )
         return
-    # Files entries are this runtime's own records (conversation_attachments).
-    task_request = without_incoming_files_entries(task_request)
+    task_request = _drop_incoming_task_history(self, task_request)
 
     if (
         await self.task_manager.operations_runtime.run(

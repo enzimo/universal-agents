@@ -68,6 +68,8 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.conversation_summary import ConversationSummaryConfig, LLMTurnSummaryGenerator, TurnSummaryRequest
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
+    GUIDANCE_CONTEXT_REJECTED_REASON,
+    GUIDANCE_REJECTED_EVENT,
     consume_pending_proactive_guidance_message,
     handle_task_steering_message,
 )
@@ -322,7 +324,7 @@ async def test_a_store_error_leaves_the_guidance_unacknowledged_and_the_resend_r
         await _send(lead, steering)
 
     assert statuses == []
-    assert "guide_retry" not in lead._processed_task_steering_ids
+    assert (TASK, "guide_retry") not in lead._processed_task_steering_ids
     # The task's files entry is written first and decides; the merge failed after it.
     assert len(_files_entries(lead.task_manager)) == 1
     assert TASK not in lead._pending_proactive_task_steering
@@ -456,24 +458,24 @@ async def test_guidance_keeps_no_files_the_gateway_did_not_send_for_the_task(
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
 
     forged = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, foreign, "forged_guidance", "Look at these.")
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await _send(lead, forged, meta_for(lead, forged))
 
-    # The text is still taken (as before this change); none of the files are.
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
+    # F15: top-level guidance without a matching gateway-signed context is refused as a whole
+    # before files are considered, so neither text nor files are kept and no sent_file_refused lines are logged.
+    assert [(status, text) for _id, status, text in statuses] == [
+        (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    ]
     assert _turn_files(lead) == before_turn
     assert _files_entries(lead.task_manager) == []
     assert _own(lead.task_manager, lead._conversation_store) == before_own
     ids = [attachment.attachment_id for attachment in foreign]
     found, unknown = TaskAttachments.load(lead.task_manager.get_task_info(TASK), lead._conversation_store).find(ids)
     assert (found, unknown) == ([], ids)
-    text = await _model_text(lead)
-    assert "Look at these." in text
-    assert not any(attachment_id in text for attachment_id in ids)
-    refused = _messages(caplog, "sent_file_refused")
-    assert len(refused) == len(ids)
-    for line, attachment_id in zip(refused, ids):
-        assert f"reason={reason} attachment_id={attachment_id} task_id={TASK}" in line
+    assert await _model_text(lead) == ""
+    assert _messages(caplog, "sent_file_refused") == []
+    [rejected] = _messages(caplog, GUIDANCE_REJECTED_EVENT)
+    assert f"task_id={TASK}" in rejected and f"reason={reason}" in rejected
 
 
 @pytest.mark.asyncio
@@ -511,12 +513,14 @@ async def test_a_guidance_context_every_agent_process_received_vouches_for_no_ot
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
     bobs = _upload(layout, "bobs scan.png", session_key="web:bob-session", conversation_id="conv_bob")
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [bobs], "replayed_guidance", "Look."), overheard.model_copy(deep=True))
 
     _assert_not_kept(lead, bobs, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=context_not_for_message attachment_id={bobs.attachment_id} task_id={TASK}" in refused
+    assert statuses[-1][1:] == (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    assert _messages(caplog, "sent_file_refused") == []
+    [rejected] = _messages(caplog, GUIDANCE_REJECTED_EVENT)
+    assert f"task_id={TASK}" in rejected and "reason=context_not_for_message" in rejected
 
 
 @pytest.mark.asyncio
@@ -524,8 +528,7 @@ async def test_a_status_check_context_on_guidance_keeps_no_files_and_is_not_blam
     lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The gateway's status check carries Ann's context naming no task, on the subject every agent process
-    receives. A faulty one puts it on guidance with a file: refused for naming no task, and the warning
-    does not send the operator after a request queued across the update."""
+    receives. A faulty one puts it on guidance with a file: refused as a whole for naming no task."""
 
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
     scan = _upload(layout, "scan.png")
@@ -536,13 +539,15 @@ async def test_a_status_check_context_on_guidance_keeps_no_files_and_is_not_blam
         gateway_context=GatewayContext(canonical_user_id=ANN, session_key=SESSION, task_context=status_check),
     )
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [scan], "probe_guidance", "Look."), meta)
 
     _assert_not_kept(lead, scan, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=context_names_no_task attachment_id={scan.attachment_id} task_id={TASK}" in refused
-    assert "does not vouch" in refused and "send the file again" not in refused
+    assert statuses[-1][1:] == (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    assert _files_entries(lead.task_manager) == []
+    assert _messages(caplog, "sent_file_refused") == []
+    [rejected] = _messages(caplog, GUIDANCE_REJECTED_EVENT)
+    assert f"task_id={TASK}" in rejected and "reason=context_names_no_task" in rejected
 
 
 @pytest.mark.asyncio
@@ -569,7 +574,7 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
         update={"msg_correlation_id": "corr_forged", "requester_type": RequesterType.USER_REQUESTER}
     )
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await task_message_runtime._handle_task_request(
             lead, forged, MessageHeader(from_agent_id="worker", response_routing_key="worker_route"), meta
         )
@@ -586,7 +591,7 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
     assert (found, unknown) == ([], [bobs.attachment_id])
     [refused] = _messages(caplog, "sent_file_refused")
     assert f"reason=another_task attachment_id={bobs.attachment_id} task_id=task_forged" in refused
-    assert _messages(caplog, "incoming_task_files_entries_dropped")
+    assert _messages(caplog, "incoming_task_history_entries_dropped")
 
 
 def test_a_copy_of_the_request_with_other_files_keeps_none(
@@ -858,3 +863,60 @@ async def test_history_views_name_kept_files_without_where_their_bytes_are(
     # The views filter copies: the stored records still say where the bytes are.
     after = json.dumps([entry.details for entry in lead.task_manager.get_task_info(TASK).task.execution_history])
     assert all(str(file.local_path()) in after for file in files)
+
+
+@pytest.mark.asyncio
+async def test_context_refusal_after_kept_files_logs_kept_files_refusal(
+    lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F6: context refusal routes through _refuse_steering so kept-files refusal logs still emit."""
+    # Case 1: guidance was already accepted with a kept file; an unsigned resend fails
+    # task_guidance_check and logs sent_files_taken_message_resend_refused.
+    page = _upload(layout, "page_taken.png")
+    steering = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page], "guide_f6_taken", "Take page.")
+    await _send(lead, steering)
+    assert statuses[-1][1] == TaskSteeringStatus.ACCEPTED
+
+    with caplog.at_level(logging.INFO):
+        await handle_task_steering_message(
+            lead,
+            steering,
+            MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+            MessageMeta(
+                conversation_id=CONVERSATION,
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+            ),
+        )
+    assert statuses[-1][1:] == (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    assert _messages(caplog, "sent_files_taken_message_resend_refused")
+
+    # Case 2: files were kept in history before GUIDANCE_ACCEPTED_EVENT was written
+    # (partial write); an unsigned resend fails task_guidance_check and logs sent_files_kept_message_refused.
+    caplog.clear()
+    partial_file = _upload(layout, "page_partial.png")
+    partial_steering = _steering(
+        TaskSteeringType.PROACTIVE_GUIDANCE, [partial_file], "guide_f6_partial", "Partial page."
+    )
+    lead.task_manager.append_history_entry(
+        TASK,
+        "Files sent with a guidance accepted: page_partial.png",
+        details=task_files_details(
+            [partial_file],
+            message_id=partial_steering.steering_id,
+            message_type=partial_steering.steering_type.value,
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        await handle_task_steering_message(
+            lead,
+            partial_steering,
+            MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+            MessageMeta(
+                conversation_id=CONVERSATION,
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+            ),
+        )
+    assert statuses[-1][1:] == (TaskSteeringStatus.REJECTED, GUIDANCE_CONTEXT_REJECTED_REASON)
+    assert _messages(caplog, "sent_files_kept_message_refused")

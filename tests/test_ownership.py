@@ -11,12 +11,15 @@ from access_control.ownership import (
     PRIVATE_DELETE,
     PRIVATE_READ,
     PRIVATE_UPDATE,
+    RESOURCE_ACCESS_PROPOSAL,
     RESOURCE_CONVERSATION,
     RESOURCE_FILE_PATH,
     RESOURCE_SCHEDULE,
+    RESOURCE_TASK,
     RESOURCE_TEAM_MEMORY,
     RESOURCE_USER_MEMORY,
     WORKSPACE_FILE_READ,
+    access_proposal_access,
     answer_context_id,
     conversation_continuation,
     conversation_files_access,
@@ -28,9 +31,11 @@ from access_control.ownership import (
     request_files_access,
     sent_files_access,
     steering_context_id,
+    task_guidance_access,
 )
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringType
 
@@ -293,12 +298,19 @@ def _file(attachment_id: str = "att_1", path: str = "/uploads/web/att_1.png") ->
     )
 
 
-def _guidance(key: str = "corr_guidance", files: list[UserTaskAttachment] | None = None) -> TaskSteering:
+def _guidance(
+    key: str = "corr_guidance",
+    files: list[UserTaskAttachment] | None = None,
+    text: str | None = "Use the updated figures.",
+    replied_message: RepliedMessage | None = None,
+) -> TaskSteering:
     return TaskSteering(
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
         steering_id="task_steer_id_1",
         idempotency_key=key,
+        guidance_text=text,
         attachments=[_file()] if files is None else files,
+        replied_message=replied_message,
     )
 
 
@@ -419,3 +431,115 @@ def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactl
     # The answer's text is not part of it; the answer as the lead parses it gets the same id.
     assert answer_context_id(_answer().model_copy(update={"message": "Another text."})) == answer_id
     assert answer_context_id(TaskQuery.model_validate_json(_answer().model_dump_json())) == answer_id
+
+
+def test_request_and_answer_context_id_values_are_unchanged() -> None:
+    """Extending steering_context_id must not change request_context_id or answer_context_id."""
+
+    assert request_context_id(_request([_file()])) == (
+        "message_context_bc9df32cada3cbc077004789c70d55106807ca13e03c8d0154e8610d22ed0830"
+    )
+    assert answer_context_id(_answer()) == (
+        "message_context_e6c095c8e1b1d44551b6d4e6eb958f32a385156e5321e9540b41e18097f1402d"
+    )
+
+
+def test_steering_context_id_binds_guidance_text_and_replied_message() -> None:
+    """An overheard guidance context cannot be replayed with altered text or reply context."""
+
+    reply = RepliedMessage(author="assistant", text="Earlier report.")
+    base = _guidance(files=[], text="Focus on Q2.", replied_message=reply)
+    base_id = steering_context_id(base)
+    ids = {
+        base_id,
+        steering_context_id(_guidance(files=[], text="Focus on Q3.", replied_message=reply)),
+        steering_context_id(_guidance(files=[], text=None, replied_message=reply)),
+        steering_context_id(_guidance(files=[], text="Focus on Q2.", replied_message=None)),
+        steering_context_id(
+            _guidance(files=[], text="Focus on Q2.", replied_message=RepliedMessage(author="requester", text="Earlier report."))
+        ),
+        steering_context_id(
+            _guidance(files=[], text="Focus on Q2.", replied_message=RepliedMessage(author="assistant", text="Different report."))
+        ),
+    }
+    assert len(ids) == 6
+    round_tripped = TaskSteering.model_validate_json(base.model_dump_json())
+    assert steering_context_id(round_tripped) == base_id
+
+
+@pytest.mark.parametrize(
+    ("sender", "reason"),
+    [
+        (_sent(), "sent_by_gateway_for_task"),
+        (None, "gateway_context_required"),
+        (_sent(issuer="scheduler"), "sender_not_gateway"),
+        (_sent(person_id="usr_b"), "another_person"),
+        (_sent(root_task_id=None), "context_names_no_task"),
+        (_sent(root_task_id="task_2"), "another_task"),
+        (_sent(conversation_id=None), "another_conversation"),
+        (_sent(conversation_id="c2"), "another_conversation"),
+        (_sent(context_id=request_context_id(_request())), "context_not_for_message"),
+        (_sent(context_id="task_context_other"), "context_not_for_message"),
+    ],
+)
+def test_task_guidance_access_requires_a_gateway_context_bound_to_the_task_and_message(
+    sender, reason, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger="access_control.ownership"):
+        decision = task_guidance_access(
+            sender=sender,
+            task_id="task_1",
+            conversation_id="c1",
+            person_id="usr_a",
+            message_context_id=GUIDANCE_CONTEXT_ID,
+        )
+    assert (decision.allowed, decision.reason) == (reason == "sent_by_gateway_for_task", reason)
+    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
+    if decision.allowed:
+        assert refusals == []
+    else:
+        [refused] = refusals
+        assert f"reason={reason}" in refused
+        assert f"resource_type={RESOURCE_TASK}" in refused
+        assert "resource_id=task_1" in refused
+
+
+def test_task_guidance_access_matches_no_person_with_no_person() -> None:
+    decision = task_guidance_access(
+        sender=_sent(person_id=None),
+        task_id="task_1",
+        conversation_id="c1",
+        person_id=" ",
+        message_context_id=GUIDANCE_CONTEXT_ID,
+    )
+    assert (decision.allowed, decision.reason) == (True, "sent_by_gateway_for_task")
+
+
+@pytest.mark.parametrize(
+    ("person", "owner", "reason"),
+    [
+        ("usr_a", "usr_a", "same_person_proposal"),
+        (" usr_a ", "usr_a", "same_person_proposal"),
+        (None, None, "no_person_proposal"),
+        (" ", None, "no_person_proposal"),
+        ("usr_b", "usr_a", "same_person_proposal_required"),
+        (None, "usr_a", "same_person_proposal_required"),
+        ("usr_a", None, "same_person_proposal_required"),
+    ],
+)
+def test_access_proposal_status_is_scoped_to_the_same_person(
+    person, owner, reason, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger="access_control.ownership"):
+        decision = access_proposal_access(person_id=person, owner_id=owner, proposal_id="prop_1")
+
+    allowed = reason != "same_person_proposal_required"
+    assert (decision.allowed, decision.reason) == (allowed, reason)
+    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
+    if allowed:
+        assert refusals == []
+    else:
+        [refused] = refusals
+        assert "reason=same_person_proposal_required" in refused
+        assert f"resource_type={RESOURCE_ACCESS_PROPOSAL}" in refused
+        assert "resource_id=prop_1" in refused

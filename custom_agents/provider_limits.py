@@ -33,6 +33,7 @@ from typing import Any, Optional
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.provider_error_runtime import provider_error_status_code
 from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
+from custom_messages.contracts.task_v1 import written_by_this_task
 from custom_messages.enums import (
     ProgressState,
     TaskHistoryImportance,
@@ -60,7 +61,7 @@ def _cooldowns_so_far(task_info: Any) -> int:
     return sum(
         1
         for entry in (task_info.task.execution_history or [])
-        if (entry.details or {}).get("event") == PROVIDER_LIMIT_COOLDOWN_EVENT
+        if written_by_this_task(entry, events=PROVIDER_LIMIT_COOLDOWN_EVENT)
     )
 
 

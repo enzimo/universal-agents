@@ -319,14 +319,16 @@ class GatewayRequestContextService:
         """The gateway context for one message to the team.
 
         ``root_task_id``, ``conversation_id`` and ``context_id`` go into the
-        signed context only for a message that brings a person's files to a
-        task: the new request itself, each guidance message sent to it, and
-        each answer to a question, which names the task that asked
+        signed context for messages bound to one task: the new request itself,
+        each guidance message sent to it (with or without files), and each
+        answer to a question, which names the task that asked
         (``clarification``). ``context_id`` binds the context to that one
-        message and its files (``access_control.ownership.request_context_id``,
-        ``steering_context_id``, ``answer_context_id``). The lead keeps those
-        files only when the context names that task and its conversation and
-        has that id (``access_control.ownership.sent_files_access``).
+        message (``access_control.ownership.request_context_id``,
+        ``steering_context_id``, ``answer_context_id``). The lead accepts
+        top-level guidance (``access_control.ownership.task_guidance_access``)
+        and keeps sent files (``access_control.ownership.sent_files_access``)
+        only when the context names that task and its conversation and has that
+        id.
         """
 
         canonical_user_id = self.canonical_user_id(route)

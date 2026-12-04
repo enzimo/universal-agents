@@ -217,3 +217,44 @@ def choose_sharing(links: AccessRepository, tool_id: str, sharing: AccountSharin
 
     tool = CatalogSource(None).current().tools[tool_id]
     team_sharing(links, team_id=team_id).choose_tool(tool, sharing, by="admin")
+
+
+def signed_guidance_meta(
+    steering: Any,
+    *,
+    team_id: str = TEST_TEAM,
+    task_id: str | None = None,
+    conversation_id: str | None = None,
+    person_id: str | None = None,
+    roles: tuple[str, ...] = (),
+    msg_correlation_id: str | None = None,
+    is_response_requested: bool = False,
+    requester_type: Any = None,
+    signer: ContextSigner | None = None,
+) -> Any:
+    """MessageMeta carrying a gateway-signed context bound to ``steering`` (F15)."""
+
+    from access_control.ownership import steering_context_id
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    resolved_task_id = task_id if task_id is not None else getattr(steering, "target_task_id", None)
+    resolved_conversation_id = (
+        conversation_id if conversation_id is not None else getattr(steering, "conversation_id", None)
+    )
+    active_signer = signer or context_signer()
+    signed = active_signer.issue(
+        team_id=team_id,
+        person_id=person_id,
+        person_roles=roles,
+        root_task_id=resolved_task_id,
+        conversation_id=resolved_conversation_id,
+        context_id=steering_context_id(steering),
+    )
+    return MessageMeta(
+        msg_correlation_id=msg_correlation_id,
+        conversation_id=resolved_conversation_id,
+        requester_type=requester_type or RequesterType.USER_REQUESTER,
+        is_response_requested=is_response_requested,
+        gateway_context=GatewayContext(canonical_user_id=person_id, task_context=signed),
+    )

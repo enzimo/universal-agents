@@ -16,18 +16,20 @@ prompt's file list and delegation all ask it.
 Which files are kept at all, before anything is saved:
 
 - A top-level task keeps the files on its request, guidance and answers only
-  when the gateway vouches that it sent exactly those files with that
-  message for this task, in this conversation, for this person: the
-  message's own signed context names all three and has the id derived from
-  the message's key and its file records
+  when the gateway vouches that it sent them with that message for this task,
+  in this conversation, for this person: the message's own signed context
+  names all three and has the id derived from the message
   (``access_control.ownership.sent_files_access``, checked by
-  ``admit_request_files`` at admission, ``steering_files_check`` for guidance
-  messages and ``answer_files_check`` for answers to
-  questions). Other agent processes also send tasks and steering
-  messages, every worker of a request holds a copy of its signed context,
-  and every agent process receives each guidance's context; the rule's
-  docstring explains why none of them can vouch for other files.
-  Refused files are dropped from the message itself and logged one by one.
+  ``admit_request_files`` at admission and ``answer_files_check`` for answers
+  to questions; top-level guidance and its files are decided together by
+  ``access_control.ownership.task_guidance_access`` in
+  ``custom_agents.task_steering_runtime.task_guidance_check``). Other agent
+  processes also send tasks and steering messages, every worker of a request
+  holds a copy of its signed context, and every agent process receives each
+  guidance's context; the rule's docstring explains why none of them can vouch
+  for other messages or files. Refused files on requests and answers are
+  dropped from the message itself and logged one by one; refused top-level
+  guidance is rejected as a whole before files are considered.
 - A delegated task keeps no files from guidance, and questions an agent
   asks bring none; a delegated task's files are the ones its delegation
   named (``Task.attachments``). The lead sends guidance on to its workers
@@ -49,8 +51,9 @@ Which files are kept at all, before anything is saved:
   (``access_control.ownership.escalation_result_files_access``): the lead
   answers a maintenance run's escalation for the schedule's administrator,
   and work for no person keeps none of that person's files.
-- Files history entries are written only by this runtime, so any a task
-  message arrives with are dropped (``without_incoming_files_entries``).
+- Task history entries (including files entries) are written only by this
+  runtime, so any ``execution_history`` entries a task request arrives with
+  are dropped at admission (``task_message_runtime._handle_task_request``).
 - Records that point outside this host's upload folders are dropped too
   (``keep_upload_files``), before anything is saved.
 - A top-level request goes through one admission rule for both checks
@@ -144,7 +147,6 @@ from typing import Any, BinaryIO, Optional
 from pydantic import ValidationError
 
 from access_control import safe_open
-from access_control.identity import IdentityRejected
 from access_control.ownership import (
     CONTEXT_NAMES_NO_TASK,
     OwnershipDecision,
@@ -153,13 +155,11 @@ from access_control.ownership import (
     request_context_id,
     request_files_access,
     sent_files_access,
-    steering_context_id,
 )
-from custom_agents.task_context_runtime import context_verifier
-from custom_messages.contracts.access_v2 import TaskContextV1
+from custom_agents.task_context_runtime import verified_message_context
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, written_by_this_task
+from custom_messages.enums import MessageMetaType, TaskHistoryImportance
 from runtime_settings.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
@@ -204,9 +204,6 @@ TASK_FILES_KEY = "task_files"
 # must be sent again.
 REQUEST_FILES_NOT_KEPT_EVENT = "request_files_not_kept"
 REQUEST_FILES_NOT_KEPT_KEY = "not_kept_count"
-# The task-history events only this runtime writes; a message arriving with
-# any of them has them dropped (``without_incoming_files_entries``).
-_RUNTIME_FILE_EVENTS = frozenset({TASK_FILES_EVENT, REQUEST_FILES_NOT_KEPT_EVENT})
 # The ``message_type`` of a files entry for a person's answer to a question
 # (``TaskQuery``); guidance messages use their steering type.
 QUESTION_ANSWER_MESSAGE_TYPE = "question_answer"
@@ -234,6 +231,7 @@ _REFUSAL_TEXT = {
     TASK_NOT_FOUND_REASON: "the task it was sent to is not held here",
 }
 _NOT_VOUCHED_TEXT = "the gateway does not vouch that it sent it for this task"
+_SENT_FILES_CONTEXT_REJECTED_EVENT = "sent_files_context_rejected"
 # What ``log_refused_files`` says for a new request whose signed context names
 # no task (``CONTEXT_NAMES_NO_TASK``): the gateway before the update that
 # started keeping each message's files signed a request's context without one,
@@ -700,7 +698,7 @@ def _own_files(task: Any) -> tuple[UserTaskAttachment, ...]:
     collected = [item for item in list(task.attachments or []) if isinstance(item, UserTaskAttachment)]
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if _written_by_this_task(entry, details):
+        if written_by_this_task(entry, details, TASK_FILES_EVENT):
             collected.extend(_recorded_files(task.task_id, details.get(TASK_FILES_KEY)))
     return _unique(collected)
 
@@ -726,7 +724,7 @@ def kept_message_files(task: Any, message_id: str) -> tuple[UserTaskAttachment, 
     unique: dict[str, UserTaskAttachment] = {}
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if _written_by_this_task(entry, details) and details.get("message_id") == message_id:
+        if written_by_this_task(entry, details, TASK_FILES_EVENT) and details.get("message_id") == message_id:
             for attachment in _recorded_files(task.task_id, details.get(TASK_FILES_KEY)):
                 unique.setdefault(attachment.attachment_id, attachment)
     return tuple(unique.values())
@@ -744,25 +742,13 @@ def answer_files(task: Any) -> tuple[UserTaskAttachment, ...]:
     unique: dict[str, UserTaskAttachment] = {}
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if _written_by_this_task(entry, details) and details.get("message_type") == QUESTION_ANSWER_MESSAGE_TYPE:
+        if (
+            written_by_this_task(entry, details, TASK_FILES_EVENT)
+            and details.get("message_type") == QUESTION_ANSWER_MESSAGE_TYPE
+        ):
             for attachment in _recorded_files(task.task_id, details.get(TASK_FILES_KEY)):
                 unique.setdefault(attachment.attachment_id, attachment)
     return tuple(unique.values())
-
-
-def _written_by_this_task(entry: Any, details: dict[str, Any], event: str = TASK_FILES_EVENT) -> bool:
-    """An ``event`` entry this task's runtime wrote (``task_files_details``, ``admit_request_files``).
-
-    A lead's copies of its workers' entries keep their details but are
-    subtask events marked with the copied entry's id; they never count, so a
-    worker cannot add files, or a count of files not kept, to its lead's task.
-    """
-
-    return (
-        details.get("event") == event
-        and getattr(entry, "entry_type", None) != TaskHistoryType.SUBTASK_EVENT
-        and BUBBLED_ENTRY_ID_KEY not in details
-    )
 
 
 def _request_files_not_kept(task: Any) -> int:
@@ -775,7 +761,7 @@ def _request_files_not_kept(task: Any) -> int:
     total = 0
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if not _written_by_this_task(entry, details, REQUEST_FILES_NOT_KEPT_EVENT):
+        if not written_by_this_task(entry, details, REQUEST_FILES_NOT_KEPT_EVENT):
             continue
         count = details.get(REQUEST_FILES_NOT_KEPT_KEY)
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
@@ -1086,7 +1072,7 @@ def _vouched_request_files(
     """The request's files when the gateway vouches it sent them for this request; none (logged) otherwise."""
 
     decision = sent_files_access(
-        sender=_verified_sender(meta, team_id),
+        sender=verified_message_context(meta, team_id=team_id, event=_SENT_FILES_CONTEXT_REJECTED_EVENT).context,
         task_id=task.task_id,
         conversation_id=conversation_id,
         person_id=person_id,
@@ -1098,19 +1084,6 @@ def _vouched_request_files(
         task.attachments, decision.reason, task_id=task.task_id, conversation_id=conversation_id, request=True
     )
     return []
-
-
-def steering_files_check(task_info: Any, steering: TaskSteering, meta: Any, *, team_id: str) -> OwnershipDecision:
-    """Whether the files on ``steering`` (a guidance or an answer, with message meta ``meta``) may become the task's.
-
-    A delegated task keeps none (module docstring). For a top-level task the
-    message must carry a context the gateway signed for this message and
-    these files; ``steering`` is the message as it arrived.
-    """
-
-    if task_info.task.parent_task_id is not None:
-        return OwnershipDecision(False, DELEGATED_TASK_REASON)
-    return _sent_to_task_check(task_info, meta, team_id, steering_context_id(steering))
 
 
 def answer_files_check(task_info: Any, answer: TaskQuery, meta: Any, *, team_id: str) -> OwnershipDecision:
@@ -1134,7 +1107,7 @@ def answer_files_check(task_info: Any, answer: TaskQuery, meta: Any, *, team_id:
 def _sent_to_task_check(task_info: Any, meta: Any, team_id: str, message_context_id: str) -> OwnershipDecision:
     task = task_info.task
     return sent_files_access(
-        sender=_verified_sender(meta, team_id),
+        sender=verified_message_context(meta, team_id=team_id, event=_SENT_FILES_CONTEXT_REJECTED_EVENT).context,
         task_id=task.task_id,
         conversation_id=_text(getattr(task_info.meta, "conversation_id", None)),
         person_id=getattr(task_info, "owner_person_id", None),
@@ -1171,44 +1144,6 @@ def log_refused_files(
             task_id,
             conversation_id or "-",
         )
-
-
-def without_incoming_files_entries(task: Task) -> Task:
-    """``task`` without the files entries its message arrived with (module docstring).
-
-    Only this runtime writes them (``_RUNTIME_FILE_EVENTS``: files entries,
-    and the count of a request's files not kept at admission); requests and
-    delegated tasks arrive with none, so any found are dropped and logged.
-    """
-
-    history = list(task.execution_history or [])
-    kept = [
-        entry
-        for entry in history
-        if (getattr(entry, "details", None) or {}).get("event") not in _RUNTIME_FILE_EVENTS
-    ]
-    if len(kept) == len(history):
-        return task
-    logger.warning(
-        "A task arrived with files entries in its history; they were dropped. "
-        "event=incoming_task_files_entries_dropped task_id=%s count=%d",
-        task.task_id,
-        len(history) - len(kept),
-    )
-    return task.model_copy(update={"execution_history": kept})
-
-
-def _verified_sender(meta: Any, team_id: str) -> Optional[TaskContextV1]:
-    """The message's own signed context, verified with this process's keys; None when missing or invalid."""
-
-    signed = getattr(getattr(meta, "gateway_context", None), "task_context", None)
-    if signed is None:
-        return None
-    try:
-        return context_verifier().verify(signed, team_id=team_id or None)
-    except (IdentityRejected, ValueError) as exc:
-        logger.info("A message's signed context was not accepted. event=sent_files_context_rejected error=%s", exc)
-        return None
 
 
 def _text(value: Any) -> Optional[str]:
@@ -1297,9 +1232,7 @@ __all__ = [
     "locate_upload",
     "log_refused_files",
     "sent_file_lines",
-    "steering_files_check",
     "step_request",
     "task_files_details",
     "team_lead_escalation",
-    "without_incoming_files_entries",
 ]

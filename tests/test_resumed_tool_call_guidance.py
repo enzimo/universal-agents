@@ -40,6 +40,11 @@ from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringType
 from custom_tools.runtime_context import request_durable_wait, task_work
 from custom_tools.tool_stop import ToolStop
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_guidance_meta,
+    use_gateway_key,
+)
 from tests.llm_turn_fixtures import turn_executor_for
 from tests.task_work_support import strands_parts
 
@@ -51,8 +56,12 @@ CALLS: list[str] = []
 
 
 @pytest.fixture(autouse=True)
-def _clear_calls() -> None:
+def _clear_calls(monkeypatch: pytest.MonkeyPatch):
     CALLS.clear()
+    use_gateway_key(monkeypatch)
+    yield
+    CALLS.clear()
+    forget_task_context_keys()
 
 
 @tool
@@ -154,16 +163,24 @@ def _runtime_host(tmp_path: Path, *, mid_turn_steering: dict[str, Any] | None = 
 
 
 async def _send_guidance(host: SimpleNamespace, text: str, *, key: str = "steer-1") -> None:
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id=TASK,
+        conversation_id="conv-1",
+        guidance_text=text,
+        idempotency_key=key,
+    )
     await handle_task_steering_message(
         host,
-        TaskSteering(
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id=TASK,
-            guidance_text=text,
-            idempotency_key=key,
-        ),
+        steering,
         MessageHeader(from_agent_id="gateway"),
-        MessageMeta(conversation_id="conv-1"),
+        signed_guidance_meta(
+            steering,
+            team_id=host.team_id,
+            task_id=TASK,
+            conversation_id="conv-1",
+            person_id="user-1",
+        ),
     )
 
 

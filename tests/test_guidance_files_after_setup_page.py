@@ -407,3 +407,104 @@ async def test_the_guidance_file_stays_on_the_request_through_a_restart_and_a_fo
     assert str(scenario.uploads_dir) not in scenario.follow_up_listed
     [opened] = scenario.follow_up_opened
     assert opened["status"] == "success", opened
+
+
+@pytest.mark.parametrize(
+    "authorization_enabled",
+    [True, False],
+    ids=["authorization_on", "authorization_off"],
+)
+@pytest.mark.asyncio
+async def test_gateway_text_only_guidance_with_replied_message_round_trip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authorization_enabled: bool,
+) -> None:
+    """C02: real GatewayThreadGuidance._envelope -> JSON wire round trip -> handle_task_steering_message."""
+
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage
+    from tests.test_conversation_attachments_regression import ANN, TEAM
+    from tests.test_turn_files_recording import _admit
+
+    inst_layout = InstanceLayout.at(tmp_path / "instance")
+    inst_layout.ensure_directories()
+    lead = _lead(tmp_path, inst_layout)
+    lead.authorization_config = {"enabled": authorization_enabled}
+    team = _SetupPageTeam(lead, _worker(tmp_path, inst_layout))
+    gateway = _web_chat_gateway(tmp_path, inst_layout, team, monkeypatch)
+    gateway.config.gateway.users.enabled = authorization_enabled
+    gateway._request_context_service.settings = gateway._request_context_service.settings.__class__(
+        **{**gateway._request_context_service.settings.__dict__, "users_enabled": authorization_enabled}
+    )
+
+    session = gateway.state_store.create_session(
+        session_key="web:reply_round_trip",
+        conversation_id="conv_reply_rt",
+        manager_agent_id=lead.id,
+        channel_name="website",
+        user_id=ANN,
+        chat_id="web-chat",
+        thread_id=None,
+        owner_canonical_user_id=ANN,
+    )
+    root_task_id = "task_reply_rt"
+    await _admit(
+        lead,
+        task_id=root_task_id,
+        conversation_id=session.conversation_id,
+        text="Draft the quarterly update.",
+        attachments=[],
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_reply_rt",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Draft the quarterly update.",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=root_task_id,
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_reply_rt")
+    assert running is not None
+    replied = RepliedMessage(
+        author="assistant",
+        text="Earlier draft summary",
+        sent_at="2026-12-03T05:00:00+00:00",
+    )
+    held = gateway._thread_guidance.held_record(
+        correlation_id="corr_guide_reply_rt",
+        running=running,
+        text="Focus on Q4 revenue and keep it under one page.",
+        attachments=(),
+        replied_message=replied,
+    )
+    envelope = gateway._thread_guidance._envelope(held, running, lead.id)
+    assert envelope is not None
+    # Real NATS JSON wire serialization round trip.
+    delivered = decode_envelope(encode_envelope(envelope))
+    assert isinstance(delivered.msg_content, TaskSteering)
+    assert delivered.msg_content.attachments == []
+    assert delivered.msg_content.replied_message == replied
+
+    sent_before = len(_sent(lead))
+    await task_steering_runtime.handle_task_steering_message(
+        lead,
+        delivered.msg_content,
+        delivered.msg_header,
+        delivered.msg_meta,
+    )
+    [status] = [
+        item.msg_content
+        for _route, item in _sent(lead)[sent_before:]
+        if isinstance(item.msg_content, TaskSteering)
+    ]
+    assert status.status == TaskSteeringStatus.ACCEPTED
+    assert status.target_task_id == root_task_id
+    # Model reads both the guidance text and the replied message.
+    rendered = await task_steering_runtime.consume_pending_proactive_guidance_message(
+        lead, root_task_id
+    )
+    assert "Focus on Q4 revenue and keep it under one page." in rendered
+    assert "Earlier draft summary" in rendered
+    assert lead.team_id == TEAM
