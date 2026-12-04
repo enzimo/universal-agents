@@ -2033,8 +2033,10 @@ class AccessRepository:
 
         An agent's id is new after every restart, and a restarted agent of the
         same type takes over its predecessor's tasks (``runtime_recovery``).
-        Decision notices are addressed to ``requester_agent_id``, so requests
-        follow the task. Only requests made by the same agent type move, and
+        ``team_services`` prefers the claimed custody holder in
+        ``team_services_task_custody`` and falls back to ``requester_agent_id``
+        when no custody row exists, so rebinding keeps fallback routing aligned
+        with the new holder. Only requests made by the same agent type move, and
         each row is compare-and-set on its stored payload so a concurrent
         decision is not overwritten. Returns the ids that moved.
         """

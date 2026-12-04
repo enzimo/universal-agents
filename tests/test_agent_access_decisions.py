@@ -21,6 +21,8 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,7 +33,7 @@ from unittest.mock import AsyncMock
 import pytest
 from strands.interrupt import InterruptException
 
-from access_control.entities import PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from custom_agents import access_request_runtime, access_runtime
@@ -59,12 +61,13 @@ from custom_agents.tool_setup_runs import (
     ToolSetupRunV1,
     WAITING,
 )
-from custom_messages.contracts.access_v2 import AccessReviewChoice
+from custom_messages.contracts.access_v2 import AccessLevel, AccessReviewChoice, TargetKind, TargetRefV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ACCESS_REQUEST_IDS_KEY, Task
+from custom_messages.contracts.task_v1 import ACCESS_REQUEST_ID_KEY, ACCESS_REQUEST_IDS_KEY, Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, verify_frame
+from custom_messages.wire.frame import FrameRefused, Receiver, VerifiedFrame, verify_frame
+from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.durable_outbox import sign_durable_frame
 from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
@@ -90,6 +93,7 @@ from tests.test_protocol1_trust_kernel import example_identity
 pytestmark = needs_cedar
 
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
+SCHEDULES_TARGET = TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules")
 
 
 @pytest.fixture(autouse=True)
@@ -410,19 +414,54 @@ async def test_sender_audience_and_waiting_phase4_guards(tmp_path: Path, caplog:
         sender_is_team_services=False,
         expires_at_frame=clock.now + timedelta(days=1),
     )
-    with pytest.raises(DeliveryRefused) as refused_sender:
+    with pytest.raises(FrameRefused) as refused_sender:
         verify_access_decision_sender_and_audience(
             decoded_forged,
             verified_ok,
             expected_agent_id="agent-w1",
             team_id=TEAM,
         )
-    assert refused_sender.value.reason == "not_holder"
-    assert refused_sender.value.task_id == "task_ad_1"
+    assert refused_sender.value.code == "wrong_sender"
+    assert refused_sender.value.at == "/issuer"
 
-    # Mismatched audience.id is refused with not_holder.
+    # Cross-installation and cross-team access.decision spoofing is refused with FrameRefused (F4 / SEC-1).
+    bad_issuer_team = copy.deepcopy(verified_ok)
+    object.__setattr__(bad_issuer_team.frame.issuer, "team", "other_team")
+    with pytest.raises(FrameRefused) as refused_issuer_team:
+        verify_access_decision_sender_and_audience(
+            decode_access_decision(verified_ok),
+            bad_issuer_team,
+            expected_agent_id="agent-w1",
+            team_id=TEAM,
+        )
+    assert refused_issuer_team.value.code == "wrong_sender"
+
+    bad_issuer_inst = copy.deepcopy(verified_ok)
+    object.__setattr__(bad_issuer_inst.frame.issuer, "installation", "install_peer")
+    with pytest.raises(FrameRefused) as refused_issuer_inst:
+        verify_access_decision_sender_and_audience(
+            decode_access_decision(verified_ok),
+            bad_issuer_inst,
+            expected_agent_id="agent-w1",
+            team_id=TEAM,
+        )
+    assert refused_issuer_inst.value.code == "wrong_sender"
+
+    bad_aud_team = copy.deepcopy(verified_ok)
+    object.__setattr__(bad_aud_team.frame.audience, "team", "other_team")
+    with pytest.raises(FrameRefused) as refused_aud_team:
+        verify_access_decision_sender_and_audience(
+            decode_access_decision(verified_ok),
+            bad_aud_team,
+            expected_agent_id="agent-w1",
+            team_id=TEAM,
+        )
+    assert refused_aud_team.value.code == "wrong_team"
+    assert refused_aud_team.value.at == "/audience/team"
+
+    # Mismatched audience.id is refused with FrameRefused('wrong_audience') (F4 / SEC-2).
     decoded_ok = decode_access_decision(verified_ok)
-    with pytest.raises(DeliveryRefused) as refused_aud:
+    with pytest.raises(FrameRefused) as refused_aud:
         await coord.handle_access_decision(
             decoded_ok,
             verified_ok,
@@ -430,7 +469,8 @@ async def test_sender_audience_and_waiting_phase4_guards(tmp_path: Path, caplog:
             team_id=TEAM,
             taken_over_from_agent_id="other-agent",
         )
-    assert refused_aud.value.reason == "not_holder"
+    assert refused_aud.value.code == "wrong_audience"
+    assert refused_aud.value.at == "/audience/id"
 
     # 'waiting' is a clean no-op.
     verified_wait, _ = _sign_and_verify_access_decision(
@@ -494,8 +534,8 @@ async def test_c01_gone_predecessor_drain_and_custody_holder_checks(access_env, 
     )
     coord = Protocol1ControlCoordinator(agent_id="lead-new", clock=lambda: clock.now)
 
-    # Without taken_over_from_agent_id, audience.id == lead-old is refused.
-    with pytest.raises(DeliveryRefused) as refused_direct:
+    # Without taken_over_from_agent_id, audience.id == lead-old is refused with FrameRefused('wrong_audience').
+    with pytest.raises(FrameRefused) as refused_direct:
         await coord.handle_access_decision(
             decode_access_decision(verified_for_old),
             verified_for_old,
@@ -503,7 +543,7 @@ async def test_c01_gone_predecessor_drain_and_custody_holder_checks(access_env, 
             team_id=TEAM,
             team_custody_repo=custody_repo,
         )
-    assert refused_direct.value.reason == "not_holder"
+    assert refused_direct.value.code == "wrong_audience"
 
     # With taken_over_from_agent_id="lead-old", audience matches and custody confirms lead-new -> resumes!
     outcome = await coord.handle_access_decision(
@@ -1026,7 +1066,7 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
         arrived_on=verified_ok.frame.subject,
     )
 
-    # 1. Wrong audience refused -> replay ledger NOT written!
+    # 1. Wrong audience refused with FrameRefused('wrong_audience') -> replay ledger NOT written!
     verified_wrong, _raw_wrong = _sign_and_verify_access_decision(
         clock=clock,
         signer_identity=ts_id,
@@ -1043,7 +1083,7 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
         verified_wrong,
         now=clock.now,
     )
-    with pytest.raises(DeliveryRefused) as refused:
+    with pytest.raises(FrameRefused) as refused:
         await bridge.handle_control_delivery(
             DurableDelivery(
                 verified=verified_wrong,
@@ -1053,8 +1093,23 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
                 arrived_on=verified_wrong.frame.subject,
             )
         )
-    assert refused.value.reason == "not_holder"
+    assert refused.value.code == "wrong_audience"
     assert bridge._replay_ledger.lookup(admission_wrong.replay_key) is None
+
+    # 1b. F12 (TST-5): DeferDelivery through bridge.handle_control_delivery leaves replay ledger empty!
+    saved_sessions = dict(agent._interrupted_turn_sessions)
+    saved_blocker = agent.task_manager.task_state.human_interaction_blockers.pop("task_e2e", None)
+    agent._interrupted_turn_sessions.clear()
+    agent.task_manager.update_main_task_state("task_e2e", ProgressState.IN_PROGRESS, clock.now.isoformat())
+    with pytest.raises(DeferDelivery) as deferred_bridge:
+        await bridge.handle_control_delivery(delivery_ok)
+    assert deferred_bridge.value.reason == "access_wait_not_staged"
+    assert bridge._replay_ledger.lookup(admission_ok.replay_key) is None
+    # Restore staged pause so step 2 succeeds.
+    agent._interrupted_turn_sessions.update(saved_sessions)
+    if saved_blocker is not None:
+        agent.task_manager.task_state.human_interaction_blockers["task_e2e"] = saved_blocker
+    agent.task_manager.update_main_task_state("task_e2e", ProgressState.WAITING, clock.now.isoformat())
 
     # 2. Valid delivery succeeds, persists recovery directive, stages live resume, and commits replay.
     status = await bridge.handle_control_delivery(delivery_ok)
@@ -1244,3 +1299,296 @@ def test_legacy_access_request_resolved_removed_from_agent_and_deferred_exemptio
     )
     assert _is_legacy_moved_gateway_delivery(resolved, envelope.msg_meta, envelope.msg_header) is True
     assert requires_execution_slot(envelope) is True
+
+
+@pytest.mark.asyncio
+async def test_f1_early_decision_defers_post_waiting_check_and_recovery_resumes_live_interrupt(
+    access_env, tmp_path: Path
+) -> None:
+    """F1 (COR-1, CON-1): early access.decision while IN_PROGRESS raises DeferDelivery, post-WAITING check
+    resumes already-decided live interrupt, and resume_decided_access_waits resumes live turns under task lock."""
+
+    clock = _FakeClock()
+    worker = _make_agent(tmp_path, agent_id="agent-f1", task_id="task_f1")
+
+    # 1. Request persisted while turn is still IN_PROGRESS (before interrupt session / blocker staged).
+    req = _people_requests(worker).submit(
+        requester=AgentPrincipal(
+            agent_id=worker.id, agent_type=worker.named_agent_type, role="worker", team_id=TEAM, work_id="work_f1"
+        ),
+        person=OWNER,
+        target=SCHEDULES_TARGET,
+        level=AccessLevel.WRITE,
+        reason="Early decision race",
+        task_id="task_f1",
+        conversation_id="conv-1",
+    ).request
+    assert req is not None
+    _people_requests(worker).decide(req.request_id, OWNER, AccessReviewChoice.APPROVE)
+    worker.task_manager.update_main_task_state("task_f1", ProgressState.IN_PROGRESS, clock.now.isoformat())
+
+    decision = DecodedAccessDecision(
+        request_id=req.request_id,
+        task_id="task_f1",
+        state="granted",
+        level="write",
+        lifetime="until_revoked",
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code=None,
+        refused_message=None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=clock.now + timedelta(days=1),
+    )
+    with pytest.raises(DeferDelivery) as deferred:
+        await access_request_runtime.handle_access_decision(worker, decision=decision)
+    assert deferred.value.reason == "access_wait_not_staged"
+    assert deferred.value.delay_seconds == pytest.approx(0.5)
+
+    # 2. Now the turn finishes staging WAITING + live session + blocker -> post-WAITING check resumes it immediately!
+    interrupt = SimpleNamespace(
+        interrupt_id="int-f1-1",
+        reason={
+            "kind": ACCESS_REQUEST_BLOCKER,
+            ACCESS_REQUEST_ID_KEY: req.request_id,
+            ACCESS_REQUEST_IDS_KEY: [req.request_id],
+        },
+    )
+    worker._interrupted_turn_sessions["task_f1"] = SimpleNamespace(
+        task_id="task_f1",
+        interrupts=[interrupt],
+        resuming=False,
+        pending_recovery_directive=None,
+    )
+    record_human_interaction_blocker(
+        worker.task_manager,
+        "task_f1",
+        {
+            "kind": ACCESS_REQUEST_BLOCKER,
+            ACCESS_REQUEST_ID_KEY: req.request_id,
+            ACCESS_REQUEST_IDS_KEY: [req.request_id],
+            "interrupt_id": "int-f1-1",
+        },
+    )
+    worker.task_manager.update_main_task_state("task_f1", ProgressState.WAITING, clock.now.isoformat())
+
+    resumed_post_wait = await access_request_runtime.resume_live_access_interrupt_if_decided(worker, "task_f1")
+    assert resumed_post_wait is True
+    assert "task_f1" in worker._pending_interrupt_responses
+    assert worker.task_manager.read_runtime_resume_directive("task_f1") is not None
+    await asyncio.wait_for(worker._pending_work_task, 2)
+
+    # 3. Periodic resume_decided_access_waits also resumes a live interrupted turn whose notice never arrived!
+    worker2 = _make_agent(tmp_path / "rec", agent_id="agent-f1-rec", agent_type="Analyst", task_id="task_f1_rec")
+    req2_id = await _pause_on_access_request(worker2, tool_id="fn:internet")
+    _people_requests(worker2).decide(req2_id, OWNER, AccessReviewChoice.APPROVE)
+    assert "task_f1_rec" in worker2._interrupted_turn_sessions
+    resumed_count = await access_request_runtime.resume_decided_access_waits(worker2, now=100.0)
+    assert resumed_count == 1
+    assert "task_f1_rec" in worker2._pending_interrupt_responses
+    assert worker2.task_manager.read_runtime_resume_directive("task_f1_rec") is not None
+    await asyncio.wait_for(worker2._pending_work_task, 2)
+
+
+@pytest.mark.asyncio
+async def test_f2_post_adoption_real_custody_coordinator_defers_and_setup_recovery_reconciles_access(
+    access_env, tmp_path: Path
+) -> None:
+    """F2 (COR-2, CON-3): real Protocol1CustodyCoordinator after rearm_awaiting_tasks (source_owner_agent_id=None)
+    defers access.decision with pending_custody_takeover instead of DeliveryRefused('not_holder'), and
+    tool_setup_run_runtime._recover_task reconciles decided PIECE_ACCESS pieces."""
+
+    from custom_agents import tool_setup_run_runtime
+    from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_WAITING, WAITING, RunPieceV1, ToolSetupRunV1
+
+    clock = _FakeClock()
+    trust, _lead_id, ts_id = _build_identities()
+    custody_repo = TeamCustodyRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "custody_f2.db")))
+    )
+
+    new_lead = _make_agent(tmp_path, agent_id="lead-new-f2", agent_type="TeamArchitect", lead=True, task_id="task_f2_pa")
+    req = _people_requests(new_lead).submit(
+        requester=AgentPrincipal(
+            agent_id="lead-old-f2", agent_type="TeamArchitect", role="team_lead", team_id=TEAM, work_id="work_f2_pa"
+        ),
+        person=OWNER,
+        target=SCHEDULES_TARGET,
+        level=AccessLevel.WRITE,
+        reason="Post-adoption setup run access",
+        task_id="task_f2_pa",
+        conversation_id="conv-1",
+    ).request
+    assert req is not None
+    _people_requests(new_lead).decide(req.request_id, OWNER, AccessReviewChoice.APPROVE)
+
+    # Mark task as already-adopted awaiting custody takeover from lead-old-f2 (like runtime_recovery).
+    info = new_lead.task_manager.get_task_info("task_f2_pa")
+    assert info is not None
+    info.protocol1_custody = True
+    info.awaiting_custody = True
+    info.takeover_from_agent_id = "lead-old-f2"
+    _record_claimed_custody(custody_repo, clock=clock, task_id="task_f2_pa", holder_agent_id="lead-old-f2")
+
+    # Build a REAL Protocol1CustodyCoordinator and run rearm_awaiting_tasks_on_startup
+    # (which leaves source_owner_agent_id=None on post-adoption PendingCustodyTakeover).
+    real_custody_coord = Protocol1CustodyCoordinator(
+        agent_id="lead-new-f2",
+        task_manager=new_lead.task_manager,
+        on_timeout_handback=AsyncMock(),
+        clock=lambda: clock.now,
+    )
+    decide_gate = asyncio.Event()
+
+    async def _waiting_custody_decide(*_args: Any, **_kwargs: Any) -> Any:
+        await decide_gate.wait()
+        return {"outcome": "retry"}
+
+    await real_custody_coord.rearm_awaiting_tasks_on_startup(
+        send_custody_decide=_waiting_custody_decide,
+        lookup_custody_row=lambda tid: custody_repo.get(TEAM, tid),
+    )
+    # Pre-adoption lookup returns None because source_owner_agent_id is None, while any_pending returns lead-old-f2!
+    assert real_custody_coord.pending_takeover_from_holder("task_f2_pa") is None
+    assert real_custody_coord.any_pending_takeover_from_holder("task_f2_pa") == "lead-old-f2"
+    new_lead._protocol1_custody_coordinator = real_custody_coord
+
+    verified, _ = _sign_and_verify_access_decision(
+        clock=clock,
+        signer_identity=ts_id,
+        trust=trust,
+        target_agent_id="lead-old-f2",
+        body={
+            "request_id": req.request_id,
+            "task_id": "task_f2_pa",
+            "status": {"state": "granted", "level": "write", "lifetime": "until_revoked"},
+        },
+    )
+    coord = Protocol1ControlCoordinator(agent_id="lead-new-f2", clock=lambda: clock.now)
+
+    # MUST defer with pending_custody_takeover (NOT refuse with DeliveryRefused('not_holder')!).
+    try:
+        with pytest.raises(DeferDelivery) as deferred:
+            await coord.handle_access_decision(
+                decode_access_decision(verified),
+                verified,
+                agent=new_lead,
+                team_id=TEAM,
+                team_custody_repo=custody_repo,
+                taken_over_from_agent_id="lead-old-f2",
+            )
+        assert deferred.value.reason == "pending_custody_takeover"
+        assert deferred.value.delay_seconds == pytest.approx(0.5)
+    finally:
+        real_custody_coord.cancel_pending_takeovers(reason="test_done")
+        decide_gate.set()
+
+    # 2. tool_setup_run_runtime._recover_task reconciles a WAITING PIECE_ACCESS piece whose request is decided!
+    old_updated = datetime.now(timezone.utc) - timedelta(seconds=120)
+    setup_run = ToolSetupRunV1(
+        run_id="run_f2_recover",
+        team_id=TEAM,
+        task_id="task_f2_pa",
+        agent_id="lead-new-f2",
+        agent_type="TeamArchitect",
+        person_id=OWNER.person_id,
+        interrupt_id="int_f2_setup",
+        tool_ids=("fn:schedules",),
+        status=RUN_WAITING,
+        created_at_utc=old_updated,
+        updated_at_utc=old_updated,
+        pieces=(
+            RunPieceV1(
+                piece_id="p_access_f2",
+                tool_id="fn:schedules",
+                kind=PIECE_ACCESS,
+                status=WAITING,
+                request_id=req.request_id,
+            ),
+        ),
+    )
+    run_repository(new_lead).create(setup_run)
+    record_human_interaction_blocker(
+        new_lead.task_manager,
+        "task_f2_pa",
+        {"kind": "tool_setup_run", "run_id": "run_f2_recover", "interrupt_id": "int_f2_setup"},
+    )
+    new_lead.task_manager.update_main_task_state("task_f2_pa", ProgressState.WAITING, clock.now.isoformat())
+
+    resumed_runs = await tool_setup_run_runtime.resume_ended_setup_runs(new_lead, now=500.0, at_start=True)
+    assert resumed_runs == 1
+    reconciled_run = run_repository(new_lead).get("run_f2_recover")
+    assert reconciled_run is not None
+    assert reconciled_run.status != RUN_WAITING
+
+
+def test_f4_federation_agreement_rejects_installation_local_access_kinds() -> None:
+    """F4 (SEC-1): TrustStore._keep_agreement rejects installation-local access control kinds."""
+
+    trust = fixtures.trust_store()
+    agreement_path = fixtures.TRUST / "agreements" / "install_peer.json"
+    base_agreement = json.loads(agreement_path.read_text(encoding="utf-8"))
+    for idx, forbidden_kind in enumerate(("access.decision", "access.resolved", "access.request", "access.review"), start=2):
+        doc = copy.deepcopy(base_agreement)
+        doc["sequence"] = idx
+        doc["body"]["kinds"] = ["task.stop", forbidden_kind]
+        doc.pop("signature", None)
+        doc.pop("body_digest", None)
+        signed = sign_state(doc, fixtures.private_key("test-authority-key-1"))
+        with pytest.raises(FrameRefused) as exc_info:
+            trust.add(json.dumps(signed, separators=(",", ":")).encode("utf-8"), now=fixtures.NOW)
+        assert exc_info.value.code == "invalid_body"
+        assert exc_info.value.at == "/body/kinds/1"
+
+
+@pytest.mark.asyncio
+async def test_f12_tst5_decided_request_for_decision_ignore_branches_and_none_agent_type(
+    access_env, tmp_path: Path
+) -> None:
+    """F4 + F12 (TST-5): _decided_request_for_decision ignores missing, wrong-team, mismatched-type, and empty-type requests."""
+
+    clock = _FakeClock()
+    worker = _make_agent(tmp_path, agent_id="agent-tst5", agent_type="Researcher", task_id="task_tst5")
+    req_id = await _pause_on_access_request(worker)
+    _people_requests(worker).decide(req_id, OWNER, AccessReviewChoice.APPROVE)
+
+    def _dec(request_id: str, task_id: str = "task_tst5") -> DecodedAccessDecision:
+        return DecodedAccessDecision(
+            request_id=request_id,
+            task_id=task_id,
+            state="granted",
+            level="write",
+            lifetime="until_revoked",
+            expires_at=None,
+            note=None,
+            withdrawn_by=None,
+            refused_code=None,
+            refused_message=None,
+            decider=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            expires_at_frame=clock.now + timedelta(days=1),
+        )
+
+    # 1. Missing request -> ignored (unknown_request).
+    assert await access_request_runtime.handle_access_decision(worker, decision=_dec("req_missing")) == "ignored"
+
+    # 2. Wrong team -> ignored (unknown_request).
+    saved_team = worker.team_id
+    worker.team_id = "other_team"
+    assert await access_request_runtime.handle_access_decision(worker, decision=_dec(req_id)) == "ignored"
+    worker.team_id = saved_team
+
+    # 3. Mismatched requester_agent_type -> ignored (not_this_agents_task).
+    worker.named_agent_type = "OtherType"
+    assert await access_request_runtime.handle_access_decision(worker, decision=_dec(req_id)) == "ignored"
+
+    # 4. Guard against None == None when both agent.named_agent_type and request.requester_agent_type are None (F4).
+    worker.named_agent_type = None
+    assert await access_request_runtime.handle_access_decision(worker, decision=_dec(req_id)) == "ignored"

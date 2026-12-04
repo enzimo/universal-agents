@@ -785,7 +785,7 @@ class Protocol1DurableReceiver:
             refused.reason,
             refused.task_id or "-",
         )
-        if self._outbox is not None and self._outbox.shares_storage(self._replay_ledger.settings):
+        if self._outbox is not None:
             audience = _delivery_refused_audience(
                 verified,
                 receiver=self._receiver,
@@ -793,47 +793,18 @@ class Protocol1DurableReceiver:
             )
             body = _delivery_refused_body(verified, refused)
             agent = self._signer_agent_id
-            refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay(
+            refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay_ledger(
+                replay_ledger=self._replay_ledger,
                 replay_admission=delivery.admission,
                 kind="delivery.refused",
                 team=self._receiver.team,
                 body=body,
                 audience=audience,
                 agent=agent,
+                replay_lookup=self._replay_lookup,
             )
         else:
-            # Non-shared-storage fallback (F26 / FA-7): persist delivery.refused (deduplicated
-            # on refused_message_id) BEFORE committing standalone replay, then publish once
-            # replay commits. A failed enqueue never swallows the refusal on redelivery, and a
-            # failed replay write publishes nothing on the wire until redelivery commits replay.
-            existing_digest = self._replay_lookup(delivery.admission.replay_key)
-            enqueued_refusal = None
-            if existing_digest is None and self._outbox is not None:
-                audience = _delivery_refused_audience(
-                    verified,
-                    receiver=self._receiver,
-                    reply_edge=refused.reply_edge,
-                )
-                body = _delivery_refused_body(verified, refused)
-                agent = self._signer_agent_id
-                enqueued_refusal = self._outbox._enqueue_entry(
-                    kind="delivery.refused",
-                    team=self._receiver.team,
-                    body=body,
-                    audience=audience,
-                    agent=agent,
-                    deduplicate_unsent=True,
-                    signal_wakeup=False,
-                )
             refusal_status = self._replay_ledger.record_standalone(delivery.admission)
-            if refusal_status is ReplayStatus.NEW and enqueued_refusal is not None and self._outbox is not None:
-                try:
-                    publish_res = await self._outbox.publish_entry(enqueued_refusal.message_id)
-                    if not publish_res.published and not publish_res.expired:
-                        self._outbox._signal_wakeup()
-                except BaseException:
-                    self._outbox._signal_wakeup()
-                    raise
         if refusal_status is ReplayStatus.CONFLICT:
             conflict = FrameRefused("replayed", "replay digest conflict on delivery refusal", at="/message_id")
             await self._handle_frame_refused(

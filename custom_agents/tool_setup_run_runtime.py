@@ -136,7 +136,7 @@ from custom_agents.tool_setup_runs import (
     settle,
     still_waits,
 )
-from custom_messages.contracts.access_v2 import AccessRequestV1
+from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -269,7 +269,7 @@ async def start_run(agent: Any, *, task_id: str, run_id: str) -> None:
             _workflow_announce_attempted(agent).add(run_id)
             run = await _announce_workflow(agent, run)
     if settled_run is not None:
-        await _resume(agent, settled_run, None, None)
+        await _resume(agent, settled_run)
         return
     logger.info(
         "A task waits for its tools to be set up. event=tool_setup_run_waiting run_id=%s task_id=%s pieces=%s",
@@ -427,7 +427,7 @@ async def _open(agent: Any, run: ToolSetupRunV1, piece: RunPieceV1, task_info: A
     return await _open_page(agent, run, piece, task_info)
 
 
-async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None, *, wake: bool = True) -> bool:
+async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
     """Open every piece that may start now, then resume the task once the run ends; True when it resumed it.
 
     ``wake`` is False only for recovery at agent start (``resume_ended_setup_runs``).
@@ -451,7 +451,7 @@ async def advance(agent: Any, run_id: str, header: Any = None, meta: Any = None,
     await asyncio.to_thread(complete_access_steps, agent, run)
     if run.status == RUN_WAITING:
         return False
-    return await _resume(agent, run, header, meta, wake=wake)
+    return await _resume(agent, run, wake=wake)
 
 
 # -- results ------------------------------------------------------------------------------
@@ -577,7 +577,7 @@ async def continue_after_page_result(
             "offered_again": applied.offer_again,
         },
     )
-    await advance(agent, run.run_id, header, meta)
+    await advance(agent, run.run_id)
     await mark_page_result_handled(agent, run.run_id, result.setup_request_id)
 
 
@@ -644,9 +644,7 @@ def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) ->
         )
 
 
-async def on_access_decided(
-    agent: Any, request: AccessRequestV1, header: Any = None, meta: Any = None
-) -> bool:
+async def on_access_decided(agent: Any, request: AccessRequestV1, *, wake: bool = True) -> bool:
     """Apply a decision on one of a run's access requests; False when no run waits for it."""
 
     if not request.task_id:
@@ -664,7 +662,7 @@ async def on_access_decided(
         piece = piece_for_request(current, request.request_id)
     if piece is not None and request.status.value == "denied":
         await asyncio.to_thread(_record_denial, agent, current, request)
-    await advance(agent, run.run_id, header, meta)
+    await advance(agent, run.run_id, wake=wake)
     return True
 
 
@@ -678,7 +676,7 @@ RUN_ENDED_NOTE = (
 )
 
 
-async def _resume(agent: Any, run: ToolSetupRunV1, header: Any, meta: Any, *, wake: bool = True) -> bool:
+async def _resume(agent: Any, run: ToolSetupRunV1, *, wake: bool = True) -> bool:
     """Answer the paused turn, or resume the task from a note (module docstring).
 
     True when this call resumed the task. Runs under the run's lock and reads
@@ -830,7 +828,7 @@ async def resume_without_paused_turn(agent: Any, task_id: str, steering: TaskSte
         run = await _load(agent, run_id)
         if run is None or run.task_id != task_id:
             return await _resume_missing_run(agent, task_id, run_id)
-        return await _resume(agent, run, None, None)
+        return await _resume(agent, run)
     except Exception as exc:  # noqa: BLE001 - recovery resumes the task from its record (docstring)
         logger.warning(
             "Could not resume a task whose paused turn could not take its setup answer; recovery will. "
@@ -973,6 +971,64 @@ async def _announce_workflow_if_needed(agent: Any, run: ToolSetupRunV1) -> ToolS
         return await _announce_workflow(agent, current)
 
 
+async def _reconcile_decided_access_pieces(
+    agent: Any,
+    run: ToolSetupRunV1,
+    *,
+    wake: bool,
+) -> tuple[ToolSetupRunV1, bool]:
+    """Reconcile ``WAITING`` ``PIECE_ACCESS`` pieces against ``AccessRepository`` (F2)."""
+
+    if run.status != RUN_WAITING:
+        return run, False
+    waiting_request_ids = [
+        piece.request_id
+        for piece in run.pieces
+        if piece.kind == PIECE_ACCESS and piece.status == WAITING and piece.request_id
+    ]
+    if not waiting_request_ids:
+        return run, False
+
+    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+
+    def _load_decided() -> list[AccessRequestV1]:
+        store = runtime_requests(agent).service.store
+        decided: list[AccessRequestV1] = []
+        for request_id in waiting_request_ids:
+            req = store.get_request(request_id)
+            if req is not None and req.status is not AccessRequestStatus.WAITING:
+                decided.append(req)
+        return decided
+
+    try:
+        decided_requests = await asyncio.to_thread(_load_decided)
+    except AuthorizationOff:
+        return run, False
+    if not decided_requests:
+        return run, False
+
+    for req in decided_requests:
+        logger.warning(
+            "Found a decided access request for a waiting setup run whose notice was missed; reconciling. "
+            "event=tool_setup_run_access_decided_on_recovery run_id=%s task_id=%s request_id=%s status=%s",
+            run.run_id,
+            run.task_id,
+            req.request_id,
+            req.status.value,
+        )
+        await on_access_decided(agent, req, wake=wake)
+
+    updated = await _load(agent, run.run_id) or run
+    fresh_blocker = await agent.task_manager.operations_runtime.run(
+        partial(get_human_interaction_blocker, agent.task_manager), run.task_id
+    )
+    resumed = (
+        not is_setup_run_blocker(fresh_blocker, run.run_id)
+        or (answer_held(fresh_blocker) and paused_turn_waits(agent, updated.task_id, updated.interrupt_id))
+    )
+    return updated, resumed
+
+
 async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at_start: bool) -> int:
     """Recover one task's setup run; 1 when it resumed the task. A failure is logged, never raised."""
 
@@ -989,6 +1045,9 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
         if not at_start and _changed_recently(run):
             return 0
         run = await _announce_workflow_if_needed(agent, run)
+        run, reconciled_resumed = await _reconcile_decided_access_pieces(agent, run, wake=wake)
+        if reconciled_resumed:
+            return 1
         step = _recovery_step(agent, blocker, run)
         if step is None:
             return 0
@@ -1001,7 +1060,7 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
                 task_id,
             )
             return int(await advance(agent, run_id, wake=wake))
-        resumed = await _resume(agent, run, None, None, wake=wake)
+        resumed = await _resume(agent, run, wake=wake)
     except Exception as exc:  # noqa: BLE001 - one task must not stop recovery for the others
         logger.warning(
             "Could not recover a task's setup run; it keeps its record and the next pass tries again. "

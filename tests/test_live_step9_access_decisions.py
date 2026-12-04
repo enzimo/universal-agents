@@ -63,6 +63,7 @@ from access_control.entities import (
     agent_role_resolver,
 )
 from access_control.folders import clear_spelling_cache
+from access_control.grant_entries import lasting_order
 from access_control.inbox import StoredAccessInbox
 from access_control.people_directory import PeopleDirectory
 from access_control.requests import AccessRequests, refused_when_applied_text
@@ -100,7 +101,9 @@ from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
     AccessReviewChoice,
+    GrantKind,
     GrantLifetime,
+    SubjectKind,
     TargetKind,
     TargetRefV1,
 )
@@ -560,7 +563,6 @@ async def _step9_live_env(
             outbox_fn=lambda: ts_outbox,
             installation_fn=lambda: INSTALLATION,
             replay_ledger=ts_replay,
-            clock=utc_now,
         )
         ts_conversations = ConversationStore(
             str(tmp_path / f"ts_conv_{tag}.db"),
@@ -803,6 +805,24 @@ async def test_live_step9_granted_with_until_expiry_resumes_worker_and_zero_lega
         assert decoded.lifetime == GrantLifetime.UNTIL.value
         assert decoded.expires_at is not None
 
+        # F12 (TST-3): Assert expires_at against the actual stored GrantV1.expires_at_utc,
+        # not just back against the wire frame it was decoded from.
+        stored_agent_grants = [
+            grant
+            for grant_id in stored.grant_ids
+            if (grant := env.access_repo.get(grant_id)) is not None
+            and grant.kind is GrantKind.ACCESS
+            and grant.subject.kind is not SubjectKind.USER
+        ]
+        assert stored_agent_grants, "Expected at least one stored non-USER ACCESS grant"
+        expected_grant = max(stored_agent_grants, key=lasting_order)
+        assert expected_grant.lifetime is GrantLifetime.UNTIL
+        assert expected_grant.expires_at_utc is not None
+        assert decoded.expires_at == format_timestamp(expected_grant.expires_at_utc)
+        assert stored.decided_at_utc is not None
+        expected_target = stored.decided_at_utc + timedelta(hours=4)
+        assert abs((expected_grant.expires_at_utc - expected_target).total_seconds()) <= 5.0
+
         # Verify wire access.resolved carried access_request authority token and access.decision
         # carried matching expires_at from the stored grant.
         resolved_frames = env.wire_spy.frames_of_kind("access.resolved")
@@ -818,7 +838,9 @@ async def test_live_step9_granted_with_until_expiry_resumes_worker_and_zero_lega
         assert decision_frames[0]["audience"]["id"] == WORKER1_AGENT_ID
         assert decision_frames[0]["body"]["status"]["state"] == "granted"
         assert decision_frames[0]["body"]["status"]["lifetime"] == "until"
-        assert decision_frames[0]["body"]["status"]["expires_at"] == decoded.expires_at
+        assert decision_frames[0]["body"]["status"]["expires_at"] == format_timestamp(
+            expected_grant.expires_at_utc
+        )
 
         # Verify durable recovery directive persisted before ACK and live interrupt staged.
         assert task_id in env.worker1._pending_interrupt_responses

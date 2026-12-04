@@ -75,7 +75,6 @@ from custom_transport.protocol1.authority_tokens import access_request_token
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.durable_receiver import (
     DeferDelivery,
-    DeliveryRefused,
     DurableDelivery,
 )
 from custom_transport.protocol1.host_keys import HostKeys
@@ -494,7 +493,6 @@ def env(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[AccessDecisi
             outbox_fn=lambda: outbox,
             installation_fn=lambda: ts_live.identity.installation,
             replay_ledger=replay_ledger,
-            clock=clock,
             logger=logging.getLogger("test.team.access_decisions"),
         )
         work_inbox = TeamWorkInbox(
@@ -1193,30 +1191,46 @@ def test_missing_wrong_team_and_waiting_requests_refuse_with_task_unknown_and_de
             arrived_on=signed.subject,
         )
 
-    # 1. Missing request -> DeliveryRefused("task_unknown", task_id=None).
-    with pytest.raises(DeliveryRefused) as missing_exc:
+    # 1. Missing request -> FrameRefused("bad_authority") (F6 / SEC-4: quarantined to DLQ, no self delivery.refused).
+    with pytest.raises(FrameRefused) as missing_exc:
         asyncio.run(
             env.service.handle_access_resolved(
                 _make_delivery(env.sign_resolved(request_id="access_req_missing"))
             )
         )
-    assert missing_exc.value.reason == "task_unknown"
-    assert missing_exc.value.task_id is None
+    assert missing_exc.value.code == "bad_authority"
 
-    # 2. Wrong-team request -> DeliveryRefused("task_unknown", task_id=None).
+    # 2. Wrong-team request -> FrameRefused("bad_authority") with uniform wording (does not leak cross-team existence).
     env.access_repo.create_request(
         _make_request(request_id="access_req_other_team", team_id="other_team", task_id="task_other")
     )
-    with pytest.raises(DeliveryRefused) as wrong_team_exc:
+    with pytest.raises(FrameRefused) as wrong_team_exc:
         asyncio.run(
             env.service.handle_access_resolved(
                 _make_delivery(env.sign_resolved(request_id="access_req_other_team"))
             )
         )
-    assert wrong_team_exc.value.reason == "task_unknown"
-    assert wrong_team_exc.value.task_id is None
+    assert wrong_team_exc.value.code == "bad_authority"
+    assert (
+        str(wrong_team_exc.value).replace("access_req_other_team", "<id>")
+        == str(missing_exc.value).replace("access_req_missing", "<id>")
+    )
 
-    # 3. Still-WAITING request with valid task_id -> DeliveryRefused("task_unknown", task_id=...).
+    # Through full receiver, wrong-team request sets aside in DLQ with ZERO delivery.refused published.
+    dlq_before = len(env.ts_nc.dlq_publishes)
+    pub_before = len(env.ts_js.published)
+    signed_wt = env.sign_resolved(request_id="access_req_other_team", decision_id="dec:wt_dlq")
+    msg_wt = env.deliver(
+        subject=signed_wt.subject,
+        frame_bytes=signed_wt.frame_bytes,
+        headers=signed_wt.headers,
+        seq=50,
+    )
+    assert msg_wt.is_acked
+    assert len(env.ts_js.published) == pub_before
+    assert len(env.ts_nc.dlq_publishes) > dlq_before
+
+    # 3. Still-WAITING request -> FrameRefused("bad_authority") (no self-addressed delivery.refused).
     env.access_repo.create_request(
         _make_request(
             request_id="access_req_waiting",
@@ -1226,16 +1240,15 @@ def test_missing_wrong_team_and_waiting_requests_refuse_with_task_unknown_and_de
             task_id="task_wait_1",
         )
     )
-    with pytest.raises(DeliveryRefused) as waiting_exc:
+    with pytest.raises(FrameRefused) as waiting_exc:
         asyncio.run(
             env.service.handle_access_resolved(
                 _make_delivery(env.sign_resolved(request_id="access_req_waiting"))
             )
         )
-    assert waiting_exc.value.reason == "task_unknown"
-    assert waiting_exc.value.task_id == "task_wait_1"
+    assert waiting_exc.value.code == "bad_authority"
 
-    # 4. Still-WAITING request with non-record_id task_id omits task_id (C03).
+    # 4. Still-WAITING request with non-record_id task_id also refuses with FrameRefused("bad_authority").
     env.access_repo.create_request(
         _make_request(
             request_id="access_req_waiting_bad_tid",
@@ -1245,14 +1258,13 @@ def test_missing_wrong_team_and_waiting_requests_refuse_with_task_unknown_and_de
             task_id="bad task id with spaces!",
         )
     )
-    with pytest.raises(DeliveryRefused) as bad_tid_exc:
+    with pytest.raises(FrameRefused) as bad_tid_exc:
         asyncio.run(
             env.service.handle_access_resolved(
                 _make_delivery(env.sign_resolved(request_id="access_req_waiting_bad_tid"))
             )
         )
-    assert bad_tid_exc.value.reason == "task_unknown"
-    assert bad_tid_exc.value.task_id is None
+    assert bad_tid_exc.value.code == "bad_authority"
 
     # 5. Unavailable outbox -> raises DeferDelivery without recording replay.
     env.access_repo.create_request(
@@ -1266,7 +1278,6 @@ def test_missing_wrong_team_and_waiting_requests_refuse_with_task_unknown_and_de
         outbox_fn=lambda: None,
         installation_fn=lambda: env.ts_live.identity.installation,
         replay_ledger=env.replay_ledger,
-        clock=env.clock,
     )
     signed_defer = env.sign_resolved(request_id="access_req_defer")
     delivery_defer = _make_delivery(signed_defer)
@@ -1362,3 +1373,475 @@ def test_atomic_replay_and_outbox_commit_and_idempotent_redelivery(
     assert len(notice_payloads) == 1
     assert notice_payloads[0]["body"]["reason"] == "replayed"
     assert env.outbox_repo.count_pending(env.outbox.owner_scope) == 0
+
+
+def test_f3_unclaimed_custody_defers_and_not_holder_refusal_reroutes_across_and_within_partitions(
+    env: AccessDecisionEnv,
+) -> None:
+    """F3 (CON-2): STATE_QUEUED / STATE_HANDED_BACK defer access.resolved instead of stale fallback, and
+    delivery.refused(refused_kind='access.decision', reason='not_holder') verifies sender and re-routes."""
+
+    from custom_messages.wire.partitions import agent_partition
+    from custom_messages.wire.trust import sign_state
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from custom_transport.protocol1.identity import HostIdentity, HostKeys
+    from storage.operation_outcomes import CommandOutcome
+    from storage.team_custody_repository import NewTaskCustodyRequest, STATE_HANDED_BACK, STATE_QUEUED
+
+    worker_host_id = example_identity("worker-host-1", "test-worker-key-1", 3)
+
+    def _make_agent_identity(agent_id: str, session_id: str) -> HostIdentity:
+        sess_doc = {
+            "record": "agent_session",
+            "protocol": "1.0-pre",
+            "key": f"session.{INSTALLATION}.{TEAM}.{session_id}",
+            "writer": {
+                "type": "host",
+                "installation": INSTALLATION,
+                "runtime": env.ts_id.runtime,
+                "membership_epoch": env.ts_id.certificate.membership_epoch,
+                "key_id": env.ts_id.keys.key_id,
+            },
+            "sequence": 1,
+            "issued_at": format_timestamp(env.clock.now - timedelta(minutes=5)),
+            "body": {
+                "session": session_id,
+                "installation": INSTALLATION,
+                "team": TEAM,
+                "agent": agent_id,
+                "agent_type": "researcher",
+                "agent_role": "worker",
+                "runtime": worker_host_id.runtime,
+                "placement_revision": 1,
+                "started_at": format_timestamp(env.clock.now - timedelta(minutes=5)),
+                "ends_at": format_timestamp(env.clock.now + timedelta(hours=2)),
+            },
+        }
+        signed_sess = sign_state(sess_doc, env.ts_id.keys.application_key)
+        env.trust.add(json.dumps(signed_sess, separators=(",", ":")).encode("utf-8"), now=env.clock.now)
+        verified_sess = env.trust.agent_session(INSTALLATION, TEAM, session_id)
+        assert verified_sess is not None
+        return HostIdentity(
+            HostKeys(
+                worker_host_id.runtime,
+                worker_host_id.keys.key_id,
+                worker_host_id.keys.application_key,
+                bytes(32),
+            ),
+            worker_host_id.certificate,
+            sessions={agent_id: session_id},
+        )
+
+    def _create_queued(task_id: str, target_agent_id: str) -> None:
+        env.custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=task_id,
+                root_task_id=task_id,
+                parent_task_id=None,
+                request_id=f"req_c_{task_id}",
+                task_number=1,
+                origin="gateway_chat",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id=target_agent_id,
+                dispatch_message_id=str(uuid4()),
+                authority_token=None,
+                person_ref=OWNER_REF,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=env.clock.now + timedelta(days=7),
+                now=env.clock.now,
+            )
+        )
+
+    def _claim(task_id: str, holder: str) -> int:
+        claim = env.custody_repo.process_claim(
+            team_id=TEAM,
+            task_id=task_id,
+            claimant_agent_id=holder,
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=env.clock.now,
+            claimant_session_id=f"sess-{holder}",
+        )
+        assert claim.decision == "confirmed" and claim.record is not None
+        return claim.record.custody_token
+
+    def _reassign(task_id: str, seen_token: int, new_holder: str) -> None:
+        res = env.custody_repo.decide_custody_reassign(
+            team_id=TEAM,
+            task_id=task_id,
+            seen_custody_token=seen_token,
+            target_kind="agent",
+            target_id=new_holder,
+            new_holder_runtime_id="worker-host-1",
+            new_holder_agent_type="Researcher",
+            new_holder_session_id=f"sess-{new_holder}",
+            new_custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=env.clock.now,
+            command_outcome=CommandOutcome(
+                team_id=TEAM,
+                retry_key=f"custody.decide:{task_id}:{new_holder}",
+                person_id="team_services",
+                kind="custody.decide",
+                body_digest="a" * 43,
+                now=env.clock.now,
+                reply_for=lambda _res: {"decision": "confirmed"},
+            ),
+        )
+        assert res.record.holder_agent_id == new_holder
+
+    # 1. STATE_QUEUED and STATE_HANDED_BACK custody rows defer access.resolved (not stale requester_agent_id).
+    for state, req_id, task_id in (
+        (STATE_QUEUED, "access_req_queued", "task_f3_queued"),
+        (STATE_HANDED_BACK, "access_req_hb", "task_f3_hb"),
+    ):
+        env.access_repo.create_request(
+            _make_request(request_id=req_id, task_id=task_id, requester_agent_id="stale_old_holder")
+        )
+        _create_queued(task_id, "stale_old_holder")
+        if state == STATE_HANDED_BACK:
+            token = _claim(task_id, "stale_old_holder")
+            hb = env.custody_repo.record_task_handback_copy(
+                team_id=TEAM,
+                task_id=task_id,
+                sender_agent_id="stale_old_holder",
+                disposition="requeue",
+                handback_custody_token=token,
+                reason="lease_lost",
+                now=env.clock.now,
+            )
+            assert hb.applied is True
+        signed = env.sign_resolved(request_id=req_id, decision_id=f"dec:{req_id}")
+        verified = verify_frame(
+            signed.frame_bytes,
+            arrived_on=signed.subject,
+            receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, env.ts_id.runtime),
+            trust=env.trust,
+            replay=lambda _k: None,
+            now=env.clock.now,
+            stored_at=env.clock.now,
+            headers=signed.headers,
+        )
+        delivery = DurableDelivery(
+            verified=verified,
+            admission=ReplayAdmission.from_verified(env.replay_ledger.receiver_scope, verified, now=env.clock.now),
+            message=_FakeJetStreamMsg(
+                subject=signed.subject,
+                data=signed.frame_bytes,
+                headers=signed.headers,
+                stream=env.receiver.spec.stream,
+                seq=1,
+                timestamp=env.clock.now,
+            ),
+            stored_at=env.clock.now,
+            arrived_on=signed.subject,
+        )
+        with pytest.raises(DeferDelivery) as deferred:
+            asyncio.run(env.service.handle_access_resolved(delivery))
+        assert deferred.value.reason == "task_custody_unclaimed"
+
+    # 2. Pick old_holder, diff_part_holder (different partition), and same_part_holder (same partition) under 8 partitions.
+    old_holder = "holder_old_a"
+    old_part = agent_partition(TEAM, old_holder, 8)
+    diff_part_holder = next(
+        f"holder_diff_{i}" for i in range(64) if agent_partition(TEAM, f"holder_diff_{i}", 8) != old_part
+    )
+    same_part_holder = next(
+        f"holder_same_{i}" for i in range(64) if agent_partition(TEAM, f"holder_same_{i}", 8) == old_part
+    )
+    old_id = _make_agent_identity(old_holder, "s-f3-old")
+    impostor_id = _make_agent_identity("impostor_x", "s-f3-imp")
+
+    # 3. Initial access.decision delivered to old_holder, then custody moves to diff_part_holder.
+    env.access_repo.create_request(
+        _make_request(request_id="access_req_reroute_diff", task_id="task_reroute_diff", requester_agent_id=old_holder)
+    )
+    _create_queued("task_reroute_diff", old_holder)
+    tok_diff = _claim("task_reroute_diff", old_holder)
+    signed_res = env.sign_resolved(request_id="access_req_reroute_diff", decision_id="dec:reroute_diff")
+    assert env.deliver(subject=signed_res.subject, frame_bytes=signed_res.frame_bytes, headers=signed_res.headers, seq=10).is_acked
+    first_frame, _ = env.verify_last_decision(expected_holder=old_holder)
+    refused_msg_id = str(first_frame.frame.message_id)
+
+    # Move custody to diff_part_holder.
+    _reassign("task_reroute_diff", tok_diff, diff_part_holder)
+
+    # 3a. Forged delivery.refused from impostor_x must be ignored (no new publish).
+    pub_before_forged = len(env.ts_js.published)
+    forged_refusal = sign_durable_frame(
+        identity=impostor_id,
+        kind="delivery.refused",
+        team=TEAM,
+        agent="impostor_x",
+        body={
+            "refused_message_id": refused_msg_id,
+            "refused_kind": "access.decision",
+            "reason": "not_holder",
+            "task_id": "task_reroute_diff",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        issued_at=env.clock.now,
+    )
+    assert env.deliver(
+        subject=forged_refusal.subject,
+        frame_bytes=forged_refusal.frame_bytes,
+        headers=forged_refusal.headers,
+        seq=11,
+    ).is_acked
+    assert len(env.ts_js.published) == pub_before_forged
+
+    # 3b. Genuine delivery.refused from old_holder re-enqueues & publishes immediately to diff_part_holder!
+    valid_refusal = sign_durable_frame(
+        identity=old_id,
+        kind="delivery.refused",
+        team=TEAM,
+        agent=old_holder,
+        body={
+            "refused_message_id": refused_msg_id,
+            "refused_kind": "access.decision",
+            "reason": "not_holder",
+            "task_id": "task_reroute_diff",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        issued_at=env.clock.now,
+    )
+    assert env.deliver(
+        subject=valid_refusal.subject,
+        frame_bytes=valid_refusal.frame_bytes,
+        headers=valid_refusal.headers,
+        seq=12,
+    ).is_acked
+    assert len(env.ts_js.published) == pub_before_forged + 1
+    _, rerouted_body = env.verify_last_decision(expected_holder=diff_part_holder)
+    assert rerouted_body["request_id"] == "access_req_reroute_diff"
+
+    # 4. Same-partition re-route schedules past JetStream's 120s duplicate window (+125s) and drains once elapsed!
+    env.access_repo.create_request(
+        _make_request(request_id="access_req_reroute_same", task_id="task_reroute_same", requester_agent_id=old_holder)
+    )
+    _create_queued("task_reroute_same", old_holder)
+    tok_same = _claim("task_reroute_same", old_holder)
+    signed_same = env.sign_resolved(request_id="access_req_reroute_same", decision_id="dec:reroute_same")
+    assert env.deliver(subject=signed_same.subject, frame_bytes=signed_same.frame_bytes, headers=signed_same.headers, seq=13).is_acked
+    same_first_frame, _ = env.verify_last_decision(expected_holder=old_holder)
+    same_refused_msg_id = str(same_first_frame.frame.message_id)
+
+    _reassign("task_reroute_same", tok_same, same_part_holder)
+    pub_before_same = len(env.ts_js.published)
+    same_refusal = sign_durable_frame(
+        identity=old_id,
+        kind="delivery.refused",
+        team=TEAM,
+        agent=old_holder,
+        body={
+            "refused_message_id": same_refused_msg_id,
+            "refused_kind": "access.decision",
+            "reason": "not_holder",
+            "task_id": "task_reroute_same",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        issued_at=env.clock.now,
+    )
+    assert env.deliver(
+        subject=same_refusal.subject,
+        frame_bytes=same_refusal.frame_bytes,
+        headers=same_refusal.headers,
+        seq=14,
+    ).is_acked
+    # Not published yet — scheduled past 120s duplicate window!
+    assert len(env.ts_js.published) == pub_before_same
+    assert env.outbox_repo.count_pending(env.outbox.owner_scope) == 1
+    env.clock.advance(60.0)
+    assert asyncio.run(env.outbox.drain_once()) == 0
+    env.clock.advance(66.0)  # total +126s > 125s
+    assert asyncio.run(env.outbox.drain_once()) == 1
+    _, same_rerouted_body = env.verify_last_decision(expected_holder=same_part_holder)
+    assert same_rerouted_body["request_id"] == "access_req_reroute_same"
+
+
+def test_f12_tst2_non_shared_storage_invalid_ids_and_granted_term_fallbacks(tmp_path: Path) -> None:
+    """F12 (TST-2): non-shared outbox/replay storage, invalid task_id & >32-char holder_agent_id guards,
+    and resolve_granted_decision_terms fallback branches validated against DECISION_VALIDATOR."""
+
+    from storage.config import SqliteStorageSettings, StorageSettings
+
+    clock = _FakeClock()
+    trust = fixtures.trust_store(partition_count=8)
+    gw_id = example_identity("gateway-1", "test-gateway-key-1", 1)
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+
+    access_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "access.db")))
+    outbox_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "outbox.db")))
+    replay_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "replay.db")))
+    custody_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "custody.db")))
+
+    access_repo = AccessRepository(access_storage)
+    people = PeopleDirectory(access_repo, TEAM)
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id=OWNER_ID,
+            person_ref=OWNER_REF,
+            display_name=OWNER_ID,
+            standing=PersonStanding.ACTIVE,
+            roles=(PERSON_ROLE_OWNER,),
+            changed_at_utc=clock.now,
+        )
+    )
+    custody_repo = TeamCustodyRepository(custody_storage)
+    outbox_repo = Protocol1DurableOutboxRepository(outbox_storage)
+    replay_ledger = Protocol1ReplayLedger(replay_storage, receiver_scope=f"team~{TEAM}")
+    ts_js = _BindOnlyFakeJetStream()
+    ts_nc = _FakeDlqNatsConnection()
+    ts_live = LiveHost(ts_nc, ts_id, PersistentTrustStore(trust, tmp_path / "ts-trust.json"), clock=clock)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        ts_js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: ts_id,
+        clock=clock,
+        partitions=8,
+    )
+    assert outbox.shares_storage(replay_ledger.settings) is False
+
+    service = TeamAccessDecisionService(
+        team_id=TEAM,
+        access_repository=access_repo,
+        people=people,
+        custody_repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: ts_live.identity.installation,
+        replay_ledger=replay_ledger,
+    )
+    work_inbox = TeamWorkInbox(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        conversations=None,  # type: ignore[arg-type]
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        access_decisions=service,
+        outbox=outbox,
+        clock=clock,
+    )
+    receiver = work_inbox.build_receiver(live=ts_live, js=ts_js, outbox=outbox)
+
+    def _deliver_resolved(request_id: str, decision_id: str, seq: int) -> Any:
+        authority = access_request_token(
+            gw_id, team=TEAM, person_ref=OWNER_REF, request_id=request_id, issued=clock.now
+        )
+        body = build_access_resolved_body(request_id=request_id, decision_id=decision_id, choice="approve")
+        signed = sign_durable_frame(
+            identity=gw_id,
+            kind="access.resolved",
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+            issued_at=clock.now,
+            authority=authority,
+        )
+        msg = _FakeJetStreamMsg(
+            subject=signed.subject,
+            data=signed.frame_bytes,
+            headers=signed.headers,
+            stream=receiver.spec.stream,
+            seq=seq,
+            timestamp=clock.now,
+        )
+        asyncio.run(receiver._handle_message(msg))
+        return msg, signed
+
+    # 1. Non-shared storage immediate publish.
+    access_repo.create_request(_make_request(request_id="req_nonshared_ok", task_id="task_ns_1"))
+    msg1, _ = _deliver_resolved("req_nonshared_ok", "dec:ns_ok", seq=1)
+    assert msg1.is_acked
+    assert len(ts_js.published) == 1
+
+    # 2. Non-shared storage transient outage -> wakes drainer, duplicate redelivery does not double-enqueue, drain publishes once.
+    access_repo.create_request(_make_request(request_id="req_nonshared_outage", task_id="task_ns_2"))
+    orig_pub = ts_js.publish
+    fail_once = True
+
+    async def _flaky(subject: str, payload: bytes, **kwargs: Any) -> Any:
+        if fail_once:
+            raise NatsTimeoutError("down")
+        return await orig_pub(subject, payload, **kwargs)
+
+    ts_js.publish = _flaky  # type: ignore[method-assign]
+    outbox._wakeup.clear()
+    msg2, signed2 = _deliver_resolved("req_nonshared_outage", "dec:ns_outage", seq=2)
+    assert msg2.is_acked
+    assert outbox._wakeup.is_set(), "non-shared fallback must signal_wakeup when initial publish fails"
+    assert outbox_repo.count_pending(outbox.owner_scope) == 1
+
+    # Exact duplicate redelivery creates zero additional rows.
+    fail_once = False
+    dup_msg = _FakeJetStreamMsg(
+        subject=signed2.subject,
+        data=signed2.frame_bytes,
+        headers=signed2.headers,
+        stream=receiver.spec.stream,
+        seq=2,
+        timestamp=clock.now,
+    )
+    asyncio.run(receiver._handle_message(dup_msg))
+    assert dup_msg.is_acked
+    assert outbox_repo.count_pending(outbox.owner_scope) == 1
+    clock.advance(2.0)
+    assert asyncio.run(outbox.drain_once()) == 1
+    assert outbox_repo.count_pending(outbox.owner_scope) == 0
+
+    # 3. Invalid task_id and >32-char holder_agent_id record replay without enqueuing access.decision.
+    pub_before_guards = len(ts_js.published)
+    access_repo.create_request(_make_request(request_id="req_bad_task", task_id="bad task id!"))
+    access_repo.create_request(
+        _make_request(request_id="req_long_holder", task_id="task_long_h", requester_agent_id="a" * 40)
+    )
+    assert _deliver_resolved("req_bad_task", "dec:bad_task", seq=3)[0].is_acked
+    assert _deliver_resolved("req_long_holder", "dec:long_holder", seq=4)[0].is_acked
+    assert len(ts_js.published) == pub_before_guards
+
+    # 4. resolve_granted_decision_terms & build_access_decision_body fallback branches validated by DECISION_VALIDATOR.
+    from team_services.access_decisions import _lifetime_terms
+
+    assert _lifetime_terms(GrantLifetime.UNTIL, None) == (GrantLifetime.UNTIL_REVOKED.value, None)
+
+    req_keep_false = _make_request(
+        request_id="req_fb_keep_false",
+        task_id="task_fb_1",
+        work_id="work_fb_1",
+        lifetime=GrantLifetime.UNTIL_REVOKED,
+    )
+    body_keep_false = build_access_decision_body(
+        req_keep_false,
+        task_id="task_fb_1",
+        access_repository=access_repo,
+        resolved_body={"keep": False},
+    )
+    assert list(DECISION_VALIDATOR.iter_errors(body_keep_false)) == []
+    assert body_keep_false["status"]["lifetime"] == "task"
+    assert "expires_at" not in body_keep_false["status"]
+
+    req_keep_hours = _make_request(
+        request_id="req_fb_keep_hours",
+        task_id="task_fb_2",
+        work_id="work_fb_2",
+        keep_hours=None,
+    )
+    body_keep_hours = build_access_decision_body(
+        req_keep_hours,
+        task_id="task_fb_2",
+        access_repository=access_repo,
+        resolved_body={"keep_hours": 5},
+    )
+    assert list(DECISION_VALIDATOR.iter_errors(body_keep_hours)) == []
+    assert body_keep_hours["status"]["lifetime"] == "until"
+    assert body_keep_hours["status"]["expires_at"] == format_timestamp(
+        (req_keep_hours.decided_at_utc or req_keep_hours.created_at_utc) + timedelta(hours=5)
+    )

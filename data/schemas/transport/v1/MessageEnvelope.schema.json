@@ -2,7 +2,7 @@
   "$defs": {
     "AccessRequestResolvedV1": {
       "additionalProperties": false,
-      "description": "Tells the requesting agent that its waiting request was decided.\n\nCarries only identifiers: the agent reads the decision from the access\nstore, so the message grants nothing and a forged one changes nothing.",
+      "description": "Legacy 0.9 notice telling a requesting agent that its waiting request was decided.\n\nRetired in Phase 3 Step 9 (replaced by protocol 1 ``access.resolved`` and\n``access.decision``, Decision 37; refused on legacy subjects across NATS, gateway,\nand agent runtimes) and retained only for Stage-6 upgrade drain and legacy refusal\nuntil Step 10 removes the 0.9 message wrapper.",
       "properties": {
         "message_class": {
           "const": "AccessRequestResolvedV1",

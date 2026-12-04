@@ -7461,9 +7461,9 @@ The message contract (`contracts/messages/v1`, protocol 1) has every process tha
 its messages sign them as a host, with a key of its own, and every receiver check who
 signed against records that chain to the installation's authority keys.
 
-**Where each kind of traffic runs (through message contract phase 3, step 7b).** Phase 2 moved to
+**Where each kind of traffic runs (through message contract phase 3, step 9).** Phase 2 moved to
 protocol 1 what the team services answer from shared stores, what an agent answers about
-itself, and who is live; phase 3 steps 1–7b added partitions, blobs, dead letters, and
+itself, and who is live; phase 3 steps 1–9 added partitions, blobs, dead letters, and
 protocol 1 authority tokens, moved the scheduler role (`run_context.sign` on `svc.scheduler`
 and standing schedule permits) and `schedules.install` (`svc.team`) into `team-services`,
 removed the old `team.env` signing keys, moved gateway-to-lead requests, answers, results,
@@ -7477,24 +7477,30 @@ withdrawal (`task.stop`, `custody.moved(withdrawn)`, Decision 53), lead-to-holde
 custody (`team_services_task_custody`, retiring `runtime_task_custody`),
 `UA1_TEAM_VIEW_<team>` task entries with gateway/host/team-services holder checks, and the
 worker pool controller (`UA1_POOL_WORK_<team>` `CONSUMER.INFO`) onto signed protocol 1
-frames. Only Step 9 (`access.resolved`/`access.decision`) and Step 10 (retiring
-legacy `<PREFIX>_WORK` / `<PREFIX>_DEAD_LETTER` streams) remain in the 0.9 format.
-Step 8 moved every gateway operational command (`tasks.inventory`, `tasks.cancel`,
+frames. Step 8 moved every gateway operational command (`tasks.inventory`, `tasks.cancel`,
 `tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, and
 `people.set_standing`) onto signed protocol 1 `svc.team` operations on
 `team_services` and deleted the legacy `.operational` subject (decisions 67–68).
+Step 9 moved access decisions onto protocol 1: `assistant_gateway` sends signed
+`access.resolved` frames to `work.team` with a gateway-signed `access_request` authority
+token, `team_services.access_decisions` verifies the token and stored decision and sends
+`access.decision` (carrying the recorded outcome, Decision 37) to `work.control.<agent>`,
+and legacy `AccessRequestResolvedV1` publishing and delivery are refused across NATS,
+gateway, and agent runtimes. Only Step 10 (retiring legacy `<PREFIX>_WORK` /
+`<PREFIX>_DEAD_LETTER` streams and the 0.9 message wrapper) remains in the 0.9 format.
 Who a task or command works for is verified only from protocol 1 authority tokens
 (`access_control.authority_verifier`, `access_control.task_identity`). Task
 custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
 
-| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 steps 9–10 |
+| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 step 10 |
 | --- | --- |
-| Joining, certificates, revocations (the installation authority) | Step 9: access request decisions and resolution notices (`access.resolved`, `access.decision`) |
-| Agent sessions and placement (`sessions.*`) | Step 10: queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`) and legacy `<PREFIX>_WORK` retirement |
+| Joining, certificates, revocations (the installation authority) | Step 10: queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`) and legacy `<PREFIX>_WORK` / 0.9 wrapper retirement |
+| Agent sessions and placement (`sessions.*`) | |
 | People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | |
 | Gateway operational commands on running work (`tasks.inventory`, `tasks.cancel`, `tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, `people.set_standing` on `svc.team`, end of `.operational`, decisions 67–68) | |
+| Access request decisions and resolution notices (`access.resolved` on `work.team` -> `access.decision` on `work.control.<agent>`, Decision 37) | |
 | Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) | |
-| Authority tokens for root tasks, commands, and scheduled runs (signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | |
+| Authority tokens for root tasks, commands, scheduled runs, and access requests (`access_request`, signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | |
 | Gateway-to-lead work (`task.request`, `task.result`, `task.question`, `task.answer`, `person.notify`, `credential.form.*`, `tool.setup.*`) with `UA1_BLOBS` offloading | |
 | Agent and worker-pool delegation (`task.request` + `work.team` copy with Decision 43), delegated replies (`task.result`, `task.report`, `task.question`, `task.answer`), claims, stops and `team_services` withdrawal (`task.stop`, Decision 53), lead-to-holder steering (`task.steer`), lease-loss and contract-drain/handover handbacks (`task.handback` + `body.reassignment`), gone-holder custody takeover (`custody.decide`), team-services custody (`custody.confirmed`, `custody.moved`), `UA1_TEAM_VIEW_<team>` task entries and holder checks, and `worker_pool_controller` (`UA1_POOL_WORK_<team>`) | |
 | The Tasks page's lists and removals and the context dump setting, relayed to the agent | |
@@ -8196,11 +8202,14 @@ when the lead's terminal root `task.result` copy arrives; departure deletion in
 `team.delete_person_data` also passes the departing person's `delivery_refs` so dead-letter
 raw copies—including set-aside `credential.form.request` and `tool.setup.request` frames
 naming them only by `delivery_ref`—are deleted).
-First-start upgrades from 0.9 (and stage-1 to stage-2 upgrades from earlier 0.10 builds) run
-`instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`, `stage: 2`) to convert
-stored chat fields to delivery references, backfill gateway `edges`, and set aside old queued
-messages of moved kinds (including credential form, manual signup, and tool setup messages)
-in `<prefix>_WORK` as `upgrade_old_format`.
+First-start upgrades from 0.9 (and incremental stage-1 through stage-5 upgrades from earlier
+0.10 builds) run `instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`,
+`stage: 6`) to convert stored chat fields to delivery references, backfill gateway `edges`,
+set aside old queued messages of every moved kind through Step 9 (gateway work, credential
+forms, manual signup, tool setup, delegation, stops, steering, operational commands, and
+Stage-6 `AccessRequestResolvedV1`) in `<prefix>_WORK` as `upgrade_old_format`, and prune
+obsolete deferred-inbox rows (including Stage-6 `AccessRequestResolvedV1`) with one
+administrator summary notice.
 
 Every other operation is answered `unsupported` at once; today's team operations still
 run in the team lead's process and move here one family at a time.

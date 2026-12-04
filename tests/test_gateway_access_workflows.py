@@ -12,7 +12,7 @@ HTTP routes through the real website app (sign-in, CSRF, assets, download).
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,7 +30,10 @@ from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.access_workflows_page import GatewayAccessWorkflowPage
 from assistant_gateway.application.access_workflows import WorkflowDecisionsV2
 from custom_agents.access_workflows import AccessWorkflowService, WorkflowRequester, WorkflowRequestWatcher
-from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
+from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
+    GatewayAccessResolvedDispatch,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     ChangeProposalV1,
@@ -69,6 +72,11 @@ class FakeProtocol1Work:
     dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
 
     async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+        if dispatch.person_ref is None and dispatch.person_ref_resolver is not None:
+            resolved = await asyncio.to_thread(dispatch.person_ref_resolver)
+            if not resolved:
+                raise AccessDecisionPersonRefMissing("deciding person has no recorded person_ref")
+            dispatch = replace(dispatch, person_ref=resolved)
         self.dispatches.append(dispatch)
         return SimpleNamespace(published=True, status="published", reason=None)
 

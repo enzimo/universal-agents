@@ -184,6 +184,7 @@ class NewDurableOutboxEntry:
     copy_headers: Optional[Mapping[str, str]] = None
     copy_frame_text: Optional[str] = None
     copy_idempotency_key: Optional[str] = None
+    next_attempt_at_utc: Optional[datetime] = None
 
 
 def _iso_utc(moment: datetime) -> str:
@@ -333,6 +334,11 @@ def insert_outbox_entry_in_tx(
 
     p = dialect.bind
     created_text = _iso_utc(entry.created_at_utc)
+    next_attempt_text = (
+        _iso_utc(entry.next_attempt_at_utc)
+        if entry.next_attempt_at_utc is not None
+        else created_text
+    )
     correlation_dict = dict(entry.correlation) if entry.correlation else {}
     primary_headers_json = json.dumps(dict(entry.primary_headers), sort_keys=True, separators=(",", ":"))
     copy_headers_json = (
@@ -401,7 +407,7 @@ def insert_outbox_entry_in_tx(
             None,
             STATUS_PENDING,
             0,
-            created_text,
+            next_attempt_text,
             created_text,
             _iso_utc(entry.expires_at_utc),
             _opt_iso(entry.authority_expires_at_utc),
@@ -463,34 +469,60 @@ class Protocol1DurableOutboxRepository:
         entry: NewDurableOutboxEntry,
         *,
         deduplicate_unsent: bool = False,
+        deduplicate_published: bool = False,
     ) -> DurableOutboxEntry:
         """Persist a newly signed outbox entry before any publish attempt.
 
         When ``deduplicate_unsent`` is ``True`` and an unsent entry (``pending`` or
         ``retry_scheduled``) with the same ``(owner_scope, primary_idempotency_key)`` already
         exists, return that existing entry unchanged instead of creating a second row with a
-        distinct ``message_id`` (F17 / F26).
+        distinct ``message_id`` (F17 / F26). When ``deduplicate_published`` is also ``True``,
+        transactionally deduplicate against ``published`` entries as well (preferring a
+        published row over active rows) to eliminate check-then-enqueue races (CON-5).
         """
 
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            if deduplicate_unsent:
-                existing = conn.execute(
-                    f"""SELECT {_SELECT_COLUMNS}
-                        FROM protocol1_durable_outbox
-                        WHERE owner_scope = {p}
-                          AND primary_idempotency_key = {p}
-                          AND status IN ({p}, {p})
-                        ORDER BY created_at_utc ASC, message_id ASC
-                        LIMIT 1""",
-                    (
-                        entry.owner_scope,
-                        entry.primary_idempotency_key,
-                        _ACTIVE_STATUSES[0],
-                        _ACTIVE_STATUSES[1],
-                    ),
-                ).fetchone()
+            if deduplicate_unsent or deduplicate_published:
+                if deduplicate_published:
+                    existing = conn.execute(
+                        f"""SELECT {_SELECT_COLUMNS}
+                            FROM protocol1_durable_outbox
+                            WHERE owner_scope = {p}
+                              AND primary_idempotency_key = {p}
+                              AND status IN ({p}, {p}, {p})
+                              AND kind = {p}
+                            ORDER BY CASE WHEN status = {p} THEN 0 ELSE 1 END ASC,
+                                     created_at_utc ASC,
+                                     message_id ASC
+                            LIMIT 1""",
+                        (
+                            entry.owner_scope,
+                            entry.primary_idempotency_key,
+                            STATUS_PUBLISHED,
+                            _ACTIVE_STATUSES[0],
+                            _ACTIVE_STATUSES[1],
+                            entry.kind,
+                            STATUS_PUBLISHED,
+                        ),
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        f"""SELECT {_SELECT_COLUMNS}
+                            FROM protocol1_durable_outbox
+                            WHERE owner_scope = {p}
+                              AND primary_idempotency_key = {p}
+                              AND status IN ({p}, {p})
+                            ORDER BY created_at_utc ASC, message_id ASC
+                            LIMIT 1""",
+                        (
+                            entry.owner_scope,
+                            entry.primary_idempotency_key,
+                            _ACTIVE_STATUSES[0],
+                            _ACTIVE_STATUSES[1],
+                        ),
+                    ).fetchone()
                 if existing is not None:
                     conn.commit()
                     return _row_to_entry(existing)
@@ -530,6 +562,40 @@ class Protocol1DurableOutboxRepository:
             row = conn.execute(
                 f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
                 (message_id,),
+            ).fetchone()
+        return None if row is None else _row_to_entry(row)
+
+    def find_existing_by_idempotency_key(
+        self,
+        owner_scope: str,
+        *,
+        kind: str,
+        idempotency_key: str,
+    ) -> Optional[DurableOutboxEntry]:
+        """Return a published or unsent (``pending``/``retry_scheduled``) entry in one query, preferring published."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND primary_idempotency_key = {p}
+                      AND status IN ({p}, {p}, {p})
+                      AND kind = {p}
+                    ORDER BY CASE WHEN status = {p} THEN 0 ELSE 1 END ASC,
+                             created_at_utc ASC,
+                             message_id ASC
+                    LIMIT 1""",
+                (
+                    owner_scope,
+                    idempotency_key,
+                    STATUS_PUBLISHED,
+                    _ACTIVE_STATUSES[0],
+                    _ACTIVE_STATUSES[1],
+                    kind,
+                    STATUS_PUBLISHED,
+                ),
             ).fetchone()
         return None if row is None else _row_to_entry(row)
 

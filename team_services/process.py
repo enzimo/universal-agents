@@ -628,7 +628,6 @@ def team_operations(
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             replay_ledger=replay_ledger,
-            clock=clock,
             logger=_LOGGER,
         )
         work_inbox = TeamWorkInbox(

@@ -13,7 +13,8 @@ buttons; and a hosted adapter sends the press to the gateway as the
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,7 +54,10 @@ from assistant_gateway.contracts.adapter_host_v1 import (
     ADAPTER_HOST_PROTOCOL_VERSION,
     ChannelCommandV1,
 )
-from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
+from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
+    GatewayAccessResolvedDispatch,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -129,6 +133,11 @@ class FakeProtocol1Work:
     dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
 
     async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+        if dispatch.person_ref is None and dispatch.person_ref_resolver is not None:
+            resolved = await asyncio.to_thread(dispatch.person_ref_resolver)
+            if not resolved:
+                raise AccessDecisionPersonRefMissing("deciding person has no recorded person_ref")
+            dispatch = replace(dispatch, person_ref=resolved)
         self.dispatches.append(dispatch)
         return SimpleNamespace(published=True, status="published", reason=None)
 

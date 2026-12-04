@@ -1984,6 +1984,12 @@ async def send_interrupt_request_for_result(
             task_id=task.task_id,
             pause_kind=_local_pause_kinds(interrupt_records),
         )
+    if access_interrupts:
+        # F1: If the reviewer decided while the turn was still unwinding into WAITING,
+        # resume the live interrupt directly now that WAITING and the blocker are persisted.
+        from custom_agents.access_request_runtime import resume_live_access_interrupt_if_decided
+
+        await resume_live_access_interrupt_if_decided(agent, task.task_id)
     for run_id in staged_setup_run_ids:
         # set_up_tools paused the turn (now waiting); trusted code announces the workflow and opens its pages.
         from custom_agents.tool_setup_run_runtime import start_run

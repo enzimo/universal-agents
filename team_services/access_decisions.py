@@ -16,23 +16,30 @@ This service verifies the frame at ``team_services`` (defense-in-depth beyond
   Disabled or removed people are still resolved via ``PeopleDirectory.person_by_ref`` so
   delayed retries after a decider's departure succeed.
 - Missing, wrong-team, or still-``WAITING`` requests raise
-  ``DeliveryRefused("task_unknown")``.
+  ``FrameRefused("bad_authority")`` (quarantined to ``UA1_DLQ_<team>`` without
+  self-addressed ``delivery.refused``).
 
 For an agent request whose task is still open, the service resolves the current live
-holder (preferring ``team_services_task_custody`` when ``STATE_CLAIMED`` so custody
-reassignments reach the active holder, falling back to ``request.requester_agent_id``),
+holder (preferring ``team_services_task_custody`` when ``STATE_CLAIMED``, deferring when
+custody is ``STATE_QUEUED`` or ``STATE_HANDED_BACK``, and falling back to
+``request.requester_agent_id`` only when no custody row exists),
 maps the stored ``AccessRequestV1`` (and its ``GrantKind.ACCESS`` grants) into an
-``access.decision`` body carrying the recorded outcome (Decision 37), and atomically
-commits ``protocol1_replay_ledger`` + ``protocol1_durable_outbox`` in one database
-transaction before publishing to ``work.control.<holder>``.
+``access.decision`` body carrying the recorded outcome (Decision 37), and commits
+``protocol1_replay_ledger`` + ``protocol1_durable_outbox`` via
+``Protocol1DurableOutbox.enqueue_and_publish_with_replay_ledger`` before publishing to
+``work.control.<holder>``. When a former holder refuses ``access.decision`` with
+``delivery.refused(reason="not_holder")``, ``handle_decision_refused`` verifies the
+refusing agent against the outbox entry and re-enqueues to the new ``STATE_CLAIMED``
+holder (scheduling past JetStream's 120 s duplicate window if both holders map to the
+same partition stream).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable, Mapping, Optional
 
 from pydantic import MISSING
@@ -53,47 +60,35 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.wire.authority_bindings import ACCESS_REQUEST_BINDING
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame
+from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, PublishAttemptResult
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
-from custom_transport.protocol1.live import utc_now
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from custom_transport.protocol1.durable_receiver import DeferDelivery, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    STATE_HANDED_BACK,
+    STATE_QUEUED,
+    TeamCustodyRepository,
+)
 from team_services.people import GATEWAY_ROLE
+from team_services.wire_helpers import utc, valid_agent_id, valid_record_id
 
 _LOGGER = logging.getLogger(__name__)
 
 ACCESS_RESOLVED_KIND = "access.resolved"
 ACCESS_DECISION_KIND = "access.decision"
+# Margin past JetStream's 120s duplicate window when re-routing access.decision to a new
+# holder on the same partition stream (same idempotency key / Nats-Msg-Id; F3 / CON-2).
+ACCESS_DECISION_REROUTE_DUPLICATE_WINDOW_SECONDS = 125
 
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
-_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _NOTE_MAX_CHARS = 2000
 
 
 def _is_present(value: Any) -> bool:
     return value is not MISSING and value is not None
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def _valid_record_id(value: Optional[str]) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    return cleaned if cleaned and _RECORD_ID_RE.fullmatch(cleaned) else None
-
-
-def _valid_agent_id(value: Optional[str]) -> Optional[str]:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    return cleaned if cleaned and _AGENT_ID_RE.fullmatch(cleaned) else None
 
 
 def _decider_matches(request: AccessRequestV1, person: PersonNow) -> bool:
@@ -115,7 +110,7 @@ def _lifetime_terms(lifetime: GrantLifetime, expires_at_utc: Optional[datetime])
 
     if lifetime is GrantLifetime.UNTIL:
         if expires_at_utc is not None:
-            return GrantLifetime.UNTIL.value, format_timestamp(_utc(expires_at_utc))
+            return GrantLifetime.UNTIL.value, format_timestamp(utc(expires_at_utc))
         return GrantLifetime.UNTIL_REVOKED.value, None
     return lifetime.value, None
 
@@ -164,13 +159,17 @@ def resolve_granted_decision_terms(
         best = max(agent_grants, key=lasting_order)
         return _lifetime_terms(best.lifetime, best.expires_at_utc)
 
-    if (request.decision is AccessReviewChoice.APPROVE_TASK or resolved_body.get("keep") is False) and request.work_id:
+    if (
+        request.decision is AccessReviewChoice.APPROVE_TASK
+        or request.decision_keep is False
+        or resolved_body.get("keep") is False
+    ) and request.work_id:
         return GrantLifetime.TASK.value, None
 
     keep_hours = _effective_keep_hours(request, resolved_body)
     if keep_hours is not None:
         base_time = request.decided_at_utc or request.created_at_utc
-        return GrantLifetime.UNTIL.value, format_timestamp(_utc(base_time) + timedelta(hours=keep_hours))
+        return GrantLifetime.UNTIL.value, format_timestamp(utc(base_time) + timedelta(hours=keep_hours))
 
     return _lifetime_terms(request.lifetime, request.expires_at_utc)
 
@@ -247,7 +246,6 @@ class TeamAccessDecisionService:
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
-        clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         self._team_id = team_id
@@ -257,7 +255,6 @@ class TeamAccessDecisionService:
         self._outbox_fn = outbox_fn
         self._installation_fn = installation_fn
         self._replay_ledger = replay_ledger
-        self._clock = clock
         self._logger = logger
 
     def _refuse_bad_authority(self, *, message_id: str, request_id: str, reason: str, detail: str) -> FrameRefused:
@@ -379,30 +376,18 @@ class TeamAccessDecisionService:
 
         request = await asyncio.to_thread(self._access_repository.get_request, request_id)
         if request is None or request.team_id != self._team_id:
-            self._logger.warning(
-                "Refused access.resolved for missing or wrong-team request. "
-                "event=team_access_resolved_unknown_request team=%s message_id=%s request_id=%s",
-                self._team_id,
-                message_id,
-                request_id,
-            )
-            raise DeliveryRefused(
-                "task_unknown",
+            raise self._refuse_bad_authority(
+                message_id=message_id,
+                request_id=request_id,
+                reason="unknown_request",
                 detail=f"Access request {request_id!r} was not found in team {self._team_id!r}",
             )
 
         if request.status is AccessRequestStatus.WAITING:
-            self._logger.warning(
-                "Refused access.resolved for request that is still waiting. "
-                "event=team_access_resolved_still_waiting team=%s message_id=%s request_id=%s task_id=%s",
-                self._team_id,
-                message_id,
-                request_id,
-                request.task_id or "-",
-            )
-            raise DeliveryRefused(
-                "task_unknown",
-                task_id=_valid_record_id(request.task_id),
+            raise self._refuse_bad_authority(
+                message_id=message_id,
+                request_id=request_id,
+                reason="still_waiting",
                 detail=f"Access request {request_id!r} is still waiting",
             )
 
@@ -429,7 +414,7 @@ class TeamAccessDecisionService:
             )
             return None
 
-        task_id = _valid_record_id(request.task_id)
+        task_id = valid_record_id(request.task_id)
         if task_id is None:
             self._logger.warning(
                 "Recorded access.resolved without enqueuing access.decision because task_id is not a valid record_id. "
@@ -452,12 +437,24 @@ class TeamAccessDecisionService:
             )
             return None
 
-        raw_holder = (
-            custody_row.holder_agent_id
-            if custody_row is not None and custody_row.state == STATE_CLAIMED and custody_row.holder_agent_id
-            else request.requester_agent_id
-        )
-        holder_agent_id = _valid_agent_id(raw_holder)
+        if custody_row is not None:
+            if custody_row.state in (STATE_QUEUED, STATE_HANDED_BACK) or (
+                custody_row.state != STATE_CLAIMED or not custody_row.holder_agent_id
+            ):
+                self._logger.warning(
+                    "Deferring access.resolved while task custody has no claimed holder. "
+                    "event=team_access_resolved_unclaimed_custody team=%s request_id=%s task_id=%s custody_state=%s",
+                    self._team_id,
+                    request.request_id,
+                    task_id,
+                    custody_row.state,
+                )
+                raise DeferDelivery(delay_seconds=1.0, reason="task_custody_unclaimed")
+            raw_holder: Optional[str] = custody_row.holder_agent_id
+        else:
+            raw_holder = request.requester_agent_id
+
+        holder_agent_id = valid_agent_id(raw_holder)
         if holder_agent_id is None:
             self._logger.warning(
                 "Resolved holder id violates protocol 1 agent_id bounds; recording replay and letting agent recovery poll resume. "
@@ -471,54 +468,17 @@ class TeamAccessDecisionService:
 
         return task_id, holder_agent_id
 
-    async def _enqueue_without_shared_storage(
-        self,
-        delivery: DurableDelivery,
-        *,
-        outbox: Protocol1DurableOutbox,
-        decision_body: Mapping[str, Any],
-        audience: Mapping[str, str],
-        correlation: Mapping[str, str],
-    ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
-        existing_digest = await asyncio.to_thread(
-            self._replay_ledger.lookup, delivery.admission.replay_key
-        )
-        enqueued = None
-        if existing_digest is None:
-            enqueued = await asyncio.to_thread(
-                outbox._enqueue_entry,  # noqa: SLF001 - matches durable_receiver non-shared fallback
-                kind=ACCESS_DECISION_KIND,
-                team=self._team_id,
-                body=decision_body,
-                audience=audience,
-                agent=None,
-                authority=None,
-                correlation=correlation,
-                deduplicate_unsent=True,
-                signal_wakeup=False,
-            )
-        status = await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
-        publish_result: Optional[PublishAttemptResult] = None
-        if status is ReplayStatus.NEW and enqueued is not None:
-            try:
-                publish_result = await outbox.publish_entry(enqueued.message_id)
-                if not publish_result.published and not publish_result.expired:
-                    outbox.signal_wakeup()
-            except BaseException:
-                outbox.signal_wakeup()
-                raise
-        return status, publish_result
-
     async def _enqueue_access_decision(
         self,
         delivery: DurableDelivery,
         *,
         outbox: Protocol1DurableOutbox,
         installation: str,
-        request: AccessRequestV1,
+        request_id: str,
         task_id: str,
         holder_agent_id: str,
         decision_body: Mapping[str, Any],
+        delay_publish_until_utc: Optional[datetime] = None,
     ) -> ReplayStatus:
         audience = {
             "installation": installation,
@@ -527,44 +487,182 @@ class TeamAccessDecisionService:
             "id": holder_agent_id,
         }
         correlation = {
-            "request_id": request.request_id,
+            "request_id": request_id,
             "task_id": task_id,
             "holder_agent_id": holder_agent_id,
         }
 
-        if outbox.shares_storage(self._replay_ledger.settings):
-            status, publish_result = await outbox.enqueue_and_publish_with_replay(
-                replay_admission=delivery.admission,
-                kind=ACCESS_DECISION_KIND,
-                team=self._team_id,
-                body=decision_body,
-                audience=audience,
-                agent=None,
-                authority=None,
-                correlation=correlation,
-            )
-        else:
-            status, publish_result = await self._enqueue_without_shared_storage(
-                delivery,
-                outbox=outbox,
-                decision_body=decision_body,
-                audience=audience,
-                correlation=correlation,
-            )
+        status, publish_result = await outbox.enqueue_and_publish_with_replay_ledger(
+            replay_ledger=self._replay_ledger,
+            replay_admission=delivery.admission,
+            kind=ACCESS_DECISION_KIND,
+            team=self._team_id,
+            body=decision_body,
+            audience=audience,
+            agent=None,
+            authority=None,
+            correlation=correlation,
+            delay_publish_until_utc=delay_publish_until_utc,
+        )
 
         if status is ReplayStatus.NEW:
             self._logger.info(
                 "Enqueued protocol 1 access.decision for waiting task holder. "
                 "event=team_access_decision_enqueued team=%s request_id=%s task_id=%s "
-                "holder_agent_id=%s state=%s published=%s",
+                "holder_agent_id=%s state=%s published=%s delayed=%s",
                 self._team_id,
-                request.request_id,
+                request_id,
                 task_id,
                 holder_agent_id,
                 decision_body["status"]["state"],
                 bool(publish_result.published) if publish_result is not None else False,
+                delay_publish_until_utc is not None,
             )
         return status
+
+    def _extract_refused_decision_context(
+        self,
+        outbox: Protocol1DurableOutbox,
+        *,
+        refused_message_id: str,
+        sender_agent_id: str,
+    ) -> Optional[tuple[Any, str, str, str, Mapping[str, Any]]]:
+        """Validate a refused ``access.decision`` outbox entry and extract its re-route context."""
+
+        entry = outbox.get_entry(refused_message_id)
+        if (
+            entry is None
+            or entry.owner_scope != outbox.owner_scope
+            or entry.team_id != self._team_id
+            or entry.kind != ACCESS_DECISION_KIND
+        ):
+            self._logger.warning(
+                "Ignored delivery.refused for unknown or unrelated access.decision outbox entry. "
+                "event=team_access_decision_refusal_unknown_entry team=%s refused_message_id=%s sender=%s",
+                self._team_id,
+                refused_message_id,
+                sender_agent_id,
+            )
+            return None
+        try:
+            original_frame = json.loads(entry.primary_frame_text)
+        except ValueError:
+            self._logger.warning(
+                "Ignored delivery.refused because stored access.decision frame could not be parsed. "
+                "event=team_access_decision_refusal_unparseable team=%s refused_message_id=%s",
+                self._team_id,
+                refused_message_id,
+            )
+            return None
+        old_holder = str(
+            entry.correlation.get("holder_agent_id")
+            or (original_frame.get("audience") or {}).get("id")
+            or ""
+        ).strip()
+        if not old_holder or sender_agent_id != old_holder:
+            self._logger.warning(
+                "Ignored delivery.refused for access.decision from an agent other than its target holder. "
+                "event=team_access_decision_refusal_wrong_sender team=%s refused_message_id=%s "
+                "expected_holder=%s sender=%s",
+                self._team_id,
+                refused_message_id,
+                old_holder or "-",
+                sender_agent_id,
+            )
+            return None
+        decision_body = original_frame.get("body")
+        if not isinstance(decision_body, Mapping):
+            return None
+        request_id = str(entry.correlation.get("request_id") or decision_body.get("request_id") or "").strip()
+        task_id = str(entry.correlation.get("task_id") or entry.task_id or decision_body.get("task_id") or "").strip()
+        if not request_id or not task_id:
+            return None
+        return entry, old_holder, request_id, task_id, decision_body
+
+    async def handle_decision_refused(
+        self,
+        delivery: DurableDelivery,
+        *,
+        refused_message_id: str,
+        reason: str,
+        sender_agent_id: Optional[str],
+    ) -> ReplayStatus:
+        """Re-route a refused ``access.decision`` (``not_holder``) to the new ``STATE_CLAIMED`` holder (F3 / CON-2)."""
+
+        if reason != "not_holder" or not refused_message_id or not sender_agent_id:
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            raise DeferDelivery(delay_seconds=1.0, reason="team_services_outbox_unavailable")
+
+        context = await asyncio.to_thread(
+            self._extract_refused_decision_context,
+            outbox,
+            refused_message_id=refused_message_id,
+            sender_agent_id=sender_agent_id,
+        )
+        if context is None:
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+        entry, old_holder, request_id, task_id, decision_body = context
+
+        custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id)
+        if custody_row is None or custody_row.is_terminal:
+            self._logger.info(
+                "Task has no open custody after access.decision not_holder refusal; skipping re-route. "
+                "event=team_access_decision_refusal_task_closed team=%s request_id=%s task_id=%s",
+                self._team_id,
+                request_id,
+                task_id,
+            )
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+
+        if custody_row.state != STATE_CLAIMED or not custody_row.holder_agent_id:
+            self._logger.warning(
+                "Deferring access.decision not_holder re-route while task custody has no claimed holder. "
+                "event=team_access_decision_refusal_unclaimed_custody team=%s request_id=%s task_id=%s state=%s",
+                self._team_id,
+                request_id,
+                task_id,
+                custody_row.state,
+            )
+            raise DeferDelivery(delay_seconds=1.0, reason="task_custody_unclaimed")
+
+        new_holder = valid_agent_id(custody_row.holder_agent_id)
+        if new_holder is None or new_holder == old_holder:
+            self._logger.warning(
+                "Skipped access.decision not_holder re-route because custody holder is invalid or unchanged. "
+                "event=team_access_decision_refusal_not_rerouted team=%s request_id=%s task_id=%s "
+                "old_holder=%s current_holder=%s",
+                self._team_id,
+                request_id,
+                task_id,
+                old_holder,
+                custody_row.holder_agent_id,
+            )
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+
+        partition_count = outbox.partitions or DEFAULT_PARTITION_COUNT
+        same_partition = (
+            agent_partition(self._team_id, old_holder, partition_count)
+            == agent_partition(self._team_id, new_holder, partition_count)
+        )
+        delay_until: Optional[datetime] = None
+        if same_partition:
+            published_at = entry.primary_published_at_utc or entry.created_at_utc
+            delay_until = utc(published_at) + timedelta(seconds=ACCESS_DECISION_REROUTE_DUPLICATE_WINDOW_SECONDS)
+
+        return await self._enqueue_access_decision(
+            delivery,
+            outbox=outbox,
+            installation=installation,
+            request_id=request_id,
+            task_id=task_id,
+            holder_agent_id=new_holder,
+            decision_body=decision_body,
+            delay_publish_until_utc=delay_until,
+        )
 
     async def handle_access_resolved(self, delivery: DurableDelivery) -> ReplayStatus:
         """Process one verified ``access.resolved`` delivery and enqueue ``access.decision``."""
@@ -599,7 +697,7 @@ class TeamAccessDecisionService:
             delivery,
             outbox=outbox,
             installation=installation,
-            request=request,
+            request_id=request.request_id,
             task_id=task_id,
             holder_agent_id=holder_agent_id,
             decision_body=decision_body,

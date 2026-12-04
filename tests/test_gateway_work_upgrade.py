@@ -2999,6 +2999,19 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
         )
     assert [item["msg_header"]["message_id"] for item in kept_s5] == ["m_sched_1", "m_delegated_1"]
 
+    # F12 (TST-4): Verify admin-only GATEWAY_WORK_UPGRADE notice stored in AccessRepository for Stage 5 -> 6.
+    s5_access_repo = AccessRepository(cfg_s5.manager_storage_settings)
+    s5_admin_notices = [n for n, _read in s5_access_repo.notices_for(TEAM, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))]
+    s5_upgrade_notices = [n for n in s5_admin_notices if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE]
+    assert len(s5_upgrade_notices) == 1
+    assert "m_ar_1" in s5_upgrade_notices[0].summary
+    assert s5_upgrade_notices[0].recipient_roles == (PERSON_ROLE_ADMIN,)
+    assert [
+        n
+        for n, _read in s5_access_repo.notices_for(TEAM, person_id="member-1", roles=("member",))
+        if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
+    ] == []
+
     # 2. C06: 0.9 (prior_stage=0) -> Stage 6 with a chat-field-free AccessRequestResolvedV1 row!
     #    _convert_agent_deferred_messages's fast-skip guard must NOT skip this row.
     cfg_09 = _make_config(tmp_path / "from_0_9_to_6")
@@ -3021,6 +3034,16 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
             "msg_meta": {},
             "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_09"},
         },
+        {
+            "msg_header": {"message_id": "m_09_delegated"},
+            "msg_meta": {"requester_type": "agent_req"},
+            "msg_content": {
+                "message_class": "Task",
+                "task_id": "t_sub_09",
+                "parent_task_id": "t_root_09",
+                "task_type": "request",
+            },
+        },
     ]
     with connect_sqlite(str(mgr_09)) as conn:
         conn.execute(
@@ -3037,18 +3060,33 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
     res_09 = upgrade_gateway_work(cfg_09, check_nats=False, now=NOW)
     assert res_09.already_done is False
     assert res_09.counts.deferred_messages_removed == 1
+    assert res_09.notice_stored is True
     assert any(issue.reason == "obsolete_wrapper_AccessRequestResolvedV1" for issue in res_09.issues)
     with connect_sqlite(str(mgr_09)) as conn:
         kept_09 = json.loads(
             conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'worker_1'").fetchone()[0]
         )
-    assert [item["msg_header"]["message_id"] for item in kept_09] == ["m_09_sched"]
+    assert [item["msg_header"]["message_id"] for item in kept_09] == ["m_09_sched", "m_09_delegated"]
+
+    # F12 (TST-4): Verify admin-only GATEWAY_WORK_UPGRADE notice stored in AccessRepository for 0.9 -> Stage 6.
+    s09_access_repo = AccessRepository(cfg_09.manager_storage_settings)
+    s09_admin_notices = [n for n, _read in s09_access_repo.notices_for(TEAM, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))]
+    s09_upgrade_notices = [n for n in s09_admin_notices if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE]
+    assert len(s09_upgrade_notices) == 1
+    assert "m_09_ar" in s09_upgrade_notices[0].summary
+    assert s09_upgrade_notices[0].recipient_roles == (PERSON_ROLE_ADMIN,)
+    assert [
+        n
+        for n, _read in s09_access_repo.notices_for(TEAM, person_id="member-1", roles=("member",))
+        if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
+    ] == []
 
 
 def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_back(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TST-4 / C06: Stage-5 and Stage-6 deferred cleanup lock rows with FOR UPDATE on PostgreSQL and roll back on BaseException."""
+    """F12 (TST-1) / C06: real SQLite post-UPDATE BaseException rollback and non-empty PG FOR UPDATE + rollback."""
 
     from instance_upgrades import gateway_work
     from instance_upgrades.gateway_work import (
@@ -3057,10 +3095,65 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
         GatewayWorkUpgradeCounts,
         _remove_obsolete_deferred_messages,
     )
-    from storage.config import resolve_storage_settings
+    from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 
+    # 1. Real SQLite post-UPDATE BaseException rollback test: persist_issues raises KeyboardInterrupt
+    #    AFTER UPDATE agent_deferred_messages has executed; verify row is completely unchanged on a fresh conn.
+    sqlite_db = tmp_path / "stage6_rollback.db"
+    initial_messages = [
+        {
+            "msg_header": {"message_id": "m_rb_ar"},
+            "msg_meta": {},
+            "msg_content": {"message_class": "AccessRequestResolvedV1", "request_id": "req_rb", "team_id": TEAM},
+        },
+        {
+            "msg_header": {"message_id": "m_rb_sched"},
+            "msg_meta": {},
+            "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_rb"},
+        },
+    ]
+    initial_json = canonical_json(initial_messages)
+    with connect_sqlite(str(sqlite_db)) as conn:
+        conn.execute(
+            """CREATE TABLE agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY, owner_agent_name TEXT, team_id TEXT,
+                owner_named_agent_type TEXT, messages_json TEXT NOT NULL, updated_at TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO agent_deferred_messages VALUES (?, ?, ?, ?, ?, ?)",
+            ("lead_rb", "Lead", TEAM, "TeamArchitect", initial_json, NOW.isoformat()),
+        )
+        conn.commit()
+
+    sqlite_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(sqlite_db)))
+    persist_seen: list[int] = []
+
+    def _interrupt_after_update(issues: Any) -> None:
+        persist_seen.append(len(issues))
+        raise KeyboardInterrupt("simulated interrupt after UPDATE")
+
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt after UPDATE"):
+        _remove_obsolete_deferred_messages(
+            sqlite_settings,
+            team_id=TEAM,
+            counts=GatewayWorkUpgradeCounts(),
+            persist_issues=_interrupt_after_update,
+            obsolete_classes=_STAGE6_OBSOLETE_DEFERRED_CLASSES,
+            stage_label="stage-6",
+        )
+    assert persist_seen == [1], "persist_issues must have been reached after pruning and UPDATE"
+    with connect_sqlite(str(sqlite_db)) as fresh_conn:
+        after_json = fresh_conn.execute(
+            "SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'lead_rb'"
+        ).fetchone()[0]
+    assert after_json == initial_json, "rolled-back SQLite transaction must leave original row intact"
+
+    # 2. Non-empty PostgreSQL stub test verifying ORDER BY owner_agent_id FOR UPDATE, UPDATE, and rollback
+    #    when persist_issues raises BaseException after UPDATE.
     pg_sql: list[str] = []
     rollbacks = 0
+    commits = 0
 
     class _FakePgCursor:
         def __init__(self, rows: list[Any]):
@@ -3071,6 +3164,8 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
 
         def fetchall(self) -> list[Any]:
             return self._rows
+
+    pg_row = ("lead_pg", initial_json)
 
     class _FakePgConn:
         def __enter__(self) -> "_FakePgConn":
@@ -3084,10 +3179,13 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
             pg_sql.append(sql.strip())
             if "information_schema" in sql or "to_regclass" in sql:
                 return _FakePgCursor([(True,)])
+            if "SELECT owner_agent_id" in sql:
+                return _FakePgCursor([pg_row])
             return _FakePgCursor([])
 
         def commit(self) -> None:
-            return None
+            nonlocal commits
+            commits += 1
 
         def rollback(self) -> None:
             nonlocal rollbacks
@@ -3111,22 +3209,20 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
             stage_label=label,
         )
         assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)
+    assert any("UPDATE agent_deferred_messages" in sql for sql in pg_sql)
 
-    # Verify rollback on BaseException (e.g. CancelledError / KeyboardInterrupt).
-    class _FailingConn(_FakePgConn):
-        def execute(self, sql: str, params: Any = ()) -> _FakePgCursor:
-            if "information_schema" in sql or "to_regclass" in sql:
-                return _FakePgCursor([(True,)])
-            raise KeyboardInterrupt("simulated interrupt")
-
-    monkeypatch.setattr(gateway_work, "_open_connection_if_exists", lambda _s: (lambda: _FailingConn()))
+    pg_sql.clear()
+    commits_before = commits
     with pytest.raises(KeyboardInterrupt):
         _remove_obsolete_deferred_messages(
             pg_settings,
             team_id=TEAM,
             counts=GatewayWorkUpgradeCounts(),
-            persist_issues=lambda _i: None,
+            persist_issues=_interrupt_after_update,
             obsolete_classes=_STAGE6_OBSOLETE_DEFERRED_CLASSES,
             stage_label="stage-6",
         )
+    assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)
+    assert any("UPDATE agent_deferred_messages" in sql for sql in pg_sql)
     assert rollbacks == 1
+    assert commits == commits_before

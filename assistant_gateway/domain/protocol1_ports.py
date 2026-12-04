@@ -81,6 +81,10 @@ def deterministic_access_decision_id(
     return f"dec:{hashlib.sha256(payload).hexdigest()[:32]}"
 
 
+class AccessDecisionPersonRefMissing(LookupError):
+    """Raised when no deciding-person ``person_ref`` is available to sign ``access.resolved``."""
+
+
 @dataclass(frozen=True)
 class GatewayAccessResolvedDispatch:
     """Inputs for one protocol 1 ``access.resolved`` dispatch to ``work.team``."""
@@ -88,7 +92,8 @@ class GatewayAccessResolvedDispatch:
     request_id: str
     decision_id: str
     choice: str
-    person_ref: str
+    person_ref: Optional[str] = None
+    person_ref_resolver: Optional[Callable[[], Optional[str]]] = None
     task_id: Optional[str] = None
     note: Optional[str] = None
     kept_item_ids: Sequence[str] = ()
@@ -213,6 +218,7 @@ class GatewayProtocol1WorkPort(Protocol):
 
 
 __all__ = [
+    "AccessDecisionPersonRefMissing",
     "AdminNotifyNoTarget",
     "GatewayAccessResolvedDispatch",
     "GatewayCredentialFormResultDispatch",

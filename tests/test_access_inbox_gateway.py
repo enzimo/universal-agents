@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +30,10 @@ from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_inbox_ports import NoticeQuery
-from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
+from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
+    GatewayAccessResolvedDispatch,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
@@ -88,9 +91,14 @@ class FakeProtocol1Work:
     async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
         if self.error is not None:
             raise self.error
+        person_ref = dispatch.person_ref
+        if not person_ref and dispatch.person_ref_resolver is not None:
+            person_ref = await asyncio.to_thread(dispatch.person_ref_resolver)
+        if not person_ref:
+            raise AccessDecisionPersonRefMissing("missing person_ref")
         if not self.connected:
             return SimpleNamespace(published=False, status="retry_scheduled", reason="transport_error")
-        self.dispatches.append(dispatch)
+        self.dispatches.append(replace(dispatch, person_ref=person_ref))
         return SimpleNamespace(published=True, status="published", reason=None)
 
 
@@ -1326,8 +1334,6 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         assert any(dispatch.request_id == request_id for dispatch in protocol1.dispatches)
     finally:
         inbox.close()
-
-
 def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(tmp_path: Path) -> None:
     """F3: non-admin member sees overview + own/team rows only; other people's grants, blocks, and links are omitted."""
 
@@ -1565,3 +1571,291 @@ def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(
                 assert hidden_id not in effect_text
     finally:
         inbox.close()
+
+
+def test_f7_persisted_decision_options_produce_byte_identical_access_resolved_on_retry(harness: Harness) -> None:
+    """F7 (COR-3): keep, keep_hours, and hand_on persist on AccessRequestV1 so decide() and run_once() build byte-identical bodies."""
+
+    from assistant_gateway.protocol1_work import build_access_resolved_body
+
+    req = harness.agents.submit(
+        requester=replace(LEAD_AGENT, work_id="work-f7"),
+        person=OWNER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Need write access with overrides",
+        task_id="task-f7",
+        conversation_id="conv-1",
+        hand_on=True,
+    ).request
+    assert req is not None
+
+    # First decide() fails to publish (offline transport) so run_once() retries later.
+    harness.protocol1.connected = False
+    asyncio.run(
+        harness.inbox.decide(
+            "owner-1",
+            req.request_id,
+            "approve",
+            note="Persisted options",
+            keep=False,
+            keep_hours=24,
+            hand_on=False,
+        )
+    )
+    stored = harness.agents.service.store.get_request(req.request_id)
+    assert stored is not None
+    assert stored.keep_hours == 24
+    assert stored.decision_keep is False
+    assert stored.decision_hand_on is False
+    assert harness.protocol1.dispatches == []
+
+    # Now connect and trigger run_once() AND a direct send_resolution(stored) -> identical bodies!
+    harness.protocol1.connected = True
+    asyncio.run(harness.inbox.run_once())
+    assert len(harness.protocol1.dispatches) == 1
+    retry_dispatch = harness.protocol1.dispatches[0]
+    assert retry_dispatch.keep is False
+    assert retry_dispatch.keep_hours == 24
+    assert retry_dispatch.hand_on is False
+
+    asyncio.run(harness.inbox.send_resolution(stored))
+    assert len(harness.protocol1.dispatches) == 2
+    direct_dispatch = harness.protocol1.dispatches[1]
+    body_retry = build_access_resolved_body(
+        request_id=retry_dispatch.request_id,
+        decision_id=retry_dispatch.decision_id,
+        choice=retry_dispatch.choice,
+        note=retry_dispatch.note,
+        kept_item_ids=retry_dispatch.kept_item_ids,
+        keep_hours=retry_dispatch.keep_hours,
+        keep=retry_dispatch.keep,
+        hand_on=retry_dispatch.hand_on,
+    )
+    body_direct = build_access_resolved_body(
+        request_id=direct_dispatch.request_id,
+        decision_id=direct_dispatch.decision_id,
+        choice=direct_dispatch.choice,
+        note=direct_dispatch.note,
+        kept_item_ids=direct_dispatch.kept_item_ids,
+        keep_hours=direct_dispatch.keep_hours,
+        keep=direct_dispatch.keep,
+        hand_on=direct_dispatch.hand_on,
+    )
+    assert retry_dispatch.decision_id == direct_dispatch.decision_id
+    assert body_retry == body_direct
+    assert body_retry["keep"] is False
+    assert body_retry["keep_hours"] == 24
+    assert body_retry["hand_on"] is False
+
+
+def test_f8_bool_keep_hours_rejected_and_post_commit_send_resolution_errors_caught(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F8 (COR-4): bool keep_hours is refused before commit, and post-commit send_resolution errors return False."""
+
+    req = harness.agents.submit(
+        requester=replace(WORKER, work_id="work-f8-1"),
+        person=OWNER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Bool keep_hours check",
+        task_id="task-f8-1",
+        conversation_id="conv-1",
+    ).request
+    assert req is not None
+
+    with pytest.raises(HandDownRefused):
+        harness.agents.decide(req.request_id, OWNER, AccessReviewChoice.APPROVE, keep_hours=True)  # type: ignore[arg-type]
+    still_waiting = harness.agents.service.store.get_request(req.request_id)
+    assert still_waiting is not None and still_waiting.status is AccessRequestStatus.WAITING
+
+    # Unexpected non-RuntimeError from send_access_resolved (e.g. sqlite OperationalError / ValueError)
+    # must NOT turn decide() into an unhandled exception after commit.
+    harness.protocol1.error = ValueError("simulated post-commit validation failure")
+    view = asyncio.run(harness.inbox.decide("owner-1", req.request_id, "approve"))
+    assert view["status"] == AccessRequestStatus.GRANTED.value
+    assert [r.request_id for r in harness.agents.service.store.unsent_resolutions(TEAM)] == [req.request_id]
+
+    # Unexpected error from _resolve_decider_person_ref also returns False cleanly.
+    harness.protocol1.error = None
+    stored = harness.agents.service.store.get_request(req.request_id)
+    assert stored is not None
+    monkeypatch.setattr(
+        harness.inbox,
+        "_resolve_decider_person_ref",
+        lambda _team, _uid: (_ for _ in ()).throw(OSError("sqlite database is locked")),
+    )
+    assert asyncio.run(harness.inbox.send_resolution(stored)) is False
+
+    # Unexpected error from mark_resolution_sent after publish returns False cleanly so maintenance retries.
+    monkeypatch.undo()
+    from storage.access_repository import AccessRepository
+
+    real_mark = AccessRepository.mark_resolution_sent
+    monkeypatch.setattr(
+        AccessRepository,
+        "mark_resolution_sent",
+        lambda _self, _rid: (_ for _ in ()).throw(OSError("sqlite lock on mark_resolution_sent")),
+    )
+    assert asyncio.run(harness.inbox.send_resolution(stored)) is False
+    assert len(harness.protocol1.dispatches) == 1
+    monkeypatch.setattr(AccessRepository, "mark_resolution_sent", real_mark)
+    assert asyncio.run(harness.inbox.send_resolution(stored)) is True
+    assert harness.agents.service.store.unsent_resolutions(TEAM) == []
+
+
+def test_f9_decide_holds_resolution_before_commit_and_already_published_skips_person_ref(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F9 (COR-5, CON-4, CON-6): _held_resolutions is held before _decide/account-link I/O (cleaned up on error),
+    and already-published outbox rows mark resolution sent even during PersonCopyNotCurrent."""
+
+    from assistant_gateway.application.account_links import AccountLinkForm
+    from assistant_gateway.application.team_commands import PersonCopyNotCurrent
+
+    req = harness.agents.submit(
+        requester=replace(LEAD_AGENT, work_id="work-f9-hold"),
+        person=OWNER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Test hold before _decide",
+        task_id="task-f9-hold",
+        conversation_id="conv-1",
+    ).request
+    assert req is not None
+
+    seen_held_during_open: list[bool] = []
+    dispatches_during_open: list[int] = []
+
+    async def _slow_open_links(person_id: str, finished: AccessRequestV1) -> tuple[list[Any], list[Any]]:
+        del person_id
+        seen_held_during_open.append(finished.request_id in harness.inbox._held_resolutions)
+        # Concurrent run_once() while _open_account_links is awaiting I/O must NOT dispatch!
+        await harness.inbox.run_once()
+        dispatches_during_open.append(len(harness.protocol1.dispatches))
+        return [], []
+
+    monkeypatch.setattr(harness.inbox, "_open_account_links", _slow_open_links)
+    asyncio.run(harness.inbox.decide("owner-1", req.request_id, "approve"))
+    assert seen_held_during_open == [True]
+    assert dispatches_during_open == [0], "run_once() must not race decide() during _open_account_links"
+    assert req.request_id not in harness.inbox._held_resolutions
+    assert len(harness.protocol1.dispatches) == 1
+
+    # Synchronous error in tool_setups.after_proposal_links must NOT leak request_id in _held_resolutions.
+    other_target = TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules")
+    req2 = harness.agents.submit(
+        requester=replace(LEAD_AGENT, work_id="work-f9-err"),
+        person=OWNER,
+        target=other_target,
+        level=AccessLevel.WRITE,
+        reason="Test hold release on after_proposal_links failure",
+        task_id="task-f9-err",
+        conversation_id="conv-1",
+    ).request
+    assert req2 is not None
+
+    form_stub = AccountLinkForm(
+        session_id="sess-f9",
+        form_url="https://broker.example/account-link/f9",
+        status_url="https://broker.example/status/f9",
+        expires_at_utc="2099-01-01T00:15:00+00:00",
+        tool_display_name="Portainer",
+    )
+
+    async def _one_form(_pid: str, _fin: AccessRequestV1) -> tuple[list[Any], list[Any]]:
+        return [], [(form_stub, "http:portainer", "team", "account")]
+
+    class _ExplodingSetups:
+        def after_proposal_links(self, **_: Any) -> None:
+            raise RuntimeError("boom registering watcher")
+
+    harness.inbox.tool_setups = _ExplodingSetups()
+    monkeypatch.setattr(harness.inbox, "_open_account_links", _one_form)
+    with pytest.raises(RuntimeError, match="boom registering watcher"):
+        asyncio.run(harness.inbox.decide("owner-1", req2.request_id, "approve"))
+    assert req2.request_id not in harness.inbox._held_resolutions
+
+    # CON-6: If the outbox already published access.resolved, send_resolution marks sent WITHOUT
+    # calling _resolve_decider_person_ref (surviving transient PersonCopyNotCurrent).
+    monkeypatch.undo()
+    stored2 = harness.agents.service.store.get_request(req2.request_id)
+    assert stored2 is not None
+
+    class _AlreadyPublishedBridge:
+        async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+            assert dispatch.person_ref is None
+            assert callable(dispatch.person_ref_resolver)
+            # Simulates Protocol1DurableOutbox.publish_or_enqueue_idempotent hitting an existing
+            # published row without invoking build_entry / person_ref_resolver!
+            return SimpleNamespace(published=True, status="published", reason=None)
+
+    harness.inbox._protocol1_work = _AlreadyPublishedBridge()  # type: ignore[assignment]
+    harness.inbox._person_ref_resolver = lambda _pid: (_ for _ in ()).throw(PersonCopyNotCurrent())
+    assert asyncio.run(harness.inbox.send_resolution(stored2)) is True
+    assert req2.request_id not in {r.request_id for r in harness.agents.service.store.unsent_resolutions(TEAM)}
+
+
+def test_f12_tst5_send_resolution_defensive_branches(harness: Harness) -> None:
+    """F12 (TST-5): defensive branches in send_resolution (WITHDRAWN, no bridge, missing decider,
+    missing person_ref, decision=None fallback choice, and RuntimeError deferral)."""
+
+    from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1
+
+    now = harness.agents.service.clock()
+    base_req = harness.agents.submit(
+        requester=replace(WORKER, work_id="work-tst5"),
+        person=OWNER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Defensive branch check",
+        task_id="task-tst5",
+        conversation_id="conv-1",
+    ).request
+    assert base_req is not None
+
+    # 1. WITHDRAWN returns True without dispatching.
+    withdrawn = base_req.model_copy(update={"status": AccessRequestStatus.WITHDRAWN})
+    assert asyncio.run(harness.inbox.send_resolution(withdrawn)) is True
+    assert harness.protocol1.dispatches == []
+
+    # 2. protocol1_work=None returns False cleanly.
+    decided = base_req.model_copy(
+        update={
+            "status": AccessRequestStatus.GRANTED,
+            "decided_by": SubjectRefV1(kind=SubjectKind.USER, id="owner-1"),
+            "decision": AccessReviewChoice.APPROVE,
+            "decided_at_utc": now,
+        }
+    )
+    saved_bridge = harness.inbox._protocol1_work
+    harness.inbox._protocol1_work = None
+    assert asyncio.run(harness.inbox.send_resolution(decided)) is False
+    harness.inbox._protocol1_work = saved_bridge
+
+    # 3. Missing / non-USER decided_by returns False.
+    no_decider = decided.model_copy(update={"decided_by": None})
+    non_user_decider = decided.model_copy(update={"decided_by": SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM)})
+    assert asyncio.run(harness.inbox.send_resolution(no_decider)) is False
+    assert asyncio.run(harness.inbox.send_resolution(non_user_decider)) is False
+
+    # 4. Missing person_ref in both resolver and store returns False.
+    saved_resolver = harness.inbox._person_ref_resolver
+    harness.inbox._person_ref_resolver = lambda _pid: None
+    assert asyncio.run(harness.inbox.send_resolution(decided)) is False
+    harness.inbox._person_ref_resolver = saved_resolver
+
+    # 5. request.decision is None derives fallback choice ('approve' for GRANTED, 'deny' for DENIED).
+    fallback_grant = decided.model_copy(update={"decision": None, "status": AccessRequestStatus.GRANTED})
+    fallback_deny = decided.model_copy(update={"decision": None, "status": AccessRequestStatus.DENIED})
+    assert asyncio.run(harness.inbox.send_resolution(fallback_grant)) is True
+    assert asyncio.run(harness.inbox.send_resolution(fallback_deny)) is True
+    assert [d.choice for d in harness.protocol1.dispatches[-2:]] == ["approve", "deny"]
+
+    # 6. RuntimeError from send_access_resolved defers cleanly (returns False).
+    harness.protocol1.error = RuntimeError("host unavailable")
+    assert asyncio.run(harness.inbox.send_resolution(decided)) is False
+    harness.protocol1.error = None

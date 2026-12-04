@@ -29,13 +29,17 @@ Plan 13C.9 / step 6a (A8):
     kind is never silently dropped: the obsolete fields/entries are cleared or removed, logged with
     identifiers, and reported to administrators in one durable Access Inbox notice
     (``AccessNoticeKind.GATEWAY_WORK_UPGRADE``).
-- **Old queued messages in ``<prefix>_WORK`` (NATS JetStream):**
-  - Scans ``<prefix>_WORK`` via ``STREAM.MSG.GET`` (``next_by_subj``) for messages on the deleted
-    ``<prefix>.lead.work`` subject (every message unconditionally, because its consumer is
-    deleted), ``Task``/``TaskQuery``/``UserNotification``/``DeliveryReceipt`` on gateway response
-    subjects, person-requester ``Task``/``TaskQuery`` messages, or ``UserNotification``/
-    ``DeliveryReceipt`` anywhere, leaving non-moved work on remaining subjects (delegation, stops,
-    steering, credential forms, tool setup, signup automation) untouched.
+- **Old queued messages in ``<prefix>_WORK`` (NATS JetStream, Stages 1–6):**
+  - Scans ``<prefix>_WORK`` via ``STREAM.MSG.GET`` (``next_by_subj``) and sets aside every
+    moved kind through Phase 3 Step 9 — messages on deleted ``<prefix>.lead.work`` /
+    ``.operational`` subjects, gateway work, credential forms, tool setup, signup automation,
+    agent/pool delegation, stops, steering, and Stage-6 ``AccessRequestResolvedV1`` — leaving
+    only Step 10 ``ScheduledMessage`` (and non-moved delegated ``Task`` records where still
+    retained) untouched.
+  - Prunes obsolete deferred-inbox rows in ``agent_deferred_messages`` (including Stage-6
+    ``AccessRequestResolvedV1`` on both 0.9 and Stage-5→6 upgrades) inside a transaction
+    (``BEGIN IMMEDIATE`` on SQLite, ``ORDER BY owner_agent_id FOR UPDATE`` on PostgreSQL)
+    while preserving Step 10 ``ScheduledMessage`` and delegated ``Task`` entries.
   - Checks ``UA1_DLQ_<team>`` room before moving anything; stops with a plain error without
     modifying ``<prefix>_WORK`` or writing the upgrade marker if room is insufficient.
   - Sets each moved message aside into ``UA1_DLQ_<team>`` with reason ``upgrade_old_format`` via
