@@ -150,6 +150,18 @@ def clear_human_interaction_blocker(
     return removed
 
 
+def clear_stale_access_blocker(
+    host: TaskHumanInteractionBlockerHost,
+    task_id: str,
+) -> bool:
+    """Clear ``task_id``'s blocker only when it is an ``ACCESS_REQUEST_BLOCKER`` (ARC-6)."""
+
+    blocker = host.task_state.human_interaction_blockers.get(task_id)
+    if blocker and blocker.get("kind") == ACCESS_REQUEST_BLOCKER:
+        return clear_human_interaction_blocker(host, task_id)
+    return False
+
+
 def mark_answer_held(
     host: TaskHumanInteractionBlockerHost,
     task_id: str,

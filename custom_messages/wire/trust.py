@@ -87,6 +87,13 @@ logger = logging.getLogger(__name__)
 
 # The form of a contract digest (common.schema.json, contract_sha256).
 _CONTRACT_DIGEST = re.compile(r"[0-9a-f]{64}")
+# Access control kinds stay inside one installation and can never be authorized by a federation agreement.
+_INSTALLATION_LOCAL_ACCESS_KINDS = frozenset({
+    "access.decision",
+    "access.resolved",
+    "access.request",
+    "access.review",
+})
 
 SKEW = timedelta(seconds=CLOCK_SKEW_SECONDS)
 OVERLAP = timedelta(seconds=CERTIFICATE_OVERLAP_SECONDS)
@@ -1018,7 +1025,9 @@ class TrustStore:
         self._expect_key(document, f"agreement.{body.peer}")
         for index, kind in enumerate(body.kinds):
             spec = KINDS.get(kind)
-            if spec is not None and spec.delivery_class not in BETWEEN_INSTALLATIONS:
+            if (spec is not None and spec.delivery_class not in BETWEEN_INSTALLATIONS) or (
+                kind in _INSTALLATION_LOCAL_ACCESS_KINDS
+            ):
                 raise FrameRefused("invalid_body", f"{kind} cannot travel between installations", at=f"/body/kinds/{index}")
         issued_at, expires_at = parse_timestamp(body.issued_at), parse_timestamp(body.expires_at)
         if expires_at <= issued_at:

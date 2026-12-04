@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler, GatewayMessageServerReconnecting
 from assistant_gateway.config import GatewayInstanceConfig
+from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_messages.contracts.control_v1 import (
     ManagerRuntimeWorkCommand,
     PersonStandingCommandV1,
@@ -50,8 +51,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Gateway<->agent work and operational control kinds moved to protocol 1 in steps 6a, 6b, and 8.
-# The legacy gateway_response consumer must never send or accept moved kinds on the old wrapper (AGENTS.md section 1).
+# Gateway<->agent work, operational control, and access resolution kinds moved to protocol 1 in
+# steps 6a, 6b, 8, and 9. The legacy gateway_response consumer must never send or accept moved
+# kinds on the old wrapper (AGENTS.md section 1).
 _PROTOCOL1_MOVED_GATEWAY_KINDS = (
     Task,
     TaskQuery,
@@ -67,6 +69,7 @@ _PROTOCOL1_MOVED_GATEWAY_KINDS = (
     TaskProgressStatus,
     TaskStatus,
     TaskSteering,
+    AccessRequestResolvedV1,
 )
 
 # How long the response receiver waits before it offers again a message whose

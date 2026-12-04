@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_messages.contracts.control_v1 import (
     AgentStatus,
     ControlInstruction,
@@ -597,7 +596,6 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
             AgentStatus,
             *GATEWAY_MANAGER_CONTROL_TYPES,
             AfterActionReport,
-            AccessRequestResolvedV1,
             # Bookkeeping only: records which worker holds a delegated task.
             DelegatedTaskClaimedV1,
         ),

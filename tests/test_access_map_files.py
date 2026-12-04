@@ -61,7 +61,6 @@ def make_inbox(tmp_path: Path, *, enabled: bool = True) -> SimpleNamespace:
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type="TeamArchitect",
             inbox_url="https://ua.example/webchat",
             instance_root=str(layout.root),
@@ -71,7 +70,6 @@ def make_inbox(tmp_path: Path, *, enabled: bool = True) -> SimpleNamespace:
             protected_locations=(layout.root,),
         ),
         memberships=MembershipRoles(Identity()),
-        manager_client=SimpleNamespace(connected=False),
         session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
         proactive_session=lambda: None,
         emit_delivery_event=emit,

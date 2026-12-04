@@ -85,14 +85,19 @@ def _connected(events: list[str]):
 
 
 def _envelope():
-    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
 
     return MessageEnvelope(
         msg_header=MessageHeader(from_agent_id="sender", to_routing_path="agent_b"),
         msg_meta=MessageMeta(),
-        msg_content=AccessRequestResolvedV1(message_id="msg_1", team_id="team_t", request_id="req_1"),
+        msg_content=ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+        ),
     )
 
 

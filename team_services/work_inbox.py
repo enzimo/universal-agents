@@ -12,6 +12,11 @@ Owns the single lock-holding ``team_services`` receiver for ``work.team``:
 - **``task.result`` copy:** when a terminal outcome arrives, calls
   ``BlobService.mark_request_ended_for_task`` so the request's blobs expire after
   ``ended_at + blob_retention_days`` (A5), and records the replay entry.
+- **``access.resolved`` (Step 9 A2):** verifies the gateway-signed ``access_request``
+  authority token and deciding person against the stored ``AccessRequestV1``, resolves
+  the waiting task's current holder (via ``team_services_task_custody`` falling back to
+  ``request.requester_agent_id``), and atomically records replay + enqueues a signed
+  ``access.decision`` frame to ``work.control.<holder>``.
 - **``delivery.refused``:** logs structured diagnostics with identifiers and records the
   replay entry; a refused person guidance (``task.steer`` that ``tasks.steer`` accepted)
   is turned into one notice for the person first (``team_services.person_steering``).
@@ -52,6 +57,7 @@ from custom_transport.protocol1.live import LiveHost, utc_now
 from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+from team_services.access_decisions import TeamAccessDecisionService
 from team_services.blobs import BlobService
 from team_services.custody import TeamCustodyService
 from team_services.person_steering import PersonSteeringService
@@ -115,6 +121,7 @@ class TeamWorkInbox:
         blobs: Optional[BlobService] = None,
         custody: Optional[TeamCustodyService] = None,
         person_steering: Optional[PersonSteeringService] = None,
+        access_decisions: Optional[TeamAccessDecisionService] = None,
         outbox: Optional[Protocol1DurableOutbox] = None,
         on_expired: Optional[ExpiredCallback] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
@@ -132,6 +139,7 @@ class TeamWorkInbox:
         self._blobs = blobs
         self._custody = custody
         self._person_steering = person_steering
+        self._access_decisions = access_decisions
         self._outbox = outbox
         self._on_expired = on_expired
         self._refresh_trust_fn = refresh_trust_fn
@@ -234,6 +242,10 @@ class TeamWorkInbox:
         if kind == "task.stop":
             if self._custody is not None:
                 return await self._custody.handle_task_stop_copy(delivery)
+            raise DeliveryRefused("task_unknown")
+        if kind == "access.resolved":
+            if self._access_decisions is not None:
+                return await self._access_decisions.handle_access_resolved(delivery)
             raise DeliveryRefused("task_unknown")
         if kind == "delivery.refused":
             return await self._handle_delivery_refused(delivery)
@@ -370,6 +382,12 @@ class TeamWorkInbox:
             body.get("reason") if isinstance(body, Mapping) else "-",
             body.get("task_id") if isinstance(body, Mapping) else "-",
         )
+        raw_sender = delivery.verified.frame.issuer.agent
+        sender_agent_id = (
+            raw_sender.strip()
+            if isinstance(raw_sender, str) and raw_sender.strip()
+            else None
+        )
         if (
             self._person_steering is not None
             and isinstance(body, Mapping)
@@ -377,13 +395,21 @@ class TeamWorkInbox:
         ):
             # Step 8 C03 / SEC-4: a holder refused a person's accepted guidance; pass the
             # verified frame issuer agent so forged refusals from other hosts/agents are ignored.
-            raw_sender = delivery.verified.frame.issuer.agent
-            sender_agent_id = (
-                raw_sender.strip()
-                if isinstance(raw_sender, str) and raw_sender.strip()
-                else None
-            )
             await self._person_steering.notify_refused(
+                refused_message_id=str(body.get("refused_message_id") or ""),
+                reason=str(body.get("reason") or ""),
+                sender_agent_id=sender_agent_id,
+            )
+        if (
+            self._access_decisions is not None
+            and isinstance(body, Mapping)
+            and body.get("refused_kind") == "access.decision"
+            and body.get("reason") == "not_holder"
+        ):
+            # F3 / CON-2: a former holder refused access.decision after custody transferred;
+            # verify the refusing agent against the outbox entry and re-route to the current holder.
+            return await self._access_decisions.handle_decision_refused(
+                delivery,
                 refused_message_id=str(body.get("refused_message_id") or ""),
                 reason=str(body.get("reason") or ""),
                 sender_agent_id=sender_agent_id,

@@ -1100,9 +1100,27 @@ async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while
             await adapter.publish(envelope=env, routing_key="worker_1")
     assert adapter.publish_subject.await_count == 0
 
-    # Step 9 (AccessRequestResolvedV1) remains allowed.
+    # Step 9 (AccessRequestResolvedV1) moved to protocol 1 and is refused on legacy subjects.
+    moved_step9_env = MessageEnvelope(
+        msg_content=AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
+        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="worker_1"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        moved_step9_env.msg_content, moved_step9_env.msg_meta, moved_step9_env.msg_header, is_team_lead=False
+    ) is True
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=moved_step9_env, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 0
+
+    # Step 10 (ScheduledMessage) remains allowed.
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+
     preserved_contents = [
-        AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
+        ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+        ),
     ]
     for content in preserved_contents:
         env = MessageEnvelope(

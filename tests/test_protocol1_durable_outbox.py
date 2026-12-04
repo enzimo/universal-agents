@@ -1032,6 +1032,158 @@ def test_f14_and_f17_on_expired_none_avoids_hot_loop_prunes_and_deduplicates_uns
     assert repo.prune_completed(older_than_utc=clock.now + timedelta(seconds=1)) == 1
 
 
+def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
+    """C06 / C07: idempotency index exists and lookup helpers distinguish active vs published entries."""
+
+    import sqlite3
+
+    db_path = tmp_path / "outbox_idem.db"
+    repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    )
+    with sqlite3.connect(db_path) as conn:
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'protocol1_durable_outbox'"
+            ).fetchall()
+        }
+    assert "idx_protocol1_durable_outbox_idem" in indexes
+
+    clock = FakeClock()
+    js = FaultyJetStream()
+    gateway = _gateway_identity()
+    scope = f"gateway:{TEAM}:gateway-1"
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=scope,
+        identity_provider=lambda: gateway,
+        clock=clock,
+    )
+    body = _load_example_body("access.resolved", "full.json")
+    authority = sign_authority_token(
+        {
+            "token_id": "01928f3a-7b2c-7213-8000-000000000299",
+            "issuer": {
+                "installation": INSTALLATION,
+                "runtime": gateway.runtime,
+                "membership_epoch": gateway.certificate.membership_epoch,
+                "key_id": gateway.keys.key_id,
+            },
+            "audience": {"installation": INSTALLATION, "team": TEAM},
+            "person": "p-AbCdEfGhIjKlMnOpQrStUv",
+            "bound_to": {"type": "access_request", "id": body["request_id"]},
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(hours=1)),
+        },
+        gateway.keys.application_key,
+    )
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM}
+
+    # First publish fails -> retry_scheduled -> active lookup finds it, published lookup returns None.
+    js.script.append(("work.team", APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="full"), False))
+    res1 = asyncio.run(
+        outbox.enqueue_and_publish(
+            kind="access.resolved",
+            team=TEAM,
+            body=body,
+            audience=audience,
+            authority=authority,
+            deduplicate_unsent=True,
+        )
+    )
+    assert res1.status == STATUS_RETRY_SCHEDULED
+    idem_key = res1.entry.primary_idempotency_key
+    active = repo.find_active_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key)
+    assert active is not None and active.message_id == res1.entry.message_id
+    assert repo.find_published_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key) is None
+    assert repo.find_active_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key) is None
+
+    # After drainer publishes it -> active lookup returns None, published lookup returns the entry.
+    clock.advance(1.0)
+    assert asyncio.run(outbox.drain_once()) == 1
+    assert repo.find_active_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key) is None
+    published = repo.find_published_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key)
+    assert published is not None and published.message_id == res1.entry.message_id
+    assert published.status == STATUS_PUBLISHED
+    existing = repo.find_existing_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key)
+    assert existing is not None and existing.message_id == res1.entry.message_id
+
+    # F10 (CON-5): Transactional deduplication against 'published' inside enqueue() prevents
+    # a second outbox row when a concurrent drainer publishes E1 between pre-check and enqueue!
+    from custom_transport.protocol1.durable_outbox import IdempotentOutboxEntry
+
+    second_candidate = outbox.prepare_entry(
+        kind="access.resolved",
+        team=TEAM,
+        body=body,
+        audience=audience,
+        authority=authority,
+    )
+    assert second_candidate.message_id != res1.entry.message_id
+    deduped = repo.enqueue(second_candidate, deduplicate_unsent=True, deduplicate_published=True)
+    assert deduped.message_id == res1.entry.message_id
+    assert deduped.status == STATUS_PUBLISHED
+
+    # F10 (ARC-2 / CON-5): publish_or_enqueue_idempotent never calls build_entry when published,
+    # and if an entry flips to 'published' during build_entry (simulated TOCTOU race), it returns
+    # the published entry without inserting or publishing a duplicate frame.
+    build_calls = 0
+
+    def _never_called() -> IdempotentOutboxEntry:
+        nonlocal build_calls
+        build_calls += 1
+        return IdempotentOutboxEntry(team=TEAM, body=body, audience=audience, authority=authority)
+
+    res_already = asyncio.run(
+        outbox.publish_or_enqueue_idempotent(
+            kind="access.resolved",
+            idempotency_key=idem_key,
+            build_entry=_never_called,
+        )
+    )
+    assert res_already.published is True
+    assert res_already.entry.message_id == res1.entry.message_id
+    assert build_calls == 0
+
+    # Simulate TOCTOU race: pre-check returns None (via a fresh key), and while build_entry runs,
+    # a concurrent writer inserts & publishes the entry before repo.enqueue runs.
+    body_race = dict(body, decision_id="dec:toctou_race_1")
+    idem_race = outbox.prepare_entry(
+        kind="access.resolved",
+        team=TEAM,
+        body=body_race,
+        audience=audience,
+        authority=authority,
+    ).primary_idempotency_key
+    pub_count_before = len(js.stored)
+    winner_id_holder: list[str] = []
+
+    async def _build_with_concurrent_publish() -> IdempotentOutboxEntry:
+        winner = await outbox.enqueue_and_publish(
+            kind="access.resolved",
+            team=TEAM,
+            body=body_race,
+            audience=audience,
+            authority=authority,
+        )
+        assert winner.published is True
+        winner_id_holder.append(winner.entry.message_id)
+        return IdempotentOutboxEntry(team=TEAM, body=body_race, audience=audience, authority=authority)
+
+    race_res = asyncio.run(
+        outbox.publish_or_enqueue_idempotent(
+            kind="access.resolved",
+            idempotency_key=idem_race,
+            build_entry=_build_with_concurrent_publish,
+        )
+    )
+    assert race_res.published is True
+    assert race_res.entry.message_id == winner_id_holder[0]
+    assert len(js.stored) == pub_count_before + 1, "TOCTOU loser must NOT publish a second frame"
+
+
 @pytest.mark.postgres
 def test_protocol1_durable_outbox_repository_postgres() -> None:
     """Verify Protocol1DurableOutboxRepository full lifecycle on a real PostgreSQL server."""
@@ -1052,13 +1204,25 @@ def test_protocol1_durable_outbox_repository_postgres() -> None:
         repo = Protocol1DurableOutboxRepository(
             StorageSettings(backend="postgres", postgres=PostgresStorageSettings(dsn=dsn))
         )
+        # F12 (TST-5): verify idx_protocol1_durable_outbox_idem exists on PostgreSQL.
+        with psycopg.connect(dsn) as pg_conn:
+            pg_indexes = {
+                row[0]
+                for row in pg_conn.execute(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = 'protocol1_durable_outbox'",
+                    (schema,),
+                ).fetchall()
+            }
+        assert "idx_protocol1_durable_outbox_idem" in pg_indexes
+
         clock = FakeClock()
         js = FaultyJetStream()
         gateway = _gateway_identity()
+        scope = f"gateway:{TEAM}:gateway-pg"
         outbox = Protocol1DurableOutbox(
             repo,
             js,
-            owner_scope=f"gateway:{TEAM}:gateway-pg",
+            owner_scope=scope,
             identity_provider=lambda: gateway,
             clock=clock,
         )
@@ -1074,13 +1238,27 @@ def test_protocol1_durable_outbox_repository_postgres() -> None:
         )
         assert res1.status == STATUS_RETRY_SCHEDULED
         assert res1.entry.copy_published_at_utc is not None
-        assert repo.count_pending(f"gateway:{TEAM}:gateway-pg") == 1
+        assert repo.count_pending(scope) == 1
+
+        # F12 (TST-5): exercise find_active_by_idempotency_key / find_published_by_idempotency_key /
+        # find_existing_by_idempotency_key and transactional published deduplication on PostgreSQL.
+        idem_key = res1.entry.primary_idempotency_key
+        active_pg = repo.find_active_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key)
+        assert active_pg is not None and active_pg.message_id == res1.entry.message_id
+        assert repo.find_published_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key) is None
+        existing_pg = repo.find_existing_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key)
+        assert existing_pg is not None and existing_pg.message_id == res1.entry.message_id
 
         clock.advance(1.0)
         assert asyncio.run(outbox.drain_once()) == 1
-        assert repo.count_pending(f"gateway:{TEAM}:gateway-pg") == 0
+        assert repo.count_pending(scope) == 0
         done = repo.get(res1.entry.message_id)
         assert done is not None and done.status == STATUS_PUBLISHED
+        assert repo.find_active_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key) is None
+        pub_pg = repo.find_published_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key)
+        assert pub_pg is not None and pub_pg.message_id == res1.entry.message_id
+        existing_pub_pg = repo.find_existing_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key)
+        assert existing_pub_pg is not None and existing_pub_pg.message_id == res1.entry.message_id
         assert repo.prune_completed(older_than_utc=clock.now + timedelta(seconds=1)) == 1
     finally:
         with psycopg.connect(base_dsn, autocommit=True) as admin:

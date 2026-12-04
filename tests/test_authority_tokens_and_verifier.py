@@ -1167,3 +1167,184 @@ def test_authority_bindings_shared_constants_and_record_parity_c13() -> None:
     assert record_from_dict.model_dump(mode="json") == wire_model.model_dump(mode="json")
     assert record_from_wire.model_dump(mode="json") == wire_model.model_dump(mode="json")
     assert set(authority_bindings.AuthorityTokenRecord.model_fields) == set(AuthorityToken.model_fields)
+
+
+def test_access_request_token_gateway_only_and_verifies() -> None:
+    """Step 9 A1: access_request_token enforces gateway role, opaque person_ref, and verifies cleanly."""
+
+    from custom_messages.wire.frame import verify_authority_token
+    from custom_transport.protocol1.authority_tokens import ACCESS_REQUEST_BINDING, access_request_token
+
+    gateway = _identity_for("gateway-1", "test-gateway-key-1")
+    token = access_request_token(
+        gateway,
+        team=TEAM,
+        person_ref=ALICE_REF,
+        request_id="access_req_01",
+        issued=fixtures.NOW,
+    )
+    assert token["person"] == ALICE_REF
+    assert token["bound_to"] == {"type": ACCESS_REQUEST_BINDING, "id": "access_req_01"}
+    assert "schedule_id" not in token
+
+    model = AuthorityToken.model_validate(token)
+    verified = verify_authority_token(model, token, fixtures.trust_store(), valid_at=fixtures.NOW, now=fixtures.NOW)
+    assert verified.token.person == ALICE_REF
+    assert verified.token.bound_to.type == ACCESS_REQUEST_BINDING
+    assert verified.token.bound_to.id == "access_req_01"
+
+    # Lifetime is capped at AUTHORITY_TOKEN_MAX_SECONDS.
+    long_token = access_request_token(
+        gateway,
+        team=TEAM,
+        person_ref=ALICE_REF,
+        request_id="access_req_02",
+        issued=fixtures.NOW,
+        lifetime_seconds=AUTHORITY_TOKEN_MAX_SECONDS * 2,
+    )
+    assert long_token["expires_at"] == format_timestamp(fixtures.NOW + timedelta(seconds=AUTHORITY_TOKEN_MAX_SECONDS))
+
+    # Scheduler-only host cannot mint an access_request token.
+    scheduler = _identity_for("scheduler-1", "test-scheduler-key-1")
+    with pytest.raises(ValueError, match="gateway host certificate"):
+        access_request_token(
+            scheduler,
+            team=TEAM,
+            person_ref=ALICE_REF,
+            request_id="access_req_03",
+            issued=fixtures.NOW,
+        )
+
+    # Wrong team, non-opaque person ref, and blank request_id are refused before signing.
+    with pytest.raises(ValueError, match="does not serve team"):
+        access_request_token(
+            gateway,
+            team="team_other",
+            person_ref=ALICE_REF,
+            request_id="access_req_04",
+            issued=fixtures.NOW,
+        )
+    with pytest.raises(ValueError, match="opaque reference"):
+        access_request_token(
+            gateway,
+            team=TEAM,
+            person_ref="usr_alice",
+            request_id="access_req_05",
+            issued=fixtures.NOW,
+        )
+    with pytest.raises(ValueError, match="request_id"):
+        access_request_token(
+            gateway,
+            team=TEAM,
+            person_ref=ALICE_REF,
+            request_id="   ",
+            issued=fixtures.NOW,
+        )
+
+
+def test_verify_authority_token_and_frame_enforce_access_request_invariants_f5() -> None:
+    """F5 (SEC-3): verify_authority_token and _verify_binding reject scheduler, schedule_id, personless, and cross-host access_request tokens."""
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from custom_messages.wire.encoding import b64url
+    from custom_messages.wire.frame import FrameRefused, Receiver, sign_frame, verify_authority_token, verify_frame
+    from custom_transport.protocol1.authority_tokens import ACCESS_REQUEST_BINDING, access_request_token
+    from custom_transport.protocol1.live import build_frame
+
+    trust = fixtures.trust_store()
+    gateway = _identity_for("gateway-1", "test-gateway-key-1")
+    scheduler = _identity_for("scheduler-1", "test-scheduler-key-1")
+
+    def _base_token(signer: HostIdentity, **extra: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "token_id": "01928f3a-7b2c-7213-8000-000000000801",
+            "issuer": {
+                "installation": INSTALLATION,
+                "runtime": signer.runtime,
+                "membership_epoch": signer.certificate.membership_epoch,
+                "key_id": signer.keys.key_id,
+            },
+            "audience": {"installation": INSTALLATION, "team": TEAM},
+            "bound_to": {"type": ACCESS_REQUEST_BINDING, "id": "access_req_f5"},
+            "issued_at": format_timestamp(fixtures.NOW),
+            "expires_at": format_timestamp(fixtures.NOW + timedelta(hours=1)),
+        }
+        payload.update(extra)
+        return sign_authority_token(payload, signer.keys.application_key)
+
+    # 1. Scheduler-signed access_request token -> rejected in verify_authority_token (/authority/issuer).
+    sched_token = _base_token(scheduler, person=ALICE_REF)
+    with pytest.raises(FrameRefused) as exc_sched:
+        verify_authority_token(AuthorityToken.model_validate(sched_token), sched_token, trust, valid_at=fixtures.NOW, now=fixtures.NOW)
+    assert (exc_sched.value.code, exc_sched.value.at) == ("bad_authority", "/authority/issuer")
+
+    # 2. Gateway-signed access_request token carrying schedule_id -> rejected (/authority/schedule_id).
+    sched_id_token = _base_token(gateway, person=ALICE_REF, schedule_id="sched_daily_1")
+    with pytest.raises(FrameRefused) as exc_sid:
+        verify_authority_token(AuthorityToken.model_validate(sched_id_token), sched_id_token, trust, valid_at=fixtures.NOW, now=fixtures.NOW)
+    assert (exc_sid.value.code, exc_sid.value.at) == ("bad_authority", "/authority/schedule_id")
+
+    # 3. Personless access_request token (even with schedule_id) -> rejected in verify_authority_token.
+    personless_token = _base_token(gateway)
+    with pytest.raises(FrameRefused) as exc_person:
+        verify_authority_token(AuthorityToken.model_validate(personless_token), personless_token, trust, valid_at=fixtures.NOW, now=fixtures.NOW)
+    assert (exc_person.value.code, exc_person.value.at) == ("bad_authority", "/authority/person")
+
+    # 4. Cross-host gateway token: signed by gateway-2, presented on an access.resolved frame sent by gateway-1.
+    gw2_key = Ed25519PrivateKey.generate()
+    gw2_doc = json.loads((fixtures.TRUST / "certificates" / "gateway-1.json").read_text(encoding="utf-8"))
+    gw2_doc["key"] = f"host.{INSTALLATION}.gateway-2.1"
+    gw2_doc["sequence"] = 1
+    gw2_doc["body"] = dict(
+        gw2_doc["body"],
+        certificate_id="cert_gateway_2_f5",
+        runtime="gateway-2",
+        membership_epoch=1,
+        application_key={
+            "key_id": "gw2-key-f5",
+            "public_key": b64url(gw2_key.public_key().public_bytes_raw()),
+        },
+    )
+    gw2_doc.pop("signature", None)
+    gw2_doc.pop("body_digest", None)
+    signed_gw2_doc = sign_state(gw2_doc, fixtures.private_key("test-authority-key-1"))
+    trust.add(json.dumps(signed_gw2_doc, separators=(",", ":")).encode("utf-8"), now=fixtures.NOW)
+    gw2_cert = trust.host_certificate(INSTALLATION, "gateway-2", 1)
+    assert gw2_cert is not None
+    gw2_id = HostIdentity(HostKeys("gateway-2", "gw2-key-f5", gw2_key, bytes(32)), gw2_cert)
+
+    gw2_token = access_request_token(
+        gw2_id,
+        team=TEAM,
+        person_ref=ALICE_REF,
+        request_id="access_req_f5",
+        issued=fixtures.NOW,
+    )
+    frame = build_frame(
+        kind="access.resolved",
+        body={"request_id": "access_req_f5", "decision_id": "dec:f5_cross", "choice": "approve"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
+        issuer=gateway.issuer(TEAM),
+        issued=fixtures.NOW,
+        subject=f"ua.v1.{TEAM}.{gateway.runtime}.work.team",
+        authority=gw2_token,
+    )
+    signed_frame = sign_frame(frame, gateway.keys.application_key)
+    raw_bytes = json.dumps(signed_frame, separators=(",", ":")).encode("utf-8")
+    ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services-1")
+    with pytest.raises(FrameRefused) as exc_cross:
+        verify_frame(
+            raw_bytes,
+            arrived_on=signed_frame["subject"],
+            receiver=ts_receiver,
+            trust=trust,
+            replay=lambda _k: None,
+            now=fixtures.NOW,
+            headers={
+                "UA-Kind": "access.resolved",
+                "UA-Id": signed_frame["message_id"],
+                "Nats-Msg-Id": signed_frame["idempotency_key"],
+            },
+        )
+    assert (exc_cross.value.code, exc_cross.value.at) == ("bad_authority", "/authority/issuer")

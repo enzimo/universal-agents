@@ -105,9 +105,9 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
-# Legacy message classes moved to protocol 1 in steps 6a, 6b, 7a, 7b, and 8: refused on
-# every legacy NATS subject (gateway, agent, pool, or deleted .operational). Step 9
-# (AccessRequestResolvedV1) and Step 10 (ScheduledMessage) remain allowed.
+# Legacy message classes moved to protocol 1 in steps 6a, 6b, 7a, 7b, 8, and 9: refused on
+# every legacy NATS subject (gateway, agent, pool, or deleted .operational). Only Step 10
+# (ScheduledMessage) remains allowed.
 _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "Task",
     "TaskQuery",
@@ -127,6 +127,7 @@ _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "TaskProgressStatus",
     "TaskStatus",
     "TaskSteering",
+    "AccessRequestResolvedV1",
 })
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"

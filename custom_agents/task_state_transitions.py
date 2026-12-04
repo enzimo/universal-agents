@@ -17,6 +17,8 @@ from typing import Any, Dict, Optional
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.execution_lanes import lane_for_task
 from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUEST_BLOCKER,
+    blocker_request_ids,
     clear_human_interaction_blocker,
     is_timed_wait_blocker,
     is_wait_blocker,
@@ -181,6 +183,89 @@ def record_blocker_with_history(
     return bool(host.get_task_info(task_id) is task_info)
 
 
+def _commit_wait_resume(
+    manager: Any,
+    task_info: Any,
+    *,
+    task_id: str,
+    blocker: Mapping[str, Any],
+    directive: str | None,
+    resume_entry: TaskHistoryEntry,
+    state_entry: TaskHistoryEntry,
+    timestamp: str,
+    front: bool,
+    kind: str,
+    wait_id: str,
+) -> bool:
+    """Atomically clear a wait blocker, append directive/history, move to ACCEPTED, and enqueue."""
+
+    previous_state = task_info.state
+    previous_blocker = dict(blocker)
+    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
+    previous_states_count = len(task_info.task.task_state)
+    previous_history_count = len(task_info.task.execution_history)
+    previous_queue = deque(manager.task_state.task_queue)
+    previous_waiting = set(manager.task_state.waiting_top_level_task_ids)
+    previous_current = manager.task_state.current_in_progress_task_id
+    previous_final_review = set(manager.plan_state.final_review_pending_task_ids)
+
+    def _rollback() -> None:
+        if manager.get_task_info(task_id) is not task_info:
+            return
+        manager.task_state.human_interaction_blockers[task_id] = previous_blocker
+        restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
+        task_info.state = previous_state
+        del task_info.task.task_state[previous_states_count:]
+        del task_info.task.execution_history[previous_history_count:]
+        manager.task_state.task_queue = previous_queue
+        manager.task_state.waiting_top_level_task_ids = previous_waiting
+        manager.task_state.current_in_progress_task_id = previous_current
+        manager.plan_state.final_review_pending_task_ids = previous_final_review
+
+    try:
+        manager.task_state.human_interaction_blockers.pop(task_id, None)
+        if directive is not None:
+            add_runtime_resume_directive(manager.task_state, task_id, directive)
+        task_info.task.execution_history.append(resume_entry)
+        task_info.update_state(ProgressState.ACCEPTED, timestamp)
+        task_info.task.execution_history.append(state_entry)
+        apply_task_state_tracking(manager, task_info, ProgressState.ACCEPTED, timestamp)
+        if not is_ready(manager, task_id):
+            _rollback()
+            logger.warning(
+                "Could not queue task after wait ended because another hold blocks readiness; "
+                "rolled back resume. event=wait_resume_not_ready task_id=%s kind=%s wait_id=%s state=%s",
+                task_id,
+                kind,
+                wait_id,
+                previous_state.value,
+            )
+            return False
+        if task_id not in manager.task_state.task_queue:
+            if front:
+                manager.task_state.task_queue.appendleft(task_id)
+            else:
+                manager.task_state.task_queue.append(task_id)
+        manager._persist_runtime_state()
+    except BaseException:
+        _rollback()
+        raise
+    if manager.get_task_info(task_id) is not task_info:
+        return False
+    try:
+        manager._sync_plan_from_task(task_id, create=False)
+    except Exception:
+        logger.warning(
+            "Task was resumed and queued, but plan sync failed. "
+            "event=wait_resume_plan_sync_failed task_id=%s kind=%s wait_id=%s",
+            task_id,
+            kind,
+            wait_id,
+            exc_info=True,
+        )
+    return True
+
+
 def resume_wait_from_note(
     manager: Any,
     task_id: str,
@@ -235,69 +320,90 @@ def resume_wait_from_note(
     if wait_entry is None or state_entry is None:
         return False
 
-    previous_blocker = dict(blocker)
-    previous_directive = snapshot_runtime_resume_directive(manager.task_state, task_id)
-    previous_states_count = len(task_info.task.task_state)
-    previous_history_count = len(task_info.task.execution_history)
-    previous_queue = deque(manager.task_state.task_queue)
-    previous_waiting = set(manager.task_state.waiting_top_level_task_ids)
-    previous_current = manager.task_state.current_in_progress_task_id
-    previous_final_review = set(manager.plan_state.final_review_pending_task_ids)
+    return _commit_wait_resume(
+        manager,
+        task_info,
+        task_id=task_id,
+        blocker=blocker,
+        directive=note,
+        resume_entry=wait_entry,
+        state_entry=state_entry,
+        timestamp=timestamp,
+        front=front,
+        kind=kind,
+        wait_id=wait_id,
+    )
 
-    def _rollback() -> None:
-        if manager.get_task_info(task_id) is not task_info:
-            return
-        manager.task_state.human_interaction_blockers[task_id] = previous_blocker
-        restore_runtime_resume_directive(manager.task_state, task_id, previous_directive)
-        task_info.state = previous_state
-        del task_info.task.task_state[previous_states_count:]
-        del task_info.task.execution_history[previous_history_count:]
-        manager.task_state.task_queue = previous_queue
-        manager.task_state.waiting_top_level_task_ids = previous_waiting
-        manager.task_state.current_in_progress_task_id = previous_current
-        manager.plan_state.final_review_pending_task_ids = previous_final_review
 
-    try:
-        manager.task_state.human_interaction_blockers.pop(task_id, None)
-        add_runtime_resume_directive(manager.task_state, task_id, note)
-        task_info.task.execution_history.append(wait_entry)
-        task_info.update_state(ProgressState.ACCEPTED, timestamp)
-        task_info.task.execution_history.append(state_entry)
-        apply_task_state_tracking(manager, task_info, ProgressState.ACCEPTED, timestamp)
-        if not is_ready(manager, task_id):
-            _rollback()
-            logger.warning(
-                "Could not queue task after wait ended because another hold blocks readiness; "
-                "rolled back resume. event=wait_resume_not_ready task_id=%s kind=%s wait_id=%s state=%s",
-                task_id,
-                kind,
-                wait_id,
-                previous_state.value,
-            )
-            return False
-        if task_id not in manager.task_state.task_queue:
-            if front:
-                manager.task_state.task_queue.appendleft(task_id)
-            else:
-                manager.task_state.task_queue.append(task_id)
-        manager._persist_runtime_state()
-    except Exception:
-        _rollback()
-        raise
-    if manager.get_task_info(task_id) is not task_info:
-        return False
-    try:
-        manager._sync_plan_from_task(task_id, create=False)
-    except Exception:
-        logger.warning(
-            "Task was resumed and queued, but plan sync failed. "
-            "event=wait_resume_plan_sync_failed task_id=%s kind=%s wait_id=%s",
-            task_id,
-            kind,
-            wait_id,
-            exc_info=True,
-        )
-    return True
+def resume_access_wait_from_directive(
+    manager: Any,
+    task_id: str,
+    *,
+    request_id: str,
+    directive: str | None,
+    history: str,
+    history_details: dict[str, Any],
+    timestamp: str,
+    front: bool = True,
+) -> str:
+    """Atomically clear an ``access_request`` blocker, save directive/history, move to ACCEPTED, and enqueue (C10).
+
+    Re-checks the blocker and task state inside the single blocking-IO write so
+    concurrent ``handle_access_decision`` and ``resume_decided_access_waits``
+    calls serialize cleanly, and rolls back every in-memory mutation if
+    ``_persist_runtime_state()`` raises so a crash or transient DB error never
+    strands a WAITING task without its blocker.
+    """
+
+    blocker = manager.task_state.human_interaction_blockers.get(task_id)
+    waited = blocker_request_ids(blocker) if isinstance(blocker, dict) else []
+    if not blocker or blocker.get("kind") != ACCESS_REQUEST_BLOCKER or request_id not in waited:
+        return "no_waiting_task"
+
+    task_info = manager.get_task_info(task_id)
+    if task_info is None or manager.is_terminal_state(task_info.state):
+        clear_human_interaction_blocker(manager, task_id)
+        return "task_terminal"
+
+    if not manager.can_transition_task_state(task_id, ProgressState.ACCEPTED):
+        return "no_waiting_task"
+
+    previous_state = task_info.state
+    resume_entry = build_task_history_entry(
+        manager,
+        task_id,
+        history,
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        timestamp=timestamp,
+        details=history_details,
+    )
+    state_entry = build_task_history_entry(
+        manager,
+        task_id,
+        f"State changed from {previous_state.value} to {ProgressState.ACCEPTED.value}.",
+        entry_type=TaskHistoryType.STATE_CHANGE,
+        importance=TaskHistoryImportance.NORMAL,
+        timestamp=timestamp,
+        details={"from_state": previous_state.value, "to_state": ProgressState.ACCEPTED.value},
+    )
+    if resume_entry is None or state_entry is None:
+        return "no_waiting_task"
+
+    resumed = _commit_wait_resume(
+        manager,
+        task_info,
+        task_id=task_id,
+        blocker=blocker,
+        directive=directive,
+        resume_entry=resume_entry,
+        state_entry=state_entry,
+        timestamp=timestamp,
+        front=front,
+        kind=ACCESS_REQUEST_BLOCKER,
+        wait_id=request_id,
+    )
+    return "resumed_from_directive" if resumed else "no_waiting_task"
 
 
 def clear_answered_blocker_with_resume_note(
@@ -401,5 +507,6 @@ __all__ = [
     "build_task_history_entry",
     "clear_answered_blocker_with_resume_note",
     "record_blocker_with_history",
+    "resume_access_wait_from_directive",
     "resume_wait_from_note",
 ]

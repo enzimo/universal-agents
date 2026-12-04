@@ -2630,6 +2630,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     try:
         work_bridge = getattr(agent, "_protocol1_work_bridge", None)
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
+            from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
             from custom_agents.contract_drain_state import is_contract_draining
             from custom_agents.delegated_work_runtime import register_expired_delegation_hook
             from custom_agents.control_runtime import register_protocol1_stop_executor_hook
@@ -2651,6 +2652,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 register_confirmation_timeout_handback_hook,
             )
 
+            register_protocol1_access_decision_hook()
             register_protocol1_stop_executor_hook()
             register_protocol1_steering_hooks()
             register_protocol1_recovery_hooks()

@@ -107,13 +107,12 @@ async def test_can_publish_and_consume_direct_task_message() -> None:
         assert delivered.msg_header.to_routing_path == route
 
 
-async def test_access_decision_wakes_the_requester_durably() -> None:
-    """The gateway's "request decided" message reaches the waiting agent's route."""
+async def test_legacy_access_request_resolved_is_refused_on_legacy_nats() -> None:
+    """Step 9 moves access resolution notices to protocol 1; legacy NATS refuses AccessRequestResolvedV1."""
 
     team_id = new_id("nats_awake")
     requester = new_id("agent")
     async with LiveNatsClient(team_id) as client:
-        queue = await client.subscribe_route(requester)
         resolved = AccessRequestResolvedV1(
             message_id=new_id("access_resolved"),
             team_id=team_id,
@@ -135,12 +134,8 @@ async def test_access_decision_wakes_the_requester_durably() -> None:
             ),
         )
 
-        await client.publish(requester, envelope, durable=True)
-        delivered = await queue.get(timeout=5)
-
-        assert isinstance(delivered.msg_content, AccessRequestResolvedV1)
-        assert delivered.msg_content.request_id == resolved.request_id
-        assert delivered.msg_header.to_routing_path == requester
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await client.publish(requester, envelope, durable=True)
 
 
 async def test_operational_subject_and_flag_are_removed() -> None:
