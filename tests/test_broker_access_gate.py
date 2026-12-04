@@ -32,6 +32,7 @@ from access_control.entities import PersonPrincipal
 from access_control.identity import ISSUER_GATEWAY, ContextSigner, ContextVerifier, generate_signing_key
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
+    GrantLifetime,
     GrantV1,
     SubjectKind,
     SubjectRefV1,
@@ -215,6 +216,33 @@ def test_enabled_gate_needs_a_grant_for_the_agent_and_the_person(enabled_gate) -
     assert vault_search(owner_context).allowed
     member = vault_search(member_context)
     assert not member.allowed and "agents never exceed their person" in member.message
+
+
+@needs_cedar
+def test_enabled_gate_consumes_person_side_one_time_grant_once(enabled_gate) -> None:
+    """F14 at BrokerAccessGate.check: a person's one-time grant allows one brokered call and refuses the second."""
+
+    gate, service = enabled_gate
+    member_context = agent_context(MEMBER_ID, roles=("member",))
+    work_id = member_context["task_context"]["context"]["context_id"]
+    member_subject = SubjectRefV1(kind=SubjectKind.USER, id=MEMBER_ID)
+
+    # Agent holds a lasting team-wide grant; the member holds only a one-time grant bound to this request.
+    service.grant_by_person(OWNER, grant(AGENT_TYPE, "cli:bitwarden", AccessLevel.READ))
+    person_grant = service.grant_by_person(
+        OWNER,
+        grant(member_subject, "cli:bitwarden", AccessLevel.READ).model_copy(
+            update={"lifetime": GrantLifetime.ONE_TIME, "task_id": work_id, "uses_remaining": 1}
+        ),
+    )
+
+    first = gate.check_broker_action(MANAGER, "bitwarden", "credential.search", {"query": "x"}, member_context)
+    assert first.allowed
+    assert service.store.get(person_grant.grant_id).uses_remaining == 0
+
+    second = gate.check_broker_action(MANAGER, "bitwarden", "credential.search", {"query": "x"}, member_context)
+    assert not second.allowed and second.reason_code == REASON_ACCESS_DENIED
+    assert "agents never exceed their person" in second.message
 
 
 # -- the real broker app -----------------------------------------------------------

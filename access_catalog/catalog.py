@@ -645,6 +645,20 @@ class ToolCatalog:
 
     # Resolution --------------------------------------------------------------
 
+    def resolve_change(self, kind: str) -> OperationResolutionV1 | None:
+        """The catalog operation a staged change kind needs (``changes:``), or None if unknown."""
+
+        entry = self.changes.get(kind)
+        if entry is None:
+            return None
+        tool_id, level = entry
+        return OperationResolutionV1(
+            tool_id=tool_id,
+            operation=change_operation(kind),
+            level=level,
+            source=ClassificationSource.TRUSTED,
+        )
+
     def resolve_function(self, function: str, arguments: Mapping[str, Any] | None = None) -> OperationResolutionV1:
         """The operation a function call needs. Dispatchers are resolved by the tool they reach."""
 

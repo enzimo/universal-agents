@@ -326,3 +326,248 @@ def test_the_team_lead_keeps_what_it_asked_for_in_a_scheduled_run_for_itself(req
     assert grant.subject == SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
     assert uses(requests, replace(lead_in_digest, schedule_id="triage"), OWNER, "cli:x#auth.status", task_id="run-2")
     assert not uses(requests, replace(WORKER, schedule_id="digest"), OWNER, "cli:x#auth.status", task_id="run-3")
+
+
+def test_one_time_approval_when_person_lacks_access_is_spent_once_even_with_lasting_agent_grant(requests) -> None:
+    """F14 / A2: approving a one-time request for a member who lacked access consumes the person's grant once."""
+
+    # Team-wide lasting grant for the worker, so the agent side always passes on lasting access.
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=WORKER.type_subject(),
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    # Member still lacks access to cli:x, so the request opens an admin review with person_lacks_access.
+    outcome = ask(requests, target=X_POSTS, level=AccessLevel.READ, person=MEMBER, lifetime=GrantLifetime.ONE_TIME)
+    assert outcome.waiting and outcome.request is not None and outcome.request.person_lacks_access
+
+    decided = requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert decided.status is AccessRequestStatus.GRANTED
+    person_grants = [
+        grant
+        for grant_id in decided.grant_ids
+        if (grant := requests.service.store.get(grant_id)) is not None and grant.subject.kind is SubjectKind.USER
+    ]
+    assert len(person_grants) == 1
+    assert person_grants[0].lifetime is GrantLifetime.ONE_TIME and person_grants[0].uses_remaining == 1
+
+    # First call uses the person's one-time grant; second call in the same request is refused
+    # even though the worker holds a lasting team-wide grant.
+    assert uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert requests.service.store.get(person_grants[0].grant_id).uses_remaining == 0
+    assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+
+@pytest.mark.parametrize("lead_tries_first", [True, False])
+def test_person_one_time_grant_cannot_be_spent_by_another_agent_in_both_orders(
+    requests, lead_tries_first: bool
+) -> None:
+    """F1: a person_lacks_access one-time grant is bound to the requesting agent type; another agent cannot spend it."""
+
+    lead_principal = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
+    lead_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
+    # TeamLead holds lasting team-wide read on cli:x; MEMBER lacks it.
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=lead_subject,
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    assert not uses(requests, lead_principal, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+    # Worker requests one-time access for MEMBER's work; OWNER approves (person_lacks_access).
+    outcome = ask(requests, target=X_POSTS, level=AccessLevel.READ, person=MEMBER, lifetime=GrantLifetime.ONE_TIME)
+    assert outcome.waiting and outcome.request is not None and outcome.request.person_lacks_access
+    decided = requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert decided.status is AccessRequestStatus.GRANTED
+
+    stored = [requests.service.store.get(gid) for gid in decided.grant_ids]
+    person_grant = next(g for g in stored if g is not None and g.subject.kind is SubjectKind.USER)
+    worker_grant = next(g for g in stored if g is not None and g.subject.kind is SubjectKind.AGENT_TYPE)
+    assert person_grant.for_agent_type == WORKER.agent_type
+
+    if lead_tries_first:
+        # Order 1: TeamLead tries first -> refused; both grants remain untouched for the worker.
+        assert not uses(requests, lead_principal, MEMBER, "cli:x#auth.status", task_id="task-1")
+        assert requests.service.store.get(person_grant.grant_id).uses_remaining == 1
+        assert requests.service.store.get(worker_grant.grant_id).uses_remaining == 1
+        # Worker's approved call succeeds and spends both grants together.
+        assert uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+        assert requests.service.store.get(person_grant.grant_id).uses_remaining == 0
+        assert requests.service.store.get(worker_grant.grant_id).uses_remaining == 0
+        # Worker's second call is refused.
+        assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+    else:
+        # Order 2: Worker calls first -> succeeds and spends both grants together.
+        assert uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+        assert requests.service.store.get(person_grant.grant_id).uses_remaining == 0
+        assert requests.service.store.get(worker_grant.grant_id).uses_remaining == 0
+        # TeamLead is refused and worker's second call is refused.
+        assert not uses(requests, lead_principal, MEMBER, "cli:x#auth.status", task_id="task-1")
+        assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+
+def test_two_workers_get_independent_person_one_time_grants_and_direct_person_cannot_spend(requests) -> None:
+    """F1: two workers' person_lacks_access one-time approvals coexist; direct person calls cannot spend them."""
+
+    worker_a = AgentPrincipal("agent-a", "WebResearchAgent", "worker", TEAM, work_id="task-multi")
+    worker_b = AgentPrincipal("agent-b", "CodeAnalysisAgent", "worker", TEAM, work_id="task-multi")
+    req_a = requests.submit(
+        requester=worker_a,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Worker A needs X once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-multi",
+    ).request
+    req_b = requests.submit(
+        requester=worker_b,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Worker B needs X once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-multi",
+    ).request
+    assert req_a is not None and req_b is not None
+    assert req_a.person_lacks_access and req_b.person_lacks_access
+
+    dec_a = requests.decide(req_a.request_id, OWNER, AccessReviewChoice.APPROVE)
+    dec_b = requests.decide(req_b.request_id, OWNER, AccessReviewChoice.APPROVE)
+    p_a = next(
+        g for gid in dec_a.grant_ids if (g := requests.service.store.get(gid)) and g.subject.kind is SubjectKind.USER
+    )
+    p_b = next(
+        g for gid in dec_b.grant_ids if (g := requests.service.store.get(gid)) and g.subject.kind is SubjectKind.USER
+    )
+    assert p_a.grant_id != p_b.grant_id
+    assert p_a.for_agent_type == worker_a.agent_type
+    assert p_b.for_agent_type == worker_b.agent_type
+
+    # Direct person call (agent=None) cannot spend either agent-bound one-time grant.
+    res = OperationResolutionV1(tool_id="cli:x", operation="auth.status", level=AccessLevel.READ, source="trusted")
+    direct = requests.service.decide(agent=None, person=MEMBER, resolution=res, task_id="task-multi")
+    assert not direct.allowed
+    assert requests.service.store.get(p_a.grant_id).uses_remaining == 1
+    assert requests.service.store.get(p_b.grant_id).uses_remaining == 1
+
+    # Worker A spends only p_a; Worker B's p_b stays intact and serves Worker B once.
+    assert uses(requests, worker_a, MEMBER, "cli:x#auth.status", task_id="task-multi")
+    assert requests.service.store.get(p_a.grant_id).uses_remaining == 0
+    assert requests.service.store.get(p_b.grant_id).uses_remaining == 1
+    assert uses(requests, worker_b, MEMBER, "cli:x#auth.status", task_id="task-multi")
+    assert requests.service.store.get(p_b.grant_id).uses_remaining == 0
+
+    # GrantV1 rejects invalid for_agent_type combinations.
+    now = requests.service.clock()
+    with pytest.raises(ValueError, match="one-time access grant"):
+        GrantV1(
+            grant_id="bad-1",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-multi",
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=now,
+            for_agent_type="WebResearchAgent",
+        )
+    with pytest.raises(ValueError, match="one-time access grant"):
+        GrantV1(
+            grant_id="bad-2",
+            team_id=TEAM,
+            subject=worker_a.type_subject(),
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-multi",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=now,
+            for_agent_type="WebResearchAgent",
+        )
+    with pytest.raises(ValueError, match="blank"):
+        GrantV1(
+            grant_id="bad-3",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-multi",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=now,
+            for_agent_type="   ",
+        )
+
+
+def test_person_one_time_folder_grant_cannot_be_spent_by_another_agent(requests) -> None:
+    """F1: folder one-time person grant from person_lacks_access is bound to the requesting agent type."""
+
+    lead_principal = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-folder")
+    lead_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
+    folder_target = TargetRefV1(kind=TargetKind.FOLDER, id="data/reports")
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=lead_subject,
+            target=folder_target,
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    outcome = requests.submit(
+        requester=replace(WORKER, work_id="task-folder"),
+        person=MEMBER,
+        target=folder_target,
+        level=AccessLevel.READ,
+        reason="Read report once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-folder",
+    )
+    assert outcome.waiting and outcome.request is not None and outcome.request.person_lacks_access
+    decided = requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    person_grant = next(
+        g for gid in decided.grant_ids if (g := requests.service.store.get(gid)) and g.subject.kind is SubjectKind.USER
+    )
+    assert person_grant.for_agent_type == WORKER.agent_type
+
+    # TeamLead cannot use or spend the worker's folder approval.
+    lead_decision = requests.service.decide_folder(
+        agent=lead_principal, person=MEMBER, target_id="data/reports/q1.txt", is_file=True,
+        level=AccessLevel.READ, task_id="task-folder",
+    )
+    assert not lead_decision.allowed
+    assert requests.service.store.get(person_grant.grant_id).uses_remaining == 1
+
+    # Worker uses it once and spends it; next call is refused.
+    worker_decision = requests.service.decide_folder(
+        agent=replace(WORKER, work_id="task-folder"), person=MEMBER, target_id="data/reports/q1.txt",
+        is_file=True, level=AccessLevel.READ, task_id="task-folder",
+    )
+    assert worker_decision.allowed
+    assert requests.service.store.get(person_grant.grant_id).uses_remaining == 0
+    second = requests.service.decide_folder(
+        agent=replace(WORKER, work_id="task-folder"), person=MEMBER, target_id="data/reports/q1.txt",
+        is_file=True, level=AccessLevel.READ, task_id="task-folder",
+    )
+    assert not second.allowed

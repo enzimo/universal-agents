@@ -245,6 +245,10 @@ class AccessStoreConflict(RuntimeError):
     """A guarded update lost (for example a one-time grant already used)."""
 
 
+class ChangeClaimConflict(AccessStoreConflict):
+    """An approved change could not be claimed (not approved or already applied)."""
+
+
 class DecisionInProgress(AccessStoreConflict):
     """Another decision holds the waiting request's claim (``claim_decision``)."""
 
@@ -1330,31 +1334,60 @@ class AccessRepository:
         kind = "grant_approved" if status is GrantStatus.ACTIVE else "grant_denied"
         self._event(conn, self._new_event(grant, kind, actor, at))
 
-    def consume(self, grant_id: str, *, at: datetime) -> None:
-        """Atomically consume one remaining use of an active grant, or raise if none is left.
+    def _validate_grants_in(self, conn: Any, grant_ids: tuple[str, ...]) -> list[GrantV1]:
+        """Read and verify every grant inside the write lock before any UPDATE runs.
 
-        The guarded ``UPDATE ... WHERE status = 'active' AND uses_remaining > 0``
-        runs inside a write transaction, so sibling calls, concurrent calls, or
-        repeated calls after restarts can never share a single one-time use.
+        Checking every grant up front ensures all-or-nothing even when this call
+        joins an outer write transaction (``_JoinedWrite``) whose owner catches
+        ``AccessStoreConflict`` and commits.
         """
 
-        grant = self.get(grant_id)
-        if grant is None:
-            raise KeyError(grant_id)
         p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
+        grants: list[GrantV1] = []
+        for grant_id in grant_ids:
+            row = conn.execute(f"SELECT * FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
+            if row is None:
+                raise AccessStoreConflict(f"Grant {grant_id} no longer exists.")
+            grant = self._grant_from_row(row)
+            if grant.status is not GrantStatus.ACTIVE or grant.uses_remaining is None or grant.uses_remaining <= 0:
+                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.")
+            grants.append(grant)
+        return grants
+
+    def _apply_consume_in(self, conn: Any, grants: list[GrantV1], *, at: datetime) -> None:
+        """Apply guarded decrements, audit events, and version bumps inside an open write transaction."""
+
+        p = self.dialect.bind
+        for grant in grants:
             updated = conn.execute(
                 f"UPDATE access_grants SET uses_remaining = uses_remaining - 1 "
                 f"WHERE grant_id={p} AND status={p} AND uses_remaining > 0",
-                (grant_id, GrantStatus.ACTIVE.value),
+                (grant.grant_id, GrantStatus.ACTIVE.value),
             )
             if getattr(updated, "rowcount", 1) != 1:
-                conn.commit()
-                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.")
+                raise AccessStoreConflict(f"Grant {grant.grant_id} has no uses left.")
             self._event(conn, self._new_event(grant, "grant_consumed", None, at))
-            self._bump(conn, grant.team_id)
+        for team_id in dict.fromkeys(grant.team_id for grant in grants):
+            self._bump(conn, team_id)
+
+    def consume_all(self, grant_ids: Iterable[str], *, at: datetime) -> tuple[str, ...]:
+        """Atomically consume one remaining use from every named active grant, or consume nothing.
+
+        All grant rows are verified under the write lock before any UPDATE runs,
+        and every UPDATE is guarded by ``status = 'active' AND uses_remaining > 0``
+        in one write transaction. If any grant is missing, inactive, or out of
+        uses, nothing is changed and ``AccessStoreConflict`` is raised.
+        """
+
+        targets = tuple(dict.fromkeys(grant_ids))
+        if not targets:
+            return ()
+        with self._connect() as conn:
+            conn.begin_write()
+            grants = self._validate_grants_in(conn, targets)
+            self._apply_consume_in(conn, grants, at=at)
             conn.commit()
+        return targets
 
     def revoke_all(self, team_id: str, grant_ids: Iterable[str], *, actor: SubjectRefV1, at: datetime) -> list[str]:
         """Revoke several grants (one entry) and what was handed down from them, in one transaction."""
@@ -1731,30 +1764,63 @@ class AccessRepository:
             conn.commit()
         return request
 
+    def _validate_claim_in(self, conn: Any, request_id: str, *, at: datetime) -> AccessRequestV1:
+        """Read and verify an approved, unclaimed change inside the write lock before any UPDATE runs."""
+
+        p = self.dialect.bind
+        row = conn.execute(
+            f"SELECT payload_json FROM access_requests WHERE request_id={p} AND status={p} AND applied=0",
+            (request_id, AccessRequestStatus.GRANTED.value),
+        ).fetchone()
+        if row is None:
+            raise ChangeClaimConflict(f"Change {request_id} is not approved or was already applied.")
+        return AccessRequestV1.model_validate_json(row[0]).model_copy(update={"applied_at_utc": at})
+
+    def _apply_claim_in(self, conn: Any, claimed: AccessRequestV1) -> None:
+        """Mark the approved change applied with a guarded UPDATE inside an open write transaction."""
+
+        p = self.dialect.bind
+        updated = conn.execute(
+            f"UPDATE access_requests SET applied=1, payload_json={p} WHERE request_id={p} AND applied=0",
+            (claimed.model_dump_json(), claimed.request_id),
+        )
+        if getattr(updated, "rowcount", 1) != 1:
+            raise ChangeClaimConflict(f"Change {claimed.request_id} is not approved or was already applied.")
+
     def claim_change(self, request_id: str, *, at: datetime) -> AccessRequestV1:
         """Mark an approved change as being applied; each approval applies once.
 
         Claimed immediately before trusted code applies the change, like a
-        one-time grant consumed before its effect; raises if already claimed.
+        one-time grant consumed before its effect; raises ``ChangeClaimConflict``
+        if not approved or already claimed.
         """
 
-        p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            row = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE request_id={p} AND status={p} AND applied=0",
-                (request_id, AccessRequestStatus.GRANTED.value),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                raise AccessStoreConflict(f"Change {request_id} is not approved or was already applied.")
-            claimed = AccessRequestV1.model_validate_json(row[0]).model_copy(update={"applied_at_utc": at})
-            updated = conn.execute(
-                f"UPDATE access_requests SET applied=1, payload_json={p} WHERE request_id={p} AND applied=0",
-                (claimed.model_dump_json(), request_id),
-            )
-            if getattr(updated, "rowcount", 1) != 1:
-                raise AccessStoreConflict(f"Change {request_id} is not approved or was already applied.")
+            claimed = self._validate_claim_in(conn, request_id, at=at)
+            self._apply_claim_in(conn, claimed)
+            conn.commit()
+        return claimed
+
+    def consume_and_claim_change(
+        self, grant_ids: Iterable[str], request_id: str, *, at: datetime
+    ) -> AccessRequestV1:
+        """Atomically consume every named one-time grant and claim an approved change.
+
+        Both the approved change and every grant are verified under the write lock
+        before any UPDATE runs, and both updates commit in one transaction. A
+        conflict or failure between them rolls back both tables so neither a grant
+        use nor the approval claim is lost.
+        """
+
+        targets = tuple(dict.fromkeys(grant_ids))
+        with self._connect() as conn:
+            conn.begin_write()
+            claimed = self._validate_claim_in(conn, request_id, at=at)
+            grants = self._validate_grants_in(conn, targets) if targets else []
+            if grants:
+                self._apply_consume_in(conn, grants, at=at)
+            self._apply_claim_in(conn, claimed)
             conn.commit()
         return claimed
 
@@ -2717,4 +2783,5 @@ __all__ = [
     "AccessNoticePage",
     "AccessRepository",
     "AccessStoreConflict",
+    "ChangeClaimConflict",
 ]

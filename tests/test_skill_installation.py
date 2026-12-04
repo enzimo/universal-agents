@@ -37,7 +37,9 @@ from custom_agents.team_config_helpers import filter_agent_tools
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
+    AccessReviewChoice,
     ChangeApprovalMode,
+    GrantLifetime,
     GrantV1,
     SubjectKind,
     SubjectRefV1,
@@ -50,6 +52,7 @@ from custom_tools.providers.capabilities import (
     plan_team_skill_change,
 )
 from tests.change_approval_support import (
+    SignedTaskManager,
     TASK_ID,
     ToolCall,
     agreement,
@@ -527,3 +530,144 @@ def test_disabled_skill_installation_hides_its_tools_and_refuses_plans(
         SkillInstallationService(agent).stage(repository_url=REPOSITORY_URL)
     with pytest.raises(PermissionError, match="disabled by operator configuration"):
         SkillUninstallationService(agent).stage(skill_name="reviewed-skill")
+
+
+@needs_cedar
+def test_one_time_team_skills_grant_applies_once_on_both_sides_then_opens_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill_refresh: dict
+) -> None:
+    """F13 / A1 / C01: person-side and agent-side one-time fn:team_skills grants are consumed once on held_access,
+    never on Inbox wait or _apply_approved, and a second change in the same request opens an Inbox review."""
+
+    # Case 1: non-admin member with a person-side one-time grant (e.g. from person_lacks_access approval)
+    # and a lasting agent grant. First change applies once and consumes the member's grant; second waits in Inbox.
+    config1, config_path1 = _write_config(tmp_path / "case1")
+    agent1 = _agent(config1, config_path1, authorization_enabled=True)
+    admin1 = owner(agent1)
+    member_id = "member_team_skills_1"
+    agent1.task_manager = SignedTaskManager(
+        team_id=agent1.team_id,
+        person_id=member_id,
+        storage_settings=agent1.task_manager.storage_settings,
+        roles=("member",),
+    )
+    access_runtime._runtime_access.cache_clear()
+    _patch_acquisition(monkeypatch, _repository(tmp_path / "repo1"))
+
+    service1 = access_runtime.runtime_requests(agent1).service
+    work_id1 = agent1.task_manager.meta.gateway_context.task_context.context.context_id
+    service1.grant_by_person(
+        admin1,
+        GrantV1(
+            grant_id="new",
+            team_id=agent1.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{agent1.team_id}/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+            level=AccessLevel.FULL,
+            for_person_id=member_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin1.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+        ),
+    )
+    member_grant1 = service1.grant_by_person(
+        admin1,
+        GrantV1(
+            grant_id="new",
+            team_id=agent1.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member_id),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+            level=AccessLevel.FULL,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id1,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin1.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+        ),
+    )
+
+    install_plan1 = SkillInstallationService(agent1).stage(repository_url=REPOSITORY_URL, skill_name="reviewed-skill")
+    installed1 = run_apply_change(agent1, install_plan1["change_id"], _NoPause("tooluse_skill_1"))
+    assert installed1["status"] == "applied", installed1
+    assert installed1["approval"]["mode"] == "held_access"
+    assert service1.store.get(member_grant1.grant_id).uses_remaining == 0
+
+    removal_plan1 = SkillUninstallationService(agent1).stage(skill_name="reviewed-skill")
+    waiting_call1 = ToolCall("tooluse_skill_2")
+    waiting1 = run_apply_change(agent1, removal_plan1["change_id"], waiting_call1)
+    assert waiting1["status"] == "waiting", waiting1
+    assert stored_request(agent1, waiting_call1).change.kind == "team_skill_uninstall"
+
+    # Case 2: Inbox route + _apply_approved never consume target grants; once both sides hold one-time grants,
+    # held_access consumes both together in one write and the next change waits in the Inbox.
+    config2, config_path2 = _write_config(tmp_path / "case2")
+    agent2 = _agent(config2, config_path2, authorization_enabled=True)
+    admin2 = owner(agent2)
+    member2_id = "member_team_skills_2"
+    agent2.task_manager = SignedTaskManager(
+        team_id=agent2.team_id,
+        person_id=member2_id,
+        storage_settings=agent2.task_manager.storage_settings,
+        roles=("member",),
+    )
+    access_runtime._runtime_access.cache_clear()
+    _patch_acquisition(monkeypatch, _repository(tmp_path / "repo2"))
+
+    service2 = access_runtime.runtime_requests(agent2).service
+    work_id2 = agent2.task_manager.meta.gateway_context.task_context.context.context_id
+    agent_grant2 = service2.grant_by_person(
+        admin2,
+        GrantV1(
+            grant_id="new",
+            team_id=agent2.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{agent2.team_id}/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+            level=AccessLevel.FULL,
+            for_person_id=member2_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id2,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin2.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+        ),
+    )
+
+    # Member lacks fn:team_skills -> routes to Inbox; agent's one-time grant stays untouched through wait AND _apply_approved.
+    install_plan2 = SkillInstallationService(agent2).stage(repository_url=REPOSITORY_URL, skill_name="reviewed-skill")
+    inbox_call = ToolCall("tooluse_inbox_1")
+    waiting2 = run_apply_change(agent2, install_plan2["change_id"], inbox_call)
+    assert waiting2["status"] == "waiting", waiting2
+    assert service2.store.get(agent_grant2.grant_id).uses_remaining == 1
+
+    access_runtime.runtime_requests(agent2).decide(inbox_call.request_id, admin2, AccessReviewChoice.APPROVE)
+    approved_install = run_apply_change(agent2, install_plan2["change_id"], ToolCall("tooluse_inbox_1_resumed"))
+    assert approved_install["status"] == "applied", approved_install
+    assert approved_install["approval"]["mode"] == "person_approval"
+    assert service2.store.get(agent_grant2.grant_id).uses_remaining == 1
+
+    # Now give the member a one-time fn:team_skills grant too: held_access applies uninstall once and spends both.
+    member_grant2 = service2.grant_by_person(
+        admin2,
+        GrantV1(
+            grant_id="new",
+            team_id=agent2.team_id,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member2_id),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+            level=AccessLevel.FULL,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id2,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin2.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+        ),
+    )
+    removal_plan2 = SkillUninstallationService(agent2).stage(skill_name="reviewed-skill")
+    removed2 = run_apply_change(agent2, removal_plan2["change_id"], _NoPause("tooluse_held_both"))
+    assert removed2["status"] == "applied", removed2
+    assert removed2["approval"]["mode"] == "held_access"
+    assert service2.store.get(agent_grant2.grant_id).uses_remaining == 0
+    assert service2.store.get(member_grant2.grant_id).uses_remaining == 0
+
+    # A follow-up install in the same request now waits in the Inbox.
+    reinstall_plan2 = SkillInstallationService(agent2).stage(repository_url=REPOSITORY_URL, skill_name="reviewed-skill")
+    waiting_after = run_apply_change(agent2, reinstall_plan2["change_id"], ToolCall("tooluse_after_both"))
+    assert waiting_after["status"] == "waiting", waiting_after

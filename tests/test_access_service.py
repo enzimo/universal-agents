@@ -16,16 +16,28 @@ import pytest
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.changes import ChangeProposalV1
+from access_control.decisions import (
+    AccessService,
+    HandDownRefused,
+    MissingEvaluatedGrantsError,
+    OperationCheck,
+    _SideResult,
+    _select_side_grant,
+)
 from access_control.entities import AgentPrincipal, PersonPrincipal, schedule_subject
 from custom_messages.contracts.access_v2 import (
-    OperationResolutionV1,
     AccessLevel,
+    AccessRequestKind,
+    AccessRequestStatus,
+    AccessRequestV1,
+    ClassificationSource,
     DelegationMode,
     GrantKind,
     GrantLifetime,
     GrantStatus,
     GrantV1,
+    OperationResolutionV1,
     SubjectKind,
     SubjectRefV1,
     TargetKind,
@@ -559,3 +571,589 @@ def test_curation_standard_access_belongs_only_to_the_curator_and_people(world, 
         assert not allowed(service, other, None, operation)
     assert not allowed(service, LEAD, BOB, operation)
     assert not allowed(service, BOA, BOB, operation)
+
+
+def test_person_side_one_time_grant_is_consumed_once_including_agent_none(world):
+    """F14: person-side one-time grants are consumed on the first allowed call, with or without an agent."""
+
+    service, _clock = world
+    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    # Agent holds a lasting team-wide grant; Bob holds only a one-time grant for this task.
+    service.grant_by_person(ALICE, spec(BOA_TYPE, PORTAINER, WRITE))
+    person_grant = service.grant_by_person(
+        ALICE,
+        spec(bob_subject, PORTAINER, WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
+    )
+    restart = portainer(service, "POST", "/api/stacks/1/restart")
+
+    first = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-1")
+    assert first.allowed
+    assert first.consumed_grant_ids == (person_grant.grant_id,)
+    assert service.store.get(person_grant.grant_id).uses_remaining == 0
+
+    second = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-1")
+    assert not second.allowed
+
+    # Person-only decision (agent=None) also consumes a person-side one-time grant once.
+    solo_grant = service.grant_by_person(
+        ALICE,
+        spec(bob_subject, PORTAINER, WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-2", uses_remaining=1),
+    )
+    first_solo = service.decide(agent=None, person=BOB, resolution=restart, task_id="task-2")
+    assert first_solo.allowed
+    assert first_solo.consumed_grant_ids == (solo_grant.grant_id,)
+    assert service.store.get(solo_grant.grant_id).uses_remaining == 0
+    assert not service.decide(agent=None, person=BOB, resolution=restart, task_id="task-2").allowed
+
+
+def test_cross_side_one_time_consumption_is_all_or_nothing_on_race(world, monkeypatch):
+    """If the person-side one-time grant is spent in a race, the agent-side one-time grant keeps its use."""
+
+    service, _clock = world
+    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    agent_grant = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            PORTAINER,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-race",
+            uses_remaining=1,
+        ),
+    )
+    person_grant = service.grant_by_person(
+        ALICE,
+        spec(bob_subject, PORTAINER, WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-race", uses_remaining=1),
+    )
+    restart = portainer(service, "POST", "/api/stacks/1/restart")
+
+    real_consume_all = service.store.consume_all
+
+    def spend_person_before_consume(grant_ids, *, at):
+        ids = tuple(grant_ids)
+        assert set(ids) == {agent_grant.grant_id, person_grant.grant_id}
+        real_consume_all((person_grant.grant_id,), at=at)
+        return real_consume_all(ids, at=at)
+
+    monkeypatch.setattr(service.store, "consume_all", spend_person_before_consume)
+    denied = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-race")
+    assert not denied.allowed
+    assert denied.consumed_grant_ids == ()
+    assert service.store.get(agent_grant.grant_id).uses_remaining == 1
+
+
+def test_unlimited_and_builtin_permits_preserve_one_time_grants_on_both_sides(world):
+    """A side with an unlimited or built-in permit consumes nothing, keeping its one-time grant intact."""
+
+    service, _clock = world
+    worker_role = SubjectRefV1(kind=SubjectKind.ROLE, id=f"{TEAM}/worker")
+    alice_subject = SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id)
+
+    # Agent holds a lasting READ grant (via role) plus a one-time WRITE step-up grant (via agent type).
+    service.grant_by_person(ALICE, spec(worker_role, GOOGLE, READ))
+    step_up = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            GOOGLE,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-step",
+            uses_remaining=1,
+        ),
+    )
+    # Admin (ALICE) also holds a one-time person grant; std:admin already permits her side.
+    admin_one_time = service.store.create(
+        spec(
+            alice_subject,
+            PORTAINER,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-step",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_admin_once"})
+    )
+    service.grant_by_person(ALICE, spec(BOA_TYPE, PORTAINER, WRITE))
+
+    read_decision = service.decide(agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "search", "x"]), task_id="task-step")
+    assert read_decision.allowed
+    assert read_decision.consumed_grant_ids == ()
+    assert service.store.get(step_up.grant_id).uses_remaining == 1
+
+    write_decision = service.decide(
+        agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "send", "--to", "a@b.c"]), task_id="task-step"
+    )
+    assert write_decision.allowed
+    assert write_decision.consumed_grant_ids == (step_up.grant_id,)
+    assert service.store.get(step_up.grant_id).uses_remaining == 0
+
+    admin_decision = service.decide(
+        agent=BOA, person=ALICE, resolution=portainer(service, "POST", "/api/stacks/1/restart"), task_id="task-step"
+    )
+    assert admin_decision.allowed
+    assert admin_decision.consumed_grant_ids == ()
+    assert service.store.get(admin_one_time.grant_id).uses_remaining == 1
+
+
+def test_multiple_one_time_grants_on_one_side_consume_only_one_deterministically(world):
+    """When two one-time grants both allow a side, only the lower-level/narrower/older one is spent."""
+
+    service, clock = world
+    worker_role = SubjectRefV1(kind=SubjectKind.ROLE, id=f"{TEAM}/worker")
+    # 1. Level preference: READ is consumed before WRITE on a READ call.
+    g_write = service.store.create(
+        spec(
+            worker_role,
+            GOOGLE,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-multi",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_a_write", "created_at_utc": clock.now - timedelta(minutes=5)})
+    )
+    g_read = service.store.create(
+        spec(
+            BOA_TYPE,
+            GOOGLE,
+            READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-multi",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_z_read", "created_at_utc": clock.now})
+    )
+    first = service.decide(agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "search", "x"]), task_id="task-multi")
+    assert first.allowed
+    assert first.consumed_grant_ids == (g_read.grant_id,)
+    assert service.store.get(g_read.grant_id).uses_remaining == 0
+    assert service.store.get(g_write.grant_id).uses_remaining == 1
+
+    # Second call (WRITE) now uses the preserved WRITE one-time grant.
+    second = service.decide(
+        agent=BOA, person=ALICE, resolution=gog(service, ["gmail", "send", "--to", "a@b.c"]), task_id="task-multi"
+    )
+    assert second.allowed
+    assert second.consumed_grant_ids == (g_write.grant_id,)
+    assert service.store.get(g_write.grant_id).uses_remaining == 0
+
+    # 2. Narrowness preference: TOOL is consumed before TOOL_SET at the same level.
+    g_set = service.store.create(
+        spec(
+            worker_role,
+            TargetRefV1(kind=TargetKind.TOOL_SET, id="standard"),
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-narrow",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_set_write", "created_at_utc": clock.now - timedelta(minutes=5)})
+    )
+    g_tool = service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-narrow",
+            uses_remaining=1,
+        ).model_copy(update={"grant_id": "grant_tool_write", "created_at_utc": clock.now})
+    )
+    publish = service.catalog.resolve_function("publish_single_page_site")
+    d_narrow = service.decide(agent=BOA, person=ALICE, resolution=publish, task_id="task-narrow")
+    assert d_narrow.allowed
+    assert d_narrow.consumed_grant_ids == (g_tool.grant_id,)
+    assert service.store.get(g_tool.grant_id).uses_remaining == 0
+    assert service.store.get(g_set.grant_id).uses_remaining == 1
+
+
+def test_select_side_grant_fails_closed_when_grant_id_is_missing(world, caplog, monkeypatch):
+    """C10: a matched grant id absent from the grant list logs an error and denies fail-closed."""
+
+    service, _clock = world
+    # 1. Direct unit test: missing grant id raises MissingEvaluatedGrantsError and logs the id.
+    missing_result = _SideResult(
+        allowed=True,
+        grant_ids=("grant_ghost_1",),
+        blocking=(),
+        policy_ids=("grant:grant_ghost_1",),
+    )
+    with caplog.at_level("ERROR", logger="access_control.decisions"):
+        with pytest.raises(MissingEvaluatedGrantsError) as exc_info:
+            _select_side_grant(missing_result, [])
+    assert exc_info.value.missing_ids == ("grant_ghost_1",)
+    assert any("missing_evaluated_grants" in rec.message and "grant_ghost_1" in rec.message for rec in caplog.records)
+
+    # Also fails closed when a built-in policy is present alongside an unknown grant id,
+    # and when an allow has neither a built-in policy nor any grant id.
+    mixed_missing = _SideResult(
+        allowed=True,
+        grant_ids=("grant_ghost_2",),
+        blocking=(),
+        policy_ids=("std:admin", "grant:grant_ghost_2"),
+    )
+    with pytest.raises(MissingEvaluatedGrantsError):
+        _select_side_grant(mixed_missing, [])
+    with pytest.raises(MissingEvaluatedGrantsError):
+        _select_side_grant(_SideResult(allowed=True, grant_ids=(), blocking=(), policy_ids=()), [])
+
+    # 2. Service-level fail-closed test: decide() turns MissingEvaluatedGrantsError into allowed=False.
+    real_grant = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            PORTAINER,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-missing",
+            uses_remaining=1,
+        ),
+    )
+    restart = portainer(service, "POST", "/api/stacks/1/restart")
+    monkeypatch.setattr(service, "_agent_side", lambda *_args, **_kwargs: (missing_result, []))
+    denied = service.decide(agent=BOA, person=ALICE, resolution=restart, task_id="task-missing")
+    assert not denied.allowed
+    assert denied.consumed_grant_ids == ()
+    assert service.store.get(real_grant.grant_id).uses_remaining == 1
+
+
+def test_team_wide_one_time_grant_used_by_both_sides_is_consumed_once(world):
+    """C11: one team-wide one-time grant matched on both sides (without shared- prefix) is spent once."""
+
+    service, _clock = world
+    team_subject = SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM)
+    team_grant = service.grant_by_person(
+        ALICE,
+        spec(
+            team_subject,
+            PORTAINER,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-team-once",
+            uses_remaining=1,
+        ),
+    )
+    restart = portainer(service, "POST", "/api/stacks/1/restart")
+
+    first = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-team-once")
+    assert first.allowed
+    assert first.agent_grant_ids == (team_grant.grant_id,)
+    assert first.person_grant_ids == (team_grant.grant_id,)
+    assert first.consumed_grant_ids == (team_grant.grant_id,)
+    assert service.store.get(team_grant.grant_id).uses_remaining == 0
+
+    second = service.decide(agent=BOA, person=BOB, resolution=restart, task_id="task-team-once")
+    assert not second.allowed
+
+
+def test_decide_all_is_atomic_across_multiple_operations_and_sides(world, monkeypatch):
+    """Checkpoint 2b: decide_all evaluates every check before consuming, deduplicates shared grants,
+    consumes nothing when any check is denied, and rolls back every grant on a lost race."""
+
+    service, _clock = world
+    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    changes_target = TargetRefV1(kind=TargetKind.TOOL, id="fn:changes")
+    skills_target = TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills")
+    apply_res = service.catalog.resolve_function("apply_change")
+    skill_res = OperationResolutionV1(
+        tool_id="fn:team_skills",
+        operation="change.team_skill_install",
+        level=WRITE,
+        source=ClassificationSource.TRUSTED,
+    )
+
+    # 1. Second check denied -> first check's one-time grant stays untouched.
+    g_changes = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-1",
+            uses_remaining=1,
+        ),
+    )
+    service.grant_by_person(ALICE, spec(bob_subject, changes_target, WRITE))
+    denied_pair = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(apply_res), OperationCheck(skill_res)),
+        task_id="task-all-1",
+    )
+    assert len(denied_pair) == 1 and not denied_pair[0].allowed
+    assert denied_pair[0].tool_id == "fn:team_skills"
+    assert service.store.get(g_changes.grant_id).uses_remaining == 1
+
+    # 2. Grant one-time fn:team_skills on both sides, then simulate a race spending the person's grant
+    #    before consume_all: every other grant keeps its use and the call is refused.
+    g_skill_agent = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            skills_target,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-1",
+            uses_remaining=1,
+        ),
+    )
+    g_skill_person = service.grant_by_person(
+        ALICE,
+        spec(
+            bob_subject,
+            skills_target,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-1",
+            uses_remaining=1,
+        ),
+    )
+    real_consume_all = service.store.consume_all
+
+    def spend_person_skill_first(grant_ids, *, at):
+        ids = tuple(grant_ids)
+        assert set(ids) == {g_changes.grant_id, g_skill_agent.grant_id, g_skill_person.grant_id}
+        real_consume_all((g_skill_person.grant_id,), at=at)
+        return real_consume_all(ids, at=at)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.store, "consume_all", spend_person_skill_first)
+        raced = service.decide_all(
+            agent=BOA,
+            person=BOB,
+            checks=(OperationCheck(apply_res), OperationCheck(skill_res)),
+            task_id="task-all-1",
+        )
+    assert len(raced) == 1 and not raced[0].allowed
+    assert service.store.get(g_changes.grant_id).uses_remaining == 1
+    assert service.store.get(g_skill_agent.grant_id).uses_remaining == 1
+    assert service.store.get(g_skill_person.grant_id).uses_remaining == 0
+
+    # 3. Give the person a fresh one-time grant; decide_all now allows both checks and spends all three together.
+    g_skill_person_2 = service.grant_by_person(
+        ALICE,
+        spec(
+            bob_subject,
+            skills_target,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-1",
+            uses_remaining=1,
+        ),
+    )
+    allowed = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(apply_res), OperationCheck(skill_res)),
+        task_id="task-all-1",
+    )
+    assert len(allowed) == 2 and all(d.allowed for d in allowed)
+    assert allowed[0].consumed_grant_ids == (g_changes.grant_id,)
+    assert set(allowed[1].consumed_grant_ids) == {g_skill_agent.grant_id, g_skill_person_2.grant_id}
+    for grant in (g_changes, g_skill_agent, g_skill_person_2):
+        assert service.store.get(grant.grant_id).uses_remaining == 0
+
+    # C14(2): decide_all with consume=False checks every operation and consumes nothing.
+    g_dry_changes = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-dry",
+            uses_remaining=1,
+        ),
+    )
+    g_dry_skill_agent = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            skills_target,
+            WRITE,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-dry",
+            uses_remaining=1,
+        ),
+    )
+    g_dry_skill_person = service.grant_by_person(
+        ALICE,
+        spec(
+            bob_subject,
+            skills_target,
+            WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-all-dry",
+            uses_remaining=1,
+        ),
+    )
+    dry = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(apply_res), OperationCheck(skill_res)),
+        task_id="task-all-dry",
+        consume=False,
+    )
+    assert len(dry) == 2 and all(d.allowed and d.consumed_grant_ids == () for d in dry)
+    for grant in (g_dry_changes, g_dry_skill_agent, g_dry_skill_person):
+        assert service.store.get(grant.grant_id).uses_remaining == 1
+
+    # C14(3): two checks relying on the same one-time grant both succeed and consume it once.
+    shared_pair = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(skill_res), OperationCheck(skill_res)),
+        task_id="task-all-dry",
+    )
+    assert len(shared_pair) == 2 and all(d.allowed for d in shared_pair)
+    assert service.store.get(g_dry_skill_agent.grant_id).uses_remaining == 0
+    assert service.store.get(g_dry_skill_person.grant_id).uses_remaining == 0
+    assert service.store.get(g_dry_changes.grant_id).uses_remaining == 1
+
+
+def test_decide_and_claim_change_atomic_paths(world, monkeypatch):
+    """Checkpoint 2b: decide_and_claim_change handles denial, grant-race rollback, claim conflict, and success."""
+
+    service, clock = world
+    changes_target = TargetRefV1(kind=TargetKind.TOOL, id="fn:changes")
+    apply_res = service.catalog.resolve_function("apply_change")
+
+    def make_approved_change(request_id: str) -> AccessRequestV1:
+        req = AccessRequestV1(
+            request_id=request_id,
+            team_id=TEAM,
+            kind=AccessRequestKind.CHANGE,
+            change=ChangeProposalV1(
+                change_id=f"chg_{request_id}",
+                kind="team_skill_install",
+                title="Install team skill",
+                summary="Install a skill",
+                plan_digest="digest-123",
+                effect=("Installs skill",),
+            ),
+            requester_agent_id=BOA.agent_id,
+            requester_agent_type=BOA.agent_type,
+            person_id=ALICE.person_id,
+            subject=BOA_TYPE,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
+            level=WRITE,
+            reason="approved change",
+            status=AccessRequestStatus.GRANTED,
+            created_at_utc=clock.now,
+        )
+        service.store.create_request(req)
+        return req
+
+    # 1. Denied decision leaves the approved change unclaimed.
+    req1 = make_approved_change("req_claim_1")
+    denied, claimed = service.decide_and_claim_change(
+        agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim", request_id=req1.request_id
+    )
+    assert not denied.allowed and claimed is None
+    assert service.store.get_request(req1.request_id).applied_at_utc is None
+
+    # 2. Grant-race (plain AccessStoreConflict) returns refusal and leaves the approval unclaimed.
+    g_race = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-claim",
+            uses_remaining=1,
+        ),
+    )
+    real_consume_and_claim = service.store.consume_and_claim_change
+
+    def spend_before_claim(grant_ids, request_id, *, at):
+        service.store.consume_all(grant_ids, at=at)
+        return real_consume_and_claim(grant_ids, request_id, at=at)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.store, "consume_and_claim_change", spend_before_claim)
+        raced, raced_claimed = service.decide_and_claim_change(
+            agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim", request_id=req1.request_id
+        )
+    assert not raced.allowed and raced_claimed is None
+    assert service.store.get(g_race.grant_id).uses_remaining == 0
+    assert service.store.get_request(req1.request_id).applied_at_utc is None
+
+    # 3. Retry with a fresh one-time grant claims the approval and consumes the grant in one transaction.
+    g_ok = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-claim",
+            uses_remaining=1,
+        ),
+    )
+    allowed, claimed_ok = service.decide_and_claim_change(
+        agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim", request_id=req1.request_id
+    )
+    assert allowed.allowed and allowed.consumed_grant_ids == (g_ok.grant_id,)
+    assert claimed_ok is not None and claimed_ok.applied_at_utc == clock.now
+    assert service.store.get(g_ok.grant_id).uses_remaining == 0
+
+    # 4. Already-claimed approval records a refused decision (F8), raises HandDownRefused,
+    #    and leaves a fresh one-time grant intact.
+    g_extra = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-claim",
+            uses_remaining=1,
+        ),
+    )
+    events_before = len(service.store.events(TEAM))
+    with pytest.raises(HandDownRefused):
+        service.decide_and_claim_change(
+            agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim", request_id=req1.request_id
+        )
+    assert service.store.get(g_extra.grant_id).uses_remaining == 1
+    new_decisions = [
+        event for event in service.store.events(TEAM)[events_before:] if event.kind == "decision"
+    ]
+    assert len(new_decisions) == 1
+    assert new_decisions[0].detail["allowed"] is False
+    assert new_decisions[0].detail["consumed_grant_ids"] == []
+    assert "already applied" in new_decisions[0].detail["reason"].lower()
+
+    # 5. C14(1): lasting access (no one-time grant to consume) still claims the approval atomically.
+    service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            changes_target,
+            WRITE,
+            for_person_id=None,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+        ),
+    )
+    req2 = make_approved_change("req_claim_lasting")
+    lasting_decision, lasting_claimed = service.decide_and_claim_change(
+        agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim-lasting", request_id=req2.request_id
+    )
+    assert lasting_decision.allowed and lasting_decision.consumed_grant_ids == ()
+    assert lasting_claimed is not None and lasting_claimed.request_id == req2.request_id
+    assert service.store.get_request(req2.request_id).applied_at_utc is not None
+    assert service.store.get(g_extra.grant_id).uses_remaining == 1
+    with pytest.raises(HandDownRefused):
+        service.decide_and_claim_change(
+            agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim-lasting", request_id=req2.request_id
+        )

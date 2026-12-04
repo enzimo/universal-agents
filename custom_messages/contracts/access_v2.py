@@ -632,6 +632,13 @@ class GrantV1(AccessContractModel):
     # other people's (owner's decision 2026-10-19). People's blocks name no
     # person and apply to the whole team.
     for_person_id: str | None = Field(default=None, max_length=240)
+    # Which agent type a person's one-time grant was approved for (from a
+    # person_lacks_access approval of that requester's one-time request).
+    # None: valid regardless of which agent acts (or when the person acts
+    # directly). Set only on a person's one-time access grant so another agent
+    # in the same request cannot spend the one-time approval meant for the
+    # requester.
+    for_agent_type: str | None = Field(default=None, max_length=240)
 
     @model_validator(mode="after")
     def _consistent(self) -> "GrantV1":
@@ -652,8 +659,17 @@ class GrantV1(AccessContractModel):
         return self
 
     def _whose_work_problem(self) -> str | None:
-        """Why this grant may not name the person whose work it serves (``for_person_id``), or None."""
+        """Why this grant may not name the person or agent type it serves, or None."""
 
+        if self.for_agent_type is not None:
+            if not self.for_agent_type.strip():
+                return "for_agent_type cannot be blank."
+            if (
+                self.kind is not GrantKind.ACCESS
+                or self.subject.kind is not SubjectKind.USER
+                or self.lifetime is not GrantLifetime.ONE_TIME
+            ):
+                return "Only a person's one-time access grant may be bound to a requesting agent type."
         if self.for_person_id is None:
             return None
         if self.kind is GrantKind.CREDENTIAL_USE or self.subject.kind is SubjectKind.USER:

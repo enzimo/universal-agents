@@ -20,8 +20,9 @@ grants and model keys of whichever turn started last.
 from __future__ import annotations
 
 import asyncio
+import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -109,6 +110,7 @@ class TaskWork:
     pending_wait: DurableWaitRequest | None = None
     guidance_cancelled_tool_step: bool = False
     handling_finished: bool = False
+    scope_token: str = field(default_factory=lambda: secrets.token_hex(16), repr=False)
     _wait_reserved: bool = field(default=False, repr=False)
     _wait_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -136,7 +138,182 @@ def guidance_cancelled_tool_call() -> bool:
     return bool(work is not None and work.guidance_cancelled_tool_step)
 
 
+@dataclass(frozen=True)
+class ToolCallScope:
+    """One active tool invocation's per-call one-time folder grant scope.
+
+    Keyed solely by an opaque random ``call_token`` minted when the call
+    starts, never by a model-supplied ``toolUseId``. ``work_token`` ties the
+    scope to the ``TaskWork`` handling that started it (``None`` when started
+    outside ``task_work``), so another ``task_work`` handling the same
+    ``task_id`` concurrently cannot wipe an in-flight call's memory.
+    """
+
+    call_token: str
+    task_id: str | None
+    work_token: str | None
+
+
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
+# Active tool invocation scope for the current tool call, plus in-memory
+# one-time grant ids spent by that single call (keyed solely by call_token and
+# dropped on call exit, next begin, owning task_work exit, or task end).
+_active_tool_call: ContextVar[ToolCallScope | None] = turn_scoped(
+    ContextVar("active_tool_call", default=None), None
+)
+_MAX_TOOL_CALL_GRANTS = 4096
+_tool_call_state_lock = threading.Lock()
+_active_tool_calls: dict[str, ToolCallScope] = {}
+_tool_call_grants: dict[str, dict[tuple[Any, ...], set[str]]] = {}
+
+
+def active_tool_call() -> ToolCallScope | None:
+    """Return the active ``ToolCallScope`` for the running tool call, or None."""
+
+    return _active_tool_call.get()
+
+
+def tool_call_grants(
+    call_token: str, identity_key: tuple[Any, ...]
+) -> frozenset[str]:
+    """Return one-time grant ids already spent by ``call_token`` for ``identity_key``."""
+
+    with _tool_call_state_lock:
+        grants = _tool_call_grants.get(call_token, {}).get(identity_key)
+        return frozenset(grants) if grants else frozenset()
+
+
+def remember_tool_call_grants(
+    call_token: str,
+    identity_key: tuple[Any, ...],
+    grant_ids: Iterable[str],
+) -> None:
+    """Record one-time grant ids spent by ``call_token`` for ``identity_key`` until the call ends."""
+
+    ids = tuple(grant_id for grant_id in grant_ids if grant_id)
+    if not ids:
+        return
+    with _tool_call_state_lock:
+        if call_token not in _active_tool_calls:
+            return
+        if len(_tool_call_grants) >= _MAX_TOOL_CALL_GRANTS and call_token not in _tool_call_grants:
+            oldest = next(iter(_tool_call_grants))
+            _tool_call_grants.pop(oldest, None)
+        _tool_call_grants.setdefault(call_token, {}).setdefault(identity_key, set()).update(ids)
+
+
+def drop_active_tool_call() -> None:
+    """Drop any active tool-call scope bound in this context."""
+
+    current = _active_tool_call.get()
+    if current is None:
+        return
+    with _tool_call_state_lock:
+        _tool_call_grants.pop(current.call_token, None)
+        _active_tool_calls.pop(current.call_token, None)
+    _active_tool_call.set(None)
+
+
+def begin_tool_call(task_id: str | None) -> ToolCallScope:
+    """Activate fresh tool-call-scoped memory with a newly minted per-call token.
+
+    Scopes do not nest (fail-closed): any previous scope bound in this context
+    is dropped unconditionally before the new scope begins, so a subsequent
+    call can never inherit a prior call's spent grants.
+    """
+
+    drop_active_tool_call()
+    work = _task_work.get()
+    scope = ToolCallScope(
+        call_token=secrets.token_hex(16),
+        task_id=task_id,
+        work_token=work.scope_token if work is not None else None,
+    )
+    with _tool_call_state_lock:
+        while len(_active_tool_calls) >= _MAX_TOOL_CALL_GRANTS:
+            oldest = next(iter(_active_tool_calls))
+            _active_tool_calls.pop(oldest, None)
+            _tool_call_grants.pop(oldest, None)
+        _active_tool_calls[scope.call_token] = scope
+    _active_tool_call.set(scope)
+    return scope
+
+
+def end_tool_call(scope: ToolCallScope | None = None) -> None:
+    """Drop tool-call-scoped memory when a tool call ends (success or error).
+
+    When ``scope`` is omitted, drops whatever scope is active in this context.
+    When ``scope`` is given, drops that specific scope and clears the context
+    variable only if it still points to ``scope``. Never restores an earlier
+    scope (non-nested, fail-closed).
+    """
+
+    target = scope if scope is not None else _active_tool_call.get()
+    if target is None:
+        return
+    with _tool_call_state_lock:
+        _tool_call_grants.pop(target.call_token, None)
+        _active_tool_calls.pop(target.call_token, None)
+    if _active_tool_call.get() == target:
+        _active_tool_call.set(None)
+
+
+@contextmanager
+def tool_call_scope(task_id: str | None) -> Iterator[ToolCallScope]:
+    """Bind fresh tool-call-scoped memory for one tool call and drop it on exit.
+
+    Scopes are explicitly non-nested (fail-closed): entering a second scope in
+    the same context drops the outer scope immediately and leaves no active
+    scope on exit, so spent one-time grants can never survive across calls or
+    leave a detached scope handle behind.
+    """
+
+    scope = begin_tool_call(task_id)
+    try:
+        yield scope
+    finally:
+        end_tool_call(scope)
+
+
+def _forget_work_tool_calls(work_token: str) -> None:
+    """Drop every tool-call scope started under the exiting ``TaskWork`` handling."""
+
+    with _tool_call_state_lock:
+        stale_tokens = [
+            token for token, scope in _active_tool_calls.items() if scope.work_token == work_token
+        ]
+        for token in stale_tokens:
+            _active_tool_calls.pop(token, None)
+            _tool_call_grants.pop(token, None)
+    active = _active_tool_call.get()
+    if active is not None and active.work_token == work_token:
+        _active_tool_call.set(None)
+
+
+def forget_task_tool_calls(task_id: str | None) -> None:
+    """Drop every tool-call-scoped memory entry belonging to ``task_id`` (task termination/release)."""
+
+    if not task_id:
+        return
+    with _tool_call_state_lock:
+        stale_tokens = [
+            token for token, scope in _active_tool_calls.items() if scope.task_id == task_id
+        ]
+        for token in stale_tokens:
+            _active_tool_calls.pop(token, None)
+            _tool_call_grants.pop(token, None)
+    active = _active_tool_call.get()
+    if active is not None and active.task_id == task_id:
+        _active_tool_call.set(None)
+
+
+def clear_all_tool_call_grants() -> None:
+    """Drop every tool-call-scoped grant entry (tests / store reset)."""
+
+    with _tool_call_state_lock:
+        _tool_call_grants.clear()
+        _active_tool_calls.clear()
+    _active_tool_call.set(None)
 
 
 def set_agent_ref(agent: UniversalAgent | None) -> None:
@@ -172,6 +349,7 @@ def task_work(
         yield work
     finally:
         work.handling_finished = True
+        _forget_work_tool_calls(work.scope_token)
         _task_work.reset(token)
 
 

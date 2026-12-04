@@ -169,6 +169,19 @@
       "default": null,
       "title": "Expires At Utc"
     },
+    "for_agent_type": {
+      "anyOf": [
+        {
+          "maxLength": 240,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "For Agent Type"
+    },
     "for_person_id": {
       "anyOf": [
         {

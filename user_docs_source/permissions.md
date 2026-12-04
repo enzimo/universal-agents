@@ -265,6 +265,21 @@ words. On an access request:
   also says what approving does to access the agent already has on the tool,
   for example "TeamArchitect now has read access to Schedules until someone
   removes it. Approving replaces it."
+- **One use, in this task** (`one_time`) lets the agent use the access once
+  during this request. When the person the task works for did not already hold
+  that access, the approval gives that person one use for that agent in the
+  same request too. The first allowed call uses up one one-time grant on each
+  side that needs one, in one step; a refused call, a read-only check, or a
+  staged change waiting in the Inbox uses nothing, and a side that already
+  holds lasting or standard access for the call keeps any one-time grant
+  untouched. For a
+  folder, one use is one tool call: that call may check or open several files
+  in the folder (for example, reading and then writing with a write grant), and
+  the next tool call is refused. One-time access to a single shared file covers
+  only that file. A block or a removal still takes effect at once, even inside
+  that call. For changes that can apply without an Inbox review
+  (`fn:model_choice` and `fn:team_skills`), a one-time grant covers one applied
+  change; the next change in the same request waits in the Inbox.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
@@ -318,7 +333,9 @@ that belongs to one person, such as their own delivery target, can also be
 approved by that person. Team skills are the team's own: an administrator can
 let TeamLead install and remove them itself (full access to `fn:team_skills`),
 and then every change sends administrators a notice; without that, you approve
-each change the same way. With authorization off, TeamLead asks for your
+each change the same way. When that access was given for one use, applying one
+change uses it up and the next change waits in the Inbox. With authorization
+off, TeamLead asks for your
 agreement in the chat instead.
 
 **Switching models (model choice).** Switching an agent's model is the one
