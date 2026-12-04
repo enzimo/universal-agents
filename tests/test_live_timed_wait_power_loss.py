@@ -216,10 +216,13 @@ async def _sigkill_process(process: Any) -> None:
 
 async def _assert_restarted_jetstream_loaded_store(
     team_id: str,
+    agent_id: str,
     transport_cfg: TransportSettings,
     nats_url: str,
 ) -> None:
-    """Verify the restarted nats-server loaded the prior file-backed protocol 1 work stream and its consumers."""
+    """Verify the restarted nats-server loaded the prior file-backed protocol 1 partition stream and its consumers."""
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_messages.wire.partitions import agent_partition
     from custom_transport.nats_adapter import NatsTransportAdapter
     from live_nats_client import nats_transport_config_from_env
 
@@ -227,7 +230,8 @@ async def _assert_restarted_jetstream_loaded_store(
     adapter = NatsTransportAdapter(config=config, team_id=team_id, logger=logging.getLogger("test.pl_store"))
     await adapter.connect()
     try:
-        info = await adapter._js.stream_info(f"UA1_WORK_{team_id}")
+        partition = agent_partition(team_id, agent_id, DEFAULT_PARTITION_COUNT)
+        info = await adapter._js.stream_info(f"UA1_PART_{team_id}~{partition}")
         assert str(info.config.storage).lower().endswith("file")
         assert info.state.consumer_count >= 1
     finally:
@@ -488,7 +492,7 @@ async def _run_power_loss_scenario(
             with own_nats_server_process(nats_binary, nats_folder) as (nats_url_2, _proc2):
                 transport_cfg_2 = TransportSettings(nats_url=nats_url_2, nats_servers=[nats_url_2], storage="file")
                 # Prove the restarted nats-server loaded the prior file-backed work stream and consumers from disk.
-                await _assert_restarted_jetstream_loaded_store(team_id, transport_cfg_2, nats_url_2)
+                await _assert_restarted_jetstream_loaded_store(team_id, first_agent_id, transport_cfg_2, nats_url_2)
                 # Right before agent 2 starts, agent 1's row still names the killed process (nothing wrote since).
                 assert _saved_agent_status(db_path, first_agent_id) == (0, first_identity)
 
@@ -503,7 +507,7 @@ async def _run_power_loss_scenario(
                         same_role_takeover=True,
                     )
                     set_agent_ref(agent2)
-                    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+                    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
 
                     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
                     from custom_messages.wire.queues import agent_consumers
@@ -519,7 +523,10 @@ async def _run_power_loss_scenario(
                         js2 = agent2._ensure_nats_transport_adapter()._js
                         assert js2 is not None
                         await ensure_live_protocol1_streams(
-                            js2, team_id, agent_ids=[second_agent_id, reply_route]
+                            js2,
+                            team_id,
+                            agent_ids=[second_agent_id, reply_route],
+                            storage=StorageType.FILE,
                         )
                         p1_handle2 = await start_live_agent_protocol1_work(
                             agent2,

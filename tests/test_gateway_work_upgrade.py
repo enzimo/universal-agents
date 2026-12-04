@@ -1145,6 +1145,7 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
         check=False,
     )
     assert run1.returncode == 0, run1.stderr + run1.stdout
+    assert "deleted 0 legacy stream(s)" in run1.stdout
     assert gateway_work_upgrade_done(config)
     assert not has_pending_gateway_work_report(config)
 
@@ -3427,3 +3428,30 @@ def test_stage7_upgrade_from_stage6_prunes_all_remaining_legacy_deferred_classes
         now=NOW,
     )
     assert res2.already_done is True
+
+
+def test_cli_upgrade_gateway_work_reports_legacy_streams_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C12: assistant_cli _upgrade_gateway_work prints legacy_streams_deleted when only empty streams were deleted."""
+    import argparse
+
+    import assistant_cli
+    from instance_upgrades import gateway_work as gw_upgrade
+
+    config = _make_config(tmp_path / "cli_streams_only")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 6, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+
+    async def _fake_drain_live(*_args: Any, **_kwargs: Any) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        return (0, 0, 2, [])
+
+    monkeypatch.setattr(gw_upgrade, "_drain_legacy_work_stream_live", _fake_drain_live)
+
+    assistant_cli._upgrade_gateway_work(argparse.Namespace(config=str(config.config_path), skip_nats=False))
+    captured = capsys.readouterr()
+    assert "deleted 2 legacy stream(s)." in captured.out

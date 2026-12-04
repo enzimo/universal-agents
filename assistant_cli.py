@@ -2731,12 +2731,13 @@ def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
 def _upgrade_gateway_work(args: argparse.Namespace) -> None:
     """``upgrade gateway-work`` (``instance_upgrades.gateway_work``).
 
-    Runs once at the first start of step 6a after ``installation-authority`` is ready and
+    Runs once at startup after ``installation-authority`` is ready and
     ``upgrade authority-tokens`` has succeeded. Converts stored agent-side chat fields to
     opaque ``delivery_ref`` values, converts legacy local attachment refs to ``UA1_BLOBS``
-    refs, backfills missing gateway edges in ``expected-hosts.json``, sets aside old queued
-    gateway<->agent messages from ``<prefix>_WORK`` into ``UA1_DLQ_<team>`` with reason
-    ``upgrade_old_format``, and deletes the obsolete ``lead_<team>`` consumer.
+    refs, backfills missing gateway edges in ``expected-hosts.json``, prunes retired
+    deferred wrapper entries, sets aside every remaining message in ``<prefix>_WORK`` into
+    ``UA1_DLQ_<team>`` with reason ``upgrade_old_format``, deletes obsolete ``lead_<team>``
+    consumers, and deletes both legacy ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` streams.
     """
 
     from instance_upgrades.gateway_work import (
@@ -2756,14 +2757,15 @@ def _upgrade_gateway_work(args: argparse.Namespace) -> None:
         print("Gateway-work upgrade was already completed for this team.")
         return
     if not result.had_legacy_data:
-        print("No legacy agent-side chat fields, local attachment refs, or old queued gateway work found; marked upgrade complete.")
+        print("No legacy agent-side chat fields, local attachment refs, old queued work, or legacy streams found; marked upgrade complete.")
         return
     counts = result.counts
     print(
         f"Converted {counts.chat_contexts_converted} chat context(s), cleared {counts.pinned_memory_rows_cleared} pinned memory row(s), "
         f"backfilled {counts.scheduled_targets_backfilled} scheduled target(s) and {counts.expected_hosts_backfilled} gateway host edge(s), "
         f"converted {counts.attachments_converted} legacy attachment ref(s), removed {counts.deferred_messages_removed} obsolete deferred message(s), "
-        f"set aside {counts.queued_messages_set_aside} old queued message(s), and deleted {counts.obsolete_consumers_deleted} obsolete consumer(s)."
+        f"set aside {counts.queued_messages_set_aside} old queued message(s), deleted {counts.obsolete_consumers_deleted} obsolete consumer(s), "
+        f"and deleted {counts.legacy_streams_deleted} legacy stream(s)."
     )
 
 

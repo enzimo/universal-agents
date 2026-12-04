@@ -343,25 +343,14 @@ Preparation makes a harmless write on every start so a previous interrupted
 setup or transaction cannot leave the first slow write to competing services.
 It preserves the stored records and database version.
 
-The container also sets up the team's message streams in NATS before the
-services start (`event=nats_streams_prepared`, with the stream names). The
-gateway creates them, and the team lead and the agents only check once that
-they exist. Without that step, on a new team, after an upgrade that adds or
-changes a stream, or (with `transport.storage: memory`) on any start of the
-container's own NATS server, the team lead could check before the gateway was
-ready and stop with "Stream
-TEAM_..._WORK is missing; start the topology owner first", and every service
-stopped with it. If the streams cannot be set up, for example because NATS
-cannot be reached or refuses a change to an existing stream, the container
-refuses to start and logs `event=nats_streams_prepare_failed` with the error.
-Invalid effective settings, including a malformed override in `team.env`,
-also refuse startup with that event. A failure or interruption during this
-step stops the NATS, Sealbox and OpenShell services the launcher started, so
-a corrected launch can start them again. If cleanup itself fails, the log
-also reports `event=nats_streams_prepare_cleanup_failed`; every service stop
-is still attempted and the original preparation error is preserved.
-When NATS cannot be reached, that refusal comes after the NATS client's own
-retries, about two minutes.
+The installation authority creates and reconciles the team's protocol 1
+JetStream streams (`UA1_PART_<team>~<p>`, `UA1_POOL_WORK_<team>`,
+`UA1_EDGE_WORK_<team>`, `UA1_TEAM_WORK_<team>`, `UA1_DLQ_<team>`, and
+`OBJ_UA1_BLOBS`) and their consumers before
+`team-services`, the team lead, workers, and the gateway start. On upgrades
+from 0.9 or earlier 0.10 builds, the one-shot `upgrade gateway-work` step
+drains any remaining messages from legacy `<prefix>_WORK` into
+`UA1_DLQ_<team>` and deletes both `<prefix>_WORK` and `<prefix>_DEAD_LETTER`.
 
 Once the team is running, a NATS outage of any length is waited out: every
 process keeps reconnecting and continues when NATS is back. A process whose
@@ -536,108 +525,6 @@ Web Chat, docs, assets, and `/api/...` to the website listener while routing
 See [Reverse Proxy and Docker Swarm](reverse-proxy.md) for the complete
 `instance_config.yaml` settings, Swarm labels, onboarding-port considerations,
 security boundaries, and verification steps.
-
-### Remove abandoned JetStream consumers in Docker Swarm
-
-Older releases left generated agent consumers in NATS after every restart,
-and releases before the started-worker fix (2026-11-19) left two lasting ones
-for every worker they started. Nothing needs to be done by hand for those: on
-every start, before any agent starts, the launcher's consumer check removes
-the ones older than an hour, and the team lead removes the rest when it starts
-(`event=worker_consumer_cleanup_done` in the log), before it creates its own
-consumers. That line counts what was deleted and what was kept, with the kept
-owners by reason (`kept_evidence`); the reason for each owner is logged at
-DEBUG as `event=owner_liveness_decided purpose=consumer_cleanup`, and each
-deleted consumer as `event=nats_agent_consumer_deleted`. If the work stream
-still nears its consumer limit (`event=nats_stream_consumer_capacity_high`),
-park the service as shown above and run the bundled reconciler inside the task
-container. The command starts only the local NATS service, reads the existing
-JetStream data, and stops NATS before it returns.
-
-Use the reconciler shipped with the same container image as its `/app` runtime
-modules. After updating the reconciler implementation, rebuild and redeploy the
-image before running cleanup; copying only the script into an older image can
-leave it using older classification code.
-
-Images keep only compiled Python files, so start the reconciler as a module
-(`python -m scripts.reconcile_nats_consumers`). `docker exec` runs in `/app`,
-the image's working folder, where Python finds it. A command that names
-`/app/scripts/reconcile_nats_consumers.py` fails because that file is not in
-the image.
-
-Start with the read-only report:
-
-```bash
-docker exec --user 0 "$UA_CONTAINER" \
-  python -m scripts.reconcile_nats_consumers \
-  --config /data/instance_config.yaml \
-  --start-local-nats
-```
-
-Then delete the candidates it reported:
-
-```bash
-docker exec --user 0 "$UA_CONTAINER" \
-  python -m scripts.reconcile_nats_consumers \
-  --config /data/instance_config.yaml \
-  --start-local-nats \
-  --apply \
-  --confirm-runtime-stopped
-```
-
-Apply mode deletes the process consumers of generated agent ids and the
-lasting mailbox and control consumers of every agent whose id is not
-configured (`agent.agent_id`), including those the push-delivery releases left.
-Pass `--stable-agent-id <id>` for each agent you run by hand with its own
-`--agent-id`, or its lasting mailbox is deleted too. Messages a deleted
-consumer held, delivered or not, stay in the stream and are delivered when an
-agent with that id creates its consumer again. Apply mode protects live
-consumers, configured stable agent ids, team-lead routes, worker queues,
-gateway routes, malformed records, and records younger than one hour. A
-process-owned consumer is live while a process is asking it for messages or
-holds messages it has not acknowledged yet; a lasting one only while a process
-is asking, because the messages a dead worker held stay pending for good.
-`--remove-lasting-agent-leftovers --confirm-runtime-stopped` deletes only the
-lasting leftovers and reports the rest; that is what the start-up check runs.
-Add `--verbose` to print every classification. For an external
-NATS deployment, omit `--start-local-nats`; the command uses `NATS_URL` or
-`NATS_SERVERS` and the configured credentials. Before scanning, the command
-prints the resolved team id, subject prefix, and exact stream names. Stop if
-those values do not match the deployed team.
-
-Newly created process consumers are deleted during graceful shutdown. NATS
-also expires them after
-`transport.process_consumer_inactive_threshold_seconds`, so this manual command
-is only needed for records created by older releases.
-
-Every start runs the same report before any agent starts, and its lines
-appear in the container log. It deletes only the lasting leftovers described
-above (`event=nats_consumer_reconciler_deleted`, with
-`reason=abandoned_lasting_agent_consumer`); the launcher holds the instance's
-run lock then and has started no agent, so none of them can be in use. On a
-file system where the lock cannot prove that, it only reports
-(`event=nats_consumer_preflight_report_only`); the team lead then removes the
-leftovers whose owner it can judge as gone when it starts, and the rest need
-the reconciler above, run with the runtime stopped. What else it finds stays in
-its own lines, for example the warning
-`event=nats_stream_consumer_capacity_high` when the work stream holds 90
-percent of its consumer limit (see NATS 2.15 upgrades above), and the agents
-start. When the report cannot run at all, the log shows one error,
-`event=nats_consumer_preflight_not_run`, with a `reason`:
-
-| `reason` | Meaning |
-| --- | --- |
-| `program_missing` | The image does not contain the report. Rebuild it from a maintained Dockerfile. |
-| `start_failed` | Python could not start the report; `detail` gives the operating-system error. |
-| `timed_out` | No result after 30 seconds, for example from a NATS server that accepts connections but stops answering. |
-| `exited_with_error` | The report stopped with an error. Its `event=nats_consumer_reconciliation_failed` line just above gives the cause in `error=`, for example a refused connection when NATS is not running or a wrong address, or `Authorization Violation` for a wrong user or password. |
-
-The report tries each NATS server twice, a second apart, then stops with the
-server's own error, so a refused connection delays the start by about a
-second per server.
-
-Agents still start without the report. Fix the cause, then run the read-only
-report above by hand.
 
 ## OpenAI Codex OAuth in Docker
 
@@ -1026,9 +913,6 @@ Verify:
   generated-site index.
 - `/docs` works from chat.
 - `/auth status` answers (the secure tool broker always runs).
-- Logs show `event=nats_consumer_reconciliation_complete` before the agents
-  start, and no `event=nats_consumer_preflight_not_run` error
-  ([JetStream consumer report](#remove-abandoned-jetstream-consumers-in-docker-swarm)).
 - Channel adapters log their startup and accepted inbound messages.
 - `python -m assistant_cli execution-job-list --config ...` can read the
   controller's team-scoped inventory.
@@ -1046,9 +930,8 @@ service `logging` settings in Compose.
 ## Common Failures
 
 - Missing instance: run `docker run ... onboard` first.
-- The team lead or an agent stops with "Stream ... is missing; start the topology owner first": the container sets up the streams before any service starts, so they were removed from NATS while the runtime ran, for example by a restart of an external NATS server with `transport.storage: memory`. Restart the container to set them up again.
 - The start stops with "The local NATS server cannot start: 127.0.0.1:8222 is already in use" (the NATS monitoring port) or "127.0.0.1:4222 is already in use" (the client port): another program holds that port. A NATS start that fails stops the server it launched, so the holder is not the failed start's own server. A nats-server left over from a full earlier start holds both ports, and the message names 8222, because a new server opens its monitoring port first. The message also names this team's NATS store directory (`/data/services/nats/data` by default). Run `ps -ef | grep nats-server` to list the running nats-server processes:
-    - A nats-server whose command line shows `-sd` with that directory belongs to this team. If the team is running, stop the team first, and do not stop that nats-server by hand: a command that starts its own NATS server, such as the [consumer reconciler](#remove-abandoned-jetstream-consumers-in-docker-swarm) with `--start-local-nats`, runs only while the team is stopped. If nothing of this team is running, that nats-server was left over from a start that ended abruptly: stop it, then start again.
+    - A nats-server whose command line shows `-sd` with that directory belongs to this team. If the team is running, stop the team first, and do not stop that nats-server by hand. If nothing of this team is running, that nats-server was left over from a start that ended abruptly: stop it, then start again.
     - If no nats-server shows that directory, another team or program holds the port. Do not stop it from here: free the port deliberately, or set `TEAM_LOCAL_NATS_ENABLED=false` and point `NATS_URL`/`NATS_SERVERS` at this team's own NATS server.
 - The container takes about 40 seconds longer to start after it was stopped uncleanly (killed, or the machine lost power), and the log says "Still waiting for the team services": the team services wait until the stopped container's hold on the team's lock runs out, and the team lead and the gateway start once they serve. A normal stop releases the lock at once. If the wait ends after 98 seconds with "Headless launch refused", another container serving the same team on the same NATS server holds the lock; stop it.
 - Multiple instances under `/data`: set `TEAM_INSTANCE_ROOT` or `TEAM_INSTANCE_CONFIG`.

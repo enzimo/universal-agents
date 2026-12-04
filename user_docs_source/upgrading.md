@@ -360,18 +360,22 @@ supported, because it may not read what a newer one saved.
   - Backfills explicit per-team `edges` on pre-0.10 gateway entries in
     `trust/expected-hosts.json` before the authority enforces non-empty,
     disjoint gateway edges.
-  - Checks that `UA1_DLQ_<team>` has room, sets aside any old queued messages
-    of the moved kinds in `<prefix>_WORK` (including gateway requests/replies,
-    delegation requests/claims/results, worker handbacks, agent-to-agent stops
-    and steering, moved gateway operational commands such as task
-    inventory/cancel, Objectives controls, and person standing commands, and
-    legacy access resolution notices) into `UA1_DLQ_<team>` with reason
-    `upgrade_old_format` (deleting them from `<prefix>_WORK` only after
-    set-aside succeeds and reporting them to administrators), prunes obsolete
-    deferred access resolution rows, and removes obsolete legacy consumers.
-    The legacy `.operational` subject is retired and access decisions now
-    travel via signed protocol 1 `access.resolved` and `access.decision`
-    frames; messages for non-moved paths (scheduled messages) stay untouched.
+  - Checks that `UA1_DLQ_<team>` has room, sets aside every remaining queued
+    message in the legacy `<prefix>_WORK` stream (including gateway
+    requests/replies, delegation requests/claims/results, worker handbacks,
+    agent-to-agent stops and steering, moved operational commands, legacy
+    access resolution notices, legacy `ScheduledMessage` entries, and any
+    unreadable bytes) into `UA1_DLQ_<team>` with reason `upgrade_old_format`
+    (persisting each administrator notice and deleting each sequence from
+    `<prefix>_WORK` only after set-aside succeeds), deletes obsolete legacy
+    consumers, deletes both legacy `<prefix>_WORK` and `<prefix>_DEAD_LETTER`
+    streams (including when only `<prefix>_DEAD_LETTER` remains), and prunes
+    remaining obsolete deferred-inbox wrapper rows (`ControlInstruction`,
+    `ScheduledMessage`, `RetiredGatewayCommand`, and retired 0.9 command
+    classes) while preserving active protocol 1 deferred rows. All runtime
+    traffic now uses signed protocol 1 streams exclusively; the 0.9 message
+    wrapper, legacy streams, dead-letter watch, and offline consumer reconciler
+    are removed.
   - Migrates any remaining legacy `runtime_task_custody` rows into
     `team_services_task_custody`, drops the retired `runtime_task_custody`
     table idempotently, and preserves settled 0.9 worker handback records

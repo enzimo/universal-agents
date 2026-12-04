@@ -13,10 +13,9 @@ is reached (owner's decision of 2026-10-27). The Status page
 - **Message storage.** The NATS account's JetStream use against the account's
   limit (``custom_transport.jetstream_account``), when the account has one. The percentage
   counts bytes stored, not the space streams set aside: every stream sets its
-  whole byte limit aside when it is created, each team's protocol 1 work and
-  dead-letter streams about 2.1 GiB at the default ``transport.queues.max_bytes``
-  (``installation_authority.queues``), and the 0.9 set-aside stream 64 MB
-  (``custom_transport.nats_topology``), so the finding says so. How full each of
+  whole byte limit aside when it is created, and each team's protocol 1 work and
+  dead-letter streams set aside about 2.1 GiB at the default ``transport.queues.max_bytes``
+  (``installation_authority.queues``), so the finding says so. How full each of
   those streams is against its own limit is ``assistant_gateway.queue_capacity``'s. The bundled server
   runs without one (``docker/nats_service.py`` sets no ``max_file_store``), so
   then a note says so plainly instead of inventing a limit, and its room is

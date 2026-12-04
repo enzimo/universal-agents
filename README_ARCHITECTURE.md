@@ -192,72 +192,22 @@ each. They run in parallel on as many workers as the team allows:
   two behind until the stream reached NATS 2.15's default of 1,000 consumers.
   After that, every new worker crashed while creating its mailbox, and the pool
   controller restarted it until the hourly start limit refused it.
-- **The team lead removes what earlier releases left**
-  (`custom_agents/worker_consumer_cleanup.py`): once when it starts, before it
-  creates its own consumers and before its schedule loop, scheduler loop (with
-  the takeover of dead workers' work) or any message can start a worker. A full
-  stream refuses the lead's own mailbox too, so without that sweep the lead
-  could not start. Then hourly while the last sweep kept leftovers whose owner
-  may still run: one that still had a request open or a fresh heartbeat is
-  removed once that ends. Leftovers whose start record names a run that cannot
-  be checked (no proven run, so the record stays active) are never judged gone;
-  the launcher's removal step or the offline script removes them with the
-  runtime stopped, and until then the hourly sweep keeps finding them. It
-  removes lasting mailbox and control consumers, push-era ones
-  (`consumer-lifecycle-v1`, 2026-09-13 to 2026-10-05) included, whose owner is
-  not configured (the lead itself and `agent.agent_id`), has no request open
-  (only a live process holds one; a busy worker asks for nothing, so silence
-  proves nothing) and is gone by the one liveness rule
-  (`custom_agents/agent_liveness.py`), with or without a start record. Records
-  are pruned after `retention_days`; the first version kept those owners'
-  leftovers as configured agents for good. Process-owned consumers are removed
-  only when the owner's start record proves it gone, since an agent without one
-  may not have written its first status row yet. An agent run by hand with its
-  own `--agent-id` (outside the supervisor, not supported) is not recognised:
-  if it is stopped during a sweep it loses its consumers, not its messages.
-  Messages still in a deleted mailbox stay in the work stream, and a consumer
-  created again with the same name and filter delivers them. After each sweep,
-  and every hour while it runs, the lead also reads the work stream's consumer
-  count against the limit NATS enforces on it (a limit set on the stream or the
-  account, else NATS 2.15's default of 1,000, which its configuration fields do
-  not show; `custom_transport/nats_consumer_state.py`) and warns near it
-  (`event=nats_stream_consumer_capacity_high`); the launcher's check does the
-  same at each start, after its own deletions.
+- **Authority-owned pull consumers.** The installation authority creates and
+  reconciles every protocol 1 JetStream stream and pull consumer (`UA1_PART_<team>~<p>`,
+  `UA1_POOL_WORK_<team>`, `UA1_EDGE_WORK_<team>`, `UA1_TEAM_WORK_<team>`,
+  `UA1_DLQ_<team>`, and `OBJ_UA1_BLOBS`); `PullRunner`
+  (`custom_transport/nats_pull.py`) binds only to existing authority-owned pull
+  consumers. The pre-protocol-1 `<PREFIX>_WORK` / `<PREFIX>_DEAD_LETTER` streams,
+  `worker_consumer_cleanup.py`, `nats_consumer_reconciler.py`, and
+  `scripts/reconcile_nats_consumers.py` were removed in Phase 3 Step 10.
 - **One message never stops a receiver.** A message the receiving release cannot
-  read (malformed, or a message type or value another release added or removed)
-  is logged without its content (`event=nats_message_undecodable`, with its id,
-  type, delivery count and the failed field), then given back to its queue after
-  10 seconds so a receiver that can read it may take it; its last allowed
-  delivery ends it. An error that escapes a message's handling is logged
-  (`event=nats_delivery_handler_failed`) and the message is given back the same
-  way, while the receiver keeps asking. Before 0.8.1 either one ended the
-  receiver's pull loop: an agent mailbox or the gateway's reply route stopped
-  receiving, and on a worker queue the redelivered message stopped every worker
-  in turn while the processes still looked healthy.
-- **Set-aside messages reach an administrator.** Before a receiver ends a failed
-  message on its last delivery, it saves the original bytes and non-reserved
-  headers at `<prefix>.deadletter.raw.<copy-id>` and a separate diagnostic record
-  at `<prefix>.deadletter.notice.<copy-id>`. Both use `<PREFIX>_DEAD_LETTER`,
-  kept up to 3 days and at most 64 MiB, dropping oldest records first. Separate
-  records keep a broker-sized original within the message limit; adding
-  diagnostic headers to its body could close the receiver's connection.
-  Stable copy ids include source identity, publication time and content, so
-  retries deduplicate and a recreated memory stream cannot reuse an old report.
-  On its scheduler pass the lead reads diagnostic records only and stores an
-  Inbox notice for administrators plus a message to the configured chat when
-  its person is still an active administrator (`custom_agents/dead_letter_watch.py`).
-  It acknowledges reports after either destination succeeds, even if the other
-  fails. Reports cover up to 200 copies, list up to 10, and wait 15 minutes after
-  success before the next batch. Notices name copy ids, message types, ids,
-  receivers and reasons, never content. An operator reads the retained bytes
-  by the diagnostic header `UA-Dead-Letter-Raw-Subject`, using JetStream's
-  last-message-by-subject lookup. Copy publications that fail are logged with
-  `event=nats_dead_letter_failed` and the raw subject; the original still ends,
-  so preservation is best effort when the broker cannot store the records.
-  Deliberate expiry does not create a failed-message report. A receive loop that
-  ends anyway is not restarted: it is logged (`event=nats_pull_loop_stopped`) and
-  shown as a problem on the Status page, which notifies administrators. Before
-  this change an ended message was gone, with only a log line left. A loop
+  read or whose handling fails is set aside into `UA1_DLQ_<team>` through
+  `DeadLetterSetter` (`custom_transport/protocol1/dead_letters.py`) and reported to
+  administrators by `DeadLetterService` (`team_services/dead_letters.py`). A protocol 1
+  receive loop that ends anyway is not restarted: it is logged
+  (`event=nats_pull_loop_stopped`), recorded on the adapter/gateway runtime via
+  `record_stopped_receiver`, and shown as a problem on the Status page
+  (`custom_transport/dead_letters.py`), which notifies administrators.
   that ends because the connection closed for good logs
   `event=nats_pull_connection_closed` instead, and the process exits (see
   [NATS connection outages](#nats-connection-outages)).
@@ -1750,34 +1700,10 @@ override resolution prevents configuration errors from becoming delayed worker
 startup failures. MCP tools follow their separate registration path and cannot be
 named in these lists.
 
-The topology owner establishes JetStream streams before consumers validate them.
-The gateway (or a team lead started without an instance configuration) creates
-or updates the team's streams when it connects; the manager, the startup agents
-and every worker only check, once, that they exist with the expected settings
-(`custom_transport.nats_topology`). The headless launcher starts all of them at
-the same moment, so whenever the streams were missing or out of date (a new
-team, an upgrade that adds or changes a stream, and with
-`transport.storage: memory` every start of the container's own NATS server)
-a manager whose check came first stopped, and every service stopped with it;
-slow storage delays the gateway's start enough to make that order likely. The
-launcher therefore runs the gateway's own stream setup, with the gateway's
-configuration and environment, as its last step before starting any service
-(`docker.launch_headless.prepare_message_streams`,
-`event=nats_streams_prepared`). The gateway repeats it when it connects and
-finds nothing to change. Nothing waits or polls: a participant that still finds
-no streams (for example after they were removed from NATS while the runtime
-ran) fails at once with "start the topology owner first", and a setup the
-broker refuses stops the launch with `event=nats_streams_prepare_failed`.
-This preparation owns the already-started NATS, Sealbox and OpenShell
-services until the supervisor takes over. Loading the effective gateway
-configuration also reads `team.env` overrides that the launcher's initial
-configuration load has not seen. Invalid overrides therefore refuse startup
-with the same event and stop those services. Interruption or an unexpected
-failure also cleans them up before propagating; every stop is attempted even
-if sandbox cleanup or another stop fails. Cleanup failures are logged as
-`event=nats_streams_prepare_cleanup_failed` without replacing the original
-preparation failure.
-In-app restarts keep the streams they started with, because transport settings
+The installation authority owns and reconciles all protocol 1 JetStream streams
+and consumers (`installation_authority.queues`) before `team-services`, the manager,
+startup agents, and the gateway start. In-app restarts keep the streams they started
+with, because transport settings
 are operator-owned and change only with a new launch.
 
 Each agent runs one model turn at a time per execution lane
@@ -6490,46 +6416,12 @@ and that each one is listed. The build is where a packaging mistake has to
 fail: one launcher call that named its `.py` file only logged a warning at
 start-up, and nobody noticed it for several releases.
 
-Before any agent creates a JetStream consumer, the launcher runs the
-consumer report (`run_nats_consumer_preflight`,
-`scripts/reconcile_nats_consumers.py --remove-lasting-agent-leftovers`). A
-report that finishes exits 0 and logs its own findings, such as the work
-stream nearing its consumer limit; a report that cannot run is one error,
-`event=nats_consumer_preflight_not_run`, with a `reason`, so the two never look
-alike. It changes one thing: it deletes the lasting agent mailbox and control
-consumers that releases before 2026-11-19 left for started workers (owner id
-not configured, no request open, older than an hour). The launcher holds the
-instance's run lock and has started no agent, so none can be in use, and the
-lead, the startup agents and the gateway, which start together, find room for
-their first consumers. It deletes only when the lock is proven: on a file
-system without locking an earlier run may still be alive, so it only reports
-(`event=nats_consumer_preflight_report_only`). The lead's sweep then removes
-those whose owner it can judge as gone by the liveness rule; the leftovers of
-starts an earlier run left active it cannot judge there (those records are not
-cleared without a proven lock), and they need the offline cleanup with the
-runtime stopped. The check takes the lock as
-an argument, so it cannot run before the lock is taken. Everything else it
-only reports. Neither outcome stops
-start-up, and agents report their own NATS errors. Making it a start-up gate
-would let a slow or briefly unreachable NATS server, or an external server
-that refuses consumer listing, stop the
-whole team. Because start-up waits for it, the report's first connection fails
-fast: nats-py retries a failed first connection about 60 times, two seconds
-apart, even with `allow_reconnect=False`, so the report sets
-`max_reconnect_attempts=1` (two tries per server; 0 would mean retry forever)
-and records the server's own error from `error_cb`, since nats-py then raises
-only a generic `NoServersError`. The launcher's 30-second limit stays as the
-backstop for a server that accepts connections and stops answering. Long-running
-services keep the first-connection retries (60, two seconds apart), so they
-wait for a NATS server that is still starting; once connected, they retry
-without limit (see [NATS connection outages](#nats-connection-outages)).
-
-The Docker bundle can supervise NATS, optional PostgreSQL, the manager, startup
-specialists, gateway, website, activity collector, secure broker, and execution
-controller. A deployment can instead use external NATS, PostgreSQL, credential
-stores, reverse proxies, and adapter hosts. Process separation and external
-services require operators to supply the corresponding network and workload
-identity controls.
+The Docker bundle can supervise NATS, optional PostgreSQL, the installation
+authority, team services, the manager, startup specialists, gateway, website,
+activity collector, secure broker, and execution controller. A deployment can
+instead use external NATS, PostgreSQL, credential stores, reverse proxies, and
+adapter hosts. Process separation and external services require operators to
+supply the corresponding network and workload identity controls.
 
 Runtime logs, task history, execution digests, schedule telemetry, agent and host
 records, and anomaly records support diagnosis. The activity collector consumes curated
@@ -6646,17 +6538,12 @@ the desktop app never offers an older version.
   statements do, so an instance kept in its own schema works. The default
   keeps older rows correct, as the change ledger's `*` does (see "Upgrading in
   place from 0.9" above).
-- **Gateway commands queued at the upgrade.** A durable gateway command whose
-  handler a release removed can still wait in the team lead's control queue when
-  the new release starts. Its class stays readable as a `RetiredGatewayCommand`
-  (`custom_messages.contracts.control_v1`, one list of retired classes), and the
-  lead tells the person in their chat that it was not carried out and should be
-  sent again (`custom_agents.retired_gateway_commands`; "people's memory
-  commands" under "Message hosts and their trust"), instead of setting it aside
-  as a dead letter that nobody answers. A response of the old type would not
-  reach anyone, because the gateway that waited for it restarted with the
-  upgrade. The model, its handler and the list go with the other upgrade steps
-  from 0.9.
+- **Queued 0.9 work and legacy streams at the upgrade.** On first start from
+  0.9 or an earlier 0.10 build, `instance_upgrades.gateway_work` (Stage 7)
+  drains every remaining message in the legacy `<prefix>_WORK` stream into
+  `UA1_DLQ_<team>` (`reason="upgrade_old_format"`) with an administrator Inbox
+  notice, prunes retired deferred wrapper entries, and deletes both legacy
+  `<prefix>_WORK` and `<prefix>_DEAD_LETTER` streams cleanly.
 - **Hosted-chat files in conversations.** Up to 0.9.13 a file sent through
   a chat app the adapter host runs (`execution: "adapter_host"`) stayed in
   the adapter host's transfer folder (`interactive_apps.adapter_host.upload_dir`,
@@ -7483,31 +7370,34 @@ frames. Step 8 moved every gateway operational command (`tasks.inventory`, `task
 `team_services` and deleted the legacy `.operational` subject (decisions 67–68).
 Step 9 moved access decisions onto protocol 1: `assistant_gateway` sends signed
 `access.resolved` frames to `work.team` with a gateway-signed `access_request` authority
-token, `team_services.access_decisions` verifies the token and stored decision and sends
-`access.decision` (carrying the recorded outcome, Decision 37) to `work.control.<agent>`,
-and legacy `AccessRequestResolvedV1` publishing and delivery are refused across NATS,
-gateway, and agent runtimes. Only Step 10 (retiring legacy `<PREFIX>_WORK` /
-`<PREFIX>_DEAD_LETTER` streams and the 0.9 message wrapper) remains in the 0.9 format.
+token, and `team_services.access_decisions` verifies the token and stored decision and sends
+`access.decision` (carrying the recorded outcome, Decision 37) to `work.control.<agent>`.
+Step 10 deleted the 0.9 message wrapper completely (dead wire-only models, `transport_codec.py`,
+`data/schemas/transport/v1/`, legacy `<PREFIX>_WORK` and `<PREFIX>_DEAD_LETTER` streams,
+subjects, consumers, dead-letter watch, worker consumer cleanup, retired gateway command
+handler, and offline reconciler) and advanced `instance_upgrades.gateway_work` to Stage 7
+so upgrading instances drain every remaining message from `<PREFIX>_WORK` into `UA1_DLQ_<team>`
+and delete both legacy streams.
 Who a task or command works for is verified only from protocol 1 authority tokens
 (`access_control.authority_verifier`, `access_control.task_identity`). Task
 custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
 
-| On protocol 1 (signed messages and records) | In the 0.9 message format until phase 3 step 10 |
-| --- | --- |
-| Joining, certificates, revocations (the installation authority) | Step 10: queued 0.9 dead letters (`<PREFIX>_DEAD_LETTER` and `custom_agents/dead_letter_watch.py`) and legacy `<PREFIX>_WORK` / 0.9 wrapper retirement |
-| Agent sessions and placement (`sessions.*`) | |
-| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) | |
-| Gateway operational commands on running work (`tasks.inventory`, `tasks.cancel`, `tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, `people.set_standing` on `svc.team`, end of `.operational`, decisions 67–68) | |
-| Access request decisions and resolution notices (`access.resolved` on `work.team` -> `access.decision` on `work.control.<agent>`, Decision 37) | |
-| Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) | |
-| Authority tokens for root tasks, commands, scheduled runs, and access requests (`access_request`, signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) | |
-| Gateway-to-lead work (`task.request`, `task.result`, `task.question`, `task.answer`, `person.notify`, `credential.form.*`, `tool.setup.*`) with `UA1_BLOBS` offloading | |
-| Agent and worker-pool delegation (`task.request` + `work.team` copy with Decision 43), delegated replies (`task.result`, `task.report`, `task.question`, `task.answer`), claims, stops and `team_services` withdrawal (`task.stop`, Decision 53), lead-to-holder steering (`task.steer`), lease-loss and contract-drain/handover handbacks (`task.handback` + `body.reassignment`), gone-holder custody takeover (`custody.decide`), team-services custody (`custody.confirmed`, `custody.moved`), `UA1_TEAM_VIEW_<team>` task entries and holder checks, and `worker_pool_controller` (`UA1_POOL_WORK_<team>`) | |
-| The Tasks page's lists and removals and the context dump setting, relayed to the agent | |
-| Asking an agent (`agent.status`, `.pause`, `.resume`, `.exit`, `task.probe`): other agents, and the gateway for `agent.status` | |
-| The `skills.changed` team event | |
-| Protocol 1 dead letters (`UA1_DLQ_<team>`, `dlq.notice`, `team.delete_person_data`, CRIT-1 sweep) | |
-| Agent and host records: who is live, who leads, busy or idle | |
+| On protocol 1 (signed messages and records) |
+| --- |
+| Joining, certificates, revocations (the installation authority) |
+| Agent sessions and placement (`sessions.*`) |
+| People's memory, knowledge, topics and schedule lists, creation (`schedules.install`) and controls (`svc.team`) |
+| Gateway operational commands on running work (`tasks.inventory`, `tasks.cancel`, `tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, `people.set_standing` on `svc.team`, end of `.operational`, decisions 67–68) |
+| Access request decisions and resolution notices (`access.resolved` on `work.team` -> `access.decision` on `work.control.<agent>`, Decision 37) |
+| Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) |
+| Authority tokens for root tasks, commands, scheduled runs, and access requests (`access_request`, signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) |
+| Gateway-to-lead work (`task.request`, `task.result`, `task.question`, `task.answer`, `person.notify`, `credential.form.*`, `tool.setup.*`) with `UA1_BLOBS` offloading |
+| Agent and worker-pool delegation (`task.request` + `work.team` copy with Decision 43), delegated replies (`task.result`, `task.report`, `task.question`, `task.answer`), claims, stops and `team_services` withdrawal (`task.stop`, Decision 53), lead-to-holder steering (`task.steer`), lease-loss and contract-drain/handover handbacks (`task.handback` + `body.reassignment`), gone-holder custody takeover (`custody.decide`), team-services custody (`custody.confirmed`, `custody.moved`), `UA1_TEAM_VIEW_<team>` task entries and holder checks, and `worker_pool_controller` (`UA1_POOL_WORK_<team>`) |
+| The Tasks page's lists and removals and the context dump setting, relayed to the agent |
+| Asking an agent (`agent.status`, `.pause`, `.resume`, `.exit`, `task.probe`): other agents, and the gateway for `agent.status` |
+| The `skills.changed` team event |
+| Protocol 1 dead letters (`UA1_DLQ_<team>`, `dlq.notice`, `team.delete_person_data`, CRIT-1 sweep) |
+| Agent and host records: who is live, who leads, busy or idle |
 
 The presence stream, the heartbeat broadcast, the broadcast subject and the gateway's
 discovery of the lead are gone ("The end of presence and fan-out" below). Upgrading in
@@ -7665,8 +7555,7 @@ id, which the authority's key file holds (a missing key file gives a new id, sin
 key could check nothing the old one signed), creates any missing key, writes the hosts it
 starts with their public keys (`expected-hosts.json`; empty until the launcher starts
 message hosts), and the bundle's authority keys and partition count, from the saved
-configuration as it is at each start. It starts the authority once NATS and the message
-streams the current runtime uses are ready (`prepare_message_streams_before_services`)
+configuration as it is at each start. It starts the authority once NATS is ready
 and waits until the bundle carries the authority's certificate and a freshly signed
 revocations record; a host that joins before the authority serves waits for it
 (`joining.join`). How long it waits grows with `transport.replicas`
@@ -7997,23 +7886,9 @@ They serve the team's address (`svc.team`) and answer, so far:
   is refused, and an undo that restores it answers without it. Only a command's own
   mistakes are `invalid_request` (`PinnedMemoryInputError`); any other failure is logged
   and answered `runtime_error`.
-  A memory command a 0.9 gateway queued in the team lead's control queue just before an
-  in-place upgrade is still read by the 0.10 lead, as a `RetiredGatewayCommand`
-  (`custom_messages.contracts.control_v1`), so it is no longer set aside as a dead letter
-  with no answer to the person (plan 13B.10). The lead never carries it out
-  (`custom_agents.retired_gateway_commands`). It sends the person the gateway signed for
-  a chat message in the chat the command came from: "Your memory command was sent before
-  the team was upgraded, so nothing was changed. Please send it again." It does not send
-  the old reply, because the restarted gateway drops a manager control reply nobody waits
-  for. A command without a valid gateway signature, one that names someone other than
-  the signed person, or one with no chat to answer in tells nobody
-  (`event=retired_gateway_command_unanswered`, with the reason, the command's class and
-  id); each answer is logged as `event=retired_gateway_command_answered`. A 0.9 lead's
-  reply that was still waiting on the gateway's reply route is read the same way and
-  dropped like any reply nobody waits for
-  (`event=gateway_unmatched_manager_control_response_dropped`), rather than set aside. The
-  retired classes are one list in the contract; a family that moves to the team services
-  later adds its old class name there.
+  Queued 0.9 memory commands left in `<prefix>_WORK` at an in-place upgrade are drained
+  into `UA1_DLQ_<team>` (`upgrade_old_format`) with an administrator notice by Stage-7
+  `instance_upgrades.gateway_work`.
 - the Web Chat Knowledge page's commands and agent merge command, `knowledge.list`,
   `.read`, `.history`, `.write`, `.add_note`, `.archive`, `.revert`, `.merge`,
   `.list_contributions`, `.count_contributions`, `.read_contribution`,
@@ -8202,13 +8077,13 @@ when the lead's terminal root `task.result` copy arrives; departure deletion in
 `team.delete_person_data` also passes the departing person's `delivery_refs` so dead-letter
 raw copies—including set-aside `credential.form.request` and `tool.setup.request` frames
 naming them only by `delivery_ref`—are deleted).
-First-start upgrades from 0.9 (and incremental stage-1 through stage-5 upgrades from earlier
+First-start upgrades from 0.9 (and incremental stage-1 through stage-6 upgrades from earlier
 0.10 builds) run `instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`,
-`stage: 6`) to convert stored chat fields to delivery references, backfill gateway `edges`,
-set aside old queued messages of every moved kind through Step 9 (gateway work, credential
-forms, manual signup, tool setup, delegation, stops, steering, operational commands, and
-Stage-6 `AccessRequestResolvedV1`) in `<prefix>_WORK` as `upgrade_old_format`, and prune
-obsolete deferred-inbox rows (including Stage-6 `AccessRequestResolvedV1`) with one
+`stage: 7`) to convert stored chat fields to delivery references, backfill gateway `edges`,
+drain every remaining queued message in `<prefix>_WORK` into `UA1_DLQ_<team>` as
+`upgrade_old_format`, delete both legacy `<prefix>_WORK` and `<prefix>_DEAD_LETTER` streams,
+and prune remaining obsolete deferred-inbox wrapper rows (including Stage-7 `ControlInstruction`,
+`ScheduledMessage`, `RetiredGatewayCommand`, and the retired 0.9 command classes) with one
 administrator summary notice.
 
 Every other operation is answered `unsupported` at once; today's team operations still

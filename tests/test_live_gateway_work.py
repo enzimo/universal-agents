@@ -992,6 +992,10 @@ async def test_live_operator_chat_request_result_question_answer_notify_and_rece
             await _wait_until(lambda: not blob_repo.has_request_task(TEAM, task_id))
             assert len(blob_repo.list_owners(TEAM, sha256_unpadded(inbound_bytes))) == 1
 
+            # A5(a) / C11: Operator-mode protocol 1 work creates ZERO legacy <P>_WORK / <P>_DEAD_LETTER
+            # streams and ZERO legacy consumers across the entire broker.
+            await _assert_zero_legacy_streams_and_consumers(admin_js, team_id=TEAM)
+
             assert gateway.errors.empty(), list(gateway.errors._queue)
             assert lead.errors.empty(), list(lead.errors._queue)
             assert services.errors.empty(), list(services.errors._queue)
@@ -1776,6 +1780,49 @@ async def test_live_drain_legacy_work_stream_sets_aside_all_and_deletes_legacy_s
             await auth_nc.close()
 
 
+async def _assert_zero_legacy_streams_and_consumers(
+    js: Any,
+    *,
+    team_id: str,
+    subject_prefix: str | None = None,
+) -> None:
+    """Assert JetStream holds zero legacy <P>_WORK / <P>_DEAD_LETTER streams and zero legacy consumers."""
+
+    from instance_upgrades.gateway_work import (
+        _legacy_durable_name,
+        _legacy_prefix,
+        legacy_dead_letter_stream_name,
+        legacy_work_stream_name,
+    )
+
+    prefix = _legacy_prefix(team_id, subject_prefix)
+    legacy_work = legacy_work_stream_name(team_id, subject_prefix)
+    legacy_dlq = legacy_dead_letter_stream_name(team_id, subject_prefix)
+    legacy_consumer_prefixes = (
+        f"lead_{team_id}",
+        _legacy_durable_name(f"{prefix}_lead_"),
+        _legacy_durable_name(f"{prefix}_agent_"),
+        _legacy_durable_name(f"{prefix}_type_"),
+        _legacy_durable_name(f"{prefix}_gateway_"),
+        _legacy_durable_name(f"{prefix}_deadletter"),
+    )
+
+    streams = await js.streams_info()
+    stream_names = [s.config.name for s in streams]
+    assert legacy_work not in stream_names
+    assert legacy_dlq not in stream_names
+    assert not any(name.endswith("_WORK") and not name.startswith("UA1_") for name in stream_names)
+    assert not any(name.endswith("_DEAD_LETTER") for name in stream_names)
+
+    for info in streams:
+        consumers = await js.consumers_info(info.config.name)
+        for consumer in consumers:
+            name = str(consumer.name or "")
+            assert not any(name.startswith(bad) for bad in legacy_consumer_prefixes), (
+                f"Unexpected legacy consumer {name!r} on stream {info.config.name!r}"
+            )
+
+
 @pytest.mark.asyncio
 async def test_live_clean_protocol1_runtime_creates_zero_legacy_streams_or_consumers(
     tmp_path: Path,
@@ -1795,10 +1842,6 @@ async def test_live_clean_protocol1_runtime_creates_zero_legacy_streams_or_consu
     from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
     from docker import message_hosts
     from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-    from instance_upgrades.gateway_work import (
-        legacy_dead_letter_stream_name,
-        legacy_work_stream_name,
-    )
     from tests.own_nats_server import own_nats_server
     from tests.queue_limits_support import TEST_QUEUE_LIMITS
     from tests.test_live_message_contract import nats_server
@@ -1850,13 +1893,10 @@ async def test_live_clean_protocol1_runtime_creates_zero_legacy_streams_or_consu
             await agent_adapter.connect()
 
             js = auth_nc.jetstream()
+            await _assert_zero_legacy_streams_and_consumers(
+                js, team_id=team_id, subject_prefix="ua_clean"
+            )
             streams = [s.config.name for s in await js.streams_info()]
-            legacy_work = legacy_work_stream_name(team_id, "ua_clean")
-            legacy_dlq = legacy_dead_letter_stream_name(team_id, "ua_clean")
-            assert legacy_work not in streams
-            assert legacy_dlq not in streams
-            assert not any(name.endswith("_WORK") and not name.startswith("UA1_") for name in streams)
-            assert not any(name.endswith("_DEAD_LETTER") for name in streams)
             assert f"UA1_EDGE_WORK_{team_id}" in streams
             assert f"UA1_DLQ_{team_id}" in streams
         finally:

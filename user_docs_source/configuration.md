@@ -1191,8 +1191,8 @@ JetStream-backed delivery where configured. Verify:
   `*_FILE` secrets) are used unchanged. When you
   leave `NATS_USER` and `NATS_PASSWORD` unset, the first start generates them
   and stores them in `<nats service root>/auth/credentials.json` (readable only
-  by the service owner; default `/data/services/nats/auth`). Later starts and
-  `scripts/reconcile_nats_consumers.py` reuse that file. The password reaches
+  by the service owner; default `/data/services/nats/auth`). Later starts
+  reuse that file. The password reaches
   `nats-server` through a private configuration file, not its command line.
   Delete the file only while every runtime process is stopped.
 - The configured JetStream stream exists or the runtime is allowed to create
@@ -1249,41 +1249,15 @@ restarts it (in the Docker bundle, the container stops and its restart policy
 starts it again). If its cleanup hangs, it is stopped after 45 seconds. Check the
 NATS login settings above when this repeats.
 
-Process-scoped consumers use this crash-cleanup delay:
-
-```yaml
-transport:
-  process_consumer_inactive_threshold_seconds: 300
-```
-
-Agent mailboxes and control queues are deleted during clean shutdown and
-expire after this delay once nothing asks for messages: after a process
-crashes, and also while a live agent's mailbox waits for room in its deferred
-inbox. The agent then creates the mailbox again with its messages still in the
-stream; the log line `event=nats_pull_consumer_recreated expected=true` marks
-that case as expected. This includes every worker the
-runtime starts (pool, scheduled and manual starts). Explicit `agent.agent_id`
-mailboxes, team lead routes, named-worker queues, and gateway routes remain
-persistent. Releases before this fix kept started workers' consumers. The
-launcher's consumer check deletes those older than an hour before any agent
-starts, and the team lead deletes the rest when it starts, before any worker
-starts, and again hourly while some may still belong to a running worker.
-Both keep the consumers of configured agents and of any agent still asking for
-messages. The launcher deletes only while its run lock proves no earlier run
-is alive; otherwise it only reports (`event=nats_consumer_preflight_report_only`),
-and leftovers the team lead cannot judge as gone need the offline cleanup
-described in the Docker guide, run with the runtime stopped. The
-runtime requires NATS Server 2.15.1 or newer (see "Surviving a power loss");
-the bundled image pins that release.
-
-Every durable consumer is a pull consumer: an agent asks for its next message
-when it can act on it. Workers of one type share one queue and ask for a task
-only while they are free, so a busy worker never holds tasks another worker
-could run. Upgrading from a release that used push consumers replaces them on
-the first start (each replacement is logged as `nats_consumer_replaced`);
-messages still in the stream are kept and delivered by the new consumers. The
-push consumers of workers those releases started are never created again;
-they are deleted with the other leftovers above.
+Every durable consumer is an authority-owned pull consumer on the team's
+protocol 1 streams: an agent asks for its next message when it can act on it,
+and workers of one type share one pool queue and ask for a task only while they
+are free, so a busy worker never holds tasks another worker could run. When an
+instance upgrades from 0.9 or an earlier 0.10 build, `upgrade gateway-work`
+drains any remaining messages from the legacy `<prefix>_WORK` stream into
+`UA1_DLQ_<team>` and deletes both legacy `<prefix>_WORK` and
+`<prefix>_DEAD_LETTER` streams. The runtime requires NATS Server 2.15.1 or
+newer (see "Surviving a power loss"); the bundled image pins that release.
 
 ### Surviving a power loss
 

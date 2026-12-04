@@ -1863,29 +1863,24 @@ async def _delete_legacy_streams(
     return deleted_streams
 
 
-async def drain_legacy_work_stream_with_host(
+async def _drain_and_delete_legacy_streams(
     *,
     js: Any,
-    setter: DeadLetterSetter,
+    setter_factory: Callable[[], Any],
     team_id: str,
     subject_prefix: str | None,
-    user_queue_name: str | None = None,
-    now: datetime | None = None,
+    now: datetime,
     on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
 ) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
-    """Drain every remaining message from ``<prefix>_WORK`` into ``UA1_DLQ_<team>`` and delete both legacy streams.
+    """Shared Stage-7 drain state machine for both unit tests and live upgrades (C04/C13).
 
-    Checks existence of both ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER``. When ``<prefix>_WORK``
-    holds messages, verifies ``UA1_DLQ_<team>`` capacity before mutating anything, sets aside each
-    message with ``reason="upgrade_old_format"``, persists its administrator notice via
-    ``on_issue_set_aside`` BEFORE deleting that sequence, removes obsolete ``lead_<team>`` consumers,
-    and deletes both ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` cleanly.
-
-    Returns ``(set_aside_count, deleted_consumer_count, legacy_streams_deleted, issues)``.
+    Checks both ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` first; returns zeros without
+    invoking ``setter_factory`` when neither exists. Scans ``<prefix>_WORK`` if present; only
+    when messages are found, checks ``UA1_DLQ_<team>`` room, awaits ``setter_factory()``, and
+    sets aside + persists each pending notice before ``delete_msg``. Finally deletes obsolete
+    ``lead_<team>`` consumers and deletes both legacy streams.
     """
 
-    moment = _utc(now) if now is not None else datetime.now(timezone.utc)
-    del user_queue_name
     prefix = _legacy_prefix(team_id, subject_prefix)
     work_stream = legacy_work_stream_name(team_id, subject_prefix)
     dead_letter_stream = legacy_dead_letter_stream_name(team_id, subject_prefix)
@@ -1898,13 +1893,14 @@ async def drain_legacy_work_stream_with_host(
     moved_messages: list[_ScannedWorkMessage] = []
     if work_exists:
         moved_messages, work_exists = await _scan_stream_messages(
-            js, stream_name=work_stream, prefix=prefix, fallback_now=moment
+            js, stream_name=work_stream, prefix=prefix, fallback_now=now
         )
 
     set_aside_count = 0
     issues: list[GatewayWorkUpgradeIssue] = []
     if moved_messages:
         await _check_dlq_room(js, team_id=team_id, moved_messages=moved_messages)
+        setter = await setter_factory()
         set_aside_count, issues = await _set_aside_scanned_work_messages(
             js=js,
             setter=setter,
@@ -1929,6 +1925,37 @@ async def drain_legacy_work_stream_with_host(
         dead_letter_exists=dead_letter_exists,
     )
     return set_aside_count, deleted_consumers, deleted_streams, issues
+
+
+async def drain_legacy_work_stream_with_host(
+    *,
+    js: Any,
+    setter: DeadLetterSetter,
+    team_id: str,
+    subject_prefix: str | None,
+    user_queue_name: str | None = None,
+    now: datetime | None = None,
+    on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
+) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+    """Drain every remaining message from ``<prefix>_WORK`` into ``UA1_DLQ_<team>`` and delete both legacy streams.
+
+    Returns ``(set_aside_count, deleted_consumer_count, legacy_streams_deleted, issues)``.
+    """
+
+    moment = _utc(now) if now is not None else datetime.now(timezone.utc)
+    del user_queue_name
+
+    async def _use_existing_setter() -> DeadLetterSetter:
+        return setter
+
+    return await _drain_and_delete_legacy_streams(
+        js=js,
+        setter_factory=_use_existing_setter,
+        team_id=team_id,
+        subject_prefix=subject_prefix,
+        now=moment,
+        on_issue_set_aside=on_issue_set_aside,
+    )
 
 
 async def _drain_legacy_work_stream_live(
@@ -1967,25 +1994,8 @@ async def _drain_legacy_work_stream_live(
     await adapter.connect()
     try:
         js = _jetstream_context(adapter.nats_connection)
-        prefix = _legacy_prefix(team_id, transport.subject_prefix)
-        work_stream = legacy_work_stream_name(team_id, transport.subject_prefix)
-        dead_letter_stream = legacy_dead_letter_stream_name(team_id, transport.subject_prefix)
 
-        work_exists = await _jetstream_stream_exists(js, work_stream)
-        dead_letter_exists = await _jetstream_stream_exists(js, dead_letter_stream)
-        if not work_exists and not dead_letter_exists:
-            return 0, 0, 0, []
-
-        moved_messages: list[_ScannedWorkMessage] = []
-        if work_exists:
-            moved_messages, work_exists = await _scan_stream_messages(
-                js, stream_name=work_stream, prefix=prefix, fallback_now=now
-            )
-
-        set_aside_count = 0
-        issues: list[GatewayWorkUpgradeIssue] = []
-        if moved_messages:
-            await _check_dlq_room(js, team_id=team_id, moved_messages=moved_messages)
+        async def _build_live_setter() -> DeadLetterSetter:
             host = MessageHost(
                 config.layout,
                 gateway_profile(team_id),
@@ -1993,31 +2003,16 @@ async def _drain_legacy_work_stream_live(
                 logger=LOGGER,
             )
             live = await host.start(report=False)
-            setter = DeadLetterSetter(live, logger=LOGGER)
-            set_aside_count, issues = await _set_aside_scanned_work_messages(
-                js=js,
-                setter=setter,
-                team_id=team_id,
-                work_stream=work_stream,
-                moved_messages=moved_messages,
-                on_issue_set_aside=on_issue_set_aside,
-            )
+            return DeadLetterSetter(live, logger=LOGGER)
 
-        deleted_consumers = (
-            await _delete_obsolete_lead_consumers(
-                js, work_stream=work_stream, team_id=team_id, prefix=prefix
-            )
-            if work_exists
-            else 0
+        return await _drain_and_delete_legacy_streams(
+            js=js,
+            setter_factory=_build_live_setter,
+            team_id=team_id,
+            subject_prefix=transport.subject_prefix,
+            now=now,
+            on_issue_set_aside=on_issue_set_aside,
         )
-        deleted_streams = await _delete_legacy_streams(
-            js,
-            work_stream=work_stream,
-            dead_letter_stream=dead_letter_stream,
-            work_exists=work_exists,
-            dead_letter_exists=dead_letter_exists,
-        )
-        return set_aside_count, deleted_consumers, deleted_streams, issues
     finally:
         with contextlib.suppress(Exception):
             await adapter.close()

@@ -159,6 +159,7 @@ async def ensure_live_protocol1_streams(
     pool_types: Sequence[str] = (),
     create_team_view: bool = False,
     partitions: int = DEFAULT_PARTITION_COUNT,
+    storage: StorageType = StorageType.MEMORY,
 ) -> list[str]:
     """Create ``UA1_TEAM_WORK``, ``UA1_EDGE_WORK``, ``UA1_POOL_WORK``, ``UA1_DLQ``, needed ``UA1_PART`` streams, and optional pool consumers / team view."""
 
@@ -176,7 +177,7 @@ async def ensure_live_protocol1_streams(
                 config=StreamConfig(
                     name=spec.name,
                     subjects=list(cfg["subjects"]),
-                    storage=StorageType.MEMORY,
+                    storage=storage,
                     metadata=dict(cfg.get("metadata") or {}),
                 )
             )
