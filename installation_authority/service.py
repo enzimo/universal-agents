@@ -37,7 +37,8 @@ Rules from the message contract's README ("Installation traffic", "Trust over ti
   stay). A step that fails is tried again a minute later, except the forgetting, which
   notes the day it ran before it starts and so runs again the next day. When its NATS
   connection has closed for good it stops (``AuthorityDisconnected``), so its supervisor sees it.
-- **Only its own records count.** Every process shares one NATS login in this phase, so
+- **Only its own records count.** Every record read back from ``UA1_CERTS`` is verified
+  against the authority's own key as defense in depth alongside operator-mode permissions, so
   any of them can write ``UA1_CERTS``. The authority uses a record it reads there (the
   revocations record to sign again, a certificate to hand back) only when it verifies
   against the authority's own key; it never signs again what does not verify. It signs
@@ -128,9 +129,16 @@ from custom_transport.protocol1.joining import (
     HostProfile,
     certificate_agent_types,
 )
-from custom_transport.protocol1.live import LiveHost, ReplyWithAfterFlush, Unsupported, utc_now
+from custom_transport.protocol1.live import (
+    LiveHost,
+    ReplyWithAfterFlush,
+    Unsupported,
+    current_reply_subject,
+    utc_now,
+)
 from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt, user_credential_bytes
 from custom_transport.protocol1.nats_revocations_signal import (
+    SIGNAL_RESIGN_INTERVAL,
     NatsRevocationsSignalError,
     read_verified_nats_revocations_signal,
     write_nats_revocations_signal,
@@ -260,9 +268,10 @@ class InstallationAuthority:
         ``queues`` holds the streams' byte limits, the partition streams' per-subject cap and the
         operator's JetStream replica count (``transport.queues``, ``transport.replicas``), which
         the buckets use too. When ``nats_account_public_key`` and ``nats_account_signing_key``
-        are provided, join and renewal replies carry a NATS user JWT ``connection`` credential
-        ending after ``credential_lifetime_seconds`` (capped at the certificate's end); otherwise
-        hosts keep the shared login while credential size limits are still enforced.
+        are provided (every production operator-mode instance), join and renewal replies carry a
+        NATS user JWT ``connection`` credential ending after ``credential_lifetime_seconds``
+        (capped at the certificate's end); unit tests without signing keys still enforce
+        credential size limits.
         """
 
         if host_keys.runtime != AUTHORITY_RUNTIME:
@@ -304,8 +313,10 @@ class InstallationAuthority:
         self._pending_flush_revocations: dict[str, int] = {}
         # Whether startup re-sync of unexpired confirmed NATS key revocations succeeded (C01).
         self._startup_revocations_synced: bool = True
-        # Monotonic sequence for trust/nats-revocations.json across restarts (C07).
+        # Monotonic sequence, freshness, and retry state for trust/nats-revocations.json (C07/SEC-03/CON-06).
         self._nats_revocations_signal_sequence: int = 0
+        self._nats_revocations_signal_updated_at: Optional[datetime] = None
+        self._nats_revocations_signal_dirty: bool = False
         # Monotonic (sequence, digest) replay protection for partition_owner records (F13/SEC-07).
         self._held_partition_owners: dict[str, tuple[int, str]] = {}
         self._forgotten_at: Optional[datetime] = None
@@ -895,8 +906,12 @@ class InstallationAuthority:
                 break
 
     def _seed_nats_revocations_signal_sequence(self) -> None:
-        """Seed the monotonic signal sequence from any existing verified ``trust/nats-revocations.json`` (C07)."""
+        """Seed the monotonic signal sequence from the issue ledger and any verified ``trust/nats-revocations.json`` (C07/SEC-03)."""
 
+        self._nats_revocations_signal_sequence = max(
+            self._nats_revocations_signal_sequence,
+            self._ledger.nats_revocations_signal_sequence,
+        )
         if self._trust is None:
             return
         path = self.layout.trust_nats_revocations_path
@@ -906,7 +921,7 @@ class InstallationAuthority:
             return
         except NatsRevocationsSignalError as exc:
             self.logger.warning(
-                "Existing NATS revocations signal file could not be verified on startup; advancing sequence from wall clock. "
+                "Existing NATS revocations signal file could not be verified on startup; advancing sequence from ledger/clock. "
                 "event=nats_revocations_signal_seed_failed path=%s installation=%s error=%s",
                 path,
                 self.installation,
@@ -919,6 +934,7 @@ class InstallationAuthority:
         """Sign and write ``trust/nats-revocations.json`` with a strictly rising sequence (caller holds ``_issue_lock``)."""
 
         self._nats_revocations_signal_sequence = rising_sequence(self._nats_revocations_signal_sequence, now)
+        self._ledger.record_nats_revocations_signal_sequence(self._nats_revocations_signal_sequence)
         confirmed: dict[str, int] = {}
         if self.supports_instant_revocation and self._startup_revocations_synced:
             for key, confirmed_ts in self._ledger.confirmed_nats_revocations.items():
@@ -929,14 +945,37 @@ class InstallationAuthority:
                 except ValueError:
                     continue
                 confirmed[key] = confirmed_ts
-        write_nats_revocations_signal(
-            self.layout.trust_nats_revocations_path,
-            self.authority,
-            sequence=self._nats_revocations_signal_sequence,
-            supports_instant_revocation=self.supports_instant_revocation,
-            confirmed_revocations=confirmed,
-            now=now,
-        )
+        try:
+            self._ledger.save(now)
+            write_nats_revocations_signal(
+                self.layout.trust_nats_revocations_path,
+                self.authority,
+                sequence=self._nats_revocations_signal_sequence,
+                supports_instant_revocation=self.supports_instant_revocation,
+                confirmed_revocations=confirmed,
+                now=now,
+            )
+        except OSError as exc:
+            self._nats_revocations_signal_dirty = True
+            self.logger.warning(
+                "Could not write NATS revocations signal file; retrying on next upkeep tick. "
+                "event=nats_revocations_signal_write_failed path=%s installation=%s error=%s",
+                self.layout.trust_nats_revocations_path,
+                self.installation,
+                exc,
+            )
+            return
+        self._nats_revocations_signal_dirty = False
+        self._nats_revocations_signal_updated_at = now
+
+    def _nats_revocations_signal_due(self, now: datetime) -> bool:
+        if self._nats_revocations_signal_dirty or self._nats_revocations_signal_updated_at is None:
+            return True
+        return now - self._nats_revocations_signal_updated_at >= SIGNAL_RESIGN_INTERVAL
+
+    async def _refresh_nats_revocations_signal_step(self, now: datetime) -> None:
+        async with self._issue_lock:
+            self._write_nats_revocations_signal(now)
 
     async def _revoke_nats_key(
         self,
@@ -1337,6 +1376,8 @@ class InstallationAuthority:
              self._sync_active_nats_revocations, "nats_revocation_startup_reconcile_failed", next_check),
             (bool(self._unconfirmed_nats_revocations(now)), self._reconcile_nats_revocations,
              "nats_revocation_reconcile_failed", next_check),
+            (self._nats_revocations_signal_due(now), self._refresh_nats_revocations_signal_step,
+             "nats_revocations_signal_refresh_failed", next_check),
             (self._forget_due(now), self.forget, "authority_forget_failed",
              f"in {int(FORGET_INTERVAL.total_seconds() // 3600)} hours"),
             (self._dlq_sweep_due(now), self._sweep_delivery_limits_step, "authority_dlq_sweep_failed", next_check),
@@ -1613,7 +1654,7 @@ class InstallationAuthority:
         """The stored certificate of ``runtime`` with the highest membership epoch that this authority signed.
 
         A key whose record does not verify is skipped and counts for nothing: anyone with
-        the shared login can write one, at any epoch.
+        Records in ``UA1_CERTS`` are verified against the authority's key before use.
         """
 
         prefix = f"host.{self.installation}.{runtime}."
@@ -1916,7 +1957,7 @@ class InstallationAuthority:
         """Compute exact NATS user JWT byte size and optionally mint the signed ``connection`` credential.
 
         Always uses ``roles_permissions`` (S3 per-role partition filling) and ``max_credential_bytes``
-        so team services and the authority agree on credential fit even under shared NATS login.
+        so team services and the authority always agree on credential fit.
         """
 
         sorted_teams = tuple(sorted(set(teams)))
@@ -2206,7 +2247,16 @@ class InstallationAuthority:
             )
 
             bootstrap_revoke_until: Optional[int] = None
-            if bootstrap_key:
+            reply_subject = current_reply_subject()
+            # Only revoke the expected bootstrap key when the join actually arrived on that
+            # host's joining_host inbox (_INBOX.<runtime>.join.>), not when a host rejoined
+            # over its existing main K1 connection (CON-02). Direct unit calls (reply_subject=None)
+            # keep revoking it.
+            used_bootstrap_channel = (
+                reply_subject is None
+                or reply_subject.startswith(f"_INBOX.{runtime}.join.")
+            )
+            if bootstrap_key and used_bootstrap_channel:
                 if expected is not None and expected.bootstrap_nats_expires_at is not None:
                     bootstrap_revoke_until = int(expected.bootstrap_nats_expires_at.timestamp())
                 else:

@@ -170,7 +170,25 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
     if live is None:
         live = await host.start(report=False)
     lock = SingleInstanceLock.on_connection(host.nc, team, TEAM_SERVICES_RUNTIME, host.clock, host.logger)
-    if not await lock.acquire(stop):
+    # Keep standby team_services certificates and short-lived NATS JWTs renewed while waiting
+    # to acquire the lock, without publishing host liveness (CON-04/F-02).
+    standby_stop = asyncio.Event()
+    standby_upkeep: Optional[asyncio.Task[None]] = None
+    keep_trust_up = getattr(host, "keep_trust_up", None)
+    if callable(keep_trust_up):
+        standby_upkeep = asyncio.create_task(
+            keep_trust_up(standby_stop, sync_newest_certificate=True),
+            name="team-services-standby-upkeep",
+        )
+    try:
+        acquired = await lock.acquire(stop)
+    finally:
+        standby_stop.set()
+        if standby_upkeep is not None:
+            if not standby_upkeep.done():
+                standby_upkeep.cancel()
+            await asyncio.gather(standby_upkeep, return_exceptions=True)
+    if not acquired:
         return
     # The lease is kept from now on, through the preparation before serving: a slow catch-up must not let
     # it run out while a standby waits (module docstring).
@@ -228,8 +246,14 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
     await preparing
     assert host.records is not None  # start() made them
     sessions = SessionService(host.records, live.trust, live.identity.installation, host.clock, host.logger)
+    host_layout = getattr(host, "layout", None)
     nats_revocations_path = (
-        host.layout.trust_nats_revocations_path if getattr(host, "layout", None) is not None else None
+        host_layout.trust_nats_revocations_path if host_layout is not None else None
+    )
+    nats_revocations_state_path = (
+        host_layout.host_trust_dir(TEAM_SERVICES_RUNTIME) / "nats-revocations-reader-state.json"
+        if host_layout is not None
+        else None
     )
     partitions = PartitionService(
         host.records,
@@ -242,6 +266,7 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         credential_lifetime_seconds=credential_lifetime_seconds,
         credentials_enforced=credentials_enforced,
         nats_revocations_path=nats_revocations_path,
+        nats_revocations_state_path=nats_revocations_state_path,
         held_partition_owners=getattr(sessions, "held_partition_owners", None),
     )
     sessions.ensure_partitions = partitions.ensure_unowned_assigned
@@ -751,19 +776,12 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
     adapter = NatsTransportAdapter(config=transport_config(config), team_id=team, logger=_LOGGER,
                                    on_unexpected_close=unexpected_close.make_handler(
                                        _LOGGER, event="team_services_nats_close", stop=stop.set))
-    from custom_transport.protocol1.nats_operator import (
-        host_bootstrap_nats_path,
-        host_nats_credential_path,
-    )
+    from custom_transport.protocol1.nats_operator import has_host_nats_credentials
 
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
-    has_operator_creds = config.layout is not None and (
-        host_bootstrap_nats_path(config.layout, TEAM_SERVICES_RUNTIME).exists()
-        or host_nats_credential_path(config.layout, TEAM_SERVICES_RUNTIME).exists()
-    )
-    if not has_operator_creds:
+    if not has_host_nats_credentials(config.layout, TEAM_SERVICES_RUNTIME):
         _LOGGER.error(
             "Team services cannot start without operator-mode NATS credentials (bootstrap-nats.json "
             "or nats-credential.json); refusing unauthenticated NATS connection. "

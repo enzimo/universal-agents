@@ -5933,6 +5933,38 @@ def _storage_compact(args: argparse.Namespace) -> None:
         raise SystemExit(2)
 
 
+def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, int]:
+    """Read instance layout and partition count without mutating an unmigrated 0.9 instance_config.yaml (F5-02)."""
+
+    from default_values import TRANSPORT_DEFAULTS
+    from runtime_settings.instance_layout import InstanceLayout
+
+    config_path = Path(config_arg).expanduser().resolve()
+    if not config_path.exists():
+        raise SystemExit(f"Instance config not found: {config_path}")
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"Could not read instance config {config_path}: {exc}") from None
+    if not isinstance(raw, dict):
+        raise SystemExit(f"Instance config {config_path} must contain a YAML mapping.")
+    instance_root_raw = str(raw.get("instance_root_path") or "").strip()
+    instance_root = (
+        Path(instance_root_raw).expanduser().resolve()
+        if instance_root_raw
+        else config_path.parent.resolve()
+    )
+    transport = raw.get("transport") if isinstance(raw.get("transport"), dict) else {}
+    queues = transport.get("queues") if isinstance(transport.get("queues"), dict) else {}
+    raw_partitions = queues.get("partitions")
+    partitions = (
+        int(raw_partitions)
+        if raw_partitions is not None
+        else int(TRANSPORT_DEFAULTS.queues_partitions.value)
+    )
+    return InstanceLayout.at(instance_root), partitions
+
+
 def _nats_external_account_setup(args: argparse.Namespace) -> None:
     from custom_transport.protocol1.nats_operator import (
         account_signing_keys_path,
@@ -5940,13 +5972,20 @@ def _nats_external_account_setup(args: argparse.Namespace) -> None:
         load_nats_account_signing_keys,
         render_external_nats_account_settings,
     )
+    from custom_transport.protocol1.private_files import NotAPrivateFile, read_private_file
 
-    config_path = _ensure_instance_config_ready(args.config)
-    config = GatewayInstanceConfig.load(config_path)
-    layout = config.layout
+    layout, partitions = _read_external_setup_layout_and_partitions(args.config)
     signing_seed: Optional[str] = None
     if args.signing_seed_file:
-        signing_seed = Path(args.signing_seed_file).expanduser().read_text(encoding="utf-8").strip()
+        seed_path = Path(args.signing_seed_file).expanduser()
+        try:
+            signing_seed = read_private_file(seed_path).decode("utf-8").strip()
+        except NotAPrivateFile as exc:
+            raise SystemExit(
+                f"Signing seed file {seed_path} must be a regular file readable only by its owner (mode 0600): {exc}"
+            ) from None
+        except OSError as exc:
+            raise SystemExit(f"Could not read signing seed file {seed_path}: {exc}") from None
         if not signing_seed:
             raise SystemExit(f"Signing seed file is empty: {args.signing_seed_file}")
 
@@ -5971,7 +6010,7 @@ def _nats_external_account_setup(args: argparse.Namespace) -> None:
         render_external_nats_account_settings(
             keys.account_public_key,
             keys.signing_key.public_key,
-            partitions=config.transport.queues.partitions,
+            partitions=partitions,
         ),
         end="",
     )

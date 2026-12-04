@@ -185,6 +185,7 @@ class PartitionService:
         handover_seconds: Optional[int] = None,
         credentials_enforced: bool = True,
         nats_revocations_path: Optional[Path] = None,
+        nats_revocations_state_path: Optional[Path] = None,
         cut_off_grace_seconds: float = DEFAULT_CUT_OFF_GRACE_SECONDS,
         reconcile_interval_seconds: float = RECONCILE_INTERVAL_SECONDS,
         max_credential_bytes: Optional[int] = None,
@@ -207,6 +208,8 @@ class PartitionService:
                 nats_revocations_path,
                 trust,
                 installation,
+                clock=clock,
+                state_path=nats_revocations_state_path,
                 logger=logger,
             )
             if nats_revocations_path is not None
@@ -221,8 +224,8 @@ class PartitionService:
         )
         self._seen_live: set[str] = set()
         self._first_missing_at: dict[str, datetime] = {}
-        # Last verified host liveness record and its expiry per runtime, so a forged/tampered
-        # or forged-deleted record written under the shared NATS login cannot immediately evict a live host (C29, F13).
+        # Last verified host liveness record and its expiry per runtime, so an unverified or
+        # missing record cannot immediately evict a live host (C29, F13).
         self._last_verified_hosts: dict[str, tuple[LivePartitionHost, datetime]] = {}
         self._planned_targets: dict[int, str] = {}
         # Maps (partition, host, assigned_at) -> highest host membership_epoch observed in UA1_CERTS
@@ -376,6 +379,26 @@ class PartitionService:
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 
+    async def _wait_for_event_or_stop(self, event: asyncio.Event, stop: asyncio.Event) -> bool:
+        """Wait until ``event`` or ``stop`` is set; return whether ``stop`` fired."""
+
+        wait_event = asyncio.create_task(event.wait())
+        wait_stop = asyncio.create_task(stop.wait())
+        try:
+            _done, pending = await asyncio.wait(
+                {wait_event, wait_stop},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            wait_event.cancel()
+            wait_stop.cancel()
+            await asyncio.gather(wait_event, wait_stop, return_exceptions=True)
+            raise
+        return stop.is_set()
+
     async def _watch_nats_revocations(self, stop: asyncio.Event) -> None:
         """Poll the authority-signed NATS revocations signal file while any partition is in ``RELEASED`` state."""
 
@@ -384,22 +407,7 @@ class PartitionService:
             return
         while not stop.is_set():
             if not self._has_pending_releases:
-                wait_pending = asyncio.create_task(self._pending_releases_event.wait())
-                wait_stop = asyncio.create_task(stop.wait())
-                try:
-                    _done, pending = await asyncio.wait(
-                        {wait_pending, wait_stop},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                except asyncio.CancelledError:
-                    wait_pending.cancel()
-                    wait_stop.cancel()
-                    await asyncio.gather(wait_pending, wait_stop, return_exceptions=True)
-                    raise
-                if stop.is_set():
+                if await self._wait_for_event_or_stop(self._pending_releases_event, stop):
                     return
                 self._pending_releases_event.clear()
                 if reader.changed():

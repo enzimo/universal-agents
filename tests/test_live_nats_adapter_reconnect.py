@@ -24,6 +24,7 @@ from custom_transport.nats_adapter import (
 )
 from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
 from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
     BundledNatsOperatorKeys,
     NatsAccountSigningKeys,
     ensure_bundled_nats_operator_keys,
@@ -116,6 +117,7 @@ class _RestartableNatsServer:
                 name="live-test-sys",
                 jetstream_enabled=False,
                 credential_source=sys_source,
+                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
             )
         )
         await sys_adapter.connect()

@@ -386,8 +386,8 @@ waiting in the Inbox are decided first; from 0.9 to 0.10, the team id and agent
 types must fit 24 characters and waiting agent ids 32 (an instance keeps its
 team id, so a team whose id does not fit moves through the team transfer under
 a new team id the owner chooses at import; a team transfer keeps agent types,
-so rename a long one on 0.9 before exporting), remove any legacy `NATS_USER`
-and `NATS_PASSWORD` (and `*_FILE`) variables from `team.env`, Compose, and
+so rename a long one on 0.9 before exporting), remove any legacy `NATS_USER`,
+`NATS_PASSWORD`, and `NATS_CREDENTIALS_FILE` (and `*_FILE`) variables from `team.env`, Compose, and
 Docker secrets (shared NATS login was deleted in 0.10 and is refused at
 startup), each team needs about 3 GiB free on the disk for its message streams,
 an external NATS server must be configured in operator mode via

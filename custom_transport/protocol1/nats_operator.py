@@ -16,6 +16,7 @@ contracts/messages/v1/README.md ("NATS users and the account", decisions 88, 89,
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -42,11 +43,11 @@ from runtime_settings.instance_layout import InstanceLayout
 
 NATS_ACCOUNT_SIGNING_FILENAME = "nats-account-signing.json"
 NATS_BUNDLED_OPERATOR_FILENAME = "nats-bundled-operator.json"
-AUTHORITY_NATS_CREDENTIAL_FILENAME = "authority-nats.json"
 HOST_BOOTSTRAP_NATS_FILENAME = "bootstrap-nats.json"
 HOST_NATS_CREDENTIAL_FILENAME = "nats-credential.json"
 READER_NATS_KEY_FILENAME = "nats-key.json"
 READER_NATS_CREDENTIAL_FILENAME = "nats-credential.json"
+AUTHORITY_SYS_RUNTIME = "authority-sys"
 
 _FILE_VERSION = 1
 _READER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -54,6 +55,23 @@ _READER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # newer account JWTs (carrying confirmed revocations) persisted in the FULL resolver jwt/ dir (C01).
 PRELOAD_ISSUED_AT = 1
 CONNECT_LINE_ROOM_BYTES = 4096
+_LOGGER = logging.getLogger(__name__)
+
+
+def required_max_control_line() -> int:
+    """Minimum ``max_control_line`` fitting the largest host JWT plus CONNECT framing (ARCH-04)."""
+
+    return max_credential_bytes() + CONNECT_LINE_ROOM_BYTES
+
+
+def _validate_reader_id(value: str, *, label: str) -> None:
+    if not isinstance(value, str) or not _READER_ID_RE.fullmatch(value) or value.startswith(("x-", "_")):
+        raise ValueError(f"Not a {label}: {value!r}")
+
+
+def _jwt_window(lifetime_seconds: int, now_ts: Optional[int] = None) -> tuple[int, int]:
+    iat = int(time.time()) if now_ts is None else int(now_ts)
+    return iat, iat + max(1, int(lifetime_seconds))
 
 
 @dataclass(frozen=True)
@@ -164,16 +182,20 @@ def bundled_operator_keys_path(layout: InstanceLayout) -> Path:
     return layout.trust_authority_dir / NATS_BUNDLED_OPERATOR_FILENAME
 
 
-def authority_nats_credential_path(layout: InstanceLayout) -> Path:
-    return layout.trust_authority_dir / AUTHORITY_NATS_CREDENTIAL_FILENAME
-
-
 def host_bootstrap_nats_path(layout: InstanceLayout, runtime: str) -> Path:
     return layout.host_trust_dir(runtime) / HOST_BOOTSTRAP_NATS_FILENAME
 
 
 def host_nats_credential_path(layout: InstanceLayout, runtime: str) -> Path:
     return layout.host_trust_dir(runtime) / HOST_NATS_CREDENTIAL_FILENAME
+
+
+def has_host_nats_credentials(layout: Optional[InstanceLayout], runtime: str) -> bool:
+    """Whether ``runtime`` has an operator-mode bootstrap or persisted NATS credential on disk."""
+
+    if layout is None:
+        return False
+    return host_bootstrap_nats_path(layout, runtime).exists() or host_nats_credential_path(layout, runtime).exists()
 
 
 def reader_nats_key_path(layout: InstanceLayout, reader_id: str) -> Path:
@@ -225,7 +247,8 @@ def ensure_bundled_nats_operator_keys(
             exclusive=True,
         )
     operator_keys = load_bundled_nats_operator_keys(layout)
-    assert operator_keys is not None
+    if operator_keys is None:
+        raise KeyFileError(f"Bundled NATS operator keys at {op_path} disappeared during initialization.")
 
     created_signing = False
     if not signing_path.exists():
@@ -417,23 +440,46 @@ def sign_installation_account_jwt(
     )
 
 
+def system_user_permissions(
+    account_public_key: str,
+    *,
+    sys_runtime: str = AUTHORITY_SYS_RUNTIME,
+) -> dict[str, Any]:
+    """Least-privilege ``$SYS`` account permissions for ``OperatorModeRevoker`` (SEC-02)."""
+
+    nkeys.account_public_key_bytes(account_public_key)
+    _validate_reader_id(sys_runtime, label="$SYS runtime id")
+    return {
+        "publish": [
+            "$SYS.REQ.CLAIMS.UPDATE",
+            "$SYS.REQ.SERVER.PING.ACCOUNTZ",
+            f"$SYS.REQ.ACCOUNT.{account_public_key}.CLAIMS.LOOKUP",
+        ],
+        "subscribe": [
+            f"_INBOX.{sys_runtime}.>",
+        ],
+    }
+
+
 def sign_system_user_jwt(
     operator_keys: BundledNatsOperatorKeys,
     *,
+    account_public_key: Optional[str] = None,
     lifetime_seconds: int,
+    sys_runtime: str = AUTHORITY_SYS_RUNTIME,
     name: str = "installation-authority-sys",
     now_ts: Optional[int] = None,
 ) -> tuple[str, int]:
-    """Sign a short-lived ``$SYS`` account user JWT for ``OperatorModeRevoker`` (C05)."""
+    """Sign a short-lived, least-privilege ``$SYS`` account user JWT for ``OperatorModeRevoker`` (C05/SEC-02)."""
 
-    iat = int(time.time()) if now_ts is None else int(now_ts)
-    exp = iat + max(1, int(lifetime_seconds))
+    target_account = account_public_key or operator_keys.account_key.public_key
+    iat, exp = _jwt_window(lifetime_seconds, now_ts)
     token = encode_user_jwt(
         operator_keys.system_signing_key,
         operator_keys.system_account_key.public_key,
         operator_keys.system_user_key.public_key,
         name,
-        None,
+        system_user_permissions(target_account, sys_runtime=sys_runtime),
         issued_at=iat,
         expires_at=exp,
     )
@@ -446,8 +492,7 @@ def sign_system_user_jwt(
 def trust_reader_permissions(reader_id: str) -> dict[str, Any]:
     """Read-only ``KV_UA1_CERTS`` NATS permissions for non-host trust verifiers (broker, CLI)."""
 
-    if not isinstance(reader_id, str) or not _READER_ID_RE.fullmatch(reader_id) or reader_id.startswith(("x-", "_")):
-        raise ValueError(f"Not a trust reader id: {reader_id!r}")
+    _validate_reader_id(reader_id, label="trust reader id")
     return {
         "publish": [
             "$JS.API.CONSUMER.CREATE.KV_UA1_CERTS",
@@ -475,8 +520,7 @@ def sign_authority_user_jwt(
 ) -> tuple[str, int]:
     """Sign a short-lived ``installation_authority`` NATS user JWT."""
 
-    iat = int(time.time()) if now_ts is None else int(now_ts)
-    exp = iat + max(1, int(lifetime_seconds))
+    iat, exp = _jwt_window(lifetime_seconds, now_ts)
     placement = HostPlacement(
         runtime=runtime,
         installation=installation,
@@ -495,6 +539,74 @@ def sign_authority_user_jwt(
     return token, exp
 
 
+def gateway_work_upgrade_permissions(
+    *,
+    team_id: str,
+    work_stream: str,
+    dead_letter_stream: str,
+    upgrade_runtime: str,
+) -> dict[str, Any]:
+    """Minimal Stage-7 ``upgrade gateway-work`` permissions on its own ephemeral inbox (SEC-04)."""
+
+    _validate_reader_id(upgrade_runtime, label="upgrade runtime id")
+    for label, value in (
+        ("team_id", team_id),
+        ("work_stream", work_stream),
+        ("dead_letter_stream", dead_letter_stream),
+    ):
+        if not value or any(ch in value for ch in ("*", ">", " ", "\t", "\n", "\r")):
+            raise ValueError(f"Invalid {label} for gateway-work upgrade permissions: {value!r}")
+    return {
+        "publish": [
+            f"$JS.API.STREAM.INFO.{work_stream}",
+            f"$JS.API.STREAM.MSG.GET.{work_stream}",
+            f"$JS.API.STREAM.MSG.DELETE.{work_stream}",
+            f"$JS.API.STREAM.DELETE.{work_stream}",
+            f"$JS.API.CONSUMER.NAMES.{work_stream}",
+            f"$JS.API.CONSUMER.DELETE.{work_stream}.*",
+            f"$JS.API.STREAM.INFO.{dead_letter_stream}",
+            f"$JS.API.STREAM.DELETE.{dead_letter_stream}",
+            f"$JS.API.STREAM.INFO.UA1_DLQ_{team_id}",
+            f"ua.v1.{team_id}.authority.dlq.raw.*",
+            f"ua.v1.{team_id}.authority.dlq.notice.*",
+        ],
+        "subscribe": [
+            f"_INBOX.{upgrade_runtime}.>",
+        ],
+    }
+
+
+def sign_gateway_work_upgrade_jwt(
+    account_signing_keys: NatsAccountSigningKeys,
+    *,
+    team_id: str,
+    work_stream: str,
+    dead_letter_stream: str,
+    upgrade_runtime: str,
+    user_public_key: str,
+    lifetime_seconds: int = 300,
+    now_ts: Optional[int] = None,
+) -> tuple[str, int]:
+    """Sign a short-lived least-privilege Stage-7 ``upgrade gateway-work`` user JWT (SEC-04)."""
+
+    iat, exp = _jwt_window(lifetime_seconds, now_ts)
+    token = encode_user_jwt(
+        account_signing_keys.signing_key,
+        account_signing_keys.account_public_key,
+        user_public_key,
+        upgrade_runtime,
+        gateway_work_upgrade_permissions(
+            team_id=team_id,
+            work_stream=work_stream,
+            dead_letter_stream=dead_letter_stream,
+            upgrade_runtime=upgrade_runtime,
+        ),
+        issued_at=iat,
+        expires_at=exp,
+    )
+    return token, exp
+
+
 def sign_joining_host_jwt(
     account_signing_keys: NatsAccountSigningKeys,
     *,
@@ -506,8 +618,7 @@ def sign_joining_host_jwt(
 ) -> tuple[str, int]:
     """Sign a short-lived pre-join ``joining_host`` NATS user JWT scoped to ``_INBOX.<runtime>.join.>``."""
 
-    iat = int(time.time()) if now_ts is None else int(now_ts)
-    exp = iat + max(1, int(lifetime_seconds))
+    iat, exp = _jwt_window(lifetime_seconds, now_ts)
     placement = HostPlacement(runtime=runtime, installation=installation, teams=())
     filled = roles_permissions([role_permissions("joining_host")], placement)
     token = encode_user_jwt(
@@ -525,8 +636,7 @@ def sign_joining_host_jwt(
 def cli_inspector_permissions(cli_runtime: str) -> dict[str, Any]:
     """Minimal read-only JetStream inspection permissions for one-shot CLI ``UserGateway`` runs (C04)."""
 
-    if not isinstance(cli_runtime, str) or not _READER_ID_RE.fullmatch(cli_runtime) or cli_runtime.startswith(("x-", "_")):
-        raise ValueError(f"Not a CLI runtime id: {cli_runtime!r}")
+    _validate_reader_id(cli_runtime, label="CLI runtime id")
     return {
         "publish": [
             "$JS.API.INFO",
@@ -548,8 +658,7 @@ def sign_cli_inspector_jwt(
 ) -> tuple[str, int]:
     """Sign a short-lived read-only JetStream inspection NATS user JWT for a one-shot CLI run (C04)."""
 
-    iat = int(time.time()) if now_ts is None else int(now_ts)
-    exp = iat + max(1, int(lifetime_seconds))
+    iat, exp = _jwt_window(lifetime_seconds, now_ts)
     token = encode_user_jwt(
         account_signing_keys.signing_key,
         account_signing_keys.account_public_key,
@@ -572,8 +681,7 @@ def sign_trust_reader_jwt(
 ) -> tuple[str, int]:
     """Sign a short-lived read-only ``UA1_CERTS`` NATS user JWT for ``reader_id``."""
 
-    iat = int(time.time()) if now_ts is None else int(now_ts)
-    exp = iat + max(1, int(lifetime_seconds))
+    iat, exp = _jwt_window(lifetime_seconds, now_ts)
     token = encode_user_jwt(
         account_signing_keys.signing_key,
         account_signing_keys.account_public_key,
@@ -586,57 +694,49 @@ def sign_trust_reader_jwt(
     return token, exp
 
 
-def write_authority_nats_credential(
-    layout: InstanceLayout,
-    account_signing_keys: NatsAccountSigningKeys,
+def _write_stored_nats_credential(
+    path: Path,
     *,
-    user_public_key: str,
-    installation: str,
-    teams: Sequence[str],
-    lifetime_seconds: int,
-    now: Optional[datetime] = None,
+    owner: str,
+    nats_public_key: str,
+    jwt: str,
+    expires_at: datetime,
 ) -> StoredNatsJwtCredential:
-    """Write ``trust/authority/authority-nats.json`` (0600) with a fresh authority user JWT."""
-
-    now_dt = datetime.now(timezone.utc) if now is None else now
-    token, exp = sign_authority_user_jwt(
-        account_signing_keys,
-        user_public_key=user_public_key,
-        installation=installation,
-        teams=teams,
-        lifetime_seconds=lifetime_seconds,
-        now_ts=int(now_dt.timestamp()),
-    )
-    expires_at = datetime.fromtimestamp(exp, tz=timezone.utc)
+    nkeys.public_key_bytes(nats_public_key)
     _write_json_private(
-        authority_nats_credential_path(layout),
+        path,
         {
             "version": _FILE_VERSION,
-            "owner": "authority",
-            "nats_public_key": user_public_key,
-            "jwt": token,
+            "owner": owner,
+            "nats_public_key": nats_public_key,
+            "jwt": jwt,
             "expires_at": format_timestamp(expires_at),
         },
     )
-    return StoredNatsJwtCredential("authority", user_public_key, token, expires_at)
+    return StoredNatsJwtCredential(owner, nats_public_key, jwt, expires_at)
 
 
-def load_authority_nats_credential(layout: InstanceLayout) -> StoredNatsJwtCredential:
-    path = authority_nats_credential_path(layout)
-    document = _read_private_json(path, missing_hint="The launcher writes it before starting the authority.")
+def _load_stored_nats_credential(
+    path: Path,
+    *,
+    expected_owner: str,
+    label: str,
+    missing_hint: str,
+) -> StoredNatsJwtCredential:
+    document = _read_private_json(path, missing_hint=missing_hint)
     try:
-        if document["owner"] != "authority":
-            raise KeyFileError(f"Authority NATS credential {path} belongs to {document['owner']!r}, not 'authority'.")
+        if document["owner"] != expected_owner:
+            raise KeyFileError(f"{label} {path} belongs to {document['owner']!r}, not {expected_owner!r}.")
         pub = str(document["nats_public_key"])
         nkeys.public_key_bytes(pub)
         return StoredNatsJwtCredential(
-            owner="authority",
+            owner=expected_owner,
             nats_public_key=pub,
             jwt=str(document["jwt"]),
             expires_at=parse_timestamp(str(document["expires_at"])),
         )
     except (KeyError, TypeError, ValueError) as error:
-        raise KeyFileError(f"Authority NATS credential {path} is damaged: {error}") from error
+        raise KeyFileError(f"{label} {path} is damaged: {error}") from error
 
 
 def write_host_bootstrap_nats_credential(
@@ -715,18 +815,13 @@ def write_host_nats_credential(
 ) -> StoredNatsJwtCredential:
     """Persist a host's authority-issued NATS user JWT in ``trust/hosts/<runtime>/nats-credential.json`` (0600)."""
 
-    nkeys.public_key_bytes(nats_public_key)
-    _write_json_private(
+    return _write_stored_nats_credential(
         host_nats_credential_path(layout, runtime),
-        {
-            "version": _FILE_VERSION,
-            "owner": runtime,
-            "nats_public_key": nats_public_key,
-            "jwt": jwt,
-            "expires_at": format_timestamp(expires_at),
-        },
+        owner=runtime,
+        nats_public_key=nats_public_key,
+        jwt=jwt,
+        expires_at=expires_at,
     )
-    return StoredNatsJwtCredential(runtime, nats_public_key, jwt, expires_at)
 
 
 def load_host_nats_credential(layout: InstanceLayout, runtime: str) -> Optional[StoredNatsJwtCredential]:
@@ -735,20 +830,12 @@ def load_host_nats_credential(layout: InstanceLayout, runtime: str) -> Optional[
     path = host_nats_credential_path(layout, runtime)
     if not path.exists():
         return None
-    document = _read_private_json(path, missing_hint="")
-    try:
-        if document["owner"] != runtime:
-            raise KeyFileError(f"Host NATS credential {path} belongs to {document['owner']!r}, not {runtime!r}.")
-        pub = str(document["nats_public_key"])
-        nkeys.public_key_bytes(pub)
-        return StoredNatsJwtCredential(
-            owner=runtime,
-            nats_public_key=pub,
-            jwt=str(document["jwt"]),
-            expires_at=parse_timestamp(str(document["expires_at"])),
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise KeyFileError(f"Host NATS credential {path} is damaged: {error}") from error
+    return _load_stored_nats_credential(
+        path,
+        expected_owner=runtime,
+        label="Host NATS credential",
+        missing_hint="",
+    )
 
 
 def ensure_trust_reader_nats_key(layout: InstanceLayout, reader_id: str) -> NatsSigningKey:
@@ -807,38 +894,23 @@ def write_trust_reader_nats_credential(
         now_ts=int(now_dt.timestamp()),
     )
     expires_at = datetime.fromtimestamp(exp, tz=timezone.utc)
-    _write_json_private(
+    return _write_stored_nats_credential(
         reader_nats_credential_path(layout, reader_id),
-        {
-            "version": _FILE_VERSION,
-            "owner": reader_id,
-            "nats_public_key": key.public_key,
-            "jwt": token,
-            "expires_at": format_timestamp(expires_at),
-        },
+        owner=reader_id,
+        nats_public_key=key.public_key,
+        jwt=token,
+        expires_at=expires_at,
     )
-    return StoredNatsJwtCredential(reader_id, key.public_key, token, expires_at)
 
 
 def load_trust_reader_nats_credential(layout: InstanceLayout, reader_id: str) -> StoredNatsJwtCredential:
     path = reader_nats_credential_path(layout, reader_id)
-    document = _read_private_json(
+    return _load_stored_nats_credential(
         path,
+        expected_owner=reader_id,
+        label="Trust reader credential",
         missing_hint=f"The launcher writes {path.name} before starting {reader_id!r}.",
     )
-    try:
-        if document["owner"] != reader_id:
-            raise KeyFileError(f"Trust reader credential {path} belongs to {document['owner']!r}, not {reader_id!r}.")
-        pub = str(document["nats_public_key"])
-        nkeys.public_key_bytes(pub)
-        return StoredNatsJwtCredential(
-            owner=reader_id,
-            nats_public_key=pub,
-            jwt=str(document["jwt"]),
-            expires_at=parse_timestamp(str(document["expires_at"])),
-        )
-    except (KeyError, TypeError, ValueError) as error:
-        raise KeyFileError(f"Trust reader credential {path} is damaged: {error}") from error
 
 
 def refresh_due_trust_reader_credentials(
@@ -848,36 +920,65 @@ def refresh_due_trust_reader_credentials(
     lifetime_seconds: int,
     now: Optional[datetime] = None,
 ) -> list[str]:
-    """Refresh every registered local trust reader under ``trust/readers/`` whose JWT passed 2/3 lifetime."""
+    """Refresh every registered local trust reader under ``trust/readers/`` whose JWT passed 2/3 lifetime.
+
+    Isolates per-reader errors, ignores symlinks or invalid directory names, and re-signs when
+    a reader's stored JWT public key no longer matches its NKey (F-06/SEC-07).
+    """
 
     readers_root = layout.trust_dir / "readers"
-    if not readers_root.is_dir():
+    if not readers_root.is_dir() or readers_root.is_symlink():
         return []
     now_dt = datetime.now(timezone.utc) if now is None else now
     refresh_margin = timedelta(seconds=max(1.0, float(lifetime_seconds) / 3.0))
     refreshed: list[str] = []
     for entry in sorted(readers_root.iterdir()):
-        if not entry.is_dir() or not (entry / READER_NATS_KEY_FILENAME).is_file():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        key_path = entry / READER_NATS_KEY_FILENAME
+        if key_path.is_symlink() or not key_path.is_file():
             continue
         reader_id = entry.name
+        try:
+            _validate_reader_id(reader_id, label="trust reader id")
+            reader_key = load_trust_reader_nats_key(layout, reader_id)
+        except (KeyFileError, OSError, ValueError) as exc:
+            _LOGGER.warning(
+                "Skipping trust reader with invalid id or unreadable key during credential refresh. "
+                "event=trust_reader_refresh_skipped reader=%s error=%s",
+                reader_id,
+                exc,
+            )
+            continue
         needs_refresh = True
         cred_path = entry / READER_NATS_CREDENTIAL_FILENAME
-        if cred_path.is_file():
+        if cred_path.is_file() and not cred_path.is_symlink():
             try:
                 current = load_trust_reader_nats_credential(layout, reader_id)
-                if current.expires_at - now_dt > refresh_margin:
+                if (
+                    current.nats_public_key == reader_key.public_key
+                    and current.expires_at - now_dt > refresh_margin
+                ):
                     needs_refresh = False
             except KeyFileError:
                 needs_refresh = True
         if needs_refresh:
-            write_trust_reader_nats_credential(
-                layout,
-                account_signing_keys,
-                reader_id=reader_id,
-                lifetime_seconds=lifetime_seconds,
-                now=now_dt,
-            )
-            refreshed.append(reader_id)
+            try:
+                write_trust_reader_nats_credential(
+                    layout,
+                    account_signing_keys,
+                    reader_id=reader_id,
+                    lifetime_seconds=lifetime_seconds,
+                    now=now_dt,
+                )
+                refreshed.append(reader_id)
+            except (KeyFileError, OSError, ValueError) as exc:
+                _LOGGER.warning(
+                    "Could not refresh trust reader NATS credential; continuing with remaining readers. "
+                    "event=trust_reader_refresh_failed reader=%s error=%s",
+                    reader_id,
+                    exc,
+                )
     return refreshed
 
 
@@ -901,7 +1002,7 @@ def render_external_nats_account_settings(
     nkeys.account_public_key_bytes(signing_public_key)
     check_partition_count(partitions)
     mappings = account_mappings(partitions)
-    control_line = max_credential_bytes() + CONNECT_LINE_ROOM_BYTES
+    control_line = required_max_control_line()
     jwt_mappings = {
         source: [{"subject": target, "weight": 100}]
         for source, target in sorted(mappings.items())

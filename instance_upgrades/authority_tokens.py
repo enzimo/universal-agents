@@ -1909,10 +1909,7 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
-    from custom_transport.protocol1.nats_operator import (
-        host_bootstrap_nats_path,
-        host_nats_credential_path,
-    )
+    from custom_transport.protocol1.nats_operator import has_host_nats_credentials
     from team_services.process import team_services_profile
 
     team_id = str(config.manager.team_id)
@@ -1928,11 +1925,7 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
             reply_inbox_runtime=runtime_name,
         )
         adapter = NatsTransportAdapter(config=cfg, team_id=team_id, logger=LOGGER)
-        has_operator_creds = (
-            host_bootstrap_nats_path(config.layout, runtime_name).exists()
-            or host_nats_credential_path(config.layout, runtime_name).exists()
-        )
-        if not has_operator_creds:
+        if not has_host_nats_credentials(config.layout, runtime_name):
             raise RuntimeError(
                 f"Operator-mode NATS credentials for host {runtime_name!r} are missing; "
                 "refusing unauthenticated authority-token upgrade connection."

@@ -11,7 +11,8 @@ import json
 import os
 import stat
 import time
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,14 +33,16 @@ from custom_transport.nats_adapter import (
 from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys, load_host_keys
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.nats_operator import (
-    authority_nats_credential_path,
+    AUTHORITY_SYS_RUNTIME,
     ensure_bundled_nats_operator_keys,
     host_bootstrap_nats_path,
     load_host_bootstrap_nats_credential,
+    load_nats_account_signing_keys,
     reader_nats_credential_path,
     reader_nats_key_path,
     sign_authority_user_jwt,
     sign_system_user_jwt,
+    write_host_bootstrap_nats_credential,
     write_trust_reader_nats_credential,
 )
 from custom_transport.protocol1.trust_reader import (
@@ -49,7 +52,7 @@ from custom_transport.protocol1.trust_reader import (
     trust_reader_transport_config,
 )
 from docker import message_hosts
-from installation_authority.expected_hosts import read_expected_hosts
+from installation_authority.expected_hosts import read_expected_hosts, write_expected_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
 from instance_upgrades.authority_tokens import _acquire_signing_identities_async
@@ -114,9 +117,8 @@ def test_prepare_message_host_trust_and_restart_refresh_mint_0600_operator_crede
     )
     assert installation
 
-    # Authority JWT, broker trust reader key+JWT, and per-host bootstrap JWTs exist with mode 0600.
+    # Broker trust reader key+JWT and per-host bootstrap JWTs exist with mode 0600.
     for path in (
-        authority_nats_credential_path(layout),
         reader_nats_key_path(layout, "secure-tool-broker"),
         reader_nats_credential_path(layout, "secure-tool-broker"),
         host_bootstrap_nats_path(layout, LEAD_HOST_RUNTIME),
@@ -137,7 +139,15 @@ def test_prepare_message_host_trust_and_restart_refresh_mint_0600_operator_crede
     gw_before = expected_initial[GATEWAY_RUNTIME].bootstrap_nats_public_key
     ts_before = expected_initial[TEAM_SERVICES_RUNTIME].bootstrap_nats_public_key
 
-    assert message_hosts.refresh_host_bootstrap_credentials(layout, (LEAD_HOST_RUNTIME,), lifetime_seconds=300) is True
+    # SEC-06: default refresh is a no-op when bootstrap creds are still fresh (> 1/3 lifetime).
+    assert message_hosts.refresh_host_bootstrap_credentials(layout, (LEAD_HOST_RUNTIME,), lifetime_seconds=300) is False
+    # C03 single-process restart refresh (force=True) updates only LEAD_HOST_RUNTIME, leaving gateway & team-services intact.
+    assert (
+        message_hosts.refresh_host_bootstrap_credentials(
+            layout, (LEAD_HOST_RUNTIME,), lifetime_seconds=300, force=True
+        )
+        is True
+    )
     expected_after_lead = read_expected_hosts(layout.trust_expected_hosts_path)
     assert expected_after_lead[LEAD_HOST_RUNTIME].bootstrap_nats_public_key != lead_before
     assert expected_after_lead[LEAD_HOST_RUNTIME].bootstrap_nats_public_key == load_host_bootstrap_nats_credential(
@@ -146,7 +156,8 @@ def test_prepare_message_host_trust_and_restart_refresh_mint_0600_operator_crede
     assert expected_after_lead[GATEWAY_RUNTIME].bootstrap_nats_public_key == gw_before
     assert expected_after_lead[TEAM_SERVICES_RUNTIME].bootstrap_nats_public_key == ts_before
 
-    # MessageServices.start() re-mints fresh bootstrap keys after after_authority_ready() returns.
+    # MessageServices.start() re-mints consumed/missing bootstrap keys after after_authority_ready() returns,
+    # while leaving still-fresh unused bootstrap keys untouched (SEC-06).
     after_called = False
     boot_before_hook: dict[str, str | None] = {}
 
@@ -156,6 +167,9 @@ def test_prepare_message_host_trust_and_restart_refresh_mint_0600_operator_crede
         exp_now = read_expected_hosts(layout.trust_expected_hosts_path)
         for rt in (LEAD_HOST_RUNTIME, TEAM_SERVICES_RUNTIME, GATEWAY_RUNTIME):
             boot_before_hook[rt] = exp_now[rt].bootstrap_nats_public_key
+        # Simulate Stage-6/7 consuming gateway & team-services bootstrap creds (which unlinks bootstrap-nats.json).
+        host_bootstrap_nats_path(layout, GATEWAY_RUNTIME).unlink()
+        host_bootstrap_nats_path(layout, TEAM_SERVICES_RUNTIME).unlink()
 
     monkeypatch.setattr(message_hosts, "start_installation_authority", lambda *a, **kw: SimpleNamespace(poll=lambda: None))
     monkeypatch.setattr(message_hosts, "start_team_services", lambda *a, **kw: SimpleNamespace(poll=lambda: None))
@@ -182,11 +196,12 @@ def test_prepare_message_host_trust_and_restart_refresh_mint_0600_operator_crede
     assert services.start() is True
     assert after_called is True
     exp_after_hook = read_expected_hosts(layout.trust_expected_hosts_path)
-    for rt in (LEAD_HOST_RUNTIME, TEAM_SERVICES_RUNTIME, GATEWAY_RUNTIME):
+    for rt in (TEAM_SERVICES_RUNTIME, GATEWAY_RUNTIME):
         assert exp_after_hook[rt].bootstrap_nats_public_key != boot_before_hook[rt]
         assert exp_after_hook[rt].bootstrap_nats_public_key == load_host_bootstrap_nats_credential(
             layout, rt
         ).nats_public_key
+    assert exp_after_hook[LEAD_HOST_RUNTIME].bootstrap_nats_public_key == boot_before_hook[LEAD_HOST_RUNTIME]
 
 
 # -- C04: CLI UserGateway offline local storage commands ------------------------------------------
@@ -293,6 +308,21 @@ def test_c22_run_supervised_refreshes_non_team_services_bootstrap_creds_before_s
     message_hosts.prepare_message_host_trust(
         layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=60
     )
+    # Simulate a 45s lease wait during start_team_services so non-team-services bootstrap creds
+    # are near expiry (< 1/3 lifetime remaining) when run_supervised spawns manager/workers/gateway.
+    signing_keys = load_nats_account_signing_keys(layout)
+    stale_now = datetime.now(timezone.utc) - timedelta(seconds=45)
+    for rt in (LEAD_HOST_RUNTIME, worker_runtime, GATEWAY_RUNTIME):
+        boot = write_host_bootstrap_nats_credential(
+            layout, signing_keys, runtime=rt, lifetime_seconds=60, now=stale_now
+        )
+        cur_exp = dict(read_expected_hosts(layout.trust_expected_hosts_path))
+        cur_exp[rt] = replace(
+            cur_exp[rt],
+            bootstrap_nats_public_key=boot.nats_public_key,
+            bootstrap_nats_expires_at=boot.expires_at,
+        )
+        write_expected_hosts(layout.trust_expected_hosts_path, cur_exp)
     before = read_expected_hosts(layout.trust_expected_hosts_path)
     before_keys = {rt: before[rt].bootstrap_nats_public_key for rt in hosts}
 
@@ -516,6 +546,7 @@ async def test_live_cp4_trust_reader_cli_gateway_and_upgrades_in_operator_mode(t
                 name="cp4-sys",
                 jetstream_enabled=False,
                 credential_source=sys_source,
+                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
             )
         )
         await auth_adapter.connect()
@@ -682,3 +713,346 @@ async def test_live_cp4_trust_reader_cli_gateway_and_upgrades_in_operator_mode(t
             if ad is not None:
                 await ad.close()
         _stop_proc(proc)
+
+
+# -- F2 (F5-01, F5-06): Live 0.9 non-operator ($G) -> 0.10 operator-mode Stage-7 cutover ---------
+
+
+@needs_nats_server
+@pytest.mark.asyncio
+async def test_live_f2_09_to_010_bundled_global_account_cutover_drains_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    """Empirical F2 (F5-01 + F5-06) proof on real NATS 2.15.3:
+    1. Start a real 0.9 non-operator nats-server using <service_root>/data and a retired
+       <service_root>/auth/credentials.json; create AGENTS_WORK + AGENTS_DEAD_LETTER and publish
+       a queued legacy work message; stop the 0.9 server (leaving jetstream/$G on disk).
+    2. Upgrade the exact same <service_root> via write_local_nats_server_config(): verify
+       retired auth/credentials.json is unlinked (F5-06).
+    3. Boot the 0.10 operator-mode nats-server on that same <service_root>/data store and start
+       InstallationAuthority.
+    4. Run _drain_legacy_work_stream_live(): verify the queued 0.9 message + notice land in
+       UA1_DLQ_<team>, <service_root>/data/jetstream/$G is removed, and a second call is an
+       idempotent no-op."""
+
+    import shutil
+    import socket
+    import subprocess
+    import nats as nats_lib
+    from docker.nats_service import write_local_nats_server_config
+    from instance_upgrades.gateway_work import legacy_dead_letter_stream_name, legacy_work_stream_name
+
+    nats_bin = shutil.which("nats-server")
+    assert nats_bin is not None
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    async def _wait_tcp(port: int, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                _r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.close()
+                await w.wait_closed()
+                return
+            except OSError:
+                await asyncio.sleep(0.05)
+        raise TimeoutError(f"nats-server did not open port {port}")
+
+    service_root = tmp_path / "nats_service"
+    store_dir = service_root / "data"
+    store_dir.mkdir(parents=True)
+    # Seed a retired 0.9 auth/credentials.json file to verify F5-06 removal during upgrade.
+    retired_creds = service_root / "auth" / "credentials.json"
+    retired_creds.parent.mkdir(parents=True, mode=0o700)
+    retired_creds.write_text('{"user": "old", "password": "secret"}\n', encoding="utf-8")
+    os.chmod(retired_creds, 0o600)
+
+    # 1. Run a real 0.9 non-operator nats-server and seed AGENTS_WORK + AGENTS_DEAD_LETTER.
+    port_09 = _free_port()
+    conf_09 = tmp_path / "nats_09.conf"
+    conf_09.write_text(
+        f'host: "127.0.0.1"\nport: {port_09}\njetstream: {{ store_dir: "{store_dir}" }}\n',
+        encoding="utf-8",
+    )
+    proc_09 = subprocess.Popen(
+        [nats_bin, "-c", str(conf_09)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        await _wait_tcp(port_09)
+        nc_09 = await nats_lib.connect(f"nats://127.0.0.1:{port_09}", allow_reconnect=False, connect_timeout=5)
+        try:
+            js_09 = nc_09.jetstream()
+            work_stream = legacy_work_stream_name(TEAM, "agents")
+            dl_stream = legacy_dead_letter_stream_name(TEAM, "agents")
+            await js_09.add_stream(name=work_stream, subjects=["agents.work.>"], storage="file")
+            await js_09.add_stream(name=dl_stream, subjects=["agents.dlq.>"], storage="file")
+            await js_09.publish(
+                f"agents.work.{TEAM}.lead",
+                json.dumps({"legacy_09": True, "id": "msg-from-09-global-account"}).encode("utf-8"),
+            )
+            await nc_09.flush(timeout=5)
+        finally:
+            await nc_09.close()
+    finally:
+        _stop_proc(proc_09)
+
+    legacy_global_dir = store_dir / "jetstream" / "$G"
+    assert legacy_global_dir.is_dir(), f"Expected 0.9 $G store at {legacy_global_dir}"
+
+    # 2. Upgrade the exact same service_root to 0.10 operator mode via write_local_nats_server_config.
+    config = _gateway_config(tmp_path, nats_url="nats://127.0.0.1:1")
+    config.transport.subject_prefix = "agents"
+    layout = config.layout
+    op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    op_conf = write_local_nats_server_config(
+        service_root,
+        operator_keys=op_keys,
+        account_signing_keys=signing_keys,
+        partitions=PARTITIONS,
+    )
+    assert not retired_creds.exists(), "write_local_nats_server_config must remove retired 0.9 auth/credentials.json"
+
+    # 3. Boot the 0.10 operator-mode nats-server pointing at the SAME store_dir.
+    port_10 = _free_port()
+    nats_url_10 = f"nats://127.0.0.1:{port_10}"
+    config.transport.nats_url = nats_url_10
+    config.transport.nats_servers = [nats_url_10]
+    proc_10 = subprocess.Popen(
+        [
+            nats_bin,
+            "-c",
+            str(op_conf),
+            "-a",
+            "127.0.0.1",
+            "-p",
+            str(port_10),
+            "-js",
+            "-sd",
+            str(store_dir),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    auth_adapter: NatsTransportAdapter | None = None
+    sys_adapter: NatsTransportAdapter | None = None
+    try:
+        await _wait_tcp(port_10)
+        hosts = {
+            GATEWAY_RUNTIME: message_hosts.expected_host(
+                layout, gateway_profile(TEAM), edges={TEAM: (GATEWAY_RUNTIME,)}
+            ),
+            TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, team_services_profile(TEAM)),
+        }
+        installation = message_hosts.prepare_message_host_trust(
+            layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
+        )
+        authority_keys, _ = ensure_authority_keys(layout, installation)
+        auth_host_keys = load_host_keys(layout, AUTHORITY_RUNTIME)
+        auth_jwt, _ = sign_authority_user_jwt(
+            signing_keys,
+            user_public_key=auth_host_keys.nats_public_key,
+            installation=installation,
+            teams=(TEAM,),
+            lifetime_seconds=300,
+        )
+        sys_jwt, _ = sign_system_user_jwt(op_keys, lifetime_seconds=300)
+        auth_adapter = NatsTransportAdapter(
+            config=NatsTransportConfig(
+                servers=[nats_url_10],
+                name="f2-authority",
+                jetstream_enabled=False,
+                credential_source=NatsJwtCredentialSource(auth_jwt, auth_host_keys.nats_signing_key()),
+                reply_inbox_runtime=AUTHORITY_RUNTIME,
+            )
+        )
+        sys_adapter = NatsTransportAdapter(
+            config=NatsTransportConfig(
+                servers=[nats_url_10],
+                name="f2-sys",
+                jetstream_enabled=False,
+                credential_source=NatsJwtCredentialSource(sys_jwt, op_keys.system_user_key),
+                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
+            )
+        )
+        await auth_adapter.connect()
+        await sys_adapter.connect()
+        revoker = OperatorModeRevoker(
+            op_keys.operator_signing_key,
+            AccountBaseClaims(
+                account_public_key=signing_keys.account_public_key,
+                signing_keys=(signing_keys.signing_key.public_key,),
+                mappings=account_mappings(PARTITIONS),
+            ),
+            sys_adapter.nats_connection,
+        )
+        authority = InstallationAuthority(
+            layout,
+            authority_keys,
+            auth_host_keys,
+            partitions=PARTITIONS,
+            queues=_queue_limits(),
+            nats_account_public_key=signing_keys.account_public_key,
+            nats_account_signing_key=signing_keys.signing_key,
+            credential_lifetime_seconds=300,
+            revoker=revoker,
+        )
+        await authority.start(auth_adapter.nats_connection, teams=(TEAM,))
+        # 4. Run Stage-7 drain against the upgraded 0.10 operator server + pre-0.10 store_dir.
+        set_aside, _deleted_consumers, deleted_streams, issues = await _drain_legacy_work_stream_live(
+            config,
+            now=datetime.now(timezone.utc),
+            bundled_nats_store_dir=store_dir,
+        )
+        assert set_aside == 1
+        assert deleted_streams == 2
+        assert len(issues) == 1
+        assert not legacy_global_dir.exists(), "Legacy $G directory must be removed after successful drain"
+
+        # Verify raw copy + notice landed in UA1_DLQ_<team> on the 0.10 operator server!
+        js_10 = auth_adapter.nats_connection.jetstream()
+        dlq_info = await js_10.stream_info(f"UA1_DLQ_{TEAM}")
+        assert dlq_info.state.messages >= 2
+        first_msg = await js_10.get_msg(f"UA1_DLQ_{TEAM}", seq=1)
+        second_msg = await js_10.get_msg(f"UA1_DLQ_{TEAM}", seq=2)
+        payloads = (first_msg.data.decode("utf-8", errors="replace"), second_msg.data.decode("utf-8", errors="replace"))
+        assert any("msg-from-09-global-account" in p for p in payloads)
+
+        # Re-running Stage-7 after $G removal is a clean idempotent no-op.
+        set_aside2, _dc2, deleted_streams2, issues2 = await _drain_legacy_work_stream_live(
+            config,
+            now=datetime.now(timezone.utc),
+            bundled_nats_store_dir=store_dir,
+        )
+        assert (set_aside2, deleted_streams2, issues2) == (0, 0, [])
+    finally:
+        for ad in (auth_adapter, sys_adapter):
+            if ad is not None:
+                await ad.close()
+        _stop_proc(proc_10)
+
+
+# -- F9 (F5-08, F-07): Headless launcher refuses retired NATS env vars before disk mutations ------
+
+
+@pytest.mark.parametrize(
+    "env_line",
+    [
+        "NATS_USER=legacy-user\n",
+        "NATS_PASSWORD=legacy-pass\n",
+        "NATS_CREDENTIALS_FILE=/tmp/old.creds\n",
+    ],
+)
+def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
+    tmp_path: Path, env_line: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 (F5-08, F-07): docker/launch_headless.py refuses retired NATS auth env vars from team.env
+    with exit code 2 BEFORE modifying instance_config.yaml, trust/, or protocol1-ids.json."""
+
+    from docker import launch_headless
+
+    instance_root = tmp_path / "instance"
+    instance_root.mkdir(parents=True)
+    config_path = instance_root / "instance_config.yaml"
+    original_yaml = (
+        "schema_version: 12\n"
+        "instance_name: legacy-09\n"
+        f"instance_root: {instance_root}\n"
+        "team_id: team_legacy\n"
+        "timezone: UTC\n"
+        "transport:\n"
+        "  nats_url: nats://127.0.0.1:4222\n"
+    )
+    config_path.write_text(original_yaml, encoding="utf-8")
+    env_path = tmp_path / "team.env"
+    env_path.write_text(env_line, encoding="utf-8")
+    monkeypatch.delenv("NATS_USER", raising=False)
+    monkeypatch.delenv("NATS_PASSWORD", raising=False)
+    monkeypatch.delenv("NATS_CREDENTIALS_FILE", raising=False)
+
+    import sys
+
+    monkeypatch.setattr(
+        sys, "argv", ["launch_headless.py", "--config", str(config_path), "--env", str(env_path)]
+    )
+    rc = launch_headless.main()
+    assert rc == 2
+    assert config_path.read_text(encoding="utf-8") == original_yaml
+    assert not (instance_root / "trust").exists()
+    assert not (instance_root / "protocol1-ids.json").exists()
+
+
+# -- F6 (F-06, SEC-07): refresh_due_trust_reader_credentials error isolation & symlink safety -----
+
+
+def test_f6_refresh_due_trust_reader_credentials_isolates_errors_and_skips_symlinks(
+    tmp_path: Path,
+) -> None:
+    """F6 (F-06, SEC-07): refresh_due_trust_reader_credentials skips symlinks and invalid reader
+    names, repairs a reader whose stored JWT pubkey mismatches its key file, and refreshes valid
+    due readers even when another reader directory is damaged."""
+
+    from custom_transport.protocol1.nats_operator import (
+        ensure_trust_reader_nats_key,
+        load_trust_reader_nats_credential,
+        refresh_due_trust_reader_credentials,
+        write_trust_reader_nats_credential,
+    )
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    _op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+    # 1. Valid due reader (near expiry -> should be refreshed).
+    write_trust_reader_nats_credential(
+        layout,
+        signing_keys,
+        reader_id="reader-ok",
+        lifetime_seconds=30,
+        now=now,
+    )
+    # 2. Reader whose stored JWT pubkey mismatches its key file (SEC-07 -> must repair).
+    write_trust_reader_nats_credential(
+        layout,
+        signing_keys,
+        reader_id="reader-mismatch",
+        lifetime_seconds=3600,
+        now=now,
+    )
+    from custom_transport.protocol1.private_files import write_private_file
+
+    mismatch_key = ensure_trust_reader_nats_key(layout, "reader-other")
+    key_doc = json.loads(reader_nats_key_path(layout, "reader-other").read_text(encoding="utf-8"))
+    key_doc["reader_id"] = "reader-mismatch"
+    write_private_file(
+        reader_nats_key_path(layout, "reader-mismatch"),
+        (json.dumps(key_doc) + "\n").encode("utf-8"),
+    )
+    # 3. Damaged reader with corrupt key JSON (must NOT abort refresh of sibling readers!).
+    damaged_dir = reader_nats_key_path(layout, "reader-damaged").parent
+    damaged_dir.mkdir(parents=True, exist_ok=True)
+    reader_nats_key_path(layout, "reader-damaged").write_text("{corrupt", encoding="utf-8")
+    os.chmod(reader_nats_key_path(layout, "reader-damaged"), 0o600)
+    # 4. Symlink entry under trust/readers (must be skipped safely).
+    readers_root = layout.trust_dir / "readers"
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    (readers_root / "reader-symlink").symlink_to(outside)
+
+    refreshed = refresh_due_trust_reader_credentials(
+        layout,
+        signing_keys,
+        lifetime_seconds=600,
+        now=now,
+    )
+    assert "reader-ok" in refreshed
+    assert "reader-mismatch" in refreshed
+    assert "reader-symlink" not in refreshed
+    assert "reader-damaged" not in refreshed
+    assert load_trust_reader_nats_credential(layout, "reader-mismatch").nats_public_key == mismatch_key.public_key
+    assert load_trust_reader_nats_credential(layout, "reader-ok").expires_at > now + timedelta(seconds=300)

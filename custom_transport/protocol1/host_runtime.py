@@ -50,6 +50,7 @@ over time", "State records"):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -81,7 +82,6 @@ from custom_transport.protocol1.host_keys import (
     discard_pending_nats_key,
     load_host_keys,
     promote_pending_nats_key,
-    rotate_nats_key,
     stage_pending_nats_key,
 )
 from custom_transport.protocol1.identity import HostIdentity
@@ -195,7 +195,7 @@ class MessageHost:
     _certificate_change: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Ephemeral staged NATS key used only when layout is None in unit tests without keys.json.
     _ephemeral_pending_nats_key: Optional[NatsSigningKey] = None
-    # Active NATS user connection credential issued by the authority (None under shared NATS login).
+    # Active operator-mode NATS user connection credential issued by the authority.
     connection: Optional[dict[str, Any]] = None
     credential_partitions: frozenset[int] = frozenset()
     credentials_issued: bool = False
@@ -229,48 +229,71 @@ class MessageHost:
         trust.store.contract_sha256 = self.contract_sha256
         self._trust = trust
         self._join_connection_recorded = None
+        owned_adapter = self.nc is None
         rotated_on_join = True
-        if self.nc is None:
-            if self.adapter is None:
-                raise RuntimeError("MessageHost.start() requires either a connected nc or an adapter.")
-            certificate, keys, rotated_on_join = await self._connect_and_join_with_adapter(keys, trust, now)
-        else:
-            # One identity: records are signed with what the live host signs frames with, so a
-            # renewal or a new join switches both at once. The records exist before the join, whose
-            # reply may name a certificate the host reads from UA1_CERTS (fetch_trust).
-            self.records = StateRecords.on_connection(
-                self.nc, lambda: self.identity, trust, fetch_trust=self.fetch_trust
-            )
-            try:
-                certificate, keys = await self._join_recovering_revoked_nats_key(keys, trust)
-            except JoinRefused as refused:
-                if refused.outcome == "protocol_mismatch":
-                    self.learned_other_contract(refused.accepted_contract_sha256, "join")
-                raise
-        self.live = LiveHost(self.nc, HostIdentity(keys, certificate), trust, clock=self.clock, logger=self.logger,
-                             fetch_trust=self.fetch_trust)
-        self._started_at = now
-        join_conn = self._join_connection_recorded
-        self._join_connection_recorded = None
-        if join_conn is not None:
-            await self._notify_credential_change(
-                join_conn,
-                self.credential_partitions,
-                rotated_nats_key=False,
-                rotate_adapter=rotated_on_join,
-            )
-        await self.refresh_trust()
-        if report:
-            await self.publish_liveness("accepting")
-        return self.live
+        rotated_nats_key = False
+        try:
+            if owned_adapter:
+                if self.adapter is None:
+                    raise RuntimeError("MessageHost.start() requires either a connected nc or an adapter.")
+                certificate, keys, rotated_on_join, rotated_nats_key = await self._connect_and_join_with_adapter(
+                    keys, trust, now
+                )
+            else:
+                # One identity: records are signed with what the live host signs frames with, so a
+                # renewal or a new join switches both at once. The records exist before the join, whose
+                # reply may name a certificate the host reads from UA1_CERTS (fetch_trust).
+                self.records = StateRecords.on_connection(
+                    self.nc, lambda: self.identity, trust, fetch_trust=self.fetch_trust
+                )
+                try:
+                    certificate, keys, rotated_nats_key = await self._join_recovering_revoked_nats_key(keys, trust)
+                except JoinRefused as refused:
+                    if refused.outcome == "protocol_mismatch":
+                        self.learned_other_contract(refused.accepted_contract_sha256, "join")
+                    raise
+            self.live = LiveHost(self.nc, HostIdentity(keys, certificate), trust, clock=self.clock, logger=self.logger,
+                                 fetch_trust=self.fetch_trust)
+            self._started_at = now
+            join_conn = self._join_connection_recorded
+            self._join_connection_recorded = None
+            if join_conn is not None:
+                await self._notify_credential_change(
+                    join_conn,
+                    self.credential_partitions,
+                    rotated_nats_key=rotated_nats_key,
+                    rotate_adapter=rotated_on_join,
+                )
+            await self.refresh_trust()
+            if report:
+                await self.publish_liveness("accepting")
+            return self.live
+        except BaseException:
+            if owned_adapter:
+                self.nc = None
+                self.records = None
+                self.live = None
+                if self.adapter is not None:
+                    with contextlib.suppress(Exception):
+                        await self.adapter.close()
+            raise
 
-    async def _connect_and_join_with_adapter(
+    def _has_usable_bootstrap_credential(self, runtime: str, now: datetime) -> bool:
+        if not host_bootstrap_nats_path(self.layout, runtime).exists():
+            return False
+        try:
+            boot = load_host_bootstrap_nats_credential(self.layout, runtime)
+        except KeyFileError:
+            return False
+        return boot.expires_at > now + timedelta(seconds=5)
+
+    async def _try_connect_persisted_credential(
         self,
         keys: Any,
         trust: PersistentTrustStore,
         now: datetime,
-    ) -> tuple[HostCertificate, Any, bool]:
-        """Two-phase operator-mode connect-after-join (C03): persisted credential or short-lived bootstrap join."""
+    ) -> Optional[tuple[HostCertificate, Any, bool, bool]]:
+        """Attempt to connect and join using a valid persisted ``nats-credential.json``."""
 
         assert self.adapter is not None
         runtime = self.profile.runtime
@@ -283,49 +306,85 @@ class MessageHost:
                 runtime,
                 exc,
             )
-            persisted = None
-        has_bootstrap = host_bootstrap_nats_path(self.layout, runtime).exists()
-        # Require at least 30s remaining when a fresh bootstrap credential is available so host.join
-        # cannot expire mid-handshake; when no bootstrap file exists, allow down to 5s (C16).
-        min_margin = timedelta(seconds=30 if has_bootstrap else 5)
+            return None
+        has_usable_bootstrap = self._has_usable_bootstrap_credential(runtime, now)
+        # Require at least 30s remaining when an unexpired bootstrap credential is available;
+        # otherwise allow down to 5s so single-process restarts reuse valid credentials (C16/F-03).
+        min_margin = timedelta(seconds=30 if has_usable_bootstrap else 5)
         if (
-            persisted is not None
-            and persisted.nats_public_key == keys.nats_public_key
-            and persisted.expires_at > now + min_margin
+            persisted is None
+            or persisted.nats_public_key != keys.nats_public_key
+            or persisted.expires_at <= now + min_margin
         ):
-            self.adapter.set_credential_source(NatsJwtCredentialSource(persisted.jwt, keys.nats_signing_key()))
-            try:
-                await self.adapter.connect()
-            except Exception as exc:
-                refused_creds = _is_credential_refusal(exc) or bool(
-                    getattr(self.adapter, "last_connect_refused_credentials", False)
-                )
-                await self.adapter.close()
-                if not refused_creds:
-                    raise
-                self.logger.info(
-                    "Persisted NATS host credential was refused; falling back to bootstrap join. "
-                    "event=protocol1_persisted_nats_cred_refused runtime=%s error=%s",
-                    runtime,
-                    exc,
-                )
-            else:
-                self.nc = self.adapter.nats_connection
-                self.records = StateRecords.on_connection(
-                    self.nc, lambda: self.identity, trust, fetch_trust=self.fetch_trust
-                )
-                try:
-                    certificate, keys = await self._join_recovering_revoked_nats_key(keys, trust)
-                except BaseException as exc:
-                    if isinstance(exc, JoinRefused) and exc.outcome == "protocol_mismatch":
-                        self.learned_other_contract(exc.accepted_contract_sha256, "join")
-                    self.nc = None
-                    self.records = None
-                    await self.adapter.close()
-                    raise
-                return certificate, keys, True
+            return None
+        self.adapter.set_credential_source(NatsJwtCredentialSource(persisted.jwt, keys.nats_signing_key()))
+        try:
+            await self.adapter.connect()
+        except Exception as exc:
+            refused_creds = _is_credential_refusal(exc) or bool(
+                getattr(self.adapter, "last_connect_refused_credentials", False)
+            )
+            await self.adapter.close()
+            if not refused_creds:
+                raise
+            self.logger.info(
+                "Persisted NATS host credential was refused; falling back to bootstrap join. "
+                "event=protocol1_persisted_nats_cred_refused runtime=%s error=%s",
+                runtime,
+                exc,
+            )
+            return None
+        self.nc = self.adapter.nats_connection
+        self.records = StateRecords.on_connection(
+            self.nc, lambda: self.identity, trust, fetch_trust=self.fetch_trust
+        )
+        # Arm planned rotation so if persisted-cred join recovers a revoked NATS key (K1 -> K2),
+        # immediate revocation of K1 reconnects cleanly instead of closing the client (F1).
+        planned = (
+            self.adapter.planned_credential_rotation()
+            if hasattr(self.adapter, "planned_credential_rotation")
+            else contextlib.nullcontext()
+        )
+        try:
+            async with planned:
+                certificate, keys, rotated_nats_key = await self._join_recovering_revoked_nats_key(keys, trust)
+                join_conn = self._join_connection_recorded
+                if join_conn is not None and join_conn.get("jwt"):
+                    self.live = LiveHost(
+                        self.nc,
+                        HostIdentity(keys, certificate),
+                        trust,
+                        clock=self.clock,
+                        logger=self.logger,
+                        fetch_trust=self.fetch_trust,
+                    )
+                    self._join_connection_recorded = None
+                    await self._notify_credential_change(
+                        join_conn,
+                        self.credential_partitions,
+                        rotated_nats_key=rotated_nats_key,
+                        rotate_adapter=True,
+                    )
+                    return certificate, keys, False, rotated_nats_key
+        except BaseException as exc:
+            if isinstance(exc, JoinRefused) and exc.outcome == "protocol_mismatch":
+                self.learned_other_contract(exc.accepted_contract_sha256, "join")
+            self.nc = None
+            self.records = None
+            self.live = None
+            await self.adapter.close()
+            raise
+        return certificate, keys, True, rotated_nats_key
 
-        # Bootstrap join over a short-lived joining_host connection (_INBOX.<runtime>.join), closed before main connect.
+    async def _connect_via_bootstrap_join(
+        self,
+        keys: Any,
+        trust: PersistentTrustStore,
+    ) -> tuple[HostCertificate, Any, bool, bool]:
+        """Bootstrap join over a short-lived ``joining_host`` connection, then connect main adapter."""
+
+        assert self.adapter is not None
+        runtime = self.profile.runtime
         bootstrap = load_host_bootstrap_nats_credential(self.layout, runtime)
         async with bootstrap_join_connection(
             self.adapter.config.servers,
@@ -335,7 +394,7 @@ class MessageHost:
             connect_timeout=self.adapter.config.connect_timeout,
         ) as join_nc:
             try:
-                certificate, keys = await self._join_recovering_revoked_nats_key(
+                certificate, keys, rotated_nats_key = await self._join_recovering_revoked_nats_key(
                     keys, trust, join_nc=join_nc, fetch_trust=None
                 )
             except JoinRefused as refused:
@@ -357,11 +416,28 @@ class MessageHost:
         )
         self.adapter.set_credential_source(NatsJwtCredentialSource(token, keys.nats_signing_key()))
         await self.adapter.connect()
+        # Remove the single-use bootstrap credential once the host's main credential is persisted
+        # and connected so later restarts do not skip valid persisted credentials for a revoked file (F-03).
+        with contextlib.suppress(OSError):
+            host_bootstrap_nats_path(self.layout, runtime).unlink(missing_ok=True)
         self.nc = self.adapter.nats_connection
         self.records = StateRecords.on_connection(
             self.nc, lambda: self.identity, trust, fetch_trust=self.fetch_trust
         )
-        return certificate, keys, False
+        return certificate, keys, False, rotated_nats_key
+
+    async def _connect_and_join_with_adapter(
+        self,
+        keys: Any,
+        trust: PersistentTrustStore,
+        now: datetime,
+    ) -> tuple[HostCertificate, Any, bool, bool]:
+        """Two-phase operator-mode connect-after-join (C03): persisted credential or short-lived bootstrap join."""
+
+        persisted_result = await self._try_connect_persisted_credential(keys, trust, now)
+        if persisted_result is not None:
+            return persisted_result
+        return await self._connect_via_bootstrap_join(keys, trust)
 
     def _record_join_connection(self, connection: Mapping[str, Any]) -> None:
         conn = dict(connection)
@@ -415,8 +491,8 @@ class MessageHost:
         profile: Optional[HostProfile] = None,
         join_nc: Any = None,
         fetch_trust: Any = ...,
-    ) -> tuple[HostCertificate, Any]:
-        """Join the installation, rotating a revoked stored NATS user key once (or promoting pending first) (C16)."""
+    ) -> tuple[HostCertificate, Any, bool]:
+        """Join the installation, staging and promoting a new NATS key only after join succeeds (C16/CON-02)."""
 
         target_profile = self.profile if profile is None else profile
         conn = self.nc if join_nc is None else join_nc
@@ -424,22 +500,33 @@ class MessageHost:
         try:
             certificate = await join(conn, keys, trust, target_profile, clock=self.clock, logger=self.logger,
                                      fetch_trust=trust_fetcher, on_connection=self._record_join_connection)
-            return certificate, keys
+            return certificate, keys, False
         except RequestRefused as refused:
             if refused.code != "invalid_body" or refused.at != "/body/nats_public_key":
                 raise
             had_pending = keys.pending_nats_public_key is not None
             self.logger.warning(
-                "Join refused the stored NATS user key; rotating the NATS user key and retrying join. "
+                "Join refused the stored NATS user key; staging a new NATS user key and retrying join. "
                 "event=protocol1_join_nats_key_rotated runtime=%s used_pending=%s",
                 target_profile.runtime,
                 had_pending,
             )
-            keys = rotate_nats_key(self.layout, target_profile.runtime, prefer_pending=True)
+            # Stage K2 without overwriting keys.json's active K1 until join succeeds (CON-02).
+            staged = stage_pending_nats_key(self.layout, target_profile.runtime)
+            assert staged.pending_nats_public_key is not None
+            candidate_pub = staged.pending_nats_public_key
             try:
-                certificate = await join(conn, keys, trust, target_profile, clock=self.clock, logger=self.logger,
-                                         fetch_trust=trust_fetcher, on_connection=self._record_join_connection)
-                return certificate, keys
+                certificate = await join(
+                    conn,
+                    staged,
+                    trust,
+                    target_profile,
+                    clock=self.clock,
+                    logger=self.logger,
+                    fetch_trust=trust_fetcher,
+                    on_connection=self._record_join_connection,
+                    nats_public_key=candidate_pub,
+                )
             except RequestRefused as retry_refused:
                 if (
                     not had_pending
@@ -448,14 +535,31 @@ class MessageHost:
                 ):
                     raise
                 self.logger.warning(
-                    "Join also refused the promoted pending NATS user key; generating a fresh NATS user key and retrying once. "
+                    "Join also refused the staged pending NATS user key; generating a fresh NATS user key and retrying once. "
                     "event=protocol1_join_nats_key_regenerated runtime=%s",
                     target_profile.runtime,
                 )
-                keys = rotate_nats_key(self.layout, target_profile.runtime, prefer_pending=False)
-                certificate = await join(conn, keys, trust, target_profile, clock=self.clock, logger=self.logger,
-                                         fetch_trust=trust_fetcher, on_connection=self._record_join_connection)
-                return certificate, keys
+                discard_pending_nats_key(self.layout, target_profile.runtime)
+                staged = stage_pending_nats_key(self.layout, target_profile.runtime)
+                assert staged.pending_nats_public_key is not None
+                candidate_pub = staged.pending_nats_public_key
+                certificate = await join(
+                    conn,
+                    staged,
+                    trust,
+                    target_profile,
+                    clock=self.clock,
+                    logger=self.logger,
+                    fetch_trust=trust_fetcher,
+                    on_connection=self._record_join_connection,
+                    nats_public_key=candidate_pub,
+                )
+            promoted = promote_pending_nats_key(
+                self.layout,
+                target_profile.runtime,
+                expected_public_key=getattr(certificate, "nats_public_key", candidate_pub),
+            )
+            return certificate, promoted, True
 
     async def fetch_trust(self, data: bytes) -> bool:
         """Read the certificate and session a frame or a host's record of this installation names.
@@ -509,6 +613,19 @@ class MessageHost:
                 self.logger.warning("A record named by a frame or record could not be read. "
                                     "event=protocol1_trust_lookup_failed runtime=%s key=%s error=%s: %s",
                                     self.profile.runtime, key, type(error).__name__, error)
+        if not taken and self.layout is not None:
+            # Zero-network fallback: if the authority rotated its self-certificate right as our
+            # old NATS key was revoked during a planned rotation, read its refreshed bundle on disk (F1).
+            try:
+                bundle = read_bundle(self.layout.trust_bootstrap_path)
+                for record_doc in bundle.records:
+                    try:
+                        if self._trust.add(json.dumps(record_doc).encode(), now=now):
+                            taken = True
+                    except FrameRefused:
+                        pass
+            except Exception:  # noqa: BLE001 - best-effort local fallback only
+                pass
         return taken
 
     def trust_state(self) -> Optional[tuple[Any, Any]]:
@@ -691,7 +808,7 @@ class MessageHost:
                 try:
                     await self.records.take_trust_record("certificate", key, now=self.clock())
                 except FrameRefused as refused:
-                    # Any process with the shared NATS login can write there; the authority stored the next above it.
+                    # Skip any corrupt/unverified certificate record; the authority stores valid ones at higher epochs.
                     self.logger.warning("A stored certificate of this host does not verify and is skipped. "
                                         "event=protocol1_stored_certificate_refused runtime=%s key=%s code=%s",
                                         current.runtime, key, refused.code)
@@ -791,57 +908,76 @@ class MessageHost:
             )
             return response, new_key
 
-        try:
-            reply, new_nats_public_key = await _send(rotate=needs_new_nats_key, fresh_key=False)
-        except RequestRefused as refused:
-            # F1/F2: Recover when the authority requires a new NATS user key (e.g. out-of-band host_lost
-            # key revocation, ledger reset, or rejected staged key) by rotating and retrying once.
-            if refused.code == "invalid_body" and refused.at == "/body/new_nats_public_key":
-                self.logger.warning(
-                    "Renewal required a fresh NATS user key; rotating the NATS user key and retrying once. "
-                    "event=protocol1_renew_nats_key_regenerated runtime=%s was_rotating=%s",
-                    certificate.runtime,
-                    needs_new_nats_key,
-                )
-                reply, new_nats_public_key = await _send(rotate=True, fresh_key=needs_new_nats_key)
-            else:
-                raise
+        if needs_new_nats_key:
+            # Refresh trust before a key-rotating renewal so verifying the reply against a recently
+            # renewed authority certificate does not need a post-reply fetch_trust() on the outgoing key (F1).
+            with contextlib.suppress(Exception):
+                await self.refresh_trust()
+            if self.layout is not None:
+                with contextlib.suppress(Exception):
+                    bundle = read_bundle(self.layout.trust_bootstrap_path)
+                    now_ts = self.clock()
+                    for record_doc in bundle.records:
+                        with contextlib.suppress(FrameRefused):
+                            self.live.trust.add(json.dumps(record_doc).encode(), now=now_ts)
 
-        body = reply.raw["body"]
-        outcome = str(body["outcome"])
-        message = str(body.get("message") or "")
-        if self.state == "drained":
-            self._give_up_answered = True
-        if outcome == "protocol_mismatch":
-            self.learned_other_contract(body.get("accepted_contract_sha256"), "renewal")
-            return RenewalOutcome(ok=False, outcome=outcome, message=message)
-        if outcome != "ok":
-            too_large = outcome == "not_allowed" and "max_credential_bytes" in message.lower()
-            self.logger.error("The certificate could not be renewed. event=protocol1_renew_refused runtime=%s outcome=%s "
-                              "message=%s", certificate.runtime, outcome, message)
-            return RenewalOutcome(ok=False, outcome=outcome, message=message, credential_too_large=too_large)
-        self.live.trust.add(json.dumps(body["certificate"]).encode(), now=self.clock())
-        renewed = self.live.trust.store.host_certificate(certificate.installation, certificate.runtime,
-                                                         int(body["certificate"]["body"]["membership_epoch"]))
-        assert renewed is not None
-        if new_nats_public_key is not None:
-            self._promote_nats_key_if_needed(
-                certificate.runtime,
-                getattr(renewed, "nats_public_key", new_nats_public_key),
-            )
-        self.live.identity = self.live.identity.with_certificate(renewed)
-        conn: Optional[dict[str, Any]] = None
-        if isinstance(body.get("connection"), Mapping):
-            conn = dict(body["connection"])
-            self.connection = conn
-            self._connection_issued_at = self.clock()
-            self.credentials_issued = True
-            self.credential_partitions = frozenset(requested_partitions)
-            await self._notify_credential_change(
-                conn,
-                self.credential_partitions,
-                rotated_nats_key=new_nats_public_key is not None,
-            )
+        planned_ctx = (
+            self.adapter.planned_credential_rotation()
+            if self.adapter is not None and hasattr(self.adapter, "planned_credential_rotation")
+            else contextlib.nullcontext()
+        )
+        async with planned_ctx:
+            try:
+                reply, new_nats_public_key = await _send(rotate=needs_new_nats_key, fresh_key=False)
+            except RequestRefused as refused:
+                # F1/F2: Recover when the authority requires a new NATS user key (e.g. out-of-band host_lost
+                # key revocation, ledger reset, or rejected staged key) by rotating and retrying once.
+                if refused.code == "invalid_body" and refused.at == "/body/new_nats_public_key":
+                    self.logger.warning(
+                        "Renewal required a fresh NATS user key; rotating the NATS user key and retrying once. "
+                        "event=protocol1_renew_nats_key_regenerated runtime=%s was_rotating=%s",
+                        certificate.runtime,
+                        needs_new_nats_key,
+                    )
+                    reply, new_nats_public_key = await _send(rotate=True, fresh_key=needs_new_nats_key)
+                else:
+                    raise
+
+            body = reply.raw["body"]
+            outcome = str(body["outcome"])
+            message = str(body.get("message") or "")
+            if self.state == "drained":
+                self._give_up_answered = True
+            if outcome == "protocol_mismatch":
+                self.learned_other_contract(body.get("accepted_contract_sha256"), "renewal")
+                return RenewalOutcome(ok=False, outcome=outcome, message=message)
+            if outcome != "ok":
+                too_large = outcome == "not_allowed" and "max_credential_bytes" in message.lower()
+                self.logger.error("The certificate could not be renewed. event=protocol1_renew_refused runtime=%s outcome=%s "
+                                  "message=%s", certificate.runtime, outcome, message)
+                return RenewalOutcome(ok=False, outcome=outcome, message=message, credential_too_large=too_large)
+            self.live.trust.add(json.dumps(body["certificate"]).encode(), now=self.clock())
+            renewed = self.live.trust.store.host_certificate(certificate.installation, certificate.runtime,
+                                                             int(body["certificate"]["body"]["membership_epoch"]))
+            assert renewed is not None
+            if new_nats_public_key is not None:
+                self._promote_nats_key_if_needed(
+                    certificate.runtime,
+                    getattr(renewed, "nats_public_key", new_nats_public_key),
+                )
+            self.live.identity = self.live.identity.with_certificate(renewed)
+            conn: Optional[dict[str, Any]] = None
+            if isinstance(body.get("connection"), Mapping):
+                conn = dict(body["connection"])
+                self.connection = conn
+                self._connection_issued_at = self.clock()
+                self.credentials_issued = True
+                self.credential_partitions = frozenset(requested_partitions)
+                await self._notify_credential_change(
+                    conn,
+                    self.credential_partitions,
+                    rotated_nats_key=new_nats_public_key is not None,
+                )
         self.logger.info("Renewed the host certificate. event=protocol1_renewed runtime=%s membership_epoch=%s "
                          "agent_types=%s session_limit=%s partitions=%s", certificate.runtime, renewed.membership_epoch,
                          ",".join(sorted(renewed.agent_types)), renewed.session_limit, len(requested_partitions))
@@ -895,30 +1031,36 @@ class MessageHost:
             profile = replace(self.profile, agent_types=tuple(sorted(asked)))
             self._join_connection_recorded = None
             old_keys = self.identity.keys
-            try:
-                certificate, new_keys = await self._join_recovering_revoked_nats_key(
-                    old_keys, self.live.trust, profile=profile
-                )
-            except JoinRefused as refused:
+            planned_ctx = (
+                self.adapter.planned_credential_rotation()
+                if self.adapter is not None and hasattr(self.adapter, "planned_credential_rotation")
+                else contextlib.nullcontext()
+            )
+            async with planned_ctx:
+                try:
+                    certificate, new_keys, rotated_nats = await self._join_recovering_revoked_nats_key(
+                        old_keys, self.live.trust, profile=profile
+                    )
+                except JoinRefused as refused:
+                    self._join_connection_recorded = None
+                    self.logger.warning("The authority did not grant more agent types; the host keeps its certificate. "
+                                        "event=protocol1_rejoin_refused runtime=%s outcome=%s agent_types=%s message=%s",
+                                        current.runtime, refused.outcome, ",".join(sorted(certifiable - current.agent_types)),
+                                        refused.message)
+                    return Rejoined(current, certifiable & current.agent_types, refused=certifiable - current.agent_types,
+                                    not_certifiable=not_certifiable, refusal=f"{refused.outcome}: {refused.message}")
+                self.profile = profile
+                rotated_nats = rotated_nats or (new_keys.nats_public_key != old_keys.nats_public_key)
+                if rotated_nats and hasattr(self.live.identity, "with_keys"):
+                    self.live.identity = self.live.identity.with_keys(new_keys)
+                self.live.identity = self.live.identity.with_certificate(certificate)
+                rejoin_conn = self._join_connection_recorded
                 self._join_connection_recorded = None
-                self.logger.warning("The authority did not grant more agent types; the host keeps its certificate. "
-                                    "event=protocol1_rejoin_refused runtime=%s outcome=%s agent_types=%s message=%s",
-                                    current.runtime, refused.outcome, ",".join(sorted(certifiable - current.agent_types)),
-                                    refused.message)
-                return Rejoined(current, certifiable & current.agent_types, refused=certifiable - current.agent_types,
-                                not_certifiable=not_certifiable, refusal=f"{refused.outcome}: {refused.message}")
-            self.profile = profile
-            rotated_nats = new_keys.nats_public_key != old_keys.nats_public_key
-            if rotated_nats and hasattr(self.live.identity, "with_keys"):
-                self.live.identity = self.live.identity.with_keys(new_keys)
-            self.live.identity = self.live.identity.with_certificate(certificate)
-            rejoin_conn = self._join_connection_recorded
-            self._join_connection_recorded = None
-            # F12/CR-5: Notify inside _certificate_change so async on_credential hooks stay ordered with renew().
-            if rejoin_conn is not None:
-                await self._notify_credential_change(
-                    rejoin_conn, self.credential_partitions, rotated_nats_key=rotated_nats
-                )
+                # F12/CR-5: Notify inside _certificate_change so async on_credential hooks stay ordered with renew().
+                if rejoin_conn is not None:
+                    await self._notify_credential_change(
+                        rejoin_conn, self.credential_partitions, rotated_nats_key=rotated_nats
+                    )
         self.logger.info("Joined again for more agent types. event=protocol1_rejoined runtime=%s membership_epoch=%s "
                          "agent_types=%s", certificate.runtime, certificate.membership_epoch,
                          ",".join(sorted(certificate.agent_types)))
@@ -980,8 +1122,7 @@ class MessageHost:
 
         A record that the team services signed and that names another digest than this
         host's means the installation runs another contract (``learned_other_contract``).
-        A record that does not verify, or that another host signed (every process shares one
-        NATS login in this phase, so any can write the key), says nothing about it and is
+        A record that does not verify, or that another host signed, says nothing about it and is
         logged. A watch that fails is started again a few seconds later.
         """
 
@@ -1102,7 +1243,25 @@ class MessageHost:
                 pass
         return default
 
-    async def _trust_loop(self, stop: asyncio.Event) -> None:
+    async def keep_trust_up(
+        self,
+        stop: asyncio.Event,
+        *,
+        sync_newest_certificate: bool = False,
+    ) -> None:
+        """Keep trust, certificates, and short-lived NATS JWTs current without publishing liveness (CON-04).
+
+        Used by standby ``team_services`` instances while waiting to acquire ``SingleInstanceLock``.
+        """
+
+        await self._trust_loop(stop, sync_newest_certificate=sync_newest_certificate)
+
+    async def _trust_loop(
+        self,
+        stop: asyncio.Event,
+        *,
+        sync_newest_certificate: bool = False,
+    ) -> None:
         while not await _stopped_within(stop, self._upkeep_check_interval()):
             try:
                 now = self.clock()
@@ -1110,7 +1269,10 @@ class MessageHost:
                     await self.refresh_trust()
                 if self._last_forget is None or now - self._last_forget >= FORGET_INTERVAL:
                     self._forget(now)
-                await self.renew_if_due()
+                if sync_newest_certificate:
+                    await self.take_newest_certificate()
+                else:
+                    await self.renew_if_due()
             except Exception:
                 self.logger.exception("A host upkeep step failed; trying again. event=protocol1_host_upkeep_failed "
                                       "runtime=%s", self.profile.runtime)

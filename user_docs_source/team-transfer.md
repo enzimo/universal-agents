@@ -46,9 +46,10 @@ same and can also bring more records from the same backup later
   page's current text; validation refuses links removed by destination edits.
 - **Credentials**: operator secrets from `team.env`, model keys, stored
   sign-ins, catalog entries, and password-manager sessions. The page shows
-  names and owners, never secret values. An external NATS server's user and
-  password move, but the new instance needs settings that do not move to use
-  that server ([An external NATS server](#an-external-nats-server)).
+  names and owners, never secret values. NATS operator and account signing
+  keys belong to the installation and never move with a team export; configure
+  an external NATS server on the destination instance separately
+  ([An external NATS server](#an-external-nats-server)).
 
 Agent-type grants and blocks keep their `<team>/<type>` IDs. Import checks the
 type against this release's agents and the specialist definitions selected for
@@ -339,8 +340,10 @@ kept as they were:
   built-in maintenance schedule's id and name, and a hosted MCP server's id
   and address. An agent type over 24 characters is still refused; rename it
   on the old instance and export again.
-- An external NATS server whose permissions name the old team id must be
-  updated for the new one ([An external NATS server](#an-external-nats-server)).
+- An external operator-mode NATS server uses team-agnostic account signing keys
+  and wildcard partition mappings; the destination installation authority mints
+  per-process JWTs for the new team id automatically
+  ([An external NATS server](#an-external-nats-server)).
 
 ## An external NATS server
 

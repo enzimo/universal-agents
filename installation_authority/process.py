@@ -22,7 +22,7 @@ import contextlib
 import logging
 import signal
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.wire.partitions import account_mappings
@@ -36,6 +36,7 @@ from custom_transport.protocol1.bootstrap import BootstrapError, read_bundle
 from custom_transport.protocol1.host_keys import KeyFileError, load_authority_keys, load_host_keys
 from custom_transport.protocol1.joining import certificate_agent_types
 from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
     BundledNatsOperatorKeys,
     NatsAccountSigningKeys,
     load_bundled_nats_operator_keys,
@@ -43,7 +44,6 @@ from custom_transport.protocol1.nats_operator import (
     refresh_due_trust_reader_credentials,
     sign_authority_user_jwt,
     sign_system_user_jwt,
-    write_authority_nats_credential,
 )
 from custom_transport.unexpected_close import (
     DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
@@ -90,6 +90,7 @@ def system_transport_config(
     config: GatewayInstanceConfig,
     *,
     credential_source: NatsJwtCredentialSource,
+    sys_runtime: str = AUTHORITY_SYS_RUNTIME,
 ) -> NatsTransportConfig:
     """The authority's bundled-server ``$SYS`` NATS connection for instant revocation."""
 
@@ -101,6 +102,7 @@ def system_transport_config(
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=False,
         credential_source=credential_source,
+        reply_inbox_runtime=sys_runtime,
     )
 
 
@@ -141,48 +143,35 @@ async def _credential_upkeep_loop(
     layout: Any,
     account_signing_keys: NatsAccountSigningKeys,
     operator_keys: Optional[BundledNatsOperatorKeys],
-    host_keys: Any,
-    installation: str,
-    teams: tuple[str, ...],
     credential_lifetime_seconds: int,
     main_adapter: NatsTransportAdapter,
     sys_adapter: Optional[NatsTransportAdapter],
-    main_issued_at: list[float],
-    sys_issued_at: list[float],
+    main_expires_at: list[float],
+    sys_expires_at: list[float],
+    wall_clock: Callable[[], float] = time.time,
 ) -> None:
-    """Proactively rotate authority, ``$SYS``, and local TrustReader NATS JWTs before 2/3 expiry (C05)."""
+    """Proactively rotate authority, ``$SYS``, and local TrustReader NATS JWTs before 2/3 wall-clock expiry (C05/CON-03/ARCH-02)."""
 
     tick = credential_rotation_tick_seconds(credential_lifetime_seconds)
-    rotate_after = float(credential_lifetime_seconds) * (2.0 / 3.0)
+    lead_margin = float(credential_lifetime_seconds) / 3.0
     while not stop.is_set():
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=tick)
         if stop.is_set():
             break
-        now_mono = time.monotonic()
-        if now_mono - main_issued_at[0] >= rotate_after:
+        now_wall = float(wall_clock())
+        if now_wall >= main_expires_at[0] - lead_margin:
             try:
-                stored = write_authority_nats_credential(
-                    layout,
-                    account_signing_keys,
-                    user_public_key=host_keys.nats_public_key,
-                    installation=installation,
-                    teams=teams,
-                    lifetime_seconds=credential_lifetime_seconds,
-                )
-                await main_adapter.rotate_credentials(stored.jwt, host_keys.nats_signing_key())
-                main_issued_at[0] = time.monotonic()
+                await main_adapter.refresh_credentials()
             except Exception:
                 _LOGGER.warning(
                     "Authority self-JWT rotation failed; retrying on next tick. "
                     "event=installation_authority_self_jwt_rotate_failed",
                     exc_info=True,
                 )
-        if operator_keys is not None and sys_adapter is not None and now_mono - sys_issued_at[0] >= rotate_after:
+        if operator_keys is not None and sys_adapter is not None and now_wall >= sys_expires_at[0] - lead_margin:
             try:
-                sys_jwt, _ = sign_system_user_jwt(operator_keys, lifetime_seconds=credential_lifetime_seconds)
-                await sys_adapter.rotate_credentials(sys_jwt, operator_keys.system_user_key)
-                sys_issued_at[0] = time.monotonic()
+                await sys_adapter.refresh_credentials()
             except Exception:
                 _LOGGER.warning(
                     "Authority $SYS JWT rotation failed; retrying on next tick. "
@@ -220,6 +209,14 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
     try:
         account_signing_keys = load_nats_account_signing_keys(layout)
         operator_keys = load_bundled_nats_operator_keys(layout)
+        if (
+            operator_keys is not None
+            and operator_keys.account_key.public_key != account_signing_keys.account_public_key
+        ):
+            raise KeyFileError(
+                f"Bundled NATS operator keys name account {operator_keys.account_key.public_key}, "
+                f"but nats-account-signing.json names {account_signing_keys.account_public_key}."
+            )
         authority_keys = load_authority_keys(layout)
         host_keys = load_host_keys(layout, AUTHORITY_RUNTIME)
         bundle = read_bundle(layout.trust_bootstrap_path)
@@ -233,29 +230,21 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
         raise SystemExit(1) from None
 
     teams = (config.manager.team_id,)
-    main_issued_at = [time.monotonic()]
-    sys_issued_at = [time.monotonic()]
+    main_expires_at = [0.0]
+    sys_expires_at = [0.0]
 
     def _mint_main_jwt() -> tuple[str, Any]:
-        token, _ = sign_authority_user_jwt(
+        token, exp = sign_authority_user_jwt(
             account_signing_keys,
             user_public_key=host_keys.nats_public_key,
             installation=bundle.installation,
             teams=teams,
             lifetime_seconds=credential_lifetime_seconds,
         )
-        main_issued_at[0] = time.monotonic()
+        main_expires_at[0] = float(exp)
         return token, host_keys.nats_signing_key()
 
-    write_authority_nats_credential(
-        layout,
-        account_signing_keys,
-        user_public_key=host_keys.nats_public_key,
-        installation=bundle.installation,
-        teams=teams,
-        lifetime_seconds=credential_lifetime_seconds,
-    )
-    main_source = NatsJwtCredentialSource(refresh_fn=_mint_main_jwt)
+    main_source = NatsJwtCredentialSource(refresh_fn=_mint_main_jwt, logger=_LOGGER)
 
     stop = asyncio.Event()
     # A connection that closes for good stops the authority at once and exits with code 1; its upkeep
@@ -273,16 +262,22 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
     sys_adapter: Optional[NatsTransportAdapter] = None
     if operator_keys is not None:
         def _mint_sys_jwt() -> tuple[str, Any]:
-            token, _ = sign_system_user_jwt(
+            token, exp = sign_system_user_jwt(
                 operator_keys,
+                account_public_key=account_signing_keys.account_public_key,
                 lifetime_seconds=credential_lifetime_seconds,
+                sys_runtime=AUTHORITY_SYS_RUNTIME,
             )
-            sys_issued_at[0] = time.monotonic()
+            sys_expires_at[0] = float(exp)
             return token, operator_keys.system_user_key
 
-        sys_source = NatsJwtCredentialSource(refresh_fn=_mint_sys_jwt)
+        sys_source = NatsJwtCredentialSource(refresh_fn=_mint_sys_jwt, logger=_LOGGER)
         sys_adapter = NatsTransportAdapter(
-            config=system_transport_config(config, credential_source=sys_source),
+            config=system_transport_config(
+                config,
+                credential_source=sys_source,
+                sys_runtime=AUTHORITY_SYS_RUNTIME,
+            ),
             team_id=config.manager.team_id,
             logger=_LOGGER,
             on_unexpected_close=unexpected_close.make_handler(
@@ -342,14 +337,11 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
                     layout=layout,
                     account_signing_keys=account_signing_keys,
                     operator_keys=operator_keys,
-                    host_keys=host_keys,
-                    installation=bundle.installation,
-                    teams=teams,
                     credential_lifetime_seconds=credential_lifetime_seconds,
                     main_adapter=adapter,
                     sys_adapter=sys_adapter,
-                    main_issued_at=main_issued_at,
-                    sys_issued_at=sys_issued_at,
+                    main_expires_at=main_expires_at,
+                    sys_expires_at=sys_expires_at,
                 )
             )
             stopping = asyncio.create_task(stop.wait())

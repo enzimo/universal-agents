@@ -7413,28 +7413,21 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   tell people to keep the file private rather than calling it encrypted. The broker's stored credentials are
   encrypted and stored again by the broker itself, through two routes only the
   `operator` caller (`access_control.caller_tokens`) may use; the command never
-  holds those values. Generated secrets stay behind, except an external NATS
-  server's user and password: they travel when the instance's own settings
-  (saved `instance_config.yaml` plus `team.env`, or the environment with
-  environment secrets) name an external server. The export command's shell
-  does not decide, because it may hold variables the instance never used. The
-  server's address or credentials file from `team.env` or the environment, the
-  file itself and the image's `TEAM_LOCAL_NATS_ENABLED` switch do not travel
-  yet, so the export names what the new instance needs whenever the instance's
-  settings name an external server, login carried or not, and the import
-  refuses the login, with the steps, while the new instance's settings name a
-  local server. Because the launcher lays the container's environment over
-  `team.env`, the export also names any NATS address or login the instance
-  would use with the command's environment that it did not (under `/upgrade`
-  that environment is the running instance's own), comparing the
-  login by the variable each side reads (the instance a `_FILE` form first,
-  the export the plain value first); the guide's advice then puts the login
-  the instance runs with into `team.env` beside the address. An import that
-  cannot read the new instance's NATS address stops in its plan, before
-  writing, with an error naming only the variable and where it was read: the
-  same decision runs again after the write, where its error would hold the
-  host. One shared decision of local or external NATS that travels with the
-  transfer is a proposed follow-up.
+  holds those values. Generated secrets and NATS operator/account keys stay
+  behind: under operator mode (phase 3 step 11), team transfer never exports or
+  imports NATS login credentials (`NATS_USER`, `NATS_PASSWORD`, and
+  `NATS_CREDENTIALS_FILE` are refused on import if carried by an older 0.9
+  archive). Whether an instance targets a local or external NATS server is
+  decided from its saved `instance_config.yaml` plus `team.env` (or the
+  process environment with environment secrets) using `NATS_SERVERS` and
+  `NATS_URL`; the export command's shell does not decide. When the instance
+  targets an external server, the export notices name `TEAM_LOCAL_NATS_ENABLED=false`
+  and any `NATS_URL`/`NATS_SERVERS` variables that do not travel, and remind
+  the operator to run `assistant_cli nats external-account-setup` on the
+  destination instance. Because the launcher lays the container's environment
+  over `team.env`, the export also warns when `NATS_SERVERS` or `NATS_URL` in
+  the command's environment differs from `team.env`. An import that cannot read
+  the new instance's NATS address stops in its plan before writing.
 
 Transfer confidence relies primarily on integration tests with real repositories
 and HTTP routes, plus a process-level CLI/broker round trip. Parser tests and
@@ -7449,7 +7442,7 @@ The message contract (`contracts/messages/v1`, protocol 1) has every process tha
 its messages sign them as a host, with a key of its own, and every receiver check who
 signed against records that chain to the installation's authority keys.
 
-**Where each kind of traffic runs (through message contract phase 3, step 9).** Phase 2 moved to
+**Where each kind of traffic runs (through message contract phase 3, step 11).** Phase 2 moved to
 protocol 1 what the team services answer from shared stores, what an agent answers about
 itself, and who is live; phase 3 steps 1–9 added partitions, blobs, dead letters, and
 protocol 1 authority tokens, moved the scheduler role (`run_context.sign` on `svc.scheduler`
@@ -7671,8 +7664,11 @@ revocations record; a host that joins before the authority serves waits for it
 records, plus 30 seconds for the team's streams with one copy each or 300 with more,
 measured on nats-server 2.15.1 with room for a disk about 15 times slower; the team
 services' wait grows by the same. A failed or interrupted start stops the authority and
-the services already started. The authority gets only the NATS login (`env_secrets`,
-renamed secrets included). The authority:
+the services already started. The authority receives no listed environment
+secrets (`env_secrets.PROCESS_INSTALLATION_AUTHORITY`); it authenticates to
+NATS with short-lived per-process user JWTs signed directly from
+`trust/authority/nats-account-signing.json` (and on bundled servers a scoped
+`$SYS` JWT from `nats-bundled-operator.json`). The authority:
 
 - checks, before it changes anything, that the bundle holds its own
   `transport.queues.partitions` (`PartitionCountMismatch`) and that the NATS server maps
@@ -7750,10 +7746,11 @@ renamed secrets included). The authority:
   the same lookup as `MessageHost.fetch_trust`): a host on another machine holds its own
   copy of the bundle, made when it was set up, which never learns of the new certificate.
   The contract's pre-join permissions (`joining_host.json`) do not let a host that has not
-  joined read `UA1_CERTS`; with one NATS login shared by every process in this phase the
-  lookup works for every host here, and per-host credentials need a decision on how a first
-  join gets the renewed certificate. When its NATS connection closes for good the
-  authority exits, so the launcher's supervisor sees it;
+  joined read `UA1_CERTS`; local joining hosts connect with `fetch_trust=None` over their
+  short-lived `_INBOX.<runtime>.join.>` bootstrap connection and read the authority's
+  refreshed certificate from `trust/bootstrap.json`, then close the bootstrap connection,
+  remove `bootstrap-nats.json`, and connect on their scoped main JWT. When its NATS
+  connection closes for good the authority exits, so the launcher's supervisor sees it;
 - keeps in its own trust folder (`installation_authority.ledger`,
   `trust/hosts/authority/issued.json`) the highest membership epoch it issued per host,
   each renewal's answer for 7 days and the newest revocations record it signed. Each
@@ -7761,8 +7758,8 @@ renamed secrets included). The authority:
   bucket. So a lost or rewritten `UA1_CERTS` never makes one epoch name two certificates,
   and a record the authority would refuse itself is never published;
 - uses a record it reads from `UA1_CERTS` (the revocations record it signs again, a
-  certificate it hands back) only when it verifies against the authority's own key:
-  every process shares one NATS login and can write there. A key whose record does not
+  certificate it hands back) only when it verifies against the authority's own key
+  (defense in depth alongside per-process operator-mode NATS permissions). A key whose record does not
   verify counts for nothing, at any epoch. It signs the next revocations record from the
   newest one it verified: in the bucket, the bundle, its kept copy, the ones its trust
   store keeps (`trust-state.json`) or its memory. It writes
@@ -7888,19 +7885,20 @@ this happens only when a process is restarted on its own after the code under it
 signed in the team lead's process, so no `scheduler` role), started by the launcher right
 after the authority. They use a placement or session they
 read from `UA1_PLACEMENT` or `UA1_CERTS` only when it verifies (signed by a team services
-host and stored under its own key), since every process shares one NATS login and can
-write there: one that does not counts as absent and is logged with its key and the
+host and stored under its own key) as defense in depth alongside per-process NATS permissions:
+one that does not counts as absent and is logged with its key and the
 refusal (`team_services_record_refused`), and a renewal or close signs again only the
 session they hold. One instance serves a team at a time:
 it takes the key `team_services.<team>` in `UA1_LOCKS` with compare-and-set, holding a
 30-second lease renewed every 10 seconds. The lock names the process instance, not only
 the runtime, so a second copy of the same host, or a restart while the old process still
-runs, waits as a standby, logs which instance serves, and takes over when the lease runs
+runs, waits as a standby (keeping its trust and short-lived NATS JWT renewed without
+publishing liveness), logs which instance serves, and takes over when the lease runs
 out or the first releases it on a clean stop. The lease is kept from the moment an instance
 takes the lock, also while it prepares to serve, and an instance that loses it before it
 serves serves nothing. A lock value no instance can have written (an empty one, or a lease
-ending later than a whole lease from now plus the clock tolerance: another process on the
-shared login, or a holder whose clock ran ahead) is taken over once the key's revision stayed
+ending later than a whole lease from now plus the clock tolerance, such as a holder whose
+clock ran ahead) is taken over once the key's revision stayed
 unchanged for a lease (`team_services_lock_invalid`), since a live holder renews every 10
 seconds. A stop first stops taking requests and waits, at most 30 seconds, for the ones
 being handled to finish and be answered, so no change commits after the lock is released.
@@ -8230,9 +8228,8 @@ run in the team lead's process and move here one family at a time.
 lead's process as host `lead` (roles `lead_host` and `worker_host`) and each startup agent's
 process as a bounded host id derived from its label and a SHA-256 suffix (role `worker_host`), lists them for the authority, and tells
 each process its host id (`strands_main.py --host-runtime`). Each host watches verified
-`partition_owner` records through `HostPartitionTracker` (counting `owned` records while
-hosts share one NATS login, and gating on partitions named in the current credential once
-per-process credentials are issued), draws new auto-generated agent ids (`<= 32` characters,
+`partition_owner` records through `HostPartitionTracker` (gating usable partitions on
+those named in the host's current authority-issued operator-mode credential), draws new auto-generated agent ids (`<= 32` characters,
 preferring least-filled owned partitions, decision 98) across the team lead, startup agents
 and dynamically launched workers (`custom_agents/agent_instantiation_service.py`), and
 executes handover steps 2 and 3 (draining/handing back held work within `handover_seconds`,

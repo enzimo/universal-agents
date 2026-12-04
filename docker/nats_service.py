@@ -34,6 +34,7 @@ from typing import Mapping, MutableMapping, NamedTuple
 
 from custom_messages.wire.partitions import account_mappings, mapping_line
 from custom_transport.protocol1.nats_operator import (
+    CONNECT_LINE_ROOM_BYTES,
     BundledNatsOperatorKeys,
     NatsAccountSigningKeys,
     ensure_bundled_nats_operator_keys,
@@ -41,6 +42,7 @@ from custom_transport.protocol1.nats_operator import (
     sign_operator_jwt,
     sign_system_account_jwt,
 )
+from custom_transport.protocol1.private_files import write_private_file as _write_private_bytes
 from env_secrets import PROCESS_NATS, environment_for
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
@@ -82,11 +84,9 @@ _STORE_DIR_NAME = "data"
 # The message contract's server requirements (transport.yaml "server" and "limits"),
 # which the bundled server's generated configuration applies.
 CONTRACT_TRANSPORT_PATH = Path(__file__).resolve().parents[1] / "contracts" / "messages" / "v1" / "generated" / "transport.json"
-# NATS reads a client's credential in its CONNECT line; the rest of that line (name,
-# version, options) needs room beside the largest credential the contract allows.
-CONNECT_LINE_ROOM_BYTES = 4096
 _OPERATOR_JWT_FILE_NAME = "operator.jwt"
 _SERVER_CONFIG_FILE_NAME = "nats-server.conf"
+_LEGACY_CREDENTIALS_FILE_NAME = "credentials.json"
 
 
 def local_nats_url(host: str = INTERNAL_NATS_HOST, port: int = INTERNAL_NATS_PORT) -> str:
@@ -425,15 +425,11 @@ def stop_local_nats(
 
 
 def _write_private_file(path: Path, content: str) -> None:
-    """Atomically write a file readable only by the service owner."""
+    """Atomically write a file readable only by the service owner using private_files (SEC-05)."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    temporary = path.with_name(f".{path.name}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    os.replace(temporary, path)
+    _write_private_bytes(path, content.encode("utf-8"))
 
 
 def contract_server_settings(path: Path = CONTRACT_TRANSPORT_PATH) -> tuple[dict[str, object], int, str]:
@@ -512,6 +508,27 @@ def write_local_nats_server_config(
     }
     config_path = auth_dir / _SERVER_CONFIG_FILE_NAME
     _write_private_file(config_path, json.dumps(config_payload, indent=2, sort_keys=True) + "\n")
+    # Remove any retired pre-0.10 plaintext shared-login credentials.json left over from an upgrade (F5-06/F-11).
+    legacy_credentials = auth_dir / _LEGACY_CREDENTIALS_FILE_NAME
+    try:
+        os.lstat(legacy_credentials)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            legacy_credentials.unlink()
+            logging.getLogger(__name__).info(
+                "Removed retired pre-0.10 bundled NATS credentials file after switching to operator mode. "
+                "event=local_nats_legacy_credentials_removed path=%s",
+                legacy_credentials,
+            )
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not remove retired pre-0.10 bundled NATS credentials file. "
+                "event=local_nats_legacy_credentials_remove_failed path=%s error=%s",
+                legacy_credentials,
+                exc,
+            )
     return config_path
 
 
@@ -616,9 +633,8 @@ def start_local_nats(
         "-c",
         str(server_config),
     ]
-    log_command = list(command)
     startup_log_path = log_dir / "nats-server-startup.log"
-    logger.info("Starting local NATS/JetStream: %s", " ".join(log_command))
+    logger.info("Starting local NATS/JetStream: %s", " ".join(command))
     logger.info("Writing local NATS startup output to %s", startup_log_path)
     offset = startup_log_path.stat().st_size if startup_log_path.exists() else 0
     startup_log = startup_log_path.open("ab")

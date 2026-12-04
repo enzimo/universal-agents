@@ -166,7 +166,7 @@ use bundled or system CA mode with `NODE_EXTRA_CA_CERTS` for private roots.
 Every process reads the saved `instance_config.yaml` in the instance root, the
 same file the settings pages and TeamLead's settings changes write. The bundle
 adds its own services when processes load that file, without writing them
-anywhere: its NATS server (`NATS_URL`, `NATS_SERVERS`, credentials) and, when
+anywhere: its NATS server (`NATS_URL`, `NATS_SERVERS`) and, when
 the settings use PostgreSQL, its own database server
 (`TEAM_BUNDLED_POSTGRES_ADDRESS`, host and port only; the connection string
 itself stays in `POSTGRES_DSN` or its Docker secret). A setting saved while the
@@ -460,11 +460,12 @@ owner:
 
 - `trust/authority/`: the authority's Ed25519 private key (decides the
   installation id), `nats-account-signing.json` (the NATS account signing key
-  used to mint per-process user JWTs), `authority-nats.json` (the authority's
-  own startup JWT), and on bundled servers `nats-bundled-operator.json`
-  (operator, account, and `$SYS` keys, all mode `0600`).
-- `trust/hosts/<host>/`: each host's private keys (`keys.json`), bootstrap join
-  credential (`bootstrap-nats.json`), persisted scoped host JWT
+  used to mint per-process user JWTs), and on bundled servers
+  `nats-bundled-operator.json` (operator, account, and `$SYS` keys, all mode
+  `0600`).
+- `trust/hosts/<host>/`: each host's private keys (`keys.json`), short-lived
+  bootstrap join credential (`bootstrap-nats.json`, removed once the host joins
+  and connects on its main JWT), persisted scoped host JWT
   (`nats-credential.json`), and trust state across restarts.
   `trust/hosts/authority/issued.json` is the authority's record of what it
   issued.

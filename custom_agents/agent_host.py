@@ -398,15 +398,9 @@ class AgentProcessHost:
     def has_operator_credentials(self) -> bool:
         """Whether this host process has operator-mode bootstrap or persisted NATS credentials (C03)."""
 
-        from custom_transport.protocol1.nats_operator import (
-            host_bootstrap_nats_path,
-            host_nats_credential_path,
-        )
+        from custom_transport.protocol1.nats_operator import has_host_nats_credentials
 
-        return (
-            host_bootstrap_nats_path(self.layout, self.profile.runtime).exists()
-            or host_nats_credential_path(self.layout, self.profile.runtime).exists()
-        )
+        return has_host_nats_credentials(self.layout, self.profile.runtime)
 
     async def wait_until_joined(self) -> bool:
         """Wait on ``self.loop`` until the host has joined (and connected its adapter), or stopped/drained."""
@@ -2624,6 +2618,17 @@ def agent_definition_sha256(agent: Any) -> str:
     return definition_sha256(launch_definition_digest(definition))
 
 
+def _bind_adapter_connection(host: AgentProcessHost, adapter: Any) -> Any:
+    """Attach ``adapter`` to ``host`` if unset and return its live NATS connection, or ``None`` if not yet connected."""
+
+    if host.adapter is None:
+        host.adapter = adapter
+    try:
+        return adapter.nats_connection
+    except RuntimeError:
+        return None
+
+
 async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     """Before subscribing or attaching a lead/startup agent, draw its auto-generated ID inside an owned partition.
 
@@ -2636,12 +2641,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         return
     if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
         return
-    if host.adapter is None:
-        host.adapter = adapter
-    try:
-        nc = adapter.nats_connection
-    except RuntimeError:
-        nc = None
+    nc = _bind_adapter_connection(host, adapter)
     if nc is not None:
         host.ensure_started(nc)
     else:
@@ -2743,12 +2743,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                         agent, envelope=env, routing_key=route
                     )
                 )
-        if host.adapter is None:
-            host.adapter = adapter
-        try:
-            nc = adapter.nats_connection
-        except RuntimeError:
-            nc = None
+        nc = _bind_adapter_connection(host, adapter)
         if nc is not None:
             host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
                         nc=nc, state=agent_record_state(agent), work_bridge=work_bridge)

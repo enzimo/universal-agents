@@ -1892,6 +1892,7 @@ async def _delete_legacy_streams(
 async def _drain_and_delete_legacy_streams(
     *,
     js: Any,
+    dlq_js: Any = None,
     setter_factory: Callable[[], Any],
     team_id: str,
     subject_prefix: str | None,
@@ -1903,7 +1904,8 @@ async def _drain_and_delete_legacy_streams(
 
     Checks both ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` first; returns zeros without
     invoking ``setter_factory`` when neither exists. Scans ``<prefix>_WORK`` using the single
-    fetched ``stream_info``; only when messages are found, checks ``UA1_DLQ_<team>`` room,
+    fetched ``stream_info``; only when messages are found, checks ``UA1_DLQ_<team>`` room
+    (against ``dlq_js`` when draining a pre-0.10 ``$G`` store into the operator-mode account),
     awaits ``setter_factory()``, and sets aside + persists each pending notice before
     ``delete_msg``. Finally deletes obsolete ``lead_<team>`` consumers and deletes both
     legacy streams.
@@ -1929,7 +1931,7 @@ async def _drain_and_delete_legacy_streams(
     issues: list[GatewayWorkUpgradeIssue] = []
     if moved_messages:
         await _check_dlq_room(
-            js,
+            dlq_js if dlq_js is not None else js,
             team_id=team_id,
             moved_messages=moved_messages,
             already_copied_seqs=already_copied_seqs,
@@ -1995,24 +1997,195 @@ async def drain_legacy_work_stream_with_host(
     )
 
 
+def _resolve_legacy_global_jetstream_dir(
+    config: "GatewayInstanceConfig",
+    *,
+    bundled_nats_store_dir: Path | None = None,
+) -> Path | None:
+    """Return ``<bundled_nats_store_dir>/jetstream/$G`` if a pre-0.10 bundled global-account store exists (F2)."""
+
+    from assistant_gateway.instance_secrets import uses_local_nats_endpoint
+    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, resolve_nats_service_root
+
+    store_dir = bundled_nats_store_dir
+    if store_dir is None:
+        raw_env = str(os.environ.get(BUNDLED_NATS_STORE_DIR_ENV) or "").strip()
+        if raw_env:
+            store_dir = Path(raw_env).expanduser()
+        elif uses_local_nats_endpoint(config, os.environ):
+            store_dir = resolve_nats_service_root(os.environ) / "data"
+    if store_dir is None:
+        return None
+    legacy_dir = store_dir / "jetstream" / "$G"
+    if legacy_dir.is_symlink() or not legacy_dir.is_dir():
+        return None
+    return legacy_dir
+
+
+def _pick_free_loopback_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def _drain_bundled_legacy_global_account(
+    *,
+    legacy_g_dir: Path,
+    dlq_js: Any,
+    setter_factory: Callable[[], Any],
+    team_id: str,
+    subject_prefix: str | None,
+    now: datetime,
+    on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
+    already_copied_seqs: frozenset[int] = frozenset(),
+) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+    """Mount a pre-0.10 bundled ``jetstream/$G`` store on an authenticated ephemeral loopback nats-server and drain it (F2)."""
+
+    import nats
+    import secrets
+    import shutil
+    import subprocess
+    import tempfile
+
+    from custom_transport.protocol1.private_files import write_private_file
+    from docker.nats_service import stop_local_nats
+    from env_secrets import PROCESS_NATS, environment_for
+
+    streams_dir = legacy_g_dir / "streams"
+    has_streams = streams_dir.is_dir() and not streams_dir.is_symlink() and any(streams_dir.iterdir())
+    if not has_streams:
+        shutil.rmtree(legacy_g_dir)
+        LOGGER.info(
+            "Removed empty retired pre-0.10 bundled NATS $G JetStream directory. "
+            "event=gateway_work_upgrade_legacy_global_account_removed path=%s",
+            legacy_g_dir,
+        )
+        return 0, 0, 0, []
+
+    nats_bin = shutil.which("nats-server")
+    if nats_bin is None:
+        raise RuntimeError(
+            f"Pre-0.10 bundled NATS JetStream data exists at {legacy_g_dir}, but nats-server is not on PATH "
+            "to drain it into UA1_DLQ."
+        )
+
+    set_aside = 0
+    deleted_consumers = 0
+    deleted_streams = 0
+    issues: list[GatewayWorkUpgradeIssue] = []
+
+    with tempfile.TemporaryDirectory(prefix="ua-stage7-legacy-g-") as tmp_root_raw:
+        tmp_root = Path(tmp_root_raw)
+        os.chmod(tmp_root, 0o700)
+        staged_store = tmp_root / "data"
+        staged_g = staged_store / "jetstream" / "$G"
+        shutil.copytree(legacy_g_dir, staged_g, symlinks=False)
+
+        one_time_token = secrets.token_urlsafe(32)
+        port = _pick_free_loopback_port()
+        conf_path = tmp_root / "legacy-drain.conf"
+        conf_payload = {
+            "host": "127.0.0.1",
+            "port": port,
+            "authorization": {"token": one_time_token},
+            "jetstream": {"store_dir": str(staged_store)},
+        }
+        write_private_file(conf_path, (json.dumps(conf_payload, indent=2) + "\n").encode("utf-8"))
+
+        log_path = tmp_root / "legacy-drain.log"
+        log_handle = log_path.open("wb")
+        proc: subprocess.Popen[bytes] | None = None
+        legacy_nc: Any = None
+        try:
+            proc = subprocess.Popen(
+                [nats_bin, "-c", str(conf_path)],
+                env=environment_for(PROCESS_NATS, os.environ),
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            log_handle.close()
+
+        try:
+            deadline = asyncio.get_running_loop().time() + 15.0
+            last_err: Exception | None = None
+            while True:
+                if proc.poll() is not None:
+                    detail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+                    raise RuntimeError(
+                        f"Temporary pre-0.10 NATS drain server exited early (code={proc.returncode}): {detail}"
+                    )
+                try:
+                    legacy_nc = await nats.connect(
+                        servers=[f"nats://127.0.0.1:{port}"],
+                        token=one_time_token,
+                        allow_reconnect=False,
+                        max_reconnect_attempts=0,
+                        connect_timeout=1.0,
+                    )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise RuntimeError(
+                            f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}"
+                        ) from exc
+                    await asyncio.sleep(0.1)
+
+            legacy_js = _jetstream_context(legacy_nc)
+            set_aside, deleted_consumers, deleted_streams, issues = await _drain_and_delete_legacy_streams(
+                js=legacy_js,
+                dlq_js=dlq_js,
+                setter_factory=setter_factory,
+                team_id=team_id,
+                subject_prefix=subject_prefix,
+                now=now,
+                on_issue_set_aside=on_issue_set_aside,
+                already_copied_seqs=already_copied_seqs,
+            )
+        finally:
+            if legacy_nc is not None:
+                with contextlib.suppress(Exception):
+                    await legacy_nc.close()
+            if proc is not None:
+                stop_local_nats(proc, logger=LOGGER)
+
+    # Remove the retired $G directory only after every legacy message was durably set aside and persisted.
+    shutil.rmtree(legacy_g_dir)
+    LOGGER.info(
+        "Drained and removed retired pre-0.10 bundled NATS $G JetStream directory. "
+        "event=gateway_work_upgrade_legacy_global_account_removed path=%s set_aside=%d "
+        "deleted_consumers=%d deleted_streams=%d",
+        legacy_g_dir,
+        set_aside,
+        deleted_consumers,
+        deleted_streams,
+    )
+    return set_aside, deleted_consumers, deleted_streams, issues
+
+
 async def _drain_legacy_work_stream_live(
     config: "GatewayInstanceConfig",
     *,
     now: datetime,
     on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
     already_copied_seqs: frozenset[int] = frozenset(),
+    bundled_nats_store_dir: Path | None = None,
 ) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
     """Connect briefly to NATS to drain ``<prefix>_WORK`` and delete both legacy streams.
 
-    Under operator-mode NATS, connects using a short-lived ``installation_authority``-scoped
-    user JWT (which holds legacy stream-delete and ``dlq.raw``/``dlq.notice`` publish grants that
-    the least-privilege ``gateway`` role does not hold) and signs dead-letter frames using the
-    authority's active certificate from ``bootstrap.json`` plus ``trust/hosts/authority/keys.json``.
+    Under operator-mode NATS, authenticates with a short-lived least-privilege Stage-7 upgrade JWT
+    on its own ephemeral inbox ``_INBOX.upgrade-gw-<hex>.>`` (SEC-04), drains any pre-0.10 bundled
+    ``jetstream/$G`` store into ``UA1_DLQ_<team>`` before removing ``$G`` (F2/F5-01), and also
+    drains any legacy streams present in the installation account.
     """
 
+    import secrets
     import tempfile
 
-    from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import (
         NatsJwtCredentialSource,
         NatsTransportAdapter,
@@ -2020,7 +2193,6 @@ async def _drain_legacy_work_stream_live(
     )
     from custom_transport.protocol1.bootstrap import read_bundle
     from custom_transport.protocol1.host_keys import load_host_keys
-    from custom_transport.protocol1.host_runtime import MessageHost
     from custom_transport.protocol1.identity import HostIdentity
     from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
     from custom_transport.protocol1.live import LiveHost
@@ -2028,7 +2200,7 @@ async def _drain_legacy_work_stream_live(
     from custom_transport.protocol1.nats_operator import (
         account_signing_keys_path,
         load_nats_account_signing_keys,
-        sign_authority_user_jwt,
+        sign_gateway_work_upgrade_jwt,
     )
     from custom_transport.protocol1.trust_state import PersistentTrustStore
 
@@ -2043,19 +2215,21 @@ async def _drain_legacy_work_stream_live(
             "NATS operator-mode account signing keys are missing "
             f"({account_signing_keys_path(config.layout)}); refusing unauthenticated gateway-work upgrade."
         )
-    bundle = read_bundle(config.layout.trust_bootstrap_path)
     signing_keys = load_nats_account_signing_keys(config.layout)
+    upgrade_runtime = f"upgrade-gw-{secrets.token_hex(6)}"
+    work_stream = legacy_work_stream_name(team_id, transport.subject_prefix)
+    dead_letter_stream = legacy_dead_letter_stream_name(team_id, transport.subject_prefix)
     upgrade_user_key = NatsSigningKey.generate("user")
-    upgrade_jwt, _exp = sign_authority_user_jwt(
+    upgrade_jwt, _exp = sign_gateway_work_upgrade_jwt(
         signing_keys,
+        team_id=team_id,
+        work_stream=work_stream,
+        dead_letter_stream=dead_letter_stream,
+        upgrade_runtime=upgrade_runtime,
         user_public_key=upgrade_user_key.public_key,
-        installation=bundle.installation,
-        teams=(team_id,),
         lifetime_seconds=300,
-        runtime=AUTHORITY_RUNTIME,
     )
     credential_source = NatsJwtCredentialSource(upgrade_jwt, upgrade_user_key)
-    reply_inbox_runtime = AUTHORITY_RUNTIME
 
     cfg = NatsTransportConfig(
         servers=servers,
@@ -2063,7 +2237,7 @@ async def _drain_legacy_work_stream_live(
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=True,
         credential_source=credential_source,
-        reply_inbox_runtime=reply_inbox_runtime,
+        reply_inbox_runtime=upgrade_runtime,
     )
     adapter = NatsTransportAdapter(
         config=cfg,
@@ -2072,11 +2246,14 @@ async def _drain_legacy_work_stream_live(
     )
     await adapter.connect()
     temp_trust_dir: tempfile.TemporaryDirectory[str] | None = None
+    cached_setter: DeadLetterSetter | None = None
     try:
         js = _jetstream_context(adapter.nats_connection)
 
         async def _build_live_setter() -> DeadLetterSetter:
-            nonlocal temp_trust_dir
+            nonlocal temp_trust_dir, cached_setter
+            if cached_setter is not None:
+                return cached_setter
             bundle_now = read_bundle(config.layout.trust_bootstrap_path)
             temp_trust_dir = tempfile.TemporaryDirectory(prefix="ua-stage7-trust-")
             trust = PersistentTrustStore.open(bundle_now, Path(temp_trust_dir.name), now)
@@ -2093,9 +2270,34 @@ async def _drain_legacy_work_stream_live(
                 trust,
                 logger=LOGGER,
             )
-            return DeadLetterSetter(live, logger=LOGGER)
+            cached_setter = DeadLetterSetter(live, logger=LOGGER)
+            return cached_setter
 
-        return await _drain_and_delete_legacy_streams(
+        total_set_aside = 0
+        total_consumers = 0
+        total_streams = 0
+        all_issues: list[GatewayWorkUpgradeIssue] = []
+
+        legacy_g_dir = _resolve_legacy_global_jetstream_dir(
+            config, bundled_nats_store_dir=bundled_nats_store_dir
+        )
+        if legacy_g_dir is not None:
+            g_aside, g_cons, g_streams, g_issues = await _drain_bundled_legacy_global_account(
+                legacy_g_dir=legacy_g_dir,
+                dlq_js=js,
+                setter_factory=_build_live_setter,
+                team_id=team_id,
+                subject_prefix=transport.subject_prefix,
+                now=now,
+                on_issue_set_aside=on_issue_set_aside,
+                already_copied_seqs=already_copied_seqs,
+            )
+            total_set_aside += g_aside
+            total_consumers += g_cons
+            total_streams += g_streams
+            all_issues.extend(g_issues)
+
+        a_aside, a_cons, a_streams, a_issues = await _drain_and_delete_legacy_streams(
             js=js,
             setter_factory=_build_live_setter,
             team_id=team_id,
@@ -2104,6 +2306,11 @@ async def _drain_legacy_work_stream_live(
             on_issue_set_aside=on_issue_set_aside,
             already_copied_seqs=already_copied_seqs,
         )
+        total_set_aside += a_aside
+        total_consumers += a_cons
+        total_streams += a_streams
+        all_issues.extend(a_issues)
+        return total_set_aside, total_consumers, total_streams, all_issues
     finally:
         if temp_trust_dir is not None:
             temp_trust_dir.cleanup()

@@ -2682,6 +2682,7 @@ def run_supervised(
                 message_services.layout,
                 (LEAD_HOST_RUNTIME,),
                 lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+                force=True,
             )
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
@@ -2703,6 +2704,7 @@ def run_supervised(
                 message_services.layout,
                 (GATEWAY_RUNTIME,),
                 lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+                force=True,
             )
         LOGGER.info(
             "Restarting gateway after runtime restart request: %s",
@@ -2980,9 +2982,11 @@ def start_message_services_before_services(
     interruption included, stops what already started: the message services
     (``MessageServices.stop``; a process that was still starting is stopped by
     ``docker.message_hosts``) and the managed services. Expected failures end the launch
-    with code 2; unexpected ones keep their traceback. Each process's environment is its
-    own: the NATS login and nothing else (``env_secrets.PROCESS_INSTALLATION_AUTHORITY``,
-    ``PROCESS_TEAM_SERVICES``, renamed secrets included).
+    with code 2; unexpected ones keep their traceback. Each process receives only the
+    environment variables listed for it (``env_secrets.PROCESS_INSTALLATION_AUTHORITY``
+    receives no listed environment secrets; ``PROCESS_TEAM_SERVICES`` receives only
+    ``POSTGRES_DSN`` when PostgreSQL is configured), while NATS authentication uses
+    operator-mode per-process JWTs under ``trust/``.
     """
 
     signals: list[int] = []
@@ -3061,12 +3065,47 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    # Validate removed NATS auth environment variables before mutating instance_config.yaml,
+    # protocol1-ids.json, or databases (F5-08/F-07).
+    try:
+        early_env: dict[str, str] = {}
+        early_env_path: Path | None = None
+        if args.env:
+            early_env_path = Path(args.env).expanduser().resolve()
+        else:
+            import yaml
+
+            raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            if isinstance(raw_saved, dict):
+                saved_root = str(raw_saved.get("instance_root_path") or "").strip()
+                saved_env_ref = str((raw_saved.get("launch") or {}).get("env_file") or "").strip() if isinstance(raw_saved.get("launch"), dict) else ""
+                if saved_env_ref:
+                    candidate = Path(saved_env_ref).expanduser()
+                    if not candidate.is_absolute() and saved_root:
+                        candidate = Path(saved_root).expanduser() / candidate
+                    early_env_path = candidate.resolve()
+                elif saved_root:
+                    default_env = (Path(saved_root).expanduser() / "team.env").resolve()
+                    if default_env.is_file():
+                        early_env_path = default_env
+        if early_env_path is not None and early_env_path.is_file():
+            early_env.update(load_env_file_values(early_env_path))
+        early_env.update(os.environ)
+        reject_removed_nats_auth_env_vars(early_env)
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
+
     # First, before the configuration file's upgrade or anything else changes.
     refusal = check_protocol1_ids(config_path, args.env)
     if refusal:
         LOGGER.error("Headless launch refused. %s", refusal)
         return 2
-    startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    try:
+        startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
     # A half-imported team must never run (team_transfer.service). Checked

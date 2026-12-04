@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import stat
+import threading
 import time
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
@@ -39,7 +40,7 @@ import pytest
 from assistant_cli import _nats_external_account_setup, build_parser
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
-from custom_agents.agent_host import LEAD_HOST_RUNTIME, lead_host_profile, startup_agent_host_profile
+from custom_agents.agent_host import AgentProcessHost, LEAD_HOST_RUNTIME, lead_host_profile, startup_agent_host_profile
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS, PROTOCOL
 from custom_messages.wire.partitions import OWNED, RELEASED, account_mappings, agent_partition, partition_owner_key
@@ -75,6 +76,7 @@ from custom_transport.protocol1.nats_jwt import (
     encode_operator_jwt,
 )
 from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
     account_signing_keys_path,
     bundled_operator_keys_path,
     ensure_bundled_nats_operator_keys,
@@ -245,6 +247,7 @@ async def _start_authority_pair(
             name="cp5-sys",
             jetstream_enabled=False,
             credential_source=sys_source,
+            reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
         )
     )
     await auth_adapter.connect()
@@ -403,8 +406,10 @@ async def test_live_operator_mode_least_privilege_all_roles(tmp_path: Path) -> N
                 inbox_prefix=f"_INBOX.{joiner_rt}.join",
                 name="probe-joining-host",
             )
-            # Refused: non-join inbox, svc.team, KV_UA1_CERTS, stream delete, $SYS
+            # Refused: non-join inbox, another host's join subject/inbox, svc.team, KV_UA1_CERTS, stream delete, $SYS
             await _assert_permission_violation(joiner_nc, joiner_errs, action="subscribe", subject=f"_INBOX.{joiner_rt}.regular")
+            await _assert_permission_violation(joiner_nc, joiner_errs, action="publish", subject=f"ua.v1._install.{LEAD_HOST_RUNTIME}.svc")
+            await _assert_permission_violation(joiner_nc, joiner_errs, action="subscribe", subject=f"_INBOX.{LEAD_HOST_RUNTIME}.join.x")
             await _assert_permission_violation(joiner_nc, joiner_errs, action="publish", subject=f"ua.v1.{TEAM}.{joiner_rt}.svc.team")
             await _assert_permission_violation(joiner_nc, joiner_errs, action="publish", subject="$JS.API.DIRECT.GET.KV_UA1_CERTS")
             await _assert_permission_violation(joiner_nc, joiner_errs, action="publish", subject=f"$JS.API.STREAM.DELETE.UA1_PART_{TEAM}~0")
@@ -442,7 +447,13 @@ async def test_live_operator_mode_least_privilege_all_roles(tmp_path: Path) -> N
                 w_nc,
                 w_errs,
                 action="publish",
-                subject=f"ua.v1._install.{LEAD_HOST_RUNTIME}.svc.authority",
+                subject=f"ua.v1._install.{LEAD_HOST_RUNTIME}.svc",
+            )
+            await _assert_permission_violation(
+                w_nc,
+                w_errs,
+                action="publish",
+                subject=f"ua.v1.{TEAM}.{LEAD_HOST_RUNTIME}.svc.team",
             )
             await _assert_permission_violation(
                 w_nc,
@@ -464,6 +475,13 @@ async def test_live_operator_mode_least_privilege_all_roles(tmp_path: Path) -> N
                 name="probe-lead-host",
             )
             await _assert_permission_violation(l_nc, l_errs, action="subscribe", subject=f"_INBOX.{GATEWAY_RUNTIME}.x")
+            await _assert_permission_violation(
+                l_nc,
+                l_errs,
+                action="publish",
+                subject=f"$JS.API.CONSUMER.MSG.NEXT.UA1_PART_{TEAM}~{worker_part}.agent~stolen",
+            )
+            await _assert_permission_violation(l_nc, l_errs, action="publish", subject="$KV.UA1_CERTS.forged")
             await _assert_permission_violation(l_nc, l_errs, action="publish", subject=f"ua.v1.{TEAM}.{GATEWAY_RUNTIME}.svc.team")
             await _assert_permission_violation(l_nc, l_errs, action="publish", subject=f"$JS.API.STREAM.DELETE.UA1_TEAM_WORK_{TEAM}")
             await _assert_permission_violation(l_nc, l_errs, action="publish", subject="$SYS.REQ.CLAIMS.UPDATE")
@@ -517,6 +535,27 @@ async def test_live_operator_mode_least_privilege_all_roles(tmp_path: Path) -> N
                 name="probe-authority",
             )
             await _assert_permission_violation(a_nc, a_errs, action="publish", subject="$SYS.REQ.CLAIMS.UPDATE")
+            await _assert_permission_violation(a_nc, a_errs, action="subscribe", subject=f"_INBOX.{LEAD_HOST_RUNTIME}.x")
+            await _assert_permission_violation(a_nc, a_errs, action="publish", subject=f"ua.v1.{TEAM}.{AUTHORITY_RUNTIME}.svc.team")
+
+            # --- Role 6b: $SYS revoker JWT (SEC-02: least privilege on $SYS account) ---
+            sys_probe_jwt, _ = sign_system_user_jwt(
+                op_keys,
+                account_public_key=signing_keys.account_public_key,
+                lifetime_seconds=300,
+                sys_runtime=AUTHORITY_SYS_RUNTIME,
+            )
+            sys_probe_nc, sys_probe_errs = await _connect_raw_with_errors(
+                stack,
+                nats_url,
+                user_jwt=sys_probe_jwt,
+                user_key=op_keys.system_user_key,
+                inbox_prefix=f"_INBOX.{AUTHORITY_SYS_RUNTIME}",
+                name="probe-sys-revoker",
+            )
+            await _assert_permission_violation(sys_probe_nc, sys_probe_errs, action="publish", subject="$SYS.REQ.SERVER.PING.VARZ")
+            await _assert_permission_violation(sys_probe_nc, sys_probe_errs, action="subscribe", subject="$SYS.>")
+            await _assert_permission_violation(sys_probe_nc, sys_probe_errs, action="subscribe", subject="_INBOX.other.>")
 
             # --- Role 7: TrustReader (secure-tool-broker) ---
             reader_cred = load_trust_reader_nats_credential(layout, "secure-tool-broker")
@@ -922,6 +961,7 @@ async def test_live_operator_mode_external_server_setup_and_lifetime_wait_fallba
     config_path = config.save()
     seed_file = tmp_path / "ext_account_signing.seed"
     seed_file.write_text(inst_signing.seed() + "\n", encoding="utf-8")
+    os.chmod(seed_file, 0o600)
     parser = build_parser()
     args = parser.parse_args(
         [
@@ -1175,7 +1215,344 @@ async def test_live_kv_no_responders_retry_during_repeated_claims_updates(tmp_pa
                     ops += 2
                 return ops
 
-            _, ops_done = await asyncio.gather(_push_reloads(), _hammer_kv())
+            watch_stop = asyncio.Event()
+            watched_keys: list[str] = []
+
+            async def _watch_kv() -> None:
+                assert ts_host.records is not None
+                async for watched_key, _raw in ts_host.records.watch("partition_owner", f"{TEAM}.>"):
+                    watched_keys.append(watched_key)
+                    if watch_stop.is_set():
+                        break
+
+            async def _renew_lock_repeatedly() -> int:
+                renewals = 0
+                for _ in range(10):
+                    await lock.renew()
+                    renewals += 1
+                    await asyncio.sleep(0.02)
+                return renewals
+
+            async def _list_keys_repeatedly() -> int:
+                assert ts_host.records is not None
+                listed = 0
+                for _ in range(8):
+                    await ts_host.records.keys("partition_owner", f"{TEAM}.")
+                    listed += 1
+                    await asyncio.sleep(0.025)
+                return listed
+
+            watch_task = asyncio.create_task(_watch_kv())
+            try:
+                _, ops_done, lock_renewals, key_listings = await asyncio.gather(
+                    _push_reloads(),
+                    _hammer_kv(),
+                    _renew_lock_repeatedly(),
+                    _list_keys_repeatedly(),
+                )
+            finally:
+                watch_stop.set()
+                watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
             assert ops_done == 50
+            assert lock_renewals == 10
+            assert key_listings == 8
+            assert len(watched_keys) > 0
+    finally:
+        _stop_proc(proc)
+
+
+# -- 5. Live F1 empirical proof: 2-thread key-rotating renew + authority cert renewal + stall ----
+
+
+@needs_nats_server
+@pytest.mark.asyncio
+async def test_live_f1_key_rotating_renew_two_threads_with_cert_renewal_and_stall(
+    tmp_path: Path,
+) -> None:
+    """Empirical F1 proof on real NATS 2.15.3 with two independent OS threads/event loops:
+    1. InstallationAuthority runs on thread 1; MessageHost + NatsTransportAdapter + UnexpectedCloseSignal
+       run on thread 2.
+    2. Authority renews its own self-certificate immediately before MessageHost calls
+       renew(rotate_nats_key=True), and a 60ms delay is injected right after join() returns
+       before adapter.rotate_credentials() executes (guaranteeing -ERR 'User Authentication Revoked'
+       arrives on K1 before rotate_credentials() runs).
+    3. Proves: zero unexpected closes, K1 is revoked on NATS, nc remains the exact same Client
+       serving traffic on K2.
+    4. Proves: an unplanned revocation of K2 (outside planned_credential_rotation) DOES close nc
+       and fire UnexpectedCloseSignal."""
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    operator_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    w1_rt = "worker-f1-1"
+    w1_profile = startup_agent_host_profile(TEAM, w1_rt, "Researcher")
+    hosts = {w1_rt: message_hosts.expected_host(layout, w1_profile)}
+    installation = message_hosts.prepare_message_host_trust(
+        layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
+    )
+
+    proc, nats_url, _ = _start_operator_nats(
+        tmp_path / "nats",
+        operator_keys=operator_keys,
+        account_signing_keys=signing_keys,
+        partitions=PARTITIONS,
+    )
+    auth_ready = threading.Event()
+    auth_stop_thread = threading.Event()
+    auth_errors: list[BaseException] = []
+    auth_state: dict[str, Any] = {}
+
+    def _run_authority_thread() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _main() -> None:
+            async with AsyncExitStack() as stack:
+                authority, _auth_adapter, _sys_adapter = await _start_authority_pair(
+                    stack,
+                    layout,
+                    nats_url,
+                    installation=installation,
+                    op_keys=operator_keys,
+                    signing_keys=signing_keys,
+                    credential_lifetime_seconds=300,
+                )
+                auth_state["loop"] = loop
+                auth_state["authority"] = authority
+                auth_state["revoker"] = authority._revoker
+                auth_ready.set()
+                while not auth_stop_thread.is_set():
+                    await asyncio.sleep(0.05)
+
+        try:
+            loop.run_until_complete(_main())
+        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+            auth_errors.append(exc)
+            auth_ready.set()
+        finally:
+            loop.close()
+
+    auth_thread = threading.Thread(target=_run_authority_thread, daemon=True)
+    auth_thread.start()
+    try:
+        assert auth_ready.wait(timeout=15.0), "Authority thread did not start in time"
+        assert not auth_errors, f"Authority thread error: {auth_errors!r}"
+
+        unexpected_closes: list[str] = []
+        unplanned_closed_event = asyncio.Event()
+
+        def _on_unexpected_close(*args: Any) -> None:
+            unexpected_closes.append(str(args))
+            unplanned_closed_event.set()
+
+        w1_adapter = _build_host_adapter(nats_url, w1_rt)
+        w1_adapter.set_unexpected_close_handler(_on_unexpected_close)
+        w1_host = MessageHost(layout, w1_profile, None, adapter=w1_adapter)
+        try:
+            await w1_host.start()
+            nc_before = w1_adapter.nats_connection
+            k1_public = w1_host.identity.keys.nats_public_key
+            k1_seed = w1_host.identity.keys.nats_signing_key()
+            k1_jwt = load_host_nats_credential(layout, w1_rt).jwt
+
+            # Renew the authority's own self-certificate on thread 1 immediately before host.renew()
+            # so MessageHost must refresh trust before sending key-rotating renew!
+            auth_loop: asyncio.AbstractEventLoop = auth_state["loop"]
+            authority_obj: InstallationAuthority = auth_state["authority"]
+            renew_fut = asyncio.run_coroutine_threadsafe(
+                authority_obj._renew_own_certificate(datetime.now(timezone.utc) + timedelta(seconds=2)),
+                auth_loop,
+            )
+            renew_fut.result(timeout=10.0)
+
+            # Inject a 60ms stall in MessageHost right after join() returns and BEFORE
+            # adapter.rotate_credentials() runs, guaranteeing -ERR 'User Authentication Revoked'
+            # hits the live K1 socket before rotate_credentials() swaps the credential source!
+            orig_notify = w1_host._notify_credential_change
+
+            async def _stalled_notify(*args: Any, **kwargs: Any) -> None:
+                await asyncio.sleep(0.06)
+                await orig_notify(*args, **kwargs)
+
+            w1_host._notify_credential_change = _stalled_notify  # type: ignore[method-assign]
+
+            await w1_host.renew(rotate_nats_key=True)
+
+            k2_public = w1_host.identity.keys.nats_public_key
+            assert k2_public != k1_public
+            assert w1_adapter.nats_connection is nc_before
+            assert w1_adapter.connected is True
+            assert unexpected_closes == [], f"Planned key rotation triggered unexpected close: {unexpected_closes}"
+
+            # Verify live JetStream/KV roundtrip still works on the exact same nc over K2!
+            assert w1_host.records is not None
+            await w1_host.records.keys("host", f"{w1_host.identity.certificate.installation}.")
+
+            # Verify K1 is genuinely revoked on real NATS 2.15.3.
+            k1_source = NatsJwtCredentialSource(k1_jwt, k1_seed)
+            with pytest.raises(Exception):
+                await nats.connect(
+                    nats_url,
+                    user_jwt_cb=k1_source.user_jwt_cb,
+                    signature_cb=k1_source.signature_cb,
+                    allow_reconnect=False,
+                    connect_timeout=3,
+                )
+
+            # Now test an UNPLANNED revocation of K2 (outside planned_credential_rotation):
+            # the real NATS server closes the connection and UnexpectedCloseSignal MUST fire!
+            revoker_obj: OperatorModeRevoker = auth_state["revoker"]
+            unplanned_fut = asyncio.run_coroutine_threadsafe(
+                revoker_obj.revoke(k2_public, revoke_until=int(time.time()) + 300),
+                auth_loop,
+            )
+            outcome = unplanned_fut.result(timeout=10.0)
+            assert outcome.revoked is True
+            await asyncio.wait_for(unplanned_closed_event.wait(), timeout=10.0)
+            assert len(unexpected_closes) >= 1
+        finally:
+            await w1_adapter.close()
+    finally:
+        auth_stop_thread.set()
+        auth_thread.join(timeout=10.0)
+        _stop_proc(proc)
+
+
+# -- 6. Live F10 (F5-04): AgentProcessHost + NatsTransportAdapter automatic handover rotation ----
+
+
+@needs_nats_server
+@pytest.mark.asyncio
+async def test_live_f10_agent_process_host_rebalance_automatic_key_rotation(tmp_path: Path) -> None:
+    """Empirical F10 (F5-04) proof on real NATS 2.15.3:
+    Two real AgentProcessHost instances run with NatsTransportAdapter in operator mode.
+    When worker-2 joins and PartitionService rebalances, worker-1's AgentProcessHost
+    automatically executes handover step 2 (draining + host.renew(partitions=kept) -> K1->K2
+    -> adapter.rotate_credentials()) WITHOUT any manual host.renew() call."""
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    operator_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    w1_rt, w2_rt = "worker-aph-1", "worker-aph-2"
+    w1_profile = startup_agent_host_profile(TEAM, w1_rt, "Researcher")
+    w2_profile = startup_agent_host_profile(TEAM, w2_rt, "Researcher")
+    ts_profile = team_services_profile(TEAM)
+    hosts = {
+        w1_rt: message_hosts.expected_host(layout, w1_profile),
+        w2_rt: message_hosts.expected_host(layout, w2_profile),
+        TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, ts_profile),
+    }
+    installation = message_hosts.prepare_message_host_trust(
+        layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
+    )
+
+    proc, nats_url, _ = _start_operator_nats(
+        tmp_path / "nats",
+        operator_keys=operator_keys,
+        account_signing_keys=signing_keys,
+        partitions=PARTITIONS,
+    )
+    try:
+        async with AsyncExitStack() as stack:
+            await _start_authority_pair(
+                stack,
+                layout,
+                nats_url,
+                installation=installation,
+                op_keys=operator_keys,
+                signing_keys=signing_keys,
+                credential_lifetime_seconds=300,
+            )
+
+            ts_adapter = _build_host_adapter(nats_url, TEAM_SERVICES_RUNTIME, jetstream=False)
+            ts_host = MessageHost(layout, ts_profile, None, adapter=ts_adapter)
+            stop_ts = asyncio.Event()
+            ts_task = asyncio.create_task(
+                serve_team(ts_host, TEAM, stop_ts, credential_lifetime_seconds=300, credentials_enforced=True)
+            )
+
+            async def _stop_ts() -> None:
+                stop_ts.set()
+                await asyncio.gather(ts_task, return_exceptions=True)
+                await ts_adapter.close()
+
+            stack.push_async_callback(_stop_ts)
+            await _wait_until(lambda: ts_host.live is not None, timeout=15.0)
+
+            # Start real AgentProcessHost 1 with operator-mode NatsTransportAdapter.
+            unexpected_closes: list[str] = []
+            w1_adapter = _build_host_adapter(nats_url, w1_rt)
+            w1_adapter.set_unexpected_close_handler(lambda *args: unexpected_closes.append(str(args)))
+            aph1 = AgentProcessHost(
+                layout,
+                w1_profile,
+                TEAM,
+                adapter=w1_adapter,
+                handover_seconds=0.3,
+                partition_retry_seconds=0.2,
+                drain_poll_seconds=0.1,
+            )
+            aph1.ensure_started(None, adapter=w1_adapter)
+
+            async def _close_aph(aph: AgentProcessHost, ad: NatsTransportAdapter) -> None:
+                await aph.stop()
+                await ad.close()
+
+            stack.push_async_callback(_close_aph, aph1, w1_adapter)
+            await _wait_until(
+                lambda: bool(
+                    aph1.host
+                    and aph1.host.live is not None
+                    and aph1.partitions
+                    and len(aph1.partitions.owned_by_host) == PARTITIONS
+                ),
+                timeout=15.0,
+            )
+            assert aph1.host is not None and aph1.host.identity is not None
+            nc_before = w1_adapter.nats_connection
+            k1_public = aph1.host.identity.keys.nats_public_key
+            k1_seed = aph1.host.identity.keys.nats_signing_key()
+            k1_jwt = load_host_nats_credential(layout, w1_rt).jwt
+
+            # Start real AgentProcessHost 2: PartitionService rebalances, and aph1 automatically
+            # drains & runs handover step 2 (rotating K1 -> K2 and calling adapter.rotate_credentials)!
+            w2_adapter = _build_host_adapter(nats_url, w2_rt)
+            aph2 = AgentProcessHost(
+                layout,
+                w2_profile,
+                TEAM,
+                adapter=w2_adapter,
+                handover_seconds=0.3,
+                partition_retry_seconds=0.2,
+                drain_poll_seconds=0.1,
+            )
+            aph2.ensure_started(None, adapter=w2_adapter)
+            stack.push_async_callback(_close_aph, aph2, w2_adapter)
+
+            await _wait_until(
+                lambda: bool(aph2.partitions and len(aph2.partitions.owned_by_host) > 0),
+                timeout=20.0,
+            )
+            assert aph1.host is not None and aph1.host.identity is not None
+            k2_public = aph1.host.identity.keys.nats_public_key
+            assert k2_public != k1_public, "AgentProcessHost handover did not automatically rotate NATS key"
+            assert w1_adapter.nats_connection is nc_before
+            assert w1_adapter.connected is True
+            assert unexpected_closes == []
+            assert aph1.partitions is not None and aph2.partitions is not None
+            w1_owned = aph1.partitions.owned_by_host
+            w2_owned = aph2.partitions.owned_by_host
+            assert w1_owned and w2_owned
+            assert w1_owned.isdisjoint(w2_owned)
+
+            # Confirm K1 is rejected by real NATS 2.15.3.
+            k1_source = NatsJwtCredentialSource(k1_jwt, k1_seed)
+            with pytest.raises(Exception):
+                await nats.connect(
+                    nats_url,
+                    user_jwt_cb=k1_source.user_jwt_cb,
+                    signature_cb=k1_source.signature_cb,
+                    allow_reconnect=False,
+                    connect_timeout=3,
+                )
     finally:
         _stop_proc(proc)

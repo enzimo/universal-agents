@@ -1177,3 +1177,32 @@ def test_only_broker_modules_use_credential_catalog_store() -> None:
                     metadata_offenders.append(f"{relative}:{node.lineno} {name}")
     assert store_offenders == []
     assert metadata_offenders == []
+
+
+# Phase 3 Step 11 (ARCH-08): retired shared NATS login / static credentials_file fields and
+# PartitionService's old in-process is_nats_key_revoked test hook must not return to production code.
+_RETIRED_NATS_AUTH_ATTRS = frozenset({"nats_user", "nats_password", "credentials_file", "nats_credentials_file"})
+
+
+def test_retired_shared_nats_login_and_team_services_revocation_hook_do_not_return() -> None:
+    attr_offenders: list[str] = []
+    hook_offenders: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in _RETIRED_NATS_AUTH_ATTRS:
+                attr_offenders.append(f"{relative}:{node.lineno} .{node.attr}")
+            elif isinstance(node, ast.arg) and node.arg in _RETIRED_NATS_AUTH_ATTRS:
+                attr_offenders.append(f"{relative}:{node.lineno} arg {node.arg}")
+            elif (
+                relative.startswith("team_services/")
+                and (
+                    (isinstance(node, ast.Name) and node.id == "is_nats_key_revoked")
+                    or (isinstance(node, ast.Attribute) and node.attr == "is_nats_key_revoked")
+                    or (isinstance(node, ast.arg) and node.arg == "is_nats_key_revoked")
+                )
+            ):
+                hook_offenders.append(f"{relative}:{node.lineno} is_nats_key_revoked")
+    assert attr_offenders == []
+    assert hook_offenders == []

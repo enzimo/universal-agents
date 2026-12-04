@@ -26,16 +26,15 @@ from custom_transport.protocol1 import nats_jwt
 from custom_transport.protocol1.host_keys import KeyFileError
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
     PRELOAD_ISSUED_AT,
     account_signing_keys_path,
-    authority_nats_credential_path,
     bundled_operator_keys_path,
     ensure_bundled_nats_operator_keys,
     ensure_external_account_signing_keys,
     ensure_trust_reader_nats_key,
     host_bootstrap_nats_path,
     host_nats_credential_path,
-    load_authority_nats_credential,
     load_bundled_nats_operator_keys,
     load_host_bootstrap_nats_credential,
     load_host_nats_credential,
@@ -46,13 +45,13 @@ from custom_transport.protocol1.nats_operator import (
     refresh_due_trust_reader_credentials,
     render_external_nats_account_settings,
     sign_authority_user_jwt,
+    sign_gateway_work_upgrade_jwt,
     sign_installation_account_jwt,
     sign_joining_host_jwt,
     sign_operator_jwt,
     sign_system_account_jwt,
     sign_system_user_jwt,
     sign_trust_reader_jwt,
-    write_authority_nats_credential,
     write_host_bootstrap_nats_credential,
     write_host_nats_credential,
     write_trust_reader_nats_credential,
@@ -147,15 +146,45 @@ def test_operator_and_account_jwts_verify_and_preload_uses_iat_1(tmp_path: Path)
     expected_mappings = account_mappings(96)
     assert set(acct_claims["nats"]["mappings"]) == set(expected_mappings)
 
-    # C05: $SYS user JWT carries an explicit short-lived exp matching lifetime_seconds.
+    # C05/SEC-02: $SYS user JWT carries an explicit short-lived exp and least-privilege permissions.
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     now_ts = int(now.timestamp())
-    sys_user_jwt, sys_exp_ts = sign_system_user_jwt(op_keys, lifetime_seconds=900, now_ts=now_ts)
+    sys_user_jwt, sys_exp_ts = sign_system_user_jwt(
+        op_keys,
+        account_public_key=signing_keys.account_public_key,
+        lifetime_seconds=900,
+        now_ts=now_ts,
+    )
     sys_user_claims = nats_jwt.decode_jwt_payload(sys_user_jwt)
     assert sys_exp_ts == now_ts + 900
     assert sys_user_claims["exp"] == sys_exp_ts
     assert sys_user_claims["sub"] == op_keys.system_user_key.public_key
     assert sys_user_claims["nats"]["issuer_account"] == op_keys.system_account_key.public_key
+    assert sys_user_claims["nats"]["pub"]["allow"] == [
+        "$SYS.REQ.CLAIMS.UPDATE",
+        "$SYS.REQ.SERVER.PING.ACCOUNTZ",
+        f"$SYS.REQ.ACCOUNT.{signing_keys.account_public_key}.CLAIMS.LOOKUP",
+    ]
+    assert sys_user_claims["nats"]["sub"]["allow"] == [f"_INBOX.{AUTHORITY_SYS_RUNTIME}.>"]
+
+    # SEC-04: gateway-work upgrade JWT uses an ephemeral inbox and minimal legacy-stream/DLQ grants.
+    gw_up_key = NatsSigningKey.generate("user")
+    gw_up_jwt, gw_up_exp = sign_gateway_work_upgrade_jwt(
+        signing_keys,
+        team_id="team_a",
+        work_stream="TEAM_A_WORK",
+        dead_letter_stream="TEAM_A_DEAD_LETTER",
+        upgrade_runtime="upgrade-gw-abc123",
+        user_public_key=gw_up_key.public_key,
+        lifetime_seconds=300,
+        now_ts=now_ts,
+    )
+    gw_up_claims = nats_jwt.decode_jwt_payload(gw_up_jwt)
+    assert gw_up_exp == now_ts + 300
+    assert gw_up_claims["nats"]["sub"]["allow"] == ["_INBOX.upgrade-gw-abc123.>"]
+    assert "$JS.API.STREAM.INFO.UA1_DLQ_team_a" in gw_up_claims["nats"]["pub"]["allow"]
+    assert "ua.v1.team_a.authority.dlq.raw.*" in gw_up_claims["nats"]["pub"]["allow"]
+    assert "$KV.UA1_CERTS.host.*" not in gw_up_claims["nats"]["pub"]["allow"]
 
 
 def test_user_jwts_and_private_credential_storage_and_trust_reader_refresh(tmp_path: Path) -> None:
@@ -181,20 +210,6 @@ def test_user_jwts_and_private_credential_storage_and_trust_reader_refresh(tmp_p
     assert auth_claims["nats"]["issuer_account"] == signing_keys.account_public_key
     assert "ua.v1._install.*.svc" in auth_claims["nats"]["sub"]["allow"]
     assert "_INBOX.authority.>" in auth_claims["nats"]["sub"]["allow"]
-
-    write_authority_nats_credential(
-        layout,
-        signing_keys,
-        user_public_key=auth_key.public_key,
-        installation="inst_1",
-        teams=("team_a",),
-        lifetime_seconds=900,
-        now=now,
-    )
-    assert _mode(authority_nats_credential_path(layout)) == 0o600
-    loaded_auth = load_authority_nats_credential(layout)
-    assert loaded_auth.nats_public_key == auth_key.public_key
-    assert loaded_auth.expires_at == auth_exp
 
     # Joining-host bootstrap JWT + file storage
     host_key = NatsSigningKey.generate("user")
@@ -360,6 +375,7 @@ def test_cli_external_account_setup_generates_signing_key_and_prints_settings(
     custom_signing = NatsSigningKey.generate("account")
     seed_file = tmp_path / "signing.nk"
     seed_file.write_text(custom_signing.seed() + "\n", encoding="utf-8")
+    seed_file.chmod(0o600)
     overwrite_args = parser.parse_args(
         [
             "nats",
@@ -513,21 +529,21 @@ def test_c10_external_account_signing_keys_validates_supplied_seed_without_overw
         )
 
 
-def test_c12_authority_credential_validation_and_reader_id_guard(tmp_path: Path) -> None:
-    """C12: load_authority_nats_credential wraps damaged files; trust_reader_permissions rejects wildcards."""
+def test_c12_host_credential_validation_and_reader_id_guard(tmp_path: Path) -> None:
+    """C12: load_host_nats_credential wraps damaged files; trust_reader_permissions rejects wildcards."""
 
     from custom_transport.protocol1.nats_operator import trust_reader_permissions
 
     layout = InstanceLayout.at(tmp_path / "instance")
-    layout.trust_authority_dir.mkdir(parents=True, mode=0o700)
-    cred_path = authority_nats_credential_path(layout)
+    cred_path = host_nats_credential_path(layout, "gateway")
+    cred_path.parent.mkdir(parents=True, mode=0o700)
 
     # Wrong owner is rejected as KeyFileError.
     cred_path.write_text(
         json.dumps(
             {
                 "version": 1,
-                "owner": "gateway",
+                "owner": "lead",
                 "nats_public_key": NatsSigningKey.generate("user").public_key,
                 "jwt": "tok",
                 "expires_at": "2026-12-04T12:00:00Z",
@@ -537,17 +553,83 @@ def test_c12_authority_credential_validation_and_reader_id_guard(tmp_path: Path)
     )
     cred_path.chmod(0o600)
     with pytest.raises(KeyFileError, match="belongs to"):
-        load_authority_nats_credential(layout)
+        load_host_nats_credential(layout, "gateway")
 
     # Bad public key / missing fields are wrapped as KeyFileError.
     cred_path.write_text(
-        json.dumps({"version": 1, "owner": "authority", "nats_public_key": "BAD", "jwt": "tok", "expires_at": "bad"}),
+        json.dumps({"version": 1, "owner": "gateway", "nats_public_key": "BAD", "jwt": "tok", "expires_at": "bad"}),
         encoding="utf-8",
     )
     with pytest.raises(KeyFileError, match="damaged"):
-        load_authority_nats_credential(layout)
+        load_host_nats_credential(layout, "gateway")
 
     # Wildcard/malformed reader_ids are refused.
     for bad_id in ("", "*", ">", "a.b", "reader*", "x-reserved", "_hidden", "has space"):
         with pytest.raises(ValueError, match="Not a trust reader id"):
             trust_reader_permissions(bad_id)
+
+
+def test_f9_external_account_setup_reads_unmigrated_09_config_without_mutating_and_requires_0600_seed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F9 (F5-02, SEC-07): `nats external-account-setup` reads an unmigrated pre-0.10 schema-v12
+    instance_config.yaml without mutating it on disk, and refuses a non-0600 --signing-seed-file."""
+
+    instance_root = tmp_path / "instance"
+    instance_root.mkdir(parents=True)
+    config_path = instance_root / "instance_config.yaml"
+    original_yaml = (
+        "schema_version: 12\n"
+        "instance_name: pre-010-ext\n"
+        f"instance_root: {instance_root}\n"
+        "team_id: team_ext_09\n"
+        "timezone: UTC\n"
+        "transport:\n"
+        "  nats_url: nats://nats.example.internal:4222\n"
+        "  nats_user: legacy-user\n"
+        "  nats_password: legacy-password\n"
+        "  queues:\n"
+        "    partitions: 16\n"
+    )
+    config_path.write_text(original_yaml, encoding="utf-8")
+    external_account = NatsSigningKey.generate("account")
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "nats",
+            "external-account-setup",
+            "--config",
+            str(config_path),
+            "--account-public-key",
+            external_account.public_key,
+        ]
+    )
+    _nats_external_account_setup(args)
+    out = capsys.readouterr().out
+    assert "partition(16,1,3)" in out
+    assert config_path.read_text(encoding="utf-8") == original_yaml
+    layout = InstanceLayout.at(instance_root)
+    assert load_nats_account_signing_keys(layout).account_public_key == external_account.public_key
+
+    # SEC-07: a world-readable (0644) --signing-seed-file MUST be refused without overwriting keys.
+    bad_seed = NatsSigningKey.generate("account")
+    seed_file = tmp_path / "world_readable.nk"
+    seed_file.write_text(bad_seed.seed() + "\n", encoding="utf-8")
+    seed_file.chmod(0o644)
+    bad_args = parser.parse_args(
+        [
+            "nats",
+            "external-account-setup",
+            "--config",
+            str(config_path),
+            "--account-public-key",
+            external_account.public_key,
+            "--signing-seed-file",
+            str(seed_file),
+            "--overwrite",
+        ]
+    )
+    with pytest.raises(SystemExit):
+        _nats_external_account_setup(bad_args)
+    assert load_nats_account_signing_keys(layout).signing_key.public_key != bad_seed.public_key

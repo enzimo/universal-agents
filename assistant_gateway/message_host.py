@@ -253,15 +253,9 @@ class GatewayMessageHost:
     def has_operator_credentials(self) -> bool:
         """Whether this gateway host has operator-mode bootstrap or persisted NATS credentials (C03)."""
 
-        from custom_transport.protocol1.nats_operator import (
-            host_bootstrap_nats_path,
-            host_nats_credential_path,
-        )
+        from custom_transport.protocol1.nats_operator import has_host_nats_credentials
 
-        return (
-            host_bootstrap_nats_path(self.layout, self.runtime_id).exists()
-            or host_nats_credential_path(self.layout, self.runtime_id).exists()
-        )
+        return has_host_nats_credentials(self.layout, self.runtime_id)
 
     async def wait_until_connected(self, *, timeout: float = 10.0) -> bool:
         """Wait up to ``timeout`` seconds for the initial join + operator-mode connect to finish."""

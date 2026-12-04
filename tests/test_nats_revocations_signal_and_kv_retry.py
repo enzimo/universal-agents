@@ -43,6 +43,7 @@ from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, Messa
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
     ensure_bundled_nats_operator_keys,
     sign_authority_user_jwt,
     sign_system_user_jwt,
@@ -851,6 +852,7 @@ async def test_live_kv_operations_survive_concurrent_claims_update_reloads_and_s
                 name="cp3-sys",
                 jetstream_enabled=False,
                 credential_source=sys_source,
+                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
             )
         )
         await auth_adapter.connect()
@@ -945,3 +947,137 @@ async def test_live_kv_operations_survive_concurrent_claims_update_reloads_and_s
             if ad is not None:
                 await ad.close()
         _stop_proc(proc)
+
+
+def test_f8_revocations_signal_expiry_skew_floor_and_persistent_rollback_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F8 (SEC-03, CON-06):
+    1. Expired signal (now >= expires_at) fails closed; future updated_at > now + skew fails closed.
+    2. revoke_until <= 0 is rejected.
+    3. is_revoked(..., min_revoke_until=...) enforces the timestamp floor.
+    4. NatsRevocationsSignalReader persists highest_sequence across restarts via state_path.
+    5. InstallationAuthority persists signal sequence in IssueLedger across restarts (even if signal
+       file is removed) and retries writing the signal in upkeep() after a transient OSError."""
+
+    from datetime import timedelta
+    from installation_authority.ledger import IssueLedger
+    from custom_transport.protocol1.nats_revocations_signal import DEFAULT_SIGNAL_LIFETIME_SECONDS
+    from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    authority_keys, _ = host_keys.ensure_authority_keys(layout, INSTALLATION)
+    auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    pub = b64url(authority_keys.private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+    bundle = BootstrapBundle(INSTALLATION, ((authority_keys.key_id, pub),), partitions=PARTITIONS)
+    trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
+    signal_path = layout.trust_nats_revocations_path
+    state_path = tmp_path / "reader_seq_state.json"
+    k1 = _fresh_user_key()
+    ts = int(now.timestamp()) + 300
+
+    # 1. revoke_until <= 0 rejected at write time.
+    with pytest.raises(ValueError, match="positive integer"):
+        write_nats_revocations_signal(
+            signal_path,
+            authority_keys,
+            sequence=10,
+            supports_instant_revocation=True,
+            confirmed_revocations={k1: 0},
+            now=now,
+        )
+
+    # 2. Valid signal -> verified at `now`, enforces `min_revoke_until`, fails closed once expired or skewed.
+    write_nats_revocations_signal(
+        signal_path,
+        authority_keys,
+        sequence=50,
+        supports_instant_revocation=True,
+        confirmed_revocations={k1: ts},
+        now=now,
+    )
+    clock_now = [now]
+    reader = NatsRevocationsSignalReader(
+        signal_path, trust, INSTALLATION, clock=lambda: clock_now[0], state_path=state_path
+    )
+    assert reader.is_revoked(k1, min_revoke_until=ts) is True
+    assert reader.is_revoked(k1, min_revoke_until=ts + 1) is False
+
+    # Past expires_at -> fail closed!
+    clock_now[0] = now + timedelta(seconds=DEFAULT_SIGNAL_LIFETIME_SECONDS + 1)
+    assert reader.is_revoked(k1) is False
+
+    # Future updated_at beyond CLOCK_SKEW_SECONDS -> fail closed!
+    clock_now[0] = now - timedelta(seconds=CLOCK_SKEW_SECONDS + 5)
+    assert reader.is_revoked(k1) is False
+
+    # 3. Persistent rollback guard across reader restart via state_path!
+    clock_now[0] = now
+    write_nats_revocations_signal(
+        signal_path,
+        authority_keys,
+        sequence=49,  # Older than persisted 50!
+        supports_instant_revocation=True,
+        confirmed_revocations={k1: ts},
+        now=now,
+    )
+    restarted_reader = NatsRevocationsSignalReader(
+        signal_path, trust, INSTALLATION, clock=lambda: clock_now[0], state_path=state_path
+    )
+    assert restarted_reader.is_revoked(k1) is False
+
+    # 4. Authority persists signal sequence in IssueLedger across restart & retries after OSError in upkeep().
+    authority = InstallationAuthority(
+        layout,
+        authority_keys,
+        auth_host_keys,
+        partitions=PARTITIONS,
+        queues=QUEUE_LIMITS,
+        clock=lambda: now,
+    )
+    authority._trust = trust
+    authority._ledger = IssueLedger.open(layout.host_trust_dir(AUTHORITY_RUNTIME), INSTALLATION)
+    authority._startup_revocations_synced = True
+    base_seq = int(now.timestamp() * 1000) + 500
+    authority._nats_revocations_signal_sequence = base_seq
+    authority._write_nats_revocations_signal(now)
+    assert authority._nats_revocations_signal_dirty is False
+    assert authority._nats_revocations_signal_sequence == base_seq + 1
+
+    # Delete signal file on disk, recreate authority from same ledger: sequence must seed >= base_seq + 1!
+    signal_path.unlink()
+    authority2 = InstallationAuthority(
+        layout,
+        authority_keys,
+        auth_host_keys,
+        partitions=PARTITIONS,
+        queues=QUEUE_LIMITS,
+        clock=lambda: now,
+    )
+    authority2._trust = trust
+    authority2._ledger = IssueLedger.open(layout.host_trust_dir(AUTHORITY_RUNTIME), INSTALLATION)
+    authority2._seed_nats_revocations_signal_sequence()
+    assert authority2._nats_revocations_signal_sequence >= base_seq + 1
+
+    # Transient OSError during _write_nats_revocations_signal marks dirty; retry succeeds!
+    import installation_authority.service as auth_svc
+
+    orig_write = auth_svc.write_nats_revocations_signal
+    fail_once = [True]
+
+    def _flaky_write(*args: Any, **kwargs: Any) -> Any:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise OSError("disk full")
+        return orig_write(*args, **kwargs)
+
+    monkeypatch.setattr(auth_svc, "write_nats_revocations_signal", _flaky_write)
+    authority2._startup_revocations_synced = True
+    authority2._write_nats_revocations_signal(now)
+    assert authority2._nats_revocations_signal_dirty is True
+    assert authority2._nats_revocations_signal_due(now) is True
+    # Next write succeeds and clears dirty!
+    authority2._write_nats_revocations_signal(now)
+    assert authority2._nats_revocations_signal_dirty is False
+    assert signal_path.exists()

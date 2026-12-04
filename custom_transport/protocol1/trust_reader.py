@@ -371,6 +371,31 @@ class TrustReader:
                 )
         return taken
 
+    def _sync_active_reader_jwt(self) -> None:
+        """Keep ``_active_reader_jwt`` aligned with what the live adapter actually presented (F-09/ARCH-02)."""
+
+        source = getattr(self._adapter, "_credential_source", None) if self._adapter is not None else None
+        presented = getattr(source, "last_presented_jwt", "") if source is not None else ""
+        if presented:
+            self._active_reader_jwt = str(presented)
+            return
+        if self._layout is not None and reader_nats_credential_path(self._layout, self.reader_id).exists():
+            try:
+                self._active_reader_jwt = load_trust_reader_nats_credential(self._layout, self.reader_id).jwt
+            except Exception:  # noqa: BLE001 - handled on next rotation check
+                pass
+
+    def _is_reconnect_stalled(self) -> bool:
+        """Detect a disconnected client whose background reconnect task exited without reconnecting (F-05)."""
+
+        nc = self._nc
+        if nc is None or bool(getattr(nc, "is_connected", True)):
+            return False
+        if bool(getattr(nc, "is_closed", False)):
+            return True
+        task = getattr(nc, "_reconnection_task", None)
+        return task is not None and bool(getattr(task, "done", lambda: False)())
+
     async def _ensure_connected(self, stop: asyncio.Event) -> bool:
         """Connect in the background when offline or after a closed connection; False if stopped."""
 
@@ -384,6 +409,7 @@ class TrustReader:
             try:
                 nc = await self._connect()
                 self.attach_connection(nc)
+                self._sync_active_reader_jwt()
                 await self.sync_once()
                 self.logger.info(
                     "Trust reader connected to NATS and synced UA1_CERTS. event=trust_reader_connected reader=%s",
@@ -504,9 +530,16 @@ class TrustReader:
             cred = load_trust_reader_nats_credential(self._layout, self.reader_id)
             if cred.jwt == self._active_reader_jwt:
                 return
-            key = load_trust_reader_nats_key(self._layout, self.reader_id)
-            await self._adapter.rotate_credentials(cred.jwt, key)
-            self._active_reader_jwt = cred.jwt
+            source = getattr(self._adapter, "_credential_source", None)
+            if source is not None and getattr(source, "is_pull_backed", False) and hasattr(
+                self._adapter, "refresh_credentials"
+            ):
+                presented = await self._adapter.refresh_credentials()
+                self._active_reader_jwt = presented or cred.jwt
+            else:
+                key = load_trust_reader_nats_key(self._layout, self.reader_id)
+                await self._adapter.rotate_credentials(cred.jwt, key)
+                self._active_reader_jwt = cred.jwt
             self.logger.debug(
                 "Rotated trust reader NATS credential after authority refresh. "
                 "event=trust_reader_credential_rotated reader=%s",
@@ -527,9 +560,9 @@ class TrustReader:
         while not stop.is_set() and not connection_lost.is_set():
             if await _stopped_within(stop, _UPKEEP_CHECK_INTERVAL):
                 return
-            if self._is_connection_closed():
+            if self._is_connection_closed() or self._is_reconnect_stalled():
                 self.logger.warning(
-                    "Trust reader NATS connection closed; scheduling reconnect. "
+                    "Trust reader NATS connection closed or stalled; scheduling reconnect. "
                     "event=trust_reader_connection_closed reader=%s",
                     self.reader_id,
                 )

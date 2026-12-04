@@ -39,6 +39,7 @@ from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
     ensure_bundled_nats_operator_keys,
     host_bootstrap_nats_path,
     host_nats_credential_path,
@@ -289,11 +290,10 @@ async def test_c16_bootstrap_join_connection_retries_transient_errors_but_not_au
 
 @pytest.mark.asyncio
 async def test_c17_credential_upkeep_loop_rotates_main_sys_and_trust_readers(tmp_path: Path) -> None:
-    """C05/C17: _credential_upkeep_loop proactively rotates authority main, $SYS, and TrustReader JWTs."""
+    """C05/C17/CON-03/ARCH-02: _credential_upkeep_loop uses wall-clock exp and refresh_credentials()."""
 
     from custom_transport.protocol1.nats_operator import (
         ensure_trust_reader_nats_key,
-        load_authority_nats_credential,
         load_trust_reader_nats_credential,
         write_trust_reader_nats_credential,
     )
@@ -301,56 +301,57 @@ async def test_c17_credential_upkeep_loop_rotates_main_sys_and_trust_readers(tmp
 
     layout = InstanceLayout.at(tmp_path / "instance")
     op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
-    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
     ensure_trust_reader_nats_key(layout, "secure-tool-broker")
     old_time = datetime.now(timezone.utc) - timedelta(seconds=50)
     write_trust_reader_nats_credential(
         layout, signing_keys, reader_id="secure-tool-broker", lifetime_seconds=60, now=old_time
     )
 
-    rotated_main: list[str] = []
-    rotated_sys: list[str] = []
+    refreshed_main = 0
+    refreshed_sys = 0
+    now_wall = [time.time()]
+    main_expires_at = [now_wall[0] + 1.0]  # Within lead_margin (6 / 3 = 2s)
+    sys_expires_at = [now_wall[0] + 1.0]
 
     class FakeAdapter:
-        def __init__(self, bucket: list[str]) -> None:
-            self._bucket = bucket
+        def __init__(self, kind: str) -> None:
+            self._kind = kind
 
-        async def rotate_credentials(self, new_jwt: str, _key: Any, **_kwargs: Any) -> None:
-            self._bucket.append(new_jwt)
+        async def refresh_credentials(self, **_kwargs: Any) -> str:
+            nonlocal refreshed_main, refreshed_sys
+            if self._kind == "main":
+                refreshed_main += 1
+                main_expires_at[0] = now_wall[0] + 60.0
+            else:
+                refreshed_sys += 1
+                sys_expires_at[0] = now_wall[0] + 60.0
+            return f"jwt-{self._kind}"
 
     stop = asyncio.Event()
-    # Pretend main and $SYS JWTs were issued 50s ago with a 60s lifetime (> 2/3 = 40s).
-    stale_mono = time.monotonic() - 50.0
-    main_issued_at = [stale_mono]
-    sys_issued_at = [stale_mono]
-
     task = asyncio.create_task(
         _credential_upkeep_loop(
             stop=stop,
             layout=layout,
             account_signing_keys=signing_keys,
             operator_keys=op_keys,
-            host_keys=auth_host_keys,
-            installation="inst-c17",
-            teams=("team_a",),
             credential_lifetime_seconds=6,
-            main_adapter=FakeAdapter(rotated_main),  # type: ignore[arg-type]
-            sys_adapter=FakeAdapter(rotated_sys),  # type: ignore[arg-type]
-            main_issued_at=main_issued_at,
-            sys_issued_at=sys_issued_at,
+            main_adapter=FakeAdapter("main"),  # type: ignore[arg-type]
+            sys_adapter=FakeAdapter("sys"),  # type: ignore[arg-type]
+            main_expires_at=main_expires_at,
+            sys_expires_at=sys_expires_at,
+            wall_clock=lambda: now_wall[0],
         )
     )
     try:
         deadline = time.monotonic() + 5.0
-        while (not rotated_main or not rotated_sys) and time.monotonic() < deadline:
+        while (not refreshed_main or not refreshed_sys) and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
     finally:
         stop.set()
         await task
 
-    assert len(rotated_main) >= 1
-    assert len(rotated_sys) >= 1
-    assert load_authority_nats_credential(layout).jwt == rotated_main[-1]
+    assert refreshed_main >= 1
+    assert refreshed_sys >= 1
     assert load_trust_reader_nats_credential(layout, "secure-tool-broker").expires_at > datetime.now(timezone.utc)
 
 
@@ -506,6 +507,8 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
 
                 def _bind_task_manager_authority_verifier(self) -> None:
                     return
+
+                _acquire_host_adapter = UniversalAgent._acquire_host_adapter
 
                 def _ensure_schedule_store(self) -> None:
                     return
@@ -667,6 +670,7 @@ async def test_live_operator_mode_join_cutover_renewal_rotation_and_revocation(t
                 name="cp2-sys",
                 jetstream_enabled=False,
                 credential_source=sys_source,
+                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
             )
         )
         await auth_adapter.connect()
@@ -823,8 +827,9 @@ async def test_live_operator_mode_join_cutover_renewal_rotation_and_revocation(t
             await old_adapter2.connect()
         assert old_adapter2.last_connect_refused_credentials is True
 
-        # Persisted credential reuse on restart: remove bootstrap-nats.json and verify gateway still starts!
-        host_bootstrap_nats_path(layout, "gateway").unlink()
+        # Persisted credential reuse on restart: bootstrap-nats.json was already removed on first join (F-03);
+        # verify gateway still starts cleanly from nats-credential.json alone!
+        assert not host_bootstrap_nats_path(layout, "gateway").exists()
         gw_adapter2 = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[nats_url],
@@ -967,8 +972,19 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
             self.connected = False
 
         @property
+        def has_credential_source(self) -> bool:
+            return self.source is not None
+
+        @property
         def last_connect_refused_credentials(self) -> bool:
             return False
+
+        @contextlib.asynccontextmanager
+        async def planned_credential_rotation(self) -> Any:
+            yield
+
+        async def rotate_credentials(self, jwt: str, signing_key: Any, *, key_changed: bool = False) -> None:
+            self.rotated = (jwt, signing_key.public_key, key_changed)
 
     @contextlib.asynccontextmanager
     async def _fake_bootstrap_join_connection(*args: Any, **kwargs: Any) -> Any:
@@ -981,7 +997,11 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
         on_conn = kwargs.get("on_connection")
         if on_conn is not None:
             on_conn({"jwt": "issued-jwt", "expires_at": format_timestamp(now + timedelta(seconds=300))})
-        return SimpleNamespace(nats_public_key=gw_keys.nats_public_key)
+        return SimpleNamespace(
+            runtime=gw_keys.runtime,
+            key_id=gw_keys.key_id,
+            nats_public_key=gw_keys.nats_public_key,
+        )
 
     monkeypatch.setattr(hr, "bootstrap_join_connection", _fake_bootstrap_join_connection)
     monkeypatch.setattr(hr, "join", _fake_join)
@@ -1002,6 +1022,8 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
     # Case (a2): Non-0600 nats-credential.json logs protocol1_persisted_nats_cred_damaged and falls back.
     caplog.clear()
     join_paths.clear()
+    assert not host_bootstrap_nats_path(layout, "gateway").exists()
+    write_host_bootstrap_nats_credential(layout, signing_keys, runtime="gateway", lifetime_seconds=300)
     write_host_nats_credential(
         layout,
         "gateway",
@@ -1019,6 +1041,8 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
 
     # Case (b1): Persisted credential with 15s remaining + bootstrap-nats.json present -> falls back to bootstrap!
     join_paths.clear()
+    assert not host_bootstrap_nats_path(layout, "gateway").exists()
+    write_host_bootstrap_nats_credential(layout, signing_keys, runtime="gateway", lifetime_seconds=300)
     write_host_nats_credential(
         layout,
         "gateway",
@@ -1033,7 +1057,7 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
 
     # Case (b2): Persisted credential with 15s remaining + NO bootstrap-nats.json -> reused directly (>= 5s margin)!
     join_paths.clear()
-    host_bootstrap_nats_path(layout, "gateway").unlink()
+    assert not host_bootstrap_nats_path(layout, "gateway").exists()
     write_host_nats_credential(
         layout,
         "gateway",
@@ -1045,3 +1069,276 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
     host4 = MessageHost(layout, gw_profile, nc=None, adapter=adapter4, clock=lambda: now)
     await host4._connect_and_join_with_adapter(gw_keys, trust, now)
     assert join_paths == ["persisted"]
+
+
+@pytest.mark.asyncio
+async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_bootstrap_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5 (CON-02):
+    1. When _join_recovering_revoked_nats_key fails during join, keys.json keeps K1 intact.
+    2. InstallationAuthority.answer_join only revokes bootstrap_nats_public_key when the request
+       arrived on the host's bootstrap join inbox (_INBOX.<runtime>.join.*), NOT on a steady-state
+       inbox (_INBOX.<runtime>.*)."""
+
+    from types import SimpleNamespace
+    from custom_transport.protocol1 import host_runtime as hr
+    from custom_transport.protocol1.host_keys import load_host_keys
+    from custom_transport.protocol1.live import _CURRENT_REPLY_SUBJECT
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    _op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    authority_keys, _ = ensure_authority_keys(layout, "inst_f5")
+    gw_keys, _ = ensure_host_keys(layout, "gateway")
+    k1_public = gw_keys.nats_public_key
+    bundle = BootstrapBundle(
+        authority_keys.installation,
+        ((authority_keys.key_id, authority_keys.public_key_text),),
+        partitions=4,
+    )
+    write_bundle(layout.trust_bootstrap_path, bundle)
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    trust = PersistentTrustStore.open(bundle, layout.host_trust_dir("gateway"), now)
+    gw_profile = HostProfile("gateway", ("team_f5",), ("gateway",))
+
+    # 1. Simulate a revoked-key refusal followed by a failed recovery join: keys.json must still hold K1!
+    from custom_transport.protocol1.live import RequestRefused
+
+    join_calls = 0
+
+    async def _failing_join(*args: Any, **kwargs: Any) -> Any:
+        nonlocal join_calls
+        join_calls += 1
+        if join_calls == 1:
+            raise RequestRefused("join", "invalid_body", "/body/nats_public_key")
+        # Candidate K2 was passed via nats_public_key without touching keys.json yet.
+        assert kwargs.get("nats_public_key") not in (None, k1_public)
+        raise RuntimeError("simulated authority outage during recovery join")
+
+    monkeypatch.setattr(hr, "join", _failing_join)
+    host = MessageHost(layout, gw_profile, nc=None, clock=lambda: now)
+    with pytest.raises(RuntimeError, match="simulated authority outage"):
+        await host._join_recovering_revoked_nats_key(
+            gw_keys, trust, join_nc=SimpleNamespace(name="boot-nc"), fetch_trust=None
+        )
+    assert join_calls == 2
+    assert load_host_keys(layout, "gateway").nats_public_key == k1_public
+
+    # 2. Verify InstallationAuthority.answer_join only revokes bootstrap key for _INBOX.<rt>.join.* replies.
+    from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
+    from installation_authority.service import InstallationAuthority
+    from custom_transport.protocol1.joining import sign_join
+
+    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    boot_cred = write_host_bootstrap_nats_credential(layout, signing_keys, runtime="gateway", lifetime_seconds=300)
+    exp = ExpectedHost(
+        runtime="gateway",
+        key_id=gw_keys.key_id,
+        public_key=gw_keys.public_key_text,
+        teams=("team_f5",),
+        roles=("gateway",),
+        edges={"team_f5": ("gateway",)},
+        bootstrap_nats_public_key=boot_cred.nats_public_key,
+        bootstrap_nats_expires_at=boot_cred.expires_at,
+    )
+    write_expected_hosts(layout.trust_expected_hosts_path, {"gateway": exp})
+    revoked_keys: list[str] = []
+
+    class _RecordingRevoker:
+        @property
+        def supports_instant_revocation(self) -> bool:
+            return True
+
+        async def revoke(self, nats_public_key: str, *, revoke_until: int, **_kw: Any) -> Any:
+            revoked_keys.append(nats_public_key)
+            from installation_authority.revocation import RevocationOutcome
+
+            return RevocationOutcome(revoked=True, revoked_at=revoke_until, confirmed_revocations={nats_public_key: revoke_until})
+
+    from custom_messages.wire.queues import QueueLimits
+    from runtime_settings.transport import QueueSettings
+
+    q_cfg = QueueSettings(partitions=4)
+    q_limits = QueueLimits(
+        max_bytes=q_cfg.max_bytes.model_dump(),
+        max_messages_per_subject=q_cfg.max_messages_per_subject,
+        replicas=1,
+    )
+    authority = InstallationAuthority(
+        layout,
+        authority_keys,
+        auth_host_keys,
+        partitions=4,
+        queues=q_limits,
+        clock=lambda: now,
+        nats_account_public_key=signing_keys.account_public_key,
+        nats_account_signing_key=signing_keys.signing_key,
+        credential_lifetime_seconds=300,
+        revoker=_RecordingRevoker(),
+    )
+    from installation_authority.ledger import IssueLedger
+
+    authority._trust = trust
+    authority._ledger = IssueLedger.open(layout.host_trust_dir(AUTHORITY_RUNTIME), authority_keys.installation)
+    authority._revocations = {"body": {"revocation_epoch": 0}}
+    authority._teams = ("team_f5",)
+    authority._started = True
+
+    async def _async_val(val: Any) -> Any:
+        return val
+
+    authority._js = SimpleNamespace(
+        key_value=lambda _b: _async_val(SimpleNamespace(put=lambda *_a, **_kw: _async_val(1)))
+    )
+    authority._nc = SimpleNamespace(flush=lambda *_a, **_kw: _async_val(None))
+    monkeypatch.setattr(authority, "_latest_certificate", lambda *_a, **_kw: _async_val(None))
+    monkeypatch.setattr(authority, "_ensure_gateway_edges", lambda *_a, **_kw: _async_val(None))
+    monkeypatch.setattr(authority, "_ensure_pool_consumers", lambda *_a, **_kw: _async_val(None))
+    monkeypatch.setattr(authority, "_write_nats_revocations_signal", lambda _now: None)
+
+    join_req = sign_join(
+        gw_keys, authority_keys.installation, gw_profile, join_id="join-f5-1", issued=now
+    )
+    # Steady-state inbox (_INBOX.gateway.steady) -> must NOT revoke unused bootstrap key!
+    deferred_steady: list[Any] = []
+    token_steady = _CURRENT_REPLY_SUBJECT.set("_INBOX.gateway.steady")
+    try:
+        resp_steady = await authority.answer_join(SimpleNamespace(raw=join_req), deferred=deferred_steady)  # type: ignore[arg-type]
+        assert resp_steady["outcome"] == "ok"
+    finally:
+        _CURRENT_REPLY_SUBJECT.reset(token_steady)
+    for fn in deferred_steady:
+        await fn()
+    assert boot_cred.nats_public_key not in revoked_keys
+
+    # Bootstrap join inbox (_INBOX.gateway.join.1) -> MUST revoke bootstrap key!
+    join_req2 = sign_join(
+        gw_keys, authority_keys.installation, gw_profile, join_id="join-f5-2", issued=now
+    )
+    deferred_boot: list[Any] = []
+    token_boot = _CURRENT_REPLY_SUBJECT.set("_INBOX.gateway.join.1")
+    try:
+        resp_boot = await authority.answer_join(SimpleNamespace(raw=join_req2), deferred=deferred_boot)  # type: ignore[arg-type]
+        assert resp_boot["outcome"] == "ok"
+    finally:
+        _CURRENT_REPLY_SUBJECT.reset(token_boot)
+    for fn in deferred_boot:
+        await fn()
+    assert boot_cred.nats_public_key in revoked_keys
+
+
+@pytest.mark.asyncio
+async def test_f6_credential_source_guards_host_start_rollback_and_manager_connect_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6 (ARCH-02, F-05, CON-05, F-04, F-08):
+    1. NatsJwtCredentialSource enforces push vs pull mutual exclusion and wraps refresh_fn failures
+       into cached fallback or nats.errors.Error (never letting arbitrary exceptions kill reconnect).
+    2. MessageHost.start() closes its owned adapter when a post-connect step raises.
+    3. NatsGatewayManagerRuntime.connect() raises RuntimeError when wait_until_connected() is False."""
+
+    import nats.errors
+    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+    from custom_transport.protocol1.host_keys import KeyFileError
+    from custom_transport.protocol1.nats_jwt import NatsSigningKey
+
+    key = NatsSigningKey.generate("user")
+    # 1a. Mutual exclusion between push and pull modes.
+    with pytest.raises(ValueError, match="cannot combine"):
+        NatsJwtCredentialSource("jwt-1", key, refresh_fn=lambda: ("jwt-2", key))
+
+    pull_calls = 0
+
+    def _flaky_refresh() -> tuple[str, NatsSigningKey]:
+        nonlocal pull_calls
+        pull_calls += 1
+        if pull_calls == 1:
+            return ("jwt-good", key)
+        raise KeyFileError("transient unreadable file")
+
+    pull_source = NatsJwtCredentialSource(refresh_fn=_flaky_refresh)
+    with pytest.raises(RuntimeError, match="refresh_fn-backed"):
+        pull_source.update("jwt-push", key)
+    assert pull_source.user_jwt_cb() == b"jwt-good"
+    # Second call fails in refresh_fn -> falls back to cached credential instead of raising KeyFileError!
+    assert pull_source.user_jwt_cb() == b"jwt-good"
+
+    # Pull source with NO cached credential wraps failure into nats.errors.Error (F-05).
+    always_failing = NatsJwtCredentialSource(refresh_fn=lambda: (_ for _ in ()).throw(KeyFileError("boom")))
+    with pytest.raises(nats.errors.Error):
+        always_failing.user_jwt_cb()
+
+    # 2. MessageHost.start() closes its owned adapter if post-connect fails (CON-05, F-04).
+    layout = InstanceLayout.at(tmp_path / "instance")
+    ensure_authority_keys(layout, "inst_f6")
+    ensure_host_keys(layout, "gateway")
+    closed_calls: list[bool] = []
+
+    class _FailingAdapter:
+        def __init__(self) -> None:
+            self.config = NatsTransportConfig(servers=["nats://127.0.0.1:4222"], name="gw")
+            self.connected = False
+
+        async def close(self) -> None:
+            closed_calls.append(True)
+            self.connected = False
+
+    bad_adapter = _FailingAdapter()
+    host = MessageHost(layout, HostProfile("gateway", ("team_f6",), ("gateway",)), nc=None, adapter=bad_adapter)
+
+    async def _explode_connect(*_a: Any, **_kw: Any) -> Any:
+        bad_adapter.connected = True
+        raise RuntimeError("post-connect boom")
+
+    monkeypatch.setattr(host, "_connect_and_join_with_adapter", _explode_connect)
+    # Write a minimal valid trust bundle so start() reaches _connect_and_join_with_adapter.
+    authority_keys, _ = ensure_authority_keys(layout, "inst_f6")
+    write_bundle(
+        layout.trust_bootstrap_path,
+        BootstrapBundle(authority_keys.installation, ((authority_keys.key_id, authority_keys.public_key_text),), partitions=4),
+    )
+    with pytest.raises(RuntimeError, match="post-connect boom"):
+        await host.start()
+    assert closed_calls == [True]
+
+    # 3. NatsGatewayManagerRuntime.connect() raises RuntimeError if wait_until_connected returns False (F-08).
+    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntimeSettings
+
+    mh_closed: list[bool] = []
+
+    class _TimeoutMessageHost:
+        runtime = "gateway"
+
+        def has_operator_credentials(self) -> bool:
+            return True
+
+        def start(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        async def wait_until_connected(self, *, timeout: float = 10.0) -> bool:
+            return False
+
+        async def close(self) -> None:
+            mh_closed.append(True)
+
+    settings = NatsGatewayManagerRuntimeSettings(
+        instance_name="f6-gw",
+        response_route="gateway",
+        team_id="team_f6",
+        servers=("nats://127.0.0.1:4222",),
+        name="f6-gw",
+        subject_prefix="agents",
+        jetstream_enabled=True,
+        storage="file",
+        replicas=1,
+        ack_wait_seconds=30.0,
+        max_deliver=5,
+        duplicate_window_seconds=120.0,
+        work_max_age_seconds=3600.0,
+        process_consumer_inactive_threshold_seconds=300.0,
+    )
+    runtime = NatsGatewayManagerRuntime(settings=settings, message_host=_TimeoutMessageHost())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="could not authenticate and connect"):
+        await runtime.connect()
+    assert mh_closed == [True]

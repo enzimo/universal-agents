@@ -42,20 +42,28 @@ import sys
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
 
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_transport.protocol1.bootstrap import BootstrapBundle, BootstrapError, read_bundle, write_bundle
 from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
-from custom_transport.protocol1.host_keys import AUTHORITY_KEY_FILENAME, ensure_authority_keys, ensure_host_keys, load_authority_keys
+from custom_transport.protocol1.host_keys import (
+    AUTHORITY_KEY_FILENAME,
+    KeyFileError,
+    ensure_authority_keys,
+    ensure_host_keys,
+    load_authority_keys,
+)
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.nats_operator import (
+    NatsAccountSigningKeys,
     account_signing_keys_path,
     ensure_trust_reader_nats_key,
+    host_bootstrap_nats_path,
+    load_host_bootstrap_nats_credential,
     load_nats_account_signing_keys,
-    write_authority_nats_credential,
     write_host_bootstrap_nats_credential,
     write_trust_reader_nats_credential,
 )
@@ -113,6 +121,51 @@ def _installation_id(layout: InstanceLayout) -> str:
 SECURE_TOOL_BROKER_READER_ID = "secure-tool-broker"
 
 
+def _has_fresh_bootstrap_credential(
+    layout: InstanceLayout,
+    runtime: str,
+    entry: ExpectedHost,
+    *,
+    lifetime_seconds: int,
+    now: datetime,
+) -> bool:
+    """Whether ``runtime`` already holds an unexpired, matching ``bootstrap-nats.json`` above 1/3 lifetime (SEC-06)."""
+
+    if entry.bootstrap_nats_public_key is None:
+        return False
+    if not host_bootstrap_nats_path(layout, runtime).exists():
+        return False
+    try:
+        boot = load_host_bootstrap_nats_credential(layout, runtime)
+    except KeyFileError:
+        return False
+    if boot.nats_public_key != entry.bootstrap_nats_public_key:
+        return False
+    min_remaining = timedelta(seconds=max(5.0, float(lifetime_seconds) / 3.0))
+    return boot.expires_at > now + min_remaining
+
+
+def _mint_bootstrap_for_entry(
+    layout: InstanceLayout,
+    signing_keys: NatsAccountSigningKeys,
+    runtime: str,
+    entry: ExpectedHost,
+    *,
+    lifetime_seconds: int,
+) -> ExpectedHost:
+    boot = write_host_bootstrap_nats_credential(
+        layout,
+        signing_keys,
+        runtime=runtime,
+        lifetime_seconds=lifetime_seconds,
+    )
+    return replace(
+        entry,
+        bootstrap_nats_public_key=boot.nats_public_key,
+        bootstrap_nats_expires_at=boot.expires_at,
+    )
+
+
 def _attach_bootstrap_credentials(
     layout: InstanceLayout,
     hosts: Mapping[str, ExpectedHost],
@@ -120,25 +173,20 @@ def _attach_bootstrap_credentials(
     lifetime_seconds: int,
     force_refresh: bool = False,
 ) -> dict[str, ExpectedHost]:
-    """Mint ``bootstrap-nats.json`` for hosts lacking one (or all when ``force_refresh``) and bind into ``ExpectedHost``."""
+    """Mint ``bootstrap-nats.json`` for hosts lacking a fresh one (or all when ``force_refresh``) and bind into ``ExpectedHost``."""
 
     approved = dict(hosts)
     if not account_signing_keys_path(layout).exists():
         return approved
     signing_keys = load_nats_account_signing_keys(layout)
+    now = datetime.now(timezone.utc)
     for runtime, host_entry in list(approved.items()):
-        if not force_refresh and host_entry.bootstrap_nats_public_key is not None:
+        if not force_refresh and _has_fresh_bootstrap_credential(
+            layout, runtime, host_entry, lifetime_seconds=lifetime_seconds, now=now
+        ):
             continue
-        boot = write_host_bootstrap_nats_credential(
-            layout,
-            signing_keys,
-            runtime=runtime,
-            lifetime_seconds=lifetime_seconds,
-        )
-        approved[runtime] = replace(
-            host_entry,
-            bootstrap_nats_public_key=boot.nats_public_key,
-            bootstrap_nats_expires_at=boot.expires_at,
+        approved[runtime] = _mint_bootstrap_for_entry(
+            layout, signing_keys, runtime, host_entry, lifetime_seconds=lifetime_seconds
         )
     return approved
 
@@ -148,9 +196,12 @@ def refresh_host_bootstrap_credentials(
     runtimes: Iterable[str],
     *,
     lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+    force: bool = False,
 ) -> bool:
-    """Re-mint fresh ``bootstrap-nats.json`` for ``runtimes`` and atomically update ``expected-hosts.json`` (C03).
+    """Ensure fresh ``bootstrap-nats.json`` for ``runtimes`` and atomically update ``expected-hosts.json`` (C03/SEC-06).
 
+    When ``force`` is ``False``, hosts that already hold a matching, unexpired ``bootstrap-nats.json``
+    above 1/3 lifetime are left untouched so startup does not mint orphaned bootstrap keys.
     Returns ``True`` when ``expected-hosts.json`` was updated (no-op when operator signing keys or
     ``expected-hosts.json`` are absent).
     """
@@ -159,21 +210,18 @@ def refresh_host_bootstrap_credentials(
         return False
     signing_keys = load_nats_account_signing_keys(layout)
     expected = dict(read_expected_hosts(layout.trust_expected_hosts_path))
+    now = datetime.now(timezone.utc)
     changed = False
     for runtime in runtimes:
         entry = expected.get(runtime)
         if entry is None:
             continue
-        boot = write_host_bootstrap_nats_credential(
-            layout,
-            signing_keys,
-            runtime=runtime,
-            lifetime_seconds=lifetime_seconds,
-        )
-        expected[runtime] = replace(
-            entry,
-            bootstrap_nats_public_key=boot.nats_public_key,
-            bootstrap_nats_expires_at=boot.expires_at,
+        if not force and _has_fresh_bootstrap_credential(
+            layout, runtime, entry, lifetime_seconds=lifetime_seconds, now=now
+        ):
+            continue
+        expected[runtime] = _mint_bootstrap_for_entry(
+            layout, signing_keys, runtime, entry, lifetime_seconds=lifetime_seconds
         )
         changed = True
     if changed:
@@ -194,18 +242,19 @@ def prepare_message_host_trust(
     ``partitions`` is the saved ``transport.queues.partitions``. The count is fixed when the
     installation is created; a changed setting is written as it is and logged, and the
     installation authority refuses to start when the team's streams were made with another.
-    When NATS operator-mode account signing keys exist in ``trust/authority/``, this also mints
-    the authority's startup JWT, ``secure-tool-broker``'s read-only trust-reader credential, and
-    fresh ``bootstrap-nats.json`` credentials bound into ``expected-hosts.json``.
+    When NATS operator-mode account signing keys exist in ``trust/authority/``, this also prepares
+    ``secure-tool-broker``'s read-only trust-reader credential and fresh ``bootstrap-nats.json``
+    credentials bound into ``expected-hosts.json``.
     """
 
+    del teams
     layout.trust_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     installation = _installation_id(layout)
     authority, created = ensure_authority_keys(layout, installation)
     if created:
         LOGGER.info("Created the installation authority's key. event=installation_authority_key_created installation=%s",
                     installation)
-    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    ensure_host_keys(layout, AUTHORITY_RUNTIME)
     # The key of people's opaque delivery references, which the gateway and the team services share.
     if ensure_delivery_ref_key(layout):
         LOGGER.info("Created the delivery reference key. event=delivery_ref_key_created")
@@ -217,15 +266,6 @@ def prepare_message_host_trust(
     )
     if account_signing_keys_path(layout).exists():
         signing_keys = load_nats_account_signing_keys(layout)
-        all_teams = sorted({*teams, *(team for entry in approved.values() for team in entry.teams)})
-        write_authority_nats_credential(
-            layout,
-            signing_keys,
-            user_public_key=auth_host_keys.nats_public_key,
-            installation=installation,
-            teams=all_teams,
-            lifetime_seconds=credential_lifetime_seconds,
-        )
         ensure_trust_reader_nats_key(layout, SECURE_TOOL_BROKER_READER_ID)
         write_trust_reader_nats_credential(
             layout,
@@ -463,7 +503,7 @@ class MessageServices:
     authority: Optional[subprocess.Popen[bytes]] = None
     team_services: Optional[subprocess.Popen[bytes]] = None
     started_host_runtimes: tuple[str, ...] = ()
-    started_credential_lifetime_seconds: int = 900
+    started_credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value
 
     def start(self, environment: Callable[[Mapping[str, str], str], dict[str, str]] = _unchanged,
               stop_requested: Callable[[], bool] = _never) -> bool:
