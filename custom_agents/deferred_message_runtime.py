@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_messages.contracts.control_v1 import (
     AgentStatus,
     ControlInstruction,
@@ -21,13 +20,9 @@ from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES,
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
-    TaskProgressStatus,
     TaskQuery,
-    TaskStatus,
-    TaskSteering,
 )
 from custom_messages.enums import MessageMetaType
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from storage.runtime_state_repository import DeferredMessageSnapshotRow, RuntimeStateRepository
@@ -600,12 +595,7 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
             ControlInstruction,
             AgentStatus,
             *GATEWAY_MANAGER_CONTROL_TYPES,
-            TaskProgressStatus,
-            TaskStatus,
-            TaskSteering,
             AfterActionReport,
-            WorkerTaskHandbackV1,
-            AccessRequestResolvedV1,
             # Bookkeeping only: records which worker holds a delegated task.
             DelegatedTaskClaimedV1,
         ),

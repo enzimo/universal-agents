@@ -280,9 +280,10 @@ state_records:
 
 kinds:
   task.stop:
-    description: Stop one task. Sent only to the task's current holder.
+    description: Stop one task. Sent to the task's current holder (with a copy to team_services) or directly to team_services to withdraw unclaimed work.
     class: durable
     address: ["work.control.{agent}", "work.edge.{edge}"]
+    copy_to: [work.team]
     body: bodies/task.stop.schema.json
     senders: [lead_host, team_services]
     senders_by_address:
@@ -525,6 +526,8 @@ kinds:
     address: work.control.{agent}
     copy_to: [work.team]
     body: bodies/task.handback.schema.json
+    body_rules:
+      - {requires: /body/custody_token, when: [{at: /body/disposition, is: interrupted}]}
     senders: [worker_host, lead_host]
     receivers: [lead_host]
     expiry_seconds: 604800
@@ -1482,14 +1485,21 @@ kinds:
     rendering: none
 
   run_context.sign:
-    description: A worker running a scheduled job asks the scheduler for the run's authority token.
+    description: A host running a scheduled job or authorized lead review, escalation, or handback redispatch asks the scheduler for the run's authority token.
     class: request_reply
     address: svc.scheduler
     body: bodies/run_context.sign.schema.json
+    body_rules:
+      - {any_of: [/body/claim_token, /body/claim_purpose]}
+      - {requires: /body/claim_token, when: [{at: /body/claim_purpose, is: claim}]}
+      - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_memory_review}]}
+      - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_owner_escalation}]}
+      - {forbids: /body/claim_token, when: [{at: /body/claim_purpose, is: lead_handback_redispatch}]}
+      - {requires: /body/root_task_id, when: [{at: /body/claim_purpose, is: lead_handback_redispatch}]}
     reply:
       body: bodies/run_context.sign.reply.schema.json
       errors: [signer_missing, not_found, claim_not_held, schedule_stopped, scheduled_job_mismatch, heartbeat_item_not_found, owner_inactive, check_failed]
-    senders: [worker_host]
+    senders: [lead_host, worker_host]
     receivers: [scheduler]
     expiry_seconds: 30
     authority: none
@@ -2244,19 +2254,19 @@ kinds:
     rendering: none
 
   custody.decide:
-    description: The lead reassigns a task or adopts late work; the gateway sends a person's move, including an early move that overrides the holder's custody window.
+    description: The lead reassigns a task or adopts late work; a replacement worker host takes over a gone holder's same-type task; the gateway sends a person's move, including an early move that overrides the holder's custody window.
     class: request_reply
     address: svc.team
     body: bodies/custody.decide.schema.json
     reply:
       body: bodies/custody.decide.reply.schema.json
       errors: [not_found, stale_custody, custody_window_open, late_work_not_found, request_closed, not_own_request, not_allowed]
-    senders: [lead_host, gateway]
+    senders: [lead_host, worker_host, gateway]
     receivers: [team_services]
     expiry_seconds: 30
-    authority: required
+    authority: optional
     authority_binding:
-      - {type: root_task, senders: [lead_host]}
+      - {type: root_task, senders: [lead_host, worker_host]}
       - {type: command, at: /body/request_id, senders: [gateway]}
     idempotency: [/body/request_id]
     admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
@@ -2594,11 +2604,11 @@ kinds:
     reply:
       body: bodies/team.delete_person_data.reply.schema.json
       errors: [retry_later, not_allowed, runtime_error]
-    senders: [gateway, lead_host]
+    senders: [gateway]
     receivers: [team_services]
     expiry_seconds: 30
-    authority: optional
-    authority_binding: {type: command, at: /body/request_id, senders: [gateway]}
+    authority: required
+    authority_binding: {type: command, at: /body/request_id}
     idempotency: [/issuer/runtime, /body/request_id]
     admission: {execution_slot: false, accepted_while_paused: true, priority: high}
     routing: team

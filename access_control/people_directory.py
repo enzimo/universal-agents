@@ -28,6 +28,7 @@ which cannot reach the access store.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -58,6 +59,7 @@ class PersonNow:
     synced: bool = True
     display_name: str | None = None
     person_ref: str | None = None
+    changed_at_utc: datetime | None = None
 
     @property
     def active(self) -> bool:
@@ -89,6 +91,7 @@ class PeopleDirectory:
             tuple(record.roles),
             display_name=record.display_name,
             person_ref=record.person_ref,
+            changed_at_utc=record.changed_at_utc,
         )
 
     def person_by_ref(self, person_ref: str) -> PersonNow | None:

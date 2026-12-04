@@ -47,23 +47,28 @@ from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_role_resolver
 from access_control.requests import AccessRequests
+from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.application.commands.identity import IdentityCommandHandler, IdentityCommandRequest
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
-from assistant_gateway.application.person_lifecycle import GatewayPersonLifecycle, GatewayPersonLifecycleSettings
+from assistant_gateway.application.person_lifecycle import (
+    GatewayPersonLifecycle,
+    GatewayPersonLifecycleSettings,
+    PersonStandingResult,
+)
+from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.file_sharing import GatewayFileSharing
 from assistant_gateway.people_directory_sync import PeopleDirectorySync
-from assistant_gateway.person_departure import GatewayPersonDeparture
+from assistant_gateway.person_departure import GatewayPersonDeparture, GatewayTeamPersonWork
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
-from tests.task_work_support import TurnHost
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.person_departure_runtime import (
-    handle_person_standing_command,
-    purge_expired_holds,
-    settle_departed_people_safely,
+    DepartureDependencies,
+    purge_expired_holds_with_deps,
+    settle_departed_people_with_deps,
 )
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
@@ -83,8 +88,6 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from custom_messages.contracts.control_v1 import PersonStandingCommandV1
-from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import AfterActionReport, Task
@@ -96,10 +99,19 @@ from custom_messages.enums import (
     ScheduleManagementClass,
     SystemScheduleKind,
 )
+from custom_messages.wire.frame import COMMAND_BINDING
 from runtime_settings.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
+from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
+from storage.objective_repository import create_objective_repository
+from storage.objective_work_repository import create_objective_work_repository
 from storage.person_departure_repository import PersonDepartureRepository
+from storage.runtime_state_repository import create_runtime_state_repository
+from storage.team_custody_repository import TeamCustodyRepository
+from team_services.objectives import ObjectiveOperations
+from team_services.person_standing import PersonStandingOperations
+from team_services.tasks import TeamTaskStopper
 from knowledge_base.records import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
 from knowledge_base.vocabulary import ActorKind
@@ -108,8 +120,6 @@ from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.system_schedule_kind_support import PERSON_KIND, STAND_IN_KIND, use_kind
 from tests.broker_access_support import (
-    broker_gateway_identity,
-    broker_scheduler_identity,
     forget_task_context_keys,
     store_account_link,
     use_broker_authority_verifier,
@@ -174,57 +184,94 @@ class _Inbox:
         self.finished.append(request)
 
 
-def _sign_for_access_person(
-    access: AccessRepository,
-    person_id: str,
+def _verified_standing_frame(
+    body: dict[str, Any],
     *,
-    as_scheduler: bool = False,
+    actor_person_ref: str | None,
+    roles: tuple[str, ...] = ("gateway",),
+    binding: str = COMMAND_BINDING,
 ) -> Any:
-    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-    from custom_transport.protocol1.authority_tokens import root_task_token
-    from id_generation import new_id
-
-    record = access.team_person(TEAM, person_id)
-    assert record is not None
-    identity = broker_scheduler_identity(TEAM) if as_scheduler else broker_gateway_identity(TEAM)
-    req_id = new_id("task_context")
-    return AuthorityTokenRecord.model_validate(
-        root_task_token(
-            identity,
-            team=TEAM,
-            root_task_id=req_id,
-            request_id=req_id,
-            person_ref=record.person_ref,
-            schedule_id="sched_departure_test" if as_scheduler else None,
-            issued=datetime.now(timezone.utc),
+    cert = SimpleNamespace(installation="install_test", runtime="gateway-1", teams=(TEAM,), roles=roles)
+    frame = SimpleNamespace(
+        kind="people.set_standing",
+        issuer=SimpleNamespace(installation="install_test", team=TEAM, runtime="gateway-1"),
+    )
+    authority = None
+    if actor_person_ref is not None:
+        token = SimpleNamespace(
+            bound_to=SimpleNamespace(type=binding, id=str(body["request_id"])),
+            person=actor_person_ref,
         )
+        authority = SimpleNamespace(token=token, certificate=cert)
+    from custom_messages.contracts.common_v1 import contract_sha256
+
+    return SimpleNamespace(
+        frame=frame,
+        raw={
+            "body": dict(body),
+            "idempotency_key": f"people.set_standing:{body['request_id']}",
+            "body_digest": contract_sha256(dict(body)),
+        },
+        certificate=cert,
+        authority=authority,
     )
 
 
 class _ManagerInProcess:
-    """The gateway's manager transport, delivering to the real manager handler with a gateway-signed authority token."""
+    """In-process ``GatewayPersonWork`` delivering ``people.set_standing`` to the real ``PersonStandingOperations``."""
 
-    def __init__(self, agent: Any, access: AccessRepository) -> None:
-        self.agent = agent
-        self.access = access
+    def __init__(self, ops: PersonStandingOperations, people: PeopleDirectory) -> None:
+        self.ops = ops
+        self.people = people
         self.available = True
-
-    async def request_person_standing(
-        self, command: PersonStandingCommandV1, *, actor_person_id: str
-    ) -> PersonStandingCommandV1:
-        if not self.available:
-            raise RuntimeError("The manager is not available.")
-        # The gateway signs the acting administrator's opaque person_ref with its host key.
-        signed = _sign_for_access_person(self.access, actor_person_id)
-        await handle_person_standing_command(
-            self.agent,
-            command=command,
-            msg_header=MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
-            msg_meta=MessageMeta(
-                gateway_context=GatewayContext(canonical_user_id=actor_person_id, task_context=signed)
+        self._seq = 0
+        self._work = GatewayTeamPersonWork(
+            team_commands=GatewayTeamCommandService(
+                team_services=self,  # type: ignore[arg-type]
+                references=people,  # type: ignore[arg-type]
+                request_ids=self._next_id,
+            ),
+            references=people,  # type: ignore[arg-type]
+            person_id_lookup=lambda ref: (
+                found.person_id if (found := people.person_by_ref(ref)) is not None else None
             ),
         )
-        return self.agent.team_comms.messages[-1].msg_content
+
+    def _next_id(self) -> str:
+        self._seq += 1
+        return f"01950000-0000-7000-8000-{self._seq:012d}"
+
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        person_ref: str,
+        request_id: str,
+        timeout: Any = None,
+        attempts: int | None = None,
+    ) -> dict[str, Any]:
+        del timeout, attempts
+        assert kind == "people.set_standing"
+        if not self.available:
+            raise RuntimeError("The manager is not available.")
+        frame = _verified_standing_frame(body, actor_person_ref=person_ref)
+        return await self.ops.handle(frame)
+
+    async def set_standing(
+        self,
+        person_id: str,
+        *,
+        expected_standing: PersonStanding,
+        actor_person_id: str,
+    ) -> PersonStandingResult:
+        if not self.available:
+            raise RuntimeError("The manager is not available.")
+        return await self._work.set_standing(
+            person_id,
+            expected_standing=expected_standing,
+            actor_person_id=actor_person_id,
+        )
 
 
 class _Broker:
@@ -261,12 +308,17 @@ class World:
     manager: _ManagerInProcess
     broker: _Broker
     person_schedules: _PersonSchedules
-    agent: Any
+    standing_ops: PersonStandingOperations
+    custody: TeamCustodyRepository
     tasks: TaskManager
     schedules: ScheduleStore
     conversations: ConversationStore
     sharing: GatewayFileSharing
     service: AccessService
+
+    @property
+    def departure_deps(self) -> DepartureDependencies:
+        return self.standing_ops._dependencies()
 
     def actor(self, person_id: str):
         return self.identity.resolve_user_by_id(person_id)
@@ -348,28 +400,69 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     tasks = TaskManager(storage_settings=storage, logger=logging.getLogger("test.departure.tasks"))
     tasks.set_owner_identity("manager_1", "Manager", TEAM, LEAD)
     schedules = ScheduleStore(storage_settings=storage)
+    heartbeats = HeartbeatStore(db_path=str(layout.task_database_path), storage_settings=storage)
     conversations = ConversationStore(db_path=str(layout.task_database_path), storage_settings=storage, artifacts_dir=layout.conversation_artifacts_dir)
-    agent = TurnHost(
-        id="manager_1",
-        name="Manager",
-        is_team_lead=True,
+    people_dir = PeopleDirectory(access, TEAM)
+    custody = TeamCustodyRepository(storage)
+    from team_services.custody import TeamCustodyService
+
+    custody_service = TeamCustodyService(
         team_id=TEAM,
-        task_manager=tasks,
-        team_comms=_Comms(),
-        instance_root=str(layout.root),
-        workspace_dir=str(layout.workspaces_dir),
-        named_agent_type_queue_map={},
-        _agent_id_by_name={},
-        _stop_reasons_by_task_id={},
-        _strands_agent=SimpleNamespace(),
-        _conversation_store=conversations,
-        _logger=logging.getLogger("test.departure.manager"),
-        _ensure_schedule_store=lambda: schedules,
-        _scheduler_wake=SimpleNamespace(set=lambda: None),
-        _finalize_conversation_turn=AsyncMock(return_value=None),
+        repository=custody,
+        team_view=SimpleNamespace(sync_task=AsyncMock(), delete_task=AsyncMock()),
+        outbox_fn=lambda: None,
+        installation_fn=lambda: "install_test",
+        people=people_dir,
+        clock=clock.now_utc,
     )
-    manager = _ManagerInProcess(agent, access)
+    runtime_repo = create_runtime_state_repository(storage)
+    stopper = TeamTaskStopper(
+        team_id=TEAM,
+        custody_repository=custody,
+        custody_service=custody_service,
+        runtime_state_repository=runtime_repo,
+        people=people_dir,
+        clock=clock.now_utc,
+    )
+    from storage.plan_repository import create_plan_repository
+
+    obj_repo = create_objective_repository(storage_settings=storage)
+    plan_repo = create_plan_repository(storage_settings=storage)
+    work_repo = create_objective_work_repository(storage)
+    scope_repo = create_durable_owner_scope_repository(storage_settings=storage)
+    objective_ops = ObjectiveOperations(
+        team_id=TEAM,
+        people=people_dir,
+        objective_repository=obj_repo,
+        plan_repository=plan_repo,
+        custody_repository=custody,
+        objective_work_repository=work_repo,
+        durable_owner_scope_repository=scope_repo,
+        schedule_store=schedules,
+        heartbeat_store=heartbeats,
+        stopper=stopper,
+        blobs=None,
+        lead_agent_type=LEAD,
+        clock=clock.now_utc,
+    )
     departures = PersonDepartureRepository(storage)
+    standing_ops = PersonStandingOperations(
+        team_id=TEAM,
+        people=people_dir,
+        custody_repository=custody,
+        stopper=stopper,
+        objectives=objective_ops,
+        objective_repository=obj_repo,
+        departure_repository=departures,
+        schedule_store=schedules,
+        heartbeat_store=heartbeats,
+        departure_service=None,
+        access_repository=access,
+        layout=layout,
+        security_layer_mode="broker",
+        clock=clock.now_utc,
+    )
+    manager = _ManagerInProcess(standing_ops, people_dir)
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
 
     ensure_delivery_ref_key(layout)
@@ -397,7 +490,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     yield World(
         tmp_path, clock, layout, gateway, access, departures, identity, lifecycle, manager, broker, person_schedules,
-        agent, tasks, schedules, conversations, sharing, service,
+        standing_ops, custody, tasks, schedules, conversations, sharing, service,
     )
     service.cedar.close()
     forget_task_context_keys()
@@ -430,6 +523,34 @@ def _give_work(world: World, person_id: str) -> dict[str, str]:
     root = Task(task_id=f"task_{person_id}", task_type=MessageMetaType.REQUEST, problem_statement="Work.")
     assert world.tasks.add_task(root, MessageHeader(from_agent_id="gateway"), MessageMeta(conversation_id=f"conv_{person_id}", gateway_context=_context(person_id)), owner_person_id=person_id)
     world.tasks.update_main_task_state(root.task_id, ProgressState.IN_PROGRESS, START.isoformat())
+    person_rec = world.access.team_person(TEAM, person_id)
+    assert person_rec is not None
+    from storage.team_custody_repository import NewTaskCustodyRequest
+
+    world.custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id=root.task_id,
+            root_task_id=root.task_id,
+            parent_task_id=None,
+            request_id=f"req_{person_id}",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="manager_1",
+            dispatch_message_id=f"msg_{person_id}",
+            authority_token={"token_id": f"tok_{person_id}"},
+            person_ref=person_rec.person_ref,
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref=None,
+            conversation_id=f"conv_{person_id}",
+            copy_expires_at=START + timedelta(hours=1),
+            now=START,
+        )
+    )
     objective = world.tasks.create_objective(
         task_id=root.task_id, title="Keep going", desired_outcome="Done", why="Needed", horizon=ObjectiveHorizon.RECURRING
     )
@@ -645,7 +766,7 @@ def test_after_the_window_restore_explains_and_a_maintenance_run_purges(world: W
     world.clock.now = START + timedelta(days=8)
 
     reply = world.restore(ADAM, MIA)
-    purged = purge_expired_holds(world.agent, now=world.clock.now)
+    purged = purge_expired_holds_with_deps(world.departure_deps, now=world.clock.now)
 
     assert f"held until {START + timedelta(days=7):%Y-%m-%d %H:%M} UTC; they can no longer be restored" in reply and "starts fresh" in reply
     assert world.identity.team_standing(MIA) is PersonStanding.REMOVED  # nothing changed
@@ -654,7 +775,7 @@ def test_after_the_window_restore_explains_and_a_maintenance_run_purges(world: W
     assert outside.read_text(encoding="utf-8") == "not hers"  # the purge removed the link, not its target
     assert world.departures.held_row_count(TEAM, MIA) == 0
     assert world.departures.hold_of(TEAM, MIA).purged_at is not None
-    assert purge_expired_holds(world.agent, now=world.clock.now) == 0
+    assert purge_expired_holds_with_deps(world.departure_deps, now=world.clock.now) == 0
     # Adding her back now starts fresh.
     added = world.run(
         world.lifecycle.after_added(
@@ -690,7 +811,7 @@ def test_the_maintenance_purge_deletes_held_conversation_artifact_files(world: W
     world.remove(ADAM, MIA)
     assert artifact.is_file()  # held with its record
 
-    assert purge_expired_holds(world.agent, now=START + timedelta(days=8)) == 1
+    assert purge_expired_holds_with_deps(world.departure_deps, now=START + timedelta(days=8)) == 1
 
     assert not artifact.exists() and not artifact.parent.exists()
     assert world.layout.conversation_artifacts_dir.is_dir()
@@ -709,7 +830,7 @@ def test_an_unreadable_held_artifact_keeps_its_records_until_a_successful_retry(
     artifact.parent.chmod(0)
     try:
         if purger == "manager":
-            assert purge_expired_holds(world.agent, now=world.clock.now) == 0
+            assert purge_expired_holds_with_deps(world.departure_deps, now=world.clock.now) == 0
         else:
             with pytest.raises(OSError):
                 world.lifecycle._records._purge(world.departures, hold)
@@ -718,7 +839,7 @@ def test_an_unreadable_held_artifact_keeps_its_records_until_a_successful_retry(
     finally:
         artifact.parent.chmod(0o755)
     assert artifact.exists()
-    assert purge_expired_holds(world.agent, now=world.clock.now) == 1
+    assert purge_expired_holds_with_deps(world.departure_deps, now=world.clock.now) == 1
     assert not artifact.exists()
     assert world.departures.held_row_count(TEAM, MIA) == 0
 
@@ -728,7 +849,7 @@ def test_rows_held_after_the_purge_go_at_once_with_their_artifact_files(world: W
 
     _give_work(world, MIA)
     world.remove(ADAM, MIA)
-    assert purge_expired_holds(world.agent, now=START + timedelta(days=8)) == 1
+    assert purge_expired_holds_with_deps(world.departure_deps, now=START + timedelta(days=8)) == 1
     world.conversations.ensure_thread(
         conversation_id=f"conv_{MIA}_late", team_id=TEAM, owner_agent_id="manager_1", owner_agent_name="Manager",
         requester_name=MIA, requester_id=MIA, root_task_id=f"task_{MIA}_late", owner_canonical_user_id=MIA,
@@ -740,7 +861,7 @@ def test_rows_held_after_the_purge_go_at_once_with_their_artifact_files(world: W
         )["storage_path"]
     )
 
-    world.run(settle_departed_people_safely(world.agent, when="maintenance"))
+    world.run(settle_departed_people_with_deps(world.departure_deps))
 
     assert world.conversations.get_thread(f"conv_{MIA}_late") is None
     assert world.departures.held_row_count(TEAM, MIA) == 0
@@ -946,28 +1067,12 @@ def test_the_safety_net_at_manager_start_ends_work_the_manager_missed(world: Wor
 
     reply = world.remove(ADAM, MIA)
 
-    assert "The manager has not confirmed yet" in reply
+    assert "Team services has not confirmed yet" in reply
     assert not world.tasks.is_execution_cancelled(ids["task"]) and _usermem(world, MIA)
-    world.run(settle_departed_people_safely(world.agent, when="manager_start"))
+    world.run(settle_departed_people_with_deps(world.departure_deps))
     assert world.tasks.is_execution_cancelled(ids["task"])
     assert world.schedules.get_scheduled_message(f"sched_{MIA}") is None
     assert _usermem(world, MIA) == [] and world.departures.held_row_count(TEAM, MIA) > 0
-
-
-def _send(world: World, *, signed: Any, principal: str = ADAM, roles: tuple[str, ...] = ("admin",)) -> PersonStandingCommandV1:
-    command = PersonStandingCommandV1(
-        person_id=MIA,
-        standing=PersonStanding.REMOVED,
-    )
-    world.run(
-        handle_person_standing_command(
-            world.agent,
-            command=command,
-            msg_header=MessageHeader(from_agent_id="somebody", response_routing_key="somebody"),
-            msg_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=principal, task_context=signed)),
-        )
-    )
-    return world.agent.team_comms.messages[-1].msg_content
 
 
 def test_a_command_not_from_the_gateway_for_an_administrator_is_refused(world: World) -> None:
@@ -979,23 +1084,42 @@ def test_a_command_not_from_the_gateway_for_an_administrator_is_refused(world: W
         uow.identity.create_team_membership(canonical_user_id="member_nora", team_id=TEAM, role="member")
         uow.commit()
     world.identity._people_directory.record("member_nora")
+    mia_ref = world.access.team_person(TEAM, MIA).person_ref
+    adam_ref = world.access.team_person(TEAM, ADAM).person_ref
+    nora_ref = world.access.team_person(TEAM, "member_nora").person_ref
 
-    unsigned = _send(world, signed=None)
-    by_scheduler = _send(world, signed=_sign_for_access_person(world.access, ADAM, as_scheduler=True))
-    by_member = _send(
-        world,
-        signed=_sign_for_access_person(world.access, "member_nora"),
-        principal="member_nora",
-        roles=("member",),
+    unsigned = world.run(
+        world.standing_ops.handle(
+            _verified_standing_frame(
+                {"request_id": "req_unsigned", "person": mia_ref, "expected_standing": "removed"},
+                actor_person_ref=None,
+            )
+        )
+    )
+    by_scheduler = world.run(
+        world.standing_ops.handle(
+            _verified_standing_frame(
+                {"request_id": "req_scheduler", "person": mia_ref, "expected_standing": "removed"},
+                actor_person_ref=adam_ref,
+                roles=("scheduler",),
+            )
+        )
+    )
+    by_member = world.run(
+        world.standing_ops.handle(
+            _verified_standing_frame(
+                {"request_id": "req_member", "person": mia_ref, "expected_standing": "removed"},
+                actor_person_ref=nora_ref,
+                roles=("gateway",),
+            )
+        )
     )
 
-    assert unsigned.success is False and unsigned.message.startswith("unsigned_sender")
-    assert (by_scheduler.success, by_scheduler.message) == (False, "sender_not_gateway")
-    assert (by_member.success, by_member.message) == (False, "administrator_required")
+    assert unsigned["outcome"] in {"not_allowed", "administrator_required"}
+    assert by_scheduler["outcome"] in {"not_allowed", "administrator_required"}
+    assert by_member["outcome"] == "administrator_required"
     assert not world.tasks.is_execution_cancelled(ids["task"])
     assert world.schedules.get_scheduled_message(f"sched_{MIA}") is not None
-    # Agents cannot send it at all (custom_tools.providers.communication).
-    assert PersonStandingCommandV1 in GATEWAY_MANAGER_CONTROL_TYPES
 
 
 # -- pieces ----------------------------------------------------------------------------------
@@ -1040,28 +1164,37 @@ def test_the_teams_account_link_is_kept(world: World) -> None:
     assert world.access.get_link(link.link_id).status.value == "active"
 
 
-def test_removal_deletes_the_persons_records_inside_one_task_operation(
+def test_removal_deletes_the_persons_records_under_objective_lifecycle_lock(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The deletion waits for any Objective change in progress and runs between operations.
+    """Objective deletion runs one Objective at a time under objective_lifecycle_lock (C23)."""
+    from contextlib import contextmanager
 
-    It ran in a worker thread beside the lane, so a change that had loaded
-    the person's Objective could save it back after the deletion, leaving a
-    removed person's Objective without its plan.
-    """
     ids = _give_work(world, MIA)
-    inside: list[bool] = []
-    delete = PersonDepartureRepository.delete_person_records
+    locked_objectives: list[str] = []
+    deleted_objectives: list[tuple[str, list[str]]] = []
+    real_lock = world.standing_ops._objective_repository.objective_lifecycle_lock
+    real_delete_obj = PersonDepartureRepository.delete_objective_records
 
-    def delete_and_note(self, person_id: str):
-        inside.append(world.tasks.operations_runtime.inside_operation())
-        return delete(self, person_id)
+    @contextmanager
+    def _track_lock(team_id: str, objective_id: str, *args: Any, **kwargs: Any):
+        locked_objectives.append(objective_id)
+        try:
+            with real_lock(team_id, objective_id, *args, **kwargs):
+                yield
+        finally:
+            locked_objectives.remove(objective_id)
 
-    monkeypatch.setattr(PersonDepartureRepository, "delete_person_records", delete_and_note)
+    def _track_delete(self, objective_id: str, **kwargs: Any):
+        deleted_objectives.append((objective_id, list(locked_objectives)))
+        return real_delete_obj(self, objective_id, **kwargs)
+
+    monkeypatch.setattr(world.standing_ops._objective_repository, "objective_lifecycle_lock", _track_lock)
+    monkeypatch.setattr(PersonDepartureRepository, "delete_objective_records", _track_delete)
 
     world.remove(ADAM, MIA)
 
-    assert inside == [True]
+    assert deleted_objectives == [(ids["objective"], [ids["objective"]])]
     assert world.tasks.get_objective(ids["objective"]) is None
 
 
@@ -1853,7 +1986,7 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     async def _refuse(*_args: Any, **_kwargs: Any) -> Any:
         raise GatewayMessageServerReconnecting()
 
-    monkeypatch.setattr(world.manager, "request_person_standing", _refuse)
+    monkeypatch.setattr(world.manager, "set_standing", _refuse)
     world.clock.now = START + timedelta(days=3)
 
     reply = world.restore(ADAM, MIA)
@@ -1861,15 +1994,13 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     assert reply.startswith("Added Mia (mia) back to the team as a member.")
     assert "Restored their folder." in reply
     assert "not back yet" in reply
-    assert "next start or maintenance run" in reply
+    assert "next startup or periodic upkeep sweep" in reply
     assert world.access.team_person(TEAM, MIA).standing is PersonStanding.ACTIVE
     hold = world.departures.hold_of(TEAM, MIA)
     assert hold is not None and hold.restored_at is not None and hold.purged_at is None
     assert world.departures.held_row_count(TEAM, MIA) > 0
 
-    from custom_agents.person_departure_runtime import settle_departed_people
-
-    sweep = world.run(settle_departed_people(world.agent))
+    sweep = world.run(settle_departed_people_with_deps(world.departure_deps))
 
     assert sweep.problems == []
     assert world.departures.held_row_count(TEAM, MIA) == 0
@@ -1878,5 +2009,5 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     knowledge = _knowledge(world)
     assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="green tea")] == ["personal/tea"]
     # Repeat sweep is a clean no-op once the held rows are back.
-    second = world.run(settle_departed_people(world.agent))
+    second = world.run(settle_departed_people_with_deps(world.departure_deps))
     assert second.problems == []

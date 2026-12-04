@@ -339,8 +339,8 @@ timezone abbreviation.
 - Held, then deleted: their private folder (including their Python
   environments), their personal memory, their own knowledge pages and their conversations move out of
   every agent's reach for `gateway.users.removed_data_retention_days` (7 days
-  by default). The reply to `/user remove` says until when. After that time a
-  maintenance run deletes them.
+  by default). The reply to `/user remove` says until when. After that time,
+  `team_services`'s periodic upkeep sweep deletes them.
 - Kept: audit records (`gateway_user_events` and the access event log), what
   they put in the shared `team/` and `agents/` folders, and files they sent to
   other people.

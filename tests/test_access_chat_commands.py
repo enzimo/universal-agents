@@ -89,7 +89,6 @@ class World:
             settings=GatewayAccessInboxSettings(
                 team_id=TEAM,
                 instance_name="test",
-                response_route="gateway-route",
                 lead_agent_type=LEAD,
                 inbox_url=INBOX_URL,
                 instance_root=None,
@@ -98,7 +97,6 @@ class World:
                 authorization_enabled=True,
             ),
             memberships=MembershipRoles(Identity({"owner-1": "owner", "member-1": "member", "member-2": "member"})),
-            manager_client=SimpleNamespace(connected=False),
             session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
             proactive_session=lambda: None,
             emit_delivery_event=emit,

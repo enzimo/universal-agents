@@ -394,25 +394,19 @@ class GatewayManagerControlCommandService:
         )
         expected_objective_digest = None
         if selection.target_objective_id:
-            inventory = await self._controls.stop(
-                GatewayStopControlRequest(
-                    session_key=request.current_session_key,
-                    action="list_objectives",
-                    scope="objective",
-                    command_text="/objectives",
-                    route=GatewayRequestRoute(
-                        channel_name=actor.channel_name,
-                        user_id=actor.user_id,
-                        chat_id=actor.chat_id,
-                        thread_id=actor.thread_id,
-                        canonical_user_id=actor.canonical_user_id,
-                    ),
-                    reason="Resolve exact Objective state for an interactive control.",
-                )
+            route = GatewayRequestRoute(
+                channel_name=actor.channel_name,
+                user_id=actor.user_id,
+                chat_id=actor.chat_id,
+                thread_id=actor.thread_id,
+                canonical_user_id=actor.canonical_user_id,
             )
-            inventory_content = getattr(inventory.raw_envelope, "msg_content", None)
-            objectives = getattr(inventory_content, "objectives", None)
-            if not isinstance(objectives, (list, tuple)):
+            try:
+                objectives = await self._controls.list_objectives(
+                    session_key=request.current_session_key,
+                    route=route,
+                )
+            except Exception:  # noqa: BLE001 - report unavailable cleanly; apply nothing
                 return ManagerControlCommandResult(
                     session_key=request.current_session_key,
                     text="Objective inventory was unavailable; no action was applied.",

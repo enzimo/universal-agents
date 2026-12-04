@@ -35,7 +35,7 @@ _EXPLANATION = {
     "next_start_waits_seconds": "How long the controller still waits before the next start of the type; the wait doubles with each failed start in a row, and after it one start is tried at a time.",
     "starts_ended_not_counted": "Starts since the last ready worker that ended for a reason that is not a failure of the type (the runtime stopped them, an edit ended them, or a schedule's own startup timeout ended them: schedule_startup_timed_out, which the schedule's owner should hear about). They still count toward the hourly start limit.",
     "last_start_end_not_counted": "Why the newest of those starts ended.",
-    "queue_unavailable": "The type's shared queue on the NATS work stream cannot be created (the reason has the NATS code; 10026 means the stream has reached its consumer limit). No worker of the type can take tasks until it exists; from the second pass in a row it is a start_failed problem.",
+    "queue_unavailable": "The type's shared queue on the NATS pool stream cannot be read or is not provisioned (the reason has the NATS code or missing-consumer detail; 10026 means the stream has reached its consumer limit). No worker of the type can take tasks until it exists; from the second pass in a row it is a start_failed problem.",
     "starts_hung": "Starts the runtime stopped, or cannot check, that have not ended for several minutes. The runtime no longer waits for them before the next start, but each still takes a pool slot until it ends or the runtime restarts. Named here for an hour; after that only in workers_unknown.",
     "decision": "What the controller did on its last pass and why.",
     "open_problems": "Worker pool problems still open (capacity, provider_limited, start_failed); each gives you a review.",

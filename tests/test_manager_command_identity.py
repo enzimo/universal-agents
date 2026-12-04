@@ -1,16 +1,9 @@
-"""Gateway commands name their person only through the gateway-signed context.
+"""Verified gateway-signed command identity checks (``verified_command_person``).
 
-Until 2026-10-07 the manager compared a person written in the command body
-with an unsigned copy in the same message, trusted the body's roles for team
-memory and a "may change system schedules" flag from the gateway, and verified
-the signature only for person standing commands. Anything able to publish to
-the manager's control subject could claim any person and role.
-
-Memory, knowledge and topic commands moved to the team services in phase 2,
-where the person comes from the command's authority token
-(tests/test_team_memory.py and the others). Schedules followed in step 6f
-(tests/test_team_schedules.py); the commands still in the manager's process
-(objectives and work controls, until phase 3) use the objective list here.
+Memory, knowledge, topic, schedule, task, objective, and person-standing
+commands moved to ``team_services`` (``svc.team``) where ``command_person``
+verifies the protocol 1 authority token. ``verified_command_person`` remains
+for retired gateway commands and agent-side context checks.
 """
 
 from __future__ import annotations
@@ -20,124 +13,110 @@ from pathlib import Path
 
 import pytest
 
-from custom_agents.manager_control_runtime import (
-    handle_manager_runtime_work_command,
-    verified_command_person,
-)
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from tests.broker_access_support import signed_scheduler_task_context, signed_task_context
-from tests.test_manager_control_runtime import (  # noqa: F401
-    _bootstrap_agent,
-    _CaptureComms,
-    _config,
-    _gateway_signing_keys,
-    _signed,
+from custom_agents.manager_control_runtime import verified_command_person
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_scheduler_task_context,
+    signed_task_context,
+    use_broker_authority_verifier,
 )
 
 
-def _list_objectives() -> ManagerRuntimeWorkCommand:
-    return ManagerRuntimeWorkCommand(action="list_objectives", scope="objective")
-
-
-async def _send(agent, command: ManagerRuntimeWorkCommand, context: GatewayContext) -> ManagerRuntimeWorkCommand:
-    await handle_manager_runtime_work_command(
-        agent,
-        command=command,
-        msg_header=MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
-        msg_meta=MessageMeta(gateway_context=context),
-    )
-    return agent.team_comms.messages[-1].msg_content
+@pytest.fixture(autouse=True)
+def _gateway_signing_keys():
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    yield
+    forget_task_context_keys()
 
 
 @pytest.fixture
 def manager(tmp_path: Path):
-    config = _config(tmp_path)
-    agent = _bootstrap_agent(config)
-    agent.team_comms = _CaptureComms()
-    agent._logger = logging.getLogger("test.command_identity")
-    return agent, config
+    from types import SimpleNamespace
 
-
-@pytest.mark.asyncio
-async def test_an_unsigned_command_is_refused_whoever_it_claims_to_be(manager) -> None:
-    agent, _config_ = manager
-
-    response = await _send(agent, _list_objectives(), GatewayContext(canonical_user_id="Owner"))
-
-    assert response.success is False
-    assert response.message.startswith("unsigned_sender")
-
-
-@pytest.mark.asyncio
-async def test_a_context_the_gateway_did_not_sign_for_this_team_is_refused(manager, monkeypatch) -> None:
-    agent, config = manager
-
-    by_scheduler = await _send(
-        agent,
-        _list_objectives(),
-        GatewayContext(
-            canonical_user_id="Owner",
-            task_context=signed_scheduler_task_context("Owner", team_id=agent.team_id, roles=("owner",)),
-        ),
-    )
-    other_team = await _send(
-        agent,
-        _list_objectives(),
-        GatewayContext(
-            canonical_user_id="Owner",
-            task_context=signed_task_context("Owner", team_id="another_team", roles=("owner",)),
-        ),
+    return SimpleNamespace(
+        id="manager_1",
+        team_id="team_control",
+        _logger=logging.getLogger("test.command_identity"),
     )
 
-    assert (by_scheduler.success, by_scheduler.message) == (False, "sender_not_gateway")
-    assert other_team.success is False and other_team.message.startswith("unsigned_sender")
+
+def _signed(context: GatewayContext, *, team_id: str, roles: list[str]) -> GatewayContext:
+    signed = signed_task_context(
+        context.canonical_user_id, team_id=team_id, roles=tuple(roles)
+    )
+    return context.model_copy(update={"task_context": signed})
+
+
+def test_an_unsigned_command_is_refused_whoever_it_claims_to_be(manager) -> None:
+    person, refusal = verified_command_person(
+        manager,
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="Owner")),
+    )
+
+    assert person is None
+    assert refusal is not None and refusal.startswith("unsigned_sender")
+
+
+def test_a_context_the_gateway_did_not_sign_for_this_team_is_refused(manager) -> None:
+    by_scheduler_person, by_scheduler_refusal = verified_command_person(
+        manager,
+        MessageMeta(
+            gateway_context=GatewayContext(
+                canonical_user_id="Owner",
+                task_context=signed_scheduler_task_context(
+                    "Owner", team_id=manager.team_id, roles=("owner",)
+                ),
+            )
+        ),
+    )
+    other_team_person, other_team_refusal = verified_command_person(
+        manager,
+        MessageMeta(
+            gateway_context=GatewayContext(
+                canonical_user_id="Owner",
+                task_context=signed_task_context(
+                    "Owner", team_id="another_team", roles=("owner",)
+                ),
+            )
+        ),
+    )
+
+    assert (by_scheduler_person, by_scheduler_refusal) == (None, "sender_not_gateway")
+    assert other_team_person is None
+    assert other_team_refusal is not None and other_team_refusal.startswith("unsigned_sender")
 
 
 def test_the_signed_person_wins_over_a_claimed_one(manager, caplog) -> None:
-    agent, config = manager
-    # The unsigned copy claims an owner; the gateway signed a member.
     signed_member = _signed(
-        GatewayContext(canonical_user_id="Member"), team_id=config.gateway.team_id, roles=["member"]
+        GatewayContext(canonical_user_id="Member"),
+        team_id=manager.team_id,
+        roles=["member"],
     )
-    forged_claim = signed_member.model_copy(update={"canonical_user_id": "Owner"})
+    spoofed_context = signed_member.model_copy(update={"canonical_user_id": "Owner"})
 
     with caplog.at_level(logging.WARNING, logger="test.command_identity"):
-        person, refusal = verified_command_person(agent, MessageMeta(gateway_context=forged_claim))
-
-    assert refusal is None and person is not None
-    assert (person.canonical_user_id, person.roles) == ("Member", ("member",))
-    assert any("event=manager_command_person_mismatch" in record.getMessage() for record in caplog.records)
-
-
-def test_the_verified_person_comes_from_the_signature(manager) -> None:
-    agent, config = manager
-    meta = MessageMeta(
-        gateway_context=_signed(
-            GatewayContext(canonical_user_id="Owner"), team_id=config.gateway.team_id, roles=["owner"]
+        person, refusal = verified_command_person(
+            manager, MessageMeta(gateway_context=spoofed_context)
         )
+
+    assert refusal is None
+    assert person is not None
+    assert person.canonical_user_id == "Member"
+    assert person.roles == ("member",)
+    assert "event=manager_command_person_mismatch" in caplog.text
+
+
+def test_an_inactive_or_roleless_signed_person_is_refused(manager) -> None:
+    roleless = _signed(
+        GatewayContext(canonical_user_id="Departed"),
+        team_id=manager.team_id,
+        roles=[],
     )
 
-    person, refusal = verified_command_person(agent, meta)
-
-    assert refusal is None and person is not None
-    assert (person.canonical_user_id, person.team_id, person.roles) == ("Owner", config.gateway.team_id, ("owner",))
-
-
-def test_commands_carry_no_person_or_authority_fields() -> None:
-    from custom_messages.contracts.control_v1 import (
-        KnowledgeCommandPayload,
-        ManagerRuntimeWorkCommand,
-        PersonStandingCommandV1,
-        RetiredGatewayCommand,
+    person, refusal = verified_command_person(
+        manager, MessageMeta(gateway_context=roleless)
     )
 
-    # The Knowledge page's request names nobody: the team services act for the token's person.
-    person_fields = {"principal", "person_id", "canonical_user_id", "owner_person_id", "roles", "team_id"}
-    assert not person_fields & set(KnowledgeCommandPayload.model_fields)
-    for model in (
-        ManagerRuntimeWorkCommand,
-        PersonStandingCommandV1,
-        RetiredGatewayCommand,
-    ):
-        assert "principal" not in model.model_fields, model.__name__
+    assert (person, refusal) == (None, "active_team_membership_required")

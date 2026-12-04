@@ -194,9 +194,7 @@ the card. The waiting task learns the outcome from `access.decision`, which only
 services send. It carries what was granted because a worker on another host cannot read
 the team's store; it grants nothing the access service has not recorded. When the task's
 holder runs on a host whose certificate names its tools, a `granted` or `handed_down`
-decision also carries the task's new access list ("Access on remote hosts"). Until the
-runtime's access notices move onto this contract, today's notice still carries ids only,
-as the repository's `AGENTS.md` says.
+decision also carries the task's new access list ("Access on remote hosts").
 
 **Change reviews.** When another writer changed a stored record while a request worked on
 it, the store refuses the request's change with `change_conflict`, which carries a case id
@@ -536,10 +534,19 @@ needs custody state; the handler refuses as `bad_authority`. A token another hos
 from a queue therefore does nothing for that host.
 
 **A run's token.** A worker that claimed a due schedule itself asks for its run's token
-with `run_context.sign`. Only a scheduler signs a run's token, so a scheduler
+with `run_context.sign` (carrying `claim_token` and optionally `root_task_id` so the
+signed `root_task` token binds directly to `/body/work/root_task_id` when dispatched on
+protocol 1). A team lead host (`lead_host`) may also call `run_context.sign` with
+`claim_purpose` (`lead_memory_review`, `lead_owner_escalation`, or
+`lead_handback_redispatch`, without `claim_token`)
+so lead-initiated memory reviews, system-schedule escalations, and redispatched
+interrupted scheduled worker runs carry real per-run
+`root_task` tokens rather than standing permits (which `verify_frame` refuses outside
+`schedules.install`). Only a scheduler signs a run's token, so a scheduler
 answers it: the scheduler serves the team services' audience at its own address,
 `svc.scheduler` (`transport.yaml`), so it never hears the team services' requests.
-The scheduler checks the claim against the frame's `issuer.agent`, which the agent's
+The scheduler checks the claim (or the lead host's role, session, and active system
+schedule for non-claim purposes) against the frame's `issuer.agent`, which the agent's
 session confirms; a frame that names no agent is refused as `claim_not_held`. An `ok`
 answer carries the token, and its `system_work` is true exactly when the token names no
 person.
@@ -630,13 +637,25 @@ and moves reach an agent on its control queue, which its host reads even while e
 busy ("An agent's two queues"), so a renewal never waits behind work the agent cannot start
 yet.
 
-**Moving a task.** The requester (the lead's model through `custody.decide`, or a team rule)
-moves a task to another holder only:
+**Moving a task.** A requester (`lead_host`), a replacement same-type worker
+(`worker_host`, taking over a gone holder's saved work), or the `gateway` sends
+`custody.decide` (`senders: [lead_host, worker_host, gateway]`, optional `authority`)
+to move a task to another holder only:
 1. after the holder's window ended, by the team services' count above;
 2. after the holder handed the task back (`task.handback`);
 3. after the holder's host was retired: an administrator revoked its certificate, which the
    revocations record lists, so the host can never act again;
 4. by a person's override in the gateway.
+
+A `worker_host` may only reassign an active `claimed` task of its own agent type to its own
+agent id; `lead_host` and `gateway` may reassign to an agent or pool target (with `gateway`
+overrides requiring a verified person command token).
+
+**Stopping and withdrawing a task (Decision 53).** `task.stop` carries `copy_to: [work.team]`
+so `team_services` records `stop_requested` alongside direct delivery to `work.control.<holder>`.
+When the task is still unclaimed in `UA1_POOL_WORK_<team>` or a partition stream,
+`team_services` withdraws the queued message directly (requesters hold no direct stream-delete
+permission) and answers any racing late claimant with `custody.moved` (`reason: "withdrawn"`).
 
 Otherwise the team services refuse `custody.decide` with `custody_window_open`. Its
 `window_ends_at` is the earliest time the move can succeed by their count, clock tolerance
@@ -667,13 +686,22 @@ count a claim only when:
 1. its frame's agent session places the claiming agent on the sending host (`verify_frame`
    checks this);
 2. the task is one they hold a copy of, sent to that agent or to a worker pool that the
-   agent's host runs by the team's placements;
+   agent's host runs by the team's placements (`task.request` carries optional `body.target`
+   naming `{kind: "agent"|"pool"|"edge", id: ...}` so the `work.team` copy identifies the
+   exact target independently of its `team_services` audience, while primary receivers
+   cross-check `body.target` against their frame audience);
 3. no other claim for the task's current dispatch is recorded. The first recorded claim
    wins.
 
 A later claimant, for example a second host that received the same pool task after an
 acknowledgement deadline passed, gets `custody.moved` with reason `claimed_elsewhere` and
-the winner's custody token; it stops the task and sends no result. A claim that does not
+the winner's custody token; it stops the task and sends no result. If `custody.confirmed`
+never arrives within `ack_wait_seconds`, the claiming host drops its unstarted copy and
+sends `task.handback` with `disposition: "not_started"` and `custody_token` omitted
+(`custody_token` is required by `registry.yaml` only when `disposition` is `"interrupted"`).
+Open tasks are mirrored by `team_services` into signed `UA1_TEAM_VIEW_<team>` entries
+(`team_view.schema.json`, whose `task.requester` accepts `token_id` so both agent ids and
+gateway edge/runtime ids are represented uniformly). A claim that does not
 count gets no confirmation, and the team services record why. A claim whose task copy has
 not been recorded yet stays unacknowledged and is taken again after `ack_wait_seconds`; the
 sender publishes the copy first ("Durable copies"), so this happens only when the copy's own
@@ -2099,7 +2127,7 @@ A deterministic per-receiver copy id does not cover cases where a different runt
   queued work; it creates only the team services' consumer and an administrator's
   inspection consumers here, and reads or deletes single messages only when it removes a
   team or the old streams at an upgrade.
-- **People's content.** A raw copy can hold a person's message. Copies expire with the stream after 30 days. When a person departs, the gateway and manager call `team.delete_person_data` on `svc.team`, which removes the person's blob ownership records and deletes their unowned blobs and raw dead-letter copies in one operation: the team services scan the team's raw copies subject by subject (`next_by_subj` on `ua.v1.<team>.*.dlq.raw.*`) and delete each one that names the person by the sequence that read returned (`dlq_copies_deleted` counts deleted copies; `dlq_copies_kept` counts scanned copies that did not name the person and were kept). To stay within the 30-second request expiry on a large stream, the scan runs under a bounded time budget; if the budget runs out, `team.delete_person_data` starts at most one background continuation per `(team, person)` and replies `retry_later` with the cumulative progress counts (`owners_removed`, `blobs_deleted`, `blobs_kept`, `dlq_copies_deleted`, and `dlq_copies_kept` scanned so far). A repeat call for the same person while that continuation is running joins it and returns its current cumulative counts without re-running blob deletion or starting a second scan; gateway and manager departure flows treat `retry_later` as accepted, log the partial counts, and do not mark the departure as failed because the background continuation and periodic upkeep finish deleting any remaining copies. A protocol 1 copy names a person in an authority token (`authority.person`) or a person reference. An `upgrade_old_format` copy is no frame: it matches only this closed set of legacy `MessageEnvelope` fields that hold the departing person's canonical id — `msg_meta.gateway_context.canonical_user_id` (the person who sent or owns the message), `msg_meta.gateway_context.task_context.context.person_id` (the signed task context's person), `msg_meta.gateway_context.schedule_run.permit.permit.person_id` (the signed schedule permit's person for a worker-started run), the same three `gateway_context` fields inside nested legacy payload snapshots (`msg_content.original_envelope_snapshot.msg_meta.gateway_context`, `msg_content.payload_meta.gateway_context`, and `msg_content.handed_back.meta.gateway_context`), `msg_content.canonical_user_id` (`TaskProgressStatus`), `msg_content.person_id` (`PersonStandingCommandV1`), and `msg_content.task_context.context.person_id` (`ScheduledRunContextReplyV1`). The notice watch also checks each newly fetched raw copy against departed standing and deletes matching copies straight away, and upkeep runs one shared raw-copy pass across all departed people alongside orphan cleanup. When a raw copy's bytes fail JSON parsing (for example truncated or deeply nested bytes), departure matching still matches opaque 128-bit `person_ref` tokens by substring and matches canonical person ids strictly field-anchored over the closed legacy field names (`canonical_user_id` and `person_id`), never as a bare text search; a copy that names nobody under those rules leaves with the stream after 30 days. Protocol 1 copies that name a person only by an opaque `delivery_ref` (`task.result`, `task.question`, `person.notify`, `credential.form.result`, and `tool.setup.result`) are matched by `body.delivery_ref`, `body.recipient.delivery_ref`, `body.work.delivery_ref`, and `body.state.decider.delivery_ref` (and by substring on unparsable bytes, like `person_ref`). Before the gateway deletes a departing person's sessions or sends `team.delete_person_data` (on both disable and remove), it computes their delivery references from their sessions and scheduled targets with `DeliveryRefs`, persists them in its own pending-departure store independent of any hold row until the team services confirm (retrying at startup, periodic upkeep, and later lifecycle calls), and sends them in `team.delete_person_data` in batches up to the schema limit; the team services accept `delivery_refs` only from a gateway sender that passed the administrator check (a lead-host safety-net request sends only the person, and a lead-host frame carrying `delivery_refs` is refused with `not_allowed`) and persist those references per departed person (pruned past the dead-letter stream's `max_age_seconds` or once the person becomes active again) so `team.delete_person_data`, its background continuation, the notice watch, and periodic upkeep all delete matching raw copies.
+- **People's content.** A raw copy can hold a person's message. Copies expire with the stream after 30 days. When a person departs, the gateway calls `team.delete_person_data` on `svc.team` and team services run the same deletion in-process during `people.set_standing` and the departure sweep, which removes the person's blob ownership records and deletes their unowned blobs and raw dead-letter copies in one operation: the team services scan the team's raw copies subject by subject (`next_by_subj` on `ua.v1.<team>.*.dlq.raw.*`) and delete each one that names the person by the sequence that read returned (`dlq_copies_deleted` counts deleted copies; `dlq_copies_kept` counts scanned copies that did not name the person and were kept). To stay within the 30-second request expiry on a large stream, the scan runs under a bounded time budget; if the budget runs out, `team.delete_person_data` starts at most one background continuation per `(team, person)` and replies `retry_later` with the cumulative progress counts (`owners_removed`, `blobs_deleted`, `blobs_kept`, `dlq_copies_deleted`, and `dlq_copies_kept` scanned so far). A repeat call for the same person while that continuation is running joins it and returns its current cumulative counts without re-running blob deletion or starting a second scan; the gateway and team-services departure flows treat `retry_later` as accepted, log the partial counts, and do not mark the departure as failed because the background continuation and periodic upkeep finish deleting any remaining copies. A protocol 1 copy names a person in an authority token (`authority.person`) or a person reference. An `upgrade_old_format` copy is no frame: it matches only this closed set of legacy `MessageEnvelope` fields that hold the departing person's canonical id — `msg_meta.gateway_context.canonical_user_id` (the person who sent or owns the message), `msg_meta.gateway_context.task_context.context.person_id` (the signed task context's person), `msg_meta.gateway_context.schedule_run.permit.permit.person_id` (the signed schedule permit's person for a worker-started run), the same three `gateway_context` fields inside nested legacy payload snapshots (`msg_content.original_envelope_snapshot.msg_meta.gateway_context`, `msg_content.payload_meta.gateway_context`, and `msg_content.handed_back.meta.gateway_context`), `msg_content.canonical_user_id` (`TaskProgressStatus`), `msg_content.person_id` (`PersonStandingCommandV1`), and `msg_content.task_context.context.person_id` (`ScheduledRunContextReplyV1`). The notice watch also checks each newly fetched raw copy against departed standing and deletes matching copies straight away, and upkeep runs one shared raw-copy pass across all departed people alongside orphan cleanup. When a raw copy's bytes fail JSON parsing (for example truncated or deeply nested bytes), departure matching still matches opaque 128-bit `person_ref` tokens by substring and matches canonical person ids strictly field-anchored over the closed legacy field names (`canonical_user_id` and `person_id`), never as a bare text search; a copy that names nobody under those rules leaves with the stream after 30 days. Protocol 1 copies that name a person only by an opaque `delivery_ref` (`task.result`, `task.question`, `person.notify`, `credential.form.result`, and `tool.setup.result`) are matched by `body.delivery_ref`, `body.recipient.delivery_ref`, `body.work.delivery_ref`, and `body.state.decider.delivery_ref` (and by substring on unparsable bytes, like `person_ref`). Before the gateway deletes a departing person's sessions or sends `team.delete_person_data` (on both disable and remove), it computes their delivery references from their sessions and scheduled targets with `DeliveryRefs`, persists them in its own pending-departure store independent of any hold row until the team services confirm (retrying at startup, periodic upkeep, and later lifecycle calls), and sends them in `team.delete_person_data` in batches up to the schema limit; the team services accept `team.delete_person_data` (and its `delivery_refs`) only from a gateway sender that passed the administrator check and persist those references per departed person (pruned past the dead-letter stream's `max_age_seconds` or once the person becomes active again) so `team.delete_person_data`, its background continuation, the notice watch, and periodic upkeep all delete matching raw copies.
 - **Retry keys** name the receiver's runtime and the copy id, so two receivers' notices never share one. The team services record reported notices durably under two keys — `(team, issuer runtime, copy id)` for every notice (including permanently invalid ones) and `(team, original.stream, original.stream_sequence, raw.sha256)` for verified notices — so restarts with changed batches, duplicate notices, or two runtimes setting the same message aside never repeat administrators' alerts.
 - **When the stream is full.** The dead-letter stream refuses new messages when it reaches
   its byte limit ("Stream sizes"), so no unread copy or notice is ever dropped to make room.
@@ -2518,8 +2546,8 @@ the caller from verified identity; routing and certificate agent ids keep
 their subject-safe type.
 
 There are two Objective versions. A list row's `seen_version` is
-`contract_sha256(objective.model_dump(mode="json"))`, from
-`manager_control_runtime._runtime_objective_summary`. The gateway sends it
+`contract_sha256(objective.model_dump(mode="json"))`, computed by
+`team_services.objectives._whole_record_digest`. The gateway sends it
 on `pause`, `resume`, `stop`, `abandon` and `delete`; these controls check the
 whole record, including progress, status and events. The row's
 `objective_version`, and `objectives.get` and lead-write replies' `seen_version`,

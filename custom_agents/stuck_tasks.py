@@ -473,6 +473,11 @@ class StuckTasks:
             if pause.status == PENDING_PAUSE and created and now - created >= waiting and pause.task_id in held:
                 add(held[pause.task_id], TASK_WAITING_FOR_ANSWER, created)
         for record in owner.snapshot.tasks:
+            if getattr(record, "awaiting_custody", False):
+                since = _utc(getattr(record, "awaiting_custody_since", None)) or last_activity(record)
+                if since and now - since >= no_progress and record.task_id in held:
+                    add(held[record.task_id], TASK_NO_PROGRESS, since)
+                continue
             last = last_activity(record)
             if record.state in EXECUTING_STATES and last and now - last >= no_progress:
                 add(held[record.task_id], TASK_NO_PROGRESS, last)

@@ -32,17 +32,18 @@ LEGACY_ARCHIVE_DIR = "workspace_legacy_markdown"
 
 
 async def resume_manager_data_cleanups(agent: Any) -> None:
-    """After task recovery, settle departures before resuming approved history clean-ups.
+    """After task recovery, check team_services departure sweep status before resuming history clean-ups.
 
-    This runs before the manager becomes ready, separately from the earlier
-    synchronous configuration bootstrap. Each service retains its own logging
-    and failure handling.
+    ``team_services`` is the single mutating owner of departed-person sweeps
+    (``PersonStandingOperations``, Step 8 C05), so lead startup only reads the
+    latest sweep status read-only and never races ``team_services`` on held
+    rows, schedules, or workspace folders.
     """
 
-    from custom_agents.person_departure_runtime import settle_departed_people_safely
+    from custom_agents.person_departure_runtime import read_latest_departure_sweep_summary
     from custom_agents.history_cleanup import resume_history_cleanups
 
-    await settle_departed_people_safely(agent, when="manager_start")
+    await read_latest_departure_sweep_summary(agent, when="manager_start")
     await resume_history_cleanups(agent)
 
 

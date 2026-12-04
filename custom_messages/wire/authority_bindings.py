@@ -5,8 +5,9 @@ Kept lightweight (no ``custom_messages.wire.models`` import) so ``custom_message
 rules without pulling the full generated wire models into CLI startup or introducing a
 dependency from ``custom_transport`` to ``access_control``.
 
-Note: ``GATEWAY_ISSUER_ROLE``, ``SCHEDULER_ISSUER_ROLE``, ``AUTHORITY_ISSUER_ROLES``, and
-``ROOT_TASK_BINDING`` come from the protocol 1 contract (``contracts/messages/v1/README.md``).
+Note: ``GATEWAY_ISSUER_ROLE``, ``SCHEDULER_ISSUER_ROLE``, ``AUTHORITY_ISSUER_ROLES``,
+``ROOT_TASK_BINDING``, and ``ACCESS_REQUEST_BINDING`` come from the protocol 1 contract
+(``contracts/messages/v1/README.md``).
 The ``SCHEDULE_PERMIT_PREFIX``, ``SCHEDULE_OWNER_PERMIT_PREFIX``, and
 ``SCHEDULE_RUN_CONTEXT_PREFIX`` strings are application conventions outside the protocol 1
 contract used while queued work still travels on the old wrapper (Step 5).
@@ -23,6 +24,7 @@ from pydantic import MISSING, AfterValidator, BaseModel, ConfigDict, Field, Stri
 from custom_messages.wire.values import validate_timestamp
 
 ROOT_TASK_BINDING = "root_task"
+ACCESS_REQUEST_BINDING = "access_request"
 GATEWAY_ISSUER_ROLE = "gateway"
 SCHEDULER_ISSUER_ROLE = "scheduler"
 # Hosts whose certificates may sign authority tokens (README, "On behalf of a person").
@@ -278,6 +280,7 @@ def token_issuer_lookup_bytes(raw: Any, expected_installation: str) -> Optional[
 
 
 __all__ = [
+    "ACCESS_REQUEST_BINDING",
     "AUTHORITY_ISSUER_ROLES",
     "AUTHORITY_TOKEN_MAX_LIFETIME_SECONDS",
     "AuthorityTokenAudienceRecord",

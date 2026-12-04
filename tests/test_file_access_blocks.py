@@ -199,7 +199,6 @@ async def test_slash_access_block_on_file_path_refuses_file_operations_and_sandb
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type="TeamArchitect",
             inbox_url="https://ua.example/webchat",
             instance_root=layout.root,
@@ -208,7 +207,6 @@ async def test_slash_access_block_on_file_path_refuses_file_operations_and_sandb
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(_Identity({"owner-1": "owner", "alice": "member"})),
-        manager_client=SimpleNamespace(connected=False),
         session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
         proactive_session=lambda: None,
         emit_delivery_event=emit,

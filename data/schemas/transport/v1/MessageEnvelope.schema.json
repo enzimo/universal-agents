@@ -2,7 +2,7 @@
   "$defs": {
     "AccessRequestResolvedV1": {
       "additionalProperties": false,
-      "description": "Tells the requesting agent that its waiting request was decided.\n\nCarries only identifiers: the agent reads the decision from the access\nstore, so the message grants nothing and a forged one changes nothing.",
+      "description": "Legacy 0.9 notice telling a requesting agent that its waiting request was decided.\n\nRetired in Phase 3 Step 9 (replaced by protocol 1 ``access.resolved`` and\n``access.decision``, Decision 37; refused on legacy subjects across NATS, gateway,\nand agent runtimes) and retained only for Stage-6 upgrade drain and legacy refusal\nuntil Step 10 removes the 0.9 message wrapper.",
       "properties": {
         "message_class": {
           "const": "AccessRequestResolvedV1",
@@ -1696,73 +1696,6 @@
       "title": "GatewayContext",
       "type": "object"
     },
-    "HandedBackTaskV1": {
-      "additionalProperties": false,
-      "description": "A task returned with its original request so it can run again unchanged.",
-      "properties": {
-        "dispatched_actions": {
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/DispatchedActionNoteV1"
-          },
-          "maxItems": 50,
-          "title": "Dispatched Actions",
-          "type": "array"
-        },
-        "disposition": {
-          "enum": [
-            "not_started",
-            "interrupted"
-          ],
-          "title": "Disposition",
-          "type": "string"
-        },
-        "header": {
-          "$ref": "#/$defs/MessageHeader"
-        },
-        "meta": {
-          "$ref": "#/$defs/MessageMeta"
-        },
-        "prior_state": {
-          "maxLength": 60,
-          "minLength": 1,
-          "title": "Prior State",
-          "type": "string"
-        },
-        "schedule_id": {
-          "anyOf": [
-            {
-              "maxLength": 240,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Schedule Id"
-        },
-        "task": {
-          "$ref": "#/$defs/Task"
-        },
-        "task_id": {
-          "maxLength": 240,
-          "minLength": 1,
-          "title": "Task Id",
-          "type": "string"
-        }
-      },
-      "required": [
-        "task_id",
-        "disposition",
-        "prior_state",
-        "task",
-        "header",
-        "meta"
-      ],
-      "title": "HandedBackTaskV1",
-      "type": "object"
-    },
     "Instruction": {
       "description": "Definition of a specific instruction.\n\nAttributes:\n    instruction (str): A specific instruction as a string. In a ControlInstruction an agent acts only on\n        'stop', for the task it targets; an agent is paused, resumed or stopped only by the team lead's signed\n        agent.pause, agent.resume and agent.exit (custom_agents.live_controls).",
       "properties": {
@@ -1853,6 +1786,45 @@
           },
           "title": "Proposed Config Changes",
           "type": "array"
+        },
+        "reply_question_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Protocol 1 task.question id to answer via task.answer when this lead escalation turn finishes.",
+          "title": "Reply Question Id"
+        },
+        "reply_worker_agent_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Worker agent id that sent the protocol 1 task.question for this lead escalation turn.",
+          "title": "Reply Worker Agent Id"
+        },
+        "reply_worker_task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
+          "title": "Reply Worker Task Id"
         },
         "source_agent_id": {
           "anyOf": [
@@ -6809,131 +6781,6 @@
       ],
       "title": "UserTaskAttachment",
       "type": "object"
-    },
-    "WorkerLeaseLossEvidenceV1": {
-      "additionalProperties": false,
-      "description": "Why the worker stopped: its launch identity and recent scheduler errors.",
-      "properties": {
-        "cause": {
-          "default": "launch_lease_lost",
-          "enum": [
-            "launch_lease_lost",
-            "other_message_contract"
-          ],
-          "title": "Cause",
-          "type": "string"
-        },
-        "launch_id": {
-          "anyOf": [
-            {
-              "maxLength": 240,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Launch Id"
-        },
-        "lease_expires_at_utc": {
-          "anyOf": [
-            {
-              "format": "date-time",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Lease Expires At Utc"
-        },
-        "lease_lost_at_utc": {
-          "format": "date-time",
-          "title": "Lease Lost At Utc",
-          "type": "string"
-        },
-        "reason": {
-          "maxLength": 500,
-          "minLength": 1,
-          "title": "Reason",
-          "type": "string"
-        },
-        "recent_scheduler_errors": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 10,
-          "title": "Recent Scheduler Errors",
-          "type": "array"
-        }
-      },
-      "required": [
-        "lease_lost_at_utc",
-        "reason"
-      ],
-      "title": "WorkerLeaseLossEvidenceV1",
-      "type": "object"
-    },
-    "WorkerTaskHandbackV1": {
-      "additionalProperties": false,
-      "description": "One task returned to the TeamLead by a worker that lost its lease.",
-      "properties": {
-        "evidence": {
-          "$ref": "#/$defs/WorkerLeaseLossEvidenceV1"
-        },
-        "handback_id": {
-          "maxLength": 240,
-          "minLength": 1,
-          "title": "Handback Id",
-          "type": "string"
-        },
-        "handed_back": {
-          "$ref": "#/$defs/HandedBackTaskV1"
-        },
-        "message_class": {
-          "const": "WorkerTaskHandbackV1",
-          "default": "WorkerTaskHandbackV1",
-          "title": "Message Class",
-          "type": "string"
-        },
-        "schema_version": {
-          "const": 1,
-          "default": 1,
-          "title": "Schema Version",
-          "type": "integer"
-        },
-        "team_id": {
-          "maxLength": 240,
-          "minLength": 1,
-          "title": "Team Id",
-          "type": "string"
-        },
-        "worker_agent_id": {
-          "maxLength": 240,
-          "minLength": 1,
-          "title": "Worker Agent Id",
-          "type": "string"
-        },
-        "worker_named_agent_type": {
-          "maxLength": 240,
-          "minLength": 1,
-          "title": "Worker Named Agent Type",
-          "type": "string"
-        }
-      },
-      "required": [
-        "handback_id",
-        "team_id",
-        "worker_agent_id",
-        "worker_named_agent_type",
-        "evidence",
-        "handed_back"
-      ],
-      "title": "WorkerTaskHandbackV1",
-      "type": "object"
     }
   },
   "$id": "https://universal-agents.dev/schemas/transport/v1/MessageEnvelope.schema.json",
@@ -6978,8 +6825,7 @@
           "TaskSteering": "#/$defs/TaskSteering",
           "ToolSetupRequestV1": "#/$defs/ToolSetupRequestV1",
           "ToolSetupResultV1": "#/$defs/ToolSetupResultV1",
-          "UserNotification": "#/$defs/UserNotification",
-          "WorkerTaskHandbackV1": "#/$defs/WorkerTaskHandbackV1"
+          "UserNotification": "#/$defs/UserNotification"
         },
         "propertyName": "message_class"
       },
@@ -7058,9 +6904,6 @@
         },
         {
           "$ref": "#/$defs/UserNotification"
-        },
-        {
-          "$ref": "#/$defs/WorkerTaskHandbackV1"
         }
       ],
       "title": "Msg Content"

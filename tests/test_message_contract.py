@@ -2028,11 +2028,11 @@ def test_blob_index_operations_match_their_senders_authority_and_models() -> Non
 
     delete_person = REGISTRY["kinds"]["team.delete_person_data"]
     assert delete_person["address"] == "svc.team"
-    assert set(delete_person["senders"]) == {"gateway", "lead_host"}
+    assert set(delete_person["senders"]) == {"gateway"}
     assert delete_person["receivers"] == ["team_services"]
-    assert delete_person["authority"] == "optional"
+    assert delete_person["authority"] == "required"
     assert delete_person["authority_binding"] == {
-        "type": "command", "at": "/body/request_id", "senders": ["gateway"],
+        "type": "command", "at": "/body/request_id",
     }
     assert delete_person["idempotency"] == ["/issuer/runtime", "/body/request_id"]
     assert set(delete_person["reply"]["errors"]) == {"retry_later", "not_allowed", "runtime_error"}

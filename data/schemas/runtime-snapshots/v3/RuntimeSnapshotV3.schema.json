@@ -768,6 +768,45 @@
           "title": "Proposed Config Changes",
           "type": "array"
         },
+        "reply_question_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Protocol 1 task.question id to answer via task.answer when this lead escalation turn finishes.",
+          "title": "Reply Question Id"
+        },
+        "reply_worker_agent_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Worker agent id that sent the protocol 1 task.question for this lead escalation turn.",
+          "title": "Reply Worker Agent Id"
+        },
+        "reply_worker_task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
+          "title": "Reply Worker Task Id"
+        },
         "source_agent_id": {
           "anyOf": [
             {
@@ -2656,6 +2695,60 @@
     "TaskSnapshotRecord": {
       "additionalProperties": false,
       "properties": {
+        "awaiting_custody": {
+          "default": false,
+          "title": "Awaiting Custody",
+          "type": "boolean"
+        },
+        "awaiting_custody_since": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Awaiting Custody Since"
+        },
+        "custody_sequence": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Custody Sequence",
+          "type": "integer"
+        },
+        "custody_token": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Custody Token"
+        },
+        "custody_window": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Custody Window"
+        },
+        "fail_stale_on_custody_confirmed": {
+          "default": false,
+          "title": "Fail Stale On Custody Confirmed",
+          "type": "boolean"
+        },
         "header": {
           "$ref": "#/$defs/MessageHeader"
         },
@@ -2673,8 +2766,49 @@
           ],
           "title": "Owner Person Id"
         },
+        "protocol1_custody": {
+          "default": false,
+          "title": "Protocol1 Custody",
+          "type": "boolean"
+        },
+        "protocol1_origin": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Protocol1 Origin"
+        },
+        "protocol1_root_task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Protocol1 Root Task Id"
+        },
         "state": {
           "$ref": "#/$defs/ProgressState"
+        },
+        "takeover_from_agent_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Takeover From Agent Id"
         },
         "task": {
           "$ref": "#/$defs/Task"

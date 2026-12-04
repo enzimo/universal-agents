@@ -144,6 +144,18 @@ class ManagerEscalationContext(BaseModel):
         default_factory=list,
         description="Optional non-secret config/runtime changes requiring manager or user approval.",
     )
+    reply_question_id: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.question id to answer via task.answer when this lead escalation turn finishes.",
+    )
+    reply_worker_agent_id: Optional[str] = Field(
+        default=None,
+        description="Worker agent id that sent the protocol 1 task.question for this lead escalation turn.",
+    )
+    reply_worker_task_id: Optional[str] = Field(
+        default=None,
+        description="Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
+    )
 
 
 class MessageMeta(BaseModel):

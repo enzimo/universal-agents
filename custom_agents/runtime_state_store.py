@@ -17,7 +17,7 @@ from storage.runtime_state_repository import (
     TaskRuntimeSnapshotRow,
     create_runtime_state_repository,
 )
-from storage.task_custody_repository import TaskCustodyRow, TaskCustodyTakeover
+from storage.task_custody_repository import TaskCustodyRow
 
 
 class RuntimeStateStore:
@@ -58,7 +58,6 @@ class RuntimeStateStore:
         runtime_state_json: str,
         expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> None:
@@ -70,7 +69,6 @@ class RuntimeStateStore:
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
         )
@@ -86,7 +84,6 @@ class RuntimeStateStore:
         expect_existing: bool,
         replay_admission: ReplayAdmission,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> ReplayStatus:
@@ -101,13 +98,32 @@ class RuntimeStateStore:
             expect_existing=expect_existing,
             replay_admission=replay_admission,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
         )
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
         return self._repository.get_task_custody(team_id, task_ids)
+
+    def get_team_custody_states(
+        self, team_id: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[str, Optional[str], bool]]:
+        return self._repository.get_team_custody_states(team_id, task_ids)
+
+    def holds_local_scheduled_run(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> bool:
+        return self._repository.holds_local_scheduled_run(
+            team_id,
+            agent_id,
+            schedule_id=schedule_id,
+            root_task_id=root_task_id,
+        )
 
     def save_task_runtime_task(
         self, *, owner_agent_id: str, task: TaskSnapshotRecord,
@@ -128,6 +144,23 @@ class RuntimeStateStore:
         self, *, sources: Sequence[TaskRuntimeSnapshotRow], replacement: TaskRuntimeSnapshotRow,
     ) -> None:
         self._repository.commit_task_runtime_recovery(sources=sources, replacement=replacement)
+
+    def commit_incremental_task_adoption(
+        self,
+        *,
+        source: TaskRuntimeSnapshotRow,
+        remaining_source: Optional[TaskRuntimeSnapshotRow],
+        replacement: Optional[TaskRuntimeSnapshotRow],
+        adopted_task_ids: Sequence[str],
+        expect_replacement_existing: bool,
+    ) -> None:
+        self._repository.commit_incremental_task_adoption(
+            source=source,
+            remaining_source=remaining_source,
+            replacement=replacement,
+            adopted_task_ids=adopted_task_ids,
+            expect_replacement_existing=expect_replacement_existing,
+        )
 
     def commit_deferred_messages_recovery(
         self, *, sources: Sequence[DeferredMessageSnapshotRow], replacement: DeferredMessageSnapshotRow,

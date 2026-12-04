@@ -86,7 +86,6 @@ class TransportPublishOptions:
     """Delivery hints used by concrete transport adapters."""
 
     durable: bool = True
-    operational: bool = False
     reply: bool = False
     ttl_seconds: Optional[float] = None
     idempotency_key: Optional[str] = None

@@ -95,7 +95,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional, Protocol
 
 import rfc8785
 from pydantic import TypeAdapter, ValidationError
@@ -105,6 +105,12 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, STATE_RECORDS
 from custom_messages.wire.models import RecordId
 from custom_messages.wire.partitions import agent_partition, agent_record_key
 from custom_agents.contract_drain import drain_agent, holds_work
+from custom_messages.contracts.worker_handback_v1 import (
+    WIND_DOWN_LEASE_LOST,
+    WIND_DOWN_OTHER_CONTRACT,
+    WIND_DOWN_PARTITION_HANDOVER,
+    WindDownCause,
+)
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
@@ -116,7 +122,6 @@ from custom_transport.protocol1.host_partitions import (
     OwnedPartition,
 )
 from custom_transport.protocol1.host_runtime import HOST_COMPONENTS_MAX, MessageHost
-from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.joining import AGENT_TYPE_PATTERN, HostProfile
 from custom_transport.protocol1.live import ServiceUnavailable, Unsupported
 from custom_agents.agent_requests import (
@@ -318,6 +323,18 @@ class _HostedAgent:
         return f"{team}.{self.agent.id}"
 
 
+class DrainAgentFn(Protocol):
+    """Typed contract for draining one hosted agent on its own event loop (C59)."""
+
+    def __call__(
+        self,
+        agent: Any,
+        reason: str,
+        *,
+        cause: WindDownCause = WIND_DOWN_OTHER_CONTRACT,
+    ) -> Coroutine[Any, Any, None]: ...
+
+
 @dataclass
 class AgentProcessHost:
     """This process's host and the agents it runs (module docstring)."""
@@ -336,7 +353,7 @@ class AgentProcessHost:
     refused_retry_seconds: tuple[float, float] = REFUSED_RETRY_SECONDS
     # Drains one agent on its own loop, and says whether it still holds work, when this process runs another
     # contract than its installation (module docstring); tests give stand-ins.
-    drain_agent: Callable[[Any, str], Coroutine[Any, Any, None]] = drain_agent
+    drain_agent: DrainAgentFn = drain_agent
     holds_work: Callable[[Any], Coroutine[Any, Any, bool]] = holds_work
     drain_poll_seconds: float = DRAIN_POLL_SECONDS
     _draining: Optional[asyncio.Task[None]] = None
@@ -1171,47 +1188,6 @@ class AgentProcessHost:
         reply = await self.host.live.request(kind, body, self._audience(), team=self.team)
         return dict(reply.raw["body"])
 
-    async def delete_person_data(
-        self,
-        person_ref: str,
-        *,
-        request_id: Optional[str] = None,
-        timeout: Optional[float] = None,
-    ) -> dict[str, Any]:
-        """Ask the team services to delete a departed person's blobs and dead-letter raw copies (``team.delete_person_data``).
-
-        Callable from any agent's event loop (runs on the host's loop via ``_on_host_loop`` after
-        checking join readiness and draining state). Raises ``AgentUnreachable`` when the host has
-        not joined yet or is draining, and ``ServiceUnavailable`` / ``RequestRefused`` on transport
-        errors.
-        """
-
-        if self.loop is None or self.loop.is_closed():
-            raise AgentUnreachable("this process's message host is not running", clears=False)
-
-        async def _send() -> dict[str, Any]:
-            if self._draining is not None or (
-                self.host is not None and self.host.installation_contract is not None
-            ):
-                raise AgentUnreachable(
-                    "this process runs another message contract than its installation and is draining",
-                    clears=False,
-                )
-            if self.host is None or self.host.live is None or self._joined is None or not self._joined.is_set():
-                raise AgentUnreachable("this process has not joined the team's messaging yet", clears=True)
-            req_id = request_id or new_message_id()
-            body: dict[str, Any] = {"request_id": req_id, "person": person_ref}
-            reply = await self.host.live.request(
-                "team.delete_person_data",
-                body,
-                self._audience(),
-                team=self.team,
-                timeout=timeout,
-            )
-            return dict(reply.raw["body"])
-
-        return dict(await self._on_host_loop(_send()))
-
     async def _close_earlier_sessions(self) -> None:
         """Find earlier sessions by their verified records, never a placement's mutable KV revision."""
         assert self.host is not None and self.host.records is not None and self.host.live is not None
@@ -1437,6 +1413,72 @@ class AgentProcessHost:
 
     def _catalog_types(self) -> Iterable[str]:
         return self.catalog_types() if self.catalog_types is not None else self.profile.agent_types
+
+    async def ensure_pool_type_granted(self, agent_type: str) -> bool:
+        """Ensure ``agent_type`` is in this host's certificate and pool consumers via ``rejoin`` (C10).
+
+        Safe to call from any event loop (runs on the host loop when called from an agent loop).
+        Returns True when ``agent_type`` is already granted or was granted by ``rejoin``, False otherwise.
+        """
+
+        cleaned = str(agent_type or "").strip()
+        if not cleaned or not AGENT_TYPE_PATTERN.fullmatch(cleaned):
+            return False
+        host_loop = self.loop
+        if host_loop is None or host_loop.is_closed():
+            return False
+
+        async def _ensure_on_host_loop() -> bool:
+            msg_host = self.host
+            if (
+                msg_host is None
+                or self._joined is None
+                or not self._joined.is_set()
+                or (hasattr(msg_host, "live") and msg_host.live is None)
+            ):
+                return False
+            identity = (
+                getattr(msg_host.live, "identity", None)
+                if hasattr(msg_host, "live")
+                else getattr(msg_host, "identity", None)
+            )
+            if identity is None:
+                return False
+            certified = frozenset(getattr(identity.certificate, "agent_types", ()) or ())
+            if cleaned in certified:
+                return True
+            try:
+                catalog = frozenset(await asyncio.to_thread(self._catalog_types))
+            except Exception:
+                self.logger.exception(
+                    "The team's agent catalog could not be read while checking pool type. "
+                    "event=agent_host_catalog_unreadable runtime=%s agent_type=%s",
+                    self.profile.runtime,
+                    cleaned,
+                )
+                return False
+            if cleaned not in catalog:
+                return False
+            try:
+                rejoined = await msg_host.rejoin([cleaned])
+            except Exception as error:  # noqa: BLE001
+                self.logger.warning(
+                    "Host rejoin for catalog pool type did not succeed yet. "
+                    "event=agent_host_pool_rejoin_failed runtime=%s agent_type=%s error=%s",
+                    self.profile.runtime,
+                    cleaned,
+                    error,
+                )
+                return False
+            return cleaned in rejoined.granted
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is host_loop:
+            return await _ensure_on_host_loop()
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_ensure_on_host_loop(), host_loop))
 
     def _refused(self, hosted: _HostedAgent, code: str, message: str, *, retry_in: Optional[float]) -> None:
         """Note why the agent has no session: logged once per change, listed in the host record (module docstring)."""
@@ -2000,11 +2042,19 @@ class AgentProcessHost:
             completed = await self._execute_handover(pending_releases)
             return not completed
 
-        if not getattr(host, "credentials_issued", False) or self._draining is not None:
+        if not getattr(host, "credentials_issued", False):
             return False
 
         desired = tracker.owned_by_host - tracker.rejected_partitions
         current = frozenset(getattr(host, "credential_partitions", frozenset()))
+        if self._draining is not None:
+            # A5 / C05: While draining on another contract, allow ONLY partition-shrinking
+            # renewals (partial give-ups dropping partitions); never add partitions while draining.
+            desired = current & desired
+            if desired == current:
+                return False
+            ok = await self._renew_for_partitions(desired, rotate_nats_key=True)
+            return not ok
         if desired == current:
             tracker.refresh_usable()
             return False
@@ -2098,7 +2148,13 @@ class AgentProcessHost:
                     agent_id = str(hosted.agent.id)
                     if agent_id not in drained_ids:
                         try:
-                            await self._drain_one(hosted, reason)
+                            from custom_messages.contracts.worker_handback_v1 import (
+                                WIND_DOWN_PARTITION_HANDOVER,
+                            )
+
+                            await self._drain_one(
+                                hosted, reason, cause=WIND_DOWN_PARTITION_HANDOVER
+                            )
                         except Exception:
                             self.logger.warning(
                                 "Draining an agent for partition handover failed; continuing to deadline. "
@@ -2127,6 +2183,11 @@ class AgentProcessHost:
                 return True
             still_released = frozenset(still_pending)
 
+            # A5 / C08: Flush protocol 1 durable outboxes before closing handed-over sessions
+            # so any task.handback / task.result emitted during step 2 is stored in JetStream.
+            remaining_sec = max(0.5, (deadline - self.host.clock()).total_seconds())
+            await self._drain_protocol1_outboxes(timeout_seconds=min(30.0, remaining_sec))
+
             # Close sessions of every agent in the still-released partition(s) as handed_over so placements survive step 4.
             closing_sessions: set[str] = set()
             for hosted in self._agents_in_partitions(still_released):
@@ -2150,9 +2211,14 @@ class AgentProcessHost:
                 return False
 
             # Step 3: under issued credentials, renew with a new NATS key omitting released partitions
-            # (taking up any partitions gained during step 2). Under shared NATS login, step 3 renews nothing.
+            # (taking up any partitions gained during step 2, unless draining on another contract where
+            # only partition-shrinking partial give-ups are allowed per C05). Under shared NATS login,
+            # step 3 renews nothing.
             if getattr(self.host, "credentials_issued", False):
                 desired = self.partitions.owned_by_host - self.partitions.rejected_partitions
+                if self._draining is not None:
+                    current = frozenset(getattr(self.host, "credential_partitions", frozenset()))
+                    desired = current & desired
                 ok = await self._renew_for_partitions(desired, rotate_nats_key=True)
                 if not ok:
                     return False
@@ -2211,6 +2277,88 @@ class AgentProcessHost:
             return False
         return False
 
+    def _collect_protocol1_outboxes(self) -> list[Any]:
+        """Collect all protocol 1 durable outboxes owned by this host and its hosted agents."""
+
+        outboxes: list[Any] = []
+        seen: set[int] = set()
+        if self._work_outbox is not None:
+            seen.add(id(self._work_outbox))
+            outboxes.append(self._work_outbox)
+        for hosted in list(self.agents.values()):
+            bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+            outbox = getattr(bridge, "outbox", None)
+            if outbox is not None and id(outbox) not in seen:
+                seen.add(id(outbox))
+                outboxes.append(outbox)
+        return outboxes
+
+    async def _drain_protocol1_outboxes(self, *, timeout_seconds: float = 30.0) -> bool:
+        """Flush all protocol 1 durable outboxes in a bounded loop until empty or timeout (A5, C08).
+
+        Returns ``True`` when every outbox reached zero pending entries (confirmed stored in
+        JetStream), ``False`` if stopped or timed out with entries still pending.
+        """
+
+        outboxes = self._collect_protocol1_outboxes()
+        if not outboxes:
+            return True
+        deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout_seconds))
+        stop_event = self._stop
+        while True:
+            for outbox in outboxes:
+                drain_once = getattr(outbox, "drain_once", None)
+                if callable(drain_once):
+                    try:
+                        await drain_once()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - transient NATS error; retry until deadline
+                        self.logger.warning(
+                            "Protocol 1 outbox drain_once failed during contract drain; retrying until deadline. "
+                            "event=agent_host_outbox_drain_retry runtime=%s error=%s",
+                            self.profile.runtime,
+                            exc,
+                        )
+                wait_in_flight = getattr(outbox, "wait_in_flight", None)
+                if callable(wait_in_flight):
+                    try:
+                        await wait_in_flight(timeout=5.0)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            pending_total = 0
+            for outbox in outboxes:
+                backlog_fn = getattr(outbox, "pending_backlog", None)
+                if callable(backlog_fn):
+                    try:
+                        backlog = await asyncio.to_thread(backlog_fn)
+                        pending_total += int(getattr(backlog, "count", 0) or 0)
+                    except Exception:  # noqa: BLE001
+                        pending_total += 1
+            if pending_total == 0:
+                return True
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0 or (stop_event is not None and stop_event.is_set()):
+                self.logger.warning(
+                    "Protocol 1 durable outbox still has %d unsent entry/entries after drain wait; "
+                    "proceeding with session close. event=agent_host_outbox_drain_timeout runtime=%s pending=%d",
+                    pending_total,
+                    self.profile.runtime,
+                    pending_total,
+                )
+                return False
+            wait_step = min(self.drain_poll_seconds, remaining, 0.25)
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_step)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(wait_step)
+
     # -- another contract (module docstring) ---------------------------------------------
 
     def _other_contract(self, theirs: str) -> None:
@@ -2227,17 +2375,37 @@ class AgentProcessHost:
         joined = self.host.live is not None
         reason = (f"Its process runs another message contract ({self.host.contract_sha256}) than its installation "
                   f"({theirs}).")
+        from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
+
         for hosted in list(self.agents.values()):
-            await self._drain_one(hosted, reason)
+            await self._drain_one(hosted, reason, cause=WIND_DOWN_OTHER_CONTRACT)
         # Stop taking work even when publishing the host's status fails.
         if joined:
             await self.host.drain()
+        last_holding_warn_at: Optional[float] = None
+        last_holding_agents: Optional[tuple[str, ...]] = None
         while not self._stop.is_set():
             holding = [str(hosted.agent.id) for hosted in list(self.agents.values()) if await self._still_holds(hosted)]
             if not holding:
                 break
-            self.logger.debug("Agents still hold work while the process drains. runtime=%s agents=%s",
-                              self.profile.runtime, ",".join(holding))
+            now_mono = asyncio.get_running_loop().time()
+            holding_key = tuple(sorted(holding))
+            if (
+                last_holding_warn_at is None
+                or holding_key != last_holding_agents
+                or (now_mono - last_holding_warn_at) >= 30.0
+            ):
+                last_holding_warn_at = now_mono
+                last_holding_agents = holding_key
+                self.logger.warning(
+                    "Agents still hold work while the process drains; waiting before closing sessions (C50). "
+                    "event=agent_host_drain_waiting_on_agents runtime=%s agents=%s",
+                    self.profile.runtime,
+                    ",".join(holding),
+                )
+            else:
+                self.logger.debug("Agents still hold work while the process drains. runtime=%s agents=%s",
+                                  self.profile.runtime, ",".join(holding))
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.drain_poll_seconds)
             except asyncio.TimeoutError:
@@ -2248,6 +2416,9 @@ class AgentProcessHost:
             self.logger.warning("The process drained; it never joined, so it holds no session. "
                                 "event=agent_host_drained runtime=%s", self.profile.runtime)
             return
+        # A5 / C08: Drain every protocol 1 durable outbox until empty (bounded) so all task.handback
+        # and task.result frames are confirmed stored in JetStream before sessions close!
+        await self._drain_protocol1_outboxes(timeout_seconds=30.0)
         for agent_id in list(self.agents):
             await self._close(agent_id, "exited")
         for session in list(self._pending_closes):
@@ -2258,7 +2429,13 @@ class AgentProcessHost:
         self.logger.warning("The process drained and gave up its agents. event=agent_host_drained runtime=%s",
                             self.profile.runtime)
 
-    async def _drain_one(self, hosted: _HostedAgent, reason: Optional[str] = None) -> None:
+    async def _drain_one(
+        self,
+        hosted: _HostedAgent,
+        reason: Optional[str] = None,
+        *,
+        cause: Optional[str] = None,
+    ) -> None:
         """Start draining one agent on its own loop, once."""
 
         if hosted.draining:
@@ -2266,7 +2443,16 @@ class AgentProcessHost:
         assert self.host is not None
         reason = reason or (f"Its process runs another message contract ({self.host.contract_sha256}) than its "
                             f"installation ({self.host.installation_contract}).")
-        await self._on_agent_loop_result(hosted, lambda: self.drain_agent(hosted.agent, reason))
+        drain_cause: WindDownCause
+        if cause == WIND_DOWN_PARTITION_HANDOVER:
+            drain_cause = WIND_DOWN_PARTITION_HANDOVER
+        elif cause == WIND_DOWN_LEASE_LOST:
+            drain_cause = WIND_DOWN_LEASE_LOST
+        else:
+            drain_cause = WIND_DOWN_OTHER_CONTRACT
+        await self._on_agent_loop_result(
+            hosted, lambda: self.drain_agent(hosted.agent, reason, cause=drain_cause)
+        )
         hosted.draining = True
 
     async def _still_holds(self, hosted: _HostedAgent) -> bool:
@@ -2326,7 +2512,7 @@ def report_agent_state(agent: Any) -> None:
     from custom_agents.working_requests import working_request_ids
 
     host = process_host()
-    if host is None:
+    if host is None or not callable(getattr(host, "report", None)):
         return
     try:
         requests = working_request_ids(agent)
@@ -2352,7 +2538,7 @@ def report_restored_work(agent: Any) -> Optional[asyncio.Task[None]]:
     """
 
     host = process_host()
-    if host is None:
+    if not isinstance(host, AgentProcessHost):
         return None
     from custom_agents.team_directory import check_departed_targets
 
@@ -2406,7 +2592,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     """
 
     host = process_host()
-    if host is None or host.team != getattr(agent, "team_id", None):
+    if not isinstance(host, AgentProcessHost) or host.team != getattr(agent, "team_id", None):
         return
     if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
         return
@@ -2439,28 +2625,55 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     """After the agent's connection opens: join this process's host with it (returns at once)."""
 
     host = process_host()
-    if host is None:
+    if not isinstance(host, AgentProcessHost):
         return
     try:
         work_bridge = getattr(agent, "_protocol1_work_bridge", None)
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
+            from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
             from custom_agents.contract_drain_state import is_contract_draining
+            from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+            from custom_agents.control_runtime import register_protocol1_stop_executor_hook
             from custom_agents.pending_work_runtime import schedule_pending_work
-            from custom_agents.pool_intake import mailbox_has_room
+            from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
-                dispatch_gateway_protocol1_outbound,
+                dispatch_protocol1_outbound,
             )
+            from custom_agents.runtime_recovery import (
+                register_post_adoption_hooks,
+                register_protocol1_recovery_hooks,
+            )
+            from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+            from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
             from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
+            from custom_agents.worker_handback_runtime import (
+                register_confirmation_timeout_handback_hook,
+            )
 
+            register_protocol1_access_decision_hook()
+            register_protocol1_stop_executor_hook()
+            register_protocol1_steering_hooks()
+            register_protocol1_recovery_hooks()
+            register_post_adoption_hooks(report_restored_work=report_restored_work)
             register_outbox_expiry_hook()
+            register_expired_delegation_hook()
+            register_pool_root_finalizer_hook()
+            register_confirmation_timeout_handback_hook()
+            register_pool_ready_hook()
+
+            from custom_agents.lease_loss_wind_down import is_winding_down
 
             gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
             work_bridge = build_agent_protocol1_work_bridge(
                 agent,
                 host,
-                inbox_ready=lambda: not is_contract_draining(agent) and mailbox_has_room(agent),
+                inbox_ready=lambda: (
+                    not is_contract_draining(agent)
+                    and not is_winding_down(agent)
+                    and mailbox_has_room(agent)
+                ),
                 on_admitted=lambda: schedule_pending_work(agent),
                 gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
             )
@@ -2474,7 +2687,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             )
             if callable(set_dispatcher):
                 set_dispatcher(
-                    lambda env, route: dispatch_gateway_protocol1_outbound(
+                    lambda env, route: dispatch_protocol1_outbound(
                         agent, envelope=env, routing_key=route
                     )
                 )
@@ -2489,7 +2702,7 @@ async def detach_agent(agent: Any, *, timeout_seconds: float = 5.0) -> None:
     """Before the agent's connection closes: close its session; the host's own agent stops the host."""
 
     host = process_host()
-    if host is None or host.loop is None:
+    if not isinstance(host, AgentProcessHost) or host.loop is None:
         return
     try:
         if host.loop is asyncio.get_running_loop():

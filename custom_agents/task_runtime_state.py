@@ -87,6 +87,26 @@ class TurnStartNotes:
             return cls(task_id=task_id, trailing_resume_directives=(text,))
         return replace(existing, trailing_resume_directives=(text,))
 
+    @classmethod
+    def append_trailing_directive(
+        cls,
+        existing: Optional["TurnStartNotes"],
+        task_id: str,
+        directive: str,
+    ) -> Optional["TurnStartNotes"]:
+        """Append a live-resumed directive for this turn, preserving existing entries without duplicates."""
+        text = str(directive or "").strip()
+        if not text:
+            return existing
+        if existing is None:
+            return cls(task_id=task_id, trailing_resume_directives=(text,))
+        if text in existing.trailing_resume_directives:
+            return existing
+        return replace(
+            existing,
+            trailing_resume_directives=(*existing.trailing_resume_directives, text),
+        )
+
 
 def snapshot_runtime_resume_directive(
     state: TaskRuntimeState, task_id: str

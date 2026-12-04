@@ -756,8 +756,8 @@ def test_bootstrap_only_lead_host_admission_fetches_gateway_cert_on_demand_c12(
 
     # Stub non-identity admission side-effects so _handle_task_request exercises real async identity admission.
     monkeypatch.setattr("custom_agents.task_message_runtime._custody_for_new_task", AsyncMock(return_value=SimpleNamespace(admit=True, takeover_from=None, reason="free")))
-    async def _admit_immediate(_s: Any, _c: Any, admit: Any, *_a: Any) -> Any:
-        return await admit(None)
+    async def _admit_immediate(_s: Any, admit: Any, *_a: Any) -> Any:
+        return await admit()
 
     monkeypatch.setattr("custom_agents.task_message_runtime._admit_with_custody", _admit_immediate)
     monkeypatch.setattr("custom_agents.task_message_runtime.apply_redispatch_notice", AsyncMock(return_value=True))
@@ -802,8 +802,8 @@ def test_bootstrap_only_worker_delegated_admission_warms_trust_for_sync_tool_hoo
     worker = _minimal_agent_for_admission(tmp_path, storage, is_team_lead=False, agent_type="ResearchAgent")
 
     monkeypatch.setattr("custom_agents.task_message_runtime._custody_for_new_task", AsyncMock(return_value=SimpleNamespace(admit=True, takeover_from=None, reason="free")))
-    async def _admit_immediate(_s: Any, _c: Any, admit: Any, *_a: Any) -> Any:
-        return await admit(None)
+    async def _admit_immediate(_s: Any, admit: Any, *_a: Any) -> Any:
+        return await admit()
 
     monkeypatch.setattr("custom_agents.task_message_runtime._admit_with_custody", _admit_immediate)
     monkeypatch.setattr("custom_agents.task_message_runtime.apply_redispatch_notice", AsyncMock(return_value=True))

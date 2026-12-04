@@ -10,6 +10,7 @@ import sqlite3
 from typing import Any
 from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord, decode_runtime_snapshot
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
 from storage.scheduled_run_problems import ScheduledRunProblems
@@ -21,8 +22,11 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 from storage import task_custody_repository as custody
-from storage.task_custody_repository import (
-    TaskCustodyConflict, TaskCustodyRow, TaskCustodyTakenOver, TaskCustodyTakeover,
+from storage.task_custody_repository import TaskCustodyFinished, TaskCustodyRow
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    STATE_HANDED_BACK,
+    TERMINAL_CUSTODY_STATES,
 )
 from storage.runtime_snapshot_layout import (
     assemble_snapshot, canonical_json, parse_storage_header,
@@ -50,6 +54,8 @@ from .runtime_custody import (
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
+
+_CLOSED_TEAM_CUSTODY_STATES = TERMINAL_CUSTODY_STATES | frozenset({STATE_HANDED_BACK})
 
 
 @dataclass
@@ -85,6 +91,28 @@ class RuntimeTaskCancellationRow:
     cancelled_at: str
 
 
+@dataclass(frozen=True)
+class HeldTaskRecords:
+    """One holder's saved records of one task, read without assembling its whole snapshot.
+
+    Each value is the record's saved JSON (``runtime_snapshot_layout`` sections): ``task``
+    is the ``TaskSnapshotRecord``, ``task_queries`` its ``TaskQuery`` list,
+    ``human_interaction_blocker`` its one wait record, ``recoverable_pauses`` its pause
+    records. They show the holder's last save, so a change the holder has not saved yet
+    is not among them (``team_services.task_activity``).
+    """
+
+    task: Optional[dict[str, Any]] = None
+    task_queries: tuple[dict[str, Any], ...] = ()
+    human_interaction_blocker: Optional[dict[str, Any]] = None
+    recoverable_pauses: tuple[dict[str, Any], ...] = ()
+
+
+# Sections read by ``read_held_task_records`` under the task's id (``runtime_snapshot_layout``).
+_HELD_TASK_SECTIONS = ("tasks", "task_queries", "human_interaction_blockers")
+_HELD_PAUSE_SECTION = "recoverable_pause_records"
+
+
 class RuntimeStateRepository(Protocol):
     def save_task_runtime_task(
         self, *, owner_agent_id: str, task: TaskSnapshotRecord,
@@ -95,6 +123,16 @@ class RuntimeStateRepository(Protocol):
 
     def commit_task_runtime_recovery(
         self, *, sources: Sequence[TaskRuntimeSnapshotRow], replacement: TaskRuntimeSnapshotRow,
+    ) -> None: ...
+
+    def commit_incremental_task_adoption(
+        self,
+        *,
+        source: TaskRuntimeSnapshotRow,
+        remaining_source: Optional[TaskRuntimeSnapshotRow],
+        replacement: Optional[TaskRuntimeSnapshotRow],
+        adopted_task_ids: Sequence[str],
+        expect_replacement_existing: bool,
     ) -> None: ...
 
     def commit_deferred_messages_recovery(
@@ -113,7 +151,6 @@ class RuntimeStateRepository(Protocol):
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
-        custody_takeover: TaskCustodyTakeover | None = None,
     ) -> None: ...
 
     def admit_protocol1_task_runtime(
@@ -129,12 +166,22 @@ class RuntimeStateRepository(Protocol):
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
-        custody_takeover: TaskCustodyTakeover | None = None,
     ) -> ReplayStatus: ...
 
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]: ...
+    def get_team_custody_states(
+        self, team_id: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[str, Optional[str], bool]]: ...
+    def holds_local_scheduled_run(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> bool: ...
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]: ...
 
@@ -200,6 +247,12 @@ class RuntimeStateRepository(Protocol):
         cancelled_at: str,
     ) -> None: ...
 
+    def read_held_task_records(self, owner_agent_id: str, task_id: str) -> HeldTaskRecords: ...
+
+    def list_task_cancellations_for_command(
+        self, *, team_id: str, command_id: str
+    ) -> List[RuntimeTaskCancellationRow]: ...
+
     def get_task_cancellation(
         self,
         *,
@@ -238,6 +291,205 @@ class _RelationalRuntimeStateRepository:
             table="active_task_runtime", payload_column="runtime_state_json",
             sources=sources, replacement=replacement,
         )
+
+    def commit_incremental_task_adoption(
+        self,
+        *,
+        source: TaskRuntimeSnapshotRow,
+        remaining_source: Optional[TaskRuntimeSnapshotRow],
+        replacement: Optional[TaskRuntimeSnapshotRow],
+        adopted_task_ids: Sequence[str],
+        expect_replacement_existing: bool,
+    ) -> None:
+        """Atomically move ``adopted_task_ids`` from ``source`` to ``replacement`` or retire excluded tasks from ``source`` (C31, C42)."""
+
+        adopted_ids = tuple(dict.fromkeys(str(tid) for tid in adopted_task_ids if str(tid).strip()))
+        if replacement is not None:
+            if not adopted_ids:
+                raise ValueError("Incremental task adoption requires at least one adopted task id.")
+            if source.owner_agent_id == replacement.owner_agent_id:
+                raise ValueError("Incremental task adoption requires distinct source and replacement owners.")
+        if remaining_source is not None and remaining_source.owner_agent_id != source.owner_agent_id:
+            raise ValueError("remaining_source must keep the source owner_agent_id.")
+
+        owners = sorted(
+            {source.owner_agent_id}
+            | ({replacement.owner_agent_id} if replacement is not None else set())
+        )
+        placeholders = ",".join(f"{self._dialect.bind}" for _ in owners)
+        columns = "owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at"
+        replacement_parts = (
+            split_snapshot(decode_runtime_snapshot(replacement.runtime_state_json))
+            if replacement is not None
+            else None
+        )
+        remaining_parts = (
+            split_snapshot(decode_runtime_snapshot(remaining_source.runtime_state_json))
+            if remaining_source is not None
+            else None
+        )
+        expected_source = self._snapshot_values(source)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        bind = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                self._begin_recovery(conn)
+                locked_rows = conn.execute(
+                    f"SELECT {columns} FROM active_task_runtime WHERE owner_agent_id IN ({placeholders}) "
+                    f"ORDER BY owner_agent_id{self._recovery_lock_clause}",
+                    owners,
+                ).fetchall()
+                raw_headers = {str(r[0]): str(r[4]) for r in locked_rows}
+                read_rows = self._read_task_rows(
+                    conn,
+                    f"SELECT {columns} FROM active_task_runtime WHERE owner_agent_id IN ({placeholders})",
+                    owners,
+                )
+                current = {row.owner_agent_id: self._snapshot_values(row) for row in read_rows}
+                if current.get(source.owner_agent_id) != expected_source:
+                    raise RuntimeRecoveryConflict("Incremental adoption source snapshot changed.")
+                if replacement is not None and replacement_parts is not None:
+                    replacement_exists = replacement.owner_agent_id in current
+                    if expect_replacement_existing and not replacement_exists:
+                        raise RuntimeCustodyLost(replacement.owner_agent_id, CustodyStore.TASK_RUNTIME)
+                    if not expect_replacement_existing and replacement_exists:
+                        raise RuntimeRecoveryConflict("Incremental adoption destination row appeared concurrently.")
+
+                    # Verify replacement's pre-existing confirmed tasks against both its locked
+                    # active_task_runtime row and team_services_task_custody so concurrent partial
+                    # takeover of replacement's own work cannot resurrect a moved task.
+                    preexisting_executed = custody.executed_task_ids(replacement_parts.records) - set(adopted_ids)
+                    preexisting_confirmed = {
+                        tid
+                        for tid in preexisting_executed
+                        if not json.loads(replacement_parts.records[("tasks", tid)]).get("awaiting_custody", False)
+                    }
+                    lost_replacement_ids: set[str] = set()
+                    if replacement_exists and preexisting_confirmed:
+                        existing_replacement_task_ids = set(
+                            parse_storage_header(raw_headers[replacement.owner_agent_id])["task_order"]
+                        )
+                        lost_replacement_ids.update(preexisting_confirmed - existing_replacement_task_ids)
+                    if replacement.team_id and preexisting_confirmed:
+                        lost_replacement_ids.update(
+                            self._tasks_not_held_by_owner(
+                                conn,
+                                team_id=replacement.team_id,
+                                owner_agent_id=replacement.owner_agent_id,
+                                task_ids=preexisting_confirmed,
+                            )
+                        )
+                        for tid in sorted(preexisting_confirmed - lost_replacement_ids):
+                            finished_by = custody.finished_by_team(
+                                conn, self._dialect, team_id=replacement.team_id, task_id=tid
+                            )
+                            if finished_by is not None and finished_by != replacement.owner_agent_id:
+                                lost_replacement_ids.add(tid)
+                    if lost_replacement_ids:
+                        raise RuntimeCustodyLost(
+                            replacement.owner_agent_id,
+                            CustodyStore.TASK_RUNTIME,
+                            lost_task_ids=tuple(sorted(lost_replacement_ids)),
+                        )
+
+                    self._transfer_task_custody(
+                        conn,
+                        sources=[source.owner_agent_id],
+                        replacement=replacement,
+                        records=replacement_parts.records,
+                        only_task_ids=set(adopted_ids),
+                    )
+
+                if remaining_source is None or remaining_parts is None:
+                    self._delete_rows_with_connection(conn, "active_task_runtime", [source.owner_agent_id])
+                else:
+                    conn.execute(
+                        f"""UPDATE active_task_runtime
+                            SET owner_agent_name = {bind},
+                                team_id = {bind},
+                                owner_named_agent_type = {bind},
+                                runtime_state_json = {bind},
+                                updated_at = {bind}
+                            WHERE owner_agent_id = {bind}""",
+                        (
+                            remaining_source.owner_agent_name,
+                            remaining_source.team_id,
+                            remaining_source.owner_named_agent_type,
+                            remaining_parts.header_json,
+                            now_iso,
+                            source.owner_agent_id,
+                        ),
+                    )
+                    self._write_task_records(
+                        conn,
+                        source.owner_agent_id,
+                        remaining_parts.records,
+                        replace_all=True,
+                        team_id=remaining_source.team_id,
+                    )
+
+                if replacement is not None and replacement_parts is not None:
+                    conn.execute(
+                        f"""INSERT INTO active_task_runtime
+                            (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
+                        VALUES ({bind}, {bind}, {bind}, {bind}, {bind}, {bind})
+                        ON CONFLICT(owner_agent_id) DO UPDATE SET
+                            owner_agent_name = excluded.owner_agent_name,
+                            team_id = excluded.team_id,
+                            owner_named_agent_type = excluded.owner_named_agent_type,
+                            runtime_state_json = excluded.runtime_state_json,
+                            updated_at = excluded.updated_at""",
+                        (
+                            replacement.owner_agent_id,
+                            replacement.owner_agent_name,
+                            replacement.team_id,
+                            replacement.owner_named_agent_type,
+                            replacement_parts.header_json,
+                            now_iso,
+                        ),
+                    )
+                    self._write_task_records(
+                        conn,
+                        replacement.owner_agent_id,
+                        replacement_parts.records,
+                        replace_all=True,
+                        team_id=replacement.team_id,
+                    )
+                    ScheduleWorkerRepository.transfer_custody(
+                        conn,
+                        self._dialect,
+                        sources=(source.owner_agent_id,),
+                        replacement_agent_id=replacement.owner_agent_id,
+                        team_id=replacement.team_id,
+                        task_ids=adopted_ids,
+                    )
+                    from storage.schedule_repository import transfer_task_timer_claims
+
+                    transfer_task_timer_claims(
+                        conn,
+                        self._dialect,
+                        sources=(source.owner_agent_id,),
+                        replacement_agent_id=replacement.owner_agent_id,
+                        team_id=replacement.team_id,
+                        task_ids=adopted_ids,
+                    )
+                conn.commit()
+        except RuntimeCustodyLost as lost:
+            self._log_custody_refused(lost)
+            raise
+        except Exception:
+            self._logger.exception(
+                "Incremental task adoption did not commit",
+                extra={
+                    "event": "runtime_incremental_adoption_failed",
+                    "source_owner_id": source.owner_agent_id,
+                    "destination_owner_id": (
+                        replacement.owner_agent_id if replacement is not None else None
+                    ),
+                    "adopted_task_ids": list(adopted_ids),
+                },
+            )
+            raise
 
     def commit_deferred_messages_recovery(
         self, *, sources: Sequence[DeferredMessageSnapshotRow], replacement: DeferredMessageSnapshotRow,
@@ -316,21 +568,67 @@ class _RelationalRuntimeStateRepository:
     def _transfer_task_custody(
         self, conn: Any, *, sources: list[str], replacement: TaskRuntimeSnapshotRow | DeferredMessageSnapshotRow,
         records: dict[tuple[str, str], str],
+        only_task_ids: Optional[set[str]] = None,
     ) -> None:
+        """Read-only guard in recovery: refuse tasks finished in ``completed_tasks`` or held/closed in ``team_services_task_custody`` (A4)."""
+
         if not isinstance(replacement, TaskRuntimeSnapshotRow) or not replacement.team_id:
             return
-        try:
-            custody.transfer_on_recovery(
-                conn, self._dialect, team_id=replacement.team_id, source_owner_ids=sources,
-                replacement_agent_id=replacement.owner_agent_id,
-                replacement_named_agent_type=replacement.owner_named_agent_type,
-                adopted_task_ids=custody.executed_task_ids(records),
-            )
-        except TaskCustodyConflict as exc:
-            # The caller left out tasks another agent held or finished when it
-            # read them; custody or the archive changed since. Same outcome as
-            # a concurrent recovery.
-            raise RuntimeRecoveryConflict(f"{exc} (during recovery)") from exc
+        team_id = replacement.team_id
+        adopted = sorted(
+            tid for tid in custody.executed_task_ids(records) if only_task_ids is None or tid in only_task_ids
+        )
+        if not adopted:
+            return
+        for task_id in adopted:
+            finished_by = custody.finished_by_team(conn, self._dialect, team_id=team_id, task_id=task_id)
+            if finished_by is not None:
+                raise RuntimeRecoveryConflict(
+                    f"Task {task_id} was already finished by agent {finished_by}. (during recovery)"
+                )
+        if self._team_custody_table_exists(conn):
+            p = self._dialect.bind
+            placeholders = ",".join(p for _ in adopted)
+            allowed = set(sources) | {replacement.owner_agent_id}
+            # C26: When a replacement restarts while its takeover of a gone holder's task is
+            # still pending custody.decide, the snapshot record remembers takeover_from_agent_id;
+            # keep that former holder in the allowed set for that awaiting task.
+            pending_takeover_holder: dict[str, str] = {}
+            for tid in adopted:
+                raw_task_json = records.get(("tasks", tid))
+                if not raw_task_json:
+                    continue
+                try:
+                    parsed = json.loads(raw_task_json)
+                except (ValueError, TypeError):
+                    continue
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("awaiting_custody") is True
+                    and isinstance(parsed.get("takeover_from_agent_id"), str)
+                    and parsed["takeover_from_agent_id"].strip()
+                ):
+                    pending_takeover_holder[tid] = parsed["takeover_from_agent_id"].strip()
+            rows = conn.execute(
+                f"""SELECT task_id, state, holder_agent_id, stop_requested_at
+                    FROM team_services_task_custody
+                    WHERE team_id = {p} AND task_id IN ({placeholders})""",
+                (team_id, *adopted),
+            ).fetchall()
+            for row in rows:
+                tid = str(row[0])
+                state = str(row[1])
+                holder = None if row[2] is None else str(row[2])
+                stop_requested = row[3] is not None
+                task_allowed = allowed | ({pending_takeover_holder[tid]} if tid in pending_takeover_holder else set())
+                if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
+                    raise RuntimeRecoveryConflict(
+                        f"Task {tid} is held by agent {holder}. (during recovery)"
+                    )
+                if state in _CLOSED_TEAM_CUSTODY_STATES or stop_requested:
+                    raise RuntimeRecoveryConflict(
+                        f"Task {tid} is no longer claimable in team custody (state={state}). (during recovery)"
+                    )
 
     @staticmethod
     def _snapshot_values(
@@ -351,7 +649,10 @@ class _RelationalRuntimeStateRepository:
                 ensure_replay_ledger_table(conn, self._dialect)
                 ensure_occurrence_schema(conn)
                 ScheduledRunProblems.ensure_schema(conn)
-                custody.ensure_schema(conn)
+                if self._table_exists_on_conn(conn, self._dialect, "runtime_task_custody"):
+                    from storage.team_custody_repository import ensure_team_custody_schema
+
+                    ensure_team_custody_schema(conn, self._dialect)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS active_task_runtime (
@@ -429,6 +730,14 @@ class _RelationalRuntimeStateRepository:
                     ON runtime_task_cancellations(team_id, root_task_id, cancelled_at DESC)
                     """
                 )
+                # A repeated tasks.cancel finds what it already stopped by its command id
+                # (team_services.tasks, Step 8 C10).
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_runtime_task_cancellations_command
+                    ON runtime_task_cancellations(team_id, command_id)
+                    """
+                )
                 conn.commit()
             self._logger.info(f"{backend_name} runtime-state repository initialized at {storage_target}")
         except Exception as exc:
@@ -447,7 +756,6 @@ class _RelationalRuntimeStateRepository:
         parts: Any,
         expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None,
-        custody_takeover: TaskCustodyTakeover | None,
         deferred_message_id: Optional[str],
         consume_deferred_message: bool,
     ) -> None:
@@ -459,15 +767,40 @@ class _RelationalRuntimeStateRepository:
         if previous is None and expect_existing:
             raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
         previous_task_ids = set(parse_storage_header(previous[0])["task_order"]) if previous is not None else set()
-        if team_id and previous_task_ids:
-            self._refuse_taken_over_tasks(
-                conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id, team_id=team_id,
-            )
         if deferred_message_id is not None:
             check_deferred_message(
                 conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),
                 consume=consume_deferred_message, logger=self._logger,
             )
+        if team_id:
+            saved_executed = custody.executed_task_ids(parts.records)
+            entering = saved_executed - previous_task_ids
+            # Refuse saving any confirmed task (awaiting_custody=False) entering this row
+            # whose authoritative team_services custody row no longer names this owner as the
+            # active claimed holder (another holder, handed_back, queued, or terminal).
+            # Unconfirmed tasks (awaiting_custody=True) may still be racing a claim and are settled
+            # by custody.confirmed / custody.moved.
+            entering_confirmed = {
+                tid
+                for tid in entering
+                if not json.loads(parts.records[("tasks", tid)]).get("awaiting_custody", False)
+            }
+            moved_elsewhere = self._tasks_not_held_by_owner(
+                conn,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_ids=entering_confirmed,
+            )
+            if moved_elsewhere:
+                raise RuntimeCustodyLost(
+                    owner_agent_id,
+                    CustodyStore.TASK_RUNTIME,
+                    lost_task_ids=moved_elsewhere,
+                )
+            for task_id in sorted(entering):
+                finished_by = custody.finished_by_team(conn, self._dialect, team_id=team_id, task_id=task_id)
+                if finished_by is not None:
+                    raise TaskCustodyFinished(task_id, finished_by)
         conn.execute(
             f"""INSERT INTO active_task_runtime
                 (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at)
@@ -481,12 +814,6 @@ class _RelationalRuntimeStateRepository:
         self._write_task_records(conn, owner_agent_id, parts.records, replace_all=True, team_id=team_id)
         if schedule_admission is not None:
             ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
-        if team_id:
-            self._sync_task_custody(
-                conn, parts.records, previous_task_ids, owner_agent_id=owner_agent_id,
-                team_id=team_id, owner_named_agent_type=owner_named_agent_type,
-                takeover=custody_takeover,
-            )
 
     def _validate_and_save_task_runtime(
         self,
@@ -498,7 +825,6 @@ class _RelationalRuntimeStateRepository:
         runtime_state_json: str,
         expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None,
-        custody_takeover: TaskCustodyTakeover | None,
         deferred_message_id: Optional[str],
         consume_deferred_message: bool,
         replay_admission: Optional[ReplayAdmission] = None,
@@ -527,7 +853,6 @@ class _RelationalRuntimeStateRepository:
                         parts=parts,
                         expect_existing=expect_existing,
                         schedule_admission=schedule_admission,
-                        custody_takeover=custody_takeover,
                         deferred_message_id=deferred_message_id,
                         consume_deferred_message=consume_deferred_message,
                     )
@@ -543,8 +868,8 @@ class _RelationalRuntimeStateRepository:
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)
             raise
-        except (TaskCustodyConflict, TaskCustodyTakenOver):
-            raise  # expected refusals; the admitting caller or the snapshot coordinator logs them
+        except TaskCustodyFinished:
+            raise  # expected refusal; the admitting caller logs it
         except Exception:
             self._logger.exception("Failed to persist active runtime state", extra={"owner_agent_id": owner_agent_id})
             raise
@@ -553,7 +878,6 @@ class _RelationalRuntimeStateRepository:
         self, *, owner_agent_id: str, owner_agent_name: Optional[str], team_id: Optional[str],
         owner_named_agent_type: Optional[str], runtime_state_json: str, expect_existing: bool,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> None:
@@ -571,12 +895,8 @@ class _RelationalRuntimeStateRepository:
         so restart can replay unfinished handling. A recreated row without the
         message cannot authorize a stale dispatch.
 
-        Tasks entering or leaving the snapshot claim or release custody.
-        ``custody_takeover`` lets the save replace that holder's row for that
-        task (``custom_agents.task_custody``); any other held row refuses the
-        save with ``TaskCustodyConflict``. A task this owner executed in its
-        previous save whose row another agent now holds refuses the save with
-        ``TaskCustodyTakenOver`` before anything is written.
+        Entering tasks are checked against ``completed_tasks`` in the same
+        transaction and raise ``TaskCustodyFinished`` if already archived.
         """
         self._validate_and_save_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -586,7 +906,6 @@ class _RelationalRuntimeStateRepository:
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
         )
@@ -602,7 +921,6 @@ class _RelationalRuntimeStateRepository:
         expect_existing: bool,
         replay_admission: ReplayAdmission,
         schedule_admission: ScheduleOccurrenceV1 | None = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
     ) -> ReplayStatus:
@@ -616,7 +934,6 @@ class _RelationalRuntimeStateRepository:
             runtime_state_json=runtime_state_json,
             expect_existing=expect_existing,
             schedule_admission=schedule_admission,
-            custody_takeover=custody_takeover,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
             replay_admission=replay_admission,
@@ -629,34 +946,6 @@ class _RelationalRuntimeStateRepository:
             lost.owner_agent_id,
             lost.store.value,
         )
-
-    def _refuse_taken_over_tasks(
-        self, conn: Any, records: dict[tuple[str, str], str], previous_task_ids: set[str], *,
-        owner_agent_id: str, team_id: str,
-    ) -> None:
-        """Refuse the save if a task this owner already held is no longer its own.
-
-        Only the custody row moves in an admission takeover; the old holder's
-        snapshot still lists the task, and a holder wrongly judged gone keeps
-        running and saving it (2026-10-17). Another agent may hold the row
-        now, or may already have given the task up again, finished or not, so
-        the row is gone (2026-10-18); both refuse. Only tasks this owner keeps
-        from its previous save are checked: a task it releases in this save,
-        or admits in it, is not. A task the previous save had delegated out is
-        the worker's to hold, also once its record leaves the delegation map,
-        so it is not checked either.
-        """
-        bind = self._dialect.bind
-        previously_delegated = {row[0] for row in conn.execute(
-            f"SELECT record_id FROM active_task_runtime_records WHERE owner_agent_id = {bind} AND section = {bind}",
-            (owner_agent_id, "subtask_to_parent_map"),
-        ).fetchall()}
-        still_held = custody.executed_task_ids(records) & (previous_task_ids - previously_delegated)
-        holders, released = custody.taken_over(
-            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_ids=still_held,
-        )
-        if holders or released:
-            raise TaskCustodyTakenOver(owner_agent_id, holders, released)
 
     def save_task_runtime_task(
         self, *, owner_agent_id: str, task: TaskSnapshotRecord,
@@ -686,11 +975,35 @@ class _RelationalRuntimeStateRepository:
                 if row is None:
                     raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
                 if task.task_id not in parse_storage_header(row[0])["task_order"]:
-                    raise RuntimeRecoveryConflict("Task history requires existing durable task custody")
-                if row[1]:
-                    self._refuse_taken_over_tasks(
-                        conn, records, {task.task_id}, owner_agent_id=owner_agent_id, team_id=row[1],
+                    row_team_id = row[1]
+                    is_delegated_subtask = (
+                        conn.execute(
+                            f"SELECT 1 FROM active_task_runtime_records "
+                            f"WHERE owner_agent_id = {bind} AND section = 'subtask_to_parent_map' AND record_id = {bind}",
+                            (owner_agent_id, task.task_id),
+                        ).fetchone()
+                        is not None
                     )
+                    if row_team_id and not task.awaiting_custody and not is_delegated_subtask:
+                        moved = self._tasks_not_held_by_owner(
+                            conn,
+                            team_id=str(row_team_id),
+                            owner_agent_id=owner_agent_id,
+                            task_ids=(task.task_id,),
+                        )
+                        if not moved:
+                            finished_by = custody.finished_by_team(
+                                conn, self._dialect, team_id=str(row_team_id), task_id=task.task_id
+                            )
+                            if finished_by is not None and finished_by != owner_agent_id:
+                                moved = (task.task_id,)
+                        if moved:
+                            raise RuntimeCustodyLost(
+                                owner_agent_id,
+                                CustodyStore.TASK_RUNTIME,
+                                lost_task_ids=moved,
+                            )
+                    raise RuntimeRecoveryConflict("Task history requires existing durable task custody")
                 if deferred_message_id is not None:
                     check_deferred_message(
                         conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),
@@ -700,8 +1013,6 @@ class _RelationalRuntimeStateRepository:
                 conn.execute(f"UPDATE active_task_runtime SET updated_at = {bind} WHERE owner_agent_id = {bind}",
                              (datetime.now(timezone.utc).isoformat(), owner_agent_id))
                 conn.commit()
-        except TaskCustodyTakenOver:
-            raise  # the coordinator releases this task and logs the refusal
         except RuntimeCustodyLost as lost:
             # The coordinator knows whether this owner ever saved and logs which case it is.
             self._logger.warning(
@@ -804,30 +1115,260 @@ class _RelationalRuntimeStateRepository:
                 conn, self._dialect, agent_id=owner_agent_id, task_id=task.task_id, outcome=task.state.value,
             )
 
-    def _sync_task_custody(
-        self, conn: Any, records: dict[tuple[str, str], str], previous_task_ids: set[str], *,
-        owner_agent_id: str, team_id: str, owner_named_agent_type: Optional[str],
-        takeover: TaskCustodyTakeover | None,
-    ) -> None:
-        """Claim custody of executed tasks entering the snapshot; release tasks that left."""
-        current_task_ids = {key for section, key in records if section == "tasks"}
-        custody.claim_entering(
-            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
-            owner_named_agent_type=owner_named_agent_type,
-            task_ids=custody.executed_task_ids(records) - previous_task_ids, takeover=takeover,
-        )
-        custody.release_leaving(
-            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
-            task_ids=previous_task_ids - current_task_ids,
+    @staticmethod
+    def _table_exists_on_conn(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
+        if dialect == POSTGRES:
+            row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
+            return row is not None and row[0] is not None
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            is not None
         )
 
     def clear_task_runtime(self, owner_agent_id: str) -> None:
         self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")
 
+    def _team_custody_table_exists(self, conn: Any) -> bool:
+        return self._table_exists_on_conn(conn, self._dialect, "team_services_task_custody")
+
+    def _tasks_not_held_by_owner(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_ids: Sequence[str] | set[str] | frozenset[str],
+    ) -> tuple[str, ...]:
+        """Return any ``task_ids`` whose ``team_services_task_custody`` row is not actively claimed by ``owner_agent_id``."""
+
+        ids = sorted({str(tid) for tid in task_ids if tid})
+        if not ids or not self._team_custody_table_exists(conn):
+            return ()
+        p = self._dialect.bind
+        placeholders = ",".join(p for _ in ids)
+        rows = conn.execute(
+            f"""SELECT task_id FROM team_services_task_custody
+                WHERE team_id = {p}
+                  AND task_id IN ({placeholders})
+                  AND (state != {p} OR holder_agent_id IS NULL OR holder_agent_id != {p})""",
+            (team_id, *ids, STATE_CLAIMED, owner_agent_id),
+        ).fetchall()
+        return tuple(sorted(str(row[0]) for row in rows))
+
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
-        """Who holds each of these tasks (``storage.task_custody_repository``)."""
+        """Who holds each of these tasks in ``team_services_task_custody`` (A4)."""
+        ids = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not ids:
+            return {}
+        found: dict[str, TaskCustodyRow] = {}
         with self._connect() as conn:
-            return custody.read_rows(conn, self._dialect, team_id, task_ids)
+            if self._team_custody_table_exists(conn):
+                p = self._dialect.bind
+                placeholders = ",".join(p for _ in ids)
+                rows = conn.execute(
+                    f"""SELECT team_id, task_id, state, holder_agent_id, holder_agent_type,
+                               COALESCE(claimed_at, created_at)
+                        FROM team_services_task_custody
+                        WHERE team_id = {p}
+                          AND task_id IN ({placeholders})""",
+                    (team_id, *ids),
+                ).fetchall()
+                for row in rows:
+                    tid = str(row[1])
+                    if str(row[2]) == STATE_CLAIMED and row[3] is not None:
+                        found[tid] = TaskCustodyRow(
+                            team_id=str(row[0]),
+                            task_id=tid,
+                            holder_agent_id=str(row[3]),
+                            holder_named_agent_type=None if row[4] is None else str(row[4]),
+                            claimed_at=str(row[5]),
+                        )
+        return found
+
+    def get_team_custody_states(
+        self, team_id: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[str, Optional[str], bool]]:
+        """Return ``task_id -> (state, holder_agent_id, stop_requested)`` from ``team_services_task_custody``."""
+
+        ids = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not ids:
+            return {}
+        with self._connect() as conn:
+            if not self._team_custody_table_exists(conn):
+                return {}
+            p = self._dialect.bind
+            placeholders = ",".join(p for _ in ids)
+            rows = conn.execute(
+                f"""SELECT task_id, state, holder_agent_id, stop_requested_at
+                    FROM team_services_task_custody
+                    WHERE team_id = {p}
+                      AND task_id IN ({placeholders})""",
+                (team_id, *ids),
+            ).fetchall()
+        return {
+            str(row[0]): (
+                str(row[1]),
+                None if row[2] is None else str(row[2]),
+                row[3] is not None,
+            )
+            for row in rows
+        }
+
+    def _read_team_custody_states(
+        self, team_id: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[str, Optional[str], Optional[str]]]:
+        """Return ``task_id -> (state, holder_agent_id, schedule_id)`` for rows owned by ``team_services_task_custody``."""
+
+        ids = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not ids:
+            return {}
+        with self._connect() as conn:
+            if not self._team_custody_table_exists(conn):
+                return {}
+            p = self._dialect.bind
+            placeholders = ",".join(p for _ in ids)
+            rows = conn.execute(
+                f"""SELECT task_id, state, holder_agent_id, schedule_id
+                    FROM team_services_task_custody
+                    WHERE team_id = {p}
+                      AND task_id IN ({placeholders})""",
+                (team_id, *ids),
+            ).fetchall()
+        return {
+            str(row[0]): (
+                str(row[1]),
+                None if row[2] is None else str(row[2]),
+                None if row[3] is None else str(row[3]),
+            )
+            for row in rows
+        }
+
+    def holds_local_scheduled_run(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> bool:
+        """Whether ``agent_id`` holds an active local scheduled run in runtime state/custody (#227 F18, C02, F4)."""
+
+        if not team_id or not agent_id:
+            return False
+        if root_task_id:
+            with self._connect() as conn:
+                if self._team_custody_table_exists(conn):
+                    p = self._dialect.bind
+                    owned_by_team_custody = (
+                        conn.execute(
+                            f"SELECT 1 FROM team_services_task_custody WHERE team_id = {p} AND task_id = {p}",
+                            (team_id, root_task_id),
+                        ).fetchone()
+                        is not None
+                    )
+                    if owned_by_team_custody:
+                        # F4 / F3: Tasks owned by team_services_task_custody are decided exclusively by
+                        # TeamCustodyRepository.holds_root_task / holds_schedule_task (with person_ref and
+                        # schedule_id matching); never fall back to local snapshots.
+                        return False
+        non_permit_root_task_id = (
+            root_task_id
+            if root_task_id and not is_schedule_permit_binding(str(root_task_id))
+            else None
+        )
+
+        def _matches_root_task(
+            tid_val: str,
+            task_ctx_val: Any,
+            gw_task_ctx_val: Any,
+            expected_root_id: str,
+        ) -> bool:
+            if tid_val == expected_root_id:
+                return True
+            for ctx in (task_ctx_val, gw_task_ctx_val):
+                if isinstance(ctx, dict):
+                    bound = ctx.get("bound_to")
+                    if isinstance(bound, dict) and bound.get("id") == expected_root_id:
+                        return True
+                    if ctx.get("task_context_id") == expected_root_id:
+                        return True
+            return False
+        terminal = {"completed", "partial", "failed", "cancelled", "rejected", "abandoned"}
+        for snapshot in self.load_task_runtime_by_owner(agent_id):
+            if snapshot.team_id != team_id:
+                continue
+            try:
+                state = json.loads(snapshot.runtime_state_json)
+            except Exception:
+                continue
+            if not isinstance(state, dict):
+                continue
+            tasks = state.get("tasks")
+            if isinstance(tasks, list):
+                task_entries = [
+                    (str(entry.get("task_id") or ""), entry)
+                    for entry in tasks
+                    if isinstance(entry, dict) and entry.get("task_id")
+                ]
+            elif isinstance(tasks, dict):
+                task_entries = [
+                    (str(tid), entry)
+                    for tid, entry in tasks.items()
+                    if isinstance(entry, dict) and tid
+                ]
+            else:
+                continue
+            delegated = set(state.get("subtask_to_parent_map", {}).keys()) if isinstance(
+                state.get("subtask_to_parent_map"), dict
+            ) else set()
+            candidate_ids = [tid for tid, _ in task_entries if tid not in delegated]
+            team_custody_states = self._read_team_custody_states(team_id, candidate_ids)
+            for tid, entry in task_entries:
+                if tid in delegated:
+                    continue
+                if bool(entry.get("awaiting_custody")):
+                    continue
+                task_state = str(entry.get("state") or "").lower()
+                if task_state in terminal:
+                    continue
+                # F4: Skip tasks already owned by team_services_task_custody (authoritative custody
+                # is checked directly against TeamCustodyRepository with person_ref and schedule_id).
+                if tid in team_custody_states:
+                    continue
+                meta = entry.get("meta")
+                meta_dict = meta if isinstance(meta, dict) else {}
+                gw_ctx = meta_dict.get("gateway_context")
+                gw_dict = gw_ctx if isinstance(gw_ctx, dict) else {}
+                run_id = meta_dict.get("schedule_run_identity")
+                task_ctx = meta_dict.get("task_context")
+                gw_task_ctx = gw_dict.get("task_context")
+                schedule_matched = False
+                if schedule_id:
+                    if gw_dict.get("schedule_id") == schedule_id or gw_dict.get("scheduled_job_id") == schedule_id:
+                        schedule_matched = True
+                    sched_run = gw_dict.get("schedule_run")
+                    if isinstance(sched_run, dict):
+                        permit = sched_run.get("permit")
+                        if isinstance(permit, dict) and permit.get("schedule_id") == schedule_id:
+                            schedule_matched = True
+                    if isinstance(gw_task_ctx, dict) and gw_task_ctx.get("schedule_id") == schedule_id:
+                        schedule_matched = True
+                    if isinstance(run_id, dict) and run_id.get("schedule_id") == schedule_id:
+                        schedule_matched = True
+                    if isinstance(task_ctx, dict) and task_ctx.get("schedule_id") == schedule_id:
+                        schedule_matched = True
+                    if schedule_matched:
+                        if non_permit_root_task_id is None or _matches_root_task(
+                            tid, task_ctx, gw_task_ctx, non_permit_root_task_id
+                        ):
+                            return True
+                    continue
+                if root_task_id and _matches_root_task(tid, task_ctx, gw_task_ctx, root_task_id):
+                    return True
+        return False
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]:
         try:
@@ -885,6 +1426,53 @@ class _RelationalRuntimeStateRepository:
             """,
             (team_id,),
             skip_unreadable=True,
+        )
+
+    def read_held_task_records(self, owner_agent_id: str, task_id: str) -> HeldTaskRecords:
+        """The saved records of ``task_id`` in ``owner_agent_id``'s snapshot (``HeldTaskRecords``).
+
+        Reads only that holder's rows of four sections by primary key, never another
+        agent's snapshot or the whole of this one (team services read it per task,
+        ``team_services.task_activity``). A record that does not parse is logged and left out.
+        """
+
+        p = self._dialect.bind
+        placeholders = ", ".join(p for _ in _HELD_TASK_SECTIONS)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT section, record_id, payload_json FROM active_task_runtime_records
+                    WHERE owner_agent_id = {p}
+                      AND ((section IN ({placeholders}) AND record_id = {p}) OR section = {p})""",
+                (owner_agent_id, *_HELD_TASK_SECTIONS, task_id, _HELD_PAUSE_SECTION),
+            ).fetchall()
+        task: Optional[dict[str, Any]] = None
+        queries: tuple[dict[str, Any], ...] = ()
+        blocker: Optional[dict[str, Any]] = None
+        pauses: list[dict[str, Any]] = []
+        for row in rows:
+            section, record_id = str(row[0]), str(row[1])
+            try:
+                payload = json.loads(row[2])
+            except (TypeError, ValueError):
+                self._logger.error(
+                    "A saved task record could not be read. event=held_task_record_unreadable "
+                    "owner_agent_id=%s section=%s record_id=%s",
+                    owner_agent_id, section, record_id,
+                )
+                continue
+            if section == "tasks" and isinstance(payload, dict):
+                task = payload
+            elif section == "task_queries" and isinstance(payload, list):
+                queries = tuple(item for item in payload if isinstance(item, dict))
+            elif section == "human_interaction_blockers" and isinstance(payload, dict):
+                blocker = payload
+            elif section == _HELD_PAUSE_SECTION and isinstance(payload, dict) and payload.get("task_id") == task_id:
+                pauses.append(payload)
+        return HeldTaskRecords(
+            task=task,
+            task_queries=queries,
+            human_interaction_blocker=blocker,
+            recoverable_pauses=tuple(pauses),
         )
 
     def _locked_deferred_messages(self, conn: Any, owner_agent_id: str) -> Optional[list[Any]]:
@@ -1164,6 +1752,35 @@ class _RelationalRuntimeStateRepository:
                 verifier=self._authority_verifier,
             )
 
+    def list_task_cancellations_for_command(
+        self, *, team_id: str, command_id: str
+    ) -> List[RuntimeTaskCancellationRow]:
+        """The restart barriers one stop command recorded, by task id (index ``..._command``)."""
+
+        if not team_id or not command_id:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT team_id, task_id, root_task_id, canonical_user_id, command_id, reason, cancelled_at
+                    FROM runtime_task_cancellations
+                    WHERE team_id = {p} AND command_id = {p}
+                    ORDER BY root_task_id, task_id""",
+                (team_id, command_id),
+            ).fetchall()
+        return [
+            RuntimeTaskCancellationRow(
+                team_id=row[0],
+                task_id=row[1],
+                root_task_id=row[2],
+                canonical_user_id=row[3],
+                command_id=row[4],
+                reason=row[5],
+                cancelled_at=row[6],
+            )
+            for row in rows
+        ]
+
     def get_task_cancellation(
         self,
         *,
@@ -1293,7 +1910,6 @@ class _RelationalRuntimeStateRepository:
         placeholders = ",".join([f"{conn.dialect.bind}"] * len(unique_owner_ids))
         if table == "active_task_runtime":
             conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id IN ({placeholders})", unique_owner_ids)
-            custody.release_owners(conn, conn.dialect, unique_owner_ids)
         conn.execute(
             f"DELETE FROM {table} WHERE owner_agent_id IN ({placeholders})",
             unique_owner_ids,

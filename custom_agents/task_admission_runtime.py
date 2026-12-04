@@ -10,13 +10,7 @@ from custom_messages.contracts.control_v1 import (
     ControlInstruction,
 )
 from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
-from custom_messages.contracts.task_v1 import (
-    Task,
-    TaskProgressStatus,
-    TaskStatus,
-    TaskSteering,
-)
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 
 
@@ -151,10 +145,6 @@ async def _handle_busy_delivery(
             AgentStatus,
             ControlInstruction,
             *GATEWAY_MANAGER_CONTROL_TYPES,
-            TaskProgressStatus,
-            TaskStatus,
-            TaskSteering,
-            WorkerTaskHandbackV1,
         ),
     )
     # A message that may resume a turn always waits here for its task's

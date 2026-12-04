@@ -19,6 +19,7 @@ from custom_agents.pending_work_runtime import close_pending_work, schedule_pend
 from tests.pending_work_support import (
     DrainAgent,
     FakeTaskManager,
+    scheduled_delivery,
     settled,
     subtask_result,
     use_simple_queue_checks,
@@ -39,7 +40,7 @@ async def test_message_saved_during_the_final_empty_check_is_dispatched():
     await agent.task_manager.hold.until_entered()
     assert agent.is_executing  # the drain holds the slot for its empty check
 
-    delivery = subtask_result(agent, "task_child_result")
+    delivery = scheduled_delivery(agent, "task_child_result")
     await agent.on_nats_delivery(delivery)
     assert delivery.acked and len(agent.deferred_inbox) == 1
     assert agent._pending_work_task is draining  # merged into the running drain
@@ -68,7 +69,7 @@ async def test_message_saved_while_the_scheduler_holds_the_slot_is_dispatched():
     await asyncio.to_thread(entered.wait, 5)
     assert agent.is_executing
 
-    await agent.on_nats_delivery(subtask_result(agent, "task_child_result"))
+    await agent.on_nats_delivery(scheduled_delivery(agent, "task_child_result"))
     await settled(agent)
     assert agent.dispatched == []  # the drain waits for the holder
 

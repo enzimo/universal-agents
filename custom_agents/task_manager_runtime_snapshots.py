@@ -2,37 +2,49 @@
 
 from __future__ import annotations
 
+from collections import deque
 from custom_agents.runtime_snapshot_codec import (
     ALREADY_FINISHED,
     FINISHED_BY_ANOTHER_AGENT,
     HELD_BY_ANOTHER_AGENT,
+    NOT_IN_ADOPTION_BATCH,
     LeftOutDelegation,
     SnapshotSource,
     capture_runtime_snapshot,
     capture_task,
+    extract_remaining_snapshot,
+    merge_adopted_workflow_state,
     restore_snapshot_state,
+    shallow_clone_workflow_state,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 
 from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
-from custom_agents.task_runtime_state import ExecutionRuntimeState
-from custom_agents.task_runtime_state import RuntimeOwnerIdentity
-from custom_agents.task_runtime_state import ObjectiveRuntimeState
-from custom_agents.task_runtime_state import PlanRuntimeState
-from custom_agents.task_runtime_state import TaskRuntimeState
+from custom_agents.task_runtime_state import (
+    ExecutionRuntimeState,
+    ObjectiveRuntimeState,
+    PlanRuntimeState,
+    RuntimeOwnerIdentity,
+    TaskRuntimeState,
+    WorkflowRuntimeState,
+    forget_task_records,
+)
 import logging
 from custom_agents.deferred_message_runtime import DeferredHandoff, pending_deferred_handoff
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost, RuntimeRecoveryConflict
 from storage.runtime_state_repository import RuntimeStateRepository
-from custom_agents.task_runtime_state import WorkflowRuntimeState
 
 import json
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from custom_agents.runtime_state_store import TaskRuntimeSnapshotRow
-from storage.task_custody_repository import TaskCustodyTakenOver, TaskCustodyTakeover
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    STATE_HANDED_BACK,
+    TERMINAL_CUSTODY_STATES,
+)
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 
 
@@ -52,12 +64,6 @@ class RuntimeSnapshotCoordinator:
     the last saved row. A task added by the refused save itself was never
     saved here; its caller rolls the admission back and its delivery is
     retried as a new one.
-
-    A save refused because another agent took over some of this agent's
-    tasks (``TaskCustodyTakenOver``) drops those tasks from memory, saves the
-    rest and tells the custody listener (``custom_agents.custody_loss``),
-    which stops a running turn of them without a reply: their new holder runs
-    them and answers.
     """
 
     def __init__(
@@ -91,8 +97,60 @@ class RuntimeSnapshotCoordinator:
         """Called with the released task ids when a save finds the work taken over."""
         self._custody_lost_listener = listener
 
-    def _release_lost_custody(self, lost: RuntimeCustodyLost) -> None:
-        """Forget all work in memory: its saved row now belongs to another agent."""
+    def _release_lost_custody(self, lost: RuntimeCustodyLost) -> frozenset[str]:
+        """Forget lost work in memory: either specific moved tasks (C39) or the whole row.
+
+        Returns the set of dropped task ids (including subtasks of moved tasks).
+        """
+        if lost.lost_task_ids:
+            drop_tree: set[str] = set(lost.lost_task_ids)
+            changed = True
+            while changed:
+                changed = False
+                for child, parent in list(self.task_state.subtask_to_parent_map.items()):
+                    if parent in drop_tree and child not in drop_tree:
+                        drop_tree.add(child)
+                        changed = True
+            released = tuple(sorted(tid for tid in drop_tree if tid in self.task_state.tasks))
+            for tid in released:
+                forget_task_records(self.state, tid)
+                self.task_state.tasks.pop(tid, None)
+                parent_id: Optional[str] = self.task_state.subtask_to_parent_map.pop(tid, None)
+                if parent_id and parent_id in self.task_state.task_to_subtask_list:
+                    self.task_state.task_to_subtask_list[parent_id] = [
+                        sub for sub in self.task_state.task_to_subtask_list[parent_id] if sub.task.task_id != tid
+                    ]
+                self.task_state.task_to_subtask_list.pop(tid, None)
+                self.task_state.waiting_top_level_task_ids.discard(tid)
+                if self.task_state.current_in_progress_task_id == tid:
+                    self.task_state.current_in_progress_task_id = None
+                if tid in self.task_state.task_queue:
+                    self.task_state.task_queue = deque(q for q in self.task_state.task_queue if q != tid)
+            self._saved_task_ids = frozenset(self.task_state.tasks)
+            if not self.task_state.tasks:
+                self._holds_custody = False
+            notify_ids = released or tuple(sorted(lost.lost_task_ids))
+            self._logger.warning(
+                "Another agent holds custody of moved task(s); dropped only those task(s) from memory without "
+                "saving or replying (C39). event=runtime_custody_lost owner_agent_id=%s store=%s "
+                "task_ids=%s remaining_task_ids=%s partial=True",
+                lost.owner_agent_id,
+                lost.store.value,
+                list(notify_ids),
+                sorted(self.task_state.tasks),
+            )
+            if self._custody_lost_listener is not None:
+                try:
+                    self._custody_lost_listener(notify_ids)
+                except Exception:
+                    self._logger.exception(
+                        "Could not tell the agent about released work. event=custody_listener_failed "
+                        "owner_agent_id=%s store=%s",
+                        lost.owner_agent_id,
+                        lost.store.value,
+                    )
+            return frozenset(drop_tree)
+
         released = tuple(sorted(self._saved_task_ids))
         never_saved = sorted(set(self.task_state.tasks) - self._saved_task_ids)
         self.state.restore(
@@ -111,18 +169,18 @@ class RuntimeSnapshotCoordinator:
             list(released),
             never_saved,
         )
-        if self._custody_lost_listener is None:
-            return
-        try:
-            self._custody_lost_listener(released)
-        except Exception:
-            # The refusal itself must still reach the caller; the work is already released.
-            self._logger.exception(
-                "Could not tell the agent about released work. event=custody_listener_failed "
-                "owner_agent_id=%s store=%s",
-                lost.owner_agent_id,
-                lost.store.value,
-            )
+        if self._custody_lost_listener is not None:
+            try:
+                self._custody_lost_listener(released)
+            except Exception:
+                # The refusal itself must still reach the caller; the work is already released.
+                self._logger.exception(
+                    "Could not tell the agent about released work. event=custody_listener_failed "
+                    "owner_agent_id=%s store=%s",
+                    lost.owner_agent_id,
+                    lost.store.value,
+                )
+        return frozenset(released)
 
     def _export_runtime_state(self) -> Dict[str, Any]:
         return capture_runtime_snapshot(
@@ -134,8 +192,8 @@ class RuntimeSnapshotCoordinator:
     def _persist_runtime_state(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
-        custody_takeover: TaskCustodyTakeover | None = None,
         replay_admission: Optional[ReplayAdmission] = None,
+        task_id: Optional[str] = None,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
@@ -151,18 +209,36 @@ class RuntimeSnapshotCoordinator:
         try:
             if handoff is not None and isinstance(handoff.failure, RuntimeCustodyLost):
                 raise handoff.failure
-            while True:
-                try:
-                    return self._write_runtime_state(
-                        owner_agent_id,
-                        schedule_admission,
-                        handoff,
-                        deferred_admission_task_id,
-                        custody_takeover,
-                        replay_admission=replay_admission,
-                    )
-                except TaskCustodyTakenOver as taken:
-                    self._release_taken_tasks(taken)
+            return self._write_runtime_state(
+                owner_agent_id,
+                schedule_admission,
+                handoff,
+                deferred_admission_task_id,
+                replay_admission=replay_admission,
+            )
+        except RuntimeCustodyLost as lost:
+            if lost.store is CustodyStore.TASK_RUNTIME and lost.lost_task_ids:
+                dropped_tree = self._release_lost_custody(lost)
+                # C45 (Probe V): Retry the save once for the remaining unmoved tasks after
+                # dropping ONLY the moved tasks, and raise RuntimeCustodyLost only when the
+                # operation had no target task_id or targeted one of the moved tasks!
+                if task_id is not None and task_id not in dropped_tree:
+                    try:
+                        return self._write_runtime_state(
+                            owner_agent_id,
+                            schedule_admission,
+                            handoff,
+                            deferred_admission_task_id,
+                            replay_admission=replay_admission,
+                        )
+                    except Exception as retry_error:
+                        self._note_failed_save(retry_error, handoff)
+                        raise
+                if handoff is not None:
+                    handoff.failure = lost
+                raise
+            self._note_failed_save(lost, handoff)
+            raise
         except Exception as error:
             self._note_failed_save(error, handoff)
             raise
@@ -170,7 +246,6 @@ class RuntimeSnapshotCoordinator:
     def _write_runtime_state(
         self, owner_agent_id: str, schedule_admission: "ScheduleOccurrenceV1 | None",
         handoff: Optional[DeferredHandoff], deferred_admission_task_id: Optional[str],
-        custody_takeover: TaskCustodyTakeover | None,
         *,
         replay_admission: Optional[ReplayAdmission] = None,
     ) -> Optional[ReplayStatus]:
@@ -194,7 +269,6 @@ class RuntimeSnapshotCoordinator:
                 replay_admission=replay_admission,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 consume_deferred_message=consume_message,
-                custody_takeover=custody_takeover,
                 **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
             )
             if status is not ReplayStatus.NEW:
@@ -209,7 +283,6 @@ class RuntimeSnapshotCoordinator:
                 expect_existing=self._holds_custody,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 consume_deferred_message=consume_message,
-                custody_takeover=custody_takeover,
                 **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
             )
         self._holds_custody = True
@@ -228,69 +301,8 @@ class RuntimeSnapshotCoordinator:
         # A refused deferred row leaves this agent's task row and tasks alone;
         # the inbox drops its messages (deferred_message_runtime).
 
-    def _release_taken_tasks(self, taken: TaskCustodyTakenOver) -> None:
-        """Drop tasks this agent no longer holds, without saving, ending or replying.
-
-        Another agent judged this one gone and admitted a copy (2026-10-17);
-        it runs the task again from the start and answers, or already gave it
-        up again (``taken.released``, 2026-10-18): finished by that agent, or
-        given up unfinished, for example handed back after a lost lease, when
-        the lead sends it again. Either way the task is not this agent's to
-        run, and claiming it afresh would run it beside its other copy, so it
-        is dropped the same way and logged. Before each task is dropped, the
-        release callbacks stop the work it delegated and withdraw the access
-        requests it waited on (``TaskManager.add_task_release_callback``). Each
-        pass drops at least one task, so the save that follows ends.
-        """
-        refused = {**taken.holders, **taken.released}
-        dropped = tuple(sorted(task_id for task_id in refused if task_id in self.task_state.tasks))
-        if not dropped:
-            raise RuntimeError(f"A save was refused for tasks this agent does not hold: {sorted(refused)}")
-        for task_id in dropped:
-            self.operations.notify_task_released(task_id)
-            self.operations.forget_task(task_id)
-        self._log_released(taken, dropped)
-        if self._custody_lost_listener is None:
-            return
-        try:
-            self._custody_lost_listener(dropped)
-        except Exception:
-            # The tasks are already dropped; the save must still go ahead.
-            self._logger.exception(
-                "Could not tell the agent about released tasks. event=custody_listener_failed "
-                "owner_agent_id=%s task_ids=%s",
-                taken.owner_agent_id,
-                list(dropped),
-            )
-
-    def _log_released(self, taken: TaskCustodyTakenOver, dropped: tuple[str, ...]) -> None:
-        held = {task_id: taken.holders[task_id] for task_id in dropped if task_id in taken.holders}
-        finished = {task_id: taken.released[task_id] for task_id in dropped if taken.released.get(task_id)}
-        given_up = [task_id for task_id in dropped if task_id in taken.released and not taken.released[task_id]]
-        if held:
-            self._logger.warning(
-                "Another agent took over tasks of this agent's saved work; dropped them from memory "
-                "without ending or answering them. event=task_custody_taken_over owner_agent_id=%s "
-                "task_ids=%s holders=%s",
-                taken.owner_agent_id, sorted(held), held,
-            )
-        if finished:
-            self._logger.warning(
-                "Another agent took over tasks of this agent's saved work and already finished them; "
-                "dropped them from memory without ending or answering them. "
-                "event=task_custody_finished_elsewhere owner_agent_id=%s task_ids=%s finished_by=%s",
-                taken.owner_agent_id, sorted(finished), finished,
-            )
-        if given_up:
-            self._logger.warning(
-                "Another agent took over tasks of this agent's saved work and gave them up unfinished; "
-                "dropped them from memory instead of claiming them again (whoever sends them again runs "
-                "them). event=task_custody_released_elsewhere owner_agent_id=%s task_ids=%s",
-                taken.owner_agent_id, given_up,
-            )
-
     def persist_task_history(self, task_id: str) -> bool:
-        """Save this task's mutation; False means it moved elsewhere and was released."""
+        """Save this task's mutation; raises ``RuntimeCustodyLost`` if another agent took the row."""
         if not self.identity.owner_agent_id:
             return True
         handoff = pending_deferred_handoff()
@@ -306,10 +318,6 @@ class RuntimeSnapshotCoordinator:
                 deferred_message_id=None if handoff is None else handoff.message_id,
             )
             return True
-        except TaskCustodyTakenOver as taken:
-            self._release_taken_tasks(taken)
-            self._persist_runtime_state()
-            return False
         except RuntimeCustodyLost as lost:
             if handoff is not None:
                 handoff.failure = lost
@@ -350,6 +358,11 @@ class RuntimeSnapshotCoordinator:
         left_out: list[LeftOutDelegation] = []
         try:
             sources = [SnapshotSource(row.owner_agent_id, row.updated_at, decode_runtime_snapshot(row.runtime_state_json)) for row in rows]
+            source_owner_by_task: dict[str, str] = {}
+            for src in sources:
+                for item in src.snapshot.tasks:
+                    if item.task_id not in src.snapshot.subtask_to_parent_map:
+                        source_owner_by_task[item.task_id] = src.owner_agent_id
             cancelled = {
                 item.task_id for source in sources for item in source.snapshot.tasks
                 if self.operations.is_execution_cancelled(item.task_id)
@@ -377,11 +390,20 @@ class RuntimeSnapshotCoordinator:
             self._reconcile_restored_plans()
             self._persist_runtime_state()
             self._logger.info("Restored %s active tasks for %s", len(restored.task_state.tasks), self.identity.owner_agent_id)
+            taken_over_from_owner = {
+                task_id: source_owner_by_task[task_id]
+                for task_id, info in restored.task_state.tasks.items()
+                if task_id not in restored.task_state.subtask_to_parent_map
+                and task_id in source_owner_by_task
+                and source_owner_by_task[task_id] != self.identity.owner_agent_id
+                and info.state.value not in {"completed", "failed", "cancelled", "abandoned"}
+            }
             return {
                 "stored_team_id": rows[0].team_id,
                 "task_count": len(restored.task_state.tasks),
                 "source_owner_agent_ids": [row.owner_agent_id for row in rows],
                 "top_level_task_ids": sorted(task_id for task_id, info in restored.task_state.tasks.items() if info.task.parent_task_id is None),
+                "taken_over_from_owner": taken_over_from_owner,
                 # Their workers are told to stop after recovery (orphaned_subtasks).
                 "left_out_delegations": left_out,
             }
@@ -414,12 +436,29 @@ class RuntimeSnapshotCoordinator:
             item.task_id for source in sources for item in source.snapshot.tasks
             if item.task_id not in source.snapshot.subtask_to_parent_map
         })
+        pending_takeover_holder: dict[str, str] = {}
+        for source in sources:
+            for item in source.snapshot.tasks:
+                if (
+                    item.task_id not in source.snapshot.subtask_to_parent_map
+                    and item.awaiting_custody
+                    and item.takeover_from_agent_id
+                ):
+                    pending_takeover_holder[item.task_id] = item.takeover_from_agent_id
         allowed = source_owner_ids | {self.identity.owner_agent_id}
-        taken = {
-            task_id: HELD_BY_ANOTHER_AGENT
-            for task_id, row in self.runtime_state_store.get_task_custody(team_id, executed).items()
-            if row.holder_agent_id not in allowed
-        }
+        taken: dict[str, str] = {}
+        for task_id, (state, holder, stop_requested) in self.runtime_state_store.get_team_custody_states(
+            team_id, executed
+        ).items():
+            task_allowed = allowed | (
+                {pending_takeover_holder[task_id]} if task_id in pending_takeover_holder else set()
+            )
+            if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
+                taken[task_id] = HELD_BY_ANOTHER_AGENT
+            elif state == STATE_HANDED_BACK:
+                taken[task_id] = HELD_BY_ANOTHER_AGENT
+            elif stop_requested or state in TERMINAL_CUSTODY_STATES:
+                taken[task_id] = ALREADY_FINISHED
         for task_id in executed:
             if task_id in taken:
                 continue
@@ -430,21 +469,272 @@ class RuntimeSnapshotCoordinator:
                 )
         return taken
 
-    def _reconcile_restored_plans(self) -> None:
+    def _reconcile_restored_plans(self, *, only_task_ids: Optional[Collection[str]] = None) -> None:
         if not self.operations.plans_enabled():
             return
+        scope = set(only_task_ids) if only_task_ids is not None else None
         for task_id, info in self.task_state.tasks.items():
+            if scope is not None and task_id not in scope:
+                continue
             parent_id = self.task_state.subtask_to_parent_map.get(task_id) or info.task.parent_task_id
             self.operations.ensure_task_plan_link(
                 info, parent_task_info=self.task_state.tasks.get(parent_id) if parent_id else None, create=False,
             )
         if self.operations.objectives_enabled():
             for task_id, plan_id in self.plan_state.task_to_plan_id.items():
+                if scope is not None and task_id not in scope:
+                    continue
                 objective_id = self.objective_state.plan_to_objective_id.get(plan_id)
                 if objective_id:
                     self.objective_state.task_to_objective_id.setdefault(task_id, objective_id)
         for task_id in list(self.task_state.tasks):
+            if scope is not None and task_id not in scope:
+                continue
             self.operations.sync_plan_from_task(task_id, create=False)
+
+    def adopt_tasks_from_owner(
+        self,
+        source_owner_agent_id: str,
+        task_ids: Sequence[str],
+        *,
+        protocol1_awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        takeover_from_agent_id: Optional[str] = None,
+        retire_excluded_from_source: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Incrementally adopt only ``task_ids`` from ``source_owner_agent_id`` onto a live agent (C31).
+
+        Never calls ``state.restore`` and never replaces or mutates any existing live ``TaskInfo``,
+        ``current_in_progress_task_id``, or ``task_queue`` entries on this agent. Commits the DB
+        transfer before mutating in-memory state so a conflict or DB error leaves live state untouched.
+        """
+
+        if not self.identity.owner_agent_id:
+            self._logger.warning("Cannot adopt tasks before owner identity is configured.")
+            return None
+        requested = {str(tid).strip() for tid in task_ids if str(tid).strip()}
+        if not requested or source_owner_agent_id == self.identity.owner_agent_id:
+            return None
+        source_rows = self.runtime_state_store.load_task_runtime_by_owner(source_owner_agent_id)
+        if not source_rows:
+            return None
+        source_row = source_rows[0]
+        source_snapshot = decode_runtime_snapshot(source_row.runtime_state_json)
+        source_task_ids = {item.task_id for item in source_snapshot.tasks}
+        adopt_roots = {
+            tid
+            for tid in requested
+            if tid in source_task_ids
+            and tid not in source_snapshot.subtask_to_parent_map
+            and tid not in self.task_state.tasks
+        }
+        if not adopt_roots:
+            return None
+
+        adopt_tree: set[str] = set(adopt_roots)
+        changed = True
+        while changed:
+            changed = False
+            for child, parent in source_snapshot.subtask_to_parent_map.items():
+                if parent in adopt_tree and child not in adopt_tree and child not in self.task_state.tasks:
+                    adopt_tree.add(child)
+                    changed = True
+
+        source = SnapshotSource(source_row.owner_agent_id, source_row.updated_at, source_snapshot)
+        cancelled = {
+            item.task_id
+            for item in source_snapshot.tasks
+            if item.task_id in adopt_tree and self.operations.is_execution_cancelled(item.task_id)
+        }
+        taken_elsewhere = self._taken_by_other_agents([source], {source_row.owner_agent_id})
+        excluded: dict[str, str] = {
+            tid: reason for tid, reason in taken_elsewhere.items() if tid in adopt_tree
+        }
+        for tid in source_task_ids - adopt_tree:
+            excluded[tid] = NOT_IN_ADOPTION_BATCH
+
+        left_out: list[LeftOutDelegation] = []
+        plans_enabled = self.operations.plans_enabled()
+        objectives_enabled = self.operations.objectives_enabled()
+        adopted_workflow = restore_snapshot_state(
+            [source],
+            cancelled=cancelled,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+            logger=self._logger,
+            taken_elsewhere=excluded,
+            left_out_delegations=left_out,
+        )
+        if not adopted_workflow.task_state.tasks:
+            if not retire_excluded_from_source:
+                return None
+            removed_from_source = set(adopt_tree)
+            remaining_snap = extract_remaining_snapshot(
+                source_snapshot,
+                removed_task_ids=removed_from_source,
+                plans_enabled=plans_enabled,
+                objectives_enabled=objectives_enabled,
+            )
+            remaining_row = (
+                TaskRuntimeSnapshotRow(
+                    owner_agent_id=source_row.owner_agent_id,
+                    owner_agent_name=source_row.owner_agent_name,
+                    team_id=source_row.team_id,
+                    owner_named_agent_type=source_row.owner_named_agent_type,
+                    runtime_state_json=json.dumps(remaining_snap.model_dump(mode="json")),
+                    updated_at=None,
+                )
+                if remaining_snap is not None
+                else None
+            )
+            self.runtime_state_store.commit_incremental_task_adoption(
+                source=source_row,
+                remaining_source=remaining_row,
+                replacement=None,
+                adopted_task_ids=(),
+                expect_replacement_existing=self._holds_custody,
+            )
+            return {
+                "restored": False,
+                "stored_team_id": source_row.team_id,
+                "task_count": 0,
+                "source_owner_agent_ids": [source_owner_agent_id],
+                "adopted_task_ids": [],
+                "all_adopted_task_ids": [],
+                "retired_task_ids": sorted(removed_from_source),
+                "remaining_source_present": remaining_row is not None,
+                "left_out_delegations": left_out,
+            }
+
+        for tid, info in adopted_workflow.task_state.tasks.items():
+            if tid in adopted_workflow.task_state.subtask_to_parent_map:
+                continue
+            info.needs_takeover_transition = True
+            if protocol1_awaiting_custody:
+                if info.state.value in {"completed", "failed", "cancelled", "abandoned"}:
+                    continue
+                info.protocol1_custody = True
+                info.awaiting_custody = True
+                info.awaiting_custody_since = awaiting_custody_since
+                if custody_token is not None and custody_token >= 1:
+                    info.custody_token = int(custody_token)
+                info.takeover_from_agent_id = takeover_from_agent_id
+
+        adopted_ids = sorted(adopted_workflow.task_state.tasks)
+        adopted_executed_ids = sorted(
+            tid for tid in adopted_ids if tid not in adopted_workflow.task_state.subtask_to_parent_map
+        )
+        removed_from_source = (
+            (set(adopted_ids) | set(adopt_tree)) if retire_excluded_from_source else set(adopted_ids)
+        )
+        remaining_snap = extract_remaining_snapshot(
+            source_snapshot,
+            removed_task_ids=removed_from_source,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+        )
+        remaining_row = (
+            TaskRuntimeSnapshotRow(
+                owner_agent_id=source_row.owner_agent_id,
+                owner_agent_name=source_row.owner_agent_name,
+                team_id=source_row.team_id,
+                owner_named_agent_type=source_row.owner_named_agent_type,
+                runtime_state_json=json.dumps(remaining_snap.model_dump(mode="json")),
+                updated_at=None,
+            )
+            if remaining_snap is not None
+            else None
+        )
+        # Build merged snapshot JSON on a shallow clone first so live self.state stays untouched if DB commit fails.
+        # If one of replacement's own pre-existing tasks moved away concurrently, release only the lost
+        # task(s) and retry once so approved adoption commits without resurrecting moved tasks.
+        for _attempt in range(2):
+            preview_state = shallow_clone_workflow_state(self.state)
+            merge_adopted_workflow_state(
+                preview_state,
+                adopted_workflow,
+                plans_enabled=plans_enabled,
+                objectives_enabled=objectives_enabled,
+            )
+            merged_json = json.dumps(
+                capture_runtime_snapshot(
+                    preview_state,
+                    plans_enabled=plans_enabled,
+                    objectives_enabled=objectives_enabled,
+                ).model_dump(mode="json")
+            )
+            replacement_row = TaskRuntimeSnapshotRow(
+                owner_agent_id=self.identity.owner_agent_id,
+                owner_agent_name=self.identity.owner_agent_name,
+                team_id=self.identity.team_id,
+                owner_named_agent_type=self.identity.owner_named_agent_type,
+                runtime_state_json=merged_json,
+                updated_at=None,
+            )
+            try:
+                self.runtime_state_store.commit_incremental_task_adoption(
+                    source=source_row,
+                    remaining_source=remaining_row,
+                    replacement=replacement_row,
+                    adopted_task_ids=adopted_ids,
+                    expect_replacement_existing=self._holds_custody,
+                )
+                break
+            except RuntimeCustodyLost as lost:
+                if lost.store is CustodyStore.TASK_RUNTIME:
+                    self._release_lost_custody(lost)
+                    if _attempt == 0:
+                        continue
+                raise
+
+        merge_adopted_workflow_state(
+            self.state,
+            adopted_workflow,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+        )
+        self._holds_custody = True
+        self._saved_task_ids = frozenset(self.task_state.tasks)
+        self._reconcile_restored_plans(only_task_ids=adopted_ids)
+        if plans_enabled:
+            self._persist_runtime_state()
+        top_level_ids = sorted(
+            tid
+            for tid in adopted_ids
+            if self.task_state.tasks[tid].task.parent_task_id is None
+        )
+        for tid in top_level_ids:
+            self.operations.emit_activity(
+                activity_type=TaskActivityType.WORKER_RECLAIMED,
+                stage=TaskActivityStage.RUNNING,
+                task_id=tid,
+                summary="Recovered work from stale worker runtime state.",
+                detail="This worker incrementally adopted approved task state from another worker id.",
+                details={
+                    "source_owner_agent_ids": [source_owner_agent_id],
+                    "adopted_task_ids": adopted_ids,
+                },
+            )
+        self._logger.info(
+            "Incrementally adopted %d task(s) from %s into %s. event=runtime_tasks_incrementally_adopted "
+            "source_owner_agent_id=%s owner_agent_id=%s adopted_task_ids=%s remaining_source=%s",
+            len(adopted_ids),
+            source_owner_agent_id,
+            self.identity.owner_agent_id,
+            source_owner_agent_id,
+            self.identity.owner_agent_id,
+            adopted_ids,
+            remaining_row is not None,
+        )
+        return {
+            "source_owner_agent_id": source_owner_agent_id,
+            "adopted_task_ids": adopted_executed_ids,
+            "all_adopted_task_ids": adopted_ids,
+            "top_level_task_ids": top_level_ids,
+            "left_out_delegations": left_out,
+            "remaining_source_present": remaining_row is not None,
+        }
 
     def restore_runtime_state(self) -> Optional[Dict[str, Any]]:
         if not self.identity.owner_agent_id:

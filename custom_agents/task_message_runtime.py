@@ -21,14 +21,11 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_custody import (
     CUSTODY_FINISHED_MEANWHILE,
-    CUSTODY_HANDED_BACK,
-    CUSTODY_RELEASED_MEANWHILE,
-    CUSTODY_TAKEN_MEANWHILE,
     CustodyDecision,
     log_dropped_copy,
 )
 from custom_agents.task_custody import check_admission as check_task_custody
-from storage.task_custody_repository import TaskCustodyConflict, TaskCustodyFinished, TaskCustodyReleased
+from storage.task_custody_repository import TaskCustodyFinished
 from custom_agents.worker_handback_runtime import apply_redispatch_notice
 from custom_agents.conversation_attachments import (
     QUESTION_ANSWER_MESSAGE_TYPE,
@@ -81,14 +78,13 @@ from custom_agents.turn_failure_runtime import (
 )
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DECLINED,
-    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
 )
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering, TaskQuery
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskSteering, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -500,80 +496,6 @@ async def _send_terminal_task_response(
         response_task=response_task,
         incoming_header=task_info.header,
         incoming_meta=task_info.meta,
-    )
-
-
-async def refuse_credential_request_from_delegate(
-    self,
-    request: Union[SecureCredentialCollectionRequest, SignupAutomationRequest],
-    incoming_header: MessageHeader,
-    incoming_meta: MessageMeta,
-) -> None:
-    """Answer a credential-form or signup request another agent sent here.
-
-    Specialists have no such actions, and TeamArchitect's own requests go to the
-    person's chat (``message_routing.requester_bound_primary_route``), so a
-    request reaching an agent comes from a specialist of another release or a
-    legacy output path. Until 2026-10-07 it was dropped as an unhandled type and
-    the specialist waited until the watchdog failed its task. The refusal is a
-    non-terminal ``SecureCredentialCollectionResult`` with ``continue_task``, so
-    the specialist's task resumes and its model escalates instead.
-    """
-
-    request_id = (
-        request.credential_request_id
-        if isinstance(request, SecureCredentialCollectionRequest)
-        else request.signup_request_id
-    )
-    route = incoming_header.from_agent_id or incoming_header.response_routing_key
-    self._logger.warning(
-        "[%s] Refused a credential request another agent sent here. "
-        "event=delegate_credential_request_refused request_type=%s request_id=%s "
-        "sender_agent_id=%s parent_task_id=%s service_name=%s",
-        self.id,
-        type(request).__name__,
-        request_id,
-        route or "-",
-        request.parent_task_id or "-",
-        request.service_name,
-    )
-    if not route or route == self.id:
-        self._logger.error(
-            "[%s] Cannot answer a refused credential request without its sender. "
-            "event=delegate_credential_request_refusal_unroutable request_id=%s",
-            self.id,
-            request_id,
-        )
-        return
-    refusal = SecureCredentialCollectionResult(
-        credential_request_id=request_id,
-        status="credential_unavailable",
-        credential_key=request.credential_key,
-        service_name=request.service_name,
-        display_name=getattr(request, "display_name", None),
-        parent_task_id=request.parent_task_id,
-        message=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        continue_task=True,
-    )
-    await self.team_comms.send_message(
-        message=MessageEnvelope(
-            msg_content=refusal,
-            msg_header=MessageHeader(
-                from_agent_id=self.id,
-                to_routing_path=route,
-                response_routing_key=self.id,
-                idempotency_key=f"{request_id}:refused",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name=self.name,
-                msg_correlation_id=incoming_meta.msg_correlation_id,
-                conversation_id=incoming_meta.conversation_id,
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-            ),
-        ),
-        routing_key=route,
     )
 
 
@@ -1634,60 +1556,15 @@ async def _finished_by_team(
 
 async def _admit_with_custody(
     self: Any,
-    custody: CustodyDecision,
-    admit: Callable[[Optional[str]], Awaitable[bool]],
-    task_id: str,
+    admit: Callable[[], Awaitable[bool]],
     msg_header: MessageHeader,
     source_queue_name: Optional[str],
 ) -> Optional[bool]:
-    """Run the admission save with the custody decision; None when the copy was dropped (logged)."""
+    """Run the admission save; return None when the copy was dropped because the task was already archived."""
     try:
-        return await admit(custody.takeover_from)
+        return await admit()
     except TaskCustodyFinished as finished:
         await _drop_finished_copy(self, finished, msg_header, source_queue_name)
-        return None
-    except TaskCustodyReleased as released:
-        return await _admit_after_holder_released(
-            self, custody, released, admit, msg_header, source_queue_name
-        )
-    except TaskCustodyConflict as conflict:
-        # Another agent claimed it between the check and the save.
-        log_dropped_copy(self, task_id, CUSTODY_TAKEN_MEANWHILE, conflict.holder_agent_id)
-        return None
-
-
-async def _admit_after_holder_released(
-    self: Any,
-    custody: CustodyDecision,
-    released: TaskCustodyReleased,
-    admit: Callable[[Optional[str]], Awaitable[bool]],
-    msg_header: MessageHeader,
-    source_queue_name: Optional[str],
-) -> Optional[bool]:
-    """Admit or drop a copy whose holder released the task before the takeover's save.
-
-    The holder named by the takeover was alive after all (2026-10-17). A
-    task it finished is in the team's archive: the copy is dropped. A task it
-    handed back after losing its lease is free, and this copy is the one the
-    lead re-sent for it: it is admitted without a takeover. A holder judged
-    gone that released the task otherwise (it handed it back, or dropped it
-    because another agent holds it) left it to someone else: the copy is
-    dropped, never claimed afresh. Returns the admission result, or None when
-    the copy was dropped.
-    """
-    task_id = released.task_id
-    if await _finished_by_team(self, task_id, msg_header, source_queue_name):
-        return None
-    if custody.reason != CUSTODY_HANDED_BACK:
-        log_dropped_copy(self, task_id, CUSTODY_RELEASED_MEANWHILE, released.holder_agent_id)
-        return None
-    try:
-        return await admit(None)
-    except TaskCustodyFinished as finished:
-        await _drop_finished_copy(self, finished, msg_header, source_queue_name)
-        return None
-    except TaskCustodyConflict as conflict:
-        log_dropped_copy(self, task_id, CUSTODY_TAKEN_MEANWHILE, conflict.holder_agent_id)
         return None
 
 
@@ -1720,15 +1597,22 @@ async def _handle_task_request(
     message_stored_at: Optional[datetime] = None,
     replay_admission: Any = None,
     replay_ledger: Any = None,
+    protocol1_custody: bool = False,
+    awaiting_custody: bool = False,
+    protocol1_root_task_id: Optional[str] = None,
+    protocol1_origin: Optional[str] = None,
+    from_pool: bool = False,
 ) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
 
     When ``replay_admission`` is supplied (protocol 1 ``task.request``, C41),
-    task custody and the replay ledger entry commit atomically in one
+    task state and the replay ledger entry commit atomically in one
     transaction via ``add_task`` -> ``admit_protocol1_task_runtime``,
     and rejections/duplicates record standalone replay before returning the
-    resulting ``ReplayStatus``.
+    resulting ``ReplayStatus``. When ``protocol1_custody`` is True (Step 7a),
+    team_services owns custody: no ``runtime_task_custody`` reads or writes occur,
+    and ``awaiting_custody`` gates the first model turn until ``custody.confirmed``.
 
     Args:
         task_request (Task): The incoming Task object representing the request.
@@ -1775,9 +1659,13 @@ async def _handle_task_request(
             source_queue_name,
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
-    custody = await _custody_for_new_task(self, task_request, msg_header, msg_meta, source_queue_name)
-    if custody is None:
-        return await _record_standalone_replay(replay_ledger, replay_admission)
+    if protocol1_custody:
+        # Team services owns custody for protocol 1 tasks (Step 7a / A2): never read/write runtime_task_custody.
+        custody: Optional[CustodyDecision] = CustodyDecision(True, "protocol1_team_services")
+    else:
+        custody = await _custody_for_new_task(self, task_request, msg_header, msg_meta, source_queue_name)
+        if custody is None:
+            return await _record_standalone_replay(replay_ledger, replay_admission)
 
     if await self.task_manager.operations_runtime.run(self.task_manager.is_buffer_full):
         await report_failed_admission(self, task_request, msg_header, msg_meta)
@@ -1799,7 +1687,17 @@ async def _handle_task_request(
         valid_at=message_stored_at,
         reached_at=message_stored_at,
     )
-    if task_request.parent_task_id is None:
+    # Decision 43: a pool task.request carries no authority token until custody.confirmed.
+    # For a top-level pool task (e.g. heartbeat item or memory review), defer conversation
+    # ownership/file admission until custody.confirmed delivers the verified authority token.
+    defer_pool_root_turn_admission = (
+        protocol1_custody
+        and from_pool
+        and task_request.parent_task_id is None
+        and owner_person_id is None
+        and protocol1_origin != "system_work"
+    )
+    if task_request.parent_task_id is None and not defer_pool_root_turn_admission:
         admitted_request = await _admit_request_turn(
             self,
             task_request,
@@ -1814,8 +1712,14 @@ async def _handle_task_request(
         task_request, normalized_meta = admitted_request
 
     replay_status_box: list[Any] = []
+    if protocol1_custody and awaiting_custody:
+        from custom_messages.wire.encoding import format_timestamp
 
-    async def admit(takeover_from: Optional[str]) -> bool:
+        awaiting_since: Optional[str] = format_timestamp(datetime.now(timezone.utc))
+    else:
+        awaiting_since = None
+
+    async def admit() -> bool:
         if replay_admission is not None:
             from custom_agents.task_manager import admit_task_with_replay
 
@@ -1827,8 +1731,12 @@ async def _handle_task_request(
                 owner_person_id=owner_person_id,
                 handled_at=message_handled_at,
                 handled_queue_name=source_queue_name,
-                custody_takeover_from=takeover_from,
                 replay_admission=replay_admission,
+                protocol1_custody=protocol1_custody,
+                awaiting_custody=awaiting_custody if protocol1_custody else False,
+                awaiting_custody_since=awaiting_since,
+                protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
+                protocol1_origin=protocol1_origin if protocol1_custody else None,
             )
             replay_status_box.append(status)
             return bool(added)
@@ -1840,11 +1748,15 @@ async def _handle_task_request(
             owner_person_id=owner_person_id,
             handled_at=message_handled_at,
             handled_queue_name=source_queue_name,
-            custody_takeover_from=takeover_from,
+            protocol1_custody=protocol1_custody,
+            awaiting_custody=awaiting_custody if protocol1_custody else False,
+            awaiting_custody_since=awaiting_since,
+            protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
+            protocol1_origin=protocol1_origin if protocol1_custody else None,
         )
 
     admitted = await _admit_with_custody(
-        self, custody, admit, task_request.task_id, msg_header, source_queue_name
+        self, admit, msg_header, source_queue_name
     )
     if replay_admission is not None and replay_status_box:
         from storage.protocol1_replay_ledger import ReplayStatus
@@ -1856,22 +1768,36 @@ async def _handle_task_request(
         return await _record_standalone_replay(replay_ledger, replay_admission)
     if not admitted:
         await report_failed_admission(
-            self, task_request, msg_header, normalized_meta, conversation_admitted=True,
+            self, task_request, msg_header, normalized_meta, conversation_admitted=not defer_pool_root_turn_admission,
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
-    if not await apply_redispatch_notice(self, task_request.task_id, normalized_meta):
-        return replay_status_box[-1] if replay_status_box else None
-    # Delegated work: tell the requester this worker holds the task, so it
-    # checks this worker and counts a move if the task changes workers.
-    await send_task_claim(
-        self,
-        task_id=task_request.task_id,
-        parent_task_id=task_request.parent_task_id,
-        header=msg_header,
-        meta=normalized_meta,
+    defer_takeover = bool(protocol1_custody and awaiting_custody)
+    redispatch_ok = (
+        await apply_redispatch_notice(
+            self,
+            task_request.task_id,
+            normalized_meta,
+            defer_scheduled_takeover=True,
+        )
+        if defer_takeover
+        else await apply_redispatch_notice(self, task_request.task_id, normalized_meta)
     )
-    if task_request.parent_task_id is None and getattr(
-        normalized_meta, "conversation_id", None
+    if not redispatch_ok:
+        return replay_status_box[-1] if replay_status_box else None
+    if not protocol1_custody:
+        # Legacy delegated work: tell the requester this worker holds the task.
+        # Protocol 1 tasks emit signed task.claimed in AgentProtocol1WorkBridge._handle_task_request.
+        await send_task_claim(
+            self,
+            task_id=task_request.task_id,
+            parent_task_id=task_request.parent_task_id,
+            header=msg_header,
+            meta=normalized_meta,
+        )
+    if (
+        task_request.parent_task_id is None
+        and not defer_pool_root_turn_admission
+        and getattr(normalized_meta, "conversation_id", None)
     ):
         # A task-manager change, so on its lane like every other one, not on the
         # loop. A closure: the lane copies its arguments, and the manager is live.
@@ -1883,8 +1809,48 @@ async def _handle_task_request(
         )
 
     await check_queue_pressure(self)
-    schedule_pending_work(self)
+    if not (protocol1_custody and awaiting_custody):
+        schedule_pending_work(self)
     return replay_status_box[-1] if replay_status_box else None
+
+
+async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
+    """Finish deferred conversation/file admission for a Decision 43 root pool task after ``custody.confirmed``."""
+
+    info = await self.task_manager.operations_runtime.run(self.task_manager.get_task_info, task_id)
+    if info is None or info.task.parent_task_id is not None:
+        return True
+    admitted = await _admit_request_turn(
+        self,
+        info.task,
+        info.header,
+        info.meta,
+        info.meta,
+        info.owner_person_id,
+        message_stored_at=getattr(info.header, "stored_at", None),
+    )
+    if admitted is None:
+        await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
+        return False
+    updated_task, updated_meta = admitted
+
+    def _apply_admitted_root() -> None:
+        current = self.task_manager.get_task_info(task_id)
+        if current is None:
+            return
+        current.task = updated_task
+        current.meta = updated_meta
+        self.task_manager._persist_runtime_state()
+        if getattr(updated_meta, "conversation_id", None):
+            record_task_conversation_history(
+                task_manager=self.task_manager,
+                task_id=task_id,
+                conversation_id=updated_meta.conversation_id,
+                followup_to_task_id=getattr(updated_meta, "followup_to_task_id", None),
+            )
+
+    await self.task_manager.operations_runtime.run(_apply_admitted_root)
+    return True
 
 
 async def _admit_request_turn(
@@ -2383,11 +2349,13 @@ async def _handle_task_response(
 
     # Update subtask payload first; terminal state changes are compare-and-set
     # so a late timeout cannot overwrite a completed worker response.
+    raw_answer = sub_task_response.answer
+    normalized_answer = raw_answer.answer if isinstance(raw_answer, TaskAnswer) else raw_answer
     subtask_info = await self.task_manager.operations_runtime.run(
         self.task_manager.update_task_result,
         subtask_info.task.task_id,
         TaskResultUpdate(
-            answer=sub_task_response.answer,
+            answer=normalized_answer,
             errors=sub_task_response.errors,
             failure=sub_task_response.failure,
         ),
@@ -2565,3 +2533,17 @@ async def _handle_task_response(
         ):
             return
     await self._resume_parent_task_if_ready(parent_task_id)
+
+
+def register_pool_root_finalizer_hook() -> None:
+    """Register the confirmed pool root-task finalizer (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_pool_root_finalizer
+
+    register_pool_root_finalizer(finalize_confirmed_pool_root_task)
+
+
+import sys as _sys  # noqa: E402
+
+if "custom_agents.protocol1_work" in _sys.modules:
+    register_pool_root_finalizer_hook()

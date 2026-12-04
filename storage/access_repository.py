@@ -85,7 +85,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -2033,8 +2033,10 @@ class AccessRepository:
 
         An agent's id is new after every restart, and a restarted agent of the
         same type takes over its predecessor's tasks (``runtime_recovery``).
-        Decision notices are addressed to ``requester_agent_id``, so requests
-        follow the task. Only requests made by the same agent type move, and
+        ``team_services`` prefers the claimed custody holder in
+        ``team_services_task_custody`` and falls back to ``requester_agent_id``
+        when no custody row exists, so rebinding keeps fallback routing aligned
+        with the new holder. Only requests made by the same agent type move, and
         each row is compare-and-set on its stored payload so a concurrent
         decision is not overwritten. Returns the ids that moved.
         """
@@ -2869,6 +2871,25 @@ class AccessRepository:
             params.append(status.value)
         with self._connect() as conn:
             rows = conn.execute(query + " ORDER BY created_at, request_id", tuple(params)).fetchall()
+        return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
+
+    def list_waiting_requests_for_tasks(self, team_id: str, task_ids: Sequence[str]) -> list[AccessRequestV1]:
+        """Waiting requests asked from any of ``task_ids`` (index ``access_requests_task``), oldest first.
+
+        Team services show them as what a person's request waits for (``team_services.task_activity``).
+        """
+
+        wanted = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not wanted:
+            return []
+        p = self.dialect.bind
+        placeholders = ", ".join(p for _ in wanted)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id IN ({placeholders}) "
+                f"AND status={p} ORDER BY created_at, request_id",
+                (team_id, *wanted, AccessRequestStatus.WAITING.value),
+            ).fetchall()
         return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
     def finish_request(self, updated: AccessRequestV1, *, claim_id: str | None = None) -> AccessRequestV1:

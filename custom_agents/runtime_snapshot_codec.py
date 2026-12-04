@@ -9,9 +9,10 @@ Neither operation performs I/O or reaches through an agent/manager facade.
 """
 
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import logging
+from typing import Any
 
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_runtime_state import (
@@ -37,6 +38,7 @@ FINISHED_BY_ANOTHER_AGENT = "finished_by_another_agent"
 # Archived by the snapshot's own owner (it stopped between archiving and saving).
 ALREADY_FINISHED = "already_finished"
 PARENT_LEFT_OUT = "parent_left_out"
+NOT_IN_ADOPTION_BATCH = "not_in_adoption_batch"
 
 
 @dataclass(frozen=True)
@@ -60,10 +62,21 @@ class LeftOutDelegation:
 
 
 def capture_task(task: TaskInfo) -> TaskSnapshotRecord:
+    raw_window = getattr(task, "custody_window", None)
     return TaskSnapshotRecord(
         task_id=task.task.task_id, state=task.state,
         task=task.task, header=task.header, meta=task.meta,
         owner_person_id=task.owner_person_id,
+        protocol1_custody=bool(getattr(task, "protocol1_custody", False)),
+        protocol1_root_task_id=getattr(task, "protocol1_root_task_id", None),
+        protocol1_origin=getattr(task, "protocol1_origin", None),
+        awaiting_custody=bool(getattr(task, "awaiting_custody", False)),
+        awaiting_custody_since=getattr(task, "awaiting_custody_since", None),
+        custody_token=getattr(task, "custody_token", None),
+        custody_sequence=int(getattr(task, "custody_sequence", 0) or 0),
+        custody_window=dict(raw_window) if isinstance(raw_window, Mapping) else None,
+        takeover_from_agent_id=getattr(task, "takeover_from_agent_id", None),
+        fail_stale_on_custody_confirmed=bool(getattr(task, "fail_stale_on_custody_confirmed", False)),
     )
 
 
@@ -116,16 +129,33 @@ def _restore_tasks(
         for item in source.snapshot.tasks:
             reason = excluded.get(item.task_id) or (DUPLICATE if item.task_id in tasks else None)
             if reason is not None:
-                logger.warning(
-                    "Snapshot task excluded by recovery policy",
-                    extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
-                           "reason": reason},
-                )
+                if reason == NOT_IN_ADOPTION_BATCH:
+                    logger.debug(
+                        "Snapshot task left in source row for later adoption",
+                        extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": reason},
+                    )
+                else:
+                    logger.warning(
+                        "Snapshot task excluded by recovery policy",
+                        extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": reason},
+                    )
                 continue
             tasks[item.task_id] = TaskInfo.from_snapshot(
                 task=item.task, header=item.header, meta=item.meta, state=item.state,
                 owner_person_id=item.owner_person_id,
                 restored_runtime_updated_at=source.updated_at,
+                protocol1_custody=item.protocol1_custody,
+                protocol1_root_task_id=item.protocol1_root_task_id,
+                protocol1_origin=item.protocol1_origin,
+                awaiting_custody=item.awaiting_custody,
+                awaiting_custody_since=item.awaiting_custody_since,
+                custody_token=item.custody_token,
+                custody_sequence=item.custody_sequence,
+                custody_window=item.custody_window,
+                takeover_from_agent_id=item.takeover_from_agent_id,
+                fail_stale_on_custody_confirmed=item.fail_stale_on_custody_confirmed,
             )
             kept_from[item.task_id] = index
     _leave_out_orphaned_delegations(sources, tasks, kept_from, logger, left_out)
@@ -249,7 +279,7 @@ def _put(collection: object, key: object, value: object) -> None:
 
 def _restore_entries(
     scoped: TaskScopedField, workflow: WorkflowRuntimeState, snapshot: RuntimeSnapshotV3,
-    *, held: set[str], mine: set[str],
+    *, held: set[str], mine: set[str], deferred_batch: set[str] = frozenset(),  # type: ignore[assignment]
 ) -> int:
     """Copy one source's entries of one field that a task restored from it owns; return how many were dropped."""
     collection = scoped.collection(workflow)
@@ -257,7 +287,8 @@ def _restore_entries(
     dropped = 0
     for key, value in _saved_entries(scoped, snapshot):
         if not scoped.is_kept(key, value, workflow, held=held, active=mine):
-            dropped += 1
+            if not (deferred_batch and scoped.is_kept(key, value, workflow, held=held, active=mine | deferred_batch)):
+                dropped += 1
             continue
         restored = policy(key, value, workflow) if policy is not None else value
         # A set's saved members carry no value (None): keep them anyway. Before
@@ -271,13 +302,15 @@ def _restore_entries(
 def _restore_scoped_records(
     workflow: WorkflowRuntimeState, sources: Sequence[SnapshotSource], kept_from: dict[str, int],
     *, enabled_states: set[str], logger: logging.Logger,
+    deferred_batch: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Copy each task-scoped entry from the snapshot whose task record was kept.
 
     A takeover merges several snapshots that may each hold entries for one
     task id; only the snapshot that supplied the task record decides, and the
     keep rule is the one remove_task uses. Entries no restored task owns are
-    dropped and counted, one warning per source.
+    dropped and counted, one warning per source (excluding entries belonging
+    to tasks intentionally left in the source row for later adoption, C40).
     """
     origins = [
         ({item.task_id for item in source.snapshot.tasks}, _from_source(kept_from, index))
@@ -289,7 +322,9 @@ def _restore_scoped_records(
             continue
         for index, source in enumerate(sources):
             held, mine = origins[index]
-            dropped[index][scoped.name] += _restore_entries(scoped, workflow, source.snapshot, held=held, mine=mine)
+            dropped[index][scoped.name] += _restore_entries(
+                scoped, workflow, source.snapshot, held=held, mine=mine, deferred_batch=set(deferred_batch),
+            )
     _warn_dropped_orphans(sources, dropped, logger)
 
 
@@ -368,10 +403,200 @@ def restore_snapshot_state(
         enabled_states.add("plan_state")
     if objectives_enabled:
         enabled_states.add("objective_state")
-    _restore_scoped_records(workflow, sources, kept_from, enabled_states=enabled_states, logger=logger)
+    deferred_batch = frozenset(tid for tid, reason in excluded.items() if reason == NOT_IN_ADOPTION_BATCH)
+    _restore_scoped_records(
+        workflow, sources, kept_from, enabled_states=enabled_states, logger=logger, deferred_batch=deferred_batch,
+    )
     for task_id in tasks:
         workflow.task_state.task_to_taskquery_list.setdefault(task_id, [])
     if plans_enabled:
         _link_plans_from_task_links(workflow.plan_state, tasks)
     _recover_interrupted_operations(workflow.execution_state, logger)
     return workflow
+
+
+def shallow_clone_workflow_state(state: WorkflowRuntimeState) -> WorkflowRuntimeState:
+    """Shallow-copy all mutable containers in ``state`` without copying or mutating live ``TaskInfo`` objects."""
+
+    ts, ps, os_, es = state.task_state, state.plan_state, state.objective_state, state.execution_state
+    return WorkflowRuntimeState(
+        task_state=TaskRuntimeState(
+            tasks=dict(ts.tasks),
+            subtask_to_parent_map=dict(ts.subtask_to_parent_map),
+            task_to_subtask_list={k: list(v) for k, v in ts.task_to_subtask_list.items()},
+            task_to_taskquery_list={k: list(v) for k, v in ts.task_to_taskquery_list.items()},
+            task_queue=deque(ts.task_queue),
+            current_in_progress_task_id=ts.current_in_progress_task_id,
+            waiting_top_level_task_ids=set(ts.waiting_top_level_task_ids),
+            recoverable_pause_records=dict(ts.recoverable_pause_records),
+            partial_tool_call_limit_overrides=dict(ts.partial_tool_call_limit_overrides),
+            runtime_resume_directives=dict(ts.runtime_resume_directives),
+            human_interaction_blockers=dict(ts.human_interaction_blockers),
+        ),
+        plan_state=PlanRuntimeState(
+            task_to_plan_id=dict(ps.task_to_plan_id),
+            recovery_links=dict(ps.recovery_links),
+            plan_step_task_links=dict(ps.plan_step_task_links),
+            final_review_attempt_counts=dict(ps.final_review_attempt_counts),
+            final_review_pending_task_ids=set(ps.final_review_pending_task_ids),
+        ),
+        objective_state=ObjectiveRuntimeState(
+            task_to_objective_id=dict(os_.task_to_objective_id),
+            plan_to_objective_id=dict(os_.plan_to_objective_id),
+        ),
+        execution_state=ExecutionRuntimeState(
+            turn_action_batches=dict(es.turn_action_batches),
+            turn_action_outbox=dict(es.turn_action_outbox),
+            runtime_leases=dict(es.runtime_leases),
+            runtime_mailbox_events=dict(es.runtime_mailbox_events),
+            task_state_projection_records=dict(es.task_state_projection_records),
+        ),
+    )
+
+
+def merge_adopted_workflow_state(
+    target: WorkflowRuntimeState,
+    adopted: WorkflowRuntimeState,
+    *,
+    plans_enabled: bool,
+    objectives_enabled: bool,
+) -> list[str]:
+    """Incrementally merge ``adopted`` into live ``target`` without replacing existing tasks or queue state (C31)."""
+
+    added_ids: list[str] = []
+    for task_id, info in adopted.task_state.tasks.items():
+        if task_id in target.task_state.tasks:
+            continue
+        target.task_state.tasks[task_id] = info
+        added_ids.append(task_id)
+    if not added_ids:
+        return []
+
+    added_set = set(added_ids)
+    for child, parent in adopted.task_state.subtask_to_parent_map.items():
+        if child in added_set and parent in target.task_state.tasks:
+            target.task_state.subtask_to_parent_map[child] = parent
+            subs = target.task_state.task_to_subtask_list.setdefault(parent, [])
+            if all(existing.task.task_id != child for existing in subs):
+                subs.append(target.task_state.tasks[child])
+    target.task_state.waiting_top_level_task_ids.update(
+        task_id for task_id in adopted.task_state.waiting_top_level_task_ids if task_id in added_set
+    )
+    existing_queue = set(target.task_state.task_queue)
+    for task_id in adopted.task_state.task_queue:
+        if (
+            task_id in added_set
+            and task_id not in existing_queue
+            and task_id != target.task_state.current_in_progress_task_id
+            and task_id not in target.task_state.subtask_to_parent_map
+        ):
+            target.task_state.task_queue.append(task_id)
+            existing_queue.add(task_id)
+
+    enabled_states = {"task_state", "execution_state"}
+    if plans_enabled:
+        enabled_states.add("plan_state")
+    if objectives_enabled:
+        enabled_states.add("objective_state")
+    for scoped in TASK_SCOPED_FIELDS:
+        if scoped.state not in enabled_states:
+            continue
+        target_coll = scoped.collection(target)
+        src_coll = scoped.collection(adopted)
+        if isinstance(target_coll, dict):
+            for key, value in src_coll.items():
+                target_coll.setdefault(key, value)
+        elif isinstance(target_coll, set):
+            target_coll.update(src_coll)
+
+    for task_id in added_ids:
+        target.task_state.task_to_taskquery_list.setdefault(task_id, [])
+    return added_ids
+
+
+def extract_remaining_snapshot(
+    snapshot: RuntimeSnapshotV3,
+    *,
+    removed_task_ids: Collection[str],
+    plans_enabled: bool,
+    objectives_enabled: bool,
+) -> RuntimeSnapshotV3 | None:
+    """Return a copy of ``snapshot`` with ``removed_task_ids`` (and orphaned descendants) removed, or ``None`` if empty."""
+
+    removed = set(removed_task_ids)
+    changed = True
+    while changed:
+        changed = False
+        for child, parent in snapshot.subtask_to_parent_map.items():
+            if parent in removed and child not in removed:
+                removed.add(child)
+                changed = True
+
+    kept_tasks = [item for item in snapshot.tasks if item.task_id not in removed]
+    if not kept_tasks:
+        return None
+
+    held = {item.task_id for item in snapshot.tasks}
+    active = {item.task_id for item in kept_tasks}
+    helper_workflow = WorkflowRuntimeState(
+        TaskRuntimeState(),
+        PlanRuntimeState(task_to_plan_id={k: v for k, v in snapshot.task_to_plan_id.items() if k in active}),
+        ObjectiveRuntimeState(),
+        ExecutionRuntimeState(),
+    )
+    enabled_states = {"task_state", "execution_state"}
+    if plans_enabled:
+        enabled_states.add("plan_state")
+    if objectives_enabled:
+        enabled_states.add("objective_state")
+
+    filtered: dict[str, Any] = {}
+    for scoped in TASK_SCOPED_FIELDS:
+        field_name = scoped.snapshot_name or scoped.name
+        raw = getattr(snapshot, field_name)
+        if scoped.state not in enabled_states:
+            filtered[field_name] = {} if isinstance(raw, dict) else []
+            continue
+        if isinstance(raw, dict):
+            filtered[field_name] = {
+                k: v for k, v in raw.items() if scoped.is_kept(k, v, helper_workflow, held=held, active=active)
+            }
+        else:
+            filtered[field_name] = [
+                member for member in raw if scoped.is_kept(member, None, helper_workflow, held=held, active=active)
+            ]
+
+    subtask_map = {
+        child: parent
+        for child, parent in snapshot.subtask_to_parent_map.items()
+        if child in active and parent in active
+    }
+    return RuntimeSnapshotV3(
+        schema_version=snapshot.schema_version,
+        tasks=kept_tasks,
+        task_queue=[tid for tid in snapshot.task_queue if tid in active and tid not in subtask_map],
+        subtask_to_parent_map=subtask_map,
+        task_queries=filtered["task_queries"],
+        turn_action_batches=filtered["turn_action_batches"],
+        turn_action_outbox=filtered["turn_action_outbox"],
+        runtime_leases=filtered["runtime_leases"],
+        runtime_mailbox_events=filtered["runtime_mailbox_events"],
+        task_state_projection_records=filtered["task_state_projection_records"],
+        task_to_plan_id=filtered["task_to_plan_id"],
+        task_to_objective_id=filtered["task_to_objective_id"],
+        plan_to_objective_id=filtered["plan_to_objective_id"],
+        recovery_links=filtered["recovery_links"],
+        plan_step_task_links=filtered["plan_step_task_links"],
+        recoverable_pause_records=filtered["recoverable_pause_records"],
+        partial_tool_call_limit_overrides=filtered["partial_tool_call_limit_overrides"],
+        runtime_resume_directives=filtered["runtime_resume_directives"],
+        human_interaction_blockers=filtered["human_interaction_blockers"],
+        final_review_attempt_counts=filtered["final_review_attempt_counts"],
+        final_review_pending_task_ids=filtered["final_review_pending_task_ids"],
+        current_in_progress_task_id=(
+            snapshot.current_in_progress_task_id if snapshot.current_in_progress_task_id in active else None
+        ),
+        waiting_top_level_task_ids=[
+            tid for tid in snapshot.waiting_top_level_task_ids if tid in active
+        ],
+    )

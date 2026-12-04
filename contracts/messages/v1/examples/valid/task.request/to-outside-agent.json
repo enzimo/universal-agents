@@ -25,6 +25,10 @@
   "algorithm": "ed25519",
   "body": {
     "task_id": "task_out_1",
+    "target": {
+      "kind": "edge",
+      "id": "a2a_partner"
+    },
     "work": {
       "origin": "delegation",
       "reply_to": {
@@ -37,6 +41,6 @@
     },
     "instructions": "Quote a price for printing 200 copies of the attached flyer."
   },
-  "body_digest": "eqJuShNzgwv1UyFwL_zLi1hp_j-hOCBc2sxu7W9W4uM",
-  "signature": "W5-Ft3cdN3_Pp0Lm8e1EX0xZscxm6WWLk1ZwW6nXSJGel2-qfUUkUsD9fw1--hY5Z7kIgFjZil9hF_8KII1mBg"
+  "body_digest": "tw4sJnHpUJce5CEtRmWaY_di_RdF3jKDEEUQnDG3Efg",
+  "signature": "hmibhzvVG3z5uk_Gef4h3eGaX4jly7wUeFEC3Q422GovRmjh0yzRn5Tgb-8-_yYfhk1Z79npTvm7CFVna7QIAQ"
 }

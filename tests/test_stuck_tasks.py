@@ -89,7 +89,7 @@ from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery,
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
 )
 from custom_messages.enums import (
     ControlType,
@@ -289,6 +289,26 @@ async def test_a_live_task_with_no_progress_tells_only_its_person(lead):
 
 
 @pytest.mark.asyncio
+async def test_a_task_stuck_awaiting_custody_confirmation_is_reported_as_no_progress(lead):
+    """C26 (Lead Ruling #22): An adopted task stuck in awaiting_custody=True past the
+    no-progress threshold surfaces through stuck_tasks instead of staying silent."""
+    long_ago = datetime.now(timezone.utc) - timedelta(hours=3)
+    waiting_rec = record("root", state=ProgressState.ACCEPTED, at=long_ago).model_copy(
+        update={
+            "protocol1_custody": True,
+            "awaiting_custody": True,
+            "awaiting_custody_since": iso(long_ago),
+        }
+    )
+    save(lead, "worker-2", "WebResearchAgent", [waiting_rec])
+    seen(lead, "worker-2")
+    await report_stuck_tasks(lead, now=datetime.now(timezone.utc))
+    (notice,) = notices(lead)
+    assert notice.title.endswith("has made no progress")
+    assert open_incidents(lead)[0].reason == TASK_NO_PROGRESS
+
+
+@pytest.mark.asyncio
 async def test_an_unanswered_question_reminds_the_person_after_a_day(lead):
     now = datetime.now(timezone.utc)
     pause = RecoverablePauseRecord(
@@ -327,7 +347,7 @@ async def test_an_undecided_access_request_reminds_the_person_and_administrators
 async def test_a_handed_back_task_nobody_picked_up_is_reported(lead):
     now = datetime.now(timezone.utc)
     held = record("root")
-    handback = WorkerTaskHandbackV1(
+    handback = WorkerHandbackRecord(
         handback_id="hb-1", team_id="team", worker_agent_id="worker-1", worker_named_agent_type="WebResearchAgent",
         evidence=WorkerLeaseLossEvidenceV1(lease_lost_at_utc=now - timedelta(hours=1), reason="lease lost"),
         handed_back=HandedBackTaskV1(

@@ -26,6 +26,22 @@ class TaskSnapshotRecord(SnapshotRecord):
     # (``custom_agents.task_records.TaskInfo``); null for work for nobody.
     # Required so a restored task never re-derives it from ``meta``.
     owner_person_id: Optional[str]
+    # Protocol 1 team_services custody state (Step 7a). When protocol1_custody is True,
+    # host snapshot saves never write legacy runtime_task_custody rows for this task,
+    # and the task's first model turn waits while awaiting_custody is True until
+    # custody.confirmed arrives from team_services.
+    protocol1_custody: bool = False
+    protocol1_root_task_id: Optional[str] = None
+    protocol1_origin: Optional[str] = None
+    awaiting_custody: bool = False
+    awaiting_custody_since: Optional[str] = None
+    custody_token: Optional[int] = Field(default=None, ge=1)
+    custody_sequence: int = Field(default=0, ge=0)
+    custody_window: Optional[Dict[str, Any]] = None
+    # Former holder agent id when this task is an adopted gone-holder takeover awaiting custody.decide (C26).
+    takeover_from_agent_id: Optional[str] = None
+    # True when restart_executing_task_grace_seconds expired on recovery while awaiting custody confirmation (C28).
+    fail_stale_on_custody_confirmed: bool = False
 
     @model_validator(mode="after")
     def consistent_task_identity(self) -> Self:

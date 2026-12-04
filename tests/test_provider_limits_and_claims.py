@@ -161,6 +161,7 @@ def _requester(tmp_path, monkeypatch, *, retries: int = 1):
         task_manager=manager,
         _logger=logging.getLogger("claim-test"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
         _fail_subtask_and_reconcile_parent=AsyncMock(),
     )
     monkeypatch.setattr(
@@ -184,9 +185,9 @@ async def test_claims_record_the_holder_and_moves_until_the_retry_limit(tmp_path
     # A second move exceeds one automatic retry: stop the holder and fail the task.
     await handle_delegated_task_claimed(agent, claim=_claim("w3"), msg_header=MessageHeader(from_agent_id="w3"), msg_meta=None)
     agent._fail_subtask_and_reconcile_parent.assert_awaited_once()
-    stop = agent.team_comms.send_message.await_args.kwargs
-    assert stop["routing_key"] == "w3"
-    assert stop["message"].msg_content.target_task_id == "sub_1"
+    stop = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    assert stop["holder_agent_id"] == "w3"
+    assert stop["task_id"] == "sub_1"
 
 
 @pytest.mark.asyncio
@@ -202,7 +203,7 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
         WIND_DOWN_OTHER_CONTRACT,
         HandedBackTaskV1,
         WorkerLeaseLossEvidenceV1,
-        WorkerTaskHandbackV1,
+        WorkerHandbackRecord,
         handback_identity,
     )
     from storage.worker_handback_repository import WorkerHandbackRepository
@@ -211,7 +212,7 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
     history: list[str] = []
     agent.task_manager.append_history_entry = lambda task_id, summary, **kwargs: history.append(summary)
     await handle_delegated_task_claimed(agent, claim=_claim("w1"), msg_header=MessageHeader(from_agent_id="w1"), msg_meta=None)
-    WorkerHandbackRepository(agent.task_manager.storage_settings).record(WorkerTaskHandbackV1(
+    WorkerHandbackRepository(agent.task_manager.storage_settings).record(WorkerHandbackRecord(
         handback_id=handback_identity(worker_agent_id="w1", launch_id="launch_w1", task_id="sub_1"),
         team_id="team_t", worker_agent_id="w1", worker_named_agent_type="WebResearchAgent",
         evidence=WorkerLeaseLossEvidenceV1(launch_id="launch_w1", lease_lost_at_utc=datetime.now(timezone.utc),
@@ -248,9 +249,9 @@ async def test_a_worker_that_took_an_ended_task_is_told_to_stop(tmp_path, monkey
     agent = _requester(tmp_path, monkeypatch)
     agent.task_manager.get_task_info("sub_1").state = ProgressState.CANCELLED
     await handle_delegated_task_claimed(agent, claim=_claim("w9"), msg_header=MessageHeader(from_agent_id="w9"), msg_meta=None)
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "w9"
-    assert sent["message"].msg_content.instruction.instruction == "stop"
+    sent = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    assert sent["holder_agent_id"] == "w9"
+    assert sent["task_id"] == "sub_1"
 
 
 # -- tasks sent to one named worker --------------------------------------------------
@@ -350,7 +351,6 @@ async def test_a_stop_for_a_named_worker_task_it_already_took_goes_to_that_worke
     from custom_agents.delegated_work_runtime import stop_delegated_task
 
     agent = _requester(tmp_path, monkeypatch)
-    agent.team_comms.delete_work_message = AsyncMock(return_value=False)  # already in its inbox
     _publish(agent, "direct_1", worker_name="research-7", sequence=9)
     reached = await stop_delegated_task(
         agent,
@@ -359,9 +359,9 @@ async def test_a_stop_for_a_named_worker_task_it_already_took_goes_to_that_worke
         reason="no longer needed",
     )
     assert reached
-    agent.team_comms.delete_work_message.assert_awaited_once_with(9)
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "worker_7"
+    sent = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    assert sent["holder_agent_id"] == "worker_7"
+    assert sent["task_id"] == "direct_1"
 
 
 @pytest.mark.asyncio
@@ -369,16 +369,18 @@ async def test_a_stop_for_a_shared_queue_task_is_never_published_into_the_queue(
     from custom_agents.delegated_work_runtime import stop_delegated_task
 
     agent = _requester(tmp_path, monkeypatch)
-    agent.team_comms.delete_work_message = AsyncMock(return_value=False)  # a worker took it just now
     reached = await stop_delegated_task(
         agent,
         parent_task_id="parent_1",
         subtask_info=_subtask_info("sub_1", route="team_t_WebResearchAgent"),
         reason="no longer needed",
     )
-    # Its worker is told when it claims the ended task.
+    # Unclaimed pool task stop goes directly to team_services (work.team), never to a shared queue.
     assert reached
     agent.team_comms.send_message.assert_not_awaited()
+    sent = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    assert sent["holder_agent_id"] is None
+    assert sent["task_id"] == "sub_1"
 
 
 @pytest.mark.asyncio

@@ -361,16 +361,24 @@ supported, because it may not read what a newer one saved.
     `trust/expected-hosts.json` before the authority enforces non-empty,
     disjoint gateway edges.
   - Checks that `UA1_DLQ_<team>` has room, sets aside any old queued messages
-    of the moved kinds in `<prefix>_WORK` (including credential form, manual
-    signup, and tool setup messages between the gateway and agents) into
-    `UA1_DLQ_<team>` with reason `upgrade_old_format` (deleting them from
-    `<prefix>_WORK` only after set-aside succeeds and reporting them to
-    administrators), and removes the obsolete `lead_<team>` consumer. Messages
-    for non-moved paths (delegation, stops, and steering) stay untouched.
-    An instance that already ran an earlier stage-1 `gateway-work` upgrade
-    automatically runs only the stage-2 `<prefix>_WORK` drain and retired
-    deferred-message cleanup on its next start, without re-running stage-1
-    database conversions.
+    of the moved kinds in `<prefix>_WORK` (including gateway requests/replies,
+    delegation requests/claims/results, worker handbacks, agent-to-agent stops
+    and steering, moved gateway operational commands such as task
+    inventory/cancel, Objectives controls, and person standing commands, and
+    legacy access resolution notices) into `UA1_DLQ_<team>` with reason
+    `upgrade_old_format` (deleting them from `<prefix>_WORK` only after
+    set-aside succeeds and reporting them to administrators), prunes obsolete
+    deferred access resolution rows, and removes obsolete legacy consumers.
+    The legacy `.operational` subject is retired and access decisions now
+    travel via signed protocol 1 `access.resolved` and `access.decision`
+    frames; messages for non-moved paths (scheduled messages) stay untouched.
+  - Migrates any remaining legacy `runtime_task_custody` rows into
+    `team_services_task_custody`, drops the retired `runtime_task_custody`
+    table idempotently, and preserves settled 0.9 worker handback records
+    (including pre-0.10 worker agent IDs longer than 32 characters).
+    An instance that already ran an earlier `gateway-work` upgrade stage
+    automatically runs only the newer stage's drain and custody cleanup on its
+    next start, without re-running earlier database conversions.
   - Configuration upgrades (`instance_config.yaml` schema 16, `config.yaml`
     schema 14) and team transfer (settings section v20, schedules v8) drop the
     removed `ua_attachments` settings and convert earlier exports cleanly on

@@ -687,11 +687,12 @@
         "execution_slot": false,
         "priority": "normal"
       },
-      "authority": "required",
+      "authority": "optional",
       "authority_binding": [
         {
           "senders": [
-            "lead_host"
+            "lead_host",
+            "worker_host"
           ],
           "type": "root_task"
         },
@@ -705,7 +706,7 @@
       ],
       "body": "bodies/custody.decide.schema.json",
       "class": "request_reply",
-      "description": "The lead reassigns a task or adopts late work; the gateway sends a person's move, including an early move that overrides the holder's custody window.",
+      "description": "The lead reassigns a task or adopts late work; a replacement worker host takes over a gone holder's same-type task; the gateway sends a person's move, including an early move that overrides the holder's custody window.",
       "expiry_seconds": 30,
       "idempotency": [
         "/body/request_id"
@@ -730,6 +731,7 @@
       "routing": "team",
       "senders": [
         "lead_host",
+        "worker_host",
         "gateway"
       ],
       "topology_edge": "none",
@@ -3866,8 +3868,61 @@
       },
       "authority": "none",
       "body": "bodies/run_context.sign.schema.json",
+      "body_rules": [
+        {
+          "any_of": [
+            "/body/claim_token",
+            "/body/claim_purpose"
+          ]
+        },
+        {
+          "requires": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "claim"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_memory_review"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_owner_escalation"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/claim_token",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_handback_redispatch"
+            }
+          ]
+        },
+        {
+          "requires": "/body/root_task_id",
+          "when": [
+            {
+              "at": "/body/claim_purpose",
+              "is": "lead_handback_redispatch"
+            }
+          ]
+        }
+      ],
       "class": "request_reply",
-      "description": "A worker running a scheduled job asks the scheduler for the run's authority token.",
+      "description": "A host running a scheduled job or authorized lead review, escalation, or handback redispatch asks the scheduler for the run's authority token.",
       "expiry_seconds": 30,
       "idempotency": [
         "/body/request_id"
@@ -3892,6 +3947,7 @@
       },
       "routing": "team",
       "senders": [
+        "lead_host",
         "worker_host"
       ],
       "topology_edge": "none",
@@ -5272,6 +5328,17 @@
       },
       "authority": "none",
       "body": "bodies/task.handback.schema.json",
+      "body_rules": [
+        {
+          "requires": "/body/custody_token",
+          "when": [
+            {
+              "at": "/body/disposition",
+              "is": "interrupted"
+            }
+          ]
+        }
+      ],
       "class": "durable",
       "copy_to": [
         "work.team"
@@ -5665,7 +5732,10 @@
       },
       "body": "bodies/task.stop.schema.json",
       "class": "durable",
-      "description": "Stop one task. Sent only to the task's current holder.",
+      "copy_to": [
+        "work.team"
+      ],
+      "description": "Stop one task. Sent to the task's current holder (with a copy to team_services) or directly to team_services to withdraw unclaimed work.",
       "expiry_seconds": 604800,
       "idempotency": [
         "/body/task_id",
@@ -6101,12 +6171,9 @@
         "execution_slot": false,
         "priority": "high"
       },
-      "authority": "optional",
+      "authority": "required",
       "authority_binding": {
         "at": "/body/request_id",
-        "senders": [
-          "gateway"
-        ],
         "type": "command"
       },
       "body": "bodies/team.delete_person_data.schema.json",
@@ -6137,8 +6204,7 @@
       },
       "routing": "team",
       "senders": [
-        "gateway",
-        "lead_host"
+        "gateway"
       ],
       "topology_edge": "none",
       "wakes_model": "never"

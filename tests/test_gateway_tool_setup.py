@@ -1470,9 +1470,6 @@ class _FlakyTransport:
             raise ConnectionError("nats: connection closed")
         self.durable.append((envelope, routing_key))
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        self.operational.append((envelope, routing_key))
-
 
 @pytest_asyncio.fixture
 async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pytest fixture

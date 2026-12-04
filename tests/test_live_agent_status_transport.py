@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from tests.memory_support import SYSTEM_MEMORY_WRITER
-from tests.team_services_support import InProcessTeamServices
 import asyncio
 import contextlib
-import logging
 import sqlite3
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,15 +16,10 @@ from live_nats_client import LiveNatsClient, resolve_live_transport_settings
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
-from custom_agents.manager_control_runtime import (
-    handle_task_progress_status,
-)
 from custom_agents.schedule_store import ScheduleStore
 from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
 from custom_agents.scheduled_runtime import prepare_memory_review_schedule
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -36,12 +29,10 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.schedule_v1 import (
     ScheduledMessage,
 )
-from custom_messages.contracts.task_v1 import Task, TaskProgressStatus
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
-    ControlType,
     MessageMetaType,
     ProgressState,
-    RoutingType,
     ScheduleManagementClass,
 )
 from custom_messages.system_schedules import (
@@ -52,7 +43,6 @@ from custom_transport.subjects import NatsSubjectMapper
 from id_generation import new_id
 from runtime_settings.projection import _project_transport
 from runtime_settings.transport import TransportSettings
-from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.broker_access_support import signed_task_token
 
 pytestmark = [
@@ -199,19 +189,40 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
         named_agent_type="TeamArchitect",
     )
     config.transport = live_transport.model_copy(deep=True)
-    # Memory and schedule commands go to the team services (tests/test_live_team_memory.py covers
-    # them over NATS); here they run in process on the manager's database, which the gateway never
-    # opens. A chat's schedule list names the chat with the launcher's delivery reference key.
+    # Serve team_services over live NATS svc.team (TaskOperations + memory/schedule families)
+    # on manager_db so gateway commands genuinely traverse NATS while the manager work consumer is blocked.
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from custom_transport.protocol1.delivery_refs import DeliveryRefs
-    from tests.broker_access_support import bind_gateway_test_signer
+    from custom_transport.protocol1.live import utc_now
+    from storage.access_repository import AccessRepository
+    from team_services.process import team_operations
+    from tests.broker_access_support import bind_gateway_test_signer, broker_people_store
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_gateway_protocol1_work,
+        start_live_team_services_custody,
+    )
 
     ensure_delivery_ref_key(config.layout)
     delivery_refs = DeliveryRefs.load(config.layout, team_id)
+
+    class _LiveTeamServicesProxy:
+        def __init__(self) -> None:
+            self.target = None
+
+        async def command(self, kind: str, body: dict, *, person_ref: str, request_id: str) -> dict:
+            assert self.target is not None, "live svc.team client not attached yet"
+            return await self.target.command(
+                kind, body, person_ref=person_ref, request_id=request_id
+            )
+
+    live_proxy = _LiveTeamServicesProxy()
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(gateway_db)),
-        team_services=InProcessTeamServices(config),
+        team_services=live_proxy,
     )
     bind_gateway_test_signer(gateway)
     session = gateway.application.resolve_session(
@@ -235,113 +246,93 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             (ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
         ],
     )
-    root_info = SimpleNamespace(
-        task=root_task,
-        state=ProgressState.IN_PROGRESS,
-        owner_person_id=config.user.canonical_user_id,
-        meta=MessageMeta(
-            conversation_id=session.conversation_id,
-            gateway_context=GatewayContext(
-                canonical_user_id=config.user.canonical_user_id,
-                delivery_ref=session_ref,
-                task_context=signed_task_token(
-                    config.user.canonical_user_id, team_id=team_id, roles=("admin",),
-                ),
-            ),
-        ),
+    from datetime import timedelta
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    now_utc = datetime.now(timezone.utc)
+    person_rec = broker_people_store().register(
+        team_id, config.user.canonical_user_id, roles=("owner", "admin")
     )
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        # Delegated-task records shown in the progress view live in this store.
-        storage_settings=config.manager_storage_settings,
-        get_top_level_task_infos=lambda: [root_info],
-        get_task_plan_id=lambda _task_id: None,
-        get_plan=lambda _plan_id: None,
-        get_subtasks=lambda _task_id: [],
+    person_ref = person_rec.person_ref
+    AccessRepository(config.manager_storage_settings).record_person(
+        TeamPersonV1(
+            team_id=team_id,
+            person_id=config.user.canonical_user_id,
+            person_ref=person_ref,
+            standing=PersonStanding.ACTIVE,
+            roles=("owner", "admin"),
+            changed_at_utc=now_utc,
+        )
+    )
+    custody_repo = TeamCustodyRepository(config.manager_storage_settings)
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=team_id,
+            task_id=root_task.task_id,
+            root_task_id=root_task.task_id,
+            parent_task_id=None,
+            request_id="req_live_decoupled",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id=manager_id,
+            dispatch_message_id="msg_live_decoupled_req",
+            authority_token=None,
+            person_ref=person_ref,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=None,
+            now=now_utc,
+            delivery_ref=session_ref,
+            conversation_id=session.conversation_id,
+        )
+    )
+    claim_res = custody_repo.process_claim(
+        team_id=team_id,
+        task_id=root_task.task_id,
+        claimant_agent_id=manager_id,
+        claimant_runtime_id="rt_live_manager",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead"}),
+        claimant_agent_types=frozenset({"TeamArchitect"}),
+        claimant_session_role="lead",
+        custody_window={
+            "started_at": now_utc.isoformat(),
+            "expires_at": (now_utc + timedelta(minutes=5)).isoformat(),
+        },
+        now=now_utc,
+    )
+    custody_repo.record_task_progress_or_account_copy(
+        team_id=team_id,
+        task_id=root_task.task_id,
+        sender_agent_id=manager_id,
+        custody_token=claim_res.record.custody_token if claim_res.record is not None else 1,
+        progress_state="working",
+        now=now_utc,
     )
 
     async with LiveNatsClient(team_id, transport=live_transport) as manager_client:
-
-        class _ManagerComms:
-            async def send_message(
-                self, *, message: MessageEnvelope, routing_key: str
-            ) -> None:
-                await manager_client.publish(routing_key, message, durable=True)
-
-        async def send_operational(message: MessageEnvelope) -> None:
-            await manager_client.publish(
-                RoutingType.ALL_AGENTS_ROUTE.value,
-                message,
-                operational=True,
-                durable=False,
-            )
-
-        manager = SimpleNamespace(
-            id=manager_id,
-            name="Live Decoupled Manager",
-            role="manager",
-            named_agent_type="TeamArchitect",
+        js = manager_client.adapter._js
+        created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+        stand_in_host = SimpleNamespace(live=None, records=None, nc=None, refresh_trust=None)
+        extra_families = [
+            f
+            for f in team_operations(config, utc_now, host=stand_in_host)  # type: ignore[arg-type]
+            if not any(k.startswith("tasks.") for k in f.handlers)
+        ]
+        custody = await start_live_team_services_custody(
+            js=js,
             team_id=team_id,
-            is_team_lead=True,
-            is_executing=True,
-            paused=False,
-            memory_config={},
-            task_manager=task_manager,
-            team_comms=_ManagerComms(),
-            _logger=logging.getLogger("test.live.decoupled_manager"),
-            _pinned_memory_repository=create_pinned_memory_repository(
-                config.manager_storage_settings
-            ),
-            _scheduler_wake=asyncio.Event(),
-            _send_operational_message=send_operational,
+            storage_settings=config.manager_storage_settings,
+            extra_families=extra_families,
         )
-        schedule_store = ScheduleStore(storage_settings=config.manager_storage_settings)
-        manager._ensure_schedule_store = lambda: schedule_store
         work_started = asyncio.Event()
         release_work = asyncio.Event()
 
-        async def operational_handler(delivery) -> None:
-            envelope = delivery.envelope
-            content = envelope.msg_content
-            if (
-                isinstance(content, AgentStatus)
-                and content.status_type == MessageMetaType.REQUEST
-            ):
-                response = MessageEnvelope(
-                    msg_content=AgentStatus(
-                        self_id=manager_id,
-                        team_id=team_id,
-                        named_agent_type="TeamArchitect",
-                        is_paused=False,
-                        is_executing=True,
-                        has_execution_capacity=False,
-                        is_busy=True,
-                        name=manager.name,
-                        agent_role=manager.role,
-                        status_type=MessageMetaType.RESPONSE,
-                        info_type=ControlType.STATUS_REQUEST_BASIC,
-                    ),
-                    msg_header=MessageHeader(
-                        from_agent_id=manager_id,
-                        to_routing_path=envelope.msg_header.response_routing_key,
-                        agent_signature="",
-                    ),
-                    msg_meta=MessageMeta(
-                        msg_correlation_id=envelope.msg_meta.msg_correlation_id,
-                    ),
-                )
-                await send_operational(response)
-            elif isinstance(content, TaskProgressStatus):
-                await handle_task_progress_status(
-                    manager,
-                    request=content,
-                    msg_header=envelope.msg_header,
-                    msg_meta=envelope.msg_meta,
-                )
-            await delivery.ack()
-
         async def manager_work_handler(delivery) -> None:
-            if not isinstance(delivery.envelope.msg_content, Task):
+            if not isinstance(delivery.envelope.msg_content, (Task, ScheduledMessage)):
                 await delivery.ack()
                 return
             work_started.set()
@@ -350,13 +341,6 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             finally:
                 await delivery.ack()
 
-        await manager_client.adapter.subscribe_subject(
-            name="live-decoupled-manager-operational",
-            subject=manager_client.mapper.operational_subject(),
-            handler=operational_handler,
-            delivery=SubscriptionDelivery.CORE,
-            logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-        )
         await manager_client.adapter.subscribe_route(
             name="live-decoupled-manager-work",
             routing_key=manager_id,
@@ -364,13 +348,19 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             durable_name=manager_client.mapper.durable_name(f"manager_{manager_id}"),
         )
 
+        gw_p1 = None
         try:
             await gateway.connect(start_services=False)
+            gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
+            live_proxy.target = gateway._team_commands._team_services
             blocking_task = MessageEnvelope(
-                msg_content=Task(
-                    task_id="task_live_blocking",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Hold the manager work consumer open.",
+                msg_content=ScheduledMessage(
+                    schedule_id="sched_live_blocking",
+                    payload=Task(
+                        task_id="task_live_blocking",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Hold the manager work consumer open.",
+                    ),
                 ),
                 msg_header=MessageHeader(
                     from_agent_id="live_test_gateway",
@@ -427,7 +417,11 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             ]
         finally:
             release_work.set()
+            if gw_p1 is not None:
+                await gw_p1.stop()
+            await custody.stop()
             await gateway.close()
+            await delete_live_protocol1_streams(js, created_streams)
 
     with sqlite3.connect(manager_db) as connection:
         manager_tables = {

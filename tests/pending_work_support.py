@@ -24,6 +24,7 @@ from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_agents.execution_lanes_runtime import ParallelLanes
@@ -201,7 +202,11 @@ class DrainAgent:
         return False
 
     async def _dispatch_message(self, *, msg_content: Any, **_kwargs: Any) -> None:
-        self.dispatched.append(getattr(msg_content, "task_id", "?"))
+        self.dispatched.append(
+            getattr(msg_content, "task_id", None)
+            or getattr(getattr(msg_content, "payload", None), "task_id", None)
+            or getattr(msg_content, "schedule_id", "?")
+        )
 
     def _runtime_resume_directive(self, *_args: Any) -> str:
         return "retry"
@@ -232,6 +237,24 @@ def subtask_result(agent: DrainAgent, task_id: str) -> Delivery:
     envelope = MessageEnvelope(
         msg_content=Task(
             task_type=MessageMetaType.RESPONSE, task_id=task_id, parent_task_id="task_parent", answers="done"
+        ),
+        msg_header=MessageHeader(from_agent_id="agent_other", to_routing_path=agent.id),
+        msg_meta=MessageMeta(),
+    )
+    return Delivery(envelope, agent.id)
+
+
+def scheduled_delivery(agent: DrainAgent, task_id: str) -> Delivery:
+    """A slot-requiring legacy delivery for ``on_nats_delivery`` (Step 8 ``ScheduledMessage``)."""
+    envelope = MessageEnvelope(
+        msg_content=ScheduledMessage(
+            schedule_id=f"sched_{task_id}",
+            payload=Task(
+                task_type=MessageMetaType.REQUEST,
+                task_id=task_id,
+                parent_task_id="task_parent",
+                problem_statement="done",
+            ),
         ),
         msg_header=MessageHeader(from_agent_id="agent_other", to_routing_path=agent.id),
         msg_meta=MessageMeta(),

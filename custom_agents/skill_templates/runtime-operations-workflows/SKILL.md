@@ -83,12 +83,14 @@ time is already after the wind-down deadline
 starts, with no held answer, stopping its pending subtasks and notifying the
 requester instead of holding the old worker alive), keeps tasks waiting on a
 person, a subtask, or a timed wait due before that deadline until the deadline,
-then exits. A pool worker whose process runs another message contract than its
-installation winds down the same way once its running turns end; nothing
-failed there, so its handbacks do not count as interruptions. You and startup
-agents cannot hand tasks back during such a drain: you finish what you already
-admitted, including a timed wait of up to 24 hours, before the old process
-can be replaced. Your runtime,
+then exits. Both pool workers and startup workers whose process runs another message
+contract than its installation, or whose partition is being handed over to
+another host, wind down the same way once their running turns end (respecting
+`agent.schedule_workers.lease_loss_wait_timeout_seconds` for started waits);
+nothing failed there, so their handbacks do not count as interruptions. You
+(the TeamLead) do not hand back person requests during such a drain: you finish
+what you already admitted, including a timed wait of up to 24 hours, before the
+old process can be replaced. Your runtime,
 not you, sends returned tasks to another worker of the same type; an interrupted
 run arrives there with a note of the actions it had already sent. Interrupted
 scheduled runs are not rerun when the schedule already ran again, is paused or
@@ -1537,8 +1539,8 @@ not recopy or re-encode the image first.
 
 ## User-Provided Attachments
 
-User-uploaded files arrive on `Task.attachments`, on guidance
-(`TaskSteering.attachments`) and on answers to questions as structured
+User-uploaded files arrive on `Task.attachments`, on mid-turn guidance
+(`tasks.steer` / `task.steer` attachments) and on answers to questions as structured
 metadata references, each with an `attachment_id`. The prompt's Conversation
 Attachments section lists the files the task may use, newest first (at most
 20): its own and, unless it is delegated work, those sent earlier in the same

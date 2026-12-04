@@ -768,6 +768,45 @@
           "title": "Proposed Config Changes",
           "type": "array"
         },
+        "reply_question_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Protocol 1 task.question id to answer via task.answer when this lead escalation turn finishes.",
+          "title": "Reply Question Id"
+        },
+        "reply_worker_agent_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Worker agent id that sent the protocol 1 task.question for this lead escalation turn.",
+          "title": "Reply Worker Agent Id"
+        },
+        "reply_worker_task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
+          "title": "Reply Worker Task Id"
+        },
         "source_agent_id": {
           "anyOf": [
             {

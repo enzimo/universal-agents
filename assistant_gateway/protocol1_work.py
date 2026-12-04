@@ -33,7 +33,7 @@ import logging
 import re
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
+from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Sequence, get_args, get_origin
 
 from nats.errors import (
     ConnectionClosedError as NatsConnectionClosedError,
@@ -63,7 +63,9 @@ from assistant_gateway.application.team_commands import (
     TeamServicesUnavailable,
 )
 from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
     AdminNotifyNoTarget,
+    GatewayAccessResolvedDispatch,
     GatewayCredentialFormResultDispatch,
     GatewayDeliveryReceiptDispatch,
     GatewayDirectPublishResult,
@@ -71,11 +73,13 @@ from assistant_gateway.domain.protocol1_ports import (
     GatewayTaskRequestDispatch,
     GatewayToolSetupResultDispatch,
     TargetWorkerEndedError,
+    deterministic_access_decision_id,
 )
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
 from assistant_gateway.message_host import GatewayHostUnavailable
 from assistant_gateway.ports.repositories import ToolSetupRepository
+from assistant_gateway.team_view_tasks import GatewayTeamViewTasks, VerifiedTeamViewTask
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DELETION_FLOWS,
@@ -118,8 +122,9 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
 from custom_messages.wire.models import (
+    AccessResolvedBody,
     CredentialFieldKind,
     CredentialVisibleKind,
     DeliveryReceiptBody,
@@ -128,7 +133,7 @@ from custom_messages.wire.queues import edge_consumer
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.base import TransportMessageNotSentError
-from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.authority_tokens import access_request_token, root_task_token
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
     BlobDeleted,
@@ -141,6 +146,7 @@ from custom_transport.protocol1.blobs import (
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
     ExpiredCallback,
+    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
@@ -201,6 +207,9 @@ PROTOCOL1_ANSWER_DECISIONS = frozenset(decision.value for decision in TaskQueryD
 PROTOCOL1_DELIVERY_RECEIPT_VIA: frozenset[str] = frozenset(
     str(via) for via in get_args(DeliveryReceiptBody.model_fields["via"].annotation)
 )
+PROTOCOL1_ACCESS_RESOLVED_CHOICES: frozenset[str] = frozenset(
+    str(choice) for choice in get_args(AccessResolvedBody.model_fields["choice"].annotation)
+)
 PROTOCOL1_CREDENTIAL_FIELD_KINDS: frozenset[str] = frozenset(
     str(kind) for kind in get_args(CredentialFieldKind)
 )
@@ -219,7 +228,50 @@ _BROKER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _DELIVERY_REF_RE = re.compile(r"^dr_[A-Za-z0-9_-]{16,124}$")
 _STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 _REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_NOTE_TEXT_MAX = 2000
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+def _annotated_metadata(annotation: Any) -> tuple[Any, ...]:
+    """Flatten ``Annotated`` and ``FieldInfo`` metadata from a generated Pydantic field annotation."""
+
+    collected: list[Any] = []
+    stack = [annotation]
+    while stack:
+        current = stack.pop()
+        origin = get_origin(current)
+        if origin is Annotated:
+            args = get_args(current)
+            stack.append(args[0])
+            for meta in args[1:]:
+                collected.append(meta)
+                nested = getattr(meta, "metadata", None)
+                if nested:
+                    collected.extend(nested)
+        elif origin is not None:
+            stack.extend(get_args(current))
+    return tuple(collected)
+
+
+def _access_resolved_bounds() -> tuple[int, int, int, int]:
+    """Derive ``(note_max, kept_items_max, keep_hours_min, keep_hours_max)`` from ``AccessResolvedBody``."""
+
+    note_max = next(
+        int(meta.max_length)
+        for meta in _annotated_metadata(AccessResolvedBody.model_fields["note"].annotation)
+        if getattr(meta, "max_length", None) is not None
+    )
+    kept_max = next(
+        int(meta.max_length)
+        for meta in _annotated_metadata(AccessResolvedBody.model_fields["kept_item_ids"].annotation)
+        if getattr(meta, "max_length", None) is not None
+    )
+    hours_meta = _annotated_metadata(AccessResolvedBody.model_fields["keep_hours"].annotation)
+    hours_min = next(int(meta.ge) for meta in hours_meta if getattr(meta, "ge", None) is not None)
+    hours_max = next(int(meta.le) for meta in hours_meta if getattr(meta, "le", None) is not None)
+    return note_max, kept_max, hours_min, hours_max
+
+
+_NOTE_TEXT_MAX, _ACCESS_RESOLVED_KEPT_ITEMS_MAX, _ACCESS_RESOLVED_KEEP_HOURS_MIN, _ACCESS_RESOLVED_KEEP_HOURS_MAX = (
+    _access_resolved_bounds()
+)
 _CREDENTIAL_VALUE_MAX = 1000
 _DELEGATED_SETUP_CORR_PREFIX = "p1_setup:"
 
@@ -314,6 +366,7 @@ def build_task_request_body(
     instructions: str,
     delivery_ref: str,
     reply_edge: str,
+    target_agent_id: Optional[str] = None,
     delivery_mode: str = DELIVERY_MODE_INTERACTIVE,
     origin: Optional[str] = None,
     conversation_id: Optional[str] = None,
@@ -357,6 +410,8 @@ def build_task_request_body(
         "work": work,
         "instructions": instructions,
     }
+    if target_agent_id:
+        body["target"] = {"kind": "agent", "id": target_agent_id}
     if replied_message is not None:
         body["replied_message"] = _encode_replied_message(replied_message)
     if attachments:
@@ -1360,6 +1415,94 @@ def build_delivery_receipt_body(
     return body
 
 
+def _require_access_resolved_id(value: str, *, field_name: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or not _RECORD_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid access.resolved {field_name} {value!r}")
+    return cleaned
+
+
+def _normalize_kept_item_ids(kept_item_ids: Sequence[str]) -> list[str]:
+    cleaned_items = list(dict.fromkeys(str(item).strip() for item in kept_item_ids if str(item).strip()))
+    if len(cleaned_items) > _ACCESS_RESOLVED_KEPT_ITEMS_MAX:
+        raise ValueError(
+            f"access.resolved kept_item_ids has {len(cleaned_items)} items, "
+            f"exceeding limit of {_ACCESS_RESOLVED_KEPT_ITEMS_MAX}"
+        )
+    for item_id in cleaned_items:
+        if not _RECORD_ID_RE.match(item_id):
+            raise ValueError(f"Invalid access.resolved kept_item_id {item_id!r}")
+    return cleaned_items
+
+
+def _validate_optional_keep_hours(keep_hours: Optional[int]) -> Optional[int]:
+    if keep_hours is None:
+        return None
+    if isinstance(keep_hours, bool) or not isinstance(keep_hours, int):
+        raise ValueError(f"access.resolved keep_hours must be an integer, got {keep_hours!r}")
+    if keep_hours < _ACCESS_RESOLVED_KEEP_HOURS_MIN or keep_hours > _ACCESS_RESOLVED_KEEP_HOURS_MAX:
+        raise ValueError(
+            f"access.resolved keep_hours must be between {_ACCESS_RESOLVED_KEEP_HOURS_MIN} "
+            f"and {_ACCESS_RESOLVED_KEEP_HOURS_MAX}, got {keep_hours}"
+        )
+    return keep_hours
+
+
+def _validate_optional_bool(value: Optional[bool], *, field_name: str) -> Optional[bool]:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ValueError(f"access.resolved {field_name} must be a boolean, got {value!r}")
+    return value
+
+
+def build_access_resolved_body(
+    *,
+    request_id: str,
+    decision_id: str,
+    choice: str,
+    note: Optional[str] = None,
+    kept_item_ids: Sequence[str] = (),
+    keep_hours: Optional[int] = None,
+    keep: Optional[bool] = None,
+    hand_on: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``access.resolved`` body (no chat fields)."""
+
+    clean_request_id = _require_access_resolved_id(request_id, field_name="request_id")
+    clean_decision_id = _require_access_resolved_id(decision_id, field_name="decision_id")
+    clean_choice = str(choice or "").strip()
+    if clean_choice not in PROTOCOL1_ACCESS_RESOLVED_CHOICES:
+        raise ValueError(f"Unsupported access.resolved choice {choice!r}")
+
+    body: dict[str, Any] = {
+        "request_id": clean_request_id,
+        "decision_id": clean_decision_id,
+        "choice": clean_choice,
+    }
+    clean_note = str(note).strip() if note is not None else ""
+    if clean_note:
+        body["note"] = clean_note[:_NOTE_TEXT_MAX]
+
+    cleaned_items = _normalize_kept_item_ids(kept_item_ids)
+    if cleaned_items:
+        body["kept_item_ids"] = cleaned_items
+
+    validated_hours = _validate_optional_keep_hours(keep_hours)
+    if validated_hours is not None:
+        body["keep_hours"] = validated_hours
+
+    validated_keep = _validate_optional_bool(keep, field_name="keep")
+    if validated_keep is not None:
+        body["keep"] = validated_keep
+
+    validated_hand_on = _validate_optional_bool(hand_on, field_name="hand_on")
+    if validated_hand_on is not None:
+        body["hand_on"] = validated_hand_on
+
+    return body
+
+
 def _issuer_agent_id(verified: VerifiedFrame) -> Optional[str]:
     raw_agent = verified.frame.issuer.agent
     if isinstance(raw_agent, str) and raw_agent.strip():
@@ -1396,6 +1539,7 @@ class GatewayProtocol1WorkBridge:
         admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
         person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
         tool_setup_repository: Optional[ToolSetupRepository] = None,
+        team_view_tasks: Optional[GatewayTeamViewTasks] = None,
         blob_store: Optional[BlobStore] = None,
         attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
         outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
@@ -1417,6 +1561,7 @@ class GatewayProtocol1WorkBridge:
         self._admin_targets_resolver = admin_targets_resolver
         self._person_id_resolver = person_id_resolver
         self._tool_setup_repository = tool_setup_repository
+        self._team_view_tasks = team_view_tasks
         self._blob_store = blob_store
         self._attachment_bytes_loader = attachment_bytes_loader
         self._outbound_attachment_stager = outbound_attachment_stager
@@ -1629,6 +1774,7 @@ class GatewayProtocol1WorkBridge:
             instructions=instructions,
             delivery_ref=dispatch.delivery_ref,
             reply_edge=reply_edge,
+            target_agent_id=dispatch.manager_id,
             delivery_mode=dispatch.delivery_mode,
             origin=dispatch.origin,
             conversation_id=dispatch.conversation_id,
@@ -1698,6 +1844,65 @@ class GatewayProtocol1WorkBridge:
                 "task_id": dispatch.task_id,
                 "conversation_id": dispatch.conversation_id,
             },
+        )
+
+    async def send_access_resolved(
+        self,
+        dispatch: GatewayAccessResolvedDispatch,
+    ) -> PublishAttemptResult:
+        """Sign and enqueue a protocol 1 ``access.resolved`` frame to ``work.team`` (Step 9 A1, C07, F10)."""
+
+        body = build_access_resolved_body(
+            request_id=dispatch.request_id,
+            decision_id=dispatch.decision_id,
+            choice=dispatch.choice,
+            note=dispatch.note,
+            kept_item_ids=dispatch.kept_item_ids,
+            keep_hours=dispatch.keep_hours,
+            keep=dispatch.keep,
+            hand_on=dispatch.hand_on,
+        )
+        idem_key = idempotency_key("access.resolved", body["request_id"], body["decision_id"])
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            person_ref = dispatch.person_ref
+            if not person_ref and dispatch.person_ref_resolver is not None:
+                person_ref = await asyncio.to_thread(dispatch.person_ref_resolver)
+            if not person_ref:
+                raise AccessDecisionPersonRefMissing(
+                    f"Deciding person for access request {body['request_id']!r} has no recorded person_ref"
+                )
+            identity = self._identity_provider()
+            issued = self._clock()
+            authority = access_request_token(
+                identity,
+                team=self.team_id,
+                person_ref=person_ref,
+                request_id=body["request_id"],
+                issued=issued,
+            )
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                authority=authority,
+                correlation={
+                    "request_id": body["request_id"],
+                    "decision_id": body["decision_id"],
+                    "task_id": dispatch.task_id or "",
+                },
+            )
+
+        return await self._outbox.publish_or_enqueue_idempotent(
+            kind="access.resolved",
+            idempotency_key=idem_key,
+            build_entry=_build_entry,
         )
 
     async def send_task_answer(
@@ -2003,6 +2208,16 @@ class GatewayProtocol1WorkBridge:
             return await self._handle_credential_form_request(delivery)
         if kind == "tool.setup.request":
             return await self._handle_tool_setup_request(delivery)
+        if kind == "task.report":
+            body = delivery.verified.raw.get("body")
+            report_task_id = str(body.get("task_id") or "").strip() if isinstance(body, Mapping) else ""
+            if report_task_id:
+                await self._enforce_team_view_holder(
+                    verified=delivery.verified,
+                    kind="task.report",
+                    task_id=report_task_id,
+                    known_request_exists=self._requests.get_by_task_id(report_task_id) is not None,
+                )
         self._logger.warning(
             "Gateway edge receiver refused unsupported protocol 1 kind on this step. "
             "event=gateway_edge_unsupported_kind kind=%s message_id=%s",
@@ -2010,6 +2225,169 @@ class GatewayProtocol1WorkBridge:
             delivery.verified.frame.message_id,
         )
         raise DeliveryRefused("edge_not_allowed")
+
+    @staticmethod
+    def _team_view_entry_matches_issuer(
+        entry: VerifiedTeamViewTask,
+        issuer_agent: Optional[str],
+        *,
+        allow_requester: bool = False,
+    ) -> bool:
+        if not issuer_agent:
+            return False
+        if entry.holder == issuer_agent:
+            return True
+        if allow_requester and entry.requester == issuer_agent:
+            return True
+        return False
+
+    async def _lookup_team_view_entry(
+        self,
+        task_id: str,
+        *,
+        issuer_agent: Optional[str],
+        custody_token: Optional[int],
+        check_token: bool,
+        allow_omitted_custody_token: bool,
+        allow_requester: bool = False,
+    ) -> Optional[VerifiedTeamViewTask]:
+        """Read ``UA1_TEAM_VIEW_<team>`` for ``task_id``; refresh directly on cache miss or mismatch."""
+
+        if self._team_view_tasks is None or not task_id:
+            return None
+        entry = await self._team_view_tasks.lookup_task(task_id, refresh=False)
+        if entry is None:
+            return None
+        holder_mismatch = not self._team_view_entry_matches_issuer(
+            entry,
+            issuer_agent,
+            allow_requester=allow_requester,
+        )
+        token_mismatch = False
+        if check_token and entry.custody_token is not None:
+            if custody_token is None:
+                token_mismatch = not allow_omitted_custody_token
+            else:
+                token_mismatch = int(custody_token) != entry.custody_token
+        if holder_mismatch or token_mismatch:
+            entry = await self._team_view_tasks.lookup_task(task_id, refresh=True)
+        return entry
+
+    def _team_view_active(self) -> bool:
+        return self._team_view_tasks is not None and self._team_view_tasks.is_connected
+
+    async def _enforce_team_view_holder(
+        self,
+        *,
+        verified: VerifiedFrame,
+        kind: str,
+        task_id: Optional[str],
+        known_request_exists: bool,
+        custody_token: Optional[int] = None,
+        check_token: bool = False,
+        allow_omitted_custody_token: bool = False,
+        allow_requester: bool = False,
+    ) -> Optional[VerifiedTeamViewTask]:
+        """Enforce ``UA1_TEAM_VIEW_<team>`` holder and optional ``custody_token`` invariants (A3)."""
+
+        if not self._team_view_active():
+            return None
+        _, is_team_services, _ = _sender_role_flags(verified)
+        if is_team_services:
+            return None
+        issuer_agent = _issuer_agent_id(verified)
+        entry = (
+            await self._lookup_team_view_entry(
+                task_id,
+                issuer_agent=issuer_agent,
+                custody_token=custody_token,
+                check_token=check_token,
+                allow_omitted_custody_token=allow_omitted_custody_token,
+                allow_requester=allow_requester,
+            )
+            if task_id
+            else None
+        )
+        if entry is not None:
+            if not self._team_view_entry_matches_issuer(
+                entry,
+                issuer_agent,
+                allow_requester=allow_requester,
+            ):
+                self._logger.warning(
+                    "Gateway refused protocol 1 %s because sender is not the task's UA1_TEAM_VIEW holder. "
+                    "event=gateway_edge_holder_refused kind=%s task_id=%s message_id=%s "
+                    "issuer_runtime=%s issuer_agent=%s expected_holder=%s expected_requester=%s reason=not_holder",
+                    kind,
+                    kind,
+                    task_id or "-",
+                    verified.frame.message_id,
+                    verified.frame.issuer.runtime,
+                    issuer_agent or "-",
+                    entry.holder or "-",
+                    entry.requester or "-",
+                )
+                raise DeliveryRefused(
+                    "not_holder",
+                    task_id=task_id or None,
+                    current_custody_token=entry.custody_token,
+                )
+            if check_token and entry.custody_token is not None:
+                if custody_token is None:
+                    if not allow_omitted_custody_token:
+                        self._logger.warning(
+                            "Gateway refused protocol 1 %s missing custody_token against UA1_TEAM_VIEW entry. "
+                            "event=gateway_edge_holder_refused kind=%s task_id=%s message_id=%s "
+                            "issuer_runtime=%s issuer_agent=%s expected_custody_token=%d reason=stale_custody",
+                            kind,
+                            kind,
+                            task_id or "-",
+                            verified.frame.message_id,
+                            verified.frame.issuer.runtime,
+                            issuer_agent,
+                            entry.custody_token,
+                        )
+                        raise DeliveryRefused(
+                            "stale_custody",
+                            task_id=task_id or None,
+                            current_custody_token=entry.custody_token,
+                        )
+                elif int(custody_token) != entry.custody_token:
+                    self._logger.warning(
+                        "Gateway refused protocol 1 %s with stale custody_token against UA1_TEAM_VIEW entry. "
+                        "event=gateway_edge_holder_refused kind=%s task_id=%s message_id=%s "
+                        "issuer_runtime=%s issuer_agent=%s sent_custody_token=%d "
+                        "expected_custody_token=%d reason=stale_custody",
+                        kind,
+                        kind,
+                        task_id or "-",
+                        verified.frame.message_id,
+                        verified.frame.issuer.runtime,
+                        issuer_agent,
+                        int(custody_token),
+                        entry.custody_token,
+                    )
+                    raise DeliveryRefused(
+                        "stale_custody",
+                        task_id=task_id or None,
+                        current_custody_token=entry.custody_token,
+                    )
+            return entry
+
+        if known_request_exists:
+            self._logger.warning(
+                "Gateway refused protocol 1 %s for a gateway request with no active UA1_TEAM_VIEW holder entry. "
+                "event=gateway_edge_holder_refused kind=%s task_id=%s message_id=%s "
+                "issuer_runtime=%s issuer_agent=%s expected_holder=- reason=not_holder",
+                kind,
+                kind,
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+                issuer_agent or "-",
+            )
+            raise DeliveryRefused("not_holder", task_id=task_id or None)
+        return None
 
     @staticmethod
     def _delivery_key(delivery: DurableDelivery) -> tuple[str, str, str, int, str]:
@@ -2287,7 +2665,23 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.issuer.agent or "-",
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
-        scheduled_targets_only = not (is_lead or is_team_services)
+        outcome = body.get("outcome")
+        outcome_state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
+        raw_token = outcome.get("custody_token") if isinstance(outcome, Mapping) else None
+        outcome_token = int(raw_token) if isinstance(raw_token, int) else None
+        view_entry = await self._enforce_team_view_holder(
+            verified=verified,
+            kind="task.result",
+            task_id=task_id or None,
+            known_request_exists=request_record is not None,
+            custody_token=outcome_token,
+            check_token=True,
+            allow_omitted_custody_token=(outcome_state == "rejected"),
+        )
+        if self._team_view_active() and not is_team_services and view_entry is None:
+            scheduled_targets_only = True
+        else:
+            scheduled_targets_only = not (is_lead or is_team_services)
 
         raw_conv = body.get("conversation_id")
         conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
@@ -2315,6 +2709,42 @@ class GatewayProtocol1WorkBridge:
         await self._manager_client.handle_response(envelope)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
+    def _active_root_task_id_for_question(
+        self,
+        *,
+        delivery_ref: Optional[str],
+        conversation_id: Optional[str],
+    ) -> Optional[str]:
+        """Resolve an active non-ended root task id on the gateway session named by ``delivery_ref`` (F14)."""
+
+        if not delivery_ref:
+            return None
+        peek_fn = getattr(self._projection, "peek_session_for_delivery_ref", None)
+        if not callable(peek_fn):
+            return None
+        session = peek_fn(delivery_ref=delivery_ref)
+        if session is None:
+            return None
+        target_conv = conversation_id or session.conversation_id
+        running_fn = getattr(self._requests, "running_request", None)
+        if callable(running_fn):
+            running = running_fn(session_key=session.session_key, conversation_id=target_conv)
+            if (
+                running is not None
+                and getattr(running, "active_task_id", None)
+                and not request_task_ended(running)
+            ):
+                return str(running.active_task_id)
+        list_fn = getattr(self._requests, "list_for_session", None)
+        if callable(list_fn):
+            for rec in list_fn(session.session_key, limit=5):
+                if request_task_ended(rec) or not getattr(rec, "active_task_id", None):
+                    continue
+                if target_conv and rec.conversation_id and rec.conversation_id != target_conv:
+                    continue
+                return str(rec.active_task_id)
+        return None
+
     async def _handle_task_question(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
         body = verified.raw.get("body")
@@ -2341,12 +2771,51 @@ class GatewayProtocol1WorkBridge:
 
         raw_conv = body.get("conversation_id")
         conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+        _, auth_root_task_id = self._authority_context(
+            verified,
+            kind="task.question",
+            task_id=task_id or None,
+        )
+        view_entry: Optional[VerifiedTeamViewTask] = None
+        if auth_root_task_id:
+            view_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="task.question",
+                task_id=auth_root_task_id,
+                known_request_exists=self._requests.get_by_task_id(auth_root_task_id) is not None,
+            )
+        if view_entry is None:
+            request_record = self._requests.get_by_task_id(task_id) if task_id else None
+            view_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="task.question",
+                task_id=task_id or None,
+                known_request_exists=request_record is not None,
+            )
+        if self._team_view_active() and view_entry is None and delivery_ref:
+            # F14: During a worker blocking escalation, TeamLead admits a synthetic escalation turn
+            # (no UA1_TEAM_VIEW entry for task_id). Verify the lead holds the session's active root task.
+            active_root_id = self._active_root_task_id_for_question(
+                delivery_ref=delivery_ref,
+                conversation_id=conversation_id,
+            )
+            if active_root_id and active_root_id != task_id:
+                view_entry = await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="task.question",
+                    task_id=active_root_id,
+                    known_request_exists=True,
+                )
+        scheduled_targets_only = self._team_view_active() and view_entry is None
+
         resolved = self._resolve_delivery_or_refuse(
             kind="task.question",
             delivery_ref=delivery_ref,
             task_id=task_id or None,
             conversation_id=conversation_id,
             message_id=verified.frame.message_id,
+            scheduled_targets_only=scheduled_targets_only,
+            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         envelope = decode_task_question_envelope(verified, resolved=resolved)
         await self._manager_client.handle_response(envelope)
@@ -2463,6 +2932,13 @@ class GatewayProtocol1WorkBridge:
                     verified.frame.issuer.agent or "-",
                 )
                 raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+            if task_id and not is_team_services:
+                await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="person.notify",
+                    task_id=task_id,
+                    known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                )
             return await self._deliver_admin_notify(delivery, body=body, task_id=task_id)
         person_id, root_task_id = self._authority_context(
             verified,
@@ -2499,6 +2975,37 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.issuer.agent or "-",
             )
             raise DeliveryRefused("not_holder", task_id=task_id or root_task_id or None)
+        lookup_task_id = task_id or root_task_id or ""
+        view_entry: Optional[VerifiedTeamViewTask] = None
+        if not is_team_services:
+            if is_lead and root_task_id:
+                view_entry = await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="person.notify",
+                    task_id=root_task_id,
+                    known_request_exists=self._requests.get_by_task_id(root_task_id) is not None,
+                )
+                if view_entry is None and task_id and task_id != root_task_id:
+                    view_entry = await self._enforce_team_view_holder(
+                        verified=verified,
+                        kind="person.notify",
+                        task_id=task_id,
+                        known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                        allow_requester=True,
+                    )
+            elif lookup_task_id:
+                view_entry = await self._enforce_team_view_holder(
+                    verified=verified,
+                    kind="person.notify",
+                    task_id=lookup_task_id,
+                    known_request_exists=self._requests.get_by_task_id(lookup_task_id) is not None,
+                )
+        restrict_scheduled_only = worker_without_person_authority or (
+            self._team_view_active()
+            and not is_team_services
+            and bool(lookup_task_id)
+            and view_entry is None
+        )
         raw_conv = body.get("conversation_id")
         resolved = self._resolve_delivery_or_refuse(
             kind="person.notify",
@@ -2509,8 +3016,8 @@ class GatewayProtocol1WorkBridge:
             require_request_session_match=False,
             person_id=person_id,
             root_task_id=root_task_id,
-            scheduled_targets_only=worker_without_person_authority,
-            refusal_reason="not_holder" if worker_without_person_authority else "task_unknown",
+            scheduled_targets_only=restrict_scheduled_only,
+            refusal_reason="not_holder" if restrict_scheduled_only else "task_unknown",
         )
         staged_attachments = await self._download_and_stage_blob_attachments(
             body.get("attachments"),
@@ -2667,6 +3174,20 @@ class GatewayProtocol1WorkBridge:
             task_id=task_id,
             root_task_id=root_task_id,
         )
+        root_entry = await self._enforce_team_view_holder(
+            verified=verified,
+            kind="credential.form.request",
+            task_id=root_task_id or task_id or None,
+            known_request_exists=root_record is not None,
+        )
+        if root_entry is None and task_id and task_id != root_task_id:
+            root_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="credential.form.request",
+                task_id=task_id,
+                known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                allow_requester=True,
+            )
         if root_record is not None and request_task_ended(root_record):
             self._logger.warning(
                 "Gateway refused protocol 1 credential.form.request because its root task already ended (F4). "
@@ -2680,6 +3201,7 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("task_closed", task_id=task_id or None)
+        scheduled_targets_only = self._team_view_active() and root_entry is None
         resolved = self._resolve_delivery_or_refuse(
             kind="credential.form.request",
             delivery_ref=delivery_ref,
@@ -2691,6 +3213,8 @@ class GatewayProtocol1WorkBridge:
             root_task_id=root_task_id or None,
             request_record_override=root_record,
             use_request_record_override=True,
+            scheduled_targets_only=scheduled_targets_only,
+            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         template_dict = await self._resolve_template_variant_blob(
             body,
@@ -2802,6 +3326,20 @@ class GatewayProtocol1WorkBridge:
             task_id=task_id,
             root_task_id=root_task_id,
         )
+        root_entry = await self._enforce_team_view_holder(
+            verified=verified,
+            kind="tool.setup.request",
+            task_id=root_task_id or task_id or None,
+            known_request_exists=root_record is not None,
+        )
+        if root_entry is None and task_id and task_id != root_task_id:
+            root_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="tool.setup.request",
+                task_id=task_id,
+                known_request_exists=self._requests.get_by_task_id(task_id) is not None,
+                allow_requester=True,
+            )
         if root_record is not None and request_task_ended(root_record):
             self._logger.warning(
                 "Gateway refused protocol 1 tool.setup.request because its root task already ended (F4). "
@@ -2815,6 +3353,7 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("task_closed", task_id=task_id or None)
+        scheduled_targets_only = self._team_view_active() and root_entry is None
         resolved = self._resolve_delivery_or_refuse(
             kind="tool.setup.request",
             delivery_ref=delivery_ref,
@@ -2826,6 +3365,8 @@ class GatewayProtocol1WorkBridge:
             root_task_id=root_task_id or None,
             request_record_override=root_record,
             use_request_record_override=True,
+            scheduled_targets_only=scheduled_targets_only,
+            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         correlation_id = self._correlation_for_tool_setup_request(
             task_id=task_id,
@@ -3028,6 +3569,8 @@ class GatewayProtocol1WorkBridge:
         """Start all configured edge receivers (with cleanup and bind retry, F15), outbox drainer, and pruning until ``stop``."""
 
         assert host.live is not None
+        if self._team_view_tasks is not None:
+            self._team_view_tasks.bind_host(host)
         js = jetstream_for_host(host)
         refresh_trust = getattr(host, "refresh_trust", None)
         receivers = self.build_edge_receivers(
@@ -3159,6 +3702,7 @@ def create_gateway_protocol1_work_bridge(
     admin_targets_resolver: Callable[[], Sequence[ResolvedProtocol1Delivery]],
     person_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
     tool_setup_repository: Optional[ToolSetupRepository] = None,
+    team_view_tasks: Optional[GatewayTeamViewTasks] = None,
     blob_store: Optional[BlobStore] = None,
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
@@ -3197,6 +3741,7 @@ def create_gateway_protocol1_work_bridge(
         admin_targets_resolver=admin_targets_resolver,
         person_id_resolver=person_id_resolver,
         tool_setup_repository=tool_setup_repository,
+        team_view_tasks=team_view_tasks,
         blob_store=blob_store,
         attachment_bytes_loader=attachment_bytes_loader,
         outbound_attachment_stager=outbound_attachment_stager,
@@ -3209,6 +3754,7 @@ def create_gateway_protocol1_work_bridge(
 
 __all__ = [
     "AdminNotifyNoTarget",
+    "GatewayAccessResolvedDispatch",
     "GatewayCredentialFormResultDispatch",
     "GatewayDeliveryReceiptDispatch",
     "GatewayDirectPublishResult",
@@ -3216,6 +3762,7 @@ __all__ = [
     "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
     "GatewayToolSetupResultDispatch",
+    "PROTOCOL1_ACCESS_RESOLVED_CHOICES",
     "PROTOCOL1_ANSWER_DECISIONS",
     "PROTOCOL1_CREDENTIAL_FIELD_KINDS",
     "PROTOCOL1_CREDENTIAL_VALUE_SOURCES",
@@ -3224,6 +3771,7 @@ __all__ = [
     "PROTOCOL1_DELIVERY_RECEIPT_VIA",
     "PROTOCOL1_GATEWAY_ORIGINS",
     "TargetWorkerEndedError",
+    "build_access_resolved_body",
     "build_credential_form_result_body",
     "build_delivery_receipt_body",
     "build_task_answer_body",
@@ -3236,6 +3784,7 @@ __all__ = [
     "decode_task_result_envelope",
     "decode_tool_setup_request_envelope",
     "default_origin_for_delivery_mode",
+    "deterministic_access_decision_id",
     "jetstream_provider_for_message_host",
     "publish_owner_default_delivery_ref",
     "render_task_result_outcome",

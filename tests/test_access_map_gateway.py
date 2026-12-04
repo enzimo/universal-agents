@@ -106,7 +106,6 @@ def build_inbox(tmp_path: Path, storage: Any, roles: dict[str, str], *, enabled:
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type=LEAD,
             inbox_url="https://ua.example/webchat",
             instance_root=None,
@@ -115,7 +114,6 @@ def build_inbox(tmp_path: Path, storage: Any, roles: dict[str, str], *, enabled:
             authorization_enabled=enabled,
         ),
         memberships=MembershipRoles(Identity(roles)),
-        manager_client=SimpleNamespace(connected=False),
         session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
         proactive_session=lambda: None,
         emit_delivery_event=emit,

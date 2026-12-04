@@ -6,6 +6,7 @@ import logging
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,7 +16,11 @@ from custom_agents.objective_work_config import load_objective_work_execution_co
 from custom_agents.sdk.strands.turn import (
     _finalize_objective_work_invocation,
 )
-from custom_agents.manager_control_runtime import CommandPerson, _apply_objective_control
+from custom_agents.objective_lifecycle import (
+    LinkSwitchResult,
+    ObjectiveStatusChange,
+    apply_objective_lifecycle,
+)
 from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
@@ -1358,26 +1363,44 @@ def _policy(manager: TaskManager, objective_id: str):
 
 
 def _control(manager: TaskManager, objective_id: str, action: str) -> ManagerRuntimeWorkCommand:
-    agent = SimpleNamespace(
-        task_manager=manager,
-        _logger=logging.getLogger("test.objective.work.control"),
-        _ensure_schedule_store=lambda: ScheduleStore(
-            db_path=manager._db_path, storage_settings=manager.storage_settings
+    from custom_messages.enums import ObjectiveStatus
+
+    status_by_action = {
+        "pause_objective": ObjectiveStatus.PAUSED,
+        "resume_objective": ObjectiveStatus.ACTIVE,
+        "stop_objective": ObjectiveStatus.PAUSED,
+        "abandon_objective": ObjectiveStatus.ABANDONED,
+        "delete_objective": ObjectiveStatus.DELETING,
+    }
+    target_status = status_by_action[action]
+
+    class _NoopLinks:
+        def switch_schedule(self, _oid: str, _link: Any, _enabled: bool) -> LinkSwitchResult:
+            return LinkSwitchResult.SWITCHED
+
+        def switch_heartbeat(self, _oid: str, _link: Any, _enabled: bool) -> LinkSwitchResult:
+            return LinkSwitchResult.SWITCHED
+
+    outcome = apply_objective_lifecycle(
+        manager,
+        objective_id,
+        ObjectiveStatusChange(
+            status=target_status,
+            summary=f"Control {action}",
+            policy_person_id="objective-user",
         ),
-        _scheduler_wake=SimpleNamespace(set=lambda: None),
+        _NoopLinks(),
     )
-    command = ManagerRuntimeWorkCommand(
-        command_id=f"cmd_{action}", action=action, scope="objective", target_objective_id=objective_id
+    response = ManagerRuntimeWorkCommand(
+        command_id=f"cmd_{action}",
+        action=action,
+        scope="objective",
+        target_objective_id=objective_id,
     )
-    response = command.model_copy(deep=True)
-    asyncio.run(
-        _apply_objective_control(
-            agent,
-            command=command,
-            person=CommandPerson(canonical_user_id="objective-user", team_id="team", roles=("owner",)),
-            response=response,
-        )
-    )
+    assert outcome is not None
+    response.success = not outcome.incomplete
+    response.objective_status = outcome.objective.status
+    response.message = f"objective_{outcome.objective.status.value}"
     return response
 
 

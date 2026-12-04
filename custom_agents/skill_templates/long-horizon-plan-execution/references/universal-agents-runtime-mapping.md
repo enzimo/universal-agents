@@ -24,7 +24,7 @@ side channels, or authority:
 | Cross-session handoff | `ObjectiveWorkCheckpoint` |
 | Current state | Execution digest |
 | Chronology | Task history |
-| Liveness and pressure | `AgentStatus`, `TaskStatus`, `get_runtime_pressure` |
+| Liveness and pressure | `AgentStatus`, protocol 1 `task.probe`, `get_runtime_pressure` |
 | Delegation | Structured `delegate_task` action |
 | Recovery event | `record_plan_action` |
 | Fresh recovery context | `start_isolated_recovery` |
@@ -37,7 +37,7 @@ Keep plan, objective, digest, and history state local to the manager or agent
 that owns it. Send all inter-agent work through structured transport. Include
 the required task-local context in every delegation.
 
-A successful `TaskStatus` refresh confirms liveness, not progress or approval.
+A successful `task.probe` liveness check confirms liveness, not progress or approval.
 The runtime spaces status probes using the last successful probe; do not create
 replacement tasks just because a worker is waiting. A delegated task waits in
 its worker type's queue until a free worker takes it; the runtime starts

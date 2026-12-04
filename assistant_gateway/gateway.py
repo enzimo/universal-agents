@@ -95,10 +95,6 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClient,
     GatewayManagerClientSettings,
 )
-from assistant_gateway.application.manager_commands import (
-    GatewayManagerCommandService,
-    GatewayManagerCommandSettings,
-)
 from assistant_gateway.application.manager_transitions import (
     GatewayManagerTransitionApplication,
     GatewayManagerTransitionSettings,
@@ -154,6 +150,7 @@ from assistant_gateway.application.task_progress import (
     GatewayTaskProgressSettings,
 )
 from assistant_gateway.application.thread_guidance import (
+    DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS,
     GatewayThreadGuidance,
     GatewayThreadGuidanceSettings,
 )
@@ -733,9 +730,9 @@ def _team_commands(
     team_services: GatewayTeamServices | None,
     *,
     references: GatewayPersonReferences,
+    timeout_seconds: float | None = None,
 ) -> GatewayTeamCommandService:
-    """People's commands that the team services answer (protocol 1, svc.team), one family
-    at a time (assistant_gateway.application.team_commands); tests pass ``team_services``.
+    """People's commands that the team services answer (protocol 1, svc.team); tests pass ``team_services``.
     ``references`` is the gateway's people copy writer, which makes a person's copy current
     before their command (assistant_gateway.people_directory_sync)."""
 
@@ -743,7 +740,11 @@ def _team_commands(
         team_services=team_services
         or MessageHostTeamServices(
             getattr(runtime, "message_host", None),
-            timeout_seconds=MANAGER_CONTROL_TIMEOUT_SECONDS,
+            timeout_seconds=(
+                MANAGER_CONTROL_TIMEOUT_SECONDS
+                if timeout_seconds is None
+                else timeout_seconds
+            ),
         ),
         references=references,
         request_ids=new_request_id,
@@ -954,6 +955,7 @@ def _gateway_protocol1_work_bridge(
         create_gateway_protocol1_work_bridge,
         jetstream_provider_for_message_host,
     )
+    from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 
@@ -1008,6 +1010,7 @@ def _gateway_protocol1_work_bridge(
         )
 
     scope = f"gateway:{message_host.runtime_id}:{config.manager.team_id}"
+    team_view_tasks = GatewayTeamViewTasks(config.manager.team_id, logger=logger)
     bridge = create_gateway_protocol1_work_bridge(
         team_id=config.manager.team_id,
         edge_ids=edge_ids,
@@ -1027,6 +1030,7 @@ def _gateway_protocol1_work_bridge(
         ),
         person_id_resolver=_person_references(config).person_id,
         tool_setup_repository=tool_setup_repository,
+        team_view_tasks=team_view_tasks,
         blob_store=gateway_blob_store(
             message_host,
             timeout_seconds=30.0,
@@ -1036,6 +1040,7 @@ def _gateway_protocol1_work_bridge(
         outbound_attachment_stager=_stage_outbound_blob,
         logger=logger,
     )
+    message_host.observe_team_tasks(team_view_tasks)
     message_host.attach_work_bridge(bridge)
     return bridge
 
@@ -1438,19 +1443,6 @@ class UserGateway:
             delivery_refs=schedule_delivery_refs,
             logger=logger,
         )
-        self._manager_commands = GatewayManagerCommandService(
-            settings=GatewayManagerCommandSettings(
-                instance_name=config.instance_name,
-                response_route=config.manager.response_queue_name,
-                timeout_seconds=MANAGER_CONTROL_TIMEOUT_SECONDS,
-                unavailable_text=transition_settings.unavailable_notice(),
-            ),
-            manager=self._manager_client,
-            request_context=self._request_context_service,
-            private_authorizer=self._private_authorizer,
-            id_generator=self._id_generator,
-            logger=logger,
-        )
         self._schedule_application = GatewayScheduleApplication(
             settings=GatewayScheduleSettings(
                 instance_name=config.instance_name,
@@ -1514,17 +1506,20 @@ class UserGateway:
         )
         # A busy thread's later messages are guidance for its running request.
         self._thread_guidance = GatewayThreadGuidance(
-            settings=GatewayThreadGuidanceSettings(
-                response_route=config.manager.response_queue_name,
-            ),
+            settings=GatewayThreadGuidanceSettings(),
             requests=self._request_service,
             sessions=self.session_repository,
             manager=self._manager_client,
             request_context=self._request_context_service,
             local_responses=self._local_responses,
-            render_envelope=self._delivery_presentation.render_envelope,
             event_output=self._event_output,
             clock=self._clock,
+            team_commands=_team_commands(
+                resolved_manager_runtime,
+                team_services,
+                references=ownership_bootstrap.people_directory,
+                timeout_seconds=DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS,
+            ),
             protocol1_work=self.protocol1_work_bridge,
             logger=logger,
         )
@@ -1548,10 +1543,11 @@ class UserGateway:
         self.access_inbox = build_gateway_access_inbox(
             config,
             identity_repository=self.identity_repository,
-            manager_client=self._manager_client,
             session_repository=self.session_repository,
             proactive_sessions=self.proactive_delivery,
             event_output=self._event_output,
+            protocol1_work=self.protocol1_work_bridge,
+            person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
             logger=logger,
         )
         # Upload cleanup, people's storage notices, storage on the Status page
@@ -1561,19 +1557,21 @@ class UserGateway:
         )
         self._task_progress_service = GatewayTaskProgressService(
             settings=GatewayTaskProgressSettings(
-                instance_name=config.instance_name,
-                response_route=config.manager.response_queue_name,
-                manager_named_agent_type=config.manager.named_agent_type,
-                request_timezone=config.user.timezone,
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
-                timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
             ),
             sessions=self._session_service,
             request_context=self._request_context_service,
             manager=self._manager_client,
             id_generator=self._id_generator,
             local_responses=self._local_responses,
+            team_commands=_team_commands(
+                resolved_manager_runtime,
+                team_services,
+                references=ownership_bootstrap.people_directory,
+                timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
+            ),
+            delivery_refs=schedule_delivery_refs,
             logger=logger,
         )
         self._secure_broker = (
@@ -1621,13 +1619,8 @@ class UserGateway:
         self.access_inbox.tool_setups = self._credential_workflow.tool_setups
         self._clarification_core = GatewayClarificationCore(
             settings=GatewayClarificationSettings(
-                instance_name=config.instance_name,
-                response_route=config.manager.response_queue_name,
-                manager_named_agent_type=config.manager.named_agent_type,
-                request_timezone=config.user.timezone,
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
-                parent_probe_timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
                 manager_unavailable_text=transition_settings.unavailable_notice(),
             ),
             requests=self._request_service,
@@ -1637,6 +1630,12 @@ class UserGateway:
             request_context=self._request_context_service,
             manager=self._manager_client,
             id_generator=self._id_generator,
+            team_commands=_team_commands(
+                resolved_manager_runtime,
+                team_services,
+                references=ownership_bootstrap.people_directory,
+                timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
+            ),
             protocol1_work=self.protocol1_work_bridge,
             is_agent_live=_live_agent_check(self._team_view),
             logger=logger,
@@ -1680,7 +1679,6 @@ class UserGateway:
         self._operational_controls = GatewayOperationalControlApplication(
             settings=GatewayOperationalControlSettings(
                 response_route=config.manager.response_queue_name,
-                manager_named_agent_type=config.manager.named_agent_type,
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
             ),
@@ -1688,13 +1686,14 @@ class UserGateway:
             request_context=self._request_context_service,
             requests=self._request_service,
             manager=self._manager_client,
-            manager_commands=self._manager_commands,
-            responses=self._response_coordinator,
             id_generator=self._id_generator,
             team_commands=_team_commands(
                 resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
             ),
             local_responses=self._local_responses,
+            private_authorizer=self._private_authorizer,
+            delivery_refs=schedule_delivery_refs,
+            blobs=_knowledge_blobs(resolved_manager_runtime, team=config.manager.team_id),
             logger=logger,
         )
         self.manager_transitions = GatewayManagerTransitionApplication(
@@ -1716,7 +1715,6 @@ class UserGateway:
             unmatched_credential_handler=(
                 self._response_coordinator.handle_unmatched_credential_request
             ),
-            late_guidance_status_handler=self._thread_guidance.handle_late_status,
         )
         self._team_lead = _bind_manager_client(self, self._team_view)
         self._interactive_submission_service = GatewayInteractiveSubmissionService(
@@ -1765,12 +1763,16 @@ class UserGateway:
             config,
             identity=self._identity_service,
             state_store=self.state_store,
-            manager_commands=self._manager_commands,
             broker=self._secure_broker,
             access_requests=self.access_inbox.requests,
             person_schedules=self._maintenance_schedules,
             clock=self._clock,
             personal_setup=self.access_inbox.personal_setup,
+            team_commands=_team_commands(
+                resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
+            ),
+            references=ownership_bootstrap.people_directory,
+            person_id_lookup=_person_references(config).person_id,
             team_data=_person_team_data(
                 resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
             ),

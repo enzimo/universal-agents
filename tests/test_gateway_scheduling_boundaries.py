@@ -85,7 +85,8 @@ def test_schedule_and_delivery_applications_do_not_import_host_or_infrastructure
         "httpx",
     )
     for relative_path in (
-        "assistant_gateway/application/manager_commands.py",
+        "assistant_gateway/application/team_commands.py",
+        "assistant_gateway/application/operational_control.py",
         "assistant_gateway/application/schedule_management.py",
         "assistant_gateway/application/deferred_delivery.py",
         "assistant_gateway/application/maintenance_schedules.py",

@@ -210,7 +210,7 @@ async def test_live_timed_wait_allows_b_meanwhile_resumes_a_and_runs_c() -> None
     """A pauses via real wait tool -> B answered meanwhile -> clock passes -> A resumes & reports -> C runs."""
 
     now_box = [BASE_TIME]
-    team_id = new_id("team_live_tw")
+    team_id = new_id("live_tw")
     manager_id = new_id("manager")
     task_a, task_b, task_c = new_id("task_a"), new_id("task_b"), new_id("task_c")
     model = _ScriptedLiveWaitModel()
@@ -287,7 +287,7 @@ async def test_live_timed_wait_due_while_b_is_running_holds_answer_then_resumes_
     """B is still running when A comes due: A's answer is held until B ends, then A resumes, then C runs."""
 
     now_box = [BASE_TIME]
-    team_id = new_id("team_tw_busy")
+    team_id = new_id("tw_busy")
     manager_id = new_id("manager")
     task_a, task_b, task_c = new_id("task_a"), new_id("task_b"), new_id("task_c")
     b_started = asyncio.Event()

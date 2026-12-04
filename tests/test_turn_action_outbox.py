@@ -155,7 +155,12 @@ async def test_normal_schedule_action_keeps_context_without_repair_anomaly(tmp_p
     info = manager.get_task_info(parent.task_id)
     info.meta.gateway_context = GatewayContext(
         canonical_user_id="user_outbox",
-        task_context=signed_task_token("user_outbox", team_id="test_team", roles=("owner",)),
+        task_context=signed_task_token(
+            "user_outbox",
+            team_id="test_team",
+            roles=("owner",),
+            root_task_id=parent.task_id,
+        ),
     )
     agent = _make_agent(tmp_path, task_manager=manager)
     agent._schedule_store = ScheduleStore(db_path=manager._db_path)
@@ -2768,29 +2773,34 @@ def test_delegation_preserves_user_scope_and_sends_one_interactive_wait_notifica
         )
     )
 
-    sent = [
-        call.kwargs["message"] for call in agent.team_comms.send_message.await_args_list
+    assert agent.team_comms.send_message.await_args_list == []
+    task_requests = [
+        f for f in p1.js.published if f.kind == "task.request" and not f.is_team_copy
     ]
-    delegated = next(
-        envelope for envelope in sent if isinstance(envelope.msg_content, Task)
-    )
+    assert len(task_requests) == 1
+    delegated_frame = task_requests[0]
+    delegated_task_id = str(delegated_frame.body["task_id"])
+    delegated_info = manager.get_task_info(delegated_task_id)
+    assert delegated_info is not None
     [notify_frame] = p1.js.person_notifies()
-    assert delegated.msg_meta.gateway_context.canonical_user_id == "usr_test_user"
-    assert delegated.msg_meta.gateway_context is not parent_info.meta.gateway_context
-    assert delegated.msg_meta.objective_id == "objective_compare_cars"
-    assert delegated.msg_meta.request_timezone == "America/Chicago"
+    assert delegated_info.meta.gateway_context.canonical_user_id == "usr_test_user"
+    assert delegated_info.meta.gateway_context is not parent_info.meta.gateway_context
+    assert delegated_info.meta.objective_id == "objective_compare_cars"
+    assert delegated_info.meta.request_timezone == "America/Chicago"
+    assert delegated_frame.body["work"]["objective_id"] == "objective_compare_cars"
+    assert delegated_frame.body["work"]["time_zone"] == "America/Chicago"
     assert notify_frame.body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "C" * 43}
     assert notify_frame.body["task_id"] == parent.task_id
 
     sent_again = asyncio.run(
         agent._notify_user_delegated_work_started(
             parent_task_id=parent.task_id,
-            delegated_task_id=delegated.msg_content.task_id,
+            delegated_task_id=delegated_task_id,
             target_named_agent_type="WebResearchAgent",
         )
     )
     assert sent_again is False
-    assert len(agent.team_comms.send_message.await_args_list) == 1
+    assert agent.team_comms.send_message.await_args_list == []
     assert len(p1.js.person_notifies()) == 1
 
 

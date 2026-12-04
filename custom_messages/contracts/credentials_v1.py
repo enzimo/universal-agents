@@ -1,8 +1,7 @@
 """credentials v1 contracts, independent of runtime hosts and SDKs."""
 
-from collections.abc import Mapping
 from datetime import datetime, timezone
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import Field
@@ -445,67 +444,3 @@ class SignupAutomationResult(BaseModel):
 
     def get_id(self) -> str:
         return self.signup_request_id
-
-
-def is_legacy_delegate_credential_refusal(
-    msg_content: Any,
-    msg_meta: Any,
-    msg_header: Any,
-) -> bool:
-    """True only for the exact legacy agent-to-agent delegate refusal kept until step 7a.
-
-    Every gateway-originated or forged ``SecureCredentialCollectionResult`` on a legacy NATS
-    subject is refused; only a refusal emitted by ``refuse_credential_request_from_delegate``
-    (``requester_type=AGENT_REQUESTER``, non-empty non-gateway ``from_agent_id``,
-    ``status="credential_unavailable"``, ``error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL``,
-    ``continue_task=True``, ``broker_session_id is None``, empty ``metadata``, and
-    no unexpected ``message``) remains allowed on non-lead worker queues until step 7a.
-    """
-
-    status: Any
-    error: Any
-    continue_task: Any
-    broker_session_id: Any
-    metadata: Any
-    message: Any
-    if isinstance(msg_content, SecureCredentialCollectionResult):
-        status = msg_content.status
-        error = msg_content.error
-        continue_task = msg_content.continue_task
-        broker_session_id = msg_content.broker_session_id
-        metadata = msg_content.metadata
-        message = msg_content.message
-    elif isinstance(msg_content, Mapping):
-        status = msg_content.get("status")
-        error = msg_content.get("error")
-        continue_task = msg_content.get("continue_task")
-        broker_session_id = msg_content.get("broker_session_id")
-        metadata = msg_content.get("metadata")
-        message = msg_content.get("message")
-    else:
-        return False
-
-    requester_type = (
-        msg_meta.get("requester_type")
-        if isinstance(msg_meta, Mapping)
-        else getattr(msg_meta, "requester_type", None)
-    )
-    from_agent_id = (
-        msg_header.get("from_agent_id")
-        if isinstance(msg_header, Mapping)
-        else getattr(msg_header, "from_agent_id", None)
-    )
-    metadata_empty = metadata is None or (isinstance(metadata, Mapping) and len(metadata) == 0)
-    message_ok = message in (None, "", DELEGATE_CREDENTIAL_REQUEST_REFUSAL)
-    return (
-        requester_type == RequesterType.AGENT_REQUESTER
-        and isinstance(from_agent_id, str)
-        and bool(from_agent_id.strip())
-        and from_agent_id.strip().lower() != "gateway"
-        and status == "credential_unavailable"
-        and error == DELEGATE_CREDENTIAL_REQUEST_REFUSAL
-        and continue_task is True
-        and broker_session_id is None
-        and metadata_empty
-        and message_ok
-    )

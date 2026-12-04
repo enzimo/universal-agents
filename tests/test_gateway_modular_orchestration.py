@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 from unittest.mock import AsyncMock
 
-from assistant_gateway.application.manager_commands import GatewayManagerCommandRequest
 from assistant_gateway.application.request_context import GatewayRequestRoute
 from assistant_gateway.application.private_resources import (
     PRIVATE_ACTION_UPDATE,
@@ -19,9 +18,7 @@ from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from assistant_gateway.application.request_context import GatewayCommandPerson
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
 
 
 def _config(tmp_path: Path) -> GatewayInstanceConfig:
@@ -226,6 +223,8 @@ class _DenyAuthorizer:
         self.requests: list[dict[str, Any]] = []
 
     def can_access(self, **kwargs: Any) -> bool:
+        if kwargs.get("resource_type") != RESOURCE_OBJECTIVE:
+            return True
         self.requests.append(kwargs)
         return False
 
@@ -242,14 +241,6 @@ class _CaptureTransport:
     ) -> None:
         self.durable.append((envelope, routing_key))
 
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        del envelope, routing_key
-
 
 @pytest.mark.asyncio
 async def test_manager_command_authorization_denies_before_publication(
@@ -264,34 +255,41 @@ async def test_manager_command_authorization_denies_before_publication(
         manager_transport=transport,
         private_authorizer=authorizer,
     )
+    called: list[tuple[str, dict[str, Any]]] = []
+
+    class _SpyTeamCommands:
+        async def request(self, kind: str, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            called.append((kind, dict(body)))
+            return {"outcome": "ok"}
+
+    gateway._operational_controls._team_commands = _SpyTeamCommands()  # type: ignore[assignment]
+    with gateway.state_store.identity_unit_of_work() as uow:
+        uow.identity.create_gateway_user(canonical_user_id="user_1", display_name="User One", timezone="UTC")
+        uow.identity.create_team_membership(canonical_user_id="user_1", team_id="team_modular", role="member")
+        uow.commit()
     session = gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conversation_1",
         manager_agent_id="manager_1",
         owner_canonical_user_id="user_1",
     )
-    command = ManagerRuntimeWorkCommand(
-        action="cancel",
-        scope="objective",
-        target_objective_id="objective_1",
-    )
 
     with pytest.raises(PermissionError, match="Private resource"):
-        await gateway._manager_commands.request(
-            GatewayManagerCommandRequest(
-                command=command,
-                session=session,
-                person=GatewayCommandPerson(
-                    canonical_user_id="user_1", team_id="team_modular", roles=("member",)
-                ),
-                route=GatewayRequestRoute(
-                    channel_name="telegram",
-                    user_id="external_1",
-                    chat_id="chat_1",
-                ),
-            )
+        await gateway._operational_controls.control_objective(
+            action="stop",
+            objective_id="objective_1",
+            expected_digest="a" * 64,
+            session_key=session.session_key,
+            conversation_id=session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name="telegram",
+                user_id="external_1",
+                chat_id="chat_1",
+                canonical_user_id="user_1",
+            ),
         )
 
+    assert called == []
     assert transport.durable == []
     assert authorizer.requests == [
         {

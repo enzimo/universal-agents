@@ -32,7 +32,7 @@ from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
 )
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType
 from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 from tests.application_test_doubles import application_from as GatewayApplicationFacade
@@ -324,19 +324,6 @@ class _ManagerTransport:
         self.gateway: UserGateway | None = None
         self.durable: list[MessageEnvelope] = []
         self.protocol1_frames: list[CapturedProtocol1Frame] = []
-
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        del routing_key
-        if isinstance(envelope.msg_content, TaskStatus):
-            assert self.gateway is not None
-            await self.gateway._manager_client.handle_response(
-                envelope.model_copy(update={
-                    "msg_content": envelope.msg_content.model_copy(update={
-                        "status_type": MessageMetaType.RESPONSE, "is_known_task": True,
-                    }),
-                    "msg_header": MessageHeader(from_agent_id="manager_agent_1"),
-                })
-            )
 
     async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
         if captured.kind not in ("task.request", "task.answer"):

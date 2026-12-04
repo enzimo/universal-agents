@@ -425,7 +425,7 @@ async def _run_power_loss_scenario(
     first_agent_id = new_id("worker_first")
     second_agent_id = new_id("worker_second") if different_instance_id else first_agent_id
     task_id = new_id("task_pl")
-    reply_route = f"{team_id}_agent_pl_reply_{new_id('r')}"
+    reply_route = new_id("plreply")
     db_path = tmp_path / "runtime.db"
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
@@ -505,44 +505,109 @@ async def _run_power_loss_scenario(
                         same_role_takeover=True,
                     )
                     set_agent_ref(agent2)
-                    async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]) as client2:
-                        replies = await client2.subscribe_route(reply_route)
+                    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+
+                    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+                    from custom_messages.wire.queues import agent_consumers
+                    from custom_transport.protocol1.contract_files import transport as contract_transport
+                    from tests.live_protocol1_work_support import (
+                        ensure_live_protocol1_streams,
+                        start_live_agent_protocol1_work,
+                    )
+
+                    async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]):
                         agent2_task = await _start_agent(agent2)
                         second_agent_tasks.append((agent2, agent2_task))
+                        js2 = agent2._ensure_nats_transport_adapter()._js
+                        assert js2 is not None
+                        await ensure_live_protocol1_streams(
+                            js2, team_id, agent_ids=[second_agent_id, reply_route]
+                        )
+                        p1_handle2 = await start_live_agent_protocol1_work(
+                            agent2,
+                            js=js2,
+                            tmp_path=tmp_path / "p1_second",
+                            default_edge="web",
+                            subscribe_inbox=True,
+                            subscribe_control=False,
+                        )
+                        transport_p1 = contract_transport()
+                        reply_cons = next(
+                            c
+                            for c in agent_consumers(transport_p1, team_id, reply_route, DEFAULT_PARTITION_COUNT)
+                            if c.config["durable_name"].startswith("agent~")
+                        )
+                        reply_sub = await js2.pull_subscribe(
+                            reply_cons.config["filter_subject"],
+                            durable=reply_cons.config["durable_name"],
+                            stream=reply_cons.stream,
+                            config=ConsumerConfig(
+                                durable_name=reply_cons.config["durable_name"],
+                                filter_subject=reply_cons.config["filter_subject"],
+                                ack_policy=AckPolicy.EXPLICIT,
+                                deliver_policy=DeliverPolicy.ALL,
+                            ),
+                        )
 
-                        if resume_offset is not None:
-                            # Restarted BEFORE resume_at: task must stay WAITING and not answer early.
-                            await _wait_for(
-                                lambda: (info := agent2.task_manager.get_task_info(task_id)) is not None
-                                and info.state == ProgressState.WAITING
-                                and (get_human_interaction_blocker(agent2.task_manager, task_id) or {}).get("kind")
-                                == "timed_wait",
-                                timeout=10.0,
-                            )
-                            await asyncio.sleep(0.4)
-                            assert second_model.answer_calls == 0
-                            assert agent2.task_manager.get_task_info(task_id).state == ProgressState.WAITING
-                            if different_instance_id:
-                                owners = [owner for owner, _ in _snapshot_runtime_rows(db_path)]
-                                assert first_agent_id not in owners and second_agent_id in owners
+                        async def _fetch_p1_reply(timeout: float) -> Task:
+                            deadline = asyncio.get_running_loop().time() + timeout
+                            while True:
+                                remaining = deadline - asyncio.get_running_loop().time()
+                                if remaining <= 0:
+                                    raise asyncio.TimeoutError(f"Timed out waiting for response for {task_id}")
+                                try:
+                                    msgs = await reply_sub.fetch(1, timeout=min(0.5, remaining))
+                                except Exception:
+                                    continue
+                                for msg in msgs:
+                                    await msg.ack()
+                                    frame = json.loads(msg.data.decode("utf-8"))
+                                    body = frame.get("body") or {}
+                                    if frame.get("kind") == "task.result" and body.get("task_id") == task_id:
+                                        outcome = body.get("outcome") or {}
+                                        answer_block = outcome.get("answer") or {}
+                                        return Task(
+                                            task_id=task_id,
+                                            task_type=MessageMetaType.RESPONSE,
+                                            answer=answer_block.get("text") if isinstance(answer_block, dict) else None,
+                                        )
 
-                            # Move clock past resume_at and wake the real scheduler loop.
-                            now_box[0] = BASE_TIME + resume_offset
-                            if agent2._scheduler_wake is not None:
-                                agent2._scheduler_wake.set()
+                        try:
+                            if resume_offset is not None:
+                                # Restarted BEFORE resume_at: task must stay WAITING and not answer early.
+                                await _wait_for(
+                                    lambda: (info := agent2.task_manager.get_task_info(task_id)) is not None
+                                    and info.state == ProgressState.WAITING
+                                    and (get_human_interaction_blocker(agent2.task_manager, task_id) or {}).get("kind")
+                                    == "timed_wait",
+                                    timeout=10.0,
+                                )
+                                await asyncio.sleep(0.4)
+                                assert second_model.answer_calls == 0
+                                assert agent2.task_manager.get_task_info(task_id).state == ProgressState.WAITING
+                                if different_instance_id:
+                                    owners = [owner for owner, _ in _snapshot_runtime_rows(db_path)]
+                                    assert first_agent_id not in owners and second_agent_id in owners
 
-                        reply = await _wait_for_task_reply(replies, task_id, timeout=15.0)
-                        await _wait_for(lambda: agent2.task_manager.get_task_info(task_id) is None, timeout=10.0)
-                        # Confirm no duplicate reply arrives.
-                        with pytest.raises(asyncio.TimeoutError):
-                            await replies.get(timeout=0.4)
+                                # Move clock past resume_at and wake the real scheduler loop.
+                                now_box[0] = BASE_TIME + resume_offset
+                                if agent2._scheduler_wake is not None:
+                                    agent2._scheduler_wake.set()
 
-                        archived = agent2.task_manager.get_task_from_db(task_id)
-                        assert archived is not None and archived["status"] == ProgressState.COMPLETED.value
-                        # Reconstruct budget from archived execution history: still charged once (5 minutes).
-                        assert WaitLedger.from_history(archived["main_task"]).total_minutes == 5
-                        assert second_model.wait_calls == 0
-                        assert second_model.answer_calls == 1
+                            reply = await _fetch_p1_reply(timeout=15.0)
+                            await _wait_for(lambda: agent2.task_manager.get_task_info(task_id) is None, timeout=10.0)
+                            # Confirm no duplicate reply arrives.
+                            with pytest.raises(asyncio.TimeoutError):
+                                await _fetch_p1_reply(timeout=0.4)
+
+                            archived = agent2.task_manager.get_task_from_db(task_id)
+                            assert archived is not None and archived["status"] == ProgressState.COMPLETED.value
+                            # Reconstruct budget from archived execution history: still charged once (5 minutes).
+                            assert WaitLedger.from_history(archived["main_task"]).total_minutes == 5
+                            assert second_model.wait_calls == 0
+                            assert second_model.answer_calls == 1
+                        finally:
+                            await p1_handle2.stop()
                         # Stop agent2 before leaving own_nats_server_process so its graceful shutdown talks to live NATS.
                         await _stop_agents(second_agent_tasks)
                         second_agent_tasks.clear()

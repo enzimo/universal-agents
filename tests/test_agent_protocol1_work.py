@@ -1426,7 +1426,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
 
         drain_calls: list[tuple[str, int]] = []
 
-        async def drain_agent(_agent: Any, reason: str) -> None:
+        async def drain_agent(_agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
             drain_calls.append((reason, threading.get_ident()))
 
         host = AgentProcessHost(
@@ -1911,15 +1911,13 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     from unittest.mock import AsyncMock
 
     from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
-    from custom_agents.manager_control_runtime import _runtime_work_scope_matches, _task_owner_matches
     from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
     from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
-    from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
     from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
     from custom_messages.contracts.delivery_v1 import UserNotification
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskProgressStatus, TaskQuery
+    from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
     from custom_messages.enums import MessageMetaType, RequesterType
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.subjects import NatsSubjectMapper
@@ -1985,7 +1983,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         user_queue_postfix="user_queue",
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
-        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=3)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=3)),
     )
     dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
     gw_ctx = GatewayContext(
@@ -2175,14 +2173,13 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageHeader(from_agent_id="lead_1"),
         is_team_lead=True,
     )
-    # Valid delegate refusal IS accepted on a non-lead worker until step 7a.
-    assert not _is_legacy_moved_gateway_delivery(
+    # Step 7a: all delegate credential/signup wrappers and delegated Tasks are refused on legacy NATS.
+    assert _is_legacy_moved_gateway_delivery(
         valid_delegate_refusal,
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="lead_1"),
         is_team_lead=False,
     )
-    # Missing DELEGATE_CREDENTIAL_REQUEST_REFUSAL or continue_task=False is refused even on a worker.
     assert _is_legacy_moved_gateway_delivery(
         SecureCredentialCollectionResult(
             credential_request_id="c_bad_refusal",
@@ -2197,7 +2194,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageHeader(from_agent_id="lead_1"),
         is_team_lead=False,
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         SecureCredentialCollectionRequest(
             credential_request_id="c_delegate",
             service_name="github",
@@ -2208,7 +2205,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="worker_1"),
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         SignupAutomationRequest(
             service_name="github",
             signup_url="https://github.com/signup",
@@ -2218,8 +2215,35 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         MessageHeader(from_agent_id="worker_1"),
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    # Step 8 refuses all TaskSteering (including on deleted .operational); Step 9 refuses
+    # AccessRequestResolvedV1; only Step 10 (ScheduledMessage) remains allowed.
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    assert _is_legacy_moved_gateway_delivery(
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        transport_subject=f"{TEAM}.operational",
+    )
+    assert _is_legacy_moved_gateway_delivery(
+        AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+        ),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
 
@@ -2231,33 +2255,6 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     adapter._nc = SimpleNamespace()  # avoid connecting
     with pytest.raises(RuntimeError, match="moved to protocol 1"):
         asyncio.run(adapter.publish(envelope=n_env, routing_key=f"{TEAM}_user_queue"))
-
-    # 5. Step 8 manager_control_runtime matches protocol 1 tasks by delivery_ref when session_key is absent.
-    p1_task_info = SimpleNamespace(
-        owner_person_id="alice",
-        task=SimpleNamespace(task_id="task_root_1"),
-        meta=MessageMeta(
-            conversation_id="conv_1",
-            gateway_context=GatewayContext(delivery_ref=dref, delivery_mode="interactive"),
-        ),
-    )
-    progress_req = TaskProgressStatus(
-        status_type=MessageMetaType.REQUEST,
-        canonical_user_id="alice",
-        session_key="web:alice:main",
-        conversation_id="conv_1",
-    )
-    assert _task_owner_matches(p1_task_info, progress_req, request_delivery_ref=dref) is True
-    assert _task_owner_matches(p1_task_info, progress_req, request_delivery_ref="dr_other") is False
-
-    work_cmd = ManagerRuntimeWorkCommand(
-        action="cancel",
-        scope="session",
-        session_key="web:alice:main",
-        canonical_user_id="alice",
-    )
-    assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref=dref) is True
-    assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref="dr_other") is False
 
 
 def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_all_callers(
@@ -2321,7 +2318,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
         _logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
-        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_version=2)),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=2)),
         team_comms=SimpleNamespace(send_message=legacy_send),
     )
 
@@ -2520,6 +2517,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
         fake_host,
         inbox_ready=lambda: True,
         on_admitted=lambda: schedule_pending_work(agent),
+        emit_claim_on_admit=False,
     )
 
     token = signed_task_token("alice", team_id=agent.team_id, roles=("member",), root_task_id="task_par_1")
@@ -2771,7 +2769,7 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
     from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
     from runtime_settings.instance_layout import InstanceLayout
 
-    async def _noop_drain(_agent: Any, _reason: str) -> None:
+    async def _noop_drain(_agent: Any, _reason: str, *, cause: str = "other_message_contract") -> None:
         return None
 
     host = AgentProcessHost(
@@ -4083,5 +4081,127 @@ async def test_send_task_cancel_response_routes_through_protocol1_work_bridge() 
     assert enqueued[0]["delivery_ref"] == dref
     assert enqueued[0]["task"].task_id == "task_cancel_p1_1"
     assert enqueued[0]["task"].task_state[-1][0] == ProgressState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_agent_protocol1_bridge_dispatches_access_decision_and_threads_taken_over_from(
+    tmp_path: Path,
+) -> None:
+    """AgentProtocol1WorkBridge.handle_control_delivery decodes access.decision, runs on_access_decision
+    on the agent loop, threads taken_over_from_agent_id (C01), and records replay."""
+
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from tests import message_contract_support as contract_fixtures
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    clock = _FakeClock()
+    trust = contract_fixtures.trust_store()
+    _lead_id = example_identity("lead-host-1", "test-lead-key-1", 3, sessions={"lead": "s-lead-1"})
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_bridge_ad.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"{TEAM}:agent:lead_new")
+
+    seen: list[tuple[DecodedAccessDecision, Optional[str], str]] = []
+    loop_invocations = 0
+
+    async def _run_on_agent_loop(work: Any) -> Any:
+        nonlocal loop_invocations
+        loop_invocations += 1
+        return await work()
+
+    async def _on_access_decision(
+        decoded: DecodedAccessDecision,
+        verified: Any,
+        admission: ReplayAdmission,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        seen.append((decoded, taken_over_from_agent_id, verified.frame.audience.id))
+        return replay_ledger.record_standalone(admission)
+
+    async def _noop_task_request(_decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
+        return replay_ledger.record_standalone(admission)
+
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _BindOnlyFakeJetStream(),
+        owner_scope=f"{TEAM}:agent:lead_new",
+        identity_provider=lambda: _lead_id,
+        clock=lambda: clock.now,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead_new",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: _lead_id,
+        on_task_request=_noop_task_request,
+        on_access_decision=_on_access_decision,
+        run_on_agent_loop=_run_on_agent_loop,
+        clock=lambda: clock.now,
+    )
+
+    def _make_delivery(target_agent_id: str, req_id: str) -> DurableDelivery:
+        body = {
+            "request_id": req_id,
+            "task_id": "task_bridge_1",
+            "status": {"state": "granted", "level": "write", "lifetime": "until_revoked"},
+        }
+        audience = {
+            "installation": INSTALLATION,
+            "team": TEAM,
+            "target": "agent",
+            "id": target_agent_id,
+        }
+        signed = sign_durable_frame(
+            identity=ts_id,
+            kind="access.decision",
+            team=TEAM,
+            body=body,
+            audience=audience,
+            issued_at=clock.now,
+        )
+        subject = signed.subject
+        receiver = Receiver(INSTALLATION, TEAM, "agent", target_agent_id, "lead-host-1", agent_role="lead")
+        verified = verify_frame(
+            signed.frame_bytes,
+            arrived_on=subject,
+            trust=trust,
+            receiver=receiver,
+            replay=lambda _key: None,
+            now=clock.now,
+            stored_at=clock.now,
+            headers=signed.headers,
+        )
+        admission = ReplayAdmission.from_verified(
+            f"{TEAM}:agent:{target_agent_id}",
+            verified,
+            now=clock.now,
+        )
+        return DurableDelivery(
+            verified=verified,
+            admission=admission,
+            message=None,
+            stored_at=clock.now,
+            arrived_on=subject,
+        )
+
+    own_status = await bridge.handle_control_delivery(_make_delivery("lead_new", "req_own"))
+    taken_over_status = await bridge.handle_control_delivery(
+        _make_delivery("lead_gone", "req_gone"),
+        taken_over_from_agent_id="lead_gone",
+    )
+
+    assert own_status is ReplayStatus.NEW
+    assert taken_over_status is ReplayStatus.NEW
+    assert loop_invocations == 2
+    assert len(seen) == 2
+    assert seen[0][0].request_id == "req_own"
+    assert seen[0][1] is None
+    assert seen[0][2] == "lead_new"
+    assert seen[1][0].request_id == "req_gone"
+    assert seen[1][1] == "lead_gone"
+    assert seen[1][2] == "lead_gone"
 
 

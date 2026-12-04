@@ -101,7 +101,7 @@ from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.live import LiveHost, answer_headers, utc_now
 from storage.access_repository import AccessRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from team_services.blobs import LEAD_HOST_ROLE, BlobService
+from team_services.blobs import BlobService
 from team_services.people import GATEWAY_ROLE, command_person
 from team_services.service import OperationFamily
 
@@ -299,6 +299,8 @@ class _DepartureRun:
     next_seq: int = 1
     blob_failed: bool = False
     blob_error: Optional[str] = None
+    custody_failed: bool = False
+    custody_error: Optional[str] = None
     initial_done: asyncio.Event = None  # type: ignore[assignment]
     initial_reply: Optional[PersonDataDeleteReply] = None
     initial_error: Optional[Exception] = None
@@ -2387,6 +2389,7 @@ class TeamPersonDepartureService:
         live_fn: Callable[[], Optional[LiveHost]],
         people: PeopleDirectory,
         blobs: Optional[BlobService] = None,
+        custody: Optional[Any] = None,
         access_repository: Optional[AccessRepository] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         delete_budget_seconds: float = DEFAULT_DELETE_BUDGET_SECONDS,
@@ -2398,6 +2401,7 @@ class TeamPersonDepartureService:
         self._live_fn = live_fn
         self._people = people
         self._blobs = blobs
+        self._custody = custody
         self._access = access_repository
         self._clock = clock
         self._delete_budget_seconds = max(0.0, float(delete_budget_seconds))
@@ -2500,7 +2504,17 @@ class TeamPersonDepartureService:
                 return run.initial_reply
         if run.blob_failed and self._blobs is not None and not self._stopping:
             await self._run_blob_deletion(run)
-        if run.blob_failed:
+        if run.custody_failed and self._custody is not None and not self._stopping:
+            await self._run_custody_departure(run)
+        if run.blob_failed or run.custody_failed:
+            error_parts = [
+                part
+                for part in (
+                    run.blob_error if run.blob_failed else None,
+                    run.custody_error if run.custody_failed else None,
+                )
+                if part
+            ]
             return PersonDataDeleteReply(
                 outcome="runtime_error",
                 owners_removed=run.owners_removed,
@@ -2508,7 +2522,9 @@ class TeamPersonDepartureService:
                 blobs_kept=run.blobs_kept,
                 dlq_copies_deleted=run.dlq_copies_deleted,
                 dlq_copies_kept=run.dlq_copies_kept,
-                message=run.blob_error or "Blob deletion failed and remains queued for retry.",
+                message=_short_message("; ".join(error_parts))
+                if error_parts
+                else "Departed-person cleanup failed and remains queued for retry.",
             )
         return PersonDataDeleteReply(
             outcome="retry_later",
@@ -2550,6 +2566,26 @@ class TeamPersonDepartureService:
             run.blob_error = None
         return None
 
+    async def _run_custody_departure(self, run: _DepartureRun) -> None:
+        """Run task custody departure into ``run``; record failure for caller retry instead of swallowing (F27)."""
+
+        if self._custody is None:
+            return
+        try:
+            await self._custody.depart_person(run.person_ref)
+        except Exception as exc:
+            run.custody_failed = True
+            run.custody_error = _short_message(f"Task custody cleanup failed: {exc}")
+            self._logger.exception(
+                "Departed-person task custody cleanup raised unexpectedly; continuing dead-letter scan. "
+                "event=team_delete_person_data_custody_failed team=%s person_id=%s",
+                self._team_id,
+                run.person_id,
+            )
+        else:
+            run.custody_failed = False
+            run.custody_error = None
+
     async def _execute_initial_run(self, run: _DepartureRun) -> PersonDataDeleteReply:
         keep_registered = False
         try:
@@ -2558,8 +2594,10 @@ class TeamPersonDepartureService:
                 run.initial_reply = refused
                 return refused
 
-            # F4/FA-2: Always run the dead-letter raw-copy scan even when blob deletion reported an error,
-            # preserving pending blob retries and returning combined counts.
+            await self._run_custody_departure(run)
+
+            # F4/FA-2: Always run the dead-letter raw-copy scan even when blob/custody cleanup reported an error,
+            # preserving pending retries and returning combined counts.
             started = time.monotonic()
             finished = await self._scan_dlq_segment(run, budget_seconds=self._delete_budget_seconds)
             while finished and run.needs_rescan and not self._stopping:
@@ -2568,7 +2606,15 @@ class TeamPersonDepartureService:
                 remaining = max(0.0, self._delete_budget_seconds - (time.monotonic() - started))
                 finished = await self._scan_dlq_segment(run, budget_seconds=remaining)
             if finished:
-                if run.blob_failed:
+                if run.blob_failed or run.custody_failed:
+                    error_parts = [
+                        part
+                        for part in (
+                            run.blob_error if run.blob_failed else None,
+                            run.custody_error if run.custody_failed else None,
+                        )
+                        if part
+                    ]
                     reply = PersonDataDeleteReply(
                         outcome="runtime_error",
                         owners_removed=run.owners_removed,
@@ -2576,15 +2622,20 @@ class TeamPersonDepartureService:
                         blobs_kept=run.blobs_kept,
                         dlq_copies_deleted=run.dlq_copies_deleted,
                         dlq_copies_kept=run.dlq_copies_kept,
-                        message=run.blob_error,
+                        message=_short_message("; ".join(error_parts))
+                        if error_parts
+                        else "Departed-person cleanup failed and remains queued for retry.",
                     )
                     run.initial_reply = reply
                     self._logger.warning(
-                        "Departed-person dead-letter scan finished, but blob deletion had errors queued for retry. "
-                        "event=team_delete_person_data_partial_blob_error team=%s person_id=%s "
-                        "owners_removed=%s blobs_deleted=%s blobs_kept=%s dlq_copies_deleted=%s dlq_copies_kept=%s",
+                        "Departed-person dead-letter scan finished, but blob or custody cleanup had errors queued for retry. "
+                        "event=team_delete_person_data_partial_error team=%s person_id=%s "
+                        "blob_failed=%s custody_failed=%s owners_removed=%s blobs_deleted=%s "
+                        "blobs_kept=%s dlq_copies_deleted=%s dlq_copies_kept=%s",
                         self._team_id,
                         run.person_id,
+                        run.blob_failed,
+                        run.custody_failed,
                         run.owners_removed,
                         run.blobs_deleted,
                         run.blobs_kept,
@@ -2641,12 +2692,23 @@ class TeamPersonDepartureService:
 
             keep_registered = True
             run.continuation_task = asyncio.create_task(self._run_continuation(run))
-            outcome = "runtime_error" if run.blob_failed else "retry_later"
-            msg = (
-                f"{run.blob_error} Dead-letter raw-copy scan reached its time budget and continues in the background."
-                if run.blob_failed and run.blob_error
-                else "Dead-letter raw-copy scan reached its time budget and continues in the background."
-            )
+            error_parts = [
+                part
+                for part in (
+                    run.blob_error if run.blob_failed else None,
+                    run.custody_error if run.custody_failed else None,
+                )
+                if part
+            ]
+            has_failure = run.blob_failed or run.custody_failed
+            outcome = "runtime_error" if has_failure else "retry_later"
+            budget_suffix = "Dead-letter raw-copy scan reached its time budget and continues in the background."
+            if has_failure and error_parts:
+                msg = _short_message(f"{'; '.join(error_parts)} {budget_suffix}")
+            elif has_failure:
+                msg = f"Departed-person cleanup failed and remains queued for retry. {budget_suffix}"
+            else:
+                msg = budget_suffix
             reply = PersonDataDeleteReply(
                 outcome=outcome,
                 owners_removed=run.owners_removed,
@@ -2826,42 +2888,28 @@ class TeamPersonDataOperations:
         if certificate is None:
             return {"outcome": "not_allowed", "message": "Sender certificate is missing."}
 
-        roles = set(certificate.roles)
-        is_gateway = GATEWAY_ROLE in roles
-        if is_gateway:
-            check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
-            if check.person is None:
-                return {"outcome": "not_allowed", "message": _short_message(check.reason)}
-            if not is_administrator(check.person.roles):
-                self._logger.warning(
-                    "Refused team.delete_person_data from a non-administrator. "
-                    "event=team_delete_person_data_admin_required team=%s person_id=%s",
-                    self._departure.team_id,
-                    check.person.person_id,
-                )
-                return {
-                    "outcome": "not_allowed",
-                    "message": "Only an administrator may delete a departed person's team data.",
-                }
-        elif LEAD_HOST_ROLE not in roles:
+        if GATEWAY_ROLE not in set(certificate.roles):
             return {
                 "outcome": "not_allowed",
-                "message": "Only the gateway or the team's lead host may delete a departed person's team data.",
+                "message": "Only the gateway may delete a departed person's team data.",
+            }
+        check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
+        if check.person is None:
+            return {"outcome": "not_allowed", "message": _short_message(check.reason)}
+        if not is_administrator(check.person.roles):
+            self._logger.warning(
+                "Refused team.delete_person_data from a non-administrator. "
+                "event=team_delete_person_data_admin_required team=%s person_id=%s",
+                self._departure.team_id,
+                check.person.person_id,
+            )
+            return {
+                "outcome": "not_allowed",
+                "message": "Only an administrator may delete a departed person's team data.",
             }
 
         body = verified.raw["body"]
         raw_delivery_refs = body.get("delivery_refs")
-        if raw_delivery_refs is not None and not is_gateway:
-            self._logger.warning(
-                "Refused team.delete_person_data carrying delivery_refs from a non-gateway sender. "
-                "event=team_delete_person_data_delivery_refs_gateway_only team=%s runtime=%s",
-                self._departure.team_id,
-                certificate.runtime,
-            )
-            return {
-                "outcome": "not_allowed",
-                "message": "Only an administrator through the gateway may supply delivery references.",
-            }
         delivery_refs = (
             tuple(str(ref) for ref in raw_delivery_refs if isinstance(ref, str) and ref)
             if isinstance(raw_delivery_refs, list)

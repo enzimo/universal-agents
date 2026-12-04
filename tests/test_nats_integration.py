@@ -20,9 +20,10 @@ from custom_agents.structured_llm_messages import (
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_transport.base import SubscriptionDelivery
+from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
 from live_nats_client import (
@@ -90,7 +91,10 @@ async def test_can_publish_and_consume_direct_task_message() -> None:
     async with LiveNatsClient(team_id) as client:
         queue = await client.subscribe_route(route)
         envelope = MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="Integration test task"),
+            msg_content=ScheduledMessage(
+                schedule_id="sched_direct_test",
+                payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Integration test task"),
+            ),
             msg_meta=MessageMeta(from_agent_name="TestAgent"),
             msg_header=MessageHeader(from_agent_id="test_agent_001", to_routing_path=route, agent_signature=""),
         )
@@ -98,18 +102,17 @@ async def test_can_publish_and_consume_direct_task_message() -> None:
         await client.publish(route, envelope)
         delivered = await queue.get(timeout=5)
 
-        assert isinstance(delivered.msg_content, Task)
-        assert delivered.msg_content.problem_statement == "Integration test task"
+        assert isinstance(delivered.msg_content, ScheduledMessage)
+        assert delivered.msg_content.payload.problem_statement == "Integration test task"
         assert delivered.msg_header.to_routing_path == route
 
 
-async def test_access_decision_wakes_the_requester_durably() -> None:
-    """The gateway's "request decided" message reaches the waiting agent's route."""
+async def test_legacy_access_request_resolved_is_refused_on_legacy_nats() -> None:
+    """Step 9 moves access resolution notices to protocol 1; legacy NATS refuses AccessRequestResolvedV1."""
 
     team_id = new_id("nats_awake")
     requester = new_id("agent")
     async with LiveNatsClient(team_id) as client:
-        queue = await client.subscribe_route(requester)
         resolved = AccessRequestResolvedV1(
             message_id=new_id("access_resolved"),
             team_id=team_id,
@@ -131,44 +134,16 @@ async def test_access_decision_wakes_the_requester_durably() -> None:
             ),
         )
 
-        await client.publish(requester, envelope, durable=True)
-        delivered = await queue.get(timeout=5)
-
-        assert isinstance(delivered.msg_content, AccessRequestResolvedV1)
-        assert delivered.msg_content.request_id == resolved.request_id
-        assert delivered.msg_header.to_routing_path == requester
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await client.publish(requester, envelope, durable=True)
 
 
-async def test_core_operational_fanout_is_not_replayed() -> None:
+async def test_operational_subject_and_flag_are_removed() -> None:
+    """Step 8 deletes the legacy .operational subject and TransportPublishOptions.operational."""
     team_id = new_id("nats_ops")
     mapper = NatsSubjectMapper(team_id=team_id)
-    async with LiveNatsClient(team_id) as client:
-        envelope = MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="live only"),
-            msg_meta=MessageMeta(from_agent_name="TestAgent"),
-            msg_header=MessageHeader(
-                from_agent_id="test_agent_001",
-                to_routing_path="__all_agents__",
-                agent_signature="",
-            ),
-        )
-        await client.publish("__all_agents__", envelope, operational=True, durable=False)
-
-        received = asyncio.Queue()
-
-        async def handler(delivery) -> None:
-            await received.put(delivery.envelope)
-            await delivery.ack()
-
-        await client.adapter.subscribe_subject(
-            name="late-operational-subscriber",
-            subject=mapper.operational_subject(),
-            handler=handler,
-            delivery=SubscriptionDelivery.CORE,
-        )
-
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(received.get(), timeout=0.5)
+    assert not hasattr(mapper, "operational_subject")
+    assert not hasattr(TransportPublishOptions(), "operational")
 
 
 async def test_named_type_work_is_buffered_until_worker_subscription() -> None:
@@ -181,7 +156,10 @@ async def test_named_type_work_is_buffered_until_worker_subscription() -> None:
         )
         client.adapter.mapper = client.mapper
         envelope = MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="buffered work"),
+            msg_content=ScheduledMessage(
+                schedule_id="sched_buffered_work",
+                payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="buffered work"),
+            ),
             msg_meta=MessageMeta(from_agent_name="TestAgent", to_named_agent_type="CodeWritingAgent"),
             msg_header=MessageHeader(from_agent_id="test_agent_001", to_routing_path=named_queue, agent_signature=""),
         )
@@ -190,21 +168,31 @@ async def test_named_type_work_is_buffered_until_worker_subscription() -> None:
         queue = await client.subscribe_route(named_queue)
         delivered = await queue.get(timeout=5)
 
-        assert isinstance(delivered.msg_content, Task)
-        assert delivered.msg_content.problem_statement == "buffered work"
+        assert isinstance(delivered.msg_content, ScheduledMessage)
+        assert delivered.msg_content.payload.problem_statement == "buffered work"
 
 
 async def test_universal_agent_receives_nats_task_and_replies(tmp_path) -> None:
-    from custom_agents.strands_agent import UniversalAgent
+    import json
 
-    team_id = new_id("nats_agent")
-    response_route = new_id("requester")
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        publish_live_protocol1_task_request,
+        start_live_agent_protocol1_work,
+    )
+
+    team_id = new_id("na")
     fake_model = FakeStrandsAgent(_response("nats agent ok"))
     agent_task = None
     transport = resolve_live_transport_settings()
 
     async with LiveNatsClient(team_id, transport=transport) as client:
-        response_queue = await client.subscribe_route(response_route)
         with patch("custom_agents.strands_agent.Agent", return_value=fake_model), patch(
             "custom_agents.strands_agent.UniversalAgent._configure_model",
             return_value=MagicMock(),
@@ -219,43 +207,63 @@ async def test_universal_agent_receives_nats_task_and_replies(tmp_path) -> None:
                 skills_enabled=False,
                 task_manager=TaskManager(db_path=str(tmp_path / "nats-agent.db")),
             )
+            created_streams: list[str] = []
+            lead_p1 = None
+            edge_sub = None
             try:
                 assert agent.task_manager._db_path == str(tmp_path / "nats-agent.db")
                 agent_task = asyncio.create_task(agent.connect())
                 deadline = asyncio.get_running_loop().time() + 10
                 while asyncio.get_running_loop().time() < deadline:
-                    if getattr(agent, "_operational_exchange_name", None):
+                    if getattr(agent, "_worker_ready", False):
                         break
                     await asyncio.sleep(0.05)
                 else:
                     raise AssertionError("Agent did not finish NATS setup.")
 
-                envelope = MessageEnvelope(
-                    msg_content=Task(
-                        task_id=new_id("task"),
-                        task_type=MessageMetaType.REQUEST,
-                        problem_statement="Reply with nats agent ok.",
-                    ),
-                    msg_meta=MessageMeta(
-                        from_agent_name="live-nats-test",
-                        requester_type=RequesterType.AGENT_REQUESTER,
-                        is_response_requested=True,
-                        msg_correlation_id=new_id("corr"),
-                    ),
-                    msg_header=MessageHeader(
-                        from_agent_id="live-nats-test",
-                        to_routing_path=agent.id,
-                        response_routing_key=response_route,
-                        agent_signature="",
+                js = agent._ensure_nats_transport_adapter()._js
+                created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=(agent.id,))
+                lead_p1 = await start_live_agent_protocol1_work(
+                    agent, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+                )
+                tr = contract_transport()
+                cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await js.pull_subscribe(
+                    cons.config["filter_subject"],
+                    durable=cons.config["durable_name"],
+                    stream=edge_stream_name(tr, team_id),
+                    config=ConsumerConfig(
+                        durable_name=cons.config["durable_name"],
+                        filter_subject=cons.config["filter_subject"],
+                        ack_policy=AckPolicy.EXPLICIT,
+                        deliver_policy=DeliverPolicy.ALL,
                     ),
                 )
-                await client.publish(agent.id, envelope, durable=True)
-                response = await response_queue.get(timeout=20)
-
-                assert isinstance(response.msg_content, Task)
-                assert response.msg_content.task_type == MessageMetaType.RESPONSE
-                assert response.msg_content.answer == "nats agent ok"
+                task_id = new_id("task")
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=agent.id,
+                    task_id=task_id,
+                    instructions="Reply with nats agent ok.",
+                    delivery_ref="dr_" + "N" * 43,
+                )
+                [msg] = await edge_sub.fetch(batch=1, timeout=20)
+                frame = json.loads(msg.data.decode("utf-8"))
+                await msg.ack()
+                assert frame["kind"] == "task.result"
+                assert frame["body"]["task_id"] == task_id
+                assert frame["body"]["outcome"]["answer"]["text"] == "nats agent ok"
             finally:
+                if edge_sub is not None:
+                    with contextlib.suppress(Exception):
+                        await edge_sub.unsubscribe()
+                if lead_p1 is not None:
+                    with contextlib.suppress(Exception):
+                        await lead_p1.stop()
+                if created_streams:
+                    with contextlib.suppress(Exception):
+                        await delete_live_protocol1_streams(client.adapter._js, created_streams)
                 if agent_task is not None:
                     agent.set_exit_flag()
                     with contextlib.suppress(Exception):
@@ -271,13 +279,23 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
     publishing the reply the agent commits its task records many times without a flush, and the
     reply's publish waits for a flush of the task database's write-ahead log.
     """
+    import json
 
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
     from nats.js.client import JetStreamContext
 
     from custom_agents import commit_flushes
     from custom_agents.strands_agent import UniversalAgent
+    from custom_messages.wire.queues import edge_consumer, edge_stream_name
     from custom_transport import send_barrier
+    from custom_transport.protocol1.contract_files import transport as contract_transport
     from storage import sqlite_connection
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        publish_live_protocol1_task_request,
+        start_live_agent_protocol1_work,
+    )
 
     database = os.path.realpath(str(tmp_path / "nats-agent.db"))
     events: list[tuple[str, str]] = []
@@ -309,13 +327,11 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
 
     monkeypatch.setattr(JetStreamContext, "publish", recording_publish)
 
-    team_id = new_id("nats_flush")
-    response_route = new_id("req_resp")
+    team_id = new_id("nf")
     fake_model = FakeStrandsAgent(_response("flushed reply"))
     agent_task = None
     transport = resolve_live_transport_settings()
     async with LiveNatsClient(team_id, transport=transport) as client:
-        response_queue = await client.subscribe_route(response_route)
         with patch("custom_agents.strands_agent.Agent", return_value=fake_model), patch(
             "custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock(),
         ):
@@ -329,47 +345,71 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
                 skills_enabled=False,
                 task_manager=TaskManager(db_path=database),
             )
+            created_streams: list[str] = []
+            lead_p1 = None
+            edge_sub = None
             try:
                 agent_task = asyncio.create_task(agent.connect())
                 deadline = asyncio.get_running_loop().time() + 10
-                while not getattr(agent, "_operational_exchange_name", None):
+                while not getattr(agent, "_worker_ready", False):
                     if asyncio.get_running_loop().time() > deadline:
                         raise AssertionError("Agent did not finish NATS setup.")
                     await asyncio.sleep(0.05)
-                envelope = MessageEnvelope(
-                    msg_content=Task(
-                        task_id=new_id("task"), task_type=MessageMetaType.REQUEST, problem_statement="Reply."
-                    ),
-                    msg_meta=MessageMeta(
-                        from_agent_name="live-nats-test",
-                        requester_type=RequesterType.AGENT_REQUESTER,
-                        is_response_requested=True,
-                        msg_correlation_id=new_id("corr"),
-                    ),
-                    msg_header=MessageHeader(
-                        from_agent_id="live-nats-test",
-                        to_routing_path=agent.id,
-                        response_routing_key=response_route,
-                        agent_signature="",
+                js = agent._ensure_nats_transport_adapter()._js
+                created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=(agent.id,))
+                lead_p1 = await start_live_agent_protocol1_work(
+                    agent, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+                )
+                tr = contract_transport()
+                cons = edge_consumer(tr, team_id, "web")
+                edge_sub = await js.pull_subscribe(
+                    cons.config["filter_subject"],
+                    durable=cons.config["durable_name"],
+                    stream=edge_stream_name(tr, team_id),
+                    config=ConsumerConfig(
+                        durable_name=cons.config["durable_name"],
+                        filter_subject=cons.config["filter_subject"],
+                        ack_policy=AckPolicy.EXPLICIT,
+                        deliver_policy=DeliverPolicy.ALL,
                     ),
                 )
-                await client.publish(agent.id, envelope, durable=True)
-                response = await response_queue.get(timeout=20)
-                assert response.msg_content.answer == "flushed reply"
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=team_id,
+                    manager_id=agent.id,
+                    task_id=new_id("task"),
+                    instructions="Reply.",
+                    delivery_ref="dr_" + "F" * 43,
+                )
+                [msg] = await edge_sub.fetch(batch=1, timeout=20)
+                frame = json.loads(msg.data.decode("utf-8"))
+                await msg.ack()
+                assert frame["body"]["outcome"]["answer"]["text"] == "flushed reply"
             finally:
+                if edge_sub is not None:
+                    with contextlib.suppress(Exception):
+                        await edge_sub.unsubscribe()
+                if lead_p1 is not None:
+                    with contextlib.suppress(Exception):
+                        await lead_p1.stop()
+                if created_streams:
+                    with contextlib.suppress(Exception):
+                        await delete_live_protocol1_streams(client.adapter._js, created_streams)
                 if agent_task is not None:
                     agent.set_exit_flag()
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(agent_task, timeout=10)
 
     kinds = [(kind, value) for kind, value in events]
-    received = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and value.endswith(".work"))
-    replied = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and response_route in value)
+    received = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and ".work.agent." in value)
+    replied = next(i for i, (kind, value) in enumerate(kinds) if kind == "publish" and ".work.edge." in value)
     handling = kinds[received:replied]
     # The task records were committed many times, each without a flush of its own ...
     assert sum(1 for kind, value in handling if kind == "note" and value == database) >= 10
-    # ... and the reply's own barrier flushed the task database's log before the reply left.
-    reply_barrier = max(i for i, (kind, _value) in enumerate(kinds[:replied]) if kind == "barrier")
-    assert ("flush", f"{database}-wal") in kinds[reply_barrier:replied]
+    # ... and the reply's own barrier (copy-first work.team or primary work.edge) flushed
+    # the task database's log after the last commit and before the reply left.
+    last_note = max(i for i, (kind, value) in enumerate(kinds[:replied]) if kind == "note" and value == database)
+    assert ("barrier", "") in kinds[last_note:replied]
+    assert ("flush", f"{database}-wal") in kinds[last_note:replied]
     # A handful of flushes for the whole task instead of one or two per commit.
     assert sum(1 for kind, _value in handling if kind == "flush") <= 8

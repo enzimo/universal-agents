@@ -348,7 +348,7 @@ class _QueueWorker:
                 else:
                     self.held.append(message)
 
-    async def drain(self, agent, reason: str) -> None:
+    async def drain(self, agent, reason: str, *, cause: str = "other_message_contract") -> None:
         self.taking.clear()
         self.drained.set()
 

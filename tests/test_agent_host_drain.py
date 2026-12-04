@@ -46,7 +46,7 @@ class _Agents:
         self.drained: list[tuple[str, str]] = []
         self.holding: set[str] = set()
 
-    async def drain(self, agent: Any, reason: str) -> None:
+    async def drain(self, agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
         self.drained.append((str(agent.id), reason))
 
     async def holds_work(self, agent: Any) -> bool:

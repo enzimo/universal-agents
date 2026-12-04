@@ -468,12 +468,16 @@ saved tool outputs past their retention periods
 and gives the run the counts to record. Then it checks every schedule
 (settings under `agent.schedule_maintenance.stale_schedules`):
 
-- It ends the work of anyone an administrator disabled or removed
-  (`/user disable`, `/user remove`), in case that did not finish when it
-  happened: their schedules are deleted, and the team's own schedules they
-  owned move to another active administrator, who is told in the Inbox. It
-  also deletes the held folder, memory, own knowledge pages and conversations of removed people
-  once `gateway.users.removed_data_retention_days` has passed.
+- Departed-person cleanup and expired-hold purges are owned by `team_services`
+  at startup and on its periodic upkeep sweeps: it ends any remaining work of
+  anyone an administrator disabled or removed (`/user disable`, `/user remove`),
+  deletes their schedules, moves the team's own schedules they owned to another
+  active administrator (who is told in the Inbox), and deletes the held folder,
+  memory, own knowledge pages and conversations of removed people once
+  `gateway.users.removed_data_retention_days` has passed. Before each
+  maintenance run, the stale-schedule check reads `team_services`'s latest
+  sweep summary and reports any remaining departed-owner schedules to
+  administrators.
 - Owners get one Inbox notice listing their schedules that look unused: turned
   off for at least 30 days, paused more than 90 days ahead, set up for an agent
   type that no longer exists, or tied to a closed objective. Nothing changes
@@ -908,14 +912,19 @@ worker then winds down instead of continuing without custody:
   with a message to the requester.
 - The worker exits once it holds no unfinished task.
 
-A pool worker winds down the same way, without any fault, when an upgrade
-leaves its process on a different message format (message contract) than the
-rest of the installation: it stops taking new work, finishes the turns it is
-running, and then winds down as above, with the deadline counted from then.
-Tasks it returns this way do not count as interruptions. The TeamLead and the
-agents started with the instance can't hand work back during such an upgrade:
-they finish what they already started, including a timed wait of up to 24
-hours, before their old process can be replaced.
+Both pool workers and startup workers wind down the same way, without any fault,
+when an upgrade leaves their process on a different message format (message
+contract) than the rest of the installation, or when their partition is handed
+over to another host: they stop taking new work, finish the turns they are
+running, hand back unstarted and queued tasks via protocol 1 `task.handback`,
+and apply `agent.schedule_workers.lease_loss_wait_timeout_seconds` (30 minutes
+by default) to already-started tasks waiting on a reply or timed wait. Tasks
+returned for another message contract or a partition handover do not count as
+interruptions. Pool workers exit once they hold no unfinished tasks; startup
+workers stay attached until the host flushes outboxes and closes their session.
+Only the TeamLead does not hand back person requests during a drain: it finishes
+already-admitted person requests, including a timed wait of up to 24 hours,
+before the old process is replaced.
 
 The TeamLead sends returned tasks to another worker of the same type, starting
 one when none is available, and the result still goes to whoever asked. A task

@@ -51,22 +51,65 @@ class Sent:
     envelope: MessageEnvelope
 
 
+@dataclass
+class SentSteer:
+    holder_agent_id: str
+    task_id: str
+    steer_id: str
+    action_type: str
+    guidance_source: Optional[str]
+    guidance_text: Optional[str]
+    replied_message: Optional[RepliedMessage]
+    person_steering_id: Optional[str]
+
+
 class RecordingComms:
-    """The lead's transport: records each durable send; ``failing`` holders' publishes time out."""
+    """The lead's transport: records Step 8 gateway replies and protocol 1 ``task.steer`` sends."""
 
     def __init__(self) -> None:
         self.sent: list[Sent] = []
+        self.steers: list[SentSteer] = []
         self.failing: dict[str, int] = {}
 
     async def send_message(self, *, message: MessageEnvelope, routing_key: str) -> None:
         if self.failing.get(routing_key, 0) > 0:
             self.failing[routing_key] -= 1
-            raise NatsTimeoutError()  # what a JetStream publish raises when its acknowledgement does not come
+            raise NatsTimeoutError()
         self.sent.append(Sent(routing_key, message))
 
-    def forwarded(self) -> list[Sent]:
-        return [item for item in self.sent if isinstance(item.envelope.msg_content, TaskSteering)
-                and item.envelope.msg_content.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE]
+    async def send_task_steer(
+        self,
+        *,
+        holder_agent_id: str,
+        task_id: str,
+        steer_id: str,
+        action_type: str,
+        guidance_source: Optional[str] = None,
+        guidance_text: Optional[str] = None,
+        attachments: Any = (),
+        replied_message: Optional[RepliedMessage] = None,
+        person_steering_id: Optional[str] = None,
+        authority: Any = None,
+    ) -> None:
+        _ = attachments, authority
+        if self.failing.get(holder_agent_id, 0) > 0:
+            self.failing[holder_agent_id] -= 1
+            raise NatsTimeoutError()
+        self.steers.append(
+            SentSteer(
+                holder_agent_id=holder_agent_id,
+                task_id=task_id,
+                steer_id=steer_id,
+                action_type=action_type,
+                guidance_source=guidance_source,
+                guidance_text=guidance_text,
+                replied_message=replied_message,
+                person_steering_id=person_steering_id,
+            )
+        )
+
+    def forwarded(self) -> list[SentSteer]:
+        return list(self.steers)
 
     def answers(self) -> list[TaskSteering]:
         return [item.envelope.msg_content for item in self.sent if item.routing_key == GATEWAY]
@@ -92,12 +135,13 @@ def _lead(storage, *, directory: Optional[dict[str, str]] = None, asked_by_name:
         MessageHeader(from_agent_id=LEAD, to_routing_path=f"{TEAM}_{WORKER_TYPE}"),
         MessageMeta(msg_correlation_id="corr_parent", to_named_agent_type=WORKER_TYPE, to_agent_name=asked_by_name),
     )
+    comms = RecordingComms()
     return SimpleNamespace(
         id=LEAD, name="Lead", named_agent_type="TeamArchitect", team_id=TEAM,
         mid_turn_steering={"enabled": True}, task_manager=manager,
         _pending_proactive_task_steering={}, _processed_task_steering_ids=set(),
         _agent_id_by_name=dict(directory or {}), named_agent_type_queue_map={WORKER_TYPE: f"{TEAM}_{WORKER_TYPE}"},
-        team_comms=RecordingComms(), _logger=logging.getLogger("test.guidance.lead"),
+        team_comms=comms, _protocol1_work_bridge=comms, _logger=logging.getLogger("test.guidance.lead"),
     )
 
 
@@ -117,12 +161,56 @@ def _claim_recorded(publisher: Any, worker_id: str) -> None:
 
 
 def _admitted_by(storage, worker_id: str, subtask_id: str = CHILD) -> None:
-    """The worker's own saved work holds the subtask: its team-wide custody row."""
+    """The worker's own saved work holds the subtask: its team-wide custody row (``team_services_task_custody``)."""
+    from datetime import timedelta
+
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 
     worker = TaskManager(storage_settings=storage)
     worker.set_owner_identity(worker_id, worker_id, TEAM, WORKER_TYPE)
     assert worker.add_task(Task(task_id=subtask_id, parent_task_id=PARENT, task_type=MessageMetaType.REQUEST),
                            MessageHeader(from_agent_id=LEAD), MessageMeta(), owner_person_id=None)
+    now = datetime.now(timezone.utc)
+    repo = TeamCustodyRepository(storage)
+    if repo.get(TEAM, subtask_id) is None:
+        repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=subtask_id,
+                root_task_id=PARENT,
+                parent_task_id=PARENT,
+                request_id=f"req_{subtask_id}",
+                task_number=1,
+                origin="delegation",
+                requester_id=LEAD,
+                requester_target="agent",
+                target_kind="pool",
+                target_id=WORKER_TYPE,
+                dispatch_message_id=f"msg_{subtask_id}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id=LEAD,
+                sender_session_role="lead",
+            )
+        )
+    repo.process_claim(
+        team_id=TEAM,
+        task_id=subtask_id,
+        claimant_agent_id=worker_id,
+        claimant_runtime_id=f"rt_{worker_id}",
+        claimant_agent_type=WORKER_TYPE,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({WORKER_TYPE}),
+        claimant_session_role="worker",
+        claimant_session_id=f"sess_{worker_id}",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
 
 
 def _held_by(storage, lead: Any, worker_id: str) -> None:
@@ -145,18 +233,15 @@ def _guidance(key: str = "corr_guidance") -> tuple[TaskSteering, MessageHeader, 
     return steering, header, meta
 
 
-def _forwarded_to(lead: Any, holder: str) -> TaskSteering:
+def _forwarded_to(lead: Any, holder: str) -> SentSteer:
     [sent] = lead.team_comms.forwarded()
-    assert sent.routing_key == holder
-    assert MAPPER.route_subject(sent.routing_key, envelope=sent.envelope) == MAPPER.agent_control_subject(holder)
-    forwarded = sent.envelope.msg_content
-    assert (forwarded.target_task_id, forwarded.idempotency_key) == (CHILD, f"corr_guidance:{CHILD}")
-    assert sent.envelope.msg_header.idempotency_key == f"corr_guidance:{CHILD}"
-    assert forwarded.guidance_text == "Only vegetarian soups."
-    assert forwarded.replied_message == RepliedMessage(author="assistant", text="Soup recipes found: 3.")
-    assert sent.envelope.msg_meta.to_named_agent_type == WORKER_TYPE
-    assert sent.envelope.msg_meta.is_response_requested is False
-    return forwarded
+    assert sent.holder_agent_id == holder
+    assert (sent.task_id, sent.steer_id) == (CHILD, f"corr_guidance:{CHILD}")
+    assert sent.action_type == "guidance"
+    assert sent.guidance_source == "person_as_is"
+    assert sent.guidance_text == "Only vegetarian soups."
+    assert sent.replied_message == RepliedMessage(author="assistant", text="Soup recipes found: 3.")
+    return sent
 
 
 @pytest.mark.asyncio
@@ -293,7 +378,7 @@ async def test_one_holder_that_cannot_be_reached_does_not_stop_the_others(storag
     with caplog.at_level(logging.INFO):
         await handle_task_steering_message(lead, *_guidance())
 
-    assert [(sent.routing_key, sent.envelope.msg_content.target_task_id) for sent in lead.team_comms.forwarded()] == [
+    assert [(sent.holder_agent_id, sent.task_id) for sent in lead.team_comms.forwarded()] == [
         ("worker_2", second)
     ]
     assert f"subtask_id={CHILD} holder_id=worker_1 error_type=TimeoutError" in caplog.text
@@ -351,7 +436,7 @@ async def test_a_forward_that_keeps_failing_is_given_up_so_later_guidance_is_not
     lead.team_comms.failing.clear()
     await handle_task_steering_message(lead, *_guidance("corr_guidance_next"))
     assert lead.team_comms.answers()[-1].status == TaskSteeringStatus.ACCEPTED
-    assert [sent.envelope.msg_content.idempotency_key for sent in lead.team_comms.forwarded()] == [
+    assert [sent.steer_id for sent in lead.team_comms.forwarded()] == [
         f"corr_guidance_next:{CHILD}"
     ]
 
@@ -368,7 +453,7 @@ async def test_a_repeat_after_a_restart_is_passed_on_again_under_the_same_ids(st
     await handle_task_steering_message(lead, *_guidance())
 
     first, again = lead.team_comms.forwarded()
-    assert first.envelope.msg_header.idempotency_key == again.envelope.msg_header.idempotency_key == (
+    assert first.steer_id == again.steer_id == (
         f"corr_guidance:{CHILD}"
     )
     assert [answer.status_reason for answer in lead.team_comms.answers()] == [

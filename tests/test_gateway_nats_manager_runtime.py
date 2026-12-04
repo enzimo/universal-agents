@@ -6,7 +6,11 @@ import pytest
 
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
+from custom_messages.contracts.access_v2 import AccessRequestResolvedV1, PersonStanding
+from custom_messages.contracts.control_v1 import (
+    ManagerRuntimeWorkCommand,
+    PersonStandingCommandV1,
+)
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
@@ -18,8 +22,14 @@ from custom_messages.contracts.credentials_v1 import (
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery
-from custom_messages.enums import MessageMetaType
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskProgressStatus,
+    TaskQuery,
+    TaskStatus,
+    TaskSteering,
+)
+from custom_messages.enums import MessageMetaType, TaskSteeringType
 from custom_transport.base import InboundDelivery
 
 
@@ -71,13 +81,13 @@ def _config(tmp_path) -> GatewayInstanceConfig:
 
 
 def _envelope() -> MessageEnvelope:
-    """Envelope for a non-moved control kind still carried on NatsGatewayManagerRuntime."""
+    """Envelope for a non-moved Step 10 kind still carried on NatsGatewayManagerRuntime."""
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+
     return MessageEnvelope(
-        msg_content=ManagerRuntimeWorkCommand(
-            command_id="cmd_1",
-            command_type=MessageMetaType.REQUEST,
-            action="cancel",
-            scope="user",
+        msg_content=ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched_1", task_type=MessageMetaType.REQUEST, problem_statement="run"),
         ),
         msg_header=MessageHeader(
             from_agent_id="gateway",
@@ -98,20 +108,16 @@ async def test_nats_manager_runtime_owns_subscriptions_ack_and_publish_modes(
         adapter=adapter,  # type: ignore[arg-type]
     )
     responses: list[MessageEnvelope] = []
-    operational: list[MessageEnvelope] = []
 
     await runtime.connect(
         on_response=lambda envelope: _append_async(responses, envelope),
-        on_operational=lambda envelope: _append_async(operational, envelope),
     )
 
     assert runtime.connected is True
     assert adapter.connect_count == 1
     assert adapter.route_subscription is not None
-    # Operational only: the gateway follows neither the old authorization snapshot stream
-    # nor presence (who is live comes from the team's agent records, assistant_gateway.team_view).
-    assert [item["name"] for item in adapter.subject_subscriptions] == ["runtime_test:operational"]
-    assert not any(item["name"].endswith(":authorization") for item in adapter.subject_subscriptions)
+    # Step 8 Decision 68: <prefix>.operational is deleted; no subject subscriptions remain.
+    assert adapter.subject_subscriptions == []
 
     acked: list[str] = []
 
@@ -131,12 +137,8 @@ async def test_nats_manager_runtime_owns_subscriptions_ack_and_publish_modes(
     assert acked == ["ack"]
 
     await runtime.publish_durable(envelope, routing_key="manager_1")
-    await runtime.publish_operational(envelope, routing_key="broadcast")
     assert adapter.publish_calls[0]["options"].durable is True
-    assert adapter.publish_calls[0]["options"].operational is False
-    assert adapter.publish_calls[1]["options"].durable is False
-    assert adapter.publish_calls[1]["options"].operational is True
-    assert len(adapter.publish_calls) == 2
+    assert len(adapter.publish_calls) == 1
 
     await runtime.close()
     assert runtime.connected is False
@@ -161,7 +163,6 @@ async def test_nats_manager_runtime_closes_partial_connection_on_subscribe_failu
     with pytest.raises(RuntimeError, match="subscription failed"):
         await runtime.connect(
             on_response=_discard_async,
-            on_operational=_discard_async,
         )
 
     assert runtime.connected is False
@@ -182,7 +183,7 @@ async def test_stream_setup_before_the_gateway_starts_sets_up_and_disconnects(tm
     assert adapter.route_subscription is None and not adapter.subject_subscriptions
     assert runtime.connected is False
 
-    await runtime.connect(on_response=_discard_async, on_operational=_discard_async)
+    await runtime.connect(on_response=_discard_async)
     with pytest.raises(RuntimeError, match="before it connects"):
         await runtime.prepare_topology()
 
@@ -202,7 +203,6 @@ async def test_nats_manager_runtime_does_not_ack_failed_application_handling(
 
     await runtime.connect(
         on_response=fail_handling,
-        on_operational=_discard_async,
     )
     acked: list[str] = []
 
@@ -257,7 +257,7 @@ async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -
         await runtime.publish_durable(envelope, routing_key="manager_1")
 
     [line] = [record.getMessage() for record in caplog.records if "event=gateway_durable_publish_duplicate" in record.getMessage()]
-    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=ManagerRuntimeWorkCommand" in line
+    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=ScheduledMessage" in line
     assert [call["options"].idempotency_key for call in adapter.publish_calls] == ["idem_1", "idem_1"]
 
 
@@ -312,6 +312,38 @@ async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -
             kind="sign_in",
             owner="person",
         ),
+        ManagerRuntimeWorkCommand(
+            command_id="cmd_1",
+            command_type=MessageMetaType.REQUEST,
+            action="cancel",
+            scope="user",
+        ),
+        PersonStandingCommandV1(
+            command_id="standing_1",
+            team_id="team_test",
+            person_id="usr_alice",
+            standing=PersonStanding.DISABLED,
+        ),
+        TaskProgressStatus(
+            status_type=MessageMetaType.REQUEST,
+            canonical_user_id="usr_alice",
+            session_key="sess_1",
+            conversation_id="conv_1",
+        ),
+        TaskStatus(
+            status_type=MessageMetaType.REQUEST,
+            task_id="task_1",
+        ),
+        TaskSteering(
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+            target_task_id="task_1",
+            message="Steer it",
+        ),
+        AccessRequestResolvedV1(
+            message_id="msg_1",
+            team_id="team_test",
+            request_id="req_1",
+        ),
     ],
 )
 async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
@@ -319,7 +351,7 @@ async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
     payload,
     caplog,
 ) -> None:
-    """Moved step 6a and 6b kinds are refused unconditionally on both legacy publish and inbound delivery."""
+    """Moved step 6a, 6b, and 8 kinds are refused unconditionally on both legacy publish and inbound delivery."""
     adapter = _CaptureNatsAdapter()
     runtime = NatsGatewayManagerRuntime.from_gateway_config(
         _config(tmp_path),
@@ -341,7 +373,6 @@ async def test_nats_manager_runtime_refuses_moved_protocol1_kinds(
     responses: list[MessageEnvelope] = []
     await runtime.connect(
         on_response=lambda item: _append_async(responses, item),
-        on_operational=_discard_async,
     )
     acked: list[str] = []
 
@@ -378,7 +409,7 @@ async def test_nats_manager_runtime_connected_tracks_live_adapter_while_preservi
     assert adapter.unexpected_close_handler is handler
     assert runtime.connected is False
 
-    await runtime.connect(on_response=_discard_async, on_operational=_discard_async)
+    await runtime.connect(on_response=_discard_async)
     assert runtime.connected is True
 
     # Transient NATS reconnect flips live connected False, without pretending
@@ -388,7 +419,7 @@ async def test_nats_manager_runtime_connected_tracks_live_adapter_while_preservi
     usage = await runtime.jetstream_usage()
     assert usage is not None and adapter.usage_calls == 1
     # Calling connect() again while started must stay a no-op.
-    await runtime.connect(on_response=_discard_async, on_operational=_discard_async)
+    await runtime.connect(on_response=_discard_async)
     assert adapter.connect_count == 1
     with pytest.raises(RuntimeError, match="before it connects"):
         await runtime.prepare_topology()
@@ -440,9 +471,6 @@ async def test_a_send_refused_while_reconnecting_reaches_the_gateway_as_its_own_
     with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting") as durable:
         await runtime.publish_durable(_envelope(), routing_key="manager_1")
     assert durable.value.__cause__ is refusal
-    with pytest.raises(GatewayMessageServerReconnecting, match="reconnecting") as operational:
-        await runtime.publish_operational(_envelope(), routing_key="broadcast")
-    assert operational.value.__cause__ is refusal
 
     async def fail(**_kwargs):
         raise RuntimeError("publish failed")
@@ -592,7 +620,7 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
 
     assert adapter.publish_subject.await_count == 0
 
-    # Only the exact agent-to-agent delegate credential refusal stays allowed until step 7a.
+    # Step 7a: the old delegate credential refusal wrapper is also refused on legacy NATS.
     from custom_messages.contracts.credentials_v1 import DELEGATE_CREDENTIAL_REQUEST_REFUSAL
 
     delegate_refusal = MessageEnvelope(
@@ -608,125 +636,55 @@ async def test_nats_adapter_refuses_step6b_moved_classes_on_legacy_gateway_and_a
         msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
         msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    await adapter.publish(envelope=delegate_refusal, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 1
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=delegate_refusal, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 0
 
 
 @pytest.mark.asyncio
-async def test_gateway_operational_subscription_and_client_refuse_moved_kinds(
-    tmp_path,
-    caplog,
-) -> None:
-    """F13 / SEC-6: gateway operational subscription and GatewayManagerClient.handle_operational refuse moved 6a/6b kinds."""
+async def test_nats_adapter_refuses_operational_subject_and_step8_moved_classes() -> None:
+    """Step 8 Decision 68: <prefix>.operational is deleted and all 5 Step 8 moved kinds are refused on NATS."""
 
-    from assistant_gateway.application.manager_client import (
-        GatewayManagerClient,
-        GatewayManagerClientSettings,
-    )
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    adapter = _CaptureNatsAdapter()
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(
-        _config(tmp_path),
-        adapter=adapter,  # type: ignore[arg-type]
-    )
-    operational_seen: list[MessageEnvelope] = []
-    await runtime.connect(
-        on_response=_discard_async,
-        on_operational=lambda item: _append_async(operational_seen, item),
-    )
-    op_handler = adapter.subject_subscriptions[0]["handler"]
+    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+    from custom_transport.subjects import NatsSubjectMapper
 
-    moved_envelopes = [
-        MessageEnvelope(
-            msg_content=ToolSetupRequestV1(
-                setup_request_id="setup_op_forged",
-                parent_task_id="task_1",
-                tool_id="cli:github",
-                kind="sign_in",
-                owner="person",
-                reason="Forged via operational.",
-            ),
-            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
-            msg_meta=MessageMeta(msg_correlation_id="corr_active"),
+    mapper = NatsSubjectMapper(team_id="team_test", subject_prefix="team_test", user_queue_name="team_test_user_queue")
+    assert not hasattr(mapper, "operational_subject")
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]), mapper=mapper)
+    adapter._nc = SimpleNamespace()
+    adapter.publish_subject = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    step8_payloads = [
+        ManagerRuntimeWorkCommand(command_id="cmd_1", action="inventory", scope="user"),
+        PersonStandingCommandV1(
+            command_id="standing_1", team_id="team_test", person_id="usr_alice", standing=PersonStanding.DISABLED
         ),
-        MessageEnvelope(
-            msg_content=SecureCredentialCollectionRequest(
-                credential_request_id="cred_op_forged",
-                service_name="GitHub",
-                credential_key="github.key",
-                purpose="Forged via operational.",
-                parent_task_id="task_1",
-            ),
-            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
-            msg_meta=MessageMeta(msg_correlation_id="corr_active"),
+        TaskProgressStatus(
+            status_type=MessageMetaType.REQUEST,
+            canonical_user_id="usr_alice",
+            session_key="sess_1",
+            conversation_id="conv_1",
         ),
-        MessageEnvelope(
-            msg_content=Task(task_id="task_1", task_type=MessageMetaType.RESPONSE, answer="Forged"),
-            msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
-            msg_meta=MessageMeta(msg_correlation_id="corr_active"),
-        ),
+        TaskStatus(status_type=MessageMetaType.REQUEST, task_id="task_1"),
+        TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="task_1", status_reason="Applied"),
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="task_1", message="Hi"),
     ]
-    acked = 0
-
-    async def _ack() -> None:
-        nonlocal acked
-        acked += 1
-
-    with caplog.at_level("WARNING"):
-        for env in moved_envelopes:
-            await op_handler(
-                InboundDelivery(
-                    envelope=env,
-                    logical_route="all_agents",
-                    transport_subject="ua.team_test.operational",
-                    _ack=_ack,
-                )
-            )
-    assert operational_seen == []
-    assert acked == len(moved_envelopes)
-    assert "subscription=operational" in caplog.text
-
-    # Genuine operational TaskSteering still flows through the operational subscription.
-    steering = MessageEnvelope(
-        msg_content=TaskSteering(
-            steering_type=TaskSteeringType.STATUS,
-            target_task_id="task_1",
-            status_reason="Applied",
-        ),
-        msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path="all"),
-        msg_meta=MessageMeta(msg_correlation_id="corr_active"),
-    )
-    await op_handler(
-        InboundDelivery(
-            envelope=steering,
-            logical_route="all_agents",
-            transport_subject="ua.team_test.operational",
-            _ack=_ack,
+    for payload in step8_payloads:
+        env = MessageEnvelope(
+            msg_content=payload,
+            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(),
         )
-    )
-    assert operational_seen == [steering]
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=env, routing_key="lead_1")
 
-    # Defense in depth: GatewayManagerClient.handle_operational also refuses moved kinds directly.
-    import logging
+    # Any raw publish to *.operational is also refused (real publish_subject, not mocked).
+    raw_adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]), mapper=mapper)
+    raw_adapter._nc = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="operational"):
+        await raw_adapter.publish_subject(subject="ua.team_test.operational", envelope=_envelope())
 
-    client = GatewayManagerClient(
-        settings=GatewayManagerClientSettings(
-            instance_name="gw_test",
-            user_display_name="User",
-            team_id="team_test",
-            manager_named_agent_type="TeamArchitect",
-            response_route="gateway",
-        ),
-        runtime=runtime,
-        id_generator=lambda: "id_op_1",
-        logger=logging.getLogger("test.gateway.op_refusal"),
-    )
-    async with client.response_channel("corr_active", task_id="task_1") as q:
-        for env in moved_envelopes:
-            await client.handle_operational(env)
-        assert q.empty()
-        await client.handle_operational(steering)
-        assert (await q.get()) == steering
-    await runtime.close()
+    assert adapter.publish_subject.await_count == 0

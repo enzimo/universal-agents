@@ -13,7 +13,8 @@ buttons; and a hosted adapter sends the press to the gateway as the
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,9 +54,12 @@ from assistant_gateway.contracts.adapter_host_v1 import (
     ADAPTER_HOST_PROTOCOL_VERSION,
     ChannelCommandV1,
 )
+from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
+    GatewayAccessResolvedDispatch,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
-    AccessRequestResolvedV1,
     AccessRequestStatus,
     AccessReviewChoice,
     ChangeProposalV1,
@@ -125,12 +129,20 @@ class ChannelApplication:
 
 
 @dataclass
-class Manager:
-    connected: bool = True
-    published: list[tuple[str, Any]] = field(default_factory=list)
+class FakeProtocol1Work:
+    dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
 
-    async def publish_durable(self, envelope: Any, *, routing_key: str) -> None:
-        self.published.append((routing_key, envelope))
+    async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+        if dispatch.person_ref is None and dispatch.person_ref_resolver is not None:
+            resolved = await asyncio.to_thread(dispatch.person_ref_resolver)
+            if not resolved:
+                raise AccessDecisionPersonRefMissing("deciding person has no recorded person_ref")
+            dispatch = replace(dispatch, person_ref=resolved)
+        self.dispatches.append(dispatch)
+        return SimpleNamespace(published=True, status="published", reason=None)
+
+
+OWNER_REF = "p-Owner00000000000000001"
 
 
 def _session(key: str, conversation_id: str, channel: str, user_id: str, chat_id: str) -> Any:
@@ -150,7 +162,7 @@ def _session(key: str, conversation_id: str, channel: str, user_id: str, chat_id
 class Harness:
     inbox: GatewayAccessInbox
     agents: AccessRequests
-    manager: Manager
+    protocol1: FakeProtocol1Work
     emitted: list[Any]
     application: ChannelApplication
 
@@ -165,7 +177,7 @@ def harness(tmp_path: Path):
         "conv-tg": _session("s-tg", "conv-tg", "telegram", "111", "456"),
         "conv-dc": _session("s-dc", "conv-dc", "discord", "333", "123"),
     }
-    manager = Manager()
+    protocol1 = FakeProtocol1Work()
     emitted: list[Any] = []
 
     async def emit(event: Any) -> None:
@@ -175,7 +187,6 @@ def harness(tmp_path: Path):
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type=LEAD.agent_type,
             inbox_url="https://ua.example/webchat",
             instance_root=None,
@@ -184,10 +195,11 @@ def harness(tmp_path: Path):
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(Identity()),
-        manager_client=manager,
         session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
         proactive_session=lambda: None,
         emit_delivery_event=emit,
+        protocol1_work=protocol1,
+        person_ref_resolver={"owner-1": OWNER_REF}.get,
     )
     request_context = GatewayRequestContextService(
         settings=GatewayRequestContextSettings(
@@ -210,7 +222,7 @@ def harness(tmp_path: Path):
     )
     agents = AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD.agent_type)
     application = ChannelApplication(GatewayAccessReviewControls(request_context=request_context, decider=inbox))
-    yield Harness(inbox, agents, manager, emitted, application)
+    yield Harness(inbox, agents, protocol1, emitted, application)
     inbox.close()
     service.cedar.close()
 
@@ -286,8 +298,10 @@ async def test_telegram_buttons_decide_as_the_linked_person_and_update_the_messa
     assert stored.status is AccessRequestStatus.GRANTED
     assert stored.decision is AccessReviewChoice.APPROVE_READ
     assert stored.decided_by.id == "owner-1"
-    [(route, envelope)] = harness.manager.published
-    assert route == WORKER.agent_id and isinstance(envelope.msg_content, AccessRequestResolvedV1)
+    [dispatch] = harness.protocol1.dispatches
+    assert dispatch.request_id == request.request_id
+    assert dispatch.choice == "approve_read"
+    assert dispatch.person_ref == OWNER_REF
     read_only.edit_message_text.assert_awaited_once_with(
         text=f"{event.text}\n\nAllowed reading only by Owner One.", reply_markup=None
     )
@@ -300,7 +314,7 @@ async def test_telegram_buttons_decide_as_the_linked_person_and_update_the_messa
     deny_later.edit_message_text.assert_awaited_once_with(
         text=f"{event.text}\n\nThis request was already approved.", reply_markup=None
     )
-    assert len(harness.manager.published) == 1, "a closed request wakes nobody again"
+    assert len(harness.protocol1.dispatches) == 1, "a closed request wakes nobody again"
 
 
 @pytest.mark.asyncio
@@ -327,7 +341,7 @@ async def test_an_unlinked_or_unauthorized_account_decides_nothing_and_keeps_the
         query.edit_message_reply_markup.assert_not_awaited()
 
     assert harness.status(request.request_id) is AccessRequestStatus.WAITING
-    assert harness.manager.published == []
+    assert harness.protocol1.dispatches == []
 
 
 @pytest.mark.asyncio
@@ -466,8 +480,8 @@ async def test_an_approval_refused_when_applied_says_why_and_closes_the_buttons(
     stored = harness.inbox.requests().service.store.get_request(request.request_id)
     assert stored.status is AccessRequestStatus.REFUSED and stored.apply_error == reason
     assert stored.grant_ids == ()
-    [(route, envelope)] = harness.manager.published
-    assert route == WORKER.agent_id and envelope.msg_content.request_id == request.request_id
+    [dispatch] = harness.protocol1.dispatches
+    assert dispatch.request_id == request.request_id
     expected = (
         "Approved by Owner One, but it could not be applied, so nothing was given: "
         "Folder grants only open folders: 'data/reports/q1.csv' is a file."
@@ -482,4 +496,4 @@ async def test_an_approval_refused_when_applied_says_why_and_closes_the_buttons(
     later.edit_message_text.assert_awaited_once_with(
         text=f"{event.text}\n\n{CLOSED_TEXT[AccessRequestStatus.REFUSED.value]}", reply_markup=None
     )
-    assert len(harness.manager.published) == 1, "a closed request wakes nobody again"
+    assert len(harness.protocol1.dispatches) == 1, "a closed request wakes nobody again"

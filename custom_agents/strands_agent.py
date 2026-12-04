@@ -10,7 +10,6 @@ This module provides the UniversalAgent class, which:
 
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import divert_request_during_wind_down, is_winding_down
-from custom_agents.worker_handback_runtime import handle_worker_task_handback
 from custom_agents.task_queue_notifications import QueuePressureNotifications
 from custom_agents.dead_letter_watch import DeadLetterWatchState
 from custom_agents.task_admission_runtime import handle_busy_delivery
@@ -128,10 +127,6 @@ from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.output_retention import SavedOutputRetention
 from custom_agents.internal_improvement_runtime import (
     publish_internal_improvement_schedule_ensure,
-)
-from custom_agents.manager_control_runtime import (
-    handle_manager_runtime_work_command,
-    handle_task_progress_status,
 )
 from custom_agents.manager_bootstrap_runtime import resume_manager_data_cleanups, run_manager_bootstrap
 from custom_agents.sdk.strands.skills import (
@@ -274,8 +269,6 @@ from custom_transport.base import (
     ConsumerScope,
     FetchPolicy,
     InboundDelivery,
-    SubscriptionDelivery,
-    TransportPublishOptions,
 )
 from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
@@ -307,7 +300,6 @@ from custom_messages.contracts.credentials_v1 import (
     SignupAutomationResult,
     ToolSetupRequestV1,
     ToolSetupResultV1,
-    is_legacy_delegate_credential_refusal,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import (
@@ -357,8 +349,6 @@ from custom_messages.system_schedules import (
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-from custom_agents.access_request_runtime import handle_access_request_resolved
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from custom_tools.comms_tools import TeamComms
 from custom_tools.tool_stop import ToolStop
 from custom_tools.runtime_context import TaskWork, current_task_work, task_work
@@ -367,7 +357,6 @@ from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
 from custom_agents.turn_registry import (
     end_turn,
-    executing_task_ids,
     pin_turn_strands,
     running_turn_task_ids,
     start_turn,
@@ -394,44 +383,42 @@ def _is_legacy_moved_gateway_delivery(
     msg_header: Any = None,
     *,
     is_team_lead: bool = False,
+    transport_subject: str = "",
 ) -> bool:
-    """True when a legacy NATS wrapper carries a gateway<->agent kind moved to protocol 1 (steps 6a + 6b)."""
+    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, 7b, 8, and 9).
 
-    if isinstance(
-        msg_content,
-        (UserNotification, ToolSetupRequestV1, ToolSetupResultV1, SignupAutomationResult),
-    ):
-        return True
-    requester_type = getattr(msg_meta, "requester_type", None)
-    from_agent_id = getattr(msg_header, "from_agent_id", None)
-    if (
-        isinstance(msg_content, Task)
-        and msg_content.task_type == MessageMetaType.REQUEST
-        and msg_content.parent_task_id is None
-        and requester_type == RequesterType.USER_REQUESTER
-    ):
-        return True
-    if (
-        isinstance(msg_content, TaskQuery)
-        and msg_content.query_type == MessageMetaType.RESPONSE
-        and requester_type == RequesterType.USER_REQUESTER
-    ):
-        return True
-    if isinstance(msg_content, SecureCredentialCollectionResult):
-        # TeamLead only accepts credential form results from the gateway via protocol 1;
-        # non-lead workers only accept the exact legacy delegate-refusal reply until step 7a (C12).
-        if is_team_lead:
-            return True
-        return not is_legacy_delegate_credential_refusal(msg_content, msg_meta, msg_header)
-    if isinstance(
+    All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
+    question/answer, and credential/signup escalation kinds (step 7a), all ``ControlInstruction``
+    (step 7b), all moved step 8 operational/control wrappers (``ManagerRuntimeWorkCommand``,
+    ``PersonStandingCommandV1``, ``TaskProgressStatus``, ``TaskStatus``, and ``TaskSteering``),
+    and step 9 access resolution notices (``AccessRequestResolvedV1``) are refused on legacy
+    agent subjects. Only Step 10 (``ScheduledMessage``) remains allowed.
+    """
+
+    _ = (msg_meta, msg_header, is_team_lead, transport_subject)
+    return isinstance(
         msg_content,
         (
+            Task,
+            TaskQuery,
+            AfterActionReport,
+            DelegatedTaskClaimedV1,
+            UserNotification,
+            ToolSetupRequestV1,
+            ToolSetupResultV1,
             SecureCredentialCollectionRequest,
+            SecureCredentialCollectionResult,
             SignupAutomationRequest,
+            SignupAutomationResult,
+            ControlInstruction,
+            ManagerRuntimeWorkCommand,
+            PersonStandingCommandV1,
+            TaskProgressStatus,
+            TaskStatus,
+            TaskSteering,
+            AccessRequestResolvedV1,
         ),
-    ) and (requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway"):
-        return True
-    return False
+    )
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
 MARKDOWN_SINGLE_STAR_PATTERN = re.compile(r"(?<!\\)\*")
 MARKDOWN_BULLET_PATTERN = re.compile(r"(?m)^\s*\*\s+")
@@ -962,7 +949,7 @@ class UniversalAgent(BaseModel):
     )
     subtask_status_probe_timeout_seconds: float = Field(
         default=AGENT_DEFAULTS.subtask_status_probe_timeout_seconds.value,
-        description="Seconds to wait for an operational TaskStatus response before failing an overdue subtask.",
+        description="Seconds to wait for a protocol 1 task.probe response before failing an overdue subtask.",
     )
     restart_executing_task_grace_seconds: Optional[float] = Field(
         default=AGENT_DEFAULTS.restart_executing_task_grace_seconds.value,
@@ -1276,9 +1263,11 @@ class UniversalAgent(BaseModel):
     # Set by the worker pool controller when the pool is above its limit: the
     # worker stops asking for work and exits once it holds none.
     _pool_draining: bool = PrivateAttr(default=False)
-    # Worker queues the pool controller made sure exist, and its latest view of
-    # every pool (custom_agents.worker_pool_controller; read by inspect_worker_pools).
-    _ensured_worker_queues: set[str] = PrivateAttr(default_factory=set)
+    # When the pool controller first saw waiting/unacknowledged work per type, and
+    # consecutive passes a type's protocol 1 pool consumer was missing
+    # (custom_agents.worker_pool_controller; read by inspect_worker_pools).
+    _pool_wait_started_at: Dict[str, datetime] = PrivateAttr(default_factory=dict)
+    _pool_missing_consumers_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
     # Worker types whose starts the hourly start limit refuses right now; the
     # controller logs when a type enters and leaves this set.
     _pool_rate_limited_types: set[str] = PrivateAttr(default_factory=set)
@@ -1296,8 +1285,6 @@ class UniversalAgent(BaseModel):
     _provider_cooldown_until: Optional[float] = PrivateAttr(default=None)
     _provider_cooldown: Any = PrivateAttr(default=None)
     _activity_client: Optional[ActivityCollectorClient] = PrivateAttr(default=None)
-    _operational_exchange_name: Optional[str] = PrivateAttr(default=None)
-    _operational_queue_name: Optional[str] = PrivateAttr(default=None)
     _untracked_subtask_warnings: set[str] = PrivateAttr(default_factory=set)
     _runtime_loop: Optional[asyncio.AbstractEventLoop] = PrivateAttr(default=None)
     _task_runtime_coordinator: Optional[TaskRuntimeCoordinator] = PrivateAttr(
@@ -2758,6 +2745,8 @@ class UniversalAgent(BaseModel):
         msg_header: MessageHeader,
         msg_meta: MessageMeta,
         error_message: str,
+        *,
+        custody_token: Optional[int] = None,
     ) -> None:
         failed_at = datetime.now(timezone.utc).isoformat()
         error_list = task_message_runtime._task_error_response_errors(
@@ -2828,6 +2817,7 @@ class UniversalAgent(BaseModel):
             team_id=publish_team_id
             if publish_team_id and publish_team_id != self.team_id
             else None,
+            custody_token=custody_token,
         )
 
     def _ensure_schedule_store(self) -> ScheduleStore:
@@ -3126,7 +3116,10 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             repair_recorder=self._record_runtime_repair_anomaly,
         )
-        await self.team_comms.send_message(
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(
+            self,
             message=MessageEnvelope(
                 msg_content=paused_task, msg_meta=outgoing_meta, msg_header=header
             ),
@@ -3220,7 +3213,10 @@ class UniversalAgent(BaseModel):
             )
             return False
 
-        await self.team_comms.send_message(
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(
+            self,
             message=MessageEnvelope(
                 msg_content=report, msg_meta=meta, msg_header=header
             ),
@@ -3942,23 +3938,35 @@ class UniversalAgent(BaseModel):
         # The turn's own signed context names the person's request, which has
         # usually ended; the review works for their conversation review
         # schedule instead, or waits for its next run (task_context_runtime).
-        # Signing reads the schedule and people stores, so it runs off the loop.
-        review_meta = await asyncio.to_thread(
-            sign_memory_review,
-            self,
-            MessageMeta(
-                from_agent_name=self.name,
-                to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
-                msg_correlation_id=new_id("memory_review"),
-                conversation_id=payload.get("conversation_id"),
-                followup_to_task_id=payload.get("task_id"),
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-                gateway_context=gateway_context,
-            ),
-            person_id=str(payload.get("canonical_user_id") or ""),
-            review_job_id=review_job_id,
+        base_review_meta = MessageMeta(
+            from_agent_name=self.name,
+            to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+            msg_correlation_id=new_id("memory_review"),
+            conversation_id=payload.get("conversation_id"),
+            followup_to_task_id=payload.get("task_id"),
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            gateway_context=gateway_context,
         )
+        if getattr(self, "_protocol1_work_bridge", None) is not None:
+            from custom_agents.scheduled_run_contexts import sign_memory_review_for_protocol1
+
+            review_meta = await sign_memory_review_for_protocol1(
+                self,
+                base_review_meta,
+                person_id=str(payload.get("canonical_user_id") or ""),
+                review_job_id=review_job_id,
+                root_task_id=task.task_id,
+            )
+        else:
+            # Signing reads the schedule and people stores, so it runs off the loop.
+            review_meta = await asyncio.to_thread(
+                sign_memory_review,
+                self,
+                base_review_meta,
+                person_id=str(payload.get("canonical_user_id") or ""),
+                review_job_id=review_job_id,
+            )
         if review_meta is None:
             return
         envelope = MessageEnvelope(
@@ -3972,7 +3980,10 @@ class UniversalAgent(BaseModel):
         )
         try:
             ttl_seconds = self._memory_review_task_ttl_seconds()
-            await self.team_comms.send_message(
+            from custom_agents.protocol1_work import send_agent_outbound
+
+            await send_agent_outbound(
+                self,
                 message=envelope,
                 routing_key=routing_key,
                 ttl_seconds=ttl_seconds,
@@ -4098,33 +4109,6 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, AgentStatus):
             self._ignore_agent_status(msg_content, msg_header, msg_meta)
-        elif isinstance(msg_content, TaskStatus):
-            await self._handle_task_status_message(
-                task_status=msg_content, msg_header=msg_header, msg_meta=msg_meta
-            )
-        elif isinstance(msg_content, TaskProgressStatus):
-            await handle_task_progress_status(
-                self,
-                request=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, ManagerRuntimeWorkCommand):
-            await handle_manager_runtime_work_command(
-                self,
-                command=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, PersonStandingCommandV1):
-            from custom_agents.person_departure_runtime import handle_person_standing_command
-
-            await handle_person_standing_command(
-                self,
-                command=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, RetiredGatewayCommand):
             # A 0.9 gateway's command queued before an in-place upgrade: the person is
             # told it was not carried out (custom_agents.retired_gateway_commands).
@@ -4148,26 +4132,12 @@ class UniversalAgent(BaseModel):
             await self._handle_after_action_report(
                 report=msg_content, msg_header=msg_header, msg_meta=msg_meta
             )
-        elif isinstance(msg_content, WorkerTaskHandbackV1):
-            await handle_worker_task_handback(
-                self,
-                handback=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, DelegatedTaskClaimedV1):
             from custom_agents.delegated_work_runtime import handle_delegated_task_claimed
 
             await handle_delegated_task_claimed(
                 self,
                 claim=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
-        elif isinstance(msg_content, AccessRequestResolvedV1):
-            await handle_access_request_resolved(
-                self,
-                message=msg_content,
                 msg_header=msg_header,
                 msg_meta=msg_meta,
             )
@@ -4179,6 +4149,17 @@ class UniversalAgent(BaseModel):
                     msg_meta=msg_meta,
                 )
             elif msg_content.task_type == MessageMetaType.REQUEST:
+                # Synthetic protocol 1 report/escalation Task(REQUEST) envelopes admitted via
+                # deferred_inbox run with protocol1_custody=True, awaiting_custody=False so
+                # they never touch legacy runtime_task_custody or emit bogus task.claimed frames (C31).
+                is_protocol1_synthetic = getattr(self, "_protocol1_work_bridge", None) is not None and (
+                    source_queue_name == "deferred"
+                    or getattr(msg_meta, "manager_escalation", None) is not None
+                )
+                req_kwargs: dict[str, Any] = {}
+                if is_protocol1_synthetic:
+                    req_kwargs["protocol1_custody"] = True
+                    req_kwargs["awaiting_custody"] = False
                 await self._handle_task_request(
                     task_request=msg_content,
                     msg_header=msg_header,
@@ -4186,6 +4167,7 @@ class UniversalAgent(BaseModel):
                     message_handled_at=message_handled_at,
                     source_queue_name=source_queue_name,
                     message_stored_at=message_stored_at,
+                    **req_kwargs,
                 )
             else:
                 self._logger.warning(
@@ -4214,14 +4196,6 @@ class UniversalAgent(BaseModel):
             await self._handle_scheduled_message(
                 msg_content, msg_header=msg_header, msg_meta=msg_meta
             )
-        elif isinstance(
-            msg_content, (SecureCredentialCollectionRequest, SignupAutomationRequest)
-        ):
-            # Only the gateway opens forms; a request reaching an agent comes
-            # from a delegated agent and is answered with a refusal.
-            await task_message_runtime.refuse_credential_request_from_delegate(
-                self, msg_content, msg_header, msg_meta
-            )
         else:
             self._logger.warning(
                 f"[{self.id}] Unhandled message content type: {type(msg_content).__name__}"
@@ -4232,149 +4206,6 @@ class UniversalAgent(BaseModel):
 
     def _requires_execution_slot(self, envelope: MessageEnvelope) -> bool:
         return requires_execution_slot(envelope)
-
-    @staticmethod
-    def _is_operational_content(content: ContentType) -> bool:
-        """What still travels on the operational subject until phase 3 (plan decision 68): the gateway's task
-        progress, its parent-task status probe and thread guidance, with their replies. Agents ask each other
-        on their own addresses (``custom_agents.live_controls``)."""
-
-        return isinstance(content, (TaskProgressStatus, TaskStatus, TaskSteering))
-
-    def _operational_target_matches(
-        self,
-        *,
-        msg_content: ContentType,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-    ) -> bool:
-        """Whether a command on the operational subject names this agent (plan decision 68).
-
-        Every agent receives the subject, so an agent acts only on a command that names it by
-        id (``target_agent_id``, else the address) or by name; a named type, when given, must
-        match too. The gateway names the team lead in each of its three commands (task
-        progress, the parent-task probe and thread guidance). A command naming no agent is
-        ignored with a warning: until message contract step 7d it fanned out to every agent and
-        the one holding the task (or a task with the same correlation id) picked it out.
-        """
-
-        target_agent_id = getattr(msg_content, "target_agent_id", None) or msg_header.to_routing_path
-        if target_agent_id in {None, "", RoutingType.ALL_AGENTS_ROUTE.value, RoutingType.ALL_AGENTS_ROUTE}:
-            target_agent_id = None
-        target_agent_name = getattr(msg_content, "target_agent_name", None) or getattr(msg_meta, "to_agent_name", None)
-        target_named_agent_type = getattr(msg_content, "target_named_agent_type", None) or getattr(
-            msg_meta, "to_named_agent_type", None
-        )
-        if not target_agent_id and not target_agent_name:
-            self._logger.warning(
-                "[%s] Ignored a command on the operational subject that names no agent. "
-                "event=operational_command_unaddressed agent_id=%s content_type=%s from_agent_id=%s "
-                "correlation_id=%s",
-                self.id, self.id, type(msg_content).__name__, msg_header.from_agent_id,
-                getattr(msg_meta, "msg_correlation_id", None),
-            )
-            return False
-        if target_agent_id and str(target_agent_id) != self.id:
-            return False
-        if target_agent_name and str(target_agent_name) != self.name:
-            return False
-        if target_named_agent_type and str(target_named_agent_type) != str(self.named_agent_type or ""):
-            return False
-        return True
-
-    async def _send_operational_message(self, message: MessageEnvelope) -> None:
-        if not self.team_id:
-            raise RuntimeError("Operational fanout requires a team_id.")
-        await self._ensure_nats_transport_adapter().publish(
-            envelope=message,
-            routing_key=str(
-                message.msg_header.to_routing_path or RoutingType.ALL_AGENTS_ROUTE.value
-            ),
-            options=TransportPublishOptions(
-                durable=False,
-                operational=True,
-                idempotency_key=message.msg_header.idempotency_key
-                or message.msg_header.message_id,
-            ),
-        )
-
-    async def _handle_task_status_message(
-        self,
-        task_status: TaskStatus,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-    ) -> None:
-        if task_status.status_type == MessageMetaType.RESPONSE:
-            # Agents ask each other with task.probe (custom_agents.live_controls); a reply here is the gateway's.
-            return
-
-        if not self._operational_target_matches(
-            msg_content=task_status,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
-        ):
-            return
-
-        response_key = msg_header.response_routing_key
-        if not response_key:
-            self._logger.warning(
-                f"[{self.id}] TaskStatus request {task_status.task_status_id} had no response routing key."
-            )
-            return
-
-        task_info = await self.task_manager.operations_runtime.run(
-            self.task_manager.get_task_info, task_status.task_id
-        )
-        last_task_update_at = (
-            task_info.task.task_state[-1][1]
-            if task_info is not None and task_info.task.task_state
-            else None
-        )
-        response = TaskStatus(
-            task_status_id=task_status.task_status_id,
-            status_type=MessageMetaType.RESPONSE,
-            task_id=task_status.task_id,
-            parent_task_id=(
-                task_status.parent_task_id
-                or (task_info.task.parent_task_id if task_info is not None else None)
-            ),
-            target_agent_id=task_status.target_agent_id,
-            target_agent_name=task_status.target_agent_name,
-            target_named_agent_type=task_status.target_named_agent_type,
-            correlation_id=task_status.correlation_id,
-            responder_agent_id=self.id,
-            responder_agent_name=self.name,
-            responder_named_agent_type=self.named_agent_type,
-            is_known_task=task_info is not None,
-            is_current_task=(
-                task_info is not None
-                and task_status.task_id in executing_task_ids(self)
-            ),
-            task_state=task_info.state if task_info is not None else None,
-            last_task_update_at=last_task_update_at,
-            is_executing=self.is_executing,
-            is_exiting=self._should_exit.is_set(),
-            status_text=(
-                "Task is known by this agent."
-                if task_info is not None
-                else "Task is not known by this agent."
-            ),
-        )
-        envelope = MessageEnvelope(
-            msg_content=response,
-            msg_header=MessageHeader(
-                from_agent_id=self.id,
-                to_routing_path=response_key,
-                agent_signature="",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name=self.name,
-                msg_correlation_id=msg_meta.msg_correlation_id
-                or task_status.correlation_id,
-                conversation_id=getattr(msg_meta, "conversation_id", None),
-            ),
-        )
-        await self._send_operational_message(envelope)
 
     def _turn_action_from_outbox_record(self, record: Any) -> TurnAction:
         action_payload = dict(record.payload_json.get("action") or {})
@@ -4961,21 +4792,6 @@ class UniversalAgent(BaseModel):
 
             await _subscribe_manager_control_route(self, adapter)
 
-            if self.team_id:
-                self._operational_exchange_name = (
-                    self._nats_mapper().operational_subject()
-                )
-                await adapter.subscribe_subject(
-                    name=f"{self.id}:operational",
-                    subject=self._operational_exchange_name,
-                    handler=self.on_nats_operational_delivery,
-                    logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-                    delivery=SubscriptionDelivery.CORE,
-                )
-                # Operational requests fan out over one Core NATS subject. Replies
-                # target the requesting agent id and are correlated in memory.
-                self._operational_queue_name = self.id
-
             if self.is_team_lead and self.named_agent_type:
                 # The lead is the only TeamArchitect; work addressed to its type
                 # (manager escalations) is admitted to its own queue like any
@@ -5020,6 +4836,12 @@ class UniversalAgent(BaseModel):
             register_delegated_task_endings(self)
             install_custody_listeners(self, interrupt_turn=_interrupt_active_execution)
             await self._recover_runtime_after_restart()
+            work_bridge = getattr(self, "_protocol1_work_bridge", None)
+            if work_bridge is not None and callable(getattr(work_bridge, "rearm_awaiting_tasks_if_ready", None)):
+                # F10 (FA-1/CON-6): Only re-arm here if the protocol 1 host has already joined and
+                # opened this agent's session; otherwise AgentProtocol1WorkBridge.run() re-arms
+                # awaiting_custody tasks right after join/session open and receiver bind.
+                await work_bridge.rearm_awaiting_tasks_if_ready()
             # Delegated tasks this agent holds after a restart, or took over
             # from a worker that is gone: tell each requester who holds them.
             await report_held_delegated_tasks(self)
@@ -5030,9 +4852,13 @@ class UniversalAgent(BaseModel):
 
             update_runtime_launch(self, state=AgentLaunchState.READY)
             self._worker_ready = True
-            if not self.is_team_lead and self.named_agent_type:
-                # Only now, after recovery: a worker asks its type's shared
-                # queue for one task at a time, and only while it is free.
+            if (
+                not self.is_team_lead
+                and self.named_agent_type
+                and getattr(self, "_protocol1_work_bridge", None) is None
+            ):
+                # Legacy <P>_WORK pool intake is only used when no protocol 1 bridge is attached;
+                # protocol 1 workers pull exclusively from UA1_POOL_WORK_<team> (pool~<team>~<type>).
                 await self._subscribe_type_queue(
                     adapter, policy=FetchPolicy.WHEN_READY, ready=lambda: may_take_pool_task(self)
                 )
@@ -5142,6 +4968,27 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
+        from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
+        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+        from custom_agents.pool_intake import register_pool_ready_hook
+        from custom_agents.runtime_recovery import (
+            register_post_adoption_hooks,
+            register_protocol1_recovery_hooks,
+        )
+        from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+
+        register_protocol1_access_decision_hook()
+        register_protocol1_stop_executor_hook()
+        register_protocol1_steering_hooks()
+        register_protocol1_recovery_hooks()
+        register_post_adoption_hooks(report_restored_work=report_restored_work)
+        register_expired_delegation_hook()
+        register_pool_ready_hook()
+        register_pool_root_finalizer_hook()
+        register_confirmation_timeout_handback_hook()
         await self._connect_nats()
 
     async def on_nats_delivery(self, delivery: InboundDelivery) -> None:
@@ -5173,6 +5020,7 @@ class UniversalAgent(BaseModel):
             msg_meta,
             msg_header,
             is_team_lead=bool(getattr(self, "is_team_lead", False)),
+            transport_subject=str(getattr(delivery, "transport_subject", "") or ""),
         ):
             self._logger.warning(
                 "Refused an obsolete gateway wrapper message on the legacy agent queue; "
@@ -5256,52 +5104,6 @@ class UniversalAgent(BaseModel):
         finally:
             await self._refresh_self_agent_state(is_exiting=self._should_exit.is_set())
             schedule_pending_work(self)
-
-    async def on_nats_operational_delivery(self, delivery: InboundDelivery) -> None:
-        """Process live NATS operational fanout messages."""
-
-        msg_envelope = delivery.envelope
-        msg_header = msg_envelope.msg_header
-        msg_content = msg_envelope.msg_content
-        msg_meta = msg_envelope.msg_meta or MessageMeta()
-        if msg_header.from_agent_id == self.id:
-            await delivery.ack()
-            return
-        if self._message_targets_other_team(msg_envelope):
-            await delivery.ack()
-            return
-        if not self._is_operational_content(msg_content):
-            # Agent status, pause, resume, exit and the other commands that moved to agents' own
-            # addresses in step 7 (custom_agents.live_controls) are not read here any more.
-            self._logger.warning(
-                "[%s] Ignored a message type the operational subject no longer carries. "
-                "event=operational_message_ignored agent_id=%s content_type=%s from_agent_id=%s correlation_id=%s",
-                self.id, self.id, type(msg_content).__name__, msg_header.from_agent_id,
-                getattr(msg_meta, "msg_correlation_id", None),
-            )
-            await delivery.ack()
-            return
-
-        if (
-            isinstance(msg_content, (TaskStatus, TaskProgressStatus))
-            and msg_content.status_type == MessageMetaType.RESPONSE
-        ):
-            # Answers to the gateway's questions, for the gateway only.
-            await delivery.ack()
-            return
-
-        if not self._operational_target_matches(
-            msg_content=msg_content,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
-        ):
-            await delivery.ack()
-            return
-
-        await self._dispatch_message(
-            msg_header=msg_header, msg_content=msg_content, msg_meta=msg_meta
-        )
-        await delivery.ack()
 
     def get_self_status(
         self,

@@ -10,6 +10,10 @@ Only gateway and scheduler hosts sign them, with their own certificate's key:
   ``task_context_*`` or ``schedule_run_*`` id) and valid for at most
   ``AUTHORITY_TOKEN_MAX_SECONDS``. System work (a scheduler-signed run for no person)
   names its ``schedule_id`` and omits ``person``.
+- **Access-request tokens** (``access_request_token``): gateway-signed token bound to one
+  access request or change review id (``bound_to = {"type": "access_request", "id": request_id}``),
+  naming the deciding person by opaque ``person_ref`` with no ``schedule_id``, valid for at most
+  ``AUTHORITY_TOKEN_MAX_SECONDS``.
 - **Schedule permit tokens** (``schedule_permit_token``): one standing scheduler-signed
   statement per schedule (``bound_to.id = "schedule_permit:<schedule_id>"`` or
   ``"schedule_owner_permit:<schedule_id>"``), wrapped in ``ScheduleRunIdentityV1`` with a
@@ -36,6 +40,7 @@ from typing import Any, Optional
 
 from custom_messages.contracts.access_v2 import is_person_ref
 from custom_messages.wire.authority_bindings import (
+    ACCESS_REQUEST_BINDING,
     AUTHORITY_ISSUER_ROLES,
     GATEWAY_ISSUER_ROLE,
     ROOT_TASK_BINDING,
@@ -115,6 +120,7 @@ def _check_signing_certificate(
     *,
     team: str,
     require_scheduler: bool,
+    require_gateway: bool = False,
 ) -> None:
     """Refuse to sign an authority token when this host's certificate lacks the role or team."""
 
@@ -123,6 +129,8 @@ def _check_signing_certificate(
         raise ValueError("Only a gateway or scheduler host certificate may sign an authority token.")
     if require_scheduler and SCHEDULER_ISSUER_ROLE not in certificate.roles:
         raise ValueError("Only a scheduler host certificate may sign a schedule or system-work token.")
+    if require_gateway and GATEWAY_ISSUER_ROLE not in certificate.roles:
+        raise ValueError("Only a gateway host certificate may sign an access-request authority token.")
     if team not in certificate.teams:
         raise ValueError(f"Host {certificate.runtime} certificate does not serve team {team}.")
 
@@ -239,6 +247,39 @@ def root_task_token(
     )
 
 
+def access_request_token(
+    identity: HostIdentity,
+    *,
+    team: str,
+    person_ref: str,
+    request_id: str,
+    issued: datetime,
+    lifetime_seconds: int = AUTHORITY_TOKEN_MAX_SECONDS,
+    expires_at: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """A gateway-signed token for one person's decision on an access request or change review."""
+
+    require_person_ref(person_ref)
+    clean_request_id = str(request_id or "").strip()
+    if not clean_request_id:
+        raise ValueError("An access-request authority token must name its request_id.")
+    _check_signing_certificate(identity, team=team, require_scheduler=False, require_gateway=True)
+    expires = _resolve_expiry(
+        issued,
+        max_seconds=AUTHORITY_TOKEN_MAX_SECONDS,
+        lifetime_seconds=lifetime_seconds,
+        expires_at=expires_at,
+    )
+    return _build_and_sign(
+        identity,
+        team=team,
+        bound_to={"type": ACCESS_REQUEST_BINDING, "id": clean_request_id},
+        issued=issued,
+        expires=expires,
+        person_ref=person_ref,
+    )
+
+
 def schedule_permit_token(
     identity: HostIdentity,
     *,
@@ -290,6 +331,7 @@ def schedule_permit_token(
 
 
 __all__ = [
+    "ACCESS_REQUEST_BINDING",
     "GATEWAY_ISSUER_ROLE",
     "ROOT_TASK_BINDING",
     "SCHEDULER_ISSUER_ROLE",
@@ -298,6 +340,7 @@ __all__ = [
     "SCHEDULE_RUN_CONTEXT_PREFIX",
     "SCHEDULE_UNVOUCHED_PERMIT_PREFIX",
     "UNVOUCHED_RUN_CONTEXT_PREFIX",
+    "access_request_token",
     "command_binding_id",
     "command_token",
     "extract_token_issuer",

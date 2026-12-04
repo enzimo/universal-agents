@@ -28,7 +28,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
     WIND_DOWN_LEASE_LOST,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
 )
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from default_values import AGENT_DEFAULTS
@@ -791,7 +791,7 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     with repo._connect() as conn:
         _insert_indexed(conn, b_new_interrupted)
         conn.commit()
-    handback_old = WorkerTaskHandbackV1(
+    handback_old = WorkerHandbackRecord(
         handback_id="hb_old",
         team_id=TEAM,
         worker_agent_id="worker_1",

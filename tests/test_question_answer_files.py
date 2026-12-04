@@ -67,7 +67,7 @@ from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     RequesterType,
@@ -286,20 +286,19 @@ class _TeamLead:
             envelope, Task(task_id=content.parent_task_id, task_type=MessageMetaType.RESPONSE, answer="Done.")
         )
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        # Questions' tasks are checked with a status probe; the lead knows them.
-        request = envelope.msg_content
-        if not isinstance(request, TaskStatus) or self.gateway is None:
-            return
-        await self.gateway._manager_client.get_control_channel(envelope.msg_meta.msg_correlation_id).put(
-            MessageEnvelope(
-                msg_content=request.model_copy(
-                    update={"status_type": MessageMetaType.RESPONSE, "is_known_task": True, "responder_agent_id": LEAD_ID}
-                ),
-                msg_header=MessageHeader(from_agent_id=LEAD_ID),
-                msg_meta=envelope.msg_meta,
-            )
-        )
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        person_ref: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        del person_ref, request_id
+        # Questions' tasks are checked with a tasks.probe command; the lead knows them.
+        if kind == "tasks.probe":
+            return {"outcome": "ok", "known": True, "active": True}
+        raise AssertionError(f"Unexpected team service command {kind!r} in _TeamLead")
 
     async def _reply(self, envelope: MessageEnvelope, content: Any) -> None:
         assert self.gateway is not None
@@ -331,7 +330,11 @@ def _web_chat_gateway(tmp_path: Path, layout: InstanceLayout, lead: _TeamLead, m
     config.interactive_apps.internal_website.web_chat_token_env_var = "WEB_CHAT_AUTH_TOKEN"
     monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", WEB_CHAT_TOKEN)
     gateway = UserGateway(
-        config, output_sink=None, state_store=GatewayStateStore(str(tmp_path / "gateway.db")), manager_transport=lead
+        config,
+        output_sink=None,
+        state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
+        manager_transport=lead,
+        team_services=lead,
     )
     bind_gateway_test_signer(gateway)
     lead.gateway = gateway

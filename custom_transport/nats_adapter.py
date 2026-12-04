@@ -17,11 +17,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from custom_messages.contracts.credentials_v1 import (
-    is_legacy_delegate_credential_refusal,
-)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.enums import RequesterType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_transport.base import (
     ConsumerScope,
@@ -109,11 +105,16 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
-# Legacy gateway<->agent message classes moved to protocol 1 in steps 6a and 6b:
-# never published to legacy gateway response subjects (AGENTS.md section 1, A5).
-_PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({
+# Legacy message classes moved to protocol 1 in steps 6a, 6b, 7a, 7b, 8, and 9: refused on
+# every legacy NATS subject (gateway, agent, pool, or deleted .operational). Only Step 10
+# (ScheduledMessage) remains allowed.
+_PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "Task",
     "TaskQuery",
+    "AfterActionReport",
+    "DelegatedTaskClaimedV1",
+    "WorkerTaskHandbackV1",
+    "ControlInstruction",
     "UserNotification",
     "SecureCredentialCollectionRequest",
     "SecureCredentialCollectionResult",
@@ -121,20 +122,12 @@ _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES = frozenset({
     "SignupAutomationResult",
     "ToolSetupRequestV1",
     "ToolSetupResultV1",
-})
-# Gateway-only classes that have no agent-to-agent legacy path at all: refused on
-# every non-operational legacy NATS subject (gateway or agent).
-_PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
-    "UserNotification",
-    "ToolSetupRequestV1",
-    "ToolSetupResultV1",
-    "SignupAutomationResult",
-})
-# Form/signup request classes whose gateway<->agent path moved in step 6b while delegate
-# agent-to-agent requests (AGENT_REQUESTER) remain until step 7a.
-_PROTOCOL1_MOVED_GATEWAY_FORM_REQUEST_CLASSES = frozenset({
-    "SecureCredentialCollectionRequest",
-    "SignupAutomationRequest",
+    "ManagerRuntimeWorkCommand",
+    "PersonStandingCommandV1",
+    "TaskProgressStatus",
+    "TaskStatus",
+    "TaskSteering",
+    "AccessRequestResolvedV1",
 })
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
@@ -400,6 +393,39 @@ class ConsumerQueueState:
     waiting: int
     asking: int
     unacknowledged: int
+
+
+async def protocol1_pool_queue_state(
+    js: Any,
+    team_id: str,
+    agent_type: str,
+) -> Optional[ConsumerQueueState]:
+    """Read a protocol 1 pool consumer on ``UA1_POOL_WORK_<team>`` using ``CONSUMER.INFO`` only.
+
+    Uses only the generated ``lead_host`` grant ``$JS.API.CONSUMER.INFO.UA1_POOL_WORK_<team>.*``.
+    Never creates consumers (``InstallationAuthority`` owns pool consumer topology) and never
+    reads stream messages (``STREAM.MSG.GET``). Returns ``None`` when the consumer or stream
+    does not exist yet (``NotFoundError``); propagates other JetStream/transport errors so the
+    pool controller can distinguish lasting NATS refusals from temporary 503/timeout failures.
+    """
+
+    from nats.js.errors import NotFoundError
+
+    from custom_messages.wire.queues import pool_consumer, pool_stream_name
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+
+    transport = contract_transport()
+    stream_name = pool_stream_name(transport, team_id)
+    consumer = pool_consumer(transport, team_id, agent_type)
+    try:
+        info = await js.consumer_info(stream_name, consumer.name)
+    except NotFoundError:
+        return None
+    return ConsumerQueueState(
+        waiting=int(getattr(info, "num_pending", 0) or 0),
+        asking=int(getattr(info, "num_waiting", 0) or 0),
+        unacknowledged=int(getattr(info, "num_ack_pending", 0) or 0),
+    )
 
 
 @dataclass(frozen=True)
@@ -1275,52 +1301,29 @@ class NatsTransportAdapter:
             if self._is_lifecycle_stopped():
                 raise TransportClosedBeforeSendError()
             await self.connect()
-        if opts.operational:
-            subject = self.mapper.operational_subject()
-        else:
-            subject = self.mapper.route_subject(routing_key, envelope=envelope)
-        if not opts.operational:
-            self._refuse_moved_legacy_publish(subject, envelope)
+        subject = self.mapper.route_subject(routing_key, envelope=envelope)
+        self._refuse_moved_legacy_publish(subject, envelope)
         return await self.publish_subject(
             subject=subject, envelope=envelope, options=opts
         )
 
     @staticmethod
-    def _refuse_moved_legacy_publish(subject: str, envelope: MessageEnvelope) -> None:
+    def _refuse_moved_legacy_publish(
+        subject: str,
+        envelope: MessageEnvelope,
+    ) -> None:
+        if str(subject or "").endswith(".operational"):
+            raise RuntimeError(
+                f"The legacy operational subject {subject!r} was deleted in step 8 (decision 68)."
+            )
         msg_class = getattr(envelope.msg_content, "message_class", None)
         if not msg_class:
             return
-        if (
-            ".gateway." in subject
-            and subject.endswith(".response")
-            and msg_class in _PROTOCOL1_MOVED_GATEWAY_MESSAGE_CLASSES
-        ):
-            raise RuntimeError(
-                f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
-                f"published to legacy gateway response subject {subject!r}."
-            )
         if msg_class in _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES:
             raise RuntimeError(
                 f"{type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
                 f"published to legacy NATS subject {subject!r}."
             )
-        if msg_class == "SecureCredentialCollectionResult":
-            if not is_legacy_delegate_credential_refusal(
-                envelope.msg_content, envelope.msg_meta, envelope.msg_header
-            ):
-                raise RuntimeError(
-                    f"SecureCredentialCollectionResult moved to protocol 1 and cannot be "
-                    f"published to legacy NATS subject {subject!r}."
-                )
-            return
-        if msg_class in _PROTOCOL1_MOVED_GATEWAY_FORM_REQUEST_CLASSES:
-            requester_type = getattr(envelope.msg_meta, "requester_type", None)
-            from_agent_id = getattr(envelope.msg_header, "from_agent_id", None)
-            if requester_type == RequesterType.USER_REQUESTER or from_agent_id == "gateway":
-                raise RuntimeError(
-                    f"Gateway {type(envelope.msg_content).__name__} moved to protocol 1 and cannot be "
-                    f"published to legacy NATS subject {subject!r}."
-                )
 
     async def publish_subject(
         self,
@@ -1330,6 +1333,7 @@ class NatsTransportAdapter:
         options: Optional[TransportPublishOptions] = None,
     ) -> Any:
         opts = options or TransportPublishOptions()
+        self._refuse_moved_legacy_publish(subject, envelope)
         body = encode_envelope(envelope)
         headers = self._headers_for(envelope, opts)
         # What the agent recorded before this message is on the disk first.
@@ -1345,7 +1349,6 @@ class NatsTransportAdapter:
             self.config.jetstream_enabled
             and js is not None
             and opts.durable
-            and not opts.operational
         ):
             return await js.publish(subject, body, headers=headers)
         await nc.publish(subject, body, headers=headers)
@@ -1493,6 +1496,15 @@ class NatsTransportAdapter:
             if not page_names or offset >= int(reply.get("total") or 0):
                 return JetStreamStreamList(streams=list(streams.values()), missing=tuple(sorted(missing)))
 
+    async def protocol1_pool_queue_state(self, named_agent_type: str) -> Optional[ConsumerQueueState]:
+        """Waiting tasks, idle workers asking, and handed-out tasks on ``UA1_POOL_WORK_<team>`` via ``CONSUMER.INFO``."""
+
+        if self._nc is None:
+            await self.connect()
+        if self._js is None:
+            return None
+        return await protocol1_pool_queue_state(self._js, self.mapper.team_id, named_agent_type)
+
     async def worker_queue_state(self, named_agent_type: str) -> Optional[ConsumerQueueState]:
         """Waiting tasks, idle workers asking, and handed-out tasks; None if absent."""
 
@@ -1544,30 +1556,6 @@ class NatsTransportAdapter:
         if isinstance(published, datetime):
             return published if published.tzinfo else published.replace(tzinfo=timezone.utc)
         return None
-
-    async def delete_work_message(self, sequence: int) -> bool:
-        """Remove one message from the work stream; False if it was already gone.
-
-        Used to withdraw a delegated task that no worker has taken yet.
-        """
-
-        if self._nc is None:
-            await self.connect()
-        if self._js is None:
-            return False
-        from nats.js.errors import NotFoundError
-
-        await before_send()
-        try:
-            return bool(
-                await self._js.delete_msg(self.mapper.work_stream_name(), int(sequence))
-            )
-        except NotFoundError:
-            return False
-        except Exception as exc:
-            if "no message found" in str(exc).lower() or "not found" in str(exc).lower():
-                return False
-            raise
 
     def _headers_for(
         self, envelope: MessageEnvelope, options: TransportPublishOptions

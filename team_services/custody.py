@@ -1,0 +1,1678 @@
+"""Team-services custody state machine for protocol 1 tasks on ``work.team``.
+
+Processes durable frames on ``UA1_TEAM_WORK_<team>``:
+- ``task.request`` copy -> records queued custody row (preserving Decision 43 authority token),
+  mirrors ``not_started`` entry in ``UA1_TEAM_VIEW_<team>``, and registers root-task blobs.
+- ``task.claimed`` -> enforces Claims rule 2 and resolves racing claims atomically with outbox
+  persistence: first valid claimant receives ``custody.confirmed`` (with ``custody_window`` and
+  the stored ``AuthorityToken`` when present); later claimants receive ``custody.moved``
+  (``reason='claimed_elsewhere'``); claims for expired copies receive ``custody.moved``
+  (``reason='withdrawn'``). Claims arriving before the ``task.request`` copy raise
+  ``DeferDelivery`` so JetStream retries cleanly without ERROR noise.
+- ``task.result`` / ``task.handback`` / ``task.progress`` / ``task.account`` copies -> enforce
+  sender-holder and ``custody_token`` invariants (raising ``DeliveryRefused`` on mismatch),
+  scrub stored ``authority_token_json`` on terminal transitions while keeping immutable
+  provenance columns (C03), emit signed failed ``task.result`` to ``work.edge.<edge>`` on
+  edge-bound confirmation-timeout ``not_started`` handbacks (C01), and update/clean up
+  ``UA1_TEAM_VIEW_<team>``.
+- Upkeep -> sweeps expired unsent copies (Step 1 open point), flushes dirty ``UA1_TEAM_VIEW_<team>``
+  entries, and removes edge-terminal team-view entries whose 7-day fallback TTL elapsed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable, Mapping, Optional
+
+from access_control.people_directory import PeopleDirectory
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.refusals import FrameRefused
+from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from custom_transport.protocol1.durable_receiver import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+)
+from custom_transport.protocol1.state_records import StateRecords
+from custom_transport.protocol1.trust_state import PersistentTrustStore
+from storage.blob_index_repository import AllowedRequestHolderRole
+from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
+from storage.protocol1_replay_ledger import ReplayStatus
+from storage.team_custody_repository import (
+    CustodyRequestRefused,
+    CustodyStopResult,
+    NewTaskCustodyRequest,
+    STATE_CLAIMED,
+    STATE_WITHDRAWN,
+    ScheduleOccurrenceHandbackSeed,
+    TeamCustodyRepository,
+    TeamTaskCustodyRecord,
+    is_untransferred_legacy_migration,
+)
+from team_services.blobs import BlobService
+from team_services.sessions import AGENT_SESSION, session_key
+from team_services.stream_withdrawal import StreamWithdrawalService
+from team_services.team_view import TeamViewTaskWriter
+
+_LOGGER = logging.getLogger(__name__)
+
+CONNECTED_CUSTODY_WINDOW_SECONDS = 300
+INTERMITTENT_CUSTODY_WINDOW_DAYS = 5
+CLOCK_SKEW_SECONDS = 30
+EARLY_CLAIM_DEFER_SECONDS = 0.1
+_TERMINAL_OUTCOME_STATES = frozenset({"completed", "partial", "failed", "cancelled", "rejected"})
+
+
+def custody_window_for_host(connection_class: str, now: datetime) -> dict[str, Any]:
+    """Build a schema-valid ``custody_window`` matching the holder's certificate ``connection_class``."""
+
+    if connection_class == "intermittent":
+        ends_at = now.astimezone(timezone.utc) + timedelta(days=INTERMITTENT_CUSTODY_WINDOW_DAYS)
+        return {"renewed_by": "reconnection", "ends_at": format_timestamp(ends_at)}
+    return {"renewed_by": "host_record", "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS}
+
+
+def _utc_moment(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+async def refresh_trust_revocations(
+    *,
+    installation: str,
+    records: Optional[StateRecords],
+    now: datetime,
+) -> None:
+    """Pull the latest ``revocations.<installation>`` from ``UA1_CERTS`` before revocation checks."""
+
+    if records is None:
+        return
+    with contextlib.suppress(FrameRefused):
+        await records.take_trust_record("revocations", f"revocations.{installation}", now=now)
+
+
+async def holder_host_retired(
+    row: TeamTaskCustodyRecord,
+    *,
+    installation: str,
+    records: Optional[StateRecords],
+    trust: PersistentTrustStore,
+    now: datetime,
+) -> bool:
+    """Return True if the holder's runtime certificate is revoked."""
+
+    runtime = row.holder_runtime_id
+    if not runtime:
+        return False
+    await refresh_trust_revocations(installation=installation, records=records, now=now)
+    with trust.lock:
+        certs = trust.store.certificates_of_runtime(installation, runtime)
+        if certs and trust.store.revoked(certs[-1]):
+            return True
+    if records is not None:
+        prefix = f"host.{installation}.{runtime}."
+        for key in await records.keys("certificate", prefix):
+            with contextlib.suppress(FrameRefused):
+                await records.take_trust_record("certificate", key, now=now)
+    with trust.lock:
+        certs = trust.store.certificates_of_runtime(installation, runtime)
+        return bool(certs) and trust.store.revoked(certs[-1])
+
+
+async def holder_session_ended(
+    row: TeamTaskCustodyRecord,
+    *,
+    team_id: str,
+    installation: str,
+    records: Optional[StateRecords],
+    trust: PersistentTrustStore,
+    now: datetime,
+) -> bool:
+    """Return True if the holder's recorded ``agent_session`` has ended at ``now``."""
+
+    sess_id = row.holder_session_id
+    if not sess_id:
+        return False
+    if records is not None:
+        with contextlib.suppress(FrameRefused):
+            await records.take_trust_record(
+                AGENT_SESSION,
+                session_key(installation, team_id, sess_id),
+                now=now,
+            )
+    with trust.lock:
+        sess = trust.store.agent_session(installation, team_id, sess_id)
+    return sess is not None and sess.ends_at <= now
+
+
+async def custody_window_open_until(
+    row: TeamTaskCustodyRecord,
+    *,
+    team_id: str,
+    installation: Optional[str],
+    records: Optional[StateRecords],
+    trust: Optional[PersistentTrustStore],
+    now: datetime,
+    latest_host_issued_at: Callable[[Optional[str], datetime], datetime],
+    observe_host_issued_at: Optional[Callable[[str, datetime], None]] = None,
+    logger: logging.Logger = _LOGGER,
+) -> Optional[datetime]:
+    """Return the UTC end of ``row``'s open custody window, or ``None`` if expired or holder is gone.
+
+    Shared single source of truth used by both ``CustodyOperations`` (``custody.decide``) and
+    ``TeamCustodyService.maintain()`` (dead-holder ``stop_requested`` sweep).
+    """
+
+    now_utc = _utc_moment(now)
+    # Pre-0.10 migrated rows lack protocol 1 holder runtime/session metadata only until first 0.10 takeover (F18 / C58).
+    if row.state != STATE_CLAIMED or is_untransferred_legacy_migration(row):
+        return None
+
+    if trust is not None and installation:
+        if await holder_host_retired(
+            row,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now_utc,
+        ):
+            return None
+        if await holder_session_ended(
+            row,
+            team_id=team_id,
+            installation=installation,
+            records=records,
+            trust=trust,
+            now=now_utc,
+        ):
+            return None
+
+    window = row.custody_window or {
+        "renewed_by": "host_record",
+        "seconds": CONNECTED_CUSTODY_WINDOW_SECONDS,
+    }
+    if window.get("renewed_by") == "reconnection" or (
+        "ends_at" in window and "seconds" not in window and window.get("renewed_by") != "host_record"
+    ):
+        raw_ends_at = str(window["ends_at"]).strip()
+        ends_at = datetime.fromisoformat(raw_ends_at.replace("Z", "+00:00"))
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        else:
+            ends_at = ends_at.astimezone(timezone.utc)
+        window_end = ends_at + timedelta(seconds=CLOCK_SKEW_SECONDS)
+        return window_end if now_utc < window_end else None
+
+    seconds = int(window.get("seconds") or CONNECTED_CUSTODY_WINDOW_SECONDS)
+    holder_runtime = row.holder_runtime_id
+    if holder_runtime and records is not None:
+        try:
+            stored_host = await records.read_report("host", holder_runtime, now=now_utc)
+        except FrameRefused as refused:
+            if refused.code == "revoked":
+                return None
+            logger.warning(
+                "Refused UA1_HOSTS record during custody window check. "
+                "event=custody_host_record_refused team=%s runtime=%s code=%s",
+                team_id,
+                holder_runtime,
+                refused.code,
+            )
+            stored_host = None
+        if stored_host is not None and observe_host_issued_at is not None:
+            observe_host_issued_at(
+                holder_runtime,
+                parse_timestamp(stored_host.record.document.issued_at),
+            )
+
+    latest_issued = latest_host_issued_at(
+        holder_runtime,
+        row.claimed_at or row.updated_at,
+    )
+    window_end = _utc_moment(latest_issued) + timedelta(seconds=seconds + CLOCK_SKEW_SECONDS)
+    return window_end if now_utc < window_end else None
+
+
+def forwarded_stop_id(stop_id: str, holder_agent_id: str) -> str:
+    """Derive a deterministic, ``record_id``-valid ``stop_id`` for ``team_services``-forwarded ``task.stop`` (C11).
+
+    Distinct from the requester's ``stop_id`` so:
+    - JetStream's stream-wide ``Nats-Msg-Id`` dedup window on ``UA1_PART_<team>~<p>`` never drops a
+      forwarded stop aimed at a different holder on the same partition;
+    - a holder receiving both the requester's primary and ``team_services``'s forwarded stop never
+      hits ``ReplayStatus.CONFLICT`` (different issuer/frame_digest under the same idempotency key);
+    - ``team_services``'s own ``work.team`` loopback copy carries a distinct idempotency key from the
+      requester's ``work.team`` copy, avoiding ``ReplayStatus.CONFLICT`` outside the 2-minute dedup window.
+    """
+
+    digest = hashlib.sha256(f"{stop_id}\0{holder_agent_id}".encode("utf-8")).hexdigest()[:32]
+    return f"fwd:{digest}"
+
+
+def live_authority_token(
+    token: Optional[Mapping[str, Any]],
+    now: datetime,
+) -> Optional[Mapping[str, Any]]:
+    """Return ``token`` only if its ``expires_at`` is strictly in the future at ``now`` (C04)."""
+
+    if not isinstance(token, Mapping):
+        return None
+    raw_exp = token.get("expires_at")
+    if not isinstance(raw_exp, str) or not raw_exp:
+        return None
+    try:
+        expires_at = parse_timestamp(raw_exp)
+    except Exception:
+        return None
+    now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    if expires_at <= now_utc:
+        return None
+    return token
+
+
+def _copy_expiry(verified: Any) -> Optional[datetime]:
+    candidates: list[datetime] = []
+    frame_exp = getattr(verified.frame, "expires_at", None)
+    if isinstance(frame_exp, datetime):
+        candidates.append(frame_exp.astimezone(timezone.utc))
+    else:
+        raw_exp = verified.raw.get("expires_at")
+        if isinstance(raw_exp, str) and raw_exp:
+            candidates.append(parse_timestamp(raw_exp))
+    auth = verified.raw.get("authority")
+    if isinstance(auth, Mapping):
+        raw_auth_exp = auth.get("expires_at")
+        if isinstance(raw_auth_exp, str) and raw_auth_exp:
+            candidates.append(parse_timestamp(raw_auth_exp))
+    return min(candidates) if candidates else None
+
+
+def _allowed_holder_role_for_request_copy(verified: Any) -> Optional[AllowedRequestHolderRole]:
+    cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+    if "gateway" in cert_roles:
+        return "lead"
+    return None
+
+
+def _task_result_sender_flags(verified: Any) -> tuple[bool, bool]:
+    cert_roles = set(verified.certificate.roles) if verified.certificate is not None else set()
+    session = verified.session
+    raw_agent = verified.frame.issuer.agent
+    has_agent = isinstance(raw_agent, str) and bool(raw_agent.strip())
+    sender_is_team_services = "team_services" in cert_roles and not has_agent
+    sender_is_lead = "lead_host" in cert_roles and session is not None and session.agent_role == "lead"
+    return sender_is_lead, sender_is_team_services
+
+
+def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: datetime) -> NewTaskCustodyRequest:
+    verified = delivery.verified
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise DeliveryRefused("task_unknown")
+    work = body.get("work")
+    if not isinstance(work, Mapping):
+        raise DeliveryRefused("task_unknown")
+
+    task_id = str(body.get("task_id") or "")
+    root_task_id = str(work.get("root_task_id") or task_id)
+    parent_raw = work.get("parent_task_id")
+    parent_task_id = str(parent_raw) if isinstance(parent_raw, str) and parent_raw else None
+    origin = str(work.get("origin") or "delegation")
+    reply_to = work.get("reply_to")
+    requester_target = str(reply_to.get("target") or "agent") if isinstance(reply_to, Mapping) else "agent"
+    requester_id = (
+        str(reply_to.get("id") or "")
+        if isinstance(reply_to, Mapping)
+        else ""
+    ) or str(verified.frame.issuer.agent or verified.frame.issuer.runtime)
+
+    target = body.get("target")
+    if isinstance(target, Mapping) and target.get("kind") and target.get("id"):
+        target_kind = str(target["kind"])
+        target_id = str(target["id"])
+    else:
+        # Backward-safe fallback when an existing Step 6a test omits optional body.target.
+        target_kind = "agent"
+        target_id = ""
+
+    # F2: Enforce strict sender-role vs origin/reply_to/requester/target invariants on work.team.
+    cert_roles = frozenset(verified.certificate.roles) if verified.certificate is not None else frozenset()
+    session = verified.session
+    raw_issuer_agent = verified.frame.issuer.agent
+    issuer_agent = str(raw_issuer_agent).strip() if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip() else None
+    session_role = (
+        str(session.agent_role)
+        if session is not None and isinstance(getattr(session, "agent_role", None), str)
+        else None
+    )
+    sender_is_gateway = "gateway" in cert_roles
+    sender_is_lead_host = "lead_host" in cert_roles
+    sender_is_team_services = "team_services" in cert_roles and issuer_agent is None
+    sender_is_scheduler = "scheduler" in cert_roles and issuer_agent is None
+    sender_is_edge_adapter = "edge_adapter" in cert_roles and not (
+        sender_is_gateway or sender_is_lead_host or sender_is_team_services or sender_is_scheduler
+    )
+
+    auth_cert = getattr(verified.authority, "certificate", None) if verified.authority is not None else None
+    auth_issuer_roles = (
+        frozenset(getattr(auth_cert, "roles", ()) or ())
+        if auth_cert is not None
+        else frozenset()
+    )
+    auth_bound = (
+        getattr(getattr(verified.authority, "token", None), "bound_to", None)
+        if verified.authority is not None
+        else None
+    )
+    raw_auth_bound_type = getattr(auth_bound, "type", None) if auth_bound is not None else None
+    auth_bound_type = str(raw_auth_bound_type) if isinstance(raw_auth_bound_type, str) and raw_auth_bound_type else None
+    lead_scheduled_edge_pool = (
+        sender_is_lead_host
+        and session_role == "lead"
+        and origin in {"schedule_run", "system_work"}
+        and target_kind == "pool"
+        and "scheduler" in auth_issuer_roles
+        and auth_bound_type == "root_task"
+    )
+
+    if origin == "person_request" and not sender_is_gateway:
+        _LOGGER.warning(
+            "Refused non-gateway task.request copy claiming origin='person_request'. "
+            "event=team_custody_request_role_refused team=%s task_id=%s runtime=%s roles=%s",
+            team_id,
+            task_id or "-",
+            verified.frame.issuer.runtime,
+            sorted(cert_roles),
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+    if requester_target == "edge" and not (sender_is_gateway or lead_scheduled_edge_pool):
+        _LOGGER.warning(
+            "Refused non-gateway task.request copy claiming reply_to.target='edge'. "
+            "event=team_custody_request_role_refused team=%s task_id=%s runtime=%s roles=%s",
+            team_id,
+            task_id or "-",
+            verified.frame.issuer.runtime,
+            sorted(cert_roles),
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+    if sender_is_edge_adapter:
+        _LOGGER.warning(
+            "Refused edge_adapter task.request copy on work.team (outside adapters cannot register team tasks). "
+            "event=team_custody_request_role_refused team=%s task_id=%s runtime=%s target=%s:%s",
+            team_id,
+            task_id or "-",
+            verified.frame.issuer.runtime,
+            target_kind,
+            target_id or "-",
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+    if requester_target == "agent" and not (sender_is_team_services or sender_is_scheduler):
+        if not sender_is_lead_host or issuer_agent is None or requester_id != issuer_agent:
+            _LOGGER.warning(
+                "Refused task.request copy with unauthorized or spoofed agent requester_id. "
+                "event=team_custody_request_requester_refused team=%s task_id=%s runtime=%s "
+                "issuer_agent=%s requester_id=%s roles=%s",
+                team_id,
+                task_id or "-",
+                verified.frame.issuer.runtime,
+                issuer_agent or "-",
+                requester_id or "-",
+                sorted(cert_roles),
+            )
+            raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+
+    raw_auth = verified.raw.get("authority")
+    auth_dict = dict(raw_auth) if isinstance(raw_auth, Mapping) else None
+    request_id = task_id
+    person_ref: Optional[str] = None
+    schedule_id: Optional[str] = None
+    if verified.authority is not None:
+        token = verified.authority.token
+        bound_req = getattr(token.bound_to, "request_id", None)
+        if isinstance(bound_req, str) and bound_req:
+            request_id = bound_req
+        if isinstance(token.person, str) and token.person:
+            person_ref = token.person
+        if isinstance(token.schedule_id, str) and token.schedule_id:
+            schedule_id = token.schedule_id
+
+    objective_raw = work.get("objective_id")
+    objective_id = str(objective_raw) if isinstance(objective_raw, str) and objective_raw else None
+    delivery_ref_raw = work.get("delivery_ref")
+    delivery_ref = str(delivery_ref_raw) if isinstance(delivery_ref_raw, str) and delivery_ref_raw else None
+    conv_raw = work.get("conversation_id")
+    conversation_id = str(conv_raw) if isinstance(conv_raw, str) and conv_raw else None
+    reassignment = body.get("reassignment")
+    has_reassignment = isinstance(reassignment, Mapping)
+    reassignment_prior_holder = (
+        str(reassignment.get("prior_holder") or "").strip() or None
+        if isinstance(reassignment, Mapping)
+        else None
+    )
+    reassignment_handback_id = (
+        str(reassignment.get("handback_id") or "").strip() or None
+        if isinstance(reassignment, Mapping)
+        else None
+    )
+
+    return NewTaskCustodyRequest(
+        team_id=team_id,
+        task_id=task_id,
+        root_task_id=root_task_id,
+        parent_task_id=parent_task_id,
+        request_id=request_id,
+        task_number=1,
+        origin=origin,
+        requester_id=requester_id,
+        requester_target=requester_target,
+        target_kind=target_kind,
+        target_id=target_id,
+        dispatch_message_id=verified.frame.message_id,
+        authority_token=auth_dict,
+        person_ref=person_ref,
+        schedule_id=schedule_id,
+        objective_id=objective_id,
+        copy_expires_at=_copy_expiry(verified),
+        now=now,
+        delivery_ref=delivery_ref,
+        conversation_id=conversation_id,
+        sender_roles=cert_roles,
+        sender_agent_id=issuer_agent,
+        sender_session_role=session_role,
+        authority_issuer_roles=auth_issuer_roles,
+        authority_bound_type=auth_bound_type,
+        has_reassignment=has_reassignment,
+        reassignment_prior_holder=reassignment_prior_holder,
+        reassignment_handback_id=reassignment_handback_id,
+    )
+
+
+class TeamCustodyService:
+    """Authoritative custody and team-view coordinator inside ``team_services``."""
+
+    def __init__(
+        self,
+        *,
+        team_id: str,
+        repository: TeamCustodyRepository,
+        team_view: TeamViewTaskWriter,
+        outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
+        installation_fn: Callable[[], Optional[str]],
+        blobs: Optional[BlobService] = None,
+        people: Optional[PeopleDirectory] = None,
+        stream_withdrawal: Optional[StreamWithdrawalService] = None,
+        schedule_store: Any = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        logger: logging.Logger = _LOGGER,
+    ) -> None:
+        self._team_id = team_id
+        self._repository = repository
+        self._team_view = team_view
+        self._outbox_fn = outbox_fn
+        self._installation_fn = installation_fn
+        self._blobs = blobs
+        self._people = people
+        self._stream_withdrawal = stream_withdrawal
+        self._schedule_store = schedule_store
+        self._clock = clock
+        self._logger = logger
+        self._holder_window_checker: Optional[
+            Callable[[TeamTaskCustodyRecord, datetime], Awaitable[Optional[datetime]]]
+        ] = None
+
+    def set_holder_window_checker(
+        self,
+        checker: Callable[[TeamTaskCustodyRecord, datetime], Awaitable[Optional[datetime]]],
+    ) -> None:
+        """Share ``CustodyOperations``' live host-liveness and custody-window checker."""
+
+        self._holder_window_checker = checker
+
+    async def _holder_custody_window_open_until(
+        self,
+        row: TeamTaskCustodyRecord,
+        *,
+        now: datetime,
+    ) -> Optional[datetime]:
+        if self._holder_window_checker is not None:
+            return await self._holder_window_checker(row, now)
+        # Standalone fallback (e.g. without CustodyOperations): still uses the exact same
+        # custody_window_open_until helper with claimed_at / stop_requested_at as baseline.
+        baseline = row.claimed_at or row.updated_at
+        if row.stop_requested_at is not None and row.stop_requested_at > baseline:
+            baseline = row.stop_requested_at
+        return await custody_window_open_until(
+            row,
+            team_id=self._team_id,
+            installation=self._installation_fn(),
+            records=None,
+            trust=None,
+            now=now,
+            latest_host_issued_at=lambda _rt, _claimed: baseline,
+            logger=self._logger,
+        )
+
+    @property
+    def repository(self) -> TeamCustodyRepository:
+        return self._repository
+
+    @property
+    def team_view(self) -> TeamViewTaskWriter:
+        return self._team_view
+
+    async def _publish_entry_best_effort(self, entry: Optional[DurableOutboxEntry]) -> None:
+        if entry is None:
+            return
+        outbox = self._outbox_fn()
+        if outbox is None:
+            return
+        try:
+            await outbox.publish_entry(entry.message_id)
+        except Exception:
+            outbox.signal_wakeup()
+            self._logger.warning(
+                "Deferred immediate publish of custody outbox frame; drainer will retry. "
+                "event=team_custody_outbox_deferred team=%s kind=%s message_id=%s task_id=%s",
+                self._team_id,
+                entry.kind,
+                entry.message_id,
+                entry.task_id or "-",
+                exc_info=True,
+            )
+
+    async def _sync_view_best_effort(self, record: Optional[TeamTaskCustodyRecord], now: datetime) -> None:
+        if record is None:
+            return
+        try:
+            await self._team_view.sync_record(record, now=now)
+        except Exception:
+            self._logger.warning(
+                "Could not mirror custody state to UA1_TEAM_VIEW; upkeep will retry dirty row. "
+                "event=team_custody_view_sync_deferred team=%s task_id=%s sequence=%d",
+                self._team_id,
+                record.task_id,
+                record.team_view_sequence,
+                exc_info=True,
+            )
+
+    def _require_outbox_and_installation(self) -> tuple[Protocol1DurableOutbox, str]:
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            raise DeferDelivery(delay_seconds=0.25, reason="team_services_outbox_not_ready")
+        return outbox, installation
+
+    async def _reject_if_person_departed(
+        self, person_ref: Optional[str], *, task_id: str, event: str
+    ) -> None:
+        """Refuse late task.request copies or claims for departed/inactive people (F27)."""
+
+        if self._people is None or not person_ref:
+            return
+        person = await asyncio.to_thread(self._people.person_by_ref, person_ref)
+        if person is not None and not person.active:
+            self._logger.warning(
+                "Refused protocol 1 task custody operation for a departed/inactive person. "
+                "event=%s team=%s task_id=%s person_id=%s standing=%s",
+                event,
+                self._team_id,
+                task_id or "-",
+                person.person_id,
+                person.describe(),
+            )
+            raise DeliveryRefused("task_closed", task_id=task_id or None)
+
+    # -- Frame handlers --------------------------------------------------------------
+
+    async def handle_task_request_copy(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Record queued custody, mirror ``not_started`` to team view, and track root blobs."""
+
+        now = self._clock()
+        req = _extract_request_fields(self._team_id, delivery, now)
+        await self._reject_if_person_departed(
+            req.person_ref,
+            task_id=req.task_id,
+            event="team_custody_departed_request_refused",
+        )
+        try:
+            status, record, changed = await asyncio.to_thread(
+                self._repository.record_task_request_copy,
+                req,
+                replay_admission=delivery.admission,
+            )
+        except CustodyRequestRefused as exc:
+            self._logger.warning(
+                "Refused unauthorized task.request re-queue on work.team. "
+                "event=team_custody_request_refused team=%s task_id=%s code=%s reason=%s",
+                self._team_id,
+                req.task_id or "-",
+                exc.code,
+                exc.reason,
+            )
+            raise DeliveryRefused(exc.code, task_id=req.task_id or None) from exc
+        if status is ReplayStatus.NEW and self._blobs is not None:
+            allowed_role = _allowed_holder_role_for_request_copy(delivery.verified)
+            if (
+                allowed_role is not None
+                and req.task_id
+                and req.task_id == req.root_task_id
+                and req.request_id
+                and delivery.verified.authority is not None
+                and getattr(delivery.verified.authority.token.bound_to, "request_id", None)
+            ):
+                await self._blobs.record_request_task(
+                    root_task_id=req.task_id,
+                    request_id=req.request_id,
+                    allowed_holder_role=allowed_role,
+                    recorded_at=delivery.stored_at,
+                )
+        if changed and record is not None:
+            await self._sync_view_best_effort(record, now)
+            if record.state == STATE_WITHDRAWN:
+                if self._stream_withdrawal is not None:
+                    await self._stream_withdrawal.withdraw_task(req.task_id, record=record)
+                if self._blobs is not None and record.task_id == record.root_task_id:
+                    await self._blobs.mark_request_ended_for_task(
+                        req.task_id,
+                        ended_at=delivery.stored_at,
+                        sender_is_lead=False,
+                        sender_is_team_services=True,
+                    )
+                self._logger.info(
+                    "Applied early stop tombstone to delayed task.request copy. "
+                    "event=team_custody_request_withdrawn_by_early_stop team=%s task_id=%s",
+                    self._team_id,
+                    req.task_id,
+                )
+        return status
+
+    async def handle_task_claimed(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Resolve a ``task.claimed`` frame and atomically enqueue ``custody.confirmed`` or ``custody.moved``."""
+
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        claimant_agent_id = str(verified.frame.issuer.agent or "").strip()
+        if not task_id or not claimant_agent_id:
+            raise DeliveryRefused("not_holder")
+
+        certificate = verified.certificate
+        session = verified.session
+        claimant_roles = frozenset(certificate.roles) if certificate is not None else frozenset()
+        claimant_agent_types = frozenset(certificate.agent_types) if certificate is not None else frozenset()
+        claimant_agent_type = str(session.agent_type) if session is not None and session.agent_type else None
+        claimant_session_role = str(session.agent_role) if session is not None and session.agent_role else None
+        connection_class = str(certificate.connection_class) if certificate is not None else "connected"
+        now = self._clock()
+        window = custody_window_for_host(connection_class, now)
+
+        outbox, installation = self._require_outbox_and_installation()
+        audience = {
+            "installation": installation,
+            "team": self._team_id,
+            "target": "agent",
+            "id": claimant_agent_id,
+        }
+
+        def _build_confirmed(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            confirm_body: dict[str, Any] = {
+                "task_id": rec.task_id,
+                "custody_token": int(rec.custody_token),
+                "sequence": int(rec.custody_sequence),
+                "reason": "claimed",
+                "custody_window": window,
+            }
+            return outbox.prepare_entry(
+                kind="custody.confirmed",
+                team=self._team_id,
+                body=confirm_body,
+                audience=audience,
+                authority=live_authority_token(rec.authority_token, now),
+                correlation={"task_id": rec.task_id, "holder": claimant_agent_id},
+            )
+
+        def _build_moved(rec: TeamTaskCustodyRecord, reason: str) -> NewDurableOutboxEntry:
+            moved_body: dict[str, Any] = {
+                "task_id": rec.task_id,
+                "custody_token": max(1, int(rec.custody_token)),
+                "sequence": int(rec.custody_sequence),
+                "reason": reason,
+            }
+            return outbox.prepare_entry(
+                kind="custody.moved",
+                team=self._team_id,
+                body=moved_body,
+                audience=audience,
+                correlation={"task_id": rec.task_id, "claimant": claimant_agent_id, "reason": reason},
+            )
+
+        if self._people is not None:
+            existing_row = await asyncio.to_thread(self._repository.get, self._team_id, task_id)
+            if existing_row is not None and existing_row.person_ref:
+                await self._reject_if_person_departed(
+                    existing_row.person_ref,
+                    task_id=task_id,
+                    event="team_custody_departed_claim_refused",
+                )
+
+        claimant_session_id = (
+            str(verified.frame.issuer.session).strip()
+            if isinstance(getattr(verified.frame.issuer, "session", None), str)
+            and str(verified.frame.issuer.session).strip()
+            else None
+        )
+        outcome = await asyncio.to_thread(
+            self._repository.process_claim,
+            team_id=self._team_id,
+            task_id=task_id,
+            claimant_agent_id=claimant_agent_id,
+            claimant_runtime_id=verified.frame.issuer.runtime,
+            claimant_agent_type=claimant_agent_type,
+            claimant_roles=claimant_roles,
+            claimant_agent_types=claimant_agent_types,
+            claimant_session_role=claimant_session_role,
+            custody_window=window,
+            now=now,
+            claimant_session_id=claimant_session_id,
+            clock_skew_seconds=CLOCK_SKEW_SECONDS,
+            replay_admission=delivery.admission,
+            build_confirmed_outbox=_build_confirmed,
+            build_moved_outbox=_build_moved,
+        )
+
+        if outcome.decision == "missing":
+            raise DeferDelivery(delay_seconds=EARLY_CLAIM_DEFER_SECONDS, reason=outcome.reason)
+        if outcome.decision == "invalid_claimant":
+            self._logger.warning(
+                "Refused unauthorized task.claimed frame (Claims rule 2). "
+                "event=team_custody_claim_refused team=%s task_id=%s claimant=%s reason=%s",
+                self._team_id,
+                task_id,
+                claimant_agent_id,
+                outcome.reason,
+            )
+            raise DeliveryRefused("not_holder")
+        if outcome.decision in ("duplicate", "conflict"):
+            return outcome.replay_status
+
+        # F11 / F28(DI-7): Mirror custody state to UA1_TEAM_VIEW_<team> BEFORE publishing
+        # custody.confirmed / custody.moved so the gateway sees the confirmed holder before
+        # the agent can act on custody.confirmed and deliver results.
+        if outcome.decision == "confirmed" and outcome.record is not None:
+            await self._sync_view_best_effort(outcome.record, now)
+            await self._publish_entry_best_effort(outcome.outbox_entry)
+            self._logger.info(
+                "Confirmed task custody. event=team_custody_confirmed team=%s task_id=%s "
+                "holder=%s custody_token=%d sequence=%d",
+                self._team_id,
+                task_id,
+                claimant_agent_id,
+                outcome.record.custody_token,
+                outcome.record.custody_sequence,
+            )
+        elif outcome.decision == "already_holder" and outcome.record is not None:
+            if outcome.record.team_view_dirty:
+                await self._sync_view_best_effort(outcome.record, now)
+            await self._publish_entry_best_effort(outcome.outbox_entry)
+        elif outcome.decision == "withdrawn" and outcome.record is not None:
+            await self._sync_view_best_effort(outcome.record, now)
+            await self._publish_entry_best_effort(outcome.outbox_entry)
+            if (
+                outcome.record.is_terminal
+                and self._blobs is not None
+                and task_id
+                and outcome.record.task_id == outcome.record.root_task_id
+            ):
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+            self._logger.info(
+                "Withdrew expired or stopped task copy on late claim. event=team_custody_claim_withdrawn "
+                "team=%s task_id=%s claimant=%s",
+                self._team_id,
+                task_id,
+                claimant_agent_id,
+            )
+        elif outcome.decision == "claimed_elsewhere" and outcome.record is not None:
+            if outcome.record.team_view_dirty:
+                await self._sync_view_best_effort(outcome.record, now)
+            await self._publish_entry_best_effort(outcome.outbox_entry)
+            if (
+                outcome.record.is_terminal
+                and self._blobs is not None
+                and task_id
+                and outcome.record.task_id == outcome.record.root_task_id
+            ):
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+            self._logger.info(
+                "Rejected racing claim for already-held task. event=team_custody_claimed_elsewhere "
+                "team=%s task_id=%s claimant=%s holder=%s custody_token=%d",
+                self._team_id,
+                task_id,
+                claimant_agent_id,
+                outcome.record.holder_agent_id or "-",
+                outcome.record.custody_token,
+            )
+        else:
+            await self._publish_entry_best_effort(outcome.outbox_entry)
+        return outcome.replay_status
+
+    async def handle_task_result_copy(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Enforce holder + custody_token, scrub stored authority token, update team view, and end blobs."""
+
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        outcome = body.get("outcome")
+        outcome_state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
+        raw_token = outcome.get("custody_token") if isinstance(outcome, Mapping) else None
+        outcome_token = int(raw_token) if isinstance(raw_token, int) else None
+        sender_agent = str(verified.frame.issuer.agent or "").strip() or None
+        sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
+        now = self._clock()
+
+        result = await asyncio.to_thread(
+            self._repository.record_task_result_copy,
+            team_id=self._team_id,
+            task_id=task_id,
+            sender_agent_id=sender_agent,
+            sender_is_team_services=sender_is_team_services,
+            outcome_state=outcome_state,
+            outcome_custody_token=outcome_token,
+            now=now,
+            replay_admission=delivery.admission,
+        )
+        if result.refusal_code is not None:
+            self._logger.warning(
+                "Refused task.result copy on work.team due to holder/custody mismatch. "
+                "event=team_custody_result_refused team=%s task_id=%s sender=%s code=%s reason=%s",
+                self._team_id,
+                task_id,
+                sender_agent or "-",
+                result.refusal_code,
+                result.refusal_reason,
+            )
+            current_token = (
+                int(result.record.custody_token)
+                if result.record is not None and result.record.custody_token > 0
+                else None
+            )
+            raise DeliveryRefused(
+                result.refusal_code,
+                task_id=task_id or None,
+                current_custody_token=current_token,
+            )
+
+        if (
+            result.replay_status is ReplayStatus.NEW
+            and (result.applied or result.record is None)
+            and self._blobs is not None
+            and task_id
+            and outcome_state in _TERMINAL_OUTCOME_STATES
+        ):
+            await self._blobs.mark_request_ended_for_task(
+                task_id,
+                ended_at=delivery.stored_at,
+                sender_is_lead=sender_is_lead,
+                sender_is_team_services=sender_is_team_services,
+            )
+        if result.applied and result.record is not None:
+            await self._sync_view_best_effort(result.record, now)
+        return result.replay_status
+
+    def _schedule_occurrence_handback_seed(
+        self,
+        task_id: str,
+        sender_agent_id: Optional[str],
+    ) -> Optional[ScheduleOccurrenceHandbackSeed]:
+        """Resolve C02 schedule-occurrence seed when a locally-claimed scheduled run has no custody row."""
+
+        if self._schedule_store is None or not task_id or not sender_agent_id:
+            return None
+        if self._repository.get(self._team_id, task_id) is not None:
+            return None
+        worker_records = getattr(self._schedule_store, "worker_records", None)
+        if worker_records is None:
+            return None
+        occurrence = worker_records.for_task(task_id, self._team_id)
+        if (
+            occurrence is None
+            or occurrence.agent_id != sender_agent_id
+            or occurrence.finished_at_utc is not None
+        ):
+            return None
+
+        origin = "schedule_run"
+        person_ref: Optional[str] = None
+        get_schedule = getattr(self._schedule_store, "get_scheduled_message", None)
+        schedule = get_schedule(occurrence.schedule_id) if callable(get_schedule) else None
+        if schedule is not None:
+            from custom_agents.schedule_management import effective_system_schedule_kind
+            from custom_messages.system_schedules import is_system_work_kind
+
+            if is_system_work_kind(effective_system_schedule_kind(schedule)):
+                origin = "system_work"
+
+        if origin != "system_work" and self._people is not None and occurrence.owner_canonical_user_id:
+            from custom_messages.contracts.access_v2 import PersonStanding
+
+            person_rec = self._people.store.team_person(self._team_id, occurrence.owner_canonical_user_id)
+            if person_rec is not None:
+                if person_rec.standing != PersonStanding.ACTIVE:
+                    return None
+                raw_ref = str(getattr(person_rec, "person_ref", "") or "").strip()
+                person_ref = raw_ref or None
+
+        return ScheduleOccurrenceHandbackSeed(
+            schedule_id=occurrence.schedule_id,
+            origin=origin,
+            target_id=occurrence.named_agent_type,
+            person_ref=person_ref,
+            created_at=occurrence.admitted_at_utc or occurrence.created_at_utc,
+        )
+
+    async def handle_task_handback_copy(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Enforce holder + C01 omitted-token guard on ``task.handback`` copies."""
+
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        disposition = str(body.get("disposition") or "")
+        reason = str(body.get("reason") or "handback")
+        raw_token = body.get("custody_token")
+        handback_token = int(raw_token) if isinstance(raw_token, int) else None
+        raw_handback_id = body.get("handback_id")
+        handback_id = (
+            str(raw_handback_id).strip()
+            if isinstance(raw_handback_id, str) and raw_handback_id.strip()
+            else verified.frame.message_id
+        )
+        sender_agent = str(verified.frame.issuer.agent or "").strip() or None
+        cert = verified.certificate
+        session = verified.session
+        sender_roles = frozenset(cert.roles) if cert is not None else frozenset()
+        sender_agent_types = frozenset(cert.agent_types) if cert is not None else frozenset()
+        sender_agent_type = (
+            str(session.agent_type)
+            if session is not None and isinstance(getattr(session, "agent_type", None), str)
+            else None
+        )
+        sender_session_role = (
+            str(session.agent_role)
+            if session is not None and isinstance(getattr(session, "agent_role", None), str)
+            else None
+        )
+        now = self._clock()
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+
+        def _build_edge_failure(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            if outbox is None or not installation:
+                raise DeferDelivery(delay_seconds=0.25, reason="team_services_outbox_not_ready")
+            result_body: dict[str, Any] = {
+                "task_id": rec.task_id,
+                "sequence": 1,
+                "outcome": {
+                    "state": "failed",
+                    "custody_token": max(1, int(rec.custody_token)),
+                    "failure": {
+                        "category": "error",
+                        "message": f"Task custody handback before start ({reason}).",
+                    },
+                },
+            }
+            if rec.delivery_ref:
+                result_body["delivery_ref"] = rec.delivery_ref
+            if rec.conversation_id:
+                result_body["conversation_id"] = rec.conversation_id
+            return outbox.prepare_entry(
+                kind="task.result",
+                team=self._team_id,
+                body=result_body,
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": rec.requester_id,
+                },
+                correlation={"task_id": rec.task_id, "reason": reason},
+            )
+
+        schedule_seed = await asyncio.to_thread(
+            self._schedule_occurrence_handback_seed,
+            task_id,
+            sender_agent,
+        )
+        result = await asyncio.to_thread(
+            self._repository.record_task_handback_copy,
+            team_id=self._team_id,
+            task_id=task_id,
+            sender_agent_id=sender_agent,
+            disposition=disposition,
+            handback_custody_token=handback_token,
+            now=now,
+            reason=reason,
+            handback_id=handback_id,
+            sender_roles=sender_roles,
+            sender_agent_types=sender_agent_types,
+            sender_agent_type=sender_agent_type,
+            sender_session_role=sender_session_role,
+            schedule_occurrence_seed=schedule_seed,
+            replay_admission=delivery.admission,
+            build_edge_failure_outbox=_build_edge_failure,
+        )
+        if result.refusal_code is not None:
+            self._logger.warning(
+                "Refused task.handback copy on work.team. "
+                "event=team_custody_handback_refused team=%s task_id=%s sender=%s code=%s reason=%s",
+                self._team_id,
+                task_id,
+                sender_agent or "-",
+                result.refusal_code,
+                result.refusal_reason,
+            )
+            current_token = (
+                int(result.record.custody_token)
+                if result.record is not None and result.record.custody_token > 0
+                else None
+            )
+            raise DeliveryRefused(
+                result.refusal_code,
+                task_id=task_id or None,
+                current_custody_token=current_token,
+            )
+
+        if result.applied and result.record is not None:
+            await self._sync_view_best_effort(result.record, now)
+            if result.record.state == STATE_WITHDRAWN and self._stream_withdrawal is not None:
+                await self._stream_withdrawal.withdraw_task(task_id, record=result.record)
+        await self._publish_entry_best_effort(result.outbox_entry)
+        if result.applied and result.record is not None:
+            self._logger.info(
+                "Recorded task.handback custody transition. event=team_custody_handback "
+                "team=%s task_id=%s disposition=%s state=%s",
+                self._team_id,
+                task_id,
+                disposition,
+                result.record.state,
+            )
+            if (
+                result.record.is_terminal
+                and self._blobs is not None
+                and task_id
+                and result.record.task_id == result.record.root_task_id
+            ):
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+        return result.replay_status
+
+    def _build_forward_stop_entry(
+        self,
+        rec: TeamTaskCustodyRecord,
+        *,
+        stop_id: str,
+        cascade: bool,
+        reason: Optional[str],
+        defer_when_not_ready: bool,
+    ) -> NewDurableOutboxEntry:
+        """Build the signed ``task.stop`` outbox entry forwarded to a claimed task's holder (C06)."""
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            if defer_when_not_ready:
+                raise DeferDelivery(delay_seconds=0.25, reason="team_services_outbox_not_ready")
+            raise RuntimeError("team_services outbox is not ready to emit task.stop")
+        assert rec.holder_agent_id is not None
+        fwd_id = forwarded_stop_id(stop_id, rec.holder_agent_id)
+        stop_body: dict[str, Any] = {
+            "task_id": rec.task_id,
+            "stop_id": fwd_id,
+            "cascade_to_subtasks": cascade,
+        }
+        if reason is not None:
+            stop_body["reason"] = reason
+        return outbox.prepare_entry(
+            kind="task.stop",
+            team=self._team_id,
+            body=stop_body,
+            audience={
+                "installation": installation,
+                "team": self._team_id,
+                "target": "agent",
+                "id": rec.holder_agent_id,
+            },
+            correlation={
+                "task_id": rec.task_id,
+                "stop_id": fwd_id,
+                "origin_stop_id": stop_id,
+                "holder": rec.holder_agent_id,
+            },
+        )
+
+    async def _finalize_stop_result(
+        self,
+        result: CustodyStopResult,
+        *,
+        stop_id: str,
+        now: datetime,
+        blob_ended_at: Optional[datetime] = None,
+    ) -> None:
+        """Shared post-commit step for ``withdrawn`` and ``forwarded_to_holder`` stop results (C06)."""
+
+        if result.action == "withdrawn" and result.record is not None:
+            task_id = result.record.task_id
+            await self._sync_view_best_effort(result.record, now)
+            if self._stream_withdrawal is not None:
+                await self._stream_withdrawal.withdraw_task(task_id, record=result.record)
+            if self._blobs is not None and result.record.task_id == result.record.root_task_id:
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=blob_ended_at or now,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+            self._logger.info(
+                "Withdrew unclaimed task on task.stop. event=team_custody_task_withdrawn "
+                "team=%s task_id=%s stop_id=%s target=%s:%s",
+                self._team_id,
+                task_id,
+                stop_id,
+                result.record.target_kind,
+                result.record.target_id,
+            )
+        elif result.action == "forwarded_to_holder" and result.record is not None:
+            await self._publish_entry_best_effort(result.outbox_entry)
+            self._logger.info(
+                "Forwarded task.stop to active holder while keeping custody claimed for cancelled result. "
+                "event=team_custody_stop_forwarded team=%s task_id=%s stop_id=%s holder=%s",
+                self._team_id,
+                result.record.task_id,
+                stop_id,
+                result.record.holder_agent_id or "-",
+            )
+
+    async def stop_task_from_service(
+        self,
+        task_id: str,
+        *,
+        stop_id: str,
+        reason: Optional[str] = None,
+        cascade_to_subtasks: bool = True,
+        now: Optional[datetime] = None,
+        scrub_authority: bool = False,
+    ) -> CustodyStopResult:
+        """Stop one task from a ``team_services`` command using the shared stop state machine (C06)."""
+
+        moment = now or self._clock()
+
+        def _build_forward_stop(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            return self._build_forward_stop_entry(
+                rec,
+                stop_id=stop_id,
+                cascade=cascade_to_subtasks,
+                reason=reason,
+                defer_when_not_ready=False,
+            )
+
+        result = await asyncio.to_thread(
+            self._repository.record_service_task_stop,
+            team_id=self._team_id,
+            task_id=task_id,
+            now=moment,
+            build_forward_stop_outbox=_build_forward_stop,
+            scrub_authority=scrub_authority,
+        )
+        await self._finalize_stop_result(result, stop_id=stop_id, now=moment)
+        return result
+
+    async def handle_task_stop_copy(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Process ``task.stop`` on ``work.team``: withdraw unclaimed work or forward to active holder (A1, C01, C06)."""
+
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        stop_id = str(body.get("stop_id") or "")
+        reason_raw = body.get("reason")
+        reason = str(reason_raw) if isinstance(reason_raw, str) and reason_raw else None
+        cascade = bool(body.get("cascade_to_subtasks", True))
+        if not task_id or not stop_id:
+            raise DeliveryRefused("task_unknown")
+
+        sender_agent = str(verified.frame.issuer.agent or "").strip() or None
+        sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
+        authority_root_task_id: Optional[str] = None
+        if verified.authority is not None:
+            bound_to = getattr(verified.authority.token, "bound_to", None)
+            if getattr(bound_to, "type", None) == "root_task":
+                bound_id = str(getattr(bound_to, "id", "") or "").strip()
+                if bound_id:
+                    authority_root_task_id = bound_id
+        now = self._clock()
+
+        def _build_forward_stop(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            return self._build_forward_stop_entry(
+                rec,
+                stop_id=stop_id,
+                cascade=cascade,
+                reason=reason,
+                defer_when_not_ready=True,
+            )
+
+        result = await asyncio.to_thread(
+            self._repository.record_task_stop_copy,
+            team_id=self._team_id,
+            task_id=task_id,
+            sender_agent_id=sender_agent,
+            sender_is_team_services=sender_is_team_services,
+            sender_is_lead=sender_is_lead,
+            now=now,
+            authority_root_task_id=authority_root_task_id,
+            replay_admission=delivery.admission,
+            build_forward_stop_outbox=_build_forward_stop,
+        )
+        if result.action == "refused":
+            self._logger.warning(
+                "Refused unauthorized task.stop copy on work.team. "
+                "event=team_custody_stop_refused team=%s task_id=%s sender=%s code=%s reason=%s",
+                self._team_id,
+                task_id,
+                sender_agent or "-",
+                result.refusal_code or "not_holder",
+                result.refusal_reason,
+            )
+            raise DeliveryRefused(result.refusal_code or "not_holder", task_id=task_id)
+
+        if result.action == "early_stop_recorded":
+            self._logger.info(
+                "Recorded early task.stop tombstone ahead of delayed task.request copy. "
+                "event=team_custody_early_stop_recorded team=%s task_id=%s stop_id=%s sender=%s",
+                self._team_id,
+                task_id,
+                stop_id,
+                sender_agent or "-",
+            )
+            return result.replay_status
+
+        await self._finalize_stop_result(
+            result,
+            stop_id=stop_id,
+            now=now,
+            blob_ended_at=delivery.stored_at,
+        )
+        return result.replay_status
+
+    async def handle_task_progress_copy(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Enforce holder + custody_token on ``task.progress`` copies and mirror state to team view."""
+
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        raw_token = body.get("custody_token")
+        token = int(raw_token) if isinstance(raw_token, int) else None
+        progress_state = str(body.get("state") or "")
+        sender_agent = str(verified.frame.issuer.agent or "").strip() or None
+        now = self._clock()
+
+        result = await asyncio.to_thread(
+            self._repository.record_task_progress_or_account_copy,
+            team_id=self._team_id,
+            task_id=task_id,
+            sender_agent_id=sender_agent,
+            custody_token=token,
+            progress_state=progress_state,
+            now=now,
+            replay_admission=delivery.admission,
+            require_custody_token=True,
+        )
+        if result.refusal_code is not None:
+            current_token = (
+                int(result.record.custody_token)
+                if result.record is not None and result.record.custody_token > 0
+                else None
+            )
+            raise DeliveryRefused(
+                result.refusal_code,
+                task_id=task_id or None,
+                current_custody_token=current_token,
+            )
+        if result.applied and result.record is not None:
+            await self._sync_view_best_effort(result.record, now)
+        return result.replay_status
+
+    async def handle_task_account_copy(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Enforce holder on ``task.account`` copies and mirror paused state to team view."""
+
+        verified = delivery.verified
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("task_unknown")
+        task_id = str(body.get("task_id") or "")
+        sender_agent = str(verified.frame.issuer.agent or "").strip() or None
+        now = self._clock()
+
+        result = await asyncio.to_thread(
+            self._repository.record_task_progress_or_account_copy,
+            team_id=self._team_id,
+            task_id=task_id,
+            sender_agent_id=sender_agent,
+            custody_token=None,
+            progress_state="paused",
+            now=now,
+            replay_admission=delivery.admission,
+        )
+        if result.refusal_code is not None:
+            raise DeliveryRefused(result.refusal_code)
+        if result.applied and result.record is not None:
+            await self._sync_view_best_effort(result.record, now)
+        return result.replay_status
+
+    async def handle_delivery_receipt_cleanup(self, task_id: str, *, now: Optional[datetime] = None) -> None:
+        """Delete an edge-bound task's terminal ``UA1_TEAM_VIEW_<team>`` entry once delivered."""
+
+        if not task_id:
+            return
+        moment = now or self._clock()
+        updated = await asyncio.to_thread(
+            self._repository.mark_delivery_receipt,
+            team_id=self._team_id,
+            task_id=task_id,
+            now=moment,
+        )
+        if updated is not None:
+            await self._sync_view_best_effort(updated, moment)
+
+    # -- Startup, upkeep, and person departure ---------------------------------------
+
+    async def prepare(self) -> None:
+        """Reconcile ``UA1_TEAM_VIEW_<team>`` task entries before serving requests."""
+
+        await self._team_view.reconcile_startup(now=self._clock())
+
+    async def expire_unsent_copies(self, *, now: Optional[datetime] = None) -> list[TeamTaskCustodyRecord]:
+        """Sweep unclaimed expired ``task.request`` copies (Step 1 open point)."""
+
+        moment = now or self._clock()
+        expired = await asyncio.to_thread(
+            self._repository.expire_unsent_copies,
+            team_id=self._team_id,
+            now=moment,
+            clock_skew_seconds=CLOCK_SKEW_SECONDS,
+        )
+        for record in expired:
+            self._logger.info(
+                "Expired unclaimed task.request copy. event=team_custody_copy_expired_unsent "
+                "team=%s task_id=%s root_task_id=%s requester=%s",
+                self._team_id,
+                record.task_id,
+                record.root_task_id,
+                record.requester_id,
+            )
+            if self._blobs is not None and record.task_id == record.root_task_id:
+                try:
+                    await self._blobs.mark_request_ended_for_task(
+                        record.task_id,
+                        ended_at=moment,
+                        sender_is_lead=False,
+                        sender_is_team_services=True,
+                    )
+                except Exception:
+                    self._logger.warning(
+                        "Could not end blob request for expired-unsent task copy. "
+                        "event=team_custody_copy_expired_blob_failed team=%s task_id=%s",
+                        self._team_id,
+                        record.task_id,
+                        exc_info=True,
+                    )
+            await self._sync_view_best_effort(record, moment)
+        return expired
+
+    async def sync_pending_team_view(self, *, now: Optional[datetime] = None) -> None:
+        """Fast-path retry for startup reconciliation, dirty team-view rows, and due deletes (F11)."""
+
+        moment = now or self._clock()
+        if not self._team_view.startup_reconciled:
+            await self._team_view.reconcile_startup(now=moment)
+        await self._team_view.flush_dirty_and_expired(now=moment)
+
+    async def close_finished_legacy_migrated_rows(
+        self, *, now: Optional[datetime] = None
+    ) -> list[TeamTaskCustodyRecord]:
+        """Close migrated pre-0.10 custody rows whose tasks ended without a protocol 1 ``task.result`` (C28)."""
+
+        moment = now or self._clock()
+        closed = await asyncio.to_thread(
+            self._repository.close_finished_legacy_migrated_rows,
+            self._team_id,
+            now=moment,
+        )
+        for record in closed:
+            self._logger.info(
+                "Closed migrated legacy custody row whose work ended without a protocol 1 result. "
+                "event=team_custody_legacy_migrated_closed team=%s task_id=%s state=%s progress_state=%s",
+                self._team_id,
+                record.task_id,
+                record.state,
+                record.progress_state,
+            )
+            await self._sync_view_best_effort(record, moment)
+        return closed
+
+    async def sweep_dead_holder_stop_requested(
+        self, *, now: Optional[datetime] = None, page_size: int = 100
+    ) -> list[TeamTaskCustodyRecord]:
+        """Close ``STATE_CLAIMED`` + ``stop_requested`` rows whose holder is dead, ended, or window-expired (C56)."""
+
+        moment = now or self._clock()
+        batch_size = max(1, int(page_size))
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        closed: list[TeamTaskCustodyRecord] = []
+        after_stop_requested_at: Optional[datetime] = None
+        after_task_id: Optional[str] = None
+        prev_cursor: Optional[tuple[datetime, str]] = None
+        while True:
+            candidates = await asyncio.to_thread(
+                self._repository.list_claimed_stop_requested,
+                self._team_id,
+                limit=batch_size,
+                after_stop_requested_at=after_stop_requested_at,
+                after_task_id=after_task_id,
+            )
+            if not candidates:
+                break
+            for row in candidates:
+                try:
+                    window_end = await self._holder_custody_window_open_until(row, now=moment)
+                    if window_end is not None:
+                        continue
+
+                    def _build_moved(
+                        old_row: TeamTaskCustodyRecord,
+                        old_holder: str,
+                        old_token: int,
+                        moved_seq: int,
+                    ) -> NewDurableOutboxEntry:
+                        assert outbox is not None and installation
+                        return outbox.prepare_entry(
+                            kind="custody.moved",
+                            team=self._team_id,
+                            body={
+                                "task_id": old_row.task_id,
+                                "custody_token": max(1, int(old_token)),
+                                "sequence": int(moved_seq),
+                                "reason": "cancelled",
+                            },
+                            audience={
+                                "installation": installation,
+                                "team": self._team_id,
+                                "target": "agent",
+                                "id": old_holder,
+                            },
+                            correlation={
+                                "task_id": old_row.task_id,
+                                "former_holder": old_holder,
+                                "reason": "cancelled",
+                            },
+                        )
+
+                    updated, moved_entry = await asyncio.to_thread(
+                        self._repository.close_dead_holder_stop_requested,
+                        team_id=self._team_id,
+                        task_id=row.task_id,
+                        expected_custody_token=int(row.custody_token),
+                        expected_custody_sequence=int(row.custody_sequence),
+                        now=moment,
+                        build_moved_outbox=_build_moved if (outbox is not None and installation) else None,
+                    )
+                    if updated is None:
+                        continue
+                    closed.append(updated)
+                    await self._publish_entry_best_effort(moved_entry)
+                    if self._blobs is not None and updated.task_id == updated.root_task_id:
+                        try:
+                            await self._blobs.mark_request_ended_for_task(
+                                updated.task_id,
+                                ended_at=moment,
+                                sender_is_lead=False,
+                                sender_is_team_services=True,
+                            )
+                        except Exception:
+                            self._logger.warning(
+                                "Could not end blob request for dead-holder stopped task. "
+                                "event=team_custody_dead_holder_stop_blob_failed team=%s task_id=%s",
+                                self._team_id,
+                                updated.task_id,
+                                exc_info=True,
+                            )
+                    await self._sync_view_best_effort(updated, moment)
+                    self._logger.info(
+                        "Closed stop_requested custody row whose holder is no longer active. "
+                        "event=team_custody_dead_holder_stop_closed team=%s task_id=%s prior_holder=%s",
+                        self._team_id,
+                        updated.task_id,
+                        updated.prior_holder_agent_id or "-",
+                    )
+                except Exception:
+                    self._logger.warning(
+                        "Could not check or close stop_requested custody row during dead-holder sweep; continuing. "
+                        "event=team_custody_dead_holder_stop_row_failed team_id=%s task_id=%s holder_agent_id=%s",
+                        self._team_id,
+                        row.task_id,
+                        row.holder_agent_id or "-",
+                        exc_info=True,
+                    )
+            last = candidates[-1]
+            if len(candidates) < batch_size or last.stop_requested_at is None:
+                break
+            next_cursor = (last.stop_requested_at, last.task_id)
+            if next_cursor == prev_cursor:
+                break
+            prev_cursor = next_cursor
+            after_stop_requested_at, after_task_id = next_cursor
+        return closed
+
+    async def maintain(self) -> None:
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, and flush team view (C56)."""
+
+        now = self._clock()
+        steps = (
+            ("expire_unsent_copies", self.expire_unsent_copies),
+            ("sweep_dead_holder_stop_requested", self.sweep_dead_holder_stop_requested),
+            ("close_finished_legacy_migrated_rows", self.close_finished_legacy_migrated_rows),
+            ("sync_pending_team_view", self.sync_pending_team_view),
+        )
+        for step_name, step_fn in steps:
+            try:
+                await step_fn(now=now)
+            except Exception:
+                self._logger.warning(
+                    "Team custody upkeep step failed; continuing remaining steps. "
+                    "event=team_custody_maintain_step_failed team_id=%s step=%s",
+                    self._team_id,
+                    step_name,
+                    exc_info=True,
+                )
+
+    async def depart_person(self, person_ref: str, *, now: Optional[datetime] = None) -> int:
+        """Stop open tasks (emitting signed ``task.stop`` to claimed holders and withdrawing queued work) and remove ``UA1_TEAM_VIEW_<team>`` entries for a departed person (C01, C06)."""
+
+        moment = now or self._clock()
+
+        def _build_depart_stop(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            return self._build_forward_stop_entry(
+                rec,
+                stop_id=f"depart:{person_ref}:{rec.task_id}",
+                cascade=True,
+                reason="Person departed from the team.",
+                defer_when_not_ready=False,
+            )
+
+        results = await asyncio.to_thread(
+            self._repository.depart_person_tasks,
+            team_id=self._team_id,
+            person_ref=person_ref,
+            now=moment,
+            build_forward_stop_outbox=_build_depart_stop,
+        )
+        for result in results:
+            if result.action in ("withdrawn", "forwarded_to_holder"):
+                task_id = result.record.task_id if result.record is not None else ""
+                await self._finalize_stop_result(
+                    result,
+                    stop_id=f"depart:{person_ref}:{task_id}",
+                    now=moment,
+                )
+            elif result.record is not None:
+                await self._sync_view_best_effort(result.record, moment)
+        if results:
+            self._logger.info(
+                "Stopped and cleaned up departed person's task custody and team view entries. "
+                "event=team_custody_person_departed team=%s tasks=%d withdrawn=%d forwarded=%d",
+                self._team_id,
+                len(results),
+                sum(1 for r in results if r.action == "withdrawn"),
+                sum(1 for r in results if r.action == "forwarded_to_holder"),
+            )
+        return len(results)
+
+
+__all__ = [
+    "CLOCK_SKEW_SECONDS",
+    "CONNECTED_CUSTODY_WINDOW_SECONDS",
+    "EARLY_CLAIM_DEFER_SECONDS",
+    "INTERMITTENT_CUSTODY_WINDOW_DAYS",
+    "TeamCustodyService",
+    "custody_window_for_host",
+    "forwarded_stop_id",
+    "live_authority_token",
+]

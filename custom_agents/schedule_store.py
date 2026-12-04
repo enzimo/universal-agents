@@ -1967,6 +1967,26 @@ class ScheduleStore:
             and expires_at > moment
         )
 
+    def holds_active_claim(
+        self,
+        schedule_id: str,
+        *,
+        claimer_agent_id: str,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Whether ``claimer_agent_id`` currently holds any unexpired claim on ``schedule_id`` (#227 F18)."""
+
+        row = self._row(schedule_id)
+        if not row or not claimer_agent_id:
+            return False
+        expires_at = _parse_utc_datetime(row.get("claim_expires_at"))
+        moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        return (
+            row.get("claimed_by_agent_id") == claimer_agent_id
+            and expires_at is not None
+            and expires_at > moment
+        )
+
     def get_next_wake_time(self, *, parallel_thread: Optional[bool] = None) -> Optional[str]:
         """When the next schedule is due; ``parallel_thread`` limits it as in ``claim_next_due``."""
         try:

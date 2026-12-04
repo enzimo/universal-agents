@@ -139,6 +139,32 @@ class DeliveryRefused(Exception):
         self.detail = detail
 
 
+class DeferDelivery(Exception):
+    """Typed short-delay NAK raised by a handler when a prerequisite has not yet committed."""
+
+    def __init__(
+        self,
+        delay_seconds: float = 0.25,
+        *,
+        reason: str = "",
+        progressive: bool = True,
+        max_delay_seconds: float = 30.0,
+    ) -> None:
+        super().__init__(reason or f"defer delivery {delay_seconds}s")
+        self.delay_seconds = max(0.01, float(delay_seconds))
+        self.reason = reason
+        self.progressive = bool(progressive)
+        self.max_delay_seconds = max(self.delay_seconds, float(max_delay_seconds))
+
+    def delay_for_delivery(self, delivered: Optional[int]) -> float:
+        """Compute the NAK delay for attempt ``delivered`` (1-indexed), scaling exponentially when enabled (F12)."""
+
+        if not self.progressive or delivered is None or delivered <= 1:
+            return self.delay_seconds
+        exponent = min(16, int(delivered) - 1)
+        return min(self.max_delay_seconds, self.delay_seconds * (2.0**exponent))
+
+
 @dataclass(frozen=True)
 class DurableConsumerSpec:
     """Authority-owned durable consumer bound by ``Protocol1DurableReceiver`` (C21).
@@ -674,6 +700,16 @@ class Protocol1DurableReceiver:
             except DeliveryRefused as refused:
                 await self._handle_delivery_refused(delivery, refused)
                 return
+            except DeferDelivery as deferred:
+                await self._handle_deferred_delivery(delivery, deferred)
+                return
+            except FrameRefused as refused:
+                await self._handle_frame_refused(
+                    delivery.message,
+                    raw_bytes=bytes(delivery.message.data),
+                    refused=refused,
+                )
+                return
         finally:
             stop_wpi.set()
             wpi_task.cancel()
@@ -749,7 +785,7 @@ class Protocol1DurableReceiver:
             refused.reason,
             refused.task_id or "-",
         )
-        if self._outbox is not None and self._outbox.shares_storage(self._replay_ledger.settings):
+        if self._outbox is not None:
             audience = _delivery_refused_audience(
                 verified,
                 receiver=self._receiver,
@@ -757,47 +793,18 @@ class Protocol1DurableReceiver:
             )
             body = _delivery_refused_body(verified, refused)
             agent = self._signer_agent_id
-            refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay(
+            refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay_ledger(
+                replay_ledger=self._replay_ledger,
                 replay_admission=delivery.admission,
                 kind="delivery.refused",
                 team=self._receiver.team,
                 body=body,
                 audience=audience,
                 agent=agent,
+                replay_lookup=self._replay_lookup,
             )
         else:
-            # Non-shared-storage fallback (F26 / FA-7): persist delivery.refused (deduplicated
-            # on refused_message_id) BEFORE committing standalone replay, then publish once
-            # replay commits. A failed enqueue never swallows the refusal on redelivery, and a
-            # failed replay write publishes nothing on the wire until redelivery commits replay.
-            existing_digest = self._replay_lookup(delivery.admission.replay_key)
-            enqueued_refusal = None
-            if existing_digest is None and self._outbox is not None:
-                audience = _delivery_refused_audience(
-                    verified,
-                    receiver=self._receiver,
-                    reply_edge=refused.reply_edge,
-                )
-                body = _delivery_refused_body(verified, refused)
-                agent = self._signer_agent_id
-                enqueued_refusal = self._outbox._enqueue_entry(
-                    kind="delivery.refused",
-                    team=self._receiver.team,
-                    body=body,
-                    audience=audience,
-                    agent=agent,
-                    deduplicate_unsent=True,
-                    signal_wakeup=False,
-                )
             refusal_status = self._replay_ledger.record_standalone(delivery.admission)
-            if refusal_status is ReplayStatus.NEW and enqueued_refusal is not None and self._outbox is not None:
-                try:
-                    publish_res = await self._outbox.publish_entry(enqueued_refusal.message_id)
-                    if not publish_res.published and not publish_res.expired:
-                        self._outbox._signal_wakeup()
-                except BaseException:
-                    self._outbox._signal_wakeup()
-                    raise
         if refusal_status is ReplayStatus.CONFLICT:
             conflict = FrameRefused("replayed", "replay digest conflict on delivery refusal", at="/message_id")
             await self._handle_frame_refused(
@@ -813,6 +820,54 @@ class Protocol1DurableReceiver:
             context="delivery_refused",
             run_before_send=True,
         )
+
+    async def _handle_deferred_delivery(
+        self,
+        delivery: DurableDelivery,
+        deferred: DeferDelivery,
+    ) -> None:
+        """Short-delay NAK for expected ordering races without unhandled-exception noise (C06)."""
+
+        delivered = delivery_count(delivery.message)
+        if (
+            self.spec.max_deliver > 0
+            and delivered is not None
+            and delivered >= self.spec.max_deliver
+        ):
+            self._logger.warning(
+                "Deferred protocol 1 durable delivery reached max_deliver; setting aside as delivery_limit. "
+                "event=protocol1_durable_receiver_defer_exhausted consumer=%s kind=%s message_id=%s "
+                "delivered=%s max_deliver=%s reason=%s",
+                self.spec.consumer,
+                delivery.verified.frame.kind,
+                delivery.verified.frame.message_id,
+                delivered,
+                self.spec.max_deliver,
+                deferred.reason or "-",
+            )
+            self._hold_tracker.hold(
+                delivery.message,
+                reason="delivery_limit",
+                team=self._receiver.team,
+                stop=self._stop,
+                ack_wait_seconds=self.spec.ack_wait_seconds,
+            )
+            return
+        delay_seconds = deferred.delay_for_delivery(delivered)
+        self._logger.info(
+            "Deferred protocol 1 durable delivery for short retry. "
+            "event=protocol1_durable_receiver_deferred consumer=%s kind=%s message_id=%s "
+            "delivered=%s delay_seconds=%.3f reason=%s",
+            self.spec.consumer,
+            delivery.verified.frame.kind,
+            delivery.verified.frame.message_id,
+            delivered if delivered is not None else "-",
+            delay_seconds,
+            deferred.reason or "-",
+        )
+        if self._is_connection_connected() and not getattr(delivery.message, "is_acked", False):
+            with contextlib.suppress(Exception):
+                await delivery.message.nak(delay=delay_seconds)
 
     async def _on_handler_error(self, message: Any, exc: Exception) -> str:
         """Protocol 1 handler-error containment for ``PullRunner`` (delayed nak, DLQ hold on last delivery)."""
@@ -858,6 +913,7 @@ class Protocol1DurableReceiver:
 
 __all__ = [
     "DEFAULT_REVOCATIONS_PAUSE_SECONDS",
+    "DeferDelivery",
     "DeliveryRefusalReason",
     "DeliveryRefused",
     "DurableConsumerSpec",

@@ -25,6 +25,7 @@ from custom_messages.contracts.control_v1 import (
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import ControlType, MessageMetaType, RoutingType
 from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
@@ -61,11 +62,15 @@ def _team(prefix: str) -> str:
 def _task(
     route: str, text: str, *, task_id: str | None = None, named_type: str | None = None
 ) -> MessageEnvelope:
+    resolved_id = task_id or new_id("task")
     return MessageEnvelope(
-        msg_content=Task(
-            task_id=task_id or new_id("task"),
-            task_type=MessageMetaType.REQUEST,
-            problem_statement=text,
+        msg_content=ScheduledMessage(
+            schedule_id=f"sched_{resolved_id}",
+            payload=Task(
+                task_id=resolved_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=text,
+            ),
         ),
         msg_meta=MessageMeta(
             from_agent_name="live-nats-semantics",
@@ -241,7 +246,6 @@ async def _publish(
     envelope: MessageEnvelope,
     *,
     durable: bool = True,
-    operational: bool = False,
     idempotency_key: str | None = None,
 ) -> None:
     await adapter.publish(
@@ -249,7 +253,6 @@ async def _publish(
         routing_key=routing_key,
         options=TransportPublishOptions(
             durable=durable,
-            operational=operational,
             idempotency_key=idempotency_key,
         ),
     )
@@ -326,7 +329,7 @@ async def test_live_redelivery_moves_unacked_pool_work_to_another_worker() -> No
                 and second_delivery.redelivery_count >= 1
             )
             assert (
-                second_delivery.envelope.msg_content.problem_statement == "redeliver me"
+                second_delivery.envelope.msg_content.payload.problem_statement == "redeliver me"
             )
         finally:
             await second.close()
@@ -385,7 +388,7 @@ async def test_live_duplicate_nats_message_id_suppresses_duplicate_work() -> Non
         await _publish(adapter, route, envelope, idempotency_key=idempotency_key)
         delivered = await asyncio.wait_for(queue.get(), timeout=5)
         await delivered.ack()
-        assert delivered.envelope.msg_content.problem_statement == "dedupe me"
+        assert delivered.envelope.msg_content.payload.problem_statement == "dedupe me"
         await _wait_no_delivery(queue, timeout=1.0)
     finally:
         await adapter.close()
@@ -576,58 +579,6 @@ async def test_live_worker_pool_single_delivery() -> None:
             await adapter.close()
 
 
-@pytest.mark.parametrize(
-    ("steering_type", "guidance"),
-    [
-        (TaskSteeringType.PROACTIVE_GUIDANCE, "apply this new constraint"),
-        (TaskSteeringType.INTERRUPT_RESPONSE, "approved"),
-    ],
-)
-async def test_live_task_steering_routes_to_active_agent(
-    steering_type: TaskSteeringType, guidance: str
-) -> None:
-    team_id = _team("nats_steering")
-    route = new_id("manager")
-    adapter = _adapter(team_id)
-    try:
-        await adapter.connect(reconcile_topology=True)
-        if steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-            # A lead's guidance passed on to an agent goes to its control mailbox, which it reads
-            # while it works (plan decision 59).
-            queue = await _subscribe_queue(
-                adapter,
-                name="steering-target",
-                subject=adapter.mapper.agent_control_subject(route),
-                durable_name=adapter.mapper.durable_name(f"agent_{route}_control"),
-            )
-        else:
-            # Every other steering message sent to an agent keeps its work mailbox.
-            queue = await _subscribe_queue(
-                adapter,
-                name="steering-target",
-                routing_key=route,
-                durable_name=adapter.mapper.durable_name(f"agent_{route}"),
-            )
-        await _publish(
-            adapter,
-            route,
-            _steering(route, steering_type, text=guidance),
-            idempotency_key=f"steering_{steering_type.value}_{uuid.uuid4().hex}",
-        )
-        delivered = await asyncio.wait_for(queue.get(), timeout=5)
-        await delivered.ack()
-        assert isinstance(delivered.envelope.msg_content, TaskSteering)
-        assert delivered.envelope.msg_content.steering_type == steering_type
-        assert delivered.envelope.msg_content.guidance_text == guidance
-        if steering_type == TaskSteeringType.INTERRUPT_RESPONSE:
-            assert (
-                delivered.envelope.msg_content.interrupt_responses[0]["response"]
-                == guidance
-            )
-    finally:
-        await adapter.close()
-
-
 async def test_live_multi_team_subjects_are_isolated_on_same_nats_server() -> None:
     team_a = _team("nats_iso_a")
     team_b = _team("nats_iso_b")
@@ -652,7 +603,7 @@ async def test_live_multi_team_subjects_are_isolated_on_same_nats_server() -> No
         await _publish(adapter_a, route, _task(route, "team a only"))
         delivered_a = await asyncio.wait_for(queue_a.get(), timeout=5)
         await delivered_a.ack()
-        assert delivered_a.envelope.msg_content.problem_statement == "team a only"
+        assert delivered_a.envelope.msg_content.payload.problem_statement == "team a only"
         await _wait_no_delivery(queue_b, timeout=0.5)
     finally:
         await adapter_a.close()
@@ -778,7 +729,7 @@ async def test_live_unacked_work_redelivers_after_nats_server_restart() -> None:
             await redelivered.ack()
             assert redelivered.redelivery_count and redelivered.redelivery_count >= 1
             assert (
-                redelivered.envelope.msg_content.problem_statement
+                redelivered.envelope.msg_content.payload.problem_statement
                 == "survive nats restart"
             )
         finally:
@@ -947,7 +898,7 @@ async def test_live_a_gone_workers_lasting_consumers_are_removed_and_its_mail_ke
             owner_agent_id=worker_id,
         )
         delivery = await asyncio.wait_for(queue.get(), timeout=10)
-        assert delivery.envelope.msg_content.problem_statement == "left in the mailbox"
+        assert delivery.envelope.msg_content.payload.problem_statement == "left in the mailbox"
     finally:
         await again.close()
         await inspector.close()
