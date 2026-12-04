@@ -75,8 +75,6 @@ def nats_transport_config_from_env(
     for source, target in (
         ("nats_servers", "servers"),
         ("nats_name", "name"),
-        ("nats_user", "user"),
-        ("nats_password", "password"),
     ):
         values[target] = values.pop(source)
     values["servers"] = servers or settings.nats_servers or [settings.nats_url]
@@ -92,13 +90,8 @@ def nats_connect_options(config: NatsTransportConfig) -> dict[str, Any]:
     """
 
     options: dict[str, Any] = {"servers": list(config.servers)}
-    for option, value in (
-        ("user", config.user),
-        ("password", config.password),
-        ("user_credentials", config.credentials_file),
-    ):
-        if value:
-            options[option] = value
+    if config.credentials_file:
+        options["user_credentials"] = config.credentials_file
     return options
 
 

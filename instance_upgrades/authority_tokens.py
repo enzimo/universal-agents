@@ -1921,8 +1921,6 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
             name=f"{config.instance_name}-authority-upgrade-{runtime_name}",
             subject_prefix=transport.subject_prefix,
             jetstream_enabled=False,
-            user=transport.nats_user,
-            password=transport.nats_password,
             credentials_file=transport.credentials_file,
             reply_inbox_runtime=runtime_name,
         )

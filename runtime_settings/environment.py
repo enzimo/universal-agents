@@ -27,6 +27,7 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import CRAWL4AI_BASE_URL_ENV, reject_removed_web_service_env_vars
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from runtime_settings.interactive_apps import (
     default_photon_app_config,
     default_signal_app_config,
@@ -73,6 +74,7 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     reject_removed_signing_key_env_vars()
     reject_removed_secure_cli_env_var()
     reject_removed_web_service_env_vars()
+    reject_removed_nats_auth_env_vars()
     # Ensure nested dicts exist
     if "transport" not in config:
         config["transport"] = {}
@@ -196,12 +198,6 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         config["transport"]["process_consumer_inactive_threshold_seconds"] = float(
             env_value or "0"
         )
-    nats_user = get_env_with_file_fallback("NATS_USER")
-    if nats_user:
-        config["transport"]["nats_user"] = nats_user
-    nats_password = get_env_with_file_fallback("NATS_PASSWORD")
-    if nats_password:
-        config["transport"]["nats_password"] = nats_password
     if env_value := os.getenv("NATS_CREDENTIALS_FILE"):
         config["transport"]["credentials_file"] = env_value
 

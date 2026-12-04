@@ -125,7 +125,6 @@ def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:
     servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
     return NatsTransportConfig(servers=servers, name=f"{config.instance_name}-team-services",
                                subject_prefix=transport.subject_prefix, jetstream_enabled=False,
-                               user=transport.nats_user, password=transport.nats_password,
                                credentials_file=transport.credentials_file, reply_inbox_runtime=TEAM_SERVICES_RUNTIME)
 
 

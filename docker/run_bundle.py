@@ -44,6 +44,7 @@ from docker.launch_headless import (
     validate_runtime_layout,
 )
 from env_secrets import PROCESS_POSTGRES, environment_for, materialize_secret_file_envs
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from instance_upgrades.protocol1_ids import (
     CHECK_FAILED_EVENT,
     Protocol1IdCheckFailed,
@@ -316,12 +317,8 @@ def build_bundle_runtime_env(
     env["NATS_SERVERS"] = ",".join(servers)
     if bundled_nats_enabled:
         env["NATS_JETSTREAM_ENABLED"] = "true"
-    # Credentials the operator provides (environment, team.env or a Docker
-    # secret file, already read into base_env) win over the config file. Blanking
-    # them made the bundled NATS server generate its own password while every
-    # child re-read the operator's secret files, so no process could connect.
-    env["NATS_USER"] = _first_value(base_env.get("NATS_USER"), config.transport.nats_user)
-    env["NATS_PASSWORD"] = _first_value(base_env.get("NATS_PASSWORD"), config.transport.nats_password)
+    reject_removed_nats_auth_env_vars(base_env)
+    reject_removed_nats_auth_env_vars(env)
     env["NATS_CREDENTIALS_FILE"] = _first_value(
         base_env.get("NATS_CREDENTIALS_FILE"), config.transport.credentials_file
     )
@@ -739,6 +736,7 @@ def run_supervised_bundle(
         if bundled_nats_enabled:
             nats = start_local_nats(env=runtime_env, logger=LOGGER, cwd=REPO_ROOT,
                                     partitions=config.transport.queues.partitions,
+                                    layout=config.layout,
                                     service_root=_bundle_paths().nats_root)
         else:
             LOGGER.info("Local NATS is disabled; using configured external NATS endpoint(s).")

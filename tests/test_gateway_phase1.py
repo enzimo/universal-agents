@@ -1035,15 +1035,13 @@ def test_gateway_instance_config_save_strips_secret_like_env_owned_fields(
     )
     config.transport = TransportSettings(
         nats_servers=["nats://nats.example.com:4222"],
-        nats_user="team_user",
-        nats_password="super-secret",
     )
 
     config.save()
 
     saved_text = config.config_path.read_text(encoding="utf-8")
     assert "nats://nats.example.com:4222" in saved_text
-    assert "nats_user: team_user" in saved_text
+    assert "nats_user:" not in saved_text
     assert "nats_password:" not in saved_text
     assert "user_token:" not in saved_text
     assert "admin_token:" not in saved_text
@@ -1052,8 +1050,7 @@ def test_gateway_instance_config_save_strips_secret_like_env_owned_fields(
     assert "dsn:" not in saved_text
 
     loaded = GatewayInstanceConfig.load(config.config_path)
-    assert loaded.transport.nats_user == "team_user"
-    assert loaded.transport.nats_password is None
+    assert loaded.transport.nats_servers == ["nats://nats.example.com:4222"]
     assert loaded.gateway.storage.backend == "postgres"
     assert loaded.gateway.storage.postgres.dsn is None
     assert loaded.state.storage.backend == "postgres"

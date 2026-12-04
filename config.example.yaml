@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 14                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 15                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -104,7 +104,6 @@ transport:
   duplicate_window_seconds: 600.0               # JetStream duplicate message-id window.
   work_max_age_seconds: 604800.0                # Durable work/reply retention age.
   process_consumer_inactive_threshold_seconds: 300.0  # Legacy 0.9 process-scoped consumer expiry (unused on authority-owned protocol 1 consumers).
-  nats_user: null                               # NATS username. For the managed local server, leave NATS_USER/NATS_PASSWORD unset to use generated credentials stored under the NATS service root; prefer NATS_USER or NATS_USER_FILE when setting your own.
   credentials_file: null                        # Optional NATS user credentials file.
   nats:                                         # NATS operator-mode account and user credential settings.
     credential_lifetime_seconds: 900            # Lifetime in seconds of every issued NATS user JWT, including bootstrap users (60 to 86400). Hosts renew before expiry; on external servers without operator revocation, handovers and retired hosts wait out this lifetime plus clock skew.

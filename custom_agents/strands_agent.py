@@ -505,8 +505,6 @@ class UniversalAgent(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    nats_user: Optional[str] = Field(default=TRANSPORT_DEFAULTS.nats_user.value)
-    nats_password: Optional[str] = Field(default=TRANSPORT_DEFAULTS.nats_password.value)
     nats_credentials_file: Optional[str] = Field(
         default=TRANSPORT_DEFAULTS.credentials_file.value
     )
@@ -1417,8 +1415,6 @@ class UniversalAgent(BaseModel):
             nats_process_consumer_inactive_threshold_seconds=(
                 self.nats_process_consumer_inactive_threshold_seconds
             ),
-            nats_user=self.nats_user,
-            nats_password=self.nats_password,
             nats_credentials_file=self.nats_credentials_file,
         )
 

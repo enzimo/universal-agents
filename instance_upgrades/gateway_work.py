@@ -2019,8 +2019,6 @@ async def _drain_legacy_work_stream_live(
         name=f"{config.instance_name}-gateway-work-upgrade",
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=True,
-        user=transport.nats_user,
-        password=transport.nats_password,
         credentials_file=transport.credentials_file,
         reply_inbox_runtime=GATEWAY_RUNTIME,
     )

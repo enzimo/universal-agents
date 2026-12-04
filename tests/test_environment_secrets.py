@@ -23,7 +23,7 @@ from assistant_gateway.instance_secrets import (
     internal_credential_request,
     missing_secrets,
     required_secrets,
-    should_generate_internal_nats_credentials,
+    uses_local_nats_endpoint,
 )
 from assistant_gateway.onboarding_account_keys import read_handover
 from assistant_gateway.onboarding_engine import (
@@ -202,7 +202,7 @@ def test_required_secrets_follow_the_configuration(tmp_path: Path) -> None:
     "request_kwargs",
     [
         {},
-        {"include_nats_credentials": True, "storage_backend": "postgres"},
+        {"storage_backend": "postgres"},
         {"include_web_chat_token": False},
     ],
 )
@@ -512,9 +512,11 @@ def test_internal_credential_request_is_shared_by_generation_and_requirements(tm
     request = internal_credential_request(config, env={})
 
     # The broker always runs (tests/test_secure_broker_token.py), so its token
-    # and the gog keyring password are always generated.
-    assert {"SECURE_TOOL_BROKER_TOKEN", "GOG_KEYRING_PASSWORD"} <= set(internal_credential_names(request))
-    assert request.include_nats_credentials, "the default NATS endpoint is local"
+    # and the gog keyring password are always generated; shared NATS login was
+    # removed in 0.10.
+    names = set(internal_credential_names(request))
+    assert {"SECURE_TOOL_BROKER_TOKEN", "GOG_KEYRING_PASSWORD"} <= names
+    assert not {"NATS_USER", "NATS_PASSWORD"} & names
 
 
 class _RecordingEnvironment(Mapping[str, str]):
@@ -540,6 +542,6 @@ def test_the_nats_decision_reads_only_the_names_the_team_export_compares(tmp_pat
     # (team_transfer.operator_secrets); a variable the rule starts to read
     # must join them.
     environment = _RecordingEnvironment()
-    should_generate_internal_nats_credentials(_environment_config(tmp_path), environment)
+    uses_local_nats_endpoint(_environment_config(tmp_path), environment)
 
     assert set(environment.read) == set(NATS_DECISION_ENV_NAMES)

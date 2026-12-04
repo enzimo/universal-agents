@@ -1666,6 +1666,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum freed pages to reclaim per database in incremental mode (default: 500)",
     )
 
+    nats_parser = subparsers.add_parser(
+        "nats",
+        help="Configure NATS operator-mode credentials and external account settings",
+    )
+    nats_sub = nats_parser.add_subparsers(dest="nats_command", required=True)
+    nats_ext = nats_sub.add_parser(
+        "external-account-setup",
+        help=(
+            "Create or inspect the installation's NATS account signing key and print the "
+            "required account settings and partition mappings for an external operator-mode NATS server"
+        ),
+    )
+    nats_ext.add_argument(
+        "--config",
+        required=True,
+        help="Path to instance_config.yaml",
+    )
+    nats_ext.add_argument(
+        "--account-public-key",
+        default=None,
+        help=(
+            "External NATS account public key (starts with A). Required on first setup; "
+            "may be omitted to re-print settings for an already-configured external account."
+        ),
+    )
+    nats_ext.add_argument(
+        "--signing-seed-file",
+        default=None,
+        help=(
+            "Optional path to a file containing an existing account signing NKey seed (SA...). "
+            "When omitted, a new account signing key is generated under trust/authority/."
+        ),
+    )
+    nats_ext.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing bundled operator or external account signing keys.",
+    )
+
     return parser
 
 
@@ -5877,6 +5916,50 @@ def _storage_compact(args: argparse.Namespace) -> None:
         raise SystemExit(2)
 
 
+def _nats_external_account_setup(args: argparse.Namespace) -> None:
+    from custom_transport.protocol1.nats_operator import (
+        account_signing_keys_path,
+        ensure_external_account_signing_keys,
+        load_nats_account_signing_keys,
+        render_external_nats_account_settings,
+    )
+
+    config_path = _ensure_instance_config_ready(args.config)
+    config = GatewayInstanceConfig.load(config_path)
+    layout = config.layout
+    signing_seed: Optional[str] = None
+    if args.signing_seed_file:
+        signing_seed = Path(args.signing_seed_file).expanduser().read_text(encoding="utf-8").strip()
+        if not signing_seed:
+            raise SystemExit(f"Signing seed file is empty: {args.signing_seed_file}")
+
+    if args.account_public_key:
+        keys, created = ensure_external_account_signing_keys(
+            layout,
+            account_public_key=args.account_public_key.strip(),
+            signing_seed=signing_seed,
+            overwrite=bool(args.overwrite),
+        )
+        action = "Wrote" if created else "Using existing"
+        print(
+            f"# {action} account signing key at {account_signing_keys_path(layout)} (mode 0600)",
+            file=sys.stderr,
+        )
+    else:
+        if signing_seed is not None or args.overwrite:
+            raise SystemExit("--account-public-key is required with --signing-seed-file or --overwrite.")
+        keys = load_nats_account_signing_keys(layout)
+
+    print(
+        render_external_nats_account_settings(
+            keys.account_public_key,
+            keys.signing_key.public_key,
+            partitions=config.transport.queues.partitions,
+        ),
+        end="",
+    )
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -5893,6 +5976,10 @@ def main() -> None:
     if args.command == "storage":
         if args.storage_command == "compact":
             _storage_compact(args)
+        return
+    if args.command == "nats":
+        if args.nats_command == "external-account-setup":
+            _nats_external_account_setup(args)
         return
     if args.command == "access":
         _access_command(args)

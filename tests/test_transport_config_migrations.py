@@ -20,8 +20,8 @@ from config_loader import (
 
 
 def test_public_config_schema_versions_are_current() -> None:
-    assert CONFIG_SCHEMA_VERSION == 14
-    assert INSTANCE_CONFIG_SCHEMA_VERSION == 16
+    assert CONFIG_SCHEMA_VERSION == 15
+    assert INSTANCE_CONFIG_SCHEMA_VERSION == 17
 
 
 @pytest.mark.parametrize(
@@ -567,6 +567,7 @@ def test_current_files_reject_the_retired_concurrency_setting(tmp_path):
 
 
 UA_ATTACHMENTS_STEP = "15 -> 16: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
+RETIRED_NATS_AUTH_STEP = "16 -> 17: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
 
 
 @pytest.mark.parametrize(("transport", "expected"), [
@@ -584,8 +585,8 @@ def test_the_partition_count_upgrade_writes_the_default_into_a_file_without_one(
 
     upgraded, steps = _migrate_instance_config_dict(source, source_path=tmp_path / "instance_config.yaml")
 
-    assert upgraded == {"schema_version": 16, "transport": expected}
-    assert steps == (PARTITION_COUNT_STEP, UA_ATTACHMENTS_STEP)
+    assert upgraded == {"schema_version": INSTANCE_CONFIG_SCHEMA_VERSION, "transport": expected}
+    assert steps == (PARTITION_COUNT_STEP, UA_ATTACHMENTS_STEP, RETIRED_NATS_AUTH_STEP)
     assert yaml.safe_dump(source) == before, "the caller's mapping is not changed"
 
 
@@ -593,8 +594,8 @@ def test_the_partition_count_upgrade_writes_the_default_into_a_file_without_one(
 
 
 @pytest.mark.parametrize(("migrate", "previous", "current", "step", "later"), [
-    (_migrate_config_dict, 12, 14, "12 -> 13: transport.replicas is 1 to 5", {}),
-    (_migrate_instance_config_dict, 14, 16, "14 -> 15: store the protocol 1 partition count; "
+    (_migrate_config_dict, 12, CONFIG_SCHEMA_VERSION, "12 -> 13: transport.replicas is 1 to 5", {}),
+    (_migrate_instance_config_dict, 14, INSTANCE_CONFIG_SCHEMA_VERSION, "14 -> 15: store the protocol 1 partition count; "
      "transport.queues.partitions set to 96", {"queues": {"partitions": 96}}),
 ])
 @pytest.mark.parametrize(("replicas", "upgraded_replicas"), [
@@ -635,8 +636,8 @@ def test_the_partition_count_upgrade_keeps_a_stored_count_and_leaves_a_wrong_val
     upgraded, steps = _migrate_instance_config_dict({"schema_version": 14, "transport": transport},
                                                     source_path=tmp_path / "instance_config.yaml")
 
-    assert upgraded == {"schema_version": 16, "transport": transport}
-    assert steps == ("14 -> 15: store the protocol 1 partition count", UA_ATTACHMENTS_STEP)
+    assert upgraded == {"schema_version": INSTANCE_CONFIG_SCHEMA_VERSION, "transport": transport}
+    assert steps == ("14 -> 15: store the protocol 1 partition count", UA_ATTACHMENTS_STEP, RETIRED_NATS_AUTH_STEP)
 
 
 def test_c62_config_yaml_13_to_14_drops_retired_ua_attachments_settings(tmp_path: Path) -> None:
@@ -662,7 +663,7 @@ def test_c62_config_yaml_13_to_14_drops_retired_ua_attachments_settings(tmp_path
     }
     upgraded, steps = _migrate_config_dict(source, source_path=tmp_path / "config.yaml")
 
-    assert upgraded["schema_version"] == 14
+    assert upgraded["schema_version"] == CONFIG_SCHEMA_VERSION
     attachments = upgraded["interactive_apps"]["plugins"]["builtin.internal_website"]["settings"]["attachments"]
     assert attachments == {"enabled": True, "max_file_bytes": 31457280}
     assert any("13 -> 14: remove retired ua_attachments" in step for step in steps)

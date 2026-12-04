@@ -46,8 +46,6 @@ class NatsGatewayManagerRuntimeSettings:
     duplicate_window_seconds: float
     work_max_age_seconds: float | None
     process_consumer_inactive_threshold_seconds: float
-    user: str | None
-    password: str | None
     credentials_file: str | None
 
     @classmethod
@@ -77,8 +75,6 @@ class NatsGatewayManagerRuntimeSettings:
             process_consumer_inactive_threshold_seconds=(
                 transport.process_consumer_inactive_threshold_seconds
             ),
-            user=transport.nats_user,
-            password=transport.nats_password,
             credentials_file=transport.credentials_file,
         )
 
@@ -118,8 +114,6 @@ class NatsGatewayManagerRuntime:
                     process_consumer_inactive_threshold_seconds=(
                         settings.process_consumer_inactive_threshold_seconds
                     ),
-                    user=settings.user,
-                    password=settings.password,
                     credentials_file=settings.credentials_file,
                     # The host's requests take their replies on its own inbox, which its
                     # credential may be limited to (custom_transport.protocol1.live).

@@ -561,31 +561,31 @@ def test_build_process_env_materializes_secret_file_variables(
 def test_build_process_env_secret_file_overrides_env_file_value(
     monkeypatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("NATS_USER", raising=False)
-    monkeypatch.delenv("NATS_USER_FILE", raising=False)
-    monkeypatch.delenv("NATS_PASSWORD", raising=False)
-    monkeypatch.delenv("NATS_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("SECURE_TOOL_BROKER_TOKEN", raising=False)
+    monkeypatch.delenv("SECURE_TOOL_BROKER_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("GOG_KEYRING_PASSWORD", raising=False)
+    monkeypatch.delenv("GOG_KEYRING_PASSWORD_FILE", raising=False)
     config = _make_config(tmp_path)
-    user_secret_path = tmp_path / "nats.user"
-    password_secret_path = tmp_path / "nats.password"
-    user_secret_path.write_text("user-from-secret-file\n", encoding="utf-8")
-    password_secret_path.write_text("from-secret-file\n", encoding="utf-8")
+    broker_secret_path = tmp_path / "broker.token"
+    keyring_secret_path = tmp_path / "gog.password"
+    broker_secret_path.write_text("broker-from-secret-file\n", encoding="utf-8")
+    keyring_secret_path.write_text("from-secret-file\n", encoding="utf-8")
     env_file = tmp_path / "team.env"
     env_file.write_text(
-        "NATS_USER=user-from-team-env\nNATS_PASSWORD=from-team-env\n", encoding="utf-8"
+        "SECURE_TOOL_BROKER_TOKEN=broker-from-team-env\nGOG_KEYRING_PASSWORD=from-team-env\n", encoding="utf-8"
     )
 
     process_env = build_process_env(
         config,
         env_path=env_file,
         base_env={
-            "NATS_USER_FILE": str(user_secret_path),
-            "NATS_PASSWORD_FILE": str(password_secret_path),
+            "SECURE_TOOL_BROKER_TOKEN_FILE": str(broker_secret_path),
+            "GOG_KEYRING_PASSWORD_FILE": str(keyring_secret_path),
         },
     )
 
-    assert process_env["NATS_USER"] == "user-from-secret-file"
-    assert process_env["NATS_PASSWORD"] == "from-secret-file"
+    assert process_env["SECURE_TOOL_BROKER_TOKEN"] == "broker-from-secret-file"
+    assert process_env["GOG_KEYRING_PASSWORD"] == "from-secret-file"
 
 
 def test_web_chat_secret_file_overrides_the_token_onboarding_wrote_to_team_env(
@@ -2041,7 +2041,7 @@ def test_the_authority_and_the_team_services_start_after_the_streams_each_ready_
     from installation_authority.expected_hosts import read_expected_hosts
 
     config_path = _prepare_launch(
-        tmp_path, monkeypatch, team_id="team_test", env={"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_PASSWORD": "nats"}
+        tmp_path, monkeypatch, team_id="team_test", env={"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_URL": "nats://127.0.0.1:4222"}
     )
     steps: list[tuple[str, object]] = []
     authority = _StandInProcess()
@@ -2066,9 +2066,9 @@ def test_the_authority_and_the_team_services_start_after_the_streams_each_ready_
     layout, command, env = steps[0][1]
     assert layout.trust_bootstrap_path.exists() and command[-3:] == ["run-installation-authority", "--config",
                                                                     str(config_path)]
-    assert env["NATS_PASSWORD"] == "nats" and "SECURE_TOOL_BROKER_TOKEN" not in env
+    assert env["NATS_URL"] == "nats://127.0.0.1:4222" and "SECURE_TOOL_BROKER_TOKEN" not in env
     command, env = steps[1][1]
-    assert command[-3:] == ["run-team-services", "--config", str(config_path)] and env["NATS_PASSWORD"] == "nats"
+    assert command[-3:] == ["run-team-services", "--config", str(config_path)] and env["NATS_URL"] == "nats://127.0.0.1:4222"
     assert "SECURE_TOOL_BROKER_TOKEN" not in env
     # The team services and the gateway are hosts the authority approves without asking anyone.
     expected = read_expected_hosts(layout.trust_expected_hosts_path)
@@ -2124,7 +2124,7 @@ def test_a_renamed_secret_never_reaches_the_installation_authority_or_the_team_s
 
     config_path = _prepare_launch(
         tmp_path, monkeypatch, team_id="team_test",
-        env={"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_PASSWORD": "nats", "TEAM_WEB_CHAT_TOKEN": "web"},
+        env={"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_URL": "nats://127.0.0.1:4222", "TEAM_WEB_CHAT_TOKEN": "web"},
     )
     config = GatewayInstanceConfig.load(config_path)
     config.interactive_apps.internal_website.web_chat_token_env_var = "TEAM_WEB_CHAT_TOKEN"
@@ -2138,7 +2138,7 @@ def test_a_renamed_secret_never_reaches_the_installation_authority_or_the_team_s
     assert lh.main() == 0
     assert len(environments) == 2
     for environment in environments:
-        assert environment["NATS_PASSWORD"] == "nats" and "TEAM_WEB_CHAT_TOKEN" not in environment
+        assert environment["NATS_URL"] == "nats://127.0.0.1:4222" and "TEAM_WEB_CHAT_TOKEN" not in environment
 
 
 @pytest.mark.parametrize("interrupted_at", ["authority", "team services"])
@@ -2268,7 +2268,7 @@ def test_each_agent_process_is_told_its_host(tmp_path: Path, monkeypatch) -> Non
     import docker.launch_headless as lh
     from assistant_gateway.config import GatewayInstanceConfig
 
-    config_path = _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={"NATS_PASSWORD": "nats"})
+    config_path = _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={})
     config = GatewayInstanceConfig.load_for_process(config_path)
     manager = lh.build_manager_command(config)
     assert manager[manager.index("--host-runtime") + 1] == "lead"

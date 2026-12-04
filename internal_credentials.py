@@ -12,8 +12,6 @@ from urllib.parse import quote
 
 
 INTERNAL_ENV_KEYS = {
-    "NATS_USER",
-    "NATS_PASSWORD",
     "POSTGRES_DSN",
     "ACTIVITY_COLLECTOR_USER_TOKEN",
     "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
@@ -32,7 +30,6 @@ class InternalCredentialRequest:
     postgres_port: int = 5432
     postgres_db: str | None = None
     username: str = "generated"
-    include_nats_credentials: bool = False
     include_web_chat_token: bool = True
     existing_postgres_dsn: str | None = None
     rotate: bool = False
@@ -100,14 +97,6 @@ def generate_internal_credentials(
         if web_chat_auth_token is not None:
             values["WEB_CHAT_AUTH_TOKEN"] = web_chat_auth_token
 
-    if request.include_nats_credentials and not existing_values.get("NATS_CREDENTIALS_FILE"):
-        nats_user = pick("NATS_USER", _resolve_username(request), unsafe_values={"guest"})
-        if nats_user is not None:
-            values["NATS_USER"] = nats_user
-        nats_password = pick("NATS_PASSWORD", _random_secret("nats_"), unsafe_values={"guest"})
-        if nats_password is not None:
-            values["NATS_PASSWORD"] = nats_password
-
     storage_backend = str(request.storage_backend or "sqlite").strip().lower()
     if storage_backend == "postgresql":
         storage_backend = "postgres"
@@ -161,8 +150,6 @@ def internal_credential_names(request: InternalCredentialRequest) -> tuple[str, 
     ]
     if request.include_web_chat_token:
         names.append("WEB_CHAT_AUTH_TOKEN")
-    if request.include_nats_credentials:
-        names += ["NATS_USER", "NATS_PASSWORD"]
     if str(request.storage_backend or "sqlite").strip().lower() in {"postgres", "postgresql"}:
         names.append("POSTGRES_DSN")
     names += ["SECURE_TOOL_BROKER_TOKEN", "GOG_KEYRING_PASSWORD"]
@@ -254,7 +241,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--postgres-port", type=int, default=5432)
     parser.add_argument("--postgres-db", default=None)
     parser.add_argument("--username", default="generated")
-    parser.add_argument("--include-nats-credentials", action="store_true")
     parser.add_argument("--rotate", action="store_true")
     parser.add_argument("--print", action="store_true", dest="print_values")
     parser.add_argument("--write", action="store_true")
@@ -273,7 +259,6 @@ def main() -> None:
         postgres_port=args.postgres_port,
         postgres_db=args.postgres_db,
         username=args.username,
-        include_nats_credentials=args.include_nats_credentials,
         rotate=args.rotate,
     )
     generated = generate_internal_credentials(request, existing=existing)

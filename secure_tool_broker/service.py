@@ -161,6 +161,7 @@ from runtime_settings.security import (
     reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
 )
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from mcp_control.hosting import HOSTED_MCP_START_FAILED_STATUS, HostedMCPStartError
 from secure_tool_broker.mcp_config import BrokerMCPConfig
 from secure_tool_broker.janitor import run_broker_janitor
@@ -2899,6 +2900,7 @@ async def run_secure_tool_broker(
     # refuse to start and name the variables that must be unset.
     reject_removed_tool_credential_env_vars()
     reject_removed_signing_key_env_vars()
+    reject_removed_nats_auth_env_vars()
     # Warn once per legacy env-backed catalog entry so upgraded instances name
     # every entry that must be re-entered or deleted without blocking startup.
     await asyncio.to_thread(warn_legacy_env_catalog_credentials)

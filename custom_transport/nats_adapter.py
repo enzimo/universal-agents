@@ -237,8 +237,6 @@ class NatsTransportConfig:
     duplicate_window_seconds: float = 600.0
     work_max_age_seconds: Optional[float] = 604800.0
     process_consumer_inactive_threshold_seconds: float = 300.0
-    user: Optional[str] = None
-    password: Optional[str] = None
     credentials_file: Optional[str] = None
     # This process's protocol 1 runtime id: its NATS reply inbox becomes
     # _INBOX.<runtime>., which the message contract requires (transport.yaml
@@ -371,10 +369,6 @@ class NatsTransportAdapter:
         }
         if self.config.name:
             kwargs["name"] = self.config.name
-        if self.config.user:
-            kwargs["user"] = self.config.user
-        if self.config.password:
-            kwargs["password"] = self.config.password
         if self.config.credentials_file:
             kwargs["user_credentials"] = self.config.credentials_file
         if self.config.reply_inbox_runtime:

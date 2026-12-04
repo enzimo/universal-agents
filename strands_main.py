@@ -1042,8 +1042,6 @@ def run_with_args(args: argparse.Namespace) -> None:
                 'process_consumer_inactive_threshold_seconds': agent_runtime_settings.get(
                     'nats_process_consumer_inactive_threshold_seconds'
                 ),
-                'nats_user': agent_runtime_settings.get('nats_user'),
-                'nats_password': agent_runtime_settings.get('nats_password'),
                 'credentials_file': agent_runtime_settings.get('nats_credentials_file'),
             },
             'llm': {

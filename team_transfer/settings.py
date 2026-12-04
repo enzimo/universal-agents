@@ -41,6 +41,7 @@ from runtime_settings.transport import (
     CREDENTIAL_LIFETIME_SETTING,
     PARTITION_COUNT_SETTING,
     REPLICAS_SETTING,
+    RETIRED_NATS_AUTH_SETTINGS,
     RETIRED_PRESENCE_SETTING,
     upgraded_replicas,
 )
@@ -142,7 +143,8 @@ class SettingsSection:
     #     audit_history_days=90, activity_events_days=45, execution_records_days=60) and
     #     agent.schedule_workers.retention_days now allows 0..3650 (0 keeps forever).
     # 23: gateway.storage_warnings.team_step_gb (default 5 GB, 0 turns off) joined it.
-    schema_version: ClassVar[int] = 23
+    # 24: retired shared NATS login settings (transport.nats_user, transport.nats_password) left it.
+    schema_version: ClassVar[int] = 24
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -854,15 +856,18 @@ __all__ = [
 # new defaults while explicit choices travel unchanged.
 # V23 added gateway.storage_warnings.team_step_gb (default 5 GB, 0 off); older exports omit it and
 # take the 5 GB default while explicit choices travel unchanged.
+# V24 removed retired shared NATS login settings (RETIRED_NATS_AUTH_SETTINGS), replaced by NATS
+# operator mode; an older export's values for them are dropped.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 23 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 24 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
         RETIRED_CONCURRENCY_SETTING,
         *RETIRED_UA_ATTACHMENTS_SETTINGS,
+        *RETIRED_NATS_AUTH_SETTINGS,
     }
     upgraded: SectionRecords = []
     for record in records:
@@ -875,6 +880,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

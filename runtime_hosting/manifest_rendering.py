@@ -70,8 +70,6 @@ def _transport_manifest(config: GatewayInstanceConfig) -> RuntimeNatsManifestV1:
         process_consumer_inactive_threshold_seconds=(
             transport.process_consumer_inactive_threshold_seconds
         ),
-        user=RuntimeSecretReferenceV1.for_env("NATS_USER"),
-        password=RuntimeSecretReferenceV1.for_env("NATS_PASSWORD"),
     )
 
 

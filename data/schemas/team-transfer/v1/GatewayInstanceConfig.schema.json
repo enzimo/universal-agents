@@ -4397,18 +4397,6 @@
           "default": null,
           "title": "Nats Name"
         },
-        "nats_password": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Nats Password"
-        },
         "nats_servers": {
           "items": {
             "type": "string"
@@ -4420,18 +4408,6 @@
           "default": "nats://127.0.0.1:4222",
           "title": "Nats Url",
           "type": "string"
-        },
-        "nats_user": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Nats User"
         },
         "process_consumer_inactive_threshold_seconds": {
           "default": 300.0,
@@ -4907,7 +4883,7 @@
       "$ref": "#/$defs/RowRetentionSettings"
     },
     "schema_version": {
-      "default": 16,
+      "default": 17,
       "title": "Schema Version",
       "type": "integer"
     },

@@ -78,6 +78,7 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -569,8 +570,6 @@ def build_instance_env_defaults(
         "NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS": str(
             config.transport.process_consumer_inactive_threshold_seconds
         ),
-        "NATS_USER": config.transport.nats_user or "",
-        "NATS_PASSWORD": config.transport.nats_password or "",
         "NATS_CREDENTIALS_FILE": config.transport.credentials_file or "",
         "DEFAULT_TEAM_ID": config.manager.team_id,
         "DEFAULT_REQUEST_TIMEZONE": config.user.timezone,
@@ -828,6 +827,7 @@ def build_process_env(
     reject_removed_tool_credential_env_vars(runtime_env)
     reject_removed_secure_cli_env_var(runtime_env)
     reject_removed_web_service_env_vars(runtime_env)
+    reject_removed_nats_auth_env_vars(runtime_env)
     if not allow_legacy_signing_keys:
         reject_removed_signing_key_env_vars(runtime_env)
     materialize_secret_file_envs(runtime_env)
@@ -3135,6 +3135,7 @@ def main() -> int:
         local_nats_process = start_local_nats(
             env=inherited_env, logger=LOGGER, cwd=REPO_ROOT,
             partitions=config.transport.queues.partitions,
+            layout=config.layout,
         )
     else:
         # A configured choice, not a fault: the bundle launcher (docker/run_bundle.py)

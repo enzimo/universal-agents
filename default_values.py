@@ -175,16 +175,6 @@ class TransportDefaultValues:
         "Seconds an unbound process-scoped JetStream consumer remains before NATS deletes it.",
         onboarding_overridable=False,
     )
-    nats_user: DefaultValue[Optional[str]] = default_value(
-        None,
-        "Optional NATS username for non-token auth.",
-        onboarding_overridable=False,
-    )
-    nats_password: DefaultValue[Optional[str]] = default_value(
-        None,
-        "Optional NATS password or secret-file resolved password for non-token auth.",
-        onboarding_overridable=False,
-    )
     credentials_file: DefaultValue[Optional[str]] = default_value(
         None,
         "Optional NATS user credentials file path.",

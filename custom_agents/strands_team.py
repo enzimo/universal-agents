@@ -479,11 +479,6 @@ def _transport_agent_kwargs(config: dict[str, Any]) -> dict[str, Any]:
             "nats_process_consumer_inactive_threshold_seconds",
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         ),
-        "nats_user": config.get("nats_user", TRANSPORT_DEFAULTS.nats_user.value),
-        "nats_password": config.get(
-            "nats_password",
-            TRANSPORT_DEFAULTS.nats_password.value,
-        ),
         "nats_credentials_file": config.get(
             "nats_credentials_file",
             TRANSPORT_DEFAULTS.credentials_file.value,

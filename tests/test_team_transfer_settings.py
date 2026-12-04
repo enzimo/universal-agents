@@ -830,8 +830,10 @@ def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path
         }
     )
     cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+
     migrated = GatewayInstanceConfig.load(cfg_path)
-    assert migrated.schema_version == 16
+    assert migrated.schema_version == INSTANCE_CONFIG_SCHEMA_VERSION
     att_settings = migrated.interactive_apps.internal_website.attachments
     for retired in (
         "nats_object_bucket",

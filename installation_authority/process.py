@@ -45,8 +45,6 @@ def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:
         subject_prefix=transport.subject_prefix,
         # It uses protocol 1's streams and buckets only, not the team's old work streams.
         jetstream_enabled=False,
-        user=transport.nats_user,
-        password=transport.nats_password,
         credentials_file=transport.credentials_file,
         reply_inbox_runtime=AUTHORITY_RUNTIME,
     )

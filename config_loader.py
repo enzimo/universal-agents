@@ -57,7 +57,9 @@ from runtime_settings.retired_concurrency import (
     drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
 )
 from runtime_settings.transport import (
+    drop_retired_nats_auth_settings,
     drop_retired_presence_setting,
+    refuse_retired_nats_auth_settings,
     refuse_retired_presence_setting,
     replicas_step,
     write_upgraded_replicas,
@@ -82,7 +84,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 14
+CONFIG_SCHEMA_VERSION = 15
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -435,9 +437,19 @@ def _migrate_config_dict(
         )
         version = 14
 
+    if version == 14:
+        removed_keys = drop_retired_nats_auth_settings(migrated)
+        migrated["schema_version"] = 15
+        applied_steps.append(
+            "14 -> 15: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 15
+
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)
     refuse_retired_concurrency_setting(migrated)
+    refuse_retired_nats_auth_settings(migrated)
     agent_cfg = _mapping_or_empty(migrated.get("agent"))
     removed_agent_workspace_keys = {
         "skills_dir",

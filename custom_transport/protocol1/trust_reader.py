@@ -59,8 +59,6 @@ def trust_reader_transport_config(config: Any, *, reader_id: str) -> NatsTranspo
         name=f"{config.instance_name}-{reader_id}",
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=False,
-        user=transport.nats_user,
-        password=transport.nats_password,
         credentials_file=transport.credentials_file,
         reply_inbox_runtime=reader_id,
         connect_timeout=2.0,
