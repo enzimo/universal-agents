@@ -1091,6 +1091,587 @@ def test_f4_submit_and_wait_refuses_before_building_mcp_or_saving_proposal_on_un
         assert service.store.list_requests(TEAM) == [], f"Proposal request leaked in {case_name}"
 
 
+@pytest.mark.asyncio
+async def test_a1_propose_access_change_crash_window_reuses_waiting_proposal_with_reworded_prose(
+    world, caplog
+) -> None:
+    """A1 + C03: crash after propose_access_change submit reuses the WAITING card even with reworded title/reason."""
+
+    import logging
+    from datetime import datetime, timezone
+
+    from custom_agents import access_request_runtime, durable_wait_runtime
+    from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from custom_messages.enums import ProgressState
+    from custom_tools.runtime_context import pending_durable_wait
+
+    lead, requests, _gate, _instance, service = world
+    task_id = lead.test_task_id
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state(
+        task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat()
+    )
+    set_agent_ref(lead)
+
+    grants_initial = [
+        {
+            "agent_type": "TeamArchitect",
+            "target": {"kind": "tool", "id": "http:portainer"},
+            "level": "write",
+            "reason": "First wording",
+        }
+    ]
+    links_initial = [{"tool_id": "http:portainer", "owner": "team", "purpose": "First link wording"}]
+
+    # First attempt: submits proposal and creates Inbox card, then crashes before blocker save.
+    with task_work(task_id):
+        first = json.loads(
+            await propose_access_change(
+                title="Add Portainer API",
+                reason="Initial crash-before-pause reason",
+                tool_context=Context("tu-prop-a1-1"),
+                tools=[PORTAINER],
+                grants=grants_initial,
+                account_links=links_initial,
+            )
+        )
+        assert first["status"] == "waiting", first
+        assert pending_durable_wait() is not None
+    first_req_id = first["request_id"]
+    first_stored = service.store.get_request(first_req_id)
+    assert first_stored is not None and first_stored.change is not None
+    original_change_id = first_stored.change.change_id
+    original_title = first_stored.change.title
+    original_reason = first_stored.reason
+    original_digest = first_stored.change.plan_digest
+    assert get_human_interaction_blocker(lead.task_manager, task_id) is None
+
+    # Simulate process restart with a new agent_id for the same agent_type and task.
+    lead.id = "agent-TeamArchitect-restarted"
+
+    # Retry with the same structured items but reworded title, reason, grant reason, and link purpose.
+    with caplog.at_level(logging.INFO, logger="access_control.proposals"):
+        with task_work(task_id):
+            retried = json.loads(
+                await propose_access_change(
+                    title="Install Portainer web API for stack management",
+                    reason="Completely reworded justification on retry after crash",
+                    tool_context=Context("tu-prop-a1-2"),
+                    tools=[PORTAINER],
+                    grants=[
+                        {
+                            "agent_type": "TeamArchitect",
+                            "target": {"kind": "tool", "id": "http:portainer"},
+                            "level": "write",
+                            "reason": "Reworded grant reason",
+                        }
+                    ],
+                    account_links=[
+                        {"tool_id": "http:portainer", "owner": "team", "purpose": "Reworded link purpose"}
+                    ],
+                )
+            )
+            wait_req = pending_durable_wait()
+
+    assert retried["status"] == "waiting", retried
+    assert retried["request_id"] == first_req_id
+    assert wait_req is not None and wait_req.wait_id == first_req_id
+    assert "event=proposal_request_reused" in caplog.text
+
+    # Exactly one Inbox card exists and it preserves the original title, reason, change_id, and approved digest.
+    all_reqs = service.store.list_requests(TEAM)
+    assert [r.request_id for r in all_reqs] == [first_req_id]
+    reused_stored = all_reqs[0]
+    assert reused_stored.requester_agent_id == "agent-TeamArchitect-restarted"
+    assert reused_stored.change is not None
+    assert reused_stored.change.change_id == original_change_id
+    assert reused_stored.change.title == original_title
+    assert reused_stored.reason == original_reason
+    assert reused_stored.change.plan_digest == original_digest
+
+    # A retry where a structured item differs (grant level changed to full) MUST create a new proposal card.
+    with task_work(task_id):
+        changed_item = json.loads(
+            await propose_access_change(
+                title="Add Portainer API",
+                reason="Need full access instead",
+                tool_context=Context("tu-prop-a1-diff"),
+                tools=[PORTAINER],
+                grants=[
+                    {
+                        "agent_type": "TeamArchitect",
+                        "target": {"kind": "tool", "id": "http:portainer"},
+                        "level": "full",
+                    }
+                ],
+                account_links=links_initial,
+            )
+        )
+    assert changed_item["status"] == "waiting", changed_item
+    assert changed_item["request_id"] != first_req_id
+    assert len(service.store.list_requests(TEAM)) == 2
+
+    # A decided (DENIED) proposal must NEVER be reused (tested before approving first_req_id installs http:portainer).
+    diff_req_id = changed_item["request_id"]
+    requests().decide(diff_req_id, OWNER, AccessReviewChoice.DENY, note="Too broad")
+    with task_work(task_id):
+        after_deny = json.loads(
+            await propose_access_change(
+                title="Retry after denial",
+                reason="Trying again",
+                tool_context=Context("tu-prop-a1-after-deny"),
+                tools=[PORTAINER],
+                grants=[
+                    {
+                        "agent_type": "TeamArchitect",
+                        "target": {"kind": "tool", "id": "http:portainer"},
+                        "level": "full",
+                    }
+                ],
+                account_links=links_initial,
+            )
+        )
+    assert after_deny["status"] == "waiting", after_deny
+    assert after_deny["request_id"] not in {first_req_id, diff_req_id}
+
+    # Pause on the reused card and decide it: approval applies cleanly and resumes the task.
+    info = lead.task_manager.get_task_info(task_id)
+    await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=wait_req, task=info.task, msg_meta=info.meta
+    )
+    assert lead.task_manager.get_task_info(task_id).state == ProgressState.WAITING
+    requests().decide(first_req_id, OWNER, AccessReviewChoice.APPROVE, note="Approved")
+    await access_request_runtime.handle_access_request_resolved(
+        lead,
+        message=AccessRequestResolvedV1(message_id="m-prop-a1", team_id=TEAM, request_id=first_req_id),
+    )
+    assert lead.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(lead.task_manager, task_id) is None
+
+
+def test_a1_mcp_connections_propose_crash_window_reuses_waiting_proposal(world) -> None:
+    """A1 + C03: mcp_connections(action='propose') reuses the WAITING proposal even when reason is reworded."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.providers.mcp_connections import MCPConnectionAdministration
+    from custom_tools.providers.capabilities import mcp_connections
+
+    lead, _requests, _gate, instance, service = world
+    config = GatewayInstanceConfig.create(
+        instance_name="a1-mcp-test", instance_root=str(instance), team_id=TEAM, timezone="UTC"
+    )
+    config_path = instance / "instance_config.yaml"
+    config.save(config_path)
+    lead.instance_config_path = config_path
+    set_agent_ref(lead)
+    mcp_store = MCPConnectionAdministration.for_instance_config(
+        GatewayInstanceConfig.load_for_process(str(lead.instance_config_path))
+    ).store
+
+    with task_work(lead.test_task_id):
+        first = json.loads(
+            asyncio.run(
+                mcp_connections(
+                    action="propose",
+                    connection_name="docs_mcp",
+                    endpoint="https://docs.example.test/mcp",
+                    reason="Initial MCP install reason",
+                    tool_context=Context("tu-mcp-a1-1"),
+                )
+            )
+        )
+    assert first["status"] == "waiting"
+
+    lead.id = "agent-TeamArchitect-restarted"
+    with task_work(lead.test_task_id):
+        second = json.loads(
+            asyncio.run(
+                mcp_connections(
+                    action="propose",
+                    connection_name="docs_mcp",
+                    endpoint="https://docs.example.test/mcp",
+                    reason="Reworded MCP install reason after crash",
+                    tool_context=Context("tu-mcp-a1-2"),
+                )
+            )
+        )
+    assert second["status"] == "waiting"
+    assert second["request_id"] == first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 1
+    assert len(list(mcp_store.list_records())) == 1
+
+
+@pytest.mark.asyncio
+async def test_c09_proposal_dedupe_ignores_tool_and_cli_prose_and_tracks_structured_fields(world) -> None:
+    """C09: rewording HTTP/CLI tool prose still reuses the WAITING card, while structured field changes do not."""
+
+    from access_control.proposals import proposal_content_digest
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessProposalV1,
+        CredentialInjectionV1,
+        HttpRouteV1,
+        InjectionPlacement,
+        ProposedCliToolV1,
+        ProposedHttpToolV1,
+    )
+    from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
+    from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1, ToolSetupSpecV1
+
+    lead, _requests, _gate, _instance, service = world
+    task_id = lead.test_task_id
+    set_agent_ref(lead)
+
+    tool_v1 = {
+        **PORTAINER,
+        "display_name": "Portainer",
+        "description": "Initial description for Portainer API",
+        "routes": [{"name": "list_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+        "setup": {
+            "external_steps": [
+                {
+                    "step_id": "create_token",
+                    "title": "Create a Portainer API token",
+                    "instructions": "Open Account Settings and generate an access token.",
+                    "url": "https://portainer.example.test/#!/account",
+                    "verify": "You see the new token listed.",
+                    "who": "person",
+                }
+            ]
+        },
+    }
+    tool_v2_reworded = {
+        **PORTAINER,
+        "display_name": "Portainer Container Manager",
+        "description": "Completely reworded description after crash",
+        "routes": tool_v1["routes"],
+        "setup": {
+            "external_steps": [
+                {
+                    "step_id": "create_token",
+                    "title": "Generate a Portainer token",
+                    "instructions": "Go to your Portainer account page and create an API key.",
+                    "url": "https://portainer.example.test/#!/account",
+                    "verify": "The key appears in the table.",
+                    "who": "person",
+                }
+            ]
+        },
+    }
+
+    with task_work(task_id):
+        first = json.loads(
+            await propose_access_change(
+                title="Add Portainer",
+                reason="First wording",
+                tool_context=Context("tu-c09-1"),
+                tools=[tool_v1],
+            )
+        )
+    assert first["status"] == "waiting", first
+
+    # Reworded tool display_name, description, and setup step prose MUST reuse the exact same card.
+    with task_work(task_id):
+        reworded = json.loads(
+            await propose_access_change(
+                title="Install Portainer web API",
+                reason="Retry wording after crash",
+                tool_context=Context("tu-c09-2"),
+                tools=[tool_v2_reworded],
+            )
+        )
+    assert reworded["status"] == "waiting", reworded
+    assert reworded["request_id"] == first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 1
+
+    # Changing a structured field on the tool (route level read -> write) MUST open a new card.
+    tool_v3_changed_level = {
+        **tool_v2_reworded,
+        "routes": [{"name": "list_stacks", "method": "GET", "path": "/api/stacks", "level": "write"}],
+    }
+    with task_work(task_id):
+        changed = json.loads(
+            await propose_access_change(
+                title="Install Portainer web API",
+                reason="Retry with write route",
+                tool_context=Context("tu-c09-3"),
+                tools=[tool_v3_changed_level],
+            )
+        )
+    assert changed["status"] == "waiting", changed
+    assert changed["request_id"] != first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 2
+
+    # Direct digest check for ProposedCliToolV1: prose ignored, structured fields sensitive.
+    cli_base = AccessProposalV1(
+        title="Add demo CLI",
+        reason="Need demo CLI",
+        clis=(
+            ProposedCliToolV1(
+                tool_id="cli:demo",
+                display_name="Demo CLI",
+                description="First description",
+                installed_cli=InstalledCliV1(
+                    binary_path="team/tools/demo/demo",
+                    sha256="a" * 64,
+                    commands={"status": "read"},
+                    blocked_commands={"destroy": "First block rationale"},
+                ),
+                credential_injections=(
+                    CredentialInjectionV1(placement=InjectionPlacement.ENV, name="DEMO_TOKEN", field="token"),
+                ),
+                setup=ToolSetupSpecV1(
+                    external_steps=(
+                        ExternalSetupStepV1(
+                            step_id="make_key",
+                            title="Create key",
+                            instructions="Open Settings and make a key.",
+                            url="https://demo.example.test/keys",
+                            verify="Key is shown.",
+                        ),
+                    )
+                ),
+            ),
+        ),
+    )
+    cli_reworded = AccessProposalV1(
+        title="Install demo command-line tool",
+        reason="Different reason after crash",
+        clis=(
+            ProposedCliToolV1(
+                tool_id="cli:demo",
+                display_name="Demo Command Line",
+                description="Reworded description",
+                installed_cli=InstalledCliV1(
+                    binary_path="team/tools/demo/demo",
+                    sha256="a" * 64,
+                    commands={"status": "read"},
+                    blocked_commands={"destroy": "Reworded block rationale"},
+                ),
+                credential_injections=(
+                    CredentialInjectionV1(placement=InjectionPlacement.ENV, name="DEMO_TOKEN", field="token"),
+                ),
+                setup=ToolSetupSpecV1(
+                    external_steps=(
+                        ExternalSetupStepV1(
+                            step_id="make_key",
+                            title="Generate API key",
+                            instructions="Visit your profile to issue a token.",
+                            url="https://demo.example.test/keys",
+                            verify="Token appears in list.",
+                        ),
+                    )
+                ),
+            ),
+        ),
+    )
+    cli_changed_blocked = cli_base.model_copy(
+        update={
+            "clis": (
+                cli_base.clis[0].model_copy(
+                    update={
+                        "installed_cli": cli_base.clis[0].installed_cli.model_copy(
+                            update={"blocked_commands": {"destroy": "First block rationale", "purge": "No purging"}}
+                        )
+                    }
+                ),
+            )
+        }
+    )
+    cli_changed_setup_url = cli_base.model_copy(
+        update={
+            "clis": (
+                cli_base.clis[0].model_copy(
+                    update={
+                        "setup": ToolSetupSpecV1(
+                            external_steps=(
+                                ExternalSetupStepV1(
+                                    step_id="make_key",
+                                    title="Create key",
+                                    instructions="Open Settings and make a key.",
+                                    url="https://other.example.test/keys",
+                                    verify="Key is shown.",
+                                ),
+                            )
+                        )
+                    }
+                ),
+            )
+        }
+    )
+    http_structured_change = AccessProposalV1(
+        title="Add Portainer",
+        reason="First wording",
+        tools=(
+            ProposedHttpToolV1(
+                tool_id="http:portainer",
+                display_name="Portainer",
+                hosts=("other.example.test",),
+                routes=(HttpRouteV1(name="list_stacks", method="GET", path="/api/stacks", level=AccessLevel.READ),),
+                uses_credential=False,
+            ),
+        ),
+    )
+    assert proposal_content_digest(cli_base) == proposal_content_digest(cli_reworded)
+    assert proposal_content_digest(cli_base) != proposal_content_digest(cli_changed_blocked)
+    assert proposal_content_digest(cli_base) != proposal_content_digest(cli_changed_setup_url)
+    assert proposal_content_digest(cli_base) != proposal_content_digest(http_structured_change)
+
+
+@pytest.mark.asyncio
+async def test_c13_proposal_dedupe_keeps_route_names_separate(world) -> None:
+    """C13: route names are operation identifiers (route:<name>), so differing only in a route name stays separate."""
+
+    from access_control.proposals import proposal_content_digest
+    from custom_messages.contracts.access_v2 import AccessLevel, AccessProposalV1, HttpRouteV1, ProposedHttpToolV1
+
+    lead, _requests, _gate, _instance, service = world
+    task_id = lead.test_task_id
+    set_agent_ref(lead)
+
+    proposal_a = AccessProposalV1(
+        title="Add Portainer",
+        reason="Need Portainer routes",
+        tools=(
+            ProposedHttpToolV1(
+                tool_id="http:portainer",
+                display_name="Portainer",
+                hosts=("portainer.example.test",),
+                routes=(
+                    HttpRouteV1(name="list_stacks", method="GET", path="/api/stacks", level=AccessLevel.READ),
+                    HttpRouteV1(name="remove_stack", method="DELETE", path="/api/stacks/{id}", level=AccessLevel.WRITE),
+                ),
+                uses_credential=False,
+            ),
+        ),
+    )
+    proposal_swapped = AccessProposalV1(
+        title="Add Portainer",
+        reason="Need Portainer routes",
+        tools=(
+            ProposedHttpToolV1(
+                tool_id="http:portainer",
+                display_name="Portainer",
+                hosts=("portainer.example.test",),
+                routes=(
+                    HttpRouteV1(name="remove_stack", method="GET", path="/api/stacks", level=AccessLevel.READ),
+                    HttpRouteV1(name="list_stacks", method="DELETE", path="/api/stacks/{id}", level=AccessLevel.WRITE),
+                ),
+                uses_credential=False,
+            ),
+        ),
+    )
+    assert proposal_content_digest(proposal_a) != proposal_content_digest(proposal_swapped)
+
+    tool_first = {
+        **PORTAINER,
+        "routes": [{"name": "list_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+    }
+    tool_renamed_route = {
+        **PORTAINER,
+        "routes": [{"name": "fetch_stacks", "method": "GET", "path": "/api/stacks", "level": "read"}],
+    }
+    with task_work(task_id):
+        first = json.loads(
+            await propose_access_change(
+                title="Add Portainer",
+                reason="First route name",
+                tool_context=Context("tu-c13-1"),
+                tools=[tool_first],
+            )
+        )
+    assert first["status"] == "waiting", first
+
+    with task_work(task_id):
+        second = json.loads(
+            await propose_access_change(
+                title="Add Portainer",
+                reason="Renamed route",
+                tool_context=Context("tu-c13-2"),
+                tools=[tool_renamed_route],
+            )
+        )
+    assert second["status"] == "waiting", second
+    assert second["request_id"] != first["request_id"]
+    assert len(service.store.list_requests(TEAM)) == 2
+
+
+def test_f6_tool_removal_proposal_reuse_follows_reviewed_impact_set(world) -> None:
+    """F6: a retried tool-removal proposal reuses the card only while its reviewed impact set is unchanged."""
+
+    from datetime import timezone
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    lead, requests, _gate, _instance, service = world
+    set_agent_ref(lead)
+    installed = propose(Context("tu-f6-install"))
+    requests().decide(installed["request_id"], OWNER, AccessReviewChoice.APPROVE)
+
+    def _remove(context: Context) -> dict:
+        return _run_proposal(
+            propose_access_change(
+                title="Remove Portainer",
+                reason="No longer needed",
+                tool_context=context,
+                tool_removals=[{"tool_id": "http:portainer"}],
+            )
+        )
+
+    first = _remove(Context("tu-f6-rm-1"))
+    assert first["status"] == "waiting", first
+    same = _remove(Context("tu-f6-rm-2"))
+    assert same["request_id"] == first["request_id"]
+
+    # A new grant on the tool appears after the first card: retry must not reuse the stale impact card.
+    service.store.create(
+        GrantV1(
+            grant_id="g_f6_new_grant",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="BackgroundOperationsAgent"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="http:portainer"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=service.clock().astimezone(timezone.utc),
+        )
+    )
+    after_grant = _remove(Context("tu-f6-rm-3"))
+    assert after_grant["status"] == "waiting", after_grant
+    assert after_grant["request_id"] != first["request_id"]
+
+
+def test_f3_reused_proposal_notifies_workflow_watcher(world, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F3: reusing a WAITING proposal calls notify_stored so a prior crash before link still links to the workflow."""
+
+    from access_control.requests import AccessRequests
+
+    lead, _requests, _gate, _instance, _service = world
+    set_agent_ref(lead)
+    first = propose(Context("tu-f3-p1"))
+    assert first["status"] == "waiting", first
+
+    seen: list[str] = []
+    orig_notify = AccessRequests.notify_stored
+
+    def _track(self, req):
+        seen.append(req.request_id)
+        return orig_notify(self, req)
+
+    monkeypatch.setattr(AccessRequests, "notify_stored", _track)
+    second = propose(Context("tu-f3-p2"))
+    assert second["request_id"] == first["request_id"]
+    assert seen == [first["request_id"]]
+
+
 def test_get_proposal_status_is_scoped_to_verified_person_and_system_work(world) -> None:
     """F16b (A4): get_proposal_status reads only the same verified person's proposals (or system work's own)."""
 

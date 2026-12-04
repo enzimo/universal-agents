@@ -102,6 +102,8 @@ WORK_STEP_ID = "do_the_work"
 # Workflow event codes for what trusted code, not the agent, did on a step.
 ACCESS_REQUESTED_CODE = "access_requested"
 ACCESS_APPROVED_CODE = "access_approved"
+SETUP_SUPERSEDED_CODE = "setup_superseded"
+STOP_REASON_SUPERSEDED = "superseded"
 
 
 class RunPieceV1(BaseModel):
@@ -337,6 +339,39 @@ def needs_workflow(pieces: Iterable[RunPieceV1]) -> bool:
     return len(pieces) >= 2 or any(piece.kind == TOOL_SETUP_EXTERNAL_STEP for piece in pieces)
 
 
+def workflow_idempotency_key(run_id: str) -> str:
+    """Stable workflow idempotency key for one ``set_up_tools`` run."""
+
+    return f"set_up_tools:{run_id}"
+
+
+def piece_workflow_step_id(piece: RunPieceV1) -> str:
+    """Deterministic workflow step id for one setup run piece."""
+
+    return _step_id(piece)
+
+
+def link_workflow_steps(run: ToolSetupRunV1, workflow: Any) -> ToolSetupRunV1:
+    """Attach ``workflow`` and restore deterministic piece step links that exist on ``workflow``."""
+
+    changed_pieces: list[RunPieceV1] = []
+    any_piece_changed = False
+    for piece in run.pieces:
+        if piece.workflow_step_id is None:
+            step_id = _step_id(piece)
+            if workflow.step(step_id) is not None:
+                changed_pieces.append(piece.model_copy(update={"workflow_step_id": step_id}))
+                any_piece_changed = True
+                continue
+        changed_pieces.append(piece)
+    updates: dict[str, Any] = {}
+    if run.workflow_id != workflow.workflow_id:
+        updates["workflow_id"] = workflow.workflow_id
+    if any_piece_changed:
+        updates["pieces"] = tuple(changed_pieces)
+    return run.model_copy(update=updates) if updates else run
+
+
 def _piece_step(piece: RunPieceV1, name: str, level: str, depends_on: list[str]) -> dict[str, Any]:
     title = piece_title(piece, name)
     step: dict[str, Any] = {
@@ -536,7 +571,7 @@ def _piece_line(piece: RunPieceV1, name: str, worker_type: str) -> str:
             DONE: f"TeamLead may use {name}{handed}.",
             SKIPPED: f"TeamLead asks for access to {name} itself when it starts.",
             DENIED: f"The person denied access to {name}; do not ask again.",
-            FAILED: f"The access request for {name} was withdrawn.",
+            FAILED: piece.note or f"The access request for {name} was withdrawn.",
         }.get(piece.status, f"Access to {name} is still waiting for a decision.")
     if piece.status == DONE:
         return f"Signed in to {name} as {piece.account_label}." if piece.account_label else f"{what}: done."
@@ -600,15 +635,19 @@ __all__ = [
     "RUN_STOPPED",
     "RUN_WAITING",
     "RunPieceV1",
+    "SETUP_SUPERSEDED_CODE",
+    "STOP_REASON_SUPERSEDED",
     "TOOL_SETUP_RUN_KIND",
     "ToolSetupRunV1",
     "WORK_STEP_ID",
+    "link_workflow_steps",
     "needs_workflow",
     "openable",
     "outcome",
     "piece_for_request",
     "piece_for_setup",
     "piece_title",
+    "piece_workflow_step_id",
     "plan_run",
     "record_access_decision",
     "record_page_result",
@@ -618,6 +657,7 @@ __all__ = [
     "service_name",
     "settle",
     "still_waits",
+    "workflow_idempotency_key",
     "workflow_notice",
     "workflow_proposal",
 ]

@@ -1320,16 +1320,12 @@ class ObjectiveWorkSessionCoordinator:
         if not cleaned or not session.checkpoint_id or repo is None:
             return None
         owner = self._require_owner()
-        checkpoints = repo.list_checkpoints(
-            session.objective_id,
-            owner_agent_id=owner,
-            limit=500,
-        )
-        checkpoint = next(
-            (item for item in checkpoints if item.checkpoint_id == session.checkpoint_id),
-            None,
-        )
-        if checkpoint is None:
+        checkpoint = repo.get_checkpoint(session.checkpoint_id, owner_agent_id=owner)
+        if (
+            checkpoint is None
+            or checkpoint.objective_id != session.objective_id
+            or checkpoint.session_id != session.session_id
+        ):
             return None
         existing = list(checkpoint.in_flight_effects)
         bounded, truncated_count, dropped_count = _bound_in_flight_effects(existing, cleaned)

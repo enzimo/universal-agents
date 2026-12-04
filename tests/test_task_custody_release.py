@@ -157,7 +157,11 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
 
     withdrawn: list[tuple[str, str]] = []
     service = SimpleNamespace(
-        store=SimpleNamespace(waiting_for_task=lambda team, agent_id, task_id: [SimpleNamespace(request_id="req_1")]),
+        store=SimpleNamespace(
+            waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: (
+                [SimpleNamespace(request_id="req_1")] if agent_id == "worker_1" and task_id == "T" else []
+            )
+        ),
         end_task_grants=lambda ids: pytest.fail("a released task must not end the request's access"),
     )
     requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
@@ -174,3 +178,106 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
 
     assert [request_id for request_id, _why in withdrawn] == ["req_1"]
     assert "moved to another agent" in withdrawn[0][1]
+
+
+def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_requests(monkeypatch):
+    """Combined PR #257 + PR #258 cleanup: clears per-call tool-call memory and withdraws waiting requests."""
+    import contextvars
+    from custom_agents import access_runtime
+    from custom_messages.contracts.task_v1 import ProgressState
+    from custom_tools import runtime_context as rc
+
+    lookup_calls: list[tuple[str, str, str | None, str | None]] = []
+    withdrawn: list[tuple[str, str]] = []
+
+    def _waiting_for_task(team, task_id, *, agent_id=None, agent_type=None):
+        lookup_calls.append((team, task_id, agent_id, agent_type))
+        return [SimpleNamespace(request_id=f"req_{task_id}")]
+
+    service = SimpleNamespace(
+        store=SimpleNamespace(waiting_for_task=_waiting_for_task),
+        end_task_grants=lambda _ids: [],
+    )
+    requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+    agent = SimpleNamespace(
+        id="worker_1",
+        team_id="team",
+        named_agent_type="WebResearchAgent",
+        is_team_lead=False,
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+    )
+
+    ended_scope = contextvars.copy_context().run(rc.begin_tool_call, "task-end")
+    released_scope = contextvars.copy_context().run(rc.begin_tool_call, "task-rel")
+    other_scope = contextvars.copy_context().run(rc.begin_tool_call, "task-other")
+    try:
+        assert ended_scope.call_token in rc._active_tool_calls
+        assert released_scope.call_token in rc._active_tool_calls
+
+        access_runtime._clean_up_ended_task(agent, "task-end", ProgressState.COMPLETED)
+        assert ended_scope.call_token not in rc._active_tool_calls
+        assert released_scope.call_token in rc._active_tool_calls
+        assert other_scope.call_token in rc._active_tool_calls
+
+        access_runtime._clean_up_released_task(agent, "task-rel")
+        assert released_scope.call_token not in rc._active_tool_calls
+        assert other_scope.call_token in rc._active_tool_calls
+
+        # Task end withdraws by agent_type (PR #258); custody release withdraws by agent_id.
+        assert lookup_calls == [
+            ("team", "task-end", None, "WebResearchAgent"),
+            ("team", "task-rel", "worker_1", None),
+        ]
+        assert [rid for rid, _why in withdrawn] == ["req_task-end", "req_task-rel"]
+    finally:
+        rc.forget_task_tool_calls("task-end")
+        rc.forget_task_tool_calls("task-rel")
+        rc.forget_task_tool_calls("task-other")
+
+
+@pytest.mark.parametrize("early_return", ["empty_team", "auth_off"])
+@pytest.mark.parametrize("cleanup_kind", ["ended", "released"])
+def test_cleanup_clears_tool_call_memory_on_early_return(monkeypatch, early_return: str, cleanup_kind: str):
+    """C02: forget_task_tool_calls runs even when withdraw_waiting_requests returns None (empty team_id or auth off)."""
+    from custom_agents import access_runtime
+    from custom_messages.contracts.task_v1 import ProgressState
+    from custom_tools import runtime_context as rc
+
+    auth_off_calls = 0
+    if early_return == "empty_team":
+        monkeypatch.setattr(
+            access_runtime,
+            "runtime_requests",
+            lambda _agent: pytest.fail("runtime_requests must not be called when team_id is empty"),
+        )
+        team_id = ""
+    else:
+
+        def _auth_off(_agent):
+            nonlocal auth_off_calls
+            auth_off_calls += 1
+            raise access_runtime.AuthorizationOff("authorization disabled")
+
+        monkeypatch.setattr(access_runtime, "runtime_requests", _auth_off)
+        team_id = "team"
+
+    agent = SimpleNamespace(
+        id="worker_1",
+        team_id=team_id,
+        named_agent_type="WebResearchAgent",
+        is_team_lead=False,
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+    )
+    task_id = f"task-{cleanup_kind}-{early_return}"
+    scope = rc.begin_tool_call(task_id)
+    try:
+        assert scope.call_token in rc._active_tool_calls
+        if cleanup_kind == "ended":
+            access_runtime._clean_up_ended_task(agent, task_id, ProgressState.FAILED)
+        else:
+            access_runtime._clean_up_released_task(agent, task_id)
+        assert scope.call_token not in rc._active_tool_calls
+        assert auth_off_calls == (1 if early_return == "auth_off" else 0)
+    finally:
+        rc.forget_task_tool_calls(task_id)

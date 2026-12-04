@@ -81,7 +81,7 @@ from custom_messages.enums import ProgressState
 from runtime_settings.stuck_tasks import StuckTaskSettings
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckSubjectKind, StuckWorkIncidentV1
-from storage.tool_setup_run_repository import ToolSetupRunRepository
+from storage.tool_setup_run_repository import ToolSetupRunRepository, UnreadableToolSetupRunError
 from storage.worker_handback_repository import WorkerHandbackRepository
 from time_presentation import format_user_timestamp
 
@@ -371,12 +371,20 @@ class StuckTasks:
     def _outside_records(self, waiting_requests: list[Any]) -> OutsideRecords:
         """The team stores that record waits outside saved work (``task_wait_reasons.OutsideRecords``)."""
         setup_runs = ToolSetupRunRepository(self.agent.task_manager.storage_settings)
+
+        def _readable_setup_runs(task_id: str) -> list[Any]:
+            try:
+                return setup_runs.for_task(team_id=self.team_id, task_id=task_id)
+            except UnreadableToolSetupRunError:
+                return setup_runs.for_task_partitioned(team_id=self.team_id, task_id=task_id)[0]
+
         plans = self.agent.task_manager.plan_repository
         return OutsideRecords(
             waiting_access_task_ids=frozenset(request.task_id for request in waiting_requests if request.task_id),
+            waiting_access_request_ids=frozenset(request.request_id for request in waiting_requests if request.request_id),
             # all_rows raises on a storage error: an unreadable store must not look empty.
             schedule_rows=self.agent._schedule_store.all_rows,
-            setup_runs_for_task=lambda task_id: setup_runs.for_task(team_id=self.team_id, task_id=task_id),
+            setup_runs_for_task=_readable_setup_runs,
             plan=lambda plan_id, scope: plans.get_plan(plan_id, owner_agent_id=scope),
         )
 

@@ -2038,6 +2038,12 @@ The earlier approval system in the gateway is removed:
   upgraded keeps waiting, because nothing can answer that approval any more.
   Stop it (`/stop` lists active work with the exact command to stop each
   task) and ask again.
+- A task left waiting on a tool setup (`set_up_tools`) or a timer (`wait` or
+  `long_wait`) saved by an older version before durable waits ends cleanly as
+  failed with a plain message telling the person it cannot continue and to ask
+  again, clears its wait record, and stops retrying instead of hanging silently.
+  An unfinished task that only holds an older finished tool-setup record
+  continues newer access decisions without delay.
 - Agents no longer pass a worker's questions up to you through the lead. A
   worker that needs access asks with `request_access` and waits for your
   decision in the Inbox.

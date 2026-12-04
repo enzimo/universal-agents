@@ -4121,12 +4121,7 @@ class UniversalAgent(BaseModel):
                 msg_meta=msg_meta,
             )
         elif isinstance(msg_content, AccessRequestResolvedV1):
-            await handle_access_request_resolved(
-                self,
-                message=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
+            await handle_access_request_resolved(self, message=msg_content)
         elif isinstance(msg_content, AutomationMessage):
             await handle_automation_message(
                 self,

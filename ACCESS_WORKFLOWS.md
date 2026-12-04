@@ -174,7 +174,18 @@ grant nothing.
    long as no request is linked to it.
 
 A step is reported complete only after its requests were approved and its
-changes applied. A task cannot finish while its plan has unfinished steps. Its
+changes applied. A step cannot start until every step it depends on is complete:
+leaving an optional prerequisite out, denying its request, or closing its setup
+page still keeps dependent steps blocked. The one exception is crash-recovery
+superseding in `set_up_tools`: if a worker crashes before pausing and a retried
+`set_up_tools` call replaces an earlier waiting setup run with a different tool
+set or level, trusted code moves matching step links onto the replacement run,
+withdraws unreferenced waiting requests, and closes leftover setup steps as
+omitted with `setup_superseded` so the final work step is not blocked by steps
+the replacement run no longer asks for. If the retried call matches the waiting
+setup run, it reuses that run and its open cards directly.
+
+A task cannot finish while its plan has unfinished steps. Its
 first answer for each saved state of the plan is held back, and the task runs
 again at once to finish or report the steps; a message you send meanwhile is
 read on that turn. If it answers again without progress on the steps, the
@@ -208,10 +219,12 @@ setup.
   task waiting on a timer or on a tool setup, and any unfinished task that has
   already used `set_up_tools` (even if its setup finished). **If you upgrade
   with those tasks still open:** a task left waiting on a timer or a tool setup
-  does not resume; for an unfinished task that carries an older setup record,
-  new access decisions raise a validation error and then continue up to a minute
-  late with an error in the log, while new setup page results raise a validation
-  error and stay stuck (stop the task and ask again). Existing databases keep the unused `access_grant_uses`
+  saved by an older version ends cleanly as failed with a plain message telling
+  the person it cannot continue and to ask again, clears its wait record, stops
+  retrying, and logs one warning instead of hanging silently. For an unfinished
+  task that only carries an older finished setup record alongside a newer access
+  wait, the unreadable historical row is skipped with a warning and the current
+  access decision continues immediately. Existing databases keep the unused `access_grant_uses`
   table and the unused nullable `access_requests.tool_use_key` column without
   requiring a migration. To inspect and remove retired tables, run
   `assistant_cli.py access drop-old-tables --config <instance_config.yaml>` to

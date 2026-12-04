@@ -365,9 +365,12 @@ def timer_running(record: Mapping[str, Any] | None, now: datetime | None = None)
     """Whether a timed-wait record is still within its timer + overdue grace period.
 
     Returns False once ``resume_at + OVERDUE_GRACE_SECONDS`` has passed, or when
-    ``resume_at`` is missing/invalid, so the stuck-task check reports the task.
+    ``wait_id`` or ``resume_at`` is missing/invalid, so the stuck-task check
+    reports the task.
     """
 
+    if not record or not str(record.get("wait_id") or "").strip():
+        return False
     target = resume_at_of(record)
     if target is None:
         return False

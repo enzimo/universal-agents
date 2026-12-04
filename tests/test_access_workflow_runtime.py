@@ -35,7 +35,6 @@ from custom_messages.contracts.access_v2 import (
     AccessReviewChoice,
     ChangeApprovalMode,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import ProgressState
 from custom_tools.providers import access_workflows as tools
 from custom_tools.providers.changes import apply_change
@@ -211,8 +210,6 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
     await access_request_runtime.handle_access_request_resolved(
         lead,
         message=AccessRequestResolvedV1(message_id=f"m-{first}", team_id=TEAM, request_id=first),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is not None
     assert manager.get_task_info("task-lead").state == ProgressState.WAITING
@@ -221,8 +218,6 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
     await access_request_runtime.handle_access_request_resolved(
         lead,
         message=AccessRequestResolvedV1(message_id=f"m-{second}", team_id=TEAM, request_id=second),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is None
     assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
@@ -250,8 +245,6 @@ async def test_after_a_restart_the_task_resumes_from_a_directive_once_the_batch_
     await access_request_runtime.handle_access_request_resolved(
         restarted,
         message=AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=first),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is not None
     assert manager.get_task_info("task-lead").state == ProgressState.WAITING
@@ -260,8 +253,6 @@ async def test_after_a_restart_the_task_resumes_from_a_directive_once_the_batch_
     await access_request_runtime.handle_access_request_resolved(
         restarted,
         message=AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=second),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is None
     assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
@@ -335,8 +326,6 @@ async def test_c16_deferred_workflow_completion_while_holding_batch_blocker_resu
     await access_request_runtime.handle_access_request_resolved(
         lead,
         message=AccessRequestResolvedV1(message_id=f"m-c16-{first}", team_id=TEAM, request_id=first),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(manager, "task-lead") is not None
     assert list(manager.task_state.task_queue) == []
@@ -345,8 +334,6 @@ async def test_c16_deferred_workflow_completion_while_holding_batch_blocker_resu
     await access_request_runtime.handle_access_request_resolved(
         lead,
         message=AccessRequestResolvedV1(message_id=f"m-c16-{second}", team_id=TEAM, request_id=second),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
 
     assert get_human_interaction_blocker(manager, "task-lead") is None

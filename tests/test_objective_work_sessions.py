@@ -2311,7 +2311,7 @@ def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_fli
     and hands start_notes to the outbox; real approval notes and decision batches stay whole without truncation;
     overflowing items are bounded with a warning log."""
 
-    from custom_agents.access_request_runtime import _resume_directive
+    from custom_agents.access_request_runtime import _resume_directive_with_missing
     from custom_agents.objective_work_sessions import (
         MAX_IN_FLIGHT_EFFECT_CHARS,
         MAX_IN_FLIGHT_EFFECTS,
@@ -2425,7 +2425,10 @@ def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_fli
         decision_note=long_reviewer_note,
         created_at_utc=now_utc,
     )
-    real_single_note = _resume_directive(SimpleNamespace(), single_req, ["access_req_single_1"])
+    real_single_note, single_missing = _resume_directive_with_missing(
+        SimpleNamespace(), single_req, ["access_req_single_1"]
+    )
+    assert single_missing == []
     assert len(real_single_note) > 500
     batch_reqs = [
         single_req.model_copy(
@@ -2445,14 +2448,15 @@ def test_f6_finish_checkpointed_session_preserves_unread_notes_and_bounds_in_fli
     )
     from custom_agents import access_request_runtime as arr_mod
 
-    orig_read = arr_mod._read_requests
-    arr_mod._read_requests = lambda _a, ids: [r for r in batch_reqs if r.request_id in ids]
+    orig_read = arr_mod._read_requests_with_missing
+    arr_mod._read_requests_with_missing = lambda _a, ids: ([r for r in batch_reqs if r.request_id in ids], [])
     try:
-        real_batch_note = _resume_directive(
+        real_batch_note, batch_missing = _resume_directive_with_missing(
             fake_agent, batch_reqs[-1], [r.request_id for r in batch_reqs]
         )
     finally:
-        arr_mod._read_requests = orig_read
+        arr_mod._read_requests_with_missing = orig_read
+    assert batch_missing == []
     assert len(real_batch_note) > 900
 
     with caplog.at_level(logging.WARNING):
@@ -2534,3 +2538,70 @@ def test_f6_direct_strands_interrupt_replaces_corrupted_agent_in_main_and_checkp
         out_cp = asyncio.run(exec_cp.process_llm_interaction(task, MessageHeader(), meta))
     assert isinstance(out_cp, Task)
     assert replaced_cp == ["replaced"]
+
+
+def test_a4_record_in_flight_effects_finds_checkpoint_past_500_and_rejects_mismatch(
+    tmp_path: Path,
+) -> None:
+    """A4: record_in_flight_effects reads by primary key past 500 checkpoints and guards objective/session."""
+
+    from datetime import datetime, timedelta, timezone
+
+    manager = _manager(tmp_path, policy=True)
+    task, objective = _objective(manager)
+    coord = manager.objective_work_coordinator
+    coord.enable_policy(
+        objective.objective_id,
+        profile_name="daily",
+        accepted_by_task_id=task.task_id,
+        acceptance_summary="Use bounded work windows.",
+    )
+    session = coord.start_session(objective.objective_id, task_id=task.task_id)
+    coord.record_skill_activation(task.task_id, "long-horizon-plan-execution")
+    checkpoint = coord.degraded_checkpoint(session, reason="Budget reached.")
+    repo = manager.objective_work_repository
+    session = repo.get_session(session.session_id, owner_agent_id=session.owner_agent_id)
+    assert session is not None and session.checkpoint_id == checkpoint.checkpoint_id
+
+    # Save 505 newer checkpoints so list_checkpoints(..., limit=500) omits `checkpoint`.
+    base_ts = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    for idx in range(505):
+        repo.save_checkpoint(
+            checkpoint.model_copy(
+                update={
+                    "checkpoint_id": f"ckpt-overflow-{idx:04d}",
+                    "session_id": f"sess-overflow-{idx:04d}",
+                    "created_at": (base_ts + timedelta(seconds=idx)).isoformat(),
+                }
+            )
+        )
+    newest_500 = repo.list_checkpoints(
+        objective.objective_id, owner_agent_id=session.owner_agent_id, limit=500
+    )
+    assert len(newest_500) == 500
+    assert all(item.checkpoint_id != checkpoint.checkpoint_id for item in newest_500)
+
+    updated = coord.record_in_flight_effects(session, ["Late decision arrived past 500 checkpoints."])
+    assert updated is not None
+    assert "Late decision arrived past 500 checkpoints." in updated.in_flight_effects
+    reloaded = repo.get_checkpoint(checkpoint.checkpoint_id, owner_agent_id=session.owner_agent_id)
+    assert reloaded == updated
+
+    # Mismatched objective_id or session_id must not mutate another checkpoint.
+    wrong_obj_cp = checkpoint.model_copy(
+        update={"checkpoint_id": "ckpt-other-obj", "objective_id": "other-objective", "in_flight_effects": []}
+    )
+    wrong_sess_cp = checkpoint.model_copy(
+        update={"checkpoint_id": "ckpt-other-sess", "session_id": "other-session", "in_flight_effects": []}
+    )
+    repo.save_checkpoint(wrong_obj_cp)
+    repo.save_checkpoint(wrong_sess_cp)
+
+    assert coord.record_in_flight_effects(
+        session.model_copy(update={"checkpoint_id": "ckpt-other-obj"}), ["Should not write"]
+    ) is None
+    assert coord.record_in_flight_effects(
+        session.model_copy(update={"checkpoint_id": "ckpt-other-sess"}), ["Should not write"]
+    ) is None
+    assert repo.get_checkpoint("ckpt-other-obj", owner_agent_id=session.owner_agent_id) == wrong_obj_cp
+    assert repo.get_checkpoint("ckpt-other-sess", owner_agent_id=session.owner_agent_id) == wrong_sess_cp

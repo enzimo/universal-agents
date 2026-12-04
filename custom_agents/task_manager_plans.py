@@ -1200,6 +1200,8 @@ class PlanCoordinator:
         link = self.plan_state.plan_step_task_links.get(step_task_id)
         if link is None:
             return None
+        if link.completed_at is not None or link.status != "active":
+            return None
         step_info = self.operations.get_task_info(step_task_id)
         if step_info is None:
             self._logger.warning("Cannot merge plan-step task %s because it is no longer active.", step_task_id)
@@ -1607,6 +1609,8 @@ class PlanCoordinator:
         """
         link = self.plan_state.recovery_links.get(recovery_task_id)
         if link is None:
+            return None
+        if link.merged_at is not None or link.merge_status != "pending":
             return None
 
         recovery_info = self.operations.get_task_info(recovery_task_id)

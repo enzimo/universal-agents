@@ -396,9 +396,7 @@ async def test_an_access_wait_pauses_durably_and_a_decision_resumes_a_fresh_turn
     requests = access_runtime.runtime_requests(worker)
     requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    await access_request_runtime.handle_access_request_resolved(worker, message=message)
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     directive = manager.read_runtime_resume_directive(task_id)
@@ -425,9 +423,7 @@ async def test_c01_decision_arriving_before_waiting_persists_resumes_after_flush
     # Reviewer approves AND the live notification fires before the turn persists WAITING.
     access_runtime.runtime_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m-early", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    await access_request_runtime.handle_access_request_resolved(worker, message=message)
     # Early notice saw no WAITING task yet; now pause_for_durable_wait commits WAITING + flush and checks.
     await durable_wait_runtime.pause_for_durable_wait(
         worker,
@@ -483,8 +479,6 @@ async def test_c11_long_wait_refused_then_request_access_approved_then_long_wait
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-lw", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(manager, task_id) is None
@@ -727,9 +721,7 @@ async def test_a_notice_reaches_the_restarted_agent_of_the_same_type(storage, tm
     restarted = _restarted(worker)
     access_runtime.runtime_requests(restarted).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        restarted, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    await access_request_runtime.handle_access_request_resolved(restarted, message=message)
     assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
 
     other_type = _restarted(worker)
@@ -801,8 +793,6 @@ async def test_c16_requeued_accepted_task_holding_access_blocker_resumes_once_wh
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c16-access", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
 
     assert get_human_interaction_blocker(mgr, task_id) is None
@@ -833,8 +823,6 @@ async def test_c17_wake_up_turn_requesting_second_access_merges_blocker_preservi
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c17-r1", team_id=TEAM, request_id=r1),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert mgr.get_task_info(task_id).state == ProgressState.IN_PROGRESS
 
@@ -869,8 +857,6 @@ async def test_c17_wake_up_turn_requesting_second_access_merges_blocker_preservi
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c17-r2", team_id=TEAM, request_id=r2),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(mgr, task_id) is None
     assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
@@ -1201,8 +1187,6 @@ async def test_c20_llm_turn_executor_pauses_on_request_access_and_resumes_with_d
     await access_request_runtime.handle_access_request_resolved(
         worker,
         message=AccessRequestResolvedV1(message_id="m-c20", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(),
-        msg_meta=MessageMeta(),
     )
     assert get_human_interaction_blocker(mgr, task_id) is None
     assert mgr.get_task_info(task_id).state == ProgressState.ACCEPTED
@@ -1324,13 +1308,13 @@ async def test_f2_resume_waiting_task_toctou_does_not_drop_newly_merged_second_r
 
 
 def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() -> None:
-    """F7: decision_response includes applied/apply_error and _resume_directive never claims
+    """F7: decision_response includes applied/apply_error and _resume_directive_with_missing never claims
     failed or denied proposal items were applied."""
 
     from datetime import datetime, timezone
 
     from access_control.proposals import ACCESS_PROPOSAL_KIND
-    from custom_agents.access_request_runtime import _resume_directive, decision_response
+    from custom_agents.access_request_runtime import _resume_directive_with_missing, decision_response
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessRequestKind,
@@ -1376,14 +1360,16 @@ def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() 
     applied_req = _make(AccessRequestStatus.GRANTED, applied_at=now)
     assert decision_response(applied_req)["applied"] is True
     assert "apply_error" not in decision_response(applied_req)
-    d_applied = _resume_directive(SimpleNamespace(), applied_req, ["req-prop-1"])
+    d_applied, missing_applied = _resume_directive_with_missing(SimpleNamespace(), applied_req, ["req-prop-1"])
+    assert missing_applied == []
     assert "approved and applied" in d_applied
 
     failed_req = _make(AccessRequestStatus.GRANTED, applied_at=None, apply_error="broker write failed")
     resp_failed = decision_response(failed_req)
     assert resp_failed["applied"] is False
     assert resp_failed["apply_error"] == "broker write failed"
-    d_failed = _resume_directive(SimpleNamespace(), failed_req, ["req-prop-1"])
+    d_failed, missing_failed = _resume_directive_with_missing(SimpleNamespace(), failed_req, ["req-prop-1"])
+    assert missing_failed == []
     assert "failed or did not complete" in d_failed
     assert "items were not applied" in d_failed
     assert "broker write failed" in d_failed
@@ -1391,6 +1377,320 @@ def test_f7_proposal_resume_directive_distinguishes_applied_failed_and_denied() 
 
     denied_req = _make(AccessRequestStatus.DENIED)
     assert decision_response(denied_req)["applied"] is False
-    d_denied = _resume_directive(SimpleNamespace(), denied_req, ["req-prop-1"])
+    d_denied, missing_denied = _resume_directive_with_missing(SimpleNamespace(), denied_req, ["req-prop-1"])
+    assert missing_denied == []
     assert "not approved" in d_denied and "nothing was applied" in d_denied
     assert "have already been applied" not in d_denied
+
+
+def test_waiting_for_task_filters_by_agent_id_or_agent_type_and_orders_deterministically(storage) -> None:
+    """C05: waiting_for_task filters optionally by agent_id/agent_type and orders by (created_at, request_id)."""
+
+    from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestV1
+
+    store = AccessRepository(storage)
+    t0 = datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc)
+
+    def _req(
+        request_id: str,
+        *,
+        agent_id: str,
+        agent_type: str,
+        task_id: str = "task-order",
+        created_at: datetime = t0,
+        status: AccessRequestStatus = AccessRequestStatus.WAITING,
+    ) -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id=request_id,
+            team_id=TEAM,
+            requester_agent_id=agent_id,
+            requester_agent_type=agent_type,
+            person_id=OWNER.person_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{agent_type}"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.READ,
+            reason="need schedules",
+            task_id=task_id,
+            work_id=task_id,
+            status=status,
+            created_at_utc=created_at,
+        )
+
+    store.create_request(_req("req_b", agent_id="agent-w2", agent_type="WebResearchAgent", created_at=t0))
+    store.create_request(_req("req_a", agent_id="agent-w1", agent_type="WebResearchAgent", created_at=t0))
+    store.create_request(
+        _req("req_c", agent_id="agent-lead", agent_type="TeamArchitect", created_at=t0 + timedelta(seconds=5))
+    )
+    store.create_request(
+        _req(
+            "req_denied",
+            agent_id="agent-w1",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.DENIED,
+            created_at=t0 - timedelta(seconds=5),
+        )
+    )
+    store.create_request(_req("req_other_task", agent_id="agent-w1", agent_type="WebResearchAgent", task_id="task-other"))
+
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "task-order")] == ["req_a", "req_b", "req_c"]
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "task-order", agent_id="agent-w1")] == ["req_a"]
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "task-order", agent_type="WebResearchAgent")] == [
+        "req_a",
+        "req_b",
+    ]
+    assert [
+        r.request_id
+        for r in store.waiting_for_task(TEAM, "task-order", agent_id="agent-w2", agent_type="WebResearchAgent")
+    ] == ["req_b"]
+
+
+@pytest.mark.asyncio
+async def test_a1_request_access_crash_window_reuses_waiting_request_and_never_reuses_decided(
+    storage, tmp_path: Path, caplog
+) -> None:
+    """A1: crash after request_access submit before blocker save reuses the WAITING Inbox card on retry."""
+
+    import logging
+
+    from access_control.inbox import StoredAccessInbox
+    from access_control.requests import AccessRequests
+
+    signed = a_request()
+    worker = make_agent(storage, tmp_path, agent_type="WebResearchAgent", request=signed, task_id="task-a1-req")
+    worker.task_manager.get_next_task_to_process()
+    worker.task_manager.update_main_task_state(
+        "task-a1-req", ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat()
+    )
+    set_agent_ref(worker)
+
+    # First attempt: submit succeeds and produces a pending durable wait, then process crashes before blocker save.
+    with task_work("task-a1-req"):
+        first = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Initial wording before crash",
+                tool_context=Context("tu-a1-1"),
+                tool_id="cli:github",
+            )
+        )
+        assert pending_durable_wait() is not None
+    assert first["status"] == "waiting"
+    req_id = first["request_id"]
+    assert get_human_interaction_blocker(worker.task_manager, "task-a1-req") is None
+
+    # Simulate restart on a new worker process id for the same task and agent type.
+    worker.id = "agent-WebResearchAgent-restarted"
+
+    # Retry with reworded reason: must reuse the same WAITING request, rebind agent_id, and open no second card.
+    with caplog.at_level(logging.INFO, logger="access_control.requests"):
+        with task_work("task-a1-req"):
+            retried = json.loads(
+                tools.request_access._tool_func(
+                    level="read",
+                    reason="Reworded reason after crash recovery",
+                    tool_context=Context("tu-a1-2"),
+                    tool_id="cli:github",
+                )
+            )
+            wait_req = pending_durable_wait()
+    assert retried["status"] == "waiting"
+    assert retried["request_id"] == req_id
+    assert wait_req is not None and wait_req.wait_id == req_id
+    assert "event=access_request_reused" in caplog.text
+
+    store = AccessRepository(storage)
+    all_reqs = store.list_requests(TEAM)
+    assert [r.request_id for r in all_reqs] == [req_id]
+    assert all_reqs[0].requester_agent_id == "agent-WebResearchAgent-restarted"
+
+    # DurableWaitRefused on a reused request must NOT withdraw the existing WAITING card.
+    with task_work("task-a1-req", can_pause=False):
+        refused = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Retry on unpausable turn",
+                tool_context=Context("tu-a1-unpausable"),
+                tool_id="cli:github",
+            )
+        )
+    assert refused["status"] == "refused"
+    assert store.get_request(req_id).status is AccessRequestStatus.WAITING
+
+    # Different level or different target must create a new request instead of reusing req_id.
+    with task_work("task-a1-req"):
+        diff_level = json.loads(
+            tools.request_access._tool_func(
+                level="write",
+                reason="Need write access instead",
+                tool_context=Context("tu-a1-write"),
+                tool_id="cli:github",
+            )
+        )
+    assert diff_level["status"] == "waiting" and diff_level["request_id"] != req_id
+    with task_work("task-a1-req"):
+        diff_tool = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Also need google",
+                tool_context=Context("tu-a1-google"),
+                tool_id="cli:google",
+            )
+        )
+    assert diff_tool["status"] == "waiting" and diff_tool["request_id"] not in {req_id, diff_level["request_id"]}
+
+    # Pause durably on the reused request and decide it: task must resume cleanly.
+    info = worker.task_manager.get_task_info("task-a1-req")
+    await durable_wait_runtime.pause_for_durable_wait(
+        worker, wait_request=wait_req, task=info.task, msg_meta=info.meta
+    )
+    assert worker.task_manager.get_task_info("task-a1-req").state == ProgressState.WAITING
+    service = access_runtime.runtime_access(worker).service
+    people = AccessRequests(service=service, inbox=StoredAccessInbox(store), lead_agent_type="TeamArchitect")
+    people.decide(req_id, OWNER, AccessReviewChoice.DENY, note="Not now")
+    await access_request_runtime.handle_access_request_resolved(
+        worker,
+        message=AccessRequestResolvedV1(message_id="m-a1-deny", team_id=TEAM, request_id=req_id),
+    )
+    assert worker.task_manager.get_task_info("task-a1-req").state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(worker.task_manager, "task-a1-req") is None
+
+    # A decided (DENIED) request must NEVER be reused: asking again creates a brand-new request.
+    with task_work("task-a1-req"):
+        after_deny = json.loads(
+            tools.request_access._tool_func(
+                level="read",
+                reason="Ask again after denial",
+                tool_context=Context("tu-a1-after-deny"),
+                tool_id="cli:github",
+            )
+        )
+    assert after_deny["status"] == "waiting"
+    assert after_deny["request_id"] != req_id
+
+
+def test_f2_crash_with_changed_level_withdraws_earlier_agent_id_card_on_task_end(
+    storage, tmp_path
+) -> None:
+    """F2: ending a task withdraws WAITING cards created by an earlier process id of the same agent type."""
+
+    worker = make_agent(storage, tmp_path, task_id="task-f2-orphan")
+    set_agent_ref(worker)
+    access_runtime.AccessDecisionHook(worker)
+
+    with task_work(worker.test_task_id, can_pause=True):
+        first = json.loads(
+            tools.request_access(tool_context=Context("tu-f2-1"), tool_id="fn:schedules", level="read", reason="r1")
+        )
+    assert first["status"] == "waiting"
+
+    # Simulate crash before blocker save and restart with a new agent id asking for a different level.
+    worker.id = "agent-restarted-f2"
+    with task_work(worker.test_task_id, can_pause=True):
+        second = json.loads(
+            tools.request_access(tool_context=Context("tu-f2-2"), tool_id="fn:schedules", level="write", reason="r2")
+        )
+    assert second["status"] == "waiting"
+    assert second["request_id"] != first["request_id"]
+
+    worker.task_manager.update_main_task_state(
+        worker.test_task_id, ProgressState.CANCELLED, "2026-09-25T00:00:00+00:00"
+    )
+    store = AccessRepository(storage)
+    assert store.get_request(first["request_id"]).status is AccessRequestStatus.WITHDRAWN
+    assert store.get_request(second["request_id"]).status is AccessRequestStatus.WITHDRAWN
+
+
+def test_f5_f6_request_access_reuse_respects_until_hours_lifetime_and_hand_on(
+    storage, tmp_path
+) -> None:
+    """F5 + F6: request_access reuse distinguishes lifetime kind, UNTIL hours, and lead hand_on."""
+
+    # Lifetime kind: until_revoked vs task -> new card.
+    worker = make_agent(storage, tmp_path / "life", task_id="task-f6-life")
+    set_agent_ref(worker)
+    with task_work(worker.test_task_id, can_pause=True):
+        r_revoked = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-l1"), tool_id="cli:github", level="read", reason="r1")
+        )
+    with task_work(worker.test_task_id, can_pause=True):
+        r_task = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-l2"), tool_id="cli:github", level="read", reason="r2", lifetime="task"
+            )
+        )
+    assert r_revoked["status"] == r_task["status"] == "waiting"
+    assert r_task["request_id"] != r_revoked["request_id"]
+
+    # UNTIL hours: same hours reuses; different hours (2 vs 48) makes a new card.
+    worker_h = make_agent(storage, tmp_path / "hours", task_id="task-f5-hours")
+    set_agent_ref(worker_h)
+    with task_work(worker_h.test_task_id, can_pause=True):
+        h2_first = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-h1"), tool_id="cli:github", level="read", reason="r1", lifetime="until", hours=2
+            )
+        )
+    worker_h.id = "agent-restarted-hours"
+    with task_work(worker_h.test_task_id, can_pause=True):
+        h2_retry = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-h2"), tool_id="cli:github", level="read", reason="r2", lifetime="until", hours=2
+            )
+        )
+    assert h2_retry["request_id"] == h2_first["request_id"]
+    with task_work(worker_h.test_task_id, can_pause=True):
+        h48 = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-h3"), tool_id="cli:github", level="read", reason="r3", lifetime="until", hours=48
+            )
+        )
+    assert h48["status"] == "waiting"
+    assert h48["request_id"] != h2_first["request_id"]
+
+    # Lead hand_on: False vs True -> new card.
+    lead = make_agent(storage, tmp_path / "handon", agent_type="TeamArchitect", lead=True, task_id="task-f6-handon")
+    lead.access_role = "lead"
+    set_agent_ref(lead)
+    with task_work(lead.test_task_id, can_pause=True):
+        no_hand = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-ho1"), tool_id="cli:github", level="read", reason="r1")
+        )
+    with task_work(lead.test_task_id, can_pause=True):
+        with_hand = json.loads(
+            tools.request_access._tool_func(
+                tool_context=Context("tu-ho2"), tool_id="cli:github", level="read", reason="r2", hand_on=True
+            )
+        )
+    assert no_hand["status"] == with_hand["status"] == "waiting"
+    assert with_hand["request_id"] != no_hand["request_id"]
+
+
+def test_f10_approval_between_holds_check_and_lookup_never_opens_duplicate_card(
+    storage, tmp_path, monkeypatch
+) -> None:
+    """F10: approval landing between agent_holds check and waiting_for_task returns already_held without a 2nd card."""
+
+    lead = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True, task_id="task-f10-race")
+    set_agent_ref(lead)
+    with task_work(lead.test_task_id, can_pause=True):
+        first = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-f10-1"), tool_id="cli:github", level="read", reason="r")
+        )
+    assert first["status"] == "waiting"
+    store = access_runtime.runtime_access(lead).service.store
+    orig_waiting = store.waiting_for_task
+
+    def _approve_before_lookup(*args, **kwargs):
+        access_runtime.runtime_requests(lead).decide(
+            first["request_id"], reviewer=OWNER, choice=AccessReviewChoice.APPROVE, note="ok"
+        )
+        return orig_waiting(*args, **kwargs)
+
+    monkeypatch.setattr(store, "waiting_for_task", _approve_before_lookup)
+    with task_work(lead.test_task_id, can_pause=True):
+        second = json.loads(
+            tools.request_access._tool_func(tool_context=Context("tu-f10-2"), tool_id="cli:github", level="read", reason="r")
+        )
+    assert second["status"] == "already_held"
+    rows = store.list_requests(TEAM)
+    assert [(r.request_id, r.status) for r in rows] == [(first["request_id"], AccessRequestStatus.GRANTED)]

@@ -1586,3 +1586,338 @@ async def test_c16_requeued_accepted_task_holding_timed_wait_blocker_resumes_onc
     assert woken == [agent]
     # Second pass is a no-op once blocker is cleared.
     assert await resume_due_timed_waits(agent) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes_offset", [-5, 30])
+async def test_a2_timed_wait_missing_wait_id_fails_task_once_clears_blocker_and_stops_retrying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, minutes_offset: int
+) -> None:
+    """A2: a pre-PR252 timed-wait blocker without wait_id fails closed cleanly (due or future) and stops retrying."""
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    legacy_blocker = {
+        "kind": TIMED_WAIT_KIND,
+        "tool": WAIT_TOOL_NAME,
+        "minutes": 5,
+        "reason": "old version wait",
+        "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+        "resume_at": (BASE_TIME + timedelta(minutes=minutes_offset)).isoformat(),
+    }
+    record_human_interaction_blocker(mgr, TASK_ID, legacy_blocker)
+    assert timed_waits_rules.timer_running(legacy_blocker, BASE_TIME) is False
+    assert await seconds_until_next_resume(agent, now=BASE_TIME) is None
+
+    with caplog.at_level(logging.WARNING):
+        resumed = await resume_due_timed_waits(agent, now=BASE_TIME)
+
+    assert resumed == 0
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert mgr.get_task_info(TASK_ID) is None
+    archived = mgr.get_task_from_db(TASK_ID)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    assert any(timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE in err for err in archived["main_task"].errors)
+    agent._send_task_error_response.assert_awaited_once()
+    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+
+    warnings = [r for r in caplog.records if "event=timed_wait_unreadable_failed" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "reason=missing_wait_id" in warnings[0].getMessage()
+
+    # Second pass sees no blocker and logs nothing.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME + timedelta(minutes=1)) == 0
+    assert caplog.records == []
+    assert agent._send_task_error_response.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a2_timed_wait_missing_wait_id_ordinary_db_error_still_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: an ordinary DB error while failing a missing-wait_id timed wait keeps the blocker and retries."""
+
+    import sqlite3
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 5,
+            "reason": "old version wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+            "resume_at": (BASE_TIME - timedelta(minutes=5)).isoformat(),
+        },
+    )
+
+    orig_fail = mgr.fail_task
+    attempts = 0
+
+    def _flaky_fail(task_id: str, error_msg: str, timestamp: str) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_fail(task_id, error_msg, timestamp)
+
+    monkeypatch.setattr(mgr, "fail_task", _flaky_fail)
+
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+    assert "event=timed_wait_resume_failed" in caplog.text
+    assert get_human_interaction_blocker(mgr, TASK_ID) is not None
+    assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
+    agent._send_task_error_response.assert_not_awaited()
+    assert await seconds_until_next_resume(agent, now=BASE_TIME) is None
+
+    # Pass 2 succeeds once the DB recovers.
+    assert await resume_due_timed_waits(agent, now=BASE_TIME + timedelta(seconds=30)) == 0
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert mgr.get_task_from_db(TASK_ID)["status"] == ProgressState.FAILED
+    agent._send_task_error_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_hook", ["_emit_activity", "review_objective_after_task_terminal"])
+async def test_c02_c14_timed_wait_missing_wait_id_post_write_error_still_notifies_and_clears_blocker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_hook: str,
+) -> None:
+    """C02/C14: fail_task raising after FAILED was saved still clears blocker, notifies once, and logs one warning."""
+
+    import sqlite3
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 5,
+            "reason": "old version wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+            "resume_at": (BASE_TIME + timedelta(minutes=15)).isoformat(),
+        },
+    )
+
+    orig = getattr(mgr, failing_hook)
+    raised = [False]
+
+    def _fail_once(*args: Any, **kwargs: Any) -> Any:
+        if not raised[0]:
+            raised[0] = True
+            raise sqlite3.OperationalError(f"sqlite busy in {failing_hook}")
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, failing_hook, _fail_once)
+
+    with caplog.at_level(logging.WARNING):
+        for step in range(4):
+            assert await resume_due_timed_waits(agent, now=BASE_TIME + timedelta(seconds=step * 30)) == 0
+
+    assert raised[0] is True
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert paused_wait_resume.saved_as_failed(mgr, TASK_ID) is True
+    agent._send_task_error_response.assert_awaited_once()
+    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+    assert "event=unreadable_wait_fail_post_write_error" in caplog.text
+    assert "event=timed_wait_resume_failed" not in caplog.text
+    unreadable_warnings = [r for r in caplog.records if "event=timed_wait_unreadable_failed" in r.getMessage()]
+    assert len(unreadable_warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_c02_c14_timed_wait_missing_wait_id_stops_pending_subtask_and_handles_custody_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C02/C14: failing a missing-wait_id timed wait stops its pending subtask once, and custody loss sends no reply."""
+
+    from custom_agents.orphaned_subtasks import register_parent_end_stops
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+
+    # 1. Parent waiting on missing-wait_id timer with a pending subtask stops the subtask via task-terminal callback.
+    agent = _make_runtime_agent(tmp_path / "subtask.db")
+    agent._send_task_error_response = AsyncMock()
+    agent._owned_tasks = set()
+    agent._should_exit = asyncio.Event()
+    stopped_subtasks: list[tuple[str, str]] = []
+
+    async def _record_stop(*, parent_task_id: str, subtask_info: Any, reason: str) -> None:
+        stopped_subtasks.append((parent_task_id, subtask_info.task.task_id))
+
+    agent._request_subtask_stop = _record_stop
+    register_parent_end_stops(agent)
+
+    mgr = agent.task_manager
+    mgr.add_subtask(
+        TASK_ID,
+        Task(task_id="child-subtask-1", parent_task_id=TASK_ID, task_type=MessageMetaType.REQUEST, problem_statement="sub"),
+        MessageHeader(from_agent_id=AGENT_ID, to_routing_path=f"{TEST_TEAM}_Other"),
+        MessageMeta(to_named_agent_type="Other"),
+    )
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 5,
+            "reason": "old version wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+            "resume_at": (BASE_TIME - timedelta(minutes=5)).isoformat(),
+        },
+    )
+
+    assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+    await asyncio.sleep(0)
+    for owned in list(agent._owned_tasks):
+        await owned
+    assert mgr.is_execution_cancelled("child-subtask-1") is True
+    assert stopped_subtasks == [(TASK_ID, "child-subtask-1")]
+    agent._send_task_error_response.assert_awaited_once()
+
+    # 2. Real custody takeover (RuntimeCustodyLost on TASK_RUNTIME): no message, new owner keeps task and blocker.
+    db_path = tmp_path / "custody.db"
+    old_agent = _make_runtime_agent(db_path)
+    old_agent._send_task_error_response = AsyncMock()
+    old_mgr = old_agent.task_manager
+    old_mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    legacy_blocker = {
+        "kind": TIMED_WAIT_KIND,
+        "tool": WAIT_TOOL_NAME,
+        "minutes": 5,
+        "reason": "old version wait",
+        "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+        "resume_at": (BASE_TIME + timedelta(minutes=15)).isoformat(),
+    }
+    record_human_interaction_blocker(old_mgr, TASK_ID, legacy_blocker)
+
+    new_owner = TaskManager(db_path=str(db_path))
+    new_owner.set_owner_identity("agent-worker-replacement", "Worker", TEST_TEAM, "Worker")
+    assert new_owner.restore_runtime_state_for_owner_ids([AGENT_ID])
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(old_agent, now=BASE_TIME) == 0
+
+    old_agent._send_task_error_response.assert_not_awaited()
+    assert "event=unreadable_wait_custody_moved" in caplog.text
+    assert "event=timed_wait_unreadable_failed" not in caplog.text
+    assert new_owner.get_task_info(TASK_ID) is not None
+    assert new_owner.get_task_info(TASK_ID).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(new_owner, TASK_ID) == legacy_blocker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_stage", ["tracking_write", "post_callback_emit"])
+async def test_c15_timed_wait_missing_wait_id_stops_pending_subtask_exactly_once_on_fail_task_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error_stage: str,
+) -> None:
+    """C15: whether fail_task raises before or after task-ended callbacks, the pending subtask gets one stop."""
+
+    import sqlite3
+    from custom_agents import task_manager as task_manager_mod
+    from custom_agents.orphaned_subtasks import PARENT_ENDED_REASON, register_parent_end_stops
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / f"c15_{error_stage}.db")
+    agent._send_task_error_response = AsyncMock()
+    agent._owned_tasks = set()
+    agent._should_exit = asyncio.Event()
+    stopped_subtasks: list[tuple[str, str, str]] = []
+
+    async def _record_stop(*, parent_task_id: str, subtask_info: Any, reason: str) -> None:
+        stopped_subtasks.append((parent_task_id, subtask_info.task.task_id, reason))
+
+    agent._request_subtask_stop = _record_stop
+    register_parent_end_stops(agent)
+
+    mgr = agent.task_manager
+    mgr.add_subtask(
+        TASK_ID,
+        Task(task_id="child-subtask-c15", parent_task_id=TASK_ID, task_type=MessageMetaType.REQUEST, problem_statement="sub"),
+        MessageHeader(from_agent_id=AGENT_ID, to_routing_path=f"{TEST_TEAM}_Other"),
+        MessageMeta(to_named_agent_type="Other"),
+    )
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 5,
+            "reason": "old version wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=10)).isoformat(),
+            "resume_at": (BASE_TIME - timedelta(minutes=5)).isoformat(),
+        },
+    )
+
+    if error_stage == "tracking_write":
+        # Raises after FAILED state is persisted, BEFORE terminal callbacks run.
+        orig_tracking = task_manager_mod.apply_task_state_tracking
+        raised_once = [False]
+
+        def _fail_tracking_once(manager_arg: Any, task_info: Any, new_state: Any, timestamp: str) -> None:
+            if not raised_once[0] and task_info.task.task_id == TASK_ID and new_state == ProgressState.FAILED:
+                raised_once[0] = True
+                raise sqlite3.OperationalError("database is locked during tracking write")
+            orig_tracking(manager_arg, task_info, new_state, timestamp)
+
+        monkeypatch.setattr(task_manager_mod, "apply_task_state_tracking", _fail_tracking_once)
+    else:
+        # Raises AFTER terminal callbacks already stopped and cancelled the subtask.
+        orig_emit = mgr._emit_activity
+        raised_once = [False]
+
+        def _fail_emit_once(*args: Any, **kwargs: Any) -> Any:
+            if not raised_once[0]:
+                raised_once[0] = True
+                raise sqlite3.OperationalError("database is locked during activity emit")
+            return orig_emit(*args, **kwargs)
+
+        monkeypatch.setattr(mgr, "_emit_activity", _fail_emit_once)
+
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+    await asyncio.sleep(0)
+    for owned in list(agent._owned_tasks):
+        await owned
+
+    info = mgr.get_task_info(TASK_ID)
+    archived = mgr.get_task_from_db(TASK_ID)
+    assert (info is not None and info.state == ProgressState.FAILED) or (
+        archived is not None and archived["status"] == ProgressState.FAILED
+    )
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert mgr.is_execution_cancelled("child-subtask-c15") is True
+    assert stopped_subtasks == [(TASK_ID, "child-subtask-c15", PARENT_ENDED_REASON)]
+    agent._send_task_error_response.assert_awaited_once()
+    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+    assert "event=unreadable_wait_fail_post_write_error" in caplog.text

@@ -328,6 +328,96 @@ def test_the_team_lead_keeps_what_it_asked_for_in_a_scheduled_run_for_itself(req
     assert not uses(requests, replace(WORKER, schedule_id="digest"), OWNER, "cli:x#auth.status", task_id="run-3")
 
 
+def test_f5_f6_reuse_hours_and_security_boundaries(requests) -> None:
+    """F5 + F6: UNTIL hours (including shorter/expired) and person/type/lifetime/hand_on/system boundaries never cross."""
+
+    lead_p = AgentPrincipal("agent-lead", LEAD, "lead", TEAM, work_id="ctx-1")
+
+    # UNTIL with shorter hours (720 -> 1) MUST NOT reuse the 30-day card; same hours reuses.
+    first_720 = requests.submit(
+        requester=lead_p,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="r",
+        lifetime=GrantLifetime.UNTIL,
+        hours=720,
+        task_id="t-hours",
+    )
+    assert first_720.request is not None and first_720.request.status is AccessRequestStatus.WAITING
+    same_720 = requests.submit(
+        requester=lead_p,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="r2",
+        lifetime=GrantLifetime.UNTIL,
+        hours=720,
+        task_id="t-hours",
+    )
+    assert same_720.reused is True and same_720.request.request_id == first_720.request.request_id
+    shorter_1 = requests.submit(
+        requester=lead_p,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="r3",
+        lifetime=GrantLifetime.UNTIL,
+        hours=1,
+        task_id="t-hours",
+    )
+    assert shorter_1.reused is False
+    assert shorter_1.request is not None and shorter_1.request.request_id != first_720.request.request_id
+
+    # Boundaries: agent_type, person, lifetime kind, hand_on, and system work (person=None) must never reuse.
+    base = dict(target=SCHEDULES, level=AccessLevel.WRITE, reason="r", task_id="t-bounds")
+    anchor = requests.submit(requester=lead_p, person=OWNER, lifetime=GrantLifetime.UNTIL_REVOKED, **base)
+    rid = anchor.request.request_id
+    other_type = AgentPrincipal("agent-x", "WebResearchAgent", "worker", TEAM, work_id="ctx-1")
+    for label, outcome in [
+        ("agent_type", requests.submit(requester=other_type, person=OWNER, **base)),
+        ("person", requests.submit(requester=lead_p, person=MEMBER, **base)),
+        ("lifetime", requests.submit(requester=lead_p, person=OWNER, lifetime=GrantLifetime.TASK, **base)),
+        ("hand_on", requests.submit(requester=lead_p, person=OWNER, hand_on=True, **base)),
+        ("system_work", requests.submit(requester=lead_p, person=None, **base)),
+    ]:
+        assert outcome.reused is False, f"unexpected reuse across {label}"
+        assert outcome.request is not None and outcome.request.request_id != rid, f"shared id across {label}"
+
+
+@pytest.mark.parametrize("choice", [AccessReviewChoice.APPROVE, AccessReviewChoice.DENY])
+def test_f10_decision_during_rebind_returns_decided_request_without_second_card(
+    requests, monkeypatch: pytest.MonkeyPatch, choice: AccessReviewChoice
+) -> None:
+    """F10: APPROVE or DENY landing during rebind_waiting_request returns the decided request with no 2nd Inbox card."""
+
+    from storage.access_repository import AccessRepository
+
+    worker_1 = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id="ctx-rebind")
+    first = requests.submit(
+        requester=worker_1, person=OWNER, target=SCHEDULES, level=AccessLevel.READ, reason="r", task_id="t-rebind"
+    )
+    assert first.request is not None and first.request.status is AccessRequestStatus.WAITING
+
+    real_rebind = AccessRepository.rebind_requests
+
+    def _decide_during_rebind(self, team_id, request_ids, **kw):
+        requests.decide(first.request.request_id, OWNER, choice)
+        return real_rebind(self, team_id, request_ids, **kw)
+
+    monkeypatch.setattr(AccessRepository, "rebind_requests", _decide_during_rebind)
+    worker_2 = AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="ctx-rebind")
+    retried = requests.submit(
+        requester=worker_2, person=OWNER, target=SCHEDULES, level=AccessLevel.READ, reason="r", task_id="t-rebind"
+    )
+    expected_status = AccessRequestStatus.GRANTED if choice is AccessReviewChoice.APPROVE else AccessRequestStatus.DENIED
+    assert retried.request is not None
+    assert retried.request.request_id == first.request.request_id
+    assert retried.request.status is expected_status
+    rows = requests.service.store.list_requests(TEAM)
+    assert [(r.request_id, r.status) for r in rows] == [(first.request.request_id, expected_status)]
+
+
 def test_one_time_approval_when_person_lacks_access_is_spent_once_even_with_lasting_agent_grant(requests) -> None:
     """F14 / A2: approving a one-time request for a member who lacked access consumes the person's grant once."""
 
@@ -571,3 +661,497 @@ def test_person_one_time_folder_grant_cannot_be_spent_by_another_agent(requests)
         is_file=True, level=AccessLevel.READ, task_id="task-folder",
     )
     assert not second.allowed
+
+
+def _seed_person_lacks_flip_waiting_request(requests: AccessRequests, *, work_id: str, task_id: str):
+    """Create a real WAITING person_lacks_access=False card, then spend the person's ONE_TIME grant via consume_all."""
+
+    worker = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id=work_id)
+    # Worker holds lasting READ (so it can run a READ op, but still lacks WRITE).
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=worker.type_subject(),
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    # Member holds a ONE_TIME WRITE grant bound to the worker's agent type in this work.
+    person_grant = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id,
+            uses_remaining=1,
+            for_agent_type=worker.agent_type,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    first = requests.submit(
+        requester=worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=task_id,
+    )
+    assert first.waiting and first.request is not None and not first.request.person_lacks_access
+    # Another call by the same worker agent type in the same work spends MEMBER's ONE_TIME grant via consume_all.
+    assert uses(requests, worker, MEMBER, "cli:x#auth.status", task_id=work_id)
+    assert requests.service.store.get(person_grant.grant_id).uses_remaining == 0
+    return worker, first.request
+
+
+def test_superseding_stale_person_lacks_false_card_after_one_time_grant_consumed(
+    requests: AccessRequests, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C01: when person_lacks flips False -> True via consume_all, retry withdraws R1 and opens one admin card R2."""
+
+    _, first_req = _seed_person_lacks_flip_waiting_request(requests, work_id="work-c01", task_id="task-c01")
+    restarted = AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="work-c01")
+    with caplog.at_level("INFO", logger="access_control.requests"):
+        retried = requests.submit(
+            requester=restarted,
+            person=MEMBER,
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            reason="Post update once",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-c01",
+        )
+
+    assert retried.waiting and retried.request is not None and not retried.reused
+    assert retried.request.person_lacks_access is True
+    assert retried.request.request_id != first_req.request_id
+    r1_after = requests.service.store.get_request(first_req.request_id)
+    assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
+    assert any(
+        item.request_id == first_req.request_id and item.status is AccessRequestStatus.WITHDRAWN
+        for item in requests.inbox.finished
+    )
+    assert any(
+        "event=access_request_superseded_person_lacks" in rec.message and first_req.request_id in rec.message
+        for rec in caplog.records
+    )
+    # Exactly one WAITING card remains for the task, and a third retry reuses R2.
+    waiting = requests.service.store.waiting_for_task(TEAM, "task-c01", agent_type="WebResearchAgent")
+    assert [row.request_id for row in waiting] == [retried.request.request_id]
+
+    third_worker = AgentPrincipal("agent-w3", "WebResearchAgent", "worker", TEAM, work_id="work-c01")
+    reused = requests.submit(
+        requester=third_worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-c01",
+    )
+    assert reused.reused is True and reused.request is not None
+    assert reused.request.request_id == retried.request.request_id
+    assert reused.request.requester_agent_id == "agent-w3"
+    assert len(requests.service.store.waiting_for_task(TEAM, "task-c01", agent_type="WebResearchAgent")) == 1
+
+
+def test_deny_during_supersede_returns_denied_request_without_second_card(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C05: if a reviewer denies R1 before superseding withdrawal commits, submit returns DENIED and opens no R2."""
+
+    _, first_req = _seed_person_lacks_flip_waiting_request(requests, work_id="work-c05", task_id="task-c05")
+    real_finish = AccessRepository.finish_request
+    raced = {"done": False}
+
+    def _deny_before_withdraw(self, request, *args, **kw):
+        if (
+            not raced["done"]
+            and request.request_id == first_req.request_id
+            and request.status is AccessRequestStatus.WITHDRAWN
+        ):
+            raced["done"] = True
+            denied = first_req.model_copy(
+                update={
+                    "status": AccessRequestStatus.DENIED,
+                    "decided_by_person_id": MEMBER.person_id,
+                    "decided_at_utc": requests.service.clock(),
+                }
+            )
+            real_finish(self, denied)
+        return real_finish(self, request, *args, **kw)
+
+    monkeypatch.setattr(AccessRepository, "finish_request", _deny_before_withdraw)
+    restarted = AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="work-c05")
+    retried = requests.submit(
+        requester=restarted,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-c05",
+    )
+    assert raced["done"] is True
+    assert retried.reused is True and retried.request is not None
+    assert retried.request.request_id == first_req.request_id
+    assert retried.request.status is AccessRequestStatus.DENIED
+    rows = requests.service.store.list_requests(TEAM)
+    assert [(row.request_id, row.status) for row in rows] == [(first_req.request_id, AccessRequestStatus.DENIED)]
+
+
+def test_decision_during_rebind_one_time_person_lacks_binds_agent_type_and_spends_once(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C03: APPROVE during rebind on ONE_TIME person_lacks_access keeps for_agent_type, 1 use, and no 2nd card."""
+
+    worker_a1 = AgentPrincipal("agent-a1", "WebResearchAgent", "worker", TEAM, work_id="ctx-one-time")
+    first = requests.submit(
+        requester=worker_a1,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Read X once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-one-time",
+    )
+    assert first.waiting and first.request is not None and first.request.person_lacks_access is True
+
+    real_rebind = AccessRepository.rebind_requests
+
+    def _approve_during_rebind(self, team_id, request_ids, **kw):
+        requests.decide(first.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+        return real_rebind(self, team_id, request_ids, **kw)
+
+    monkeypatch.setattr(AccessRepository, "rebind_requests", _approve_during_rebind)
+    worker_a2 = AgentPrincipal("agent-a2", "WebResearchAgent", "worker", TEAM, work_id="ctx-one-time")
+    retried = requests.submit(
+        requester=worker_a2,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Read X once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-one-time",
+    )
+
+    assert retried.reused is True and retried.already_held is True and retried.request is not None
+    assert retried.request.request_id == first.request.request_id
+    assert retried.request.status is AccessRequestStatus.GRANTED
+    assert [(r.request_id, r.status) for r in requests.service.store.list_requests(TEAM)] == [
+        (first.request.request_id, AccessRequestStatus.GRANTED)
+    ]
+
+    stored_grants = [requests.service.store.get(gid) for gid in retried.request.grant_ids]
+    person_grant = next(g for g in stored_grants if g is not None and g.subject.kind is SubjectKind.USER)
+    worker_grant = next(g for g in stored_grants if g is not None and g.subject.kind is SubjectKind.AGENT_TYPE)
+    assert person_grant.for_agent_type == worker_a1.agent_type
+    assert person_grant.uses_remaining == 1 and worker_grant.uses_remaining == 1
+
+    # Another agent type in the same work cannot see or reuse worker A's bound person grant.
+    worker_b = AgentPrincipal("agent-b1", "CodeAnalysisAgent", "worker", TEAM, work_id="ctx-one-time")
+    other = requests.submit(
+        requester=worker_b,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Other worker needs X once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-other-agent",
+    )
+    assert other.waiting and not other.already_held and other.request is not None
+    assert other.request.person_lacks_access is True
+    assert requests.service.store.get(person_grant.grant_id).uses_remaining == 1
+
+    # Worker A spends both one-time grants once; a subsequent submit opens a fresh WAITING admin review.
+    assert uses(requests, worker_a2, MEMBER, "cli:x#auth.status", task_id="ctx-one-time")
+    assert requests.service.store.get(person_grant.grant_id).uses_remaining == 0
+    assert requests.service.store.get(worker_grant.grant_id).uses_remaining == 0
+    after_spend = requests.submit(
+        requester=worker_a2,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Read X again",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-one-time",
+    )
+    assert after_spend.waiting and not after_spend.reused and not after_spend.already_held
+    assert after_spend.request is not None and after_spend.request.person_lacks_access is True
+    assert after_spend.request.request_id != first.request.request_id
+
+
+def test_superseding_stale_person_lacks_true_to_false_lead_hand_down(
+    requests: AccessRequests, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2 / GR-2: when person_lacks flips True -> False and lead holds delegable grant, admin card is withdrawn and lead hands down."""
+
+    from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON
+
+    worker = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id="work-t2f-hd")
+    first = requests.submit(
+        requester=worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-t2f-hd",
+    )
+    assert first.waiting and first.request is not None and first.request.person_lacks_access is True
+
+    # Member gains WRITE access and gives TeamArchitect automatic delegable access for them.
+    member_grant = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    requests.service.grant_by_person(
+        MEMBER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            for_person_id=MEMBER.person_id,
+            delegation_depth=1,
+            delegation_mode=DelegationMode.AUTOMATIC,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+
+    restarted = AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="work-t2f-hd")
+    with caplog.at_level("INFO", logger="access_control.requests"):
+        retried = requests.submit(
+            requester=restarted,
+            person=MEMBER,
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            reason="Post update",
+            task_id="task-t2f-hd",
+        )
+
+    assert not retried.waiting and not retried.reused and retried.request is not None and retried.grant is not None
+    assert retried.request.status is AccessRequestStatus.GRANTED
+    assert retried.request.person_lacks_access is False
+    r1_after = requests.service.store.get_request(first.request.request_id)
+    assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
+    assert r1_after.decision_note == SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON
+    assert requests.service.store.waiting_for_task(TEAM, "task-t2f-hd", agent_type="WebResearchAgent") == []
+    assert any(
+        "event=access_request_superseded_person_lacks" in rec.message
+        and "old_person_lacks=True" in rec.message
+        and "new_person_lacks=False" in rec.message
+        for rec in caplog.records
+    )
+    # Only the original member grant exists for MEMBER; no unneeded second person grant was created.
+    member_grants = [
+        g
+        for g in requests.service.store.for_status(TEAM, (GrantStatus.ACTIVE,))
+        if g.subject == SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id) and g.target == X_POSTS
+    ]
+    assert [g.grant_id for g in member_grants] == [member_grant.grant_id]
+
+
+def test_superseding_stale_person_lacks_true_to_false_person_own_card(requests: AccessRequests) -> None:
+    """A2 / GR-2: when person_lacks flips True -> False without lead hand-down, admin card is withdrawn and person card opens."""
+
+    from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON
+
+    worker = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id="work-t2f-own")
+    first = requests.submit(
+        requester=worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-t2f-own",
+    )
+    assert first.waiting and first.request is not None and first.request.person_lacks_access is True
+
+    member_grant = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+
+    restarted = AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="work-t2f-own")
+    retried = requests.submit(
+        requester=restarted,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-t2f-own",
+    )
+    assert retried.waiting and not retried.reused and retried.request is not None
+    assert retried.request.person_lacks_access is False
+    assert retried.request.request_id != first.request.request_id
+    r1_after = requests.service.store.get_request(first.request.request_id)
+    assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
+    assert r1_after.decision_note == SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON
+    waiting = requests.service.store.waiting_for_task(TEAM, "task-t2f-own", agent_type="WebResearchAgent")
+    assert [row.request_id for row in waiting] == [retried.request.request_id]
+
+    # Member (non-admin) can now approve the replacement card themselves, creating no extra person grant.
+    approved = requests.decide(retried.request.request_id, MEMBER, AccessReviewChoice.APPROVE)
+    assert approved.status is AccessRequestStatus.GRANTED
+    member_grants = [
+        g
+        for g in requests.service.store.for_status(TEAM, (GrantStatus.ACTIVE,))
+        if g.subject == SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id) and g.target == X_POSTS
+    ]
+    assert [g.grant_id for g in member_grants] == [member_grant.grant_id]
+
+
+def test_deny_during_supersede_true_to_false_honors_denial_without_replacement(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A2 / GR-2: concurrent denial during True -> False withdrawal is honored and opens no replacement card."""
+
+    worker = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id="work-t2f-deny")
+    first = requests.submit(
+        requester=worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-t2f-deny",
+    )
+    assert first.waiting and first.request is not None and first.request.person_lacks_access is True
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+
+    real_finish = AccessRepository.finish_request
+    raced = {"done": False}
+
+    def _deny_before_withdraw(self, request, *args, **kw):
+        if (
+            not raced["done"]
+            and request.request_id == first.request.request_id
+            and request.status is AccessRequestStatus.WITHDRAWN
+        ):
+            raced["done"] = True
+            denied = first.request.model_copy(
+                update={
+                    "status": AccessRequestStatus.DENIED,
+                    "decided_by": SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    "decided_at_utc": requests.service.clock(),
+                }
+            )
+            real_finish(self, denied)
+        return real_finish(self, request, *args, **kw)
+
+    monkeypatch.setattr(AccessRepository, "finish_request", _deny_before_withdraw)
+    retried = requests.submit(
+        requester=AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="work-t2f-deny"),
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-t2f-deny",
+    )
+    assert raced["done"] is True
+    assert retried.reused is True and retried.request is not None
+    assert retried.request.request_id == first.request.request_id
+    assert retried.request.status is AccessRequestStatus.DENIED
+    assert [(r.request_id, r.status) for r in requests.service.store.list_requests(TEAM)] == [
+        (first.request.request_id, AccessRequestStatus.DENIED)
+    ]
+
+
+def test_already_held_retry_withdraws_stale_waiting_card_and_swallows_watcher_error(
+    requests: AccessRequests, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C02 & C08: early already_held retry withdraws stale WAITING card and logs (not raises) clear_superseded failure."""
+
+    from access_control.requests import SUPERSEDED_ALREADY_HELD_REASON, SupersededAccessKey
+
+    seen_keys: list[SupersededAccessKey] = []
+
+    class _FailingClearWatcher:
+        def check(self, request) -> None:
+            return None
+
+        def stored(self, request) -> None:
+            return None
+
+        def clear_superseded(self, key: SupersededAccessKey) -> None:
+            seen_keys.append(key)
+            raise RuntimeError("transient workflow store error")
+
+    requests.watcher = _FailingClearWatcher()
+    worker = AgentPrincipal("agent-w1", "WebResearchAgent", "worker", TEAM, work_id="work-held-err")
+    first = requests.submit(
+        requester=worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-held-err",
+    )
+    assert first.waiting and first.request is not None
+    for subject in (SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id), worker.type_subject()):
+        requests.service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=subject,
+                target=X_POSTS,
+                level=AccessLevel.WRITE,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=requests.service.clock(),
+            ),
+        )
+
+    with caplog.at_level("INFO", logger="access_control.requests"):
+        retried = requests.submit(
+            requester=AgentPrincipal("agent-w2", "WebResearchAgent", "worker", TEAM, work_id="work-held-err"),
+            person=MEMBER,
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            reason="Post update",
+            task_id="task-held-err",
+        )
+
+    assert retried.already_held is True and retried.request is None
+    r1_after = requests.service.store.get_request(first.request.request_id)
+    assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
+    assert r1_after.decision_note == SUPERSEDED_ALREADY_HELD_REASON
+    assert len(seen_keys) == 1 and seen_keys[0].task_id == "task-held-err" and seen_keys[0].target == X_POSTS
+    assert any("event=access_request_watch_clear_superseded_failed" in rec.message for rec in caplog.records)

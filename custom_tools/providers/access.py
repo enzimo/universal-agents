@@ -303,10 +303,11 @@ def request_access(
                         tool_use_id=tool_use_id or "",
                     )
                 except DurableWaitRefused as exc:
-                    try:
-                        requests.withdraw(request.request_id, why=str(exc))
-                    except HandDownRefused:
-                        pass
+                    if not outcome.reused:
+                        try:
+                            requests.withdraw(request.request_id, why=str(exc))
+                        except HandDownRefused:
+                            pass
                     raise
         return _request_result(request, requests)
 

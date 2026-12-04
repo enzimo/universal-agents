@@ -176,7 +176,11 @@ sides of every action: **the agent side and the person the task works for.**
   zero sticky in-process Strands session state in RAM; once delegated, approved,
   completed, or timed out, the task resumes onto a fresh turn through one
   unified durable resume path (`resume_from_note`) identical to restart and
-  cross-worker recovery. Team-wide proposals—new web API tools, tool
+  cross-worker recovery. Tasks left waiting on setup or timer records saved by
+  an older version fail closed cleanly with a plain message telling the person
+  to ask again instead of hanging silently, and a task whose waited
+  access-request row no longer exists resumes from a note saying so instead of
+  stalling. Team-wide proposals—new web API tools, tool
   removals, grants, blocks, data folders, hosted MCP servers, and account
   links—go through `propose_access_change`. Platform changes (runtime settings,
   restarts, specialists, team skills, managed services, SSH targets) are staged

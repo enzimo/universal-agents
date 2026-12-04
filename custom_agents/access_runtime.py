@@ -724,7 +724,13 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
     from custom_tools.runtime_context import forget_task_tool_calls
 
     forget_task_tool_calls(task_id)
-    requests = _withdraw_waiting_requests(agent, task_id, why=f"The task ended ({state.value}) first.")
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip() or None
+    requests = withdraw_waiting_requests(
+        agent,
+        task_id,
+        why=f"The task ended ({state.value}) first.",
+        agent_type=agent_type,
+    )
     if requests is None:
         return
     try:
@@ -747,15 +753,30 @@ def _clean_up_released_task(agent: Any, task_id: str) -> None:
     from custom_tools.runtime_context import forget_task_tool_calls
 
     forget_task_tool_calls(task_id)
-    _withdraw_waiting_requests(agent, task_id, why="The task moved to another agent, which asks again if it needs to.")
+    withdraw_waiting_requests(agent, task_id, why="The task moved to another agent, which asks again if it needs to.")
 
 
-def _withdraw_waiting_requests(agent: Any, task_id: str, *, why: str) -> Any:
-    """Withdraw this agent's access requests waiting for the task; the request service, or None without one."""
+def withdraw_waiting_requests(
+    agent: Any,
+    task_id: str,
+    *,
+    why: str,
+    agent_type: str | None = None,
+) -> Any:
+    """Withdraw waiting access requests for ``task_id`` (by ``agent_type`` when given, else this agent's id).
 
+    Returns the request service, or ``None`` without one (authorization off, missing storage/team, or lookup error).
+    """
+
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return None
     try:
         requests = runtime_requests(agent)
-        waiting = requests.service.store.waiting_for_task(agent.team_id, agent.id, task_id)
+        if agent_type is not None:
+            waiting = requests.service.store.waiting_for_task(team_id, task_id, agent_type=agent_type)
+        else:
+            waiting = requests.service.store.waiting_for_task(team_id, task_id, agent_id=agent.id)
     except AuthorizationOff:
         return None
     except Exception:  # noqa: BLE001 - the task still ends or moves; its reviews stay until decided
@@ -946,4 +967,5 @@ __all__ = [
     "verified_context_id",
     "verified_meta_person_id",
     "verified_task_context",
+    "withdraw_waiting_requests",
 ]

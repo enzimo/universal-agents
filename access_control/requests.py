@@ -33,6 +33,23 @@ Grants that agents give are recorded under the giver's agent type, because
 access goes to agent types and an agent's instance id changes on restart. The
 team lead acts under its configured agent type.
 
+Crash-window retry reuse (``_find_or_decided_access_request``, ``rebind_waiting_request``):
+when a worker crashes after ``submit`` stores a request and before the task's
+durable wait blocker is saved, a retried call for the same task, person,
+requester agent type, target, level, hand-on, lifetime, duration, and
+``person_lacks_access`` reuses the existing ``WAITING`` request (re-binding
+``requester_agent_id`` if the process id changed) instead of opening a second
+Inbox card. If ``person_lacks_access`` changed in either direction meanwhile
+(the person lost access or gained access), the stale card is withdrawn before
+resolving the retry fresh (a new administrator review, lead hand-down, or the
+person's own review), leaving only one ``WAITING`` card; if both the agent and
+the person already hold the access on retry, the stale card is withdrawn and
+unlinked from any workflow step via ``RequestWatcher.clear_superseded``. Only
+``WAITING`` requests are ever reused, never decided or withdrawn ones. Because
+both ``request_access`` and ``set_up_tools`` call ``submit``, ``request_access``
+may reuse and wait on a still-``WAITING`` request first created by an orphaned
+or stopped ``set_up_tools`` run of the same task.
+
 The Inbox is reached through ``AccessInbox`` so this module stays free of
 gateway and messaging code. Trusted code that shows requests elsewhere (the
 access workflows of ``custom_agents.access_workflows``) watches them through
@@ -131,6 +148,39 @@ SAVED_BEFORE_WORK_IDS = (
     "This request was made before an upgrade, for a task that has ended, so it can only be denied. "
     "The agent asks again if it still needs the access."
 )
+# Withdrawal reasons written only by AccessRequests when a crash-retry supersedes
+# a stale WAITING request. These strings are persisted in ``decision_note`` and
+# matched by workflow linking, clearing, and completion checks, so do not reword
+# them (if a new reason is ever introduced, keep existing strings in
+# ``SUPERSEDED_ACCESS_REQUEST_REASONS``). Unrelated withdrawals (ended tasks,
+# custody moves, tool setup runs) are untouched.
+SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON = (
+    "The person no longer holds this access; superseded by an administrator review."
+)
+SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON = (
+    "The person now holds this access; superseded by a fresh access request."
+)
+SUPERSEDED_ALREADY_HELD_REASON = (
+    "The agent and person already hold this access; superseded on retry."
+)
+SUPERSEDED_ACCESS_REQUEST_REASONS = frozenset(
+    {
+        SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+        SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON,
+        SUPERSEDED_ALREADY_HELD_REASON,
+    }
+)
+
+
+def is_superseded_withdrawal(request: AccessRequestV1 | None) -> bool:
+    """True when ``request`` was withdrawn by crash-retry superseding in ``AccessRequests``."""
+
+    return (
+        request is not None
+        and request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind is AccessRequestKind.ACCESS
+        and request.decision_note in SUPERSEDED_ACCESS_REQUEST_REASONS
+    )
 
 
 def before_work_ids(request: AccessRequestV1) -> bool:
@@ -212,6 +262,48 @@ class ChangeApplier(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class SupersededAccessKey:
+    """Identity of a superseded ACCESS request, shared by durable swap and already-held unlink."""
+
+    team_id: str
+    task_id: str
+    person_id: str | None
+    requester_agent_type: str
+    target: TargetRefV1
+    level: AccessLevel
+    hand_on: bool
+
+    @classmethod
+    def from_request(cls, request: AccessRequestV1) -> SupersededAccessKey | None:
+        if request.kind is not AccessRequestKind.ACCESS or not request.task_id or not request.requester_agent_type:
+            return None
+        return cls(
+            team_id=request.team_id,
+            task_id=request.task_id,
+            person_id=request.person_id,
+            requester_agent_type=request.requester_agent_type,
+            target=request.target,
+            level=request.level,
+            hand_on=request.hand_on,
+        )
+
+    def matches_withdrawn(self, candidate: AccessRequestV1 | None) -> bool:
+        """True when ``candidate`` is a superseded WITHDRAWN access request with this exact identity."""
+
+        return (
+            is_superseded_withdrawal(candidate)
+            and candidate is not None
+            and candidate.team_id == self.team_id
+            and candidate.task_id == self.task_id
+            and candidate.person_id == self.person_id
+            and candidate.requester_agent_type == self.requester_agent_type
+            and candidate.target == self.target
+            and candidate.level is self.level
+            and candidate.hand_on == self.hand_on
+        )
+
+
 class RequestWatcher(Protocol):
     """Trusted code told about each request an agent makes (see the module docstring).
 
@@ -225,6 +317,9 @@ class RequestWatcher(Protocol):
 
     def stored(self, request: AccessRequestV1) -> None:
         """The request was stored (waiting, or granted at once by a hand-down)."""
+
+    def clear_superseded(self, key: SupersededAccessKey) -> None:
+        """Remove superseded withdrawn requests matching ``key`` when access is already held."""
 
 
 @dataclass(frozen=True)
@@ -243,6 +338,7 @@ class RequestOutcome:
     request: AccessRequestV1 | None = None
     grant: GrantV1 | None = None
     already_held: bool = False
+    reused: bool = False
 
     @property
     def waiting(self) -> bool:
@@ -277,6 +373,11 @@ class AccessRequests:
                 request.task_id,
             )
 
+    def notify_stored(self, request: AccessRequestV1) -> None:
+        """Notify the workflow watcher that ``request`` is stored (idempotent on reuse)."""
+
+        self._stored(request)
+
     def _stored(self, request: AccessRequestV1) -> None:
         if self.watcher is None:
             return
@@ -288,6 +389,20 @@ class AccessRequests:
                 "event=access_request_watch_link_failed request_id=%s task_id=%s",
                 request.request_id,
                 request.task_id,
+            )
+
+    def _clear_superseded(self, key: SupersededAccessKey) -> None:
+        if self.watcher is None:
+            return
+        try:
+            self.watcher.clear_superseded(key)
+        except Exception:  # noqa: BLE001 - the access check stands; workflow completion also skips superseded rows
+            logger.exception(
+                "Could not remove a superseded access request from its task's workflow. "
+                "event=access_request_watch_clear_superseded_failed task_id=%s target=%s level=%s",
+                key.task_id,
+                key.target.id,
+                key.level.value,
             )
 
     # -- descriptions ---------------------------------------------------------
@@ -464,7 +579,13 @@ class AccessRequests:
         )
 
     def _check_request(
-        self, target: TargetRefV1, lifetime: GrantLifetime, task_id: str | None, hours: int | None
+        self,
+        target: TargetRefV1,
+        lifetime: GrantLifetime,
+        task_id: str | None,
+        hours: int | None,
+        *,
+        now: datetime | None = None,
     ) -> datetime | None:
         """Validate what is asked for; returns the expiry for access until a time."""
 
@@ -486,7 +607,331 @@ class AccessRequests:
             raise ValueError("Access for one task can only be asked for while working on a task.")
         if lifetime is GrantLifetime.UNTIL and not (hours and 1 <= hours <= MAX_REQUEST_HOURS):
             raise ValueError(f"Access for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
-        return self.service.clock() + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
+        base_time = now if now is not None else self.service.clock()
+        return base_time + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
+
+    def _holds_and_person_lacks(
+        self,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        *,
+        work_id: str | None,
+        hand_on: bool,
+    ) -> tuple[bool, bool]:
+        person_id = person.person_id if person else None
+        agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
+            not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
+        )
+        person_lacks = person is not None and not self.service.holds(
+            person, target, level, task_id=work_id, agent_type=requester.agent_type
+        )
+        return agent_holds and not person_lacks, person_lacks
+
+    def rebind_waiting_request(
+        self, request: AccessRequestV1, requester: AgentPrincipal
+    ) -> AccessRequestV1 | None:
+        """Return ``request`` still WAITING and bound to ``requester.agent_id``, or None if it was decided."""
+
+        if request.status is not AccessRequestStatus.WAITING:
+            return None
+        if request.requester_agent_id != requester.agent_id:
+            self.service.store.rebind_requests(
+                self.service.team_id,
+                [request.request_id],
+                agent_type=requester.agent_type,
+                to_agent_id=requester.agent_id,
+            )
+            current = self.service.store.get_request(request.request_id)
+            if current is None or current.status is not AccessRequestStatus.WAITING:
+                return None
+            return current
+        return request
+
+    @staticmethod
+    def _matches_until_hours(candidate: AccessRequestV1, hours: int | None, *, now: datetime) -> bool:
+        if candidate.lifetime is not GrantLifetime.UNTIL:
+            return True
+        if hours is None or candidate.expires_at_utc is None or candidate.expires_at_utc <= now:
+            return False
+        duration_seconds = (candidate.expires_at_utc - candidate.created_at_utc).total_seconds()
+        return abs(duration_seconds - hours * 3600) <= 60
+
+    def _matches_waiting_access_candidate(
+        self,
+        candidate: AccessRequestV1,
+        *,
+        requester: AgentPrincipal,
+        person_id: str | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        effective_hand_on: bool,
+        lifetime: GrantLifetime | None,
+        hours: int | None,
+        now: datetime,
+    ) -> bool:
+        if (
+            candidate.status is not AccessRequestStatus.WAITING
+            or candidate.kind is not AccessRequestKind.ACCESS
+            or candidate.requester_agent_type != requester.agent_type
+            or candidate.person_id != person_id
+            or candidate.target != target
+            or candidate.level is not level
+            or candidate.hand_on != effective_hand_on
+            or (lifetime is not None and candidate.lifetime is not lifetime)
+        ):
+            return False
+        if lifetime is GrantLifetime.UNTIL:
+            return self._matches_until_hours(candidate, hours, now=now)
+        return True
+
+    def _withdraw_superseded_person_lacks(
+        self,
+        candidate: AccessRequestV1,
+        *,
+        task_id: str,
+        requester: AgentPrincipal,
+        target: TargetRefV1,
+        level: AccessLevel,
+        person_lacks: bool,
+    ) -> AccessRequestV1 | None:
+        """Withdraw a stale WAITING card after ``person_lacks_access`` changed in either direction.
+
+        Returns the request if a concurrent reviewer already denied it so the
+        caller honours the denial; returns ``None`` once withdrawn (or if a
+        concurrent approval landed, letting the post-lookup holds re-check decide).
+        """
+
+        why = (
+            SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
+            if person_lacks
+            else SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON
+        )
+        try:
+            withdrawn = self.withdraw(candidate.request_id, why=why)
+        except HandDownRefused:
+            current = self.service.store.get_request(candidate.request_id)
+            if current is not None and current.status is AccessRequestStatus.DENIED:
+                logger.info(
+                    "Existing waiting access request was decided during retry reuse. "
+                    "event=access_request_decided_during_reuse request_id=%s task_id=%s status=%s",
+                    current.request_id,
+                    task_id,
+                    current.status.value,
+                )
+                return current
+            return None
+        logger.info(
+            "Withdrew stale waiting access request because person_lacks_access changed on retry. "
+            "event=access_request_superseded_person_lacks request_id=%s task_id=%s agent_type=%s "
+            "target=%s level=%s old_person_lacks=%s new_person_lacks=%s",
+            withdrawn.request_id,
+            task_id,
+            requester.agent_type,
+            target.id,
+            level.value,
+            candidate.person_lacks_access,
+            person_lacks,
+        )
+        return None
+
+    def _withdraw_superseded_already_held(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str,
+        hand_on: bool,
+        lifetime: GrantLifetime,
+        hours: int | None,
+        now: datetime,
+    ) -> None:
+        """Withdraw stale matching WAITING cards when a retry finds both sides already hold the access."""
+
+        person_id = person.person_id if person else None
+        candidates = self.service.store.waiting_for_task(
+            self.service.team_id, task_id, agent_type=requester.agent_type
+        )
+        for candidate in candidates:
+            if not self._matches_waiting_access_candidate(
+                candidate,
+                requester=requester,
+                person_id=person_id,
+                target=target,
+                level=level,
+                effective_hand_on=hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                now=now,
+            ):
+                continue
+            try:
+                withdrawn = self.withdraw(candidate.request_id, why=SUPERSEDED_ALREADY_HELD_REASON)
+            except HandDownRefused:
+                continue
+            logger.info(
+                "Withdrew stale waiting access request because access is already held on retry. "
+                "event=access_request_superseded_already_held request_id=%s task_id=%s agent_type=%s "
+                "target=%s level=%s",
+                withdrawn.request_id,
+                task_id,
+                requester.agent_type,
+                target.id,
+                level.value,
+            )
+
+    def _finish_already_held(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        name: str,
+        task_id: str | None,
+        hand_on: bool,
+        lifetime: GrantLifetime,
+        hours: int | None,
+        now: datetime,
+        withdraw_waiting: bool,
+    ) -> RequestOutcome:
+        if task_id:
+            if withdraw_waiting:
+                self._withdraw_superseded_already_held(
+                    requester=requester,
+                    person=person,
+                    target=target,
+                    level=level,
+                    task_id=task_id,
+                    hand_on=hand_on,
+                    lifetime=lifetime,
+                    hours=hours,
+                    now=now,
+                )
+            self._clear_superseded(
+                SupersededAccessKey(
+                    team_id=self.service.team_id,
+                    task_id=task_id,
+                    person_id=person.person_id if person else None,
+                    requester_agent_type=requester.agent_type,
+                    target=target,
+                    level=level,
+                    hand_on=hand_on,
+                )
+            )
+        return RequestOutcome(
+            f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
+        )
+
+    def _resolve_waiting_candidate(
+        self,
+        candidate: AccessRequestV1,
+        *,
+        task_id: str,
+        requester: AgentPrincipal,
+        target: TargetRefV1,
+        level: AccessLevel,
+        person_lacks: bool,
+    ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
+        """Rebind a matching WAITING candidate, withdraw if stale on ``person_lacks``, or return its concurrent decision."""
+
+        if candidate.person_lacks_access != person_lacks:
+            return None, self._withdraw_superseded_person_lacks(
+                candidate,
+                task_id=task_id,
+                requester=requester,
+                target=target,
+                level=level,
+                person_lacks=person_lacks,
+            )
+        rebound = self.rebind_waiting_request(candidate, requester)
+        if rebound is not None:
+            logger.info(
+                "Reused existing waiting access request on retry. event=access_request_reused "
+                "request_id=%s task_id=%s agent_type=%s target=%s level=%s",
+                rebound.request_id,
+                task_id,
+                requester.agent_type,
+                target.id,
+                level.value,
+            )
+            return rebound, None
+        current = self.service.store.get_request(candidate.request_id)
+        if current is not None and current.status in {
+            AccessRequestStatus.GRANTED,
+            AccessRequestStatus.DENIED,
+        }:
+            logger.info(
+                "Existing waiting access request was decided during retry reuse. "
+                "event=access_request_decided_during_reuse request_id=%s task_id=%s status=%s",
+                current.request_id,
+                task_id,
+                current.status.value,
+            )
+            return None, current
+        return None, None
+
+    def _find_or_decided_access_request(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str | None,
+        hand_on: bool = False,
+        lifetime: GrantLifetime | None = None,
+        hours: int | None = None,
+        person_lacks: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
+        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, and duration, or one concurrently decided during rebind.
+
+        Used to avoid duplicate Inbox cards when a worker crashes after
+        ``submit`` and before the task's WAITING blocker is saved. Only WAITING
+        requests are reused, and only when ``person_lacks_access`` is unchanged;
+        if ``person_lacks_access`` changed in either direction, the stale card
+        is withdrawn before resolving the retry fresh so only one card stays
+        open. If a matching request is decided while rebinding, the decided row
+        is returned as the second tuple element so ``submit`` reports the
+        decision instead of opening a second Inbox card.
+        """
+
+        if not task_id:
+            return None, None
+        person_id = person.person_id if person else None
+        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        moment = now if now is not None else self.service.clock()
+        candidates = self.service.store.waiting_for_task(
+            self.service.team_id, task_id, agent_type=requester.agent_type
+        )
+        for candidate in candidates:
+            if not self._matches_waiting_access_candidate(
+                candidate,
+                requester=requester,
+                person_id=person_id,
+                target=target,
+                level=level,
+                effective_hand_on=effective_hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                now=moment,
+            ):
+                continue
+            rebound, decided = self._resolve_waiting_candidate(
+                candidate,
+                task_id=task_id,
+                requester=requester,
+                target=target,
+                level=level,
+                person_lacks=person_lacks,
+            )
+            if rebound is not None or decided is not None:
+                return rebound, decided
+        return None, None
 
     def submit(
         self,
@@ -511,21 +956,83 @@ class AccessRequests:
         """
 
         work_id = requester.work_id
-        expires_at = self._check_request(target, lifetime, work_id, hours)
+        now = self.service.clock()
+        expires_at = self._check_request(target, lifetime, work_id, hours, now=now)
         name = self.target_name(target)
         self._refuse_when_blocked(requester, person, target, work_id)
-        person_id = person.person_id if person else None
         # hand_on: only the team lead asks for access its workers' tasks can draw on.
         hand_on = hand_on and requester.agent_type == self.lead_agent_type
-        agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
-            not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
+        already_held, person_lacks = self._holds_and_person_lacks(
+            requester, person, target, level, work_id=work_id, hand_on=hand_on
         )
-        person_lacks = person is not None and not self.service.holds(
-            person, target, level, task_id=work_id, agent_type=requester.agent_type
+        if already_held:
+            return self._finish_already_held(
+                requester=requester,
+                person=person,
+                target=target,
+                level=level,
+                name=name,
+                task_id=task_id,
+                hand_on=hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                now=now,
+                withdraw_waiting=True,
+            )
+        existing, decided = self._find_or_decided_access_request(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            task_id=task_id,
+            hand_on=hand_on,
+            lifetime=lifetime,
+            hours=hours,
+            person_lacks=person_lacks,
+            now=now,
         )
-        if agent_holds and not person_lacks:
+        if existing is not None:
+            self._stored(existing)
+            who = "a team administrator" if existing.person_lacks_access else "a person who can give it"
             return RequestOutcome(
-                f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
+                f"Your request for {LEVEL_WORDS[existing.level]} access to {self.target_name(existing.target)} "
+                f"waits for {who}.",
+                request=existing,
+                reused=True,
+            )
+        if decided is not None:
+            self._stored(decided)
+            if decided.status is AccessRequestStatus.GRANTED:
+                return RequestOutcome(
+                    f"Your request for {LEVEL_WORDS[decided.level]} access to {self.target_name(decided.target)} "
+                    "was approved.",
+                    request=decided,
+                    reused=True,
+                    already_held=True,
+                )
+            return RequestOutcome(
+                f"Your request for {LEVEL_WORDS[decided.level]} access to {self.target_name(decided.target)} "
+                "was denied.",
+                request=decided,
+                reused=True,
+            )
+        # Re-check after candidate lookup in case an earlier request was approved right before lookup.
+        already_held, person_lacks = self._holds_and_person_lacks(
+            requester, person, target, level, work_id=work_id, hand_on=hand_on
+        )
+        if already_held:
+            return self._finish_already_held(
+                requester=requester,
+                person=person,
+                target=target,
+                level=level,
+                name=name,
+                task_id=task_id,
+                hand_on=hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                now=now,
+                withdraw_waiting=False,
             )
         request = AccessRequestV1(
             request_id=new_id("access_req"),
@@ -546,7 +1053,7 @@ class AccessRequests:
             tool_use_id=tool_use_id,
             person_lacks_access=person_lacks,
             hand_on=hand_on,
-            created_at_utc=self.service.clock(),
+            created_at_utc=now,
         )
         self._check(request)
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
@@ -1680,4 +2187,10 @@ __all__ = [
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "SUPERSEDED_ACCESS_REQUEST_REASONS",
+    "SUPERSEDED_ALREADY_HELD_REASON",
+    "SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON",
+    "SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON",
+    "SupersededAccessKey",
+    "is_superseded_withdrawal",
 ]

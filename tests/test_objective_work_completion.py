@@ -1,7 +1,9 @@
 """Complete real Objective schedule payloads without relying on delivery metadata."""
 
+import contextlib
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -210,4 +212,203 @@ async def test_a_schedule_removed_while_the_session_finishes_is_not_recreated(tm
     assert any(
         "objective_work_completion_rejected" in record.message and "reason=schedule_missing" in record.message
         for record in caplog.records
+    )
+
+
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres]),
+    ]
+)
+def _objective_work_repo(tmp_path, request):
+    import os
+    from uuid import uuid4
+
+    from storage.config import resolve_storage_settings
+    from storage.objective_work_repository import create_objective_work_repository
+
+    if request.param == "sqlite":
+        settings = resolve_storage_settings(
+            {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "objective_work.db")}}
+        )
+        yield "sqlite", create_objective_work_repository(settings)
+        return
+
+    from psycopg.conninfo import make_conninfo
+
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set LIVE_TEST_POSTGRES_DSN to a disposable database to run PostgreSQL checkpoint tests.")
+    schema = "objective_work_cp_" + uuid4().hex
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+        )
+        yield "postgres", create_objective_work_repository(settings)
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def test_a4_get_checkpoint_reads_by_primary_key_and_enforces_owner_scope(_objective_work_repo) -> None:
+    """A4: get_checkpoint reads by primary key on SQLite and PostgreSQL and enforces owner scoping."""
+
+    from custom_messages.records.objectives import ObjectiveWorkCheckpoint
+
+    backend, repo = _objective_work_repo
+    cp_owner1 = ObjectiveWorkCheckpoint(
+        checkpoint_id="ckpt-pk-1",
+        session_id="sess-1",
+        policy_id="pol-1",
+        objective_id="obj-1",
+        owner_agent_id="owner-1",
+        observe="Observed state 1",
+        orient="Oriented 1",
+        decide="Decided 1",
+        act="Acted 1",
+        health=ObjectiveHealthDisposition.ON_TRACK,
+        created_at="2026-12-03T01:00:00+00:00",
+    )
+    cp_owner2 = cp_owner1.model_copy(
+        update={
+            "owner_agent_id": "owner-2",
+            "observe": "Observed state 2",
+        }
+    )
+    repo.save_checkpoint(cp_owner1)
+    repo.save_checkpoint(cp_owner2)
+
+    loaded_1 = repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1")
+    loaded_2 = repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-2")
+    assert loaded_1 == cp_owner1
+    assert loaded_2 == cp_owner2
+    assert repo.get_checkpoint("ckpt-missing", owner_agent_id="owner-1") is None
+    assert repo.get_checkpoint("", owner_agent_id="owner-1") is None
+    assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-3") is None
+    with pytest.raises(ValueError, match="owner_agent_id"):
+        repo.get_checkpoint("ckpt-pk-1", owner_agent_id="")
+
+    # Verify owner_agent_id and checkpoint_id are enforced against "::" collisions in both directions.
+    cp_delim = cp_owner1.model_copy(update={"checkpoint_id": "sub::ckpt-pk-1"})
+    repo.save_checkpoint(cp_delim)
+    assert repo.get_checkpoint("sub::ckpt-pk-1", owner_agent_id="owner-1") == cp_delim
+    assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1::sub") is None
+    cp_colliding = cp_owner1.model_copy(
+        update={"owner_agent_id": "owner-1::sub", "checkpoint_id": "ckpt-pk-1", "observe": "Colliding owner"}
+    )
+    repo.save_checkpoint(cp_colliding)
+    assert repo.get_checkpoint("sub::ckpt-pk-1", owner_agent_id="owner-1") is None
+    assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1::sub") == cp_colliding
+
+    # Verify get_checkpoint itself executes one primary-key lookup on both backends.
+    recorded: list[tuple[str, tuple[object, ...]]] = []
+    real_connect = repo._connect
+
+    class _RecordingConn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> Any:
+            recorded.append((sql, tuple(params)))
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    @contextlib.contextmanager
+    def _recording_connect():
+        with real_connect() as inner:
+            yield _RecordingConn(inner)
+
+    repo._connect = _recording_connect
+    try:
+        assert repo.get_checkpoint("ckpt-pk-1", owner_agent_id="owner-1") == cp_owner1
+    finally:
+        repo._connect = real_connect
+
+    assert len(recorded) == 1
+    executed_sql, executed_params = recorded[0]
+    assert "objective_work_checkpoints" in executed_sql
+
+    with repo._connect() as conn:
+        if backend == "sqlite":
+            plan_rows = conn.execute(f"EXPLAIN QUERY PLAN {executed_sql}", executed_params).fetchall()
+            plan_text = " ".join(str(row) for row in plan_rows)
+            assert "SEARCH objective_work_checkpoints USING INDEX" in plan_text
+            assert "checkpoint_record_id=?" in plan_text
+        else:
+            conn.execute("SET LOCAL enable_seqscan = off")
+            plan_rows = conn.execute(f"EXPLAIN {executed_sql}", executed_params).fetchall()
+            plan_text = " ".join(str(row[0]) for row in plan_rows)
+            assert "objective_work_checkpoints_pkey" in plan_text
+
+
+@pytest.mark.asyncio
+async def test_a4_completion_succeeds_past_500_checkpoints_and_rejects_cross_objective_checkpoint(
+    tmp_path,
+) -> None:
+    """A4: completion finds the session's checkpoint past 500 newer rows and rejects mismatched objectives."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.objective_work_completion import (
+        ObjectiveWorkCompletionError,
+        prepare_objective_work_completion,
+    )
+
+    agent, info, session, checkpoint = _checkpointed_timer(tmp_path)
+    manager = agent.task_manager
+    repo = manager.objective_work_repository
+
+    # Save 505 newer checkpoints for the same objective so list_checkpoints(..., limit=500) omits `checkpoint`.
+    base_ts = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    for idx in range(505):
+        newer = checkpoint.model_copy(
+            update={
+                "checkpoint_id": f"ckpt-newer-{idx:04d}",
+                "session_id": f"sess-newer-{idx:04d}",
+                "created_at": (base_ts + timedelta(seconds=idx)).isoformat(),
+            }
+        )
+        repo.save_checkpoint(newer)
+
+    newest_500 = repo.list_checkpoints(
+        session.objective_id,
+        owner_agent_id=session.owner_agent_id,
+        limit=500,
+    )
+    assert len(newest_500) == 500
+    assert all(item.checkpoint_id != checkpoint.checkpoint_id for item in newest_500)
+    assert repo.get_checkpoint(checkpoint.checkpoint_id, owner_agent_id=session.owner_agent_id) == checkpoint
+
+    # Cross-objective checkpoint with matching session_id must still be rejected as checkpoint_mismatch.
+    other_obj_cp = checkpoint.model_copy(
+        update={
+            "checkpoint_id": "ckpt-wrong-objective",
+            "objective_id": "another-objective",
+        }
+    )
+    repo.save_checkpoint(other_obj_cp)
+    mismatched_session = session.model_copy(update={"checkpoint_id": "ckpt-wrong-objective"})
+    with pytest.raises(ObjectiveWorkCompletionError) as exc_info:
+        prepare_objective_work_completion(agent, info.task, info.meta, mismatched_session)
+    assert exc_info.value.reason == "checkpoint_mismatch"
+
+    # Real completion runs cleanly past 500 checkpoints.
+    agent._strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
+    agent._conversation_store = None
+    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
+    assert await task_message_runtime._check_and_process_next_task(agent)
+
+    saved = manager.get_task_from_db(info.task.task_id, owner_agent_id=agent.id)
+    assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
+    assert (
+        agent._schedule_store.get_scheduled_message("objective-timer").schedule_memory.ledger.total_runs
+        == 1
     )
