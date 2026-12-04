@@ -63,14 +63,14 @@ def test_live_transport_resolves_config_and_auth_once(tmp_path, monkeypatch, ins
     assert client.adapter.config.user == agent_config["nats_user"] == "test-user"
     assert client.adapter.config.password == agent_config["nats_password"] == "test-password"
     assert client.adapter.config.credentials_file == agent_config["nats_credentials_file"] == str(tmp_path / "test.creds")
-    assert client.mapper.subject_prefix == agent_config["nats_subject_prefix"] == "transport-test"
+    assert client.adapter.config.subject_prefix == agent_config["nats_subject_prefix"] == "transport-test"
     assert client.adapter.config.storage == agent_config["nats_storage"] == "memory"
     assert client.adapter.config.ack_wait_seconds == agent_config["nats_ack_wait_seconds"] == 25
     assert boundary_channel.adapter.config.servers == client.adapter.config.servers
     assert boundary_channel.adapter.config.user == client.adapter.config.user
     assert boundary_channel.adapter.config.password == client.adapter.config.password
     assert boundary_channel.adapter.config.credentials_file == client.adapter.config.credentials_file
-    assert boundary_channel.mapper.subject_prefix == client.mapper.subject_prefix
+    assert boundary_channel.adapter.config.subject_prefix == client.adapter.config.subject_prefix
 
 
 def test_live_transport_server_list_overrides_single_url(tmp_path, monkeypatch):

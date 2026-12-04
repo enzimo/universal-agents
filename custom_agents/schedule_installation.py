@@ -1,19 +1,14 @@
-"""Prepare and install a schedule that arrives as a ``ScheduledMessage``.
+"""Prepare and install a schedule represented as a ``ScheduledMessage``.
 
-Two paths install such schedules, and both prepare them here first
-(``prepare_install``):
-
-- ``scheduled_runtime.handle_scheduled_message``: a schedule another runtime
-  process sent (the gateway's schedule creation and maintenance installs,
-  InternalImprovementAgent's own timer). Its ``install_mode`` decides what
-  happens to a stored schedule with the same id.
-- ``create_schedule_from_turn_action``: a model's ``schedule_message`` turn
-  action, run by the turn-action outbox. It only ever creates a schedule.
+``create_schedule_from_turn_action`` prepares a model's ``schedule_message``
+turn action (run by the turn-action outbox) via ``prepare_install`` and
+installs it via ``schedules.install`` on ``team_services``. It only ever
+creates a schedule.
 
 Kept apart from ``scheduled_runtime`` so the outbox can use it without
-importing the scheduler loop, which depends on the outbox. For the same reason
-the reserved internal improvement schedule is checked in
-``handle_scheduled_message``, the only path that can carry its name.
+importing the scheduler loop, which depends on the outbox. The reserved
+internal improvement schedule is installed in-process by TeamArchitect
+bootstrap (``internal_improvement_runtime.ensure_internal_improvement_schedule_for_manager``).
 """
 
 from __future__ import annotations
@@ -171,7 +166,7 @@ async def create_schedule_from_turn_action(
     this action; it is kept too and the anomaly is logged.
 
     The action's payload has no schedule name, so it never names the reserved
-    internal improvement schedule that ``handle_scheduled_message`` checks.
+    internal improvement schedule managed by ``internal_improvement_runtime``.
     """
 
     schedule_msg, claim_scope = await prepare_install(agent, msg, msg_header, msg_meta)

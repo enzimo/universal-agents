@@ -1442,27 +1442,6 @@ class AccessRequestV1(AccessContractModel):
         return self
 
 
-class AccessRequestResolvedV1(BaseModel):
-    """Legacy 0.9 notice telling a requesting agent that its waiting request was decided.
-
-    Retired in Phase 3 Step 9 (replaced by protocol 1 ``access.resolved`` and
-    ``access.decision``, Decision 37; refused on legacy subjects across NATS, gateway,
-    and agent runtimes) and retained only for Stage-6 upgrade drain and legacy refusal
-    until Step 10 removes the 0.9 message wrapper.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
-
-    schema_version: Literal[1] = 1
-    message_class: Literal["AccessRequestResolvedV1"] = "AccessRequestResolvedV1"
-    message_id: str = Field(min_length=1, max_length=240)
-    team_id: str = Field(min_length=1, max_length=120)
-    request_id: str = Field(min_length=1, max_length=120)
-
-    def get_id(self) -> str:
-        return self.message_id
-
-
 class AccessNoticeKind(StrEnum):
     HAND_DOWN = "hand_down"  # an agent gave access without asking anyone
     TEAM_SKILL_CHANGED = "team_skill_changed"
@@ -1480,7 +1459,7 @@ class AccessNoticeKind(StrEnum):
     WORK_STUCK = "work_stuck"  # a schedule or task is stuck, or working again (custom_agents.stuck_work)
     WORKER_POOL_CHANGED = "worker_pool_changed"  # TeamArchitect changed a worker pool size (custom_tools.providers.worker_pools)
     CREDENTIALS_IMPORTED = "credentials_imported"  # your sign-ins and keys moved here with a team transfer (team_transfer)
-    MESSAGES_SET_ASIDE = "messages_set_aside"  # messages no receiver could read or handle were set aside (custom_agents.dead_letter_watch)
+    MESSAGES_SET_ASIDE = "messages_set_aside"  # messages no receiver could read or handle were set aside (team_services.dead_letters)
     QUEUED_MESSAGE_EXPIRING = "queued_message_expiring"  # a queued work-stream message is nearing max_age without being handled (team_services.dead_letters, installation_authority)
     ACCOUNT_SHARING_CHANGED = "account_sharing_changed"  # an administrator shared a service's team account or made it private
     TOOL_LIMIT_REACHED = "tool_limit_reached"  # an agent's always-shown tools are more than its model takes in one request (custom_agents.tool_loading)
@@ -1828,7 +1807,6 @@ __all__ = [
     "AccessNoticeKind",
     "AccessRequestKind",
     "AccessNoticeV1",
-    "AccessRequestResolvedV1",
     "AccessRequestStatus",
     "OnboardingAccountKeyFailureV1",
     "OnboardingAccountKeyV1",

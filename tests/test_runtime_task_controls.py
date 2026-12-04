@@ -8,7 +8,6 @@ import pytest
 
 from tests.task_work_support import TurnHost
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
@@ -94,11 +93,9 @@ async def command(agent, action="list_tasks", **kwargs):
 
 
 def test_removed_task_actions_are_not_durable_manager_commands():
-    from pydantic import ValidationError
+    from custom_messages.contracts import control_v1
 
-    for action in ("list_tasks", "list_finished_tasks", "remove_task", "purge_tasks"):
-        with pytest.raises(ValidationError):
-            ManagerRuntimeWorkCommand(action=action, scope="user")
+    assert not hasattr(control_v1, "ManagerRuntimeWorkCommand")
 
 
 @pytest.mark.asyncio

@@ -369,16 +369,15 @@ def _operator_authority_verifier(context: OperatorContext) -> Any:
             TrustReader,
             trust_reader_transport_config,
         )
-        from custom_transport.subjects import NatsSubjectMapper
 
         if context.instance_config is None:
             return None
         adapter = NatsTransportAdapter(
             config=trust_reader_transport_config(context.instance_config, reader_id="strands-operator"),
-            mapper=NatsSubjectMapper(team_id=str(context.team_id or "")),
+            team_id=str(context.team_id or ""),
             logger=logger,
         )
-        await adapter.connect(reconcile_topology=False)
+        await adapter.connect()
         try:
             return await TrustReader.snapshot(layout, "strands-operator", adapter.nats_connection)
         finally:

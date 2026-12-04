@@ -240,17 +240,16 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(b
                                instance_root=str(tmp_path), memory_graph_enabled=False,
                                activity_collector_base_url=None, tools=[])
         adapter = agent._ensure_nats_transport_adapter()
-        await adapter.connect(reconcile_topology=True)
-        subscribe = adapter.subscribe_route
+        await adapter.connect()
+        recover = agent._recover_runtime_after_restart
         startup_paused, release = asyncio.Event(), asyncio.Event()
 
-        async def delayed_direct_route(**kwargs):
-            if kwargs["name"] == f"{agent.id}:direct":
-                startup_paused.set()
-                await release.wait()
-            return await subscribe(**kwargs)
+        async def delayed_recovery():
+            startup_paused.set()
+            await release.wait()
+            return await recover()
 
-        adapter.subscribe_route = delayed_direct_route
+        object.__setattr__(agent, "_recover_runtime_after_restart", delayed_recovery)
         async with AsyncExitStack() as stack:
             await installation(stack, broker, layout, team_services_profile(TEAM), profile)
             services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))

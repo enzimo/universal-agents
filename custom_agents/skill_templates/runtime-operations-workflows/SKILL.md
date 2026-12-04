@@ -1381,8 +1381,10 @@ change the version.
 
 ## Internal Maintenance Schedule
 
-`InternalImprovementAgent` startup ensures one manager-owned maintenance
-schedule per team. Multiple worker instances intentionally share the stable
+Team lead startup (`custom_agents.manager_bootstrap_runtime.run_manager_bootstrap`)
+ensures one manager-owned maintenance schedule per team in-process
+(`custom_agents.internal_improvement_runtime.ensure_internal_improvement_schedule_for_manager`).
+Multiple `InternalImprovementAgent` worker instances intentionally share the stable
 `internal_improvement:maintenance:<team_id>` job; do not create a replacement
 per worker. Inspect it with `list_scheduled_jobs` or `get_schedule_telemetry`.
 If the row is paused or disabled, preserve that operator choice. The configured

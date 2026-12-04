@@ -273,23 +273,28 @@ def notification_agent(manager):
 @pytest.mark.asyncio
 async def test_queue_safety_notice_reaches_requester_through_jetstream(manager):
     import json
+    from uuid import uuid4
     from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
     from custom_agents.task_queue_notifications import check_queue_pressure
     from custom_messages.wire.queues import edge_consumer, edge_stream_name
+    from custom_transport.nats_adapter import NatsTransportAdapter
     from custom_transport.protocol1.contract_files import transport as contract_transport
-    from test_live_nats_replacement_semantics import _adapter, _team
+    from live_nats_client import nats_transport_config_from_env
     from tests.live_protocol1_work_support import (
         delete_live_protocol1_streams,
         ensure_live_protocol1_streams,
         start_live_agent_protocol1_work,
     )
 
-    team = _team("qsaf")
-    adapter = _adapter(team)
+    team = f"qsaf_{uuid4().hex[:10]}"
+    adapter = NatsTransportAdapter(
+        config=nats_transport_config_from_env(),
+        team_id=team,
+    )
     created_streams: list[str] = []
     agent_p1 = None
     try:
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         created_streams = await ensure_live_protocol1_streams(adapter._js, team)
         task = add_task(manager)
         manager.update_main_task_state(

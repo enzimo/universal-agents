@@ -992,6 +992,10 @@ async def test_live_operator_chat_request_result_question_answer_notify_and_rece
             await _wait_until(lambda: not blob_repo.has_request_task(TEAM, task_id))
             assert len(blob_repo.list_owners(TEAM, sha256_unpadded(inbound_bytes))) == 1
 
+            # A5(a) / C11: Operator-mode protocol 1 work creates ZERO legacy <P>_WORK / <P>_DEAD_LETTER
+            # streams and ZERO legacy consumers across the entire broker.
+            await _assert_zero_legacy_streams_and_consumers(admin_js, team_id=TEAM)
+
             assert gateway.errors.empty(), list(gateway.errors._queue)
             assert lead.errors.empty(), list(lead.errors._queue)
             assert services.errors.empty(), list(services.errors._queue)
@@ -1543,26 +1547,35 @@ async def test_live_operator_corrupted_blob_in_ua1_blobs_is_refused(
 
 
 @pytest.mark.asyncio
-async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_moved(
+async def test_live_drain_legacy_work_stream_sets_aside_all_and_deletes_legacy_streams(
     tmp_path: Path,
 ) -> None:
-    """F24: _drain_legacy_work_stream_live connects to a real NATS 2.15.3 server, joins the live
-    InstallationAuthority as gateway, sets aside moved step-6a messages from <prefix>_WORK into
-    live UA1_DLQ_<team>, preserves non-moved agent-to-agent work, and deletes the obsolete lead consumer."""
+    """Stage 7 (A3/A5): real _drain_legacy_work_stream_live against live NATS 2.15.3:
+    1. Aborts cleanly without modifying <prefix>_WORK or deleting either legacy stream when UA1_DLQ_<team> lacks room.
+    2. Drains EVERY remaining message in <prefix>_WORK (user Task, UserNotification, delegated Task,
+       ScheduledMessage, and malformed/unreadable bytes) into UA1_DLQ_<team> with reason='upgrade_old_format'.
+    3. Deletes obsolete lead_<team> consumer and deletes BOTH <prefix>_WORK and <prefix>_DEAD_LETTER.
+    4. Is strictly idempotent on repeat run, and handles standalone <prefix>_DEAD_LETTER deletion."""
 
     import nats as nats_pkg
+    from nats.js.errors import NotFoundError
 
     from assistant_gateway.message_host import gateway_profile
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.enums import RequesterType
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
-    from docker import message_hosts
-    from custom_transport.nats_adapter import NatsTransportConfig
-    from custom_transport.nats_topology import NatsStreamTopology
     from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
-    from custom_transport.subjects import NatsSubjectMapper
+    from docker import message_hosts
     from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-    from instance_upgrades.gateway_work import _drain_legacy_work_stream_live
+    from instance_upgrades.gateway_work import (
+        DeadLetterRoomInsufficientError,
+        _drain_legacy_work_stream_live,
+        _legacy_durable_name,
+        _legacy_prefix,
+        legacy_dead_letter_stream_name,
+        legacy_work_stream_name,
+    )
     from tests.own_nats_server import own_nats_server
     from tests.queue_limits_support import TEST_QUEUE_LIMITS
     from tests.test_live_message_contract import nats_server
@@ -1602,30 +1615,31 @@ async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_move
             await authority.start(auth_nc, teams=[team_id])
             js = auth_nc.jetstream()
 
-            # Create legacy <prefix>_WORK stream with exact production topology and populate
-            # 2 moved step-6a messages + 1 non-moved message.
-            mapper = NatsSubjectMapper(
-                team_id=team_id,
-                subject_prefix=config.transport.subject_prefix,
-                user_queue_name=config.manager.response_queue_name,
+            prefix = _legacy_prefix(team_id, config.transport.subject_prefix)
+            work_stream = legacy_work_stream_name(team_id, subject_prefix=config.transport.subject_prefix)
+            legacy_dlq_stream = legacy_dead_letter_stream_name(
+                team_id, subject_prefix=config.transport.subject_prefix
             )
-            work_stream = mapper.work_stream_name()
-            topology = NatsStreamTopology(
-                NatsTransportConfig(
-                    servers=[broker_url],
-                    subject_prefix=config.transport.subject_prefix,
-                    jetstream_enabled=True,
-                ),
-                mapper,
+            await js.add_stream(
+                name=work_stream,
+                subjects=[
+                    f"{prefix}.lead.work",
+                    f"{prefix}.agent.*.work",
+                    f"{prefix}.agent.*.control",
+                    f"{prefix}.type.*.work",
+                    f"{prefix}.gateway.*.response",
+                ],
             )
-            await topology.reconcile(js, logging.getLogger("test.live.drain"))
-            # Obsolete pre-6a lead durable consumer on <prefix>_WORK.
-            lead_consumer = mapper.durable_name(f"lead_{team_id}")
+            await js.add_stream(
+                name=legacy_dlq_stream,
+                subjects=[f"{prefix}.deadletter.>"],
+            )
+            lead_consumer = _legacy_durable_name(f"{prefix}_lead_{team_id}")
             await js.add_consumer(
                 work_stream,
                 config=ConsumerConfig(
                     durable_name=lead_consumer,
-                    filter_subject=f"{mapper.prefix}.lead.work",
+                    filter_subject=f"{prefix}.lead.work",
                     ack_policy=AckPolicy.EXPLICIT,
                 ),
             )
@@ -1662,11 +1676,12 @@ async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_move
                     gateway_context=GatewayContext(canonical_user_id=ALICE_ID),
                 ),
             )
-            non_moved_agent_task = MessageEnvelope(
+            delegated_worker_task = MessageEnvelope(
                 msg_content=Task(
                     task_id="legacy_worker_task_1",
+                    parent_task_id="legacy_root_1",
                     task_type=MessageMetaType.REQUEST,
-                    problem_statement="Non-moved specialist delegation",
+                    problem_statement="Specialist delegation left in old work stream",
                 ),
                 msg_header=MessageHeader(
                     from_agent_id=lead_id,
@@ -1678,30 +1693,255 @@ async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_move
                     is_response_requested=True,
                 ),
             )
+            scheduled_msg = MessageEnvelope(
+                msg_content=ScheduledMessage(
+                    schedule_id="legacy_sched_1",
+                    payload=Task(
+                        task_id="legacy_sched_task_1",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Legacy scheduled work",
+                    ),
+                ),
+                msg_header=MessageHeader(
+                    from_agent_id=lead_id,
+                    to_routing_path=lead_id,
+                ),
+                msg_meta=MessageMeta(requester_type=RequesterType.TIMER_REQUESTER),
+            )
 
-            await js.publish(mapper.route_subject(lead_id), moved_user_task.model_dump_json().encode("utf-8"))
+            await js.publish(f"{prefix}.agent.{lead_id}.work", moved_user_task.model_dump_json().encode("utf-8"))
             await js.publish(
-                mapper.route_subject(config.manager.response_queue_name),
+                f"{prefix}.gateway.{config.manager.response_queue_name}.response",
                 moved_notify.model_dump_json().encode("utf-8"),
             )
             await js.publish(
-                mapper.route_subject(worker_id),
-                non_moved_agent_task.model_dump_json().encode("utf-8"),
+                f"{prefix}.agent.{worker_id}.work",
+                delegated_worker_task.model_dump_json().encode("utf-8"),
+            )
+            await js.publish(
+                f"{prefix}.agent.{lead_id}.work",
+                scheduled_msg.model_dump_json().encode("utf-8"),
+            )
+            await js.publish(
+                f"{prefix}.agent.{lead_id}.work",
+                b"\xff\xfecorrupt-legacy-bytes",
             )
 
-            set_aside, deleted_consumers, issues = await _drain_legacy_work_stream_live(config, now=utc_now())
-            assert set_aside == 2
-            assert deleted_consumers == 1
-            assert len(issues) == 2
+            # 1. Tighten UA1_DLQ_<team> max_bytes to force capacity abort before any mutation.
+            dlq_name = dlq_stream_name(team_id)
+            orig_dlq_info = await js.stream_info(dlq_name)
+            orig_max_bytes = orig_dlq_info.config.max_bytes
+            tight_cfg = orig_dlq_info.config
+            tight_cfg.max_bytes = 1024
+            await js.update_stream(tight_cfg)
 
-            # Legacy <prefix>_WORK keeps ONLY the non-moved agent-to-agent message.
-            work_info = await js.stream_info(work_stream)
-            assert work_info.state.messages == 1
-            # Obsolete lead consumer was removed.
-            consumers = [c.name for c in await js.consumers_info(work_stream)]
-            assert lead_consumer not in consumers
-            # Both moved messages were set aside into live UA1_DLQ_<team>.
-            dlq_info = await js.stream_info(dlq_stream_name(team_id))
-            assert dlq_info.state.messages >= 2
+            with pytest.raises(DeadLetterRoomInsufficientError, match="Nothing in the old work stream was changed"):
+                await _drain_legacy_work_stream_live(config, now=utc_now())
+
+            # Neither stream was deleted and all 5 messages remain untouched.
+            assert (await js.stream_info(work_stream)).state.messages == 5
+            assert await js.stream_info(legacy_dlq_stream) is not None
+
+            # 2. Restore UA1_DLQ_<team> capacity and run end-to-end upgrade_gateway_work(check_nats=True)
+            #    (TST-6: exercises real public entrypoint, pending report, AccessRepository admin notice,
+            #    Stage-7 marker with nats_checked=True, and decodes real UA1_DLQ_<team> dlq.notice frames).
+            restored_cfg = (await js.stream_info(dlq_name)).config
+            restored_cfg.max_bytes = orig_max_bytes
+            await js.update_stream(restored_cfg)
+
+            from access_control.people import PERSON_ROLE_ADMIN
+            from custom_messages.contracts.access_v2 import AccessNoticeKind
+            from instance_upgrades.gateway_work import (
+                CURRENT_UPGRADE_STAGE,
+                gateway_work_upgrade_done,
+                upgrade_gateway_work,
+            )
+            from storage.access_repository import AccessRepository
+
+            res = await asyncio.to_thread(upgrade_gateway_work, config, check_nats=True, now=utc_now())
+            assert res.already_done is False
+            assert res.counts.queued_messages_set_aside == 5
+            assert res.counts.obsolete_consumers_deleted == 1
+            assert res.counts.legacy_streams_deleted == 2
+            assert len(res.issues) == 5
+            assert any("legacy_sched_task_1" in i.detail and "legacy_sched_1" in i.detail for i in res.issues)
+            assert any("legacy_worker_task_1" in i.detail for i in res.issues)
+            assert any("class=unreadable" in i.detail for i in res.issues)
+            assert gateway_work_upgrade_done(config) is True
+            marker = json.loads(config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8"))
+            assert marker["stage"] == CURRENT_UPGRADE_STAGE
+            assert marker["nats_checked"] is True
+
+            # Verify durable administrator Access Inbox notice was persisted.
+            notices = [
+                n
+                for n, _read in AccessRepository(config.manager_storage_settings).notices_for(
+                    team_id, person_id="admin_1", roles=(PERSON_ROLE_ADMIN,)
+                )
+                if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
+            ]
+            assert len(notices) == 1
+            assert "legacy_worker_task_1" in notices[0].summary
+            assert "legacy_sched_task_1" in notices[0].summary
+
+            # Both legacy streams are completely deleted.
+            with pytest.raises(NotFoundError):
+                await js.stream_info(work_stream)
+            with pytest.raises(NotFoundError):
+                await js.stream_info(legacy_dlq_stream)
+
+            # Decode actual dlq.notice frames in live UA1_DLQ_<team> and assert upgrade_old_format + raw.stored.
+            dlq_info = await js.stream_info(dlq_name)
+            assert dlq_info.state.messages >= 10  # 5 raw copies + 5 dlq.notice frames
+            decoded_notices = []
+            for seq in range(1, dlq_info.state.last_seq + 1):
+                try:
+                    raw_msg = await js.get_msg(dlq_name, seq=seq)
+                except NotFoundError:
+                    continue
+                if ".dlq.notice." in raw_msg.subject:
+                    decoded_notices.append(json.loads(raw_msg.data.decode("utf-8")))
+            assert len(decoded_notices) == 5
+            for frame in decoded_notices:
+                assert frame["kind"] == "dlq.notice"
+                assert frame["body"]["reason"] == "upgrade_old_format"
+                assert frame["body"]["raw"]["stored"] is True
+                assert frame["body"]["original"]["stream"] == work_stream
+
+            # 3. Repeat public upgrade_gateway_work run is a clean idempotent no-op.
+            res_repeat = await asyncio.to_thread(upgrade_gateway_work, config, check_nats=True, now=utc_now())
+            assert res_repeat.already_done is True
+            assert await _drain_legacy_work_stream_live(config, now=utc_now()) == (0, 0, 0, [])
+
+            # 4. Standalone <prefix>_DEAD_LETTER without <prefix>_WORK is also deleted cleanly.
+            await js.add_stream(name=legacy_dlq_stream, subjects=[f"{prefix}.deadletter.>"])
+            assert await _drain_legacy_work_stream_live(config, now=utc_now()) == (0, 0, 1, [])
+            with pytest.raises(NotFoundError):
+                await js.stream_info(legacy_dlq_stream)
         finally:
+            await auth_nc.close()
+
+
+async def _assert_zero_legacy_streams_and_consumers(
+    js: Any,
+    *,
+    team_id: str,
+    subject_prefix: str | None = None,
+) -> None:
+    """Assert JetStream holds zero legacy <P>_WORK / <P>_DEAD_LETTER streams and zero legacy consumers."""
+
+    from instance_upgrades.gateway_work import (
+        _legacy_durable_name,
+        _legacy_prefix,
+        legacy_dead_letter_stream_name,
+        legacy_work_stream_name,
+    )
+
+    prefix = _legacy_prefix(team_id, subject_prefix)
+    legacy_work = legacy_work_stream_name(team_id, subject_prefix)
+    legacy_dlq = legacy_dead_letter_stream_name(team_id, subject_prefix)
+    legacy_consumer_prefixes = (
+        f"lead_{team_id}",
+        _legacy_durable_name(f"{prefix}_lead_"),
+        _legacy_durable_name(f"{prefix}_agent_"),
+        _legacy_durable_name(f"{prefix}_type_"),
+        _legacy_durable_name(f"{prefix}_gateway_"),
+        _legacy_durable_name(f"{prefix}_deadletter"),
+    )
+
+    streams = await js.streams_info()
+    stream_names = [s.config.name for s in streams]
+    assert legacy_work not in stream_names
+    assert legacy_dlq not in stream_names
+    assert not any(name.endswith("_WORK") and not name.startswith("UA1_") for name in stream_names)
+    assert not any(name.endswith("_DEAD_LETTER") for name in stream_names)
+
+    for info in streams:
+        consumers = await js.consumers_info(info.config.name)
+        for consumer in consumers:
+            name = str(consumer.name or "")
+            assert not any(name.startswith(bad) for bad in legacy_consumer_prefixes), (
+                f"Unexpected legacy consumer {name!r} on stream {info.config.name!r}"
+            )
+
+
+@pytest.mark.asyncio
+async def test_live_clean_protocol1_runtime_creates_zero_legacy_streams_or_consumers(
+    tmp_path: Path,
+) -> None:
+    """A5(a): Clean protocol 1 runtime (InstallationAuthority + NatsGatewayManagerRuntime + NatsTransportAdapter)
+    on live 96-partition NATS 2.15.3 creates ZERO <P>_WORK or <P>_DEAD_LETTER streams or legacy consumers."""
+
+    import nats as nats_pkg
+
+    from assistant_gateway.message_host import gateway_profile
+    from assistant_gateway.nats_manager_runtime import (
+        NatsGatewayManagerRuntime,
+        NatsGatewayManagerRuntimeSettings,
+    )
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+    from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
+    from docker import message_hosts
+    from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
+    from tests.own_nats_server import own_nats_server
+    from tests.queue_limits_support import TEST_QUEUE_LIMITS
+    from tests.test_live_message_contract import nats_server
+
+    team_id = "team_clean_p1"
+    nats_dir = tmp_path / "nats"
+    nats_dir.mkdir(parents=True, exist_ok=True)
+    with own_nats_server(nats_server(), nats_dir) as broker_url:
+        config = GatewayInstanceConfig.create(
+            instance_name="clean_p1",
+            instance_root=str(tmp_path / "instance"),
+            team_id=team_id,
+            timezone="UTC",
+            manager_agent_id="lead_clean_1",
+            response_queue_name=f"{team_id}_clean_p1_user_gateway",
+        )
+        config.transport.nats_url = broker_url
+        config.transport.nats_servers = [broker_url]
+        config.transport.subject_prefix = "ua_clean"
+
+        layout = config.layout
+        gw_prof = gateway_profile(team_id)
+        hosts = {gw_prof.runtime: message_hosts.expected_host(layout, gw_prof, edges={team_id: ("web",)})}
+        message_hosts.prepare_message_host_trust(layout, hosts, partitions=DEFAULT_PARTITION_COUNT)
+
+        auth_nc = await nats_pkg.connect(broker_url)
+        gw_runtime = NatsGatewayManagerRuntime(
+            settings=NatsGatewayManagerRuntimeSettings.from_gateway_config(config),
+        )
+        agent_adapter = NatsTransportAdapter(
+            config=NatsTransportConfig(
+                servers=[broker_url],
+                name="agent-clean-check",
+                subject_prefix="ua_clean",
+                jetstream_enabled=True,
+            ),
+            team_id=team_id,
+        )
+        try:
+            authority = InstallationAuthority(
+                layout,
+                load_authority_keys(layout),
+                load_host_keys(layout, AUTHORITY_RUNTIME),
+                partitions=DEFAULT_PARTITION_COUNT,
+                queues=TEST_QUEUE_LIMITS,
+            )
+            await authority.start(auth_nc, teams=[team_id])
+            await gw_runtime.connect()
+            await agent_adapter.connect()
+
+            js = auth_nc.jetstream()
+            await _assert_zero_legacy_streams_and_consumers(
+                js, team_id=team_id, subject_prefix="ua_clean"
+            )
+            streams = [s.config.name for s in await js.streams_info()]
+            assert f"UA1_EDGE_WORK_{team_id}" in streams
+            assert f"UA1_DLQ_{team_id}" in streams
+        finally:
+            await agent_adapter.close()
+            await gw_runtime.close()
             await auth_nc.close()

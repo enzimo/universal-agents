@@ -844,7 +844,7 @@ def test_large_facades_cannot_grow(
 # which hold state, never work. The partition mapping check holds one subscription to its
 # own probe addresses while it waits for them, and no stream stores those
 # (custom_transport.protocol1.mapping_check).
-NATS_SUBSCRIBERS = {"custom_transport/nats_adapter.py", "custom_transport/nats_pull.py",
+NATS_SUBSCRIBERS = {"custom_transport/nats_pull.py",
                     "custom_transport/protocol1/live.py", "custom_transport/protocol1/bucket_reads.py",
                     "custom_transport/protocol1/mapping_check.py",
                     "custom_transport/protocol1/dead_letters.py"}
@@ -866,11 +866,9 @@ NATS_CLIENT_CALLS = frozenset({
 # read's first values end (README_ARCHITECTURE.md "Bucket reads"). A module that needs a
 # raw handle is added here in the same change, with its reason.
 NATS_CLIENT_MODULES = {
-    "custom_transport/nats_adapter.py": "the transport adapter: publishing, delivery, object store",
+    "custom_transport/nats_adapter.py": "the transport adapter: connection lifecycle and JetStream inspection",
     "custom_transport/jetstream_account.py": "the raw account information request, for what the streams set aside",
     "custom_transport/nats_pull.py": "pull consumers for queued work",
-    "custom_transport/nats_consumer_reconciler.py": "removes consumers the topology no longer names",
-    "custom_transport/nats_topology.py": "creates and updates the streams",
     "custom_transport/protocol1/live.py": "protocol 1 requests, replies and served addresses",
     "custom_transport/protocol1/blobs.py": "protocol 1 UA1_BLOBS object store reads, writes, deletes and orphan sweeps via JetStream APIs without rollups or consumers",
     "custom_transport/protocol1/dead_letters.py": "protocol 1 UA1_DLQ set-aside writes, pull-consumer binding for dlq~<team>, CRIT-1 sweeps, and direct JetStream reads/deletes",
@@ -882,6 +880,7 @@ NATS_CLIENT_MODULES = {
     "installation_authority/service.py": "the topology owner's buckets, and the certificates it keeps in UA1_CERTS",
     "installation_authority/queues.py": "the topology owner's work and dead-letter streams and team consumers",
     "installation_authority/revocation.py": "operator-mode account claims updates on $SYS.REQ.CLAIMS.UPDATE over a system-account connection",
+    "instance_upgrades/gateway_work.py": "one-shot upgrade draining and deleting legacy <prefix>_WORK and <prefix>_DEAD_LETTER streams",
     "team_services/lock.py": "the team services' single-instance lock in UA1_LOCKS, an unsigned lease",
 }
 
@@ -1089,25 +1088,56 @@ def test_turns_call_strands_only_through_invoke_with_tool_stop() -> None:
     assert callers == _INVOCATIONS_WITHOUT_TOOL_STOP
 
 
-# Plan 13B.10: a gateway command a 0.9 gateway queued before an in-place upgrade is read
-# only so the team lead can tell the person it was not carried out. Only the contract and
-# the lead's handler name it, so no gateway or agent code can build one and send it.
-_RETIRED_GATEWAY_COMMAND_NAMES = ("RetiredGatewayCommand", "RETIRED_GATEWAY_COMMAND_NAMES")
-_RETIRED_GATEWAY_COMMAND_READERS = {
-    "custom_messages/contracts/control_v1.py",
-    "custom_messages/contracts/envelope_v1.py",
-    "custom_agents/retired_gateway_commands.py",
-    "custom_agents/strands_agent.py",
+# Phase 3 Step 10: deleted legacy 0.9 message-wrapper modules and wire-only models must have
+# zero references in production code (only instance_upgrades/gateway_work.py may keep literal
+# legacy message-class names for Stage-7 upgrade drain/pruning).
+_DELETED_LEGACY_WRAPPER_MODULES = (
+    "custom_transport.nats_topology",
+    "custom_transport.subjects",
+    "custom_transport.nats_consumer_reconciler",
+    "custom_transport.nats_consumer_state",
+    "custom_messages.transport_codec",
+    "custom_agents.dead_letter_watch",
+    "custom_agents.worker_consumer_cleanup",
+    "custom_agents.retired_gateway_commands",
+)
+_DELETED_LEGACY_WIRE_SYMBOLS = (
+    "AccessRequestResolvedV1",
+    "ManagerRuntimeWorkCommand",
+    "PersonStandingCommandV1",
+    "RetiredGatewayCommand",
+    "RETIRED_GATEWAY_COMMAND_NAMES",
+    "TaskProgressStatus",
+    "GATEWAY_MANAGER_CONTROL_TYPES",
+)
+_UPGRADE_LEGACY_CLASS_NAME_FILES = {
+    "instance_upgrades/gateway_work.py",
 }
 
 
-def test_only_the_team_lead_reads_retired_gateway_commands_and_nothing_sends_them() -> None:
-    naming = {
-        path.relative_to(REPO_ROOT).as_posix()
-        for path in _production_python_files()
-        if any(name in path.read_text(encoding="utf-8") for name in _RETIRED_GATEWAY_COMMAND_NAMES)
-    }
-    assert naming == _RETIRED_GATEWAY_COMMAND_READERS
+def test_deleted_legacy_wrapper_modules_and_wire_models_have_zero_production_references() -> None:
+    module_offenders: list[tuple[str, str]] = []
+    symbol_offenders: list[tuple[str, str]] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                for mod in _DELETED_LEGACY_WRAPPER_MODULES:
+                    if node.module == mod or node.module.startswith(f"{mod}."):
+                        module_offenders.append((relative, node.module))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for mod in _DELETED_LEGACY_WRAPPER_MODULES:
+                        if alias.name == mod or alias.name.startswith(f"{mod}."):
+                            module_offenders.append((relative, alias.name))
+        if relative not in _UPGRADE_LEGACY_CLASS_NAME_FILES:
+            for sym in _DELETED_LEGACY_WIRE_SYMBOLS:
+                if sym in text:
+                    symbol_offenders.append((relative, sym))
+    assert module_offenders == []
+    assert symbol_offenders == []
 
 
 # Credential catalog ownership (C43 & C51): only modules inside secure_tool_broker/

@@ -32,7 +32,6 @@ from custom_agents.protocol1_custody_runtime import (
 from custom_agents.stuck_tasks import StuckTaskSettings, StuckTasks
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.control_v1 import ControlInstruction, Instruction
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -46,10 +45,8 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerHandbackRecord,
     WorkerLeaseLossEvidenceV1,
 )
-from custom_messages.enums import ControlType, MessageMetaType, ProgressState
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+from custom_messages.enums import MessageMetaType, ProgressState
 from custom_transport.protocol1.durable_receiver import DeferDelivery
-from custom_transport.subjects import NatsSubjectMapper
 from instance_upgrades.gateway_work import (
     GatewayWorkUpgradeIssue,
     _UpgradeContext,
@@ -1098,40 +1095,6 @@ async def test_f19_custody_decide_refuses_departed_person_task(tmp_path: Path) -
     reply = await ops.handle(verified)
     assert reply["outcome"] == "request_closed"
     assert repo.get("team_f19", "t_dep").holder_agent_id == "worker_1"
-
-
-# ---------------------------------------------------------------------------
-# F20 (SEC-3): publish_subject & operational=True refuse moved classes
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_f20_publish_subject_and_operational_gate_enforce_moved_boundaries() -> None:
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(name="sec3", jetstream_enabled=False),
-        mapper=NatsSubjectMapper(team_id="team_sec3"),
-    )
-    adapter._nc = SimpleNamespace(is_connected=True)
-    task_env = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="w1", to_routing_path="w2"),
-        msg_meta=MessageMeta(),
-        msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="moved"),
-    )
-    ctrl_env = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="w1", to_routing_path="w2"),
-        msg_meta=MessageMeta(),
-        msg_content=ControlInstruction(
-            type=ControlType.CONTROL_MSG,
-            instruction=Instruction(instruction="stop"),
-            target_task_id="t1",
-        ),
-    )
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish_subject(subject="team_sec3.agent.w2.work", envelope=task_env)
-    with pytest.raises(RuntimeError, match="deleted in step 8"):
-        await adapter.publish_subject(subject="team_sec3.operational", envelope=task_env)
-    with pytest.raises(RuntimeError, match="deleted in step 8"):
-        await adapter.publish_subject(subject="team_sec3.operational", envelope=ctrl_env)
 
 
 # ---------------------------------------------------------------------------

@@ -40,7 +40,6 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
 
 
 @pytest.mark.asyncio
@@ -300,7 +299,7 @@ async def test_nats_transport_close_suppresses_expected_shutdown_connection_loss
     logger = logging.getLogger("tests.nats.shutdown")
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(),
-        mapper=NatsSubjectMapper(team_id="team_303"),
+        team_id="team_303",
         logger=logger,
     )
     connection = FakeNatsConnection()
@@ -324,12 +323,12 @@ async def test_nats_transport_error_callback_logs_connection_loss_outside_shutdo
     logger = logging.getLogger("tests.nats.runtime")
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(),
-        mapper=NatsSubjectMapper(team_id="team_303"),
+        team_id="team_303",
         logger=logger,
     )
 
     with caplog.at_level(logging.ERROR, logger=logger.name):
-        await adapter._on_nats_error(ConnectionRefusedError("NATS unavailable"))
+        await adapter._handle_nats_error(adapter._lifecycle, ConnectionRefusedError("NATS unavailable"))
 
     assert "NATS client error" in caplog.text
 
@@ -341,14 +340,15 @@ async def test_nats_transport_error_callback_suppresses_connection_loss_during_s
     logger = logging.getLogger("tests.nats.callback_shutdown")
     adapter = NatsTransportAdapter(
         config=NatsTransportConfig(),
-        mapper=NatsSubjectMapper(team_id="team_303"),
+        team_id="team_303",
         logger=logger,
     )
     adapter._closing = True
 
     with caplog.at_level(logging.WARNING, logger=logger.name):
-        await adapter._on_nats_error(
-            ConnectionRefusedError("NATS unavailable during shutdown")
+        await adapter._handle_nats_error(
+            adapter._lifecycle,
+            ConnectionRefusedError("NATS unavailable during shutdown"),
         )
 
     assert not [
@@ -482,67 +482,3 @@ async def test_terminal_task_response_is_deferred_when_pending_guidance_exists()
     )
     task_manager.enqueue_task.assert_called_once_with(task_id, front=True)
     assert agent._pending_proactive_task_steering == {}
-
-
-# -- where each TaskSteering goes (plan decision 59, message contract step 7d) ---------------
-
-_ROUTES = {
-    # route kind: (routing key, the meta's named type, the subject every TaskSteering got at b936a1dd)
-    "agent id": ("worker_7", None, "team_303.agent.worker_7.work"),
-    "type queue by map": ("team_303_WebResearchAgent", None, "team_303.type.WebResearchAgent.work"),
-    "type queue by meta": ("team_303_CodeWritingAgent", "CodeWritingAgent", "team_303.type.CodeWritingAgent.work"),
-    "the gateway": ("team_303_gateway_response", None, "team_303.gateway.team_303_gateway_response.response"),
-}
-
-
-def _routed(kind: TaskSteeringType, route_kind: str):
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-
-    routing_key, named_type, _before = _ROUTES[route_kind]
-    envelope = MessageEnvelope(
-        msg_content=TaskSteering(steering_type=kind, target_task_id="task_1", guidance_text="Only vegetarian soups."),
-        msg_header=MessageHeader(from_agent_id="manager", to_routing_path=routing_key),
-        msg_meta=MessageMeta(to_named_agent_type=named_type),
-    )
-    mapper = NatsSubjectMapper(team_id="team_303", named_agent_type_queue_map={"WebResearchAgent": "team_303_WebResearchAgent"})
-    return mapper.route_subject(routing_key, envelope=envelope)
-
-
-@pytest.mark.parametrize("route_kind", list(_ROUTES))
-@pytest.mark.parametrize("kind", list(TaskSteeringType))
-def test_task_steering_never_routes_to_legacy_agent_control_mailbox(kind, route_kind):
-    """Passed-on guidance moved to signed protocol 1 task.steer in Step 7b (F14/GEN-4),
-    so NatsSubjectMapper no longer routes TaskSteering to agent.<id>.control."""
-
-    assert _routed(kind, route_kind) == _ROUTES[route_kind][2]
-
-
-def test_the_gateways_commands_to_the_lead_still_go_to_its_control_mailbox():
-    from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-
-    command = MessageEnvelope(
-        msg_content=ManagerRuntimeWorkCommand(command_id="cmd_1", command_type=MessageMetaType.REQUEST,
-                                              action="cancel", scope="user"),
-        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="manager_1"),
-        msg_meta=MessageMeta(),
-    )
-    assert NatsSubjectMapper(team_id="team_303").route_subject("manager_1", envelope=command) == (
-        "team_303.agent.manager_1.control"
-    )
-
-
-def test_routing_to_deleted_lead_work_subject_raises_value_error():
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-
-    envelope = MessageEnvelope(
-        msg_content=TaskSteering(
-            steering_type=TaskSteeringType.STATUS,
-            target_task_id="task_1",
-            guidance_text="status check",
-        ),
-        msg_header=MessageHeader(from_agent_id="manager", to_routing_path="team_303"),
-        msg_meta=MessageMeta(),
-    )
-    with pytest.raises(ValueError, match="deleted in step 6a"):
-        NatsSubjectMapper(team_id="team_303").route_subject("team_303", envelope=envelope)

@@ -16,7 +16,7 @@ from custom_messages.contracts.control_v1 import (
 )
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult, ToolSetupResultV1
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -567,7 +567,7 @@ def may_resume_a_turn(envelope: MessageEnvelope) -> bool:
     answer, or a credential form's or setup page's result.
 
     Such a message is always saved to the deferred inbox and handled by the
-    execution lane of the task it concerns (``task_admission_runtime.handle_busy_delivery``,
+    execution lane of the task it concerns (``custom_agents.protocol1_work``,
     ``custom_agents.execution_lanes``), never inside the delivery callback: the
     mailbox waits for each callback, so a turn there held back every other
     message, such as a new request for a parallel thread.
@@ -594,7 +594,6 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
         (
             ControlInstruction,
             AgentStatus,
-            *GATEWAY_MANAGER_CONTROL_TYPES,
             AfterActionReport,
             # Bookkeeping only: records which worker holds a delegated task.
             DelegatedTaskClaimedV1,

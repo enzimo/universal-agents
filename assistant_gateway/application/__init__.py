@@ -126,7 +126,6 @@ from assistant_gateway.application.ports import (
     GatewayIdentitySecrets,
     GatewayIdGenerator,
     GatewayManagerRuntime,
-    GatewayManagerTransport,
 )
 from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
@@ -221,7 +220,6 @@ __all__ = [
     "GatewayManagerClientSettings",
     "GatewayManagerRuntime",
     "GatewayManagerTransition",
-    "GatewayManagerTransport",
     "GatewayContextDebugControlRequest",
     "GatewayOperationalControlApplication",
     "GatewayOperationalControlSettings",

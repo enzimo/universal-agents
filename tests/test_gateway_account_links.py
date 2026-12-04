@@ -233,7 +233,6 @@ async def linked_gateway(tmp_path: Path, fake_broker):
         config,
         output_sink=None,
         state_store=store,
-        manager_transport=transport,
         secure_broker=client,
     )
     from tests.protocol1_work_support import attach_gateway_protocol1_work
@@ -741,7 +740,6 @@ async def chat_gateway(tmp_path: Path, fake_broker):
         output_sink=None,
         event_sink=events.append,
         state_store=store,
-        manager_transport=transport,
         secure_broker=client,
     )
     gateway._credential_workflow.link_results._poll_interval_seconds = 0.01

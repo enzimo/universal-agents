@@ -1,4 +1,6 @@
-"""A full paused inbox retains a JetStream message for later admission."""
+"""Live protocol 1 JetStream tests for deferred inbox backpressure, full-queue rejection, and shutdown join."""
+
+from __future__ import annotations
 
 import asyncio
 import threading
@@ -6,57 +8,53 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from nats.js.api import ConsumerConfig
 
-from custom_agents.deferred_message_runtime import requires_execution_slot
+from custom_agents.protocol1_work import (
+    DecodedProtocol1TaskRequest,
+    create_agent_protocol1_work_bridge,
+)
+from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
-from custom_agents.strands_agent import UniversalAgent
+from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+from custom_messages.wire.queues import agent_consumers
 from custom_transport.nats_adapter import NatsTransportAdapter
-from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.protocol1.contract_files import transport as contract_transport
+from custom_transport.protocol1.dead_letters import DeadLetterSetter
+from custom_transport.protocol1.live import LiveHost
 from id_generation import new_id
 from live_nats_client import nats_transport_config_from_env
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from tests.broker_access_support import TEST_INSTALLATION, broker_trust_store
+from tests.live_protocol1_work_support import (
+    delete_live_protocol1_streams,
+    ensure_live_protocol1_streams,
+    live_agent_identity,
+    publish_live_protocol1_task_request,
+    start_live_agent_protocol1_work,
+)
 from tests.test_deferred_message_inbox import _envelope, inbox as inbox
-
-
-def _scheduled_envelope(task_id: str) -> MessageEnvelope:
-    """A slot-requiring Step 8 legacy message still delivered via ``on_nats_delivery``."""
-    return MessageEnvelope(
-        msg_content=ScheduledMessage(
-            schedule_id=f"sched_{task_id}",
-            payload=Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=task_id),
-        ),
-        msg_header=MessageHeader(from_agent_id="other", to_routing_path="worker"),
-        msg_meta=MessageMeta(),
-    )
 
 
 def _envelope_id(envelope: MessageEnvelope) -> str:
     content = envelope.msg_content
-    return str(getattr(content, "task_id", None) or getattr(getattr(content, "payload", None), "task_id", ""))
+    return str(getattr(content, "task_id", None) or "")
 
 
-def _paused_worker(inbox, team_id, state_refreshes):
-    async def refresh_self_agent_state(*, is_exiting: bool = False) -> None:
-        state_refreshes.append(is_exiting)
-
-    # on_nats_delivery republishes agent state and wakes pending work after
-    # every delivery, and admission consults the task queue before the inbox.
+def _paused_lead(inbox, team_id: str, *, full_task_queue: bool = False):
     return SimpleNamespace(
         id="worker",
         team_id=team_id,
-        named_agent_type_queue_map={},
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
         paused=True,
         is_executing=False,
         main_lane_busy=False,
         deferred_inbox=inbox,
         _logger=inbox.logger,
-        _message_targets_other_team=lambda _: False,
-        _requires_execution_slot=requires_execution_slot,
-        _refresh_self_agent_state=refresh_self_agent_state,
         _should_exit=asyncio.Event(),
         _pending_work_task=None,
         _send_task_error_response=AsyncMock(),
@@ -64,8 +62,9 @@ def _paused_worker(inbox, team_id, state_refreshes):
         task_manager=SimpleNamespace(
             operations_runtime=TaskOperationRuntime(),
             identity=SimpleNamespace(owner_agent_id="worker"),
+            storage_settings=None,
             runtime_state_store=SimpleNamespace(get_task_custody=lambda _t, _ids: {}),
-            is_buffer_full=lambda: False,
+            is_buffer_full=lambda: full_task_queue,
             get_task_info=lambda _task_id: None,
             get_task_from_db=lambda _task_id, **_kwargs: None,
             get_max_queued_top_level_tasks=lambda: 10,
@@ -73,61 +72,89 @@ def _paused_worker(inbox, team_id, state_refreshes):
     )
 
 
-def _result_envelope(task_id):
-    envelope = _envelope(task_id)
-    envelope.msg_content.task_type = MessageMetaType.RESPONSE
-    return envelope
+async def _ensure_agent_partition_consumers(js, team_id: str, agent_id: str) -> None:
+    tr = contract_transport()
+    for qc in agent_consumers(tr, team_id, agent_id, DEFAULT_PARTITION_COUNT):
+        await js.add_consumer(qc.stream, config=ConsumerConfig(**qc.config))
 
 
 @pytest.mark.asyncio
 @pytest.mark.live
 @pytest.mark.nats
-async def test_full_inbox_naks_result_then_admits_redelivery_after_capacity_is_released(
-    inbox,
-):
-    """Results keep broker custody while the paused inbox is full."""
+async def test_full_inbox_defers_and_admits_after_capacity_is_released(inbox, tmp_path):
+    """While deferred_inbox is full, Protocol1DurableReceiver ready-gating keeps broker custody until capacity frees."""
+
     inbox.capacity = 1
     await inbox.admit(_envelope("already-owned"))
-    mapper = NatsSubjectMapper(team_id=new_id("capacity"))
-    adapter = NatsTransportAdapter(
-        config=nats_transport_config_from_env(), mapper=mapper
-    )
-    state_refreshes = []
-    agent = _paused_worker(inbox, mapper.team_id, state_refreshes)
-    rejected, admitted = asyncio.Event(), asyncio.Event()
-    deliveries = []
+    team_id = new_id("cap")
+    adapter = NatsTransportAdapter(config=nats_transport_config_from_env(), team_id=team_id)
+    admitted = asyncio.Event()
 
-    async def receive(delivery):
-        deliveries.append(delivery.redelivery_count)
-        await UniversalAgent.on_nats_delivery(agent, delivery)
-        if len(deliveries) == 1:
-            assert [_envelope_id(item) for item in inbox.messages] == [
-                "already-owned"
-            ]
-            rejected.set()
-        elif any(_envelope_id(item) == "broker-owned" for item in inbox.messages):
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "p1_cap.db")))
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"agent:{team_id}:worker")
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    identity = live_agent_identity(team_id, "worker", is_lead=True)
+
+    async def _admit_request(
+        decoded: DecodedProtocol1TaskRequest,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        status: ReplayStatus = await inbox.admit_with_replay(
+            decoded.envelope,
+            replay_admission=replay_admission,
+        )
+        if any(_envelope_id(item) == "broker-owned" for item in inbox.messages):
             admitted.set()
+        return status
 
-    await adapter.connect(reconcile_topology=True)
+    await adapter.connect()
+    js = adapter._js
+    assert js is not None
+    created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=("worker",))
+    await _ensure_agent_partition_consumers(js, team_id, "worker")
+    live = LiveHost(adapter.nats_connection, identity, SimpleNamespace(store=broker_trust_store()))
+    setter = DeadLetterSetter(live)
+    bridge = create_agent_protocol1_work_bridge(
+        team_id=team_id,
+        agent_id="worker",
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        js=js,
+        owner_scope=f"host:{team_id}:{identity.runtime}",
+        identity_provider=lambda: identity,
+        on_task_request=_admit_request,
+        inbox_ready=lambda: len(inbox) < inbox.capacity,
+        is_closing=lambda: adapter.is_closing,
+    )
+    _ctrl_rx, inbox_rx = bridge.build_receivers(
+        js=js,
+        live=live,
+        dead_letter_setter=setter,
+        installation=TEST_INSTALLATION,
+        runtime_id=identity.runtime,
+    )
+    await inbox_rx.start()
     try:
-        await adapter.subscribe_route(
-            name="capacity",
-            routing_key="worker",
-            durable_name="capacity",
-            handler=receive,
+        await publish_live_protocol1_task_request(
+            js=js,
+            team_id=team_id,
+            manager_id="worker",
+            task_id="broker-owned",
+            instructions="Wait in JetStream while inbox is full.",
+            delivery_ref="dr_" + "B" * 43,
         )
-        await adapter.publish(
-            envelope=_scheduled_envelope("broker-owned"), routing_key="worker"
-        )
-        await asyncio.wait_for(rejected.wait(), timeout=5)
+        # While inbox is full, PullRunner does not ask for the next message; broker keeps custody.
+        await asyncio.sleep(1.0)
+        assert not admitted.is_set()
+        assert [_envelope_id(item) for item in inbox.messages] == ["already-owned"]
+
+        # Releasing inbox capacity allows the pull receiver to admit the waiting message cleanly.
         await inbox.clear()
-        await asyncio.wait_for(admitted.wait(), timeout=8)
-        assert len(deliveries) >= 2
+        await asyncio.wait_for(admitted.wait(), timeout=10.0)
         assert [_envelope_id(item) for item in inbox.messages] == ["broker-owned"]
-        assert len(state_refreshes) >= len(deliveries)
-        assert not any(state_refreshes)
-        agent._send_task_error_response.assert_not_awaited()
     finally:
+        await inbox_rx.stop()
+        await delete_live_protocol1_streams(js, created_streams)
         await adapter.close()
 
 
@@ -136,29 +163,15 @@ async def test_full_inbox_naks_result_then_admits_redelivery_after_capacity_is_r
 @pytest.mark.nats
 async def test_full_task_queue_rejects_new_request_once_without_redelivery(inbox, tmp_path):
     """Requests use task capacity even while paused and the result inbox is full (over protocol 1)."""
-    from tests.live_protocol1_work_support import (
-        delete_live_protocol1_streams,
-        ensure_live_protocol1_streams,
-        publish_live_protocol1_task_request,
-        start_live_agent_protocol1_work,
-    )
 
     inbox.capacity = 1
     await inbox.admit(_envelope("already-owned"))
     team_id = new_id("cap")
-    mapper = NatsSubjectMapper(team_id=team_id)
-    adapter = NatsTransportAdapter(
-        config=nats_transport_config_from_env(), mapper=mapper
-    )
-    agent = _paused_worker(inbox, team_id, [])
-    agent.is_team_lead = True
-    agent.named_agent_type = "TeamArchitect"
-    agent.task_manager.is_buffer_full = lambda: True
-    agent.task_manager.storage_settings = None
+    adapter = NatsTransportAdapter(config=nats_transport_config_from_env(), team_id=team_id)
+    agent = _paused_lead(inbox, team_id, full_task_queue=True)
     agent._handle_task_request = MethodType(UniversalAgent._handle_task_request, agent)
-    agent._send_task_error_response = AsyncMock()
     handled = asyncio.Event()
-    deliveries = []
+    deliveries: list[int] = []
 
     orig_handle = agent._handle_task_request
 
@@ -171,10 +184,14 @@ async def test_full_task_queue_rejects_new_request_once_without_redelivery(inbox
 
     agent._handle_task_request = tracked_handle
 
-    await adapter.connect(reconcile_topology=True)
+    await adapter.connect()
     created_streams = await ensure_live_protocol1_streams(adapter._js, team_id, agent_ids=("worker",))
     bridge_handle = await start_live_agent_protocol1_work(
-        agent, js=adapter._js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+        agent,
+        js=adapter._js,
+        tmp_path=tmp_path,
+        default_edge="web",
+        subscribe_inbox=True,
     )
     try:
         await publish_live_protocol1_task_request(
@@ -185,17 +202,13 @@ async def test_full_task_queue_rejects_new_request_once_without_redelivery(inbox
             instructions="Do work while queue is full.",
             delivery_ref="dr_" + "C" * 43,
         )
-        await asyncio.wait_for(handled.wait(), timeout=10)
+        await asyncio.wait_for(handled.wait(), timeout=10.0)
         # A refused (NAK) delivery is redelivered promptly; none may arrive.
-        await asyncio.sleep(2)
+        await asyncio.sleep(2.0)
         assert len(deliveries) == 1
-        assert [_envelope_id(item) for item in inbox.messages] == [
-            "already-owned"
-        ]
+        assert [_envelope_id(item) for item in inbox.messages] == ["already-owned"]
         agent._send_task_error_response.assert_awaited_once()
-        rejected_task, _header, _meta, message = (
-            agent._send_task_error_response.await_args.args
-        )
+        rejected_task, _header, _meta, message = agent._send_task_error_response.await_args.args
         assert rejected_task.task_id == "rejected-request"
         assert "task queue is full" in message
     finally:
@@ -207,7 +220,9 @@ async def test_full_task_queue_rejects_new_request_once_without_redelivery(inbox
 @pytest.mark.asyncio
 @pytest.mark.live
 @pytest.mark.nats
-async def test_transport_close_joins_inflight_durable_admission(inbox, monkeypatch):
+async def test_receiver_stop_joins_inflight_durable_admission(inbox, tmp_path, monkeypatch):
+    """Protocol1DurableReceiver.stop() joins an in-flight SQLite deferred_inbox commit before closing."""
+
     started, release = threading.Event(), threading.Event()
     original = inbox.repository.add_deferred_message
 
@@ -217,33 +232,69 @@ async def test_transport_close_joins_inflight_durable_admission(inbox, monkeypat
         return original(**kwargs)
 
     monkeypatch.setattr(inbox.repository, "add_deferred_message", blocked_commit)
-    mapper = NatsSubjectMapper(team_id=new_id("close_custody"))
-    adapter = NatsTransportAdapter(
-        config=nats_transport_config_from_env(), mapper=mapper
+    team_id = new_id("close")
+    adapter = NatsTransportAdapter(config=nats_transport_config_from_env(), team_id=team_id)
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "p1_close.db")))
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"agent:{team_id}:worker")
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    identity = live_agent_identity(team_id, "worker", is_lead=True)
+
+    async def _admit_request(
+        decoded: DecodedProtocol1TaskRequest,
+        replay_admission: ReplayAdmission,
+    ) -> ReplayStatus:
+        await inbox.admit(decoded.envelope)
+        return replay_ledger.record_standalone(replay_admission)
+
+    await adapter.connect()
+    js = adapter._js
+    assert js is not None
+    created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=("worker",))
+    await _ensure_agent_partition_consumers(js, team_id, "worker")
+    live = LiveHost(adapter.nats_connection, identity, SimpleNamespace(store=broker_trust_store()))
+    setter = DeadLetterSetter(live)
+    bridge = create_agent_protocol1_work_bridge(
+        team_id=team_id,
+        agent_id="worker",
+        outbox_repository=outbox_repo,
+        replay_ledger=replay_ledger,
+        js=js,
+        owner_scope=f"host:{team_id}:{identity.runtime}",
+        identity_provider=lambda: identity,
+        on_task_request=_admit_request,
+        is_closing=lambda: adapter.is_closing,
     )
-    await adapter.connect(reconcile_topology=True)
-
-    async def receive(delivery):
-        await inbox.admit(delivery.envelope)
-        await delivery.ack()
-
-    close = None
+    _ctrl_rx, inbox_rx = bridge.build_receivers(
+        js=js,
+        live=live,
+        dead_letter_setter=setter,
+        installation=TEST_INSTALLATION,
+        runtime_id=identity.runtime,
+    )
+    await inbox_rx.start()
+    stop_task: asyncio.Task[None] | None = None
     try:
-        await adapter.subscribe_route(
-            name="custody",
-            routing_key="worker",
-            durable_name="custody",
-            handler=receive,
+        await publish_live_protocol1_task_request(
+            js=js,
+            team_id=team_id,
+            manager_id="worker",
+            task_id="inflight-admission",
+            instructions="Block during durable SQLite commit.",
+            delivery_ref="dr_" + "D" * 43,
         )
-        await adapter.publish(envelope=_scheduled_envelope("inflight"), routing_key="worker")
-        assert await asyncio.to_thread(started.wait, 2)
-        close = asyncio.create_task(adapter.close())
-        await asyncio.sleep(0.05)
-        assert not close.done(), (
-            "transport close released its storage callback before commit"
-        )
+        assert await asyncio.to_thread(started.wait, 5.0)
+        stop_task = asyncio.create_task(inbox_rx.stop())
+        await asyncio.sleep(0.1)
+        assert not stop_task.done(), "Protocol1DurableReceiver.stop() returned before in-flight commit finished"
     finally:
         release.set()
-        await asyncio.wait_for(close if close else adapter.close(), 3)
+        if stop_task is not None:
+            await asyncio.wait_for(stop_task, timeout=5.0)
+        else:
+            await inbox_rx.stop()
+        await delete_live_protocol1_streams(js, created_streams)
+        await adapter.close()
+
     assert len(inbox) == 1
     assert inbox.repository.load_deferred_messages_by_owner("worker")

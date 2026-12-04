@@ -1633,6 +1633,9 @@ class AgentProtocol1WorkBridge:
             Callable[[UserNotificationAttachment, Optional[str]], tuple[bytes, str, str, str]]
         ] = None,
         owns_outbox_drainer: bool = True,
+        on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+        on_started: Optional[Callable[[str], None]] = None,
+        is_closing: Optional[Callable[[], bool]] = None,
         drain_poll_interval: float = 0.25,
         drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
         drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
@@ -1641,6 +1644,9 @@ class AgentProtocol1WorkBridge:
     ) -> None:
         self.team_id = team_id
         self.agent_id = agent_id
+        self._on_stopped = on_stopped
+        self._on_started = on_started
+        self._is_closing = is_closing
         self._agent_role = agent_role
         self._pool_agent_type = pool_agent_type.strip() if isinstance(pool_agent_type, str) and pool_agent_type.strip() else None
         self._pool_ready = pool_ready
@@ -3560,6 +3566,9 @@ class AgentProtocol1WorkBridge:
         partition_count: int,
         taken_over: bool,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+        on_started: Optional[Callable[[str], None]] = None,
+        is_closing: Optional[Callable[[], bool]] = None,
     ) -> tuple[Protocol1DurableReceiver, Protocol1DurableReceiver]:
         transport = contract_transport()
         control_qc, inbox_qc = _split_agent_consumers(
@@ -3605,6 +3614,11 @@ class AgentProtocol1WorkBridge:
             policy=FetchPolicy.CONTINUOUS,
             ready=self._check_inbox_ready,
         )
+        closing_fn: Callable[[], bool] = (
+            is_closing
+            if is_closing is not None
+            else (self._is_closing if self._is_closing is not None else (lambda: False))
+        )
         control_rx = Protocol1DurableReceiver(
             spec=control_spec,
             js=js,
@@ -3616,6 +3630,9 @@ class AgentProtocol1WorkBridge:
             outbox=self._outbox,
             signer_agent_id=self.agent_id,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=on_stopped,
+            on_started=on_started,
+            is_closing=closing_fn,
             logger=self._logger,
         )
         inbox_rx = Protocol1DurableReceiver(
@@ -3630,6 +3647,9 @@ class AgentProtocol1WorkBridge:
             signer_agent_id=self.agent_id,
             is_draining=self._is_host_draining,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=on_stopped,
+            on_started=on_started,
+            is_closing=closing_fn,
             logger=self._logger,
         )
         return control_rx, inbox_rx
@@ -3644,6 +3664,7 @@ class AgentProtocol1WorkBridge:
         runtime_id: str,
         partition_count: int = DEFAULT_PARTITION_COUNT,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        is_closing: Optional[Callable[[], bool]] = None,
     ) -> tuple[Protocol1DurableReceiver, Protocol1DurableReceiver]:
         """Build ``(control_receiver, inbox_receiver)`` for this agent (decision 54)."""
 
@@ -3657,6 +3678,9 @@ class AgentProtocol1WorkBridge:
             partition_count=partition_count,
             taken_over=False,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=self._on_stopped,
+            on_started=self._on_started,
+            is_closing=is_closing,
         )
 
     async def stop_pool_receiver(self) -> bool:
@@ -3789,6 +3813,7 @@ class AgentProtocol1WorkBridge:
         installation: str,
         runtime_id: str,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        is_closing: Optional[Callable[[], bool]] = None,
     ) -> Optional[Protocol1DurableReceiver]:
         """Build the worker's ``pool~<team>~<agent_type>`` pull receiver on ``UA1_POOL_WORK_<team>`` (C09)."""
 
@@ -3810,6 +3835,11 @@ class AgentProtocol1WorkBridge:
             policy=FetchPolicy.WHEN_READY,
             ready=self._check_pool_ready,
         )
+        closing_fn: Callable[[], bool] = (
+            is_closing
+            if is_closing is not None
+            else (self._is_closing if self._is_closing is not None else (lambda: False))
+        )
         return Protocol1DurableReceiver(
             spec=pool_spec,
             js=js,
@@ -3822,6 +3852,9 @@ class AgentProtocol1WorkBridge:
             signer_agent_id=self.agent_id,
             is_draining=self._is_host_draining,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=self._on_stopped,
+            on_started=self._on_started,
+            is_closing=closing_fn,
             logger=self._logger,
         )
 
@@ -4049,6 +4082,9 @@ class AgentProtocol1WorkBridge:
                 self._outbox.run_drainer(stop),
                 name=f"agent_p1_outbox_drain_{self.team_id}_{self.agent_id}",
             )
+        def _receiver_is_closing() -> bool:
+            return bool(stop.is_set() or (self._is_closing is not None and self._is_closing()))
+
         control_rx, inbox_rx = self.build_receivers(
             js=js,
             live=host.live,
@@ -4057,6 +4093,7 @@ class AgentProtocol1WorkBridge:
             runtime_id=runtime_id,
             partition_count=partition_count,
             refresh_trust_fn=refresh_trust_fn,
+            is_closing=_receiver_is_closing,
         )
         pool_rx = self.build_pool_receiver(
             js=js,
@@ -4065,6 +4102,7 @@ class AgentProtocol1WorkBridge:
             installation=installation,
             runtime_id=runtime_id,
             refresh_trust_fn=refresh_trust_fn,
+            is_closing=_receiver_is_closing,
         )
         started_control = False
         started_inbox = False
@@ -4140,12 +4178,30 @@ class AgentProtocol1WorkBridge:
                 active_pool = self._active_pool_rx
                 self._active_pool_rx = None
                 self._active_pool_loop = None
+            receivers_to_stop: list[Protocol1DurableReceiver] = []
             if started_pool and active_pool is not None:
-                await active_pool.stop()
+                receivers_to_stop.append(active_pool)
             if started_inbox:
-                await inbox_rx.stop()
+                receivers_to_stop.append(inbox_rx)
             if started_control:
-                await control_rx.stop()
+                receivers_to_stop.append(control_rx)
+            for rx in receivers_to_stop:
+                mark_stopping = getattr(rx, "mark_stopping", None)
+                if callable(mark_stopping):
+                    mark_stopping()
+            cancelled_stop: Optional[asyncio.CancelledError] = None
+            for rx in receivers_to_stop:
+                try:
+                    await rx.stop()
+                except asyncio.CancelledError as exc:
+                    cancelled_stop = exc
+                except Exception:
+                    self._logger.debug(
+                        "Error stopping agent protocol 1 durable receiver during shutdown. "
+                        "event=agent_protocol1_receiver_stop_failed receiver=%s",
+                        rx.spec.name,
+                        exc_info=True,
+                    )
             # F21 (FA-7): Only close the custody coordinator (cancelling armed confirmation timers)
             # on true shutdown, never on transient receiver bind errors that _supervise will retry.
             if stop.is_set() and self._custody_coordinator is not None:
@@ -4159,6 +4215,8 @@ class AgentProtocol1WorkBridge:
                 await asyncio.gather(drain_task, return_exceptions=True)
             self._run_on_agent_loop = previous_loop_runner
             self._host_accepting_work = previous_host_accepting
+            if cancelled_stop is not None:
+                raise cancelled_stop
 
 
 def _select_live_signer_agent(
@@ -4957,6 +5015,9 @@ def create_agent_protocol1_work_bridge(
     ] = None,
     outbox: Optional[Protocol1DurableOutbox] = None,
     on_expired: Optional[ExpiredCallback] = None,
+    on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+    on_started: Optional[Callable[[str], None]] = None,
+    is_closing: Optional[Callable[[], bool]] = None,
     owns_outbox_drainer: bool = True,
     drain_poll_interval: float = 0.25,
     drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
@@ -5034,6 +5095,9 @@ def create_agent_protocol1_work_bridge(
         blob_store=blob_store,
         outgoing_attachment_loader=outgoing_attachment_loader,
         owns_outbox_drainer=owns_outbox_drainer,
+        on_stopped=on_stopped,
+        on_started=on_started,
+        is_closing=is_closing,
         drain_poll_interval=drain_poll_interval,
         drain_quiescence_seconds=drain_quiescence_seconds,
         drain_retry_backoff_seconds=drain_retry_backoff_seconds,
@@ -5096,7 +5160,7 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
 
 
 def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
-    """Match the same gateway response routes recognized by ``NatsSubjectMapper.route_subject`` (C40)."""
+    """Return True when ``routing_key`` targets a gateway edge or response route."""
 
     if not isinstance(routing_key, str):
         return False
@@ -5115,12 +5179,6 @@ def _is_gateway_outbound_route(agent: Any, routing_key: Optional[str]) -> bool:
         return True
     configured = _configured_gateway_response_route(agent)
     if configured and route == configured:
-        return True
-    team_comms = getattr(agent, "team_comms", None)
-    adapter = getattr(team_comms, "nats_adapter", None)
-    mapper = getattr(adapter, "mapper", None)
-    mapper_user_queue = getattr(mapper, "user_queue_name", None)
-    if isinstance(mapper_user_queue, str) and mapper_user_queue.strip() and route == mapper_user_queue.strip():
         return True
     return False
 
@@ -5953,16 +6011,20 @@ async def send_agent_outbound(
     *,
     message: Any,
     routing_key: Optional[str] = None,
-    message_exchange: Any = None,
-    team_id: Optional[str] = None,
     ttl_seconds: Optional[float] = None,
     for_administrators: bool = False,
     custody_token: Optional[int] = None,
 ) -> Optional[int]:
-    """Shared agent outbound send boundary: protocol 1 for moved Step 6a/6b/7a kinds, ``team_comms`` otherwise."""
+    """Shared agent outbound send boundary: dispatches through protocol 1 when a bridge is attached.
+
+    When a protocol 1 work bridge is attached and declines ``message``, raises ``RuntimeError``
+    directly instead of re-entering ``team_comms.send_message``. Falls back to
+    ``team_comms.send_message`` only when no protocol 1 bridge is attached (for unit-test stubs).
+    """
 
     msg_header = getattr(message, "msg_header", None)
     effective_route = routing_key or getattr(msg_header, "to_routing_path", None)
+    has_bridge = getattr(agent, "_protocol1_work_bridge", None) is not None
     if isinstance(message, MessageEnvelope) and await dispatch_protocol1_outbound(
         agent,
         envelope=message,
@@ -5972,18 +6034,17 @@ async def send_agent_outbound(
         custody_token=custody_token,
     ):
         return None
+    if has_bridge:
+        content_name = type(getattr(message, "msg_content", message)).__name__
+        raise RuntimeError(
+            f"Protocol 1 outbound dispatcher declined {content_name} "
+            f"for routing_key={effective_route!r}."
+        )
     team_comms = getattr(agent, "team_comms", None)
     send_message = getattr(team_comms, "send_message", None)
     if not callable(send_message):
         return None
-    kwargs: dict[str, Any] = {"message": message, "routing_key": routing_key}
-    if message_exchange is not None:
-        kwargs["message_exchange"] = message_exchange
-    if team_id is not None:
-        kwargs["team_id"] = team_id
-    if ttl_seconds is not None:
-        kwargs["ttl_seconds"] = ttl_seconds
-    result = await send_message(**kwargs)
+    result = await send_message(message=message, routing_key=routing_key)
     return int(result) if isinstance(result, int) else None
 
 
@@ -6086,6 +6147,9 @@ def build_agent_protocol1_work_bridge(
     on_admitted: Callable[[], None],
     gone_agent_ids: Sequence[str] = (),
     emit_claim_on_admit: bool = True,
+    on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+    on_started: Optional[Callable[[str], None]] = None,
+    is_closing: Optional[Callable[[], bool]] = None,
     clock: Callable[[], datetime] = utc_now,
 ) -> AgentProtocol1WorkBridge:
     """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission, custody, and ``host``'s identity."""
@@ -7425,6 +7489,9 @@ def build_agent_protocol1_work_bridge(
         outgoing_attachment_loader=_load_outgoing_attachment,
         outbox=shared_host_outbox,
         on_expired=_on_expired,
+        on_stopped=on_stopped,
+        on_started=on_started,
+        is_closing=is_closing,
         owns_outbox_drainer=owns_drainer,
         clock=clock,
         logger=agent_logger,

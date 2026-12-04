@@ -24,37 +24,21 @@ from custom_agents.agent_host import AgentProcessHost, _HostedAgent
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import may_start_next_task
-from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-from custom_messages.contracts.control_v1 import ControlInstruction, Instruction
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
 from custom_messages.enums import (
-    ControlType,
-    MessageMetaType,
     ProgressState,
-    RequesterType,
-    TaskSteeringType,
 )
 from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.frame import expected_idempotency_key
 from custom_messages.wire.kinds import KINDS
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.nats_adapter import (
-    NAMED_WORKER_CONSUMER_ROLE,
-    NatsTransportAdapter,
-    NatsTransportConfig,
-)
 from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
 from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME, HostProfile
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from custom_transport.subjects import NatsSubjectMapper
 from installation_authority.service import InstallationAuthority
 from runtime_settings.instance_layout import InstanceLayout
 from tests.test_installation_authority_rules import authority_at, certificate
@@ -178,7 +162,6 @@ async def test_a5_drain_agent_stops_p1_pool_and_hands_back_on_both_pool_and_star
     await drain_agent(startup_worker, "other contract")
     assert is_contract_draining(startup_worker)
     assert startup_worker._protocol1_work_bridge.pool_stops == [True]
-    assert startup_worker.adapter.left == [NAMED_WORKER_CONSUMER_ROLE]
     assert startup_worker._contract_drain.holds_back_unstarted is True
     assert await may_start_next_task(startup_worker) is False
 
@@ -661,15 +644,9 @@ async def test_a5_c05_agent_process_host_sync_partitions_allows_shrink_blocks_ad
 
 
 @pytest.mark.asyncio
-async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> None:
-    """A5: Verify clean 7b/8/9 boundary:
-    - WorkerTaskHandbackV1 is completely gone from MessageEnvelope
-    - Non-operational ControlInstruction and non-operational agent-to-agent TaskSteering are refused
-      on both NatsTransportAdapter.publish and _is_legacy_moved_gateway_delivery
-    - Step 8 (.operational ControlInstruction/TaskSteering, lead->gateway TaskSteering STATUS/INTERRUPT_REQUEST
-      on .gateway.*.response, ScheduledMessage) remain allowed, while moved Step 9 (AccessRequestResolvedV1) is refused."""
+async def test_a5_7b_worker_task_handback_v1_removed_from_message_envelope() -> None:
+    """A5: WorkerTaskHandbackV1 is completely absent from MessageEnvelope."""
 
-    # 1. WorkerTaskHandbackV1 is completely absent from MessageEnvelope!
     with pytest.raises(Exception):
         MessageEnvelope.model_validate(
             {
@@ -681,92 +658,6 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
                 "msg_header": {"from_agent_id": "worker_1", "to_routing_path": "lead_1"},
             }
         )
-
-    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix=TEAM, user_queue_name=f"{TEAM}_gateway_resp")
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]),
-        mapper=mapper,
-    )
-    adapter._nc = SimpleNamespace()
-    adapter.publish_subject = AsyncMock(return_value=None)  # type: ignore[method-assign]
-
-    # 2. Non-operational ControlInstruction & agent-to-agent TaskSteering refused on publish + delivery!
-    stop_ctrl = ControlInstruction(type=ControlType.CONTROL_MSG, instruction=Instruction(instruction="stop"))
-    stop_env = MessageEnvelope(
-        msg_content=stop_ctrl,
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=stop_env, routing_key="worker_1")
-    assert _is_legacy_moved_gateway_delivery(
-        stop_ctrl, stop_env.msg_meta, stop_env.msg_header, transport_subject=f"{TEAM}.agent.worker_1.work"
-    ) is True
-
-    agent_steer = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id="sub_1",
-        guidance_text="Legacy agent steering",
-    )
-    steer_env = MessageEnvelope(
-        msg_content=agent_steer,
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=steer_env, routing_key="worker_1")
-    assert _is_legacy_moved_gateway_delivery(
-        agent_steer, steer_env.msg_meta, steer_env.msg_header, transport_subject=f"{TEAM}.agent.worker_1.control"
-    ) is True
-
-    # 2b. All TaskSteering variants moved to protocol 1 in Step 8 and are refused on legacy subjects.
-    for moved_type in (
-        TaskSteeringType.PROACTIVE_GUIDANCE,
-        TaskSteeringType.INTERRUPT_RESPONSE,
-        TaskSteeringType.STATUS,
-        TaskSteeringType.INTERRUPT_REQUEST,
-    ):
-        moved_env = MessageEnvelope(
-            msg_content=TaskSteering(steering_type=moved_type, target_task_id="sub_1"),
-            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        )
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            await adapter.publish(envelope=moved_env, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 0
-
-    # 3. Step 8 deleted .operational (Decision 68): both ControlInstruction and TaskSteering are refused on .operational.
-    assert _is_legacy_moved_gateway_delivery(
-        stop_ctrl, stop_env.msg_meta, stop_env.msg_header, transport_subject=f"{TEAM}.operational"
-    ) is True
-    assert _is_legacy_moved_gateway_delivery(
-        agent_steer, steer_env.msg_meta, steer_env.msg_header, transport_subject=f"{TEAM}.operational"
-    ) is True
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=stop_env, routing_key="lead_1")
-
-    # 4. Step 9 AccessRequestResolvedV1 is now refused; only Step 10 ScheduledMessage remains allowed!
-    sched_env = MessageEnvelope(
-        msg_content=ScheduledMessage(
-            schedule_id="sched_1",
-            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-        ),
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-    )
-    access_env = MessageEnvelope(
-        msg_content=AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
-        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
-    )
-    assert _is_legacy_moved_gateway_delivery(
-        access_env.msg_content, access_env.msg_meta, access_env.msg_header, transport_subject=f"{TEAM}.agent.lead_1.work"
-    ) is True
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=access_env, routing_key="lead_1")
-    assert _is_legacy_moved_gateway_delivery(
-        sched_env.msg_content, sched_env.msg_meta, sched_env.msg_header, transport_subject=f"{TEAM}.agent.worker_1.work"
-    ) is False
-    await adapter.publish(envelope=sched_env, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 1
 
 
 @pytest.mark.asyncio

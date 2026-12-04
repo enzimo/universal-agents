@@ -32,7 +32,6 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
     GatewayContext,
 )
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
@@ -1362,7 +1361,7 @@ def _policy(manager: TaskManager, objective_id: str):
     )
 
 
-def _control(manager: TaskManager, objective_id: str, action: str) -> ManagerRuntimeWorkCommand:
+def _control(manager: TaskManager, objective_id: str, action: str) -> SimpleNamespace:
     from custom_messages.enums import ObjectiveStatus
 
     status_by_action = {
@@ -1391,17 +1390,16 @@ def _control(manager: TaskManager, objective_id: str, action: str) -> ManagerRun
         ),
         _NoopLinks(),
     )
-    response = ManagerRuntimeWorkCommand(
+    assert outcome is not None
+    return SimpleNamespace(
         command_id=f"cmd_{action}",
         action=action,
         scope="objective",
         target_objective_id=objective_id,
+        success=not outcome.incomplete,
+        objective_status=outcome.objective.status,
+        message=f"objective_{outcome.objective.status.value}",
     )
-    assert outcome is not None
-    response.success = not outcome.incomplete
-    response.objective_status = outcome.objective.status
-    response.message = f"objective_{outcome.objective.status.value}"
-    return response
 
 
 def test_a_persons_pause_and_resume_keep_the_work_policy_events(tmp_path: Path) -> None:

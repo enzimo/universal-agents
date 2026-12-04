@@ -2157,12 +2157,6 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
-    from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task, TaskQuery
-    from custom_messages.enums import MessageMetaType
     from runtime_settings.instance_layout import InstanceLayout
     from tests.test_gateway_phase1 import _build_test_config
 
@@ -2203,115 +2197,11 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     assert gw_host.work_bridge is gateway.protocol1_work_bridge
     assert gateway.protocol1_work_bridge.edge_ids == ("web",)
 
-    # 2. NatsGatewayManagerRuntime.publish_durable unconditionally refuses moved kinds.
-    for moved in (
-        Task(task_type=MessageMetaType.REQUEST, problem_statement="old"),
-        TaskQuery(query_type=MessageMetaType.RESPONSE, message="old"),
-        UserNotification(text="old"),
-    ):
-        env_moved = MessageEnvelope(
-            msg_content=moved,
-            msg_meta=MessageMeta(),
-            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead"),
-        )
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            asyncio.run(runtime.publish_durable(env_moved, routing_key="lead"))
+    # 2. Legacy NatsGatewayManagerRuntime.publish_durable and gateway_response handler are removed.
+    assert not hasattr(runtime, "publish_durable")
+    assert not hasattr(runtime, "_delivery_handler")
 
-    # 3. NatsGatewayManagerRuntime legacy gateway_response handler refuses step 6a and 6b moved kinds
-    #    while still passing step 8 steering/control messages through.
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
-
-    seen_envelopes: list[MessageEnvelope] = []
-
-    async def _on_resp(envelope: MessageEnvelope) -> None:
-        seen_envelopes.append(envelope)
-
-    legacy_handler = runtime._delivery_handler(_on_resp, reject_moved_kinds=True)
-    moved_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.RESPONSE, problem_statement="", answer="legacy"),
-            msg_meta=MessageMeta(msg_correlation_id="corr_legacy_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(legacy_handler(moved_delivery))
-    assert moved_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-    assert "event=gateway_legacy_response_moved_kind_refused" in caplog.text
-
-    form_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=SecureCredentialCollectionRequest(
-                credential_request_id="cred_6b_1",
-                service_name="github",
-                credential_key="token",
-                purpose="GitHub access",
-                parent_task_id="task_1",
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_form_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(legacy_handler(form_delivery))
-    assert form_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-
-    steering_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=TaskSteering(
-                steering_type=TaskSteeringType.INTERRUPT_REQUEST,
-                target_task_id="task_1",
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_steer_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    asyncio.run(legacy_handler(steering_delivery))
-    assert steering_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-
-    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
-
-    step9_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=AccessRequestResolvedV1(
-                message_id="msg_step9_1",
-                team_id=config.manager.team_id,
-                request_id="req_step9_1",
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_step9_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    asyncio.run(legacy_handler(step9_delivery))
-    assert step9_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-
-    step10_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=ScheduledMessage(
-                schedule_id="sched_step10_1",
-                payload=Task(task_id="t_sched_10", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_step10_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    asyncio.run(legacy_handler(step10_delivery))
-    assert step10_delivery.ack.await_count == 1
-    assert len(seen_envelopes) == 1
-    assert isinstance(seen_envelopes[0].msg_content, ScheduledMessage)
-
-    # 4. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
+    # 3. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
     #    and answering a question from an ended non-lead worker closes it instead of routing to lead (C06).
     session = gateway.application.start_new_session(
         channel_name="web",
@@ -2387,7 +2277,8 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     (1) notify_user(target='default') during an interactive Web Chat task routes to the owner's
         configured default target (Telegram), not the active interactive Web Chat thread;
     (2) notify_user with no active task delivers to the owner's default target without ValueError;
-    (3) dead_letter_watch emits person.notify with recipient={'type': 'administrators'};
+    (3) send_agent_outbound(..., for_administrators=True) emits person.notify with
+        recipient={'type': 'administrators'};
     (4) configured_owner_route fallback (stuck_tasks/stuck_schedules/task_queue_notifications)
         delivers via the owner's opaque default delivery_ref;
     (5) another person's task cannot deliver a person.notify to the owner's default target."""
@@ -2403,25 +2294,17 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_agents.dead_letter_watch import DeadLetterWatchState, report_dead_letters
     from custom_agents.instance_delivery_context import configured_owner_route
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
     from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.wire.frame import verify_frame
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
-    from custom_transport.dead_letters import (
-        HEADER_COPY_ID,
-        HEADER_MESSAGE_CLASS,
-        HEADER_REASON,
-        HEADER_RECEIVER,
-        REASON_UNDECODABLE,
-        DeadLetterRecord,
-    )
-    from custom_transport.subjects import NatsSubjectMapper
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
     from runtime_settings.instance_layout import InstanceLayout
@@ -2486,7 +2369,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     expected_default_ref = owner_refs.ref(proactive_key)
     assert ref_doc["delivery_ref"] == expected_default_ref
 
-    # Record owner as active admin so dead_letter_watch and admin delivery work.
+    # Record owner as active admin so team_services dead-letter reporting and admin delivery work.
     AccessRepository(config.manager_storage_settings).record_person(
         TeamPersonV1(
             person_ref=new_person_ref(),
@@ -2619,7 +2502,6 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         _runtime_loop=asyncio.get_running_loop(),
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _dead_letter_watch=DeadLetterWatchState(),
         _logger=logging.getLogger("test.c48.lead"),
     )
 
@@ -2670,34 +2552,22 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         "42",
     )
 
-    # 3. dead_letter_watch admin notice -> person.notify with recipient={'type': 'administrators'}.
-    acked: list[int] = []
-
-    async def _ack_copy() -> None:
-        acked.append(1)
-
-    dlq_record = DeadLetterRecord.from_headers(
-        {
-            HEADER_COPY_ID: "copy-c48-1",
-            HEADER_REASON: REASON_UNDECODABLE,
-            HEADER_MESSAGE_CLASS: "FutureMessageV9",
-            HEADER_RECEIVER: "mailbox",
-            "UA-Release": "0.10.0",
-            "UA-Dead-Lettered-At": "2026-11-29T00:00:00+00:00",
-            "message_id": "m-c48-1",
-        },
-        stream_sequence=1,
-        ack=_ack_copy,
-        waiting_after=0,
+    # 3. Administrator notice -> person.notify with recipient={'type': 'administrators'}.
+    admin_env = MessageEnvelope(
+        msg_content=UserNotification(
+            text="1 message was set aside.",
+            urgency="urgent",
+            reason="messages_set_aside",
+        ),
+        msg_header=MessageHeader(from_agent_id=lead.id, to_routing_path=config.manager.response_queue_name),
+        msg_meta=MessageMeta(msg_correlation_id="admin_c48_1"),
     )
-    dlq_adapter = SimpleNamespace(
-        connected=True,
-        fetch_dead_letters=AsyncMock(return_value=[dlq_record]),
-        mapper=NatsSubjectMapper(team_id=TEAM),
+    await send_agent_outbound(
+        lead,
+        message=admin_env,
+        routing_key=config.manager.response_queue_name,
+        for_administrators=True,
     )
-    lead._ensure_nats_transport_adapter = lambda: dlq_adapter
-    await report_dead_letters(lead)
-    assert acked == [1]
     body3 = await _pump_last_edge_frame()
     assert body3["recipient"] == {"type": "administrators"}
     assert body3["reason"] == {"source": "code", "code": "messages_set_aside"}
@@ -2776,7 +2646,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
       the SQLite CLI session row untouched with channel_name='cli', and subsequent task.result
       for that CLI task still delivers to cli.
     - C55: after the initial configured owner is demoted to non-admin while another administrator
-      is active, dead_letter_watch over protocol 1 still emits person.notify(recipient={'type':
+      is active, an administrator person.notify over protocol 1 still emits person.notify(recipient={'type':
       'administrators'}) and delivers to the active administrator (never to the demoted owner)."""
 
     from datetime import datetime, timezone
@@ -2789,25 +2659,17 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_agents.dead_letter_watch import DeadLetterWatchState, report_dead_letters
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from custom_messages.wire.frame import verify_frame
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
-    from custom_transport.dead_letters import (
-        HEADER_COPY_ID,
-        HEADER_MESSAGE_CLASS,
-        HEADER_REASON,
-        HEADER_RECEIVER,
-        REASON_UNDECODABLE,
-        DeadLetterRecord,
-    )
     from custom_transport.protocol1.authority_tokens import root_task_token
     from custom_transport.protocol1.delivery_refs import (
         DeliveryRefs,
@@ -2815,7 +2677,6 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         ensure_delivery_ref_key,
     )
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from custom_transport.subjects import NatsSubjectMapper
     from runtime_settings.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -3106,7 +2967,6 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         _runtime_loop=asyncio.get_running_loop(),
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _dead_letter_watch=DeadLetterWatchState(),
         _logger=logging.getLogger("test.c53_55.lead"),
         test_task_id="task_cli_1",
     )
@@ -3155,7 +3015,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     assert delivered_events[-1].channel_name == "cli"
     assert delivered_events[-1].session_key == "default"
 
-    # --- C55: dead_letter_watch emits admin notice on protocol 1 even after initial owner is demoted ---
+    # --- C55: administrator person.notify on protocol 1 delivers to active admin even after initial owner is demoted ---
     access_repo.record_person(
         TeamPersonV1(
             person_ref=owner_person_ref,
@@ -3172,33 +3032,22 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         chat_id="web_admin2_chat",
         canonical_user_id="usr_admin2",
     )
-    acked: list[int] = []
-
-    async def _ack_copy() -> None:
-        acked.append(1)
-
-    dlq_record = DeadLetterRecord.from_headers(
-        {
-            HEADER_COPY_ID: "copy-c55-1",
-            HEADER_REASON: REASON_UNDECODABLE,
-            HEADER_MESSAGE_CLASS: "FutureMessageV9",
-            HEADER_RECEIVER: "mailbox",
-            "UA-Release": "0.10.0",
-            "UA-Dead-Lettered-At": "2026-11-29T00:00:00+00:00",
-            "message_id": "m-c55-1",
-        },
-        stream_sequence=1,
-        ack=_ack_copy,
-        waiting_after=0,
-    )
-    lead._ensure_nats_transport_adapter = lambda: SimpleNamespace(
-        connected=True,
-        fetch_dead_letters=AsyncMock(return_value=[dlq_record]),
-        mapper=NatsSubjectMapper(team_id=TEAM),
-    )
     before_count = len(delivered_events)
-    await report_dead_letters(lead)
-    assert acked == [1]
+    admin_env = MessageEnvelope(
+        msg_content=UserNotification(
+            text="1 message was set aside.",
+            urgency="urgent",
+            reason="messages_set_aside",
+        ),
+        msg_header=MessageHeader(from_agent_id=lead.id, to_routing_path=config.manager.response_queue_name),
+        msg_meta=MessageMeta(msg_correlation_id="admin_c55_1"),
+    )
+    await send_agent_outbound(
+        lead,
+        message=admin_env,
+        routing_key=config.manager.response_queue_name,
+        for_administrators=True,
+    )
     body_admin = await _pump_last_edge_frame()
     assert body_admin["recipient"] == {"type": "administrators"}
     new_events = delivered_events[before_count:]
@@ -4079,7 +3928,6 @@ def test_f23_gateway_moved_paths_fail_fast_without_protocol1_work_bridge(tmp_pat
             cfg,
             output_sink=None,
             state_store=GatewayStateStore(str(tmp_path / "f23_gw.db")),
-            manager_transport=transport,
         )
         bind_gateway_test_signer(gateway)
         assert gateway.protocol1_work_bridge is None

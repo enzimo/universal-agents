@@ -19,7 +19,6 @@ from typing import AsyncIterator, Awaitable, Callable
 from assistant_gateway.application.ports import (
     GatewayIdGenerator,
     GatewayManagerRuntime,
-    GatewayManagerTransport,
 )
 from assistant_gateway.application.reply_leftovers import ArrivalRoute, ReplyLeftovers, ReplyWait
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
@@ -28,7 +27,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupRequestV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES, MessageEnvelope
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 
 
@@ -39,7 +38,6 @@ ManagerTransitionHandler = Callable[
     Awaitable[None] | None,
 ]
 TraceEnabled = Callable[[], bool]
-_MANAGER_CONTROL_TYPES = GATEWAY_MANAGER_CONTROL_TYPES
 
 
 @dataclass(frozen=True)
@@ -94,7 +92,6 @@ class GatewayManagerClient:
         id_generator: GatewayIdGenerator,
         logger: logging.Logger,
         runtime: GatewayManagerRuntime | None = None,
-        outbound_transport: GatewayManagerTransport | None = None,
         on_unsolicited: EnvelopeHandler | None = None,
         on_manager_available: ManagerTransitionHandler | None = None,
         on_manager_unavailable: ManagerTransitionHandler | None = None,
@@ -107,8 +104,6 @@ class GatewayManagerClient:
         self._id_generator = id_generator
         self._logger = logger
         self._runtime = runtime
-        self._outbound_transport = outbound_transport or runtime
-        self._outbound_runtime = runtime if outbound_transport is None else None
         self._on_unsolicited = on_unsolicited
         self._on_manager_available = on_manager_available
         self._on_manager_unavailable = on_manager_unavailable
@@ -159,24 +154,7 @@ class GatewayManagerClient:
     def connected(self) -> bool:
         """Return whether manager I/O is available."""
 
-        if self._runtime is not None:
-            return self._runtime.connected
-        return self._outbound_transport is not None
-
-    @property
-    def outbound_connected(self) -> bool:
-        """Whether the outbound manager transport is currently connected.
-
-        When an explicit ``outbound_transport`` was injected independently of
-        ``_runtime`` (for example in gateway unit tests), reflects that
-        transport instead of an unstarted default runtime.
-        """
-
-        if self._outbound_runtime is not None:
-            return self._outbound_runtime.connected
-        if self._outbound_transport is not None:
-            return bool(getattr(self._outbound_transport, "connected", True))
-        return False
+        return bool(self._runtime is not None and self._runtime.connected)
 
     @property
     def pending_response_ids(self) -> tuple[str, ...]:
@@ -184,12 +162,7 @@ class GatewayManagerClient:
 
         return tuple(dict.fromkeys(correlation_id for correlation_id, _ in self._response_queues))
 
-    def set_runtime(
-        self,
-        runtime: GatewayManagerRuntime,
-        *,
-        use_for_outbound: bool,
-    ) -> None:
+    def set_runtime(self, runtime: GatewayManagerRuntime) -> None:
         """Install the runtime before connection."""
 
         if self._lifecycle_connected or (
@@ -197,9 +170,6 @@ class GatewayManagerClient:
         ):
             raise RuntimeError("Cannot replace a connected gateway manager runtime.")
         self._runtime = runtime
-        if use_for_outbound:
-            self._outbound_transport = runtime
-            self._outbound_runtime = runtime
 
     def bind_inbound_handlers(
         self,
@@ -223,11 +193,11 @@ class GatewayManagerClient:
         self._on_leftover_lost = on_leftover_lost
 
     async def connect(self) -> None:
-        """Connect the runtime and install transport-neutral inbound handlers."""
+        """Connect the runtime."""
 
         if self._runtime is None:
             raise RuntimeError("Gateway manager runtime is not configured.")
-        await self._runtime.connect(on_response=self.handle_response)
+        await self._runtime.connect()
         self._lifecycle_connected = True
 
     async def close(self) -> None:
@@ -401,19 +371,6 @@ class GatewayManagerClient:
         header = getattr(envelope, "msg_header", None)
         content = getattr(envelope, "msg_content", None)
         correlation_id = getattr(meta, "msg_correlation_id", None)
-        if isinstance(content, _MANAGER_CONTROL_TYPES):
-            self._logger.warning(
-                "Dropped an unmatched manager control response. "
-                "event=gateway_unmatched_manager_control_response_dropped "
-                "correlation_id=%s conversation_id=%s command_type=%s "
-                "command_id=%s from_agent_id=%s",
-                correlation_id,
-                getattr(meta, "conversation_id", None),
-                type(content).__name__,
-                content.get_id(),
-                getattr(header, "from_agent_id", None),
-            )
-            return
 
         matched_pending = bool(
             correlation_id and self._response_targets(correlation_id, envelope)
@@ -469,30 +426,6 @@ class GatewayManagerClient:
         self._logger.debug("Ignored an agent status message. event=gateway_agent_status_message_ignored source=%s "
                            "agent_id=%s", source, content.self_id)
         return True
-
-    async def publish_durable(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish one durable manager envelope."""
-
-        if self._outbound_transport is None:
-            raise RuntimeError("Gateway is not connected.")
-        # Refuse sends on a gateway that was never started or already closed.
-        # Once started (_lifecycle_connected), let the transport wait out a
-        # brief reconnect or raise GatewayMessageServerReconnecting.
-        if (
-            self._outbound_runtime is not None
-            and not self._lifecycle_connected
-            and not self._outbound_runtime.connected
-        ):
-            raise RuntimeError("Gateway is not connected.")
-        await self._outbound_transport.publish_durable(
-            envelope,
-            routing_key=routing_key,
-        )
 
     async def set_lead(self, lead_id: str, *, source: str) -> None:
         """Route people's chats to ``lead_id``, the team lead the team's records name, and emit one available

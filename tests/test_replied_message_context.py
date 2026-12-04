@@ -225,7 +225,7 @@ async def test_held_guidance_keeps_the_replied_message_without_starting_other_wo
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     transport = _CaptureDurableTransport()
     team_services = _NotStartedTeamServices()
-    gateway = UserGateway(config, state_store=store, manager_transport=transport, team_services=team_services)
+    gateway = UserGateway(config, state_store=store, team_services=team_services)
     user = store.create_gateway_user(display_name="Ana", timezone="UTC")
     store.create_team_membership(canonical_user_id=user.canonical_user_id, team_id=config.gateway.team_id, role="member")
     gateway._identity_service._people_directory.record(user.canonical_user_id)

@@ -23,18 +23,17 @@ from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import may_start_next_task
 from custom_agents.task_manager import TaskManager
 from custom_messages.enums import ProgressState
-from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE
 
 REASON = "Its process runs another message contract than its installation."
 
 
-class _Adapter:
+class _WorkBridge:
     def __init__(self) -> None:
-        self.left: list[str] = []
+        self.pool_stops = 0
 
-    async def unsubscribe_consumer_role(self, role: str) -> int:
-        self.left.append(role)
-        return 1
+    async def stop_pool_receiver(self) -> bool:
+        self.pool_stops += 1
+        return True
 
 
 def _info(task_id: str, state: ProgressState, history: tuple[ProgressState, ...] = ()) -> SimpleNamespace:
@@ -44,7 +43,7 @@ def _info(task_id: str, state: ProgressState, history: tuple[ProgressState, ...]
 
 def _agent(*, worker: bool = False, infos: tuple[SimpleNamespace, ...] = (), delegated: tuple[str, ...] = (),
            queue: tuple[str, ...] = (), inbox: tuple[Any, ...] = ()) -> SimpleNamespace:
-    adapter = _Adapter()
+    work_bridge = _WorkBridge()
 
     async def run(function, *args):
         return function(*args)
@@ -57,9 +56,8 @@ def _agent(*, worker: bool = False, infos: tuple[SimpleNamespace, ...] = (), del
         is_terminal_state=TaskManager.is_terminal_state, is_executing_state=TaskManager.is_executing_state,
         get_task_info=by_id.get)
     agent = SimpleNamespace(id="agent_1", _logger=logging.getLogger("test.contract_drain"), _should_exit=asyncio.Event(),
-                            _owned_tasks=set(), task_manager=task_manager, adapter=adapter,
+                            _owned_tasks=set(), task_manager=task_manager, _protocol1_work_bridge=work_bridge,
                             deferred_inbox=SimpleNamespace(messages=list(inbox)), _worker_ready=True)
-    agent._ensure_nats_transport_adapter = lambda: adapter
     if worker:
         agent._worker_launch = SimpleNamespace(launch_id="launch-1")
     return agent
@@ -72,9 +70,9 @@ async def test_an_agent_leaves_the_queues_its_type_shares_and_keeps_what_it_hold
     agent = _agent(infos=(_info("t1", ProgressState.ACCEPTED),), queue=("t1",))
     with caplog.at_level(logging.WARNING):
         await drain_agent(agent, REASON)
-        await drain_agent(agent, REASON)  # also catches subscriptions completed during the first drain
+        await drain_agent(agent, REASON)  # also catches pool receivers started during the first drain
     assert is_contract_draining(agent)
-    assert agent.adapter.left == [NAMED_WORKER_CONSUMER_ROLE] * 2
+    assert agent._protocol1_work_bridge.pool_stops == 2
     assert caplog.text.count("event=agent_contract_drain_started") == 1 and "pool_worker=False" in caplog.text
     # Its own tasks still start here; nothing hands them back.
     assert await may_start_next_task(agent) is True
@@ -159,7 +157,6 @@ async def test_a_draining_agent_says_in_its_status_that_it_takes_no_work(tmp_pat
 
     agent = _make_agent(tmp_path)
     assert agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL).accepting_work is True
-    agent._ensure_nats_transport_adapter = lambda: _Adapter()
     await drain_agent(agent, REASON)
     assert agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL).accepting_work is False
 

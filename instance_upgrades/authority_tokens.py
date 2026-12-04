@@ -1909,7 +1909,6 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
-    from custom_transport.subjects import NatsSubjectMapper
     from team_services.process import team_services_profile
 
     team_id = str(config.manager.team_id)
@@ -1927,7 +1926,7 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
             credentials_file=transport.credentials_file,
             reply_inbox_runtime=runtime_name,
         )
-        adapter = NatsTransportAdapter(config=cfg, mapper=NatsSubjectMapper(team_id=team_id), logger=LOGGER)
+        adapter = NatsTransportAdapter(config=cfg, team_id=team_id, logger=LOGGER)
         await adapter.connect()
         try:
             host = MessageHost(config.layout, profile, adapter.nats_connection, logger=LOGGER)

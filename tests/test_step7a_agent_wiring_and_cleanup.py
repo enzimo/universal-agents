@@ -59,26 +59,18 @@ from custom_agents.scheduled_run_contexts import (
     sign_memory_review_for_protocol1,
     sign_system_run_async,
 )
-from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
 from custom_agents.task_manager import TaskManager
 from custom_agents.worker_handback_runtime import handle_protocol1_confirmation_timeout_handback
 from custom_messages.contracts.access_v2 import (
-    AccessRequestResolvedV1,
     PersonStanding,
     ScheduleRunIdentityV1,
     TeamPersonV1,
 )
-from custom_messages.contracts.control_v1 import ControlInstruction
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
-    SignupAutomationRequest,
-    SignupAutomationResult,
-    ToolSetupRequestV1,
-    ToolSetupResultV1,
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -87,19 +79,16 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery
 from custom_messages.enums import (
-    ControlType,
     MessageMetaType,
     ProgressState,
     RequesterType,
     ScheduleManagementClass,
     SystemScheduleKind,
-    TaskSteeringType,
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.nats_adapter import NatsSubjectMapper, NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_transport.protocol1.durable_outbox import sign_durable_frame
@@ -1033,122 +1022,6 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
     assert asked[-1]["body"]["claim_purpose"] == "lead_memory_review"
     assert "claim_token" not in asked[-1]["body"]
     assert asked[-1]["body"]["root_task_id"] == "task_mem_wire_1"
-
-
-@pytest.mark.asyncio
-async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while_preserving_7b_8_9() -> None:
-    """A5: Both NatsTransportAdapter.publish and _is_legacy_moved_gateway_delivery refuse all 11 moved
-    Step 6a/6b/7a wrapper classes while keeping Step 7b, Step 8, and Step 9 classes working."""
-
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"]),
-        mapper=NatsSubjectMapper(team_id=TEAM, named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher"}),
-    )
-    adapter._nc = SimpleNamespace(is_connected=True)
-    adapter.publish_subject = AsyncMock()
-
-    moved_contents = [
-        Task(task_id="t1", parent_task_id="r1", task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
-        Task(task_id="t1", parent_task_id="r1", task_type=MessageMetaType.RESPONSE, problem_statement="Sub", answer="Ok"),
-        TaskQuery(task_query_id="q1", query_type=MessageMetaType.REQUEST, parent_task_id="t1", message="Ask"),
-        TaskQuery(task_query_id="q1", query_type=MessageMetaType.RESPONSE, parent_task_id="t1", message="Ans"),
-        AfterActionReport(report_id="r1", source_task_id="t1", parent_task_id="r1", summary="Lesson"),
-        DelegatedTaskClaimedV1(
-            claim_id="c1", team_id=TEAM, task_id="t1", parent_task_id="r1", worker_agent_id="w1", claimed_at_utc=NOW
-        ),
-        UserNotification(text="Hi"),
-        SecureCredentialCollectionRequest(service_name="GH", credential_key="gh", purpose="Auth", parent_task_id="t1"),
-        SecureCredentialCollectionResult(
-            credential_request_id="cr1", status="credential_unavailable", credential_key="gh", service_name="GH", parent_task_id="t1"
-        ),
-        SignupAutomationRequest(service_name="GH", signup_url="https://gh.test", credential_key="gh", parent_task_id="t1"),
-        SignupAutomationResult(
-            signup_request_id="sr1", status="signup_completed", credential_key="gh", service_name="GH", parent_task_id="t1"
-        ),
-        ToolSetupRequestV1(parent_task_id="t1", tool_id="cli:gh", kind="sign_in", owner="person", reason="Sign in"),
-        ToolSetupResultV1(
-            setup_request_id="ts1", status="completed", parent_task_id="t1", tool_id="cli:gh", kind="sign_in", owner="person"
-        ),
-    ]
-    for content in moved_contents:
-        env = MessageEnvelope(
-            msg_content=content,
-            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        )
-        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is True
-        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=True) is True
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            await adapter.publish(envelope=env, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 0
-
-    # Step 7b moved non-operational ControlInstruction and non-operational agent-to-agent TaskSteering to protocol 1.
-    from custom_messages.contracts.control_v1 import Instruction
-
-    moved_7b_contents = [
-        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="r1"),
-        ControlInstruction(type=ControlType.CONTROL_MSG, instruction=Instruction(instruction="stop")),
-    ]
-    for content in moved_7b_contents:
-        env = MessageEnvelope(
-            msg_content=content,
-            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        )
-        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is True
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            await adapter.publish(envelope=env, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 0
-
-    # Step 9 (AccessRequestResolvedV1) moved to protocol 1 and is refused on legacy subjects.
-    moved_step9_env = MessageEnvelope(
-        msg_content=AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
-        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="worker_1"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    assert _is_legacy_moved_gateway_delivery(
-        moved_step9_env.msg_content, moved_step9_env.msg_meta, moved_step9_env.msg_header, is_team_lead=False
-    ) is True
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=moved_step9_env, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == 0
-
-    # Step 10 (ScheduledMessage) remains allowed.
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
-
-    preserved_contents = [
-        ScheduledMessage(
-            schedule_id="sched_1",
-            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-        ),
-    ]
-    for content in preserved_contents:
-        env = MessageEnvelope(
-            msg_content=content,
-            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        )
-        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is False
-        await adapter.publish(envelope=env, routing_key="worker_1")
-    assert adapter.publish_subject.await_count == len(preserved_contents)
-
-    # Step 8 moved TaskSteering and deleted .operational (Decision 68): both are now refused!
-    gw_reply_env = MessageEnvelope(
-        msg_content=TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="r1"),
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_gateway_response"),
-        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    with pytest.raises(RuntimeError, match="moved to protocol 1"):
-        await adapter.publish(envelope=gw_reply_env, routing_key=f"{TEAM}_gateway_response")
-    op_env = MessageEnvelope(
-        msg_content=TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="r1"),
-        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
-        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
-    )
-    assert _is_legacy_moved_gateway_delivery(
-        op_env.msg_content, op_env.msg_meta, op_env.msg_header, transport_subject=f"{TEAM}.operational"
-    ) is True
-    assert adapter.publish_subject.await_count == len(preserved_contents)
 
 
 @pytest.mark.asyncio

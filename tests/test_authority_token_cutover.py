@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,7 +37,7 @@ from access_control.task_identity import (
     resolve_task_identity_async,
     verified_token_to_task_context,
 )
-from custom_agents import access_runtime, change_writers, manager_control_runtime, working_requests
+from custom_agents import access_runtime, change_writers, working_requests
 from custom_agents.agent_host import AgentProcessHost
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.task_message_runtime import _handle_task_request
@@ -56,13 +56,11 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.runtime_context import task_work
-from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.dead_letters import raw_copy_names_person
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.trust_reader import TrustReader
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from custom_transport.subjects import NatsSubjectMapper
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.service import SecureToolBrokerService
@@ -459,18 +457,12 @@ def test_gateway_only_call_sites_refuse_scheduler_tokens_even_for_admins_c04(mon
     )
 
     with use_process_verifier(verifier):
-        # 1. manager_control_runtime.verified_command_person
         dummy_logger = SimpleNamespace(warning=lambda *a, **k: None)
         agent = SimpleNamespace(id="lead_1", team_id=tv.TEAM, _logger=dummy_logger)
         meta_sched = MessageMeta(gateway_context=GatewayContext(task_context=sched_admin_token))
-        person, refusal = manager_control_runtime.verified_command_person(agent, meta_sched)
-        assert person is None and refusal == "sender_not_gateway"
-
         meta_gw = MessageMeta(gateway_context=GatewayContext(task_context=gw_admin_token))
-        person_ok, refusal_ok = manager_control_runtime.verified_command_person(agent, meta_gw)
-        assert refusal_ok is None and person_ok is not None and person_ok.canonical_user_id == "usr_admin"
 
-        # 2. working_requests.turn_request_id
+        # 1. working_requests.turn_request_id
         tasks = SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(meta=meta_sched if tid == "t_s" else meta_gw))
         wr_agent = SimpleNamespace(id="lead_1", task_manager=tasks, _running_turns={})
         monkeypatch.setattr(
@@ -547,75 +539,6 @@ def test_change_ledger_rechecks_authority_token_and_protects_request_identity() 
     record_task_request_state(conn, SQLITE, team_id=tv.TEAM, task=task_done, now=after_expiry, verifier=verifier)
     row2 = conn.execute("SELECT state FROM change_requests WHERE request_id=?", ("message_context_led_1",)).fetchone()
     assert row2 is not None and row2[0] == "ended"
-
-
-def test_nats_adapter_populates_stored_at_and_sets_aside_legacy_context_immediately_c07() -> None:
-    adapter = NatsTransportAdapter(config=SimpleNamespace(team_id=tv.TEAM), mapper=NatsSubjectMapper(team_id=tv.TEAM))
-
-    # 1. Valid envelope with protocol 1 token populates InboundDelivery.stored_at from msg.metadata.timestamp.
-    env = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="gw"),
-        msg_content=Task(task_id="t_stored", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
-        msg_meta=MessageMeta(gateway_context=GatewayContext(task_context=_gw_token())),
-    )
-    stored_ts = datetime(2026, 11, 26, 4, 0, 0, tzinfo=timezone.utc)
-    fake_msg = SimpleNamespace(
-        data=env.model_dump_json().encode("utf-8"),
-        subject="ua.agents.test",
-        metadata=SimpleNamespace(timestamp=stored_ts, num_delivered=1, sequence=SimpleNamespace(stream=42)),
-        headers={},
-    )
-    delivery = adapter._delivery_from_msg(fake_msg, logical_route="route_1", max_deliver=5, ack_wait_seconds=30.0)
-    assert delivery.stored_at == stored_ts
-
-    # 2. Queued legacy SignedTaskContextV1 envelope is set aside ONCE and termed on first delivery (C07).
-    legacy_payload = json.dumps(
-        {
-            "msg_header": {"message_class": "MessageHeader", "message_id": "msg_legacy_1"},
-            "msg_content": {"message_class": "Task", "task_id": "task_leg", "task_type": "request", "problem_statement": "old"},
-            "msg_meta": {
-                "gateway_context": {
-                    "task_context": {
-                        "context": {"context_id": "ctx_old", "issuer": "gateway", "team_id": tv.TEAM},
-                        "key_id": "gw-old",
-                        "signature": "oldsig",
-                    }
-                }
-            },
-        }
-    ).encode("utf-8")
-    set_aside_calls: list[dict[str, Any]] = []
-
-    async def _fake_set_aside(msg: Any, *, reason: str, error: str, subscription_name: str) -> bool:
-        set_aside_calls.append({"reason": reason, "error": error, "subscription": subscription_name})
-        return True
-
-    adapter._set_aside = _fake_set_aside  # type: ignore[method-assign]
-    term_mock = AsyncMock()
-    nak_mock = AsyncMock()
-    legacy_msg = SimpleNamespace(
-        data=legacy_payload,
-        subject="ua.agents.test",
-        metadata=SimpleNamespace(timestamp=stored_ts, num_delivered=1, sequence=SimpleNamespace(stream=99)),
-        headers={},
-        term=term_mock,
-        nak=nak_mock,
-    )
-    decoded = asyncio.run(
-        adapter._decode_or_settle(
-            legacy_msg,
-            subscription_name="sub_lead",
-            logical_route="route_lead",
-            max_deliver=5,
-            ack_wait_seconds=30.0,
-            jetstream=True,
-        )
-    )
-    assert decoded is None
-    assert len(set_aside_calls) == 1
-    assert "legacy_signed_context:" in set_aside_calls[0]["error"]
-    term_mock.assert_awaited_once()
-    nak_mock.assert_not_awaited()
 
 
 def test_dead_letter_person_matching_finds_authority_token_and_permit_person_refs() -> None:

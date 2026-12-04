@@ -546,7 +546,7 @@ def test_upgrade_converts_all_agent_chat_fields_legacy_attachments_and_notifies_
     hook = prepare_gateway_work_for_launch(config, config.config_path, {})
     assert hook is not None
 
-    result = upgrade_gateway_work(config, check_nats=False, now=NOW)
+    result = upgrade_gateway_work(config, check_nats=False, mark_nats_clean=True, now=NOW)
     assert result.already_done is False
     assert result.had_legacy_data is True
     assert result.notice_stored is True
@@ -749,12 +749,16 @@ class _FakeStreamJS:
         self.dlq_used_bytes = dlq_used_bytes
         self.published: list[tuple[str, bytes, dict[str, str]]] = []
         self.deleted_seqs: list[tuple[str, int]] = []
+        self.deleted_streams: list[str] = []
         self.get_msg_calls: int = 0
         self.before_delete_hook: Any = None
         self.fail_delete_seq: int | None = None
 
     def add_work_msg(self, stream: str, seq: int, subject: str, payload: bytes) -> None:
         self.streams.setdefault(stream, {})[seq] = (subject, payload, NOW)
+
+    def add_empty_stream(self, stream: str) -> None:
+        self.streams.setdefault(stream, {})
 
     async def stream_info(self, name: str) -> Any:
         if name.startswith("UA1_DLQ_"):
@@ -822,6 +826,14 @@ class _FakeStreamJS:
         group.remove(consumer)
         return True
 
+    async def delete_stream(self, name: str) -> bool:
+        if name not in self.streams:
+            raise NotFoundError(code=404, err_code=10059, description="stream not found")
+        self.streams.pop(name, None)
+        self.consumers.pop(name, None)
+        self.deleted_streams.append(name)
+        return True
+
 
 def _fake_live_host(js: _FakeStreamJS) -> Any:
     from custom_transport.protocol1.live import LiveHost
@@ -838,13 +850,12 @@ def _fake_live_host(js: _FakeStreamJS) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_untouched() -> None:
-    from custom_transport.subjects import NatsSubjectMapper
+async def test_legacy_work_stream_dlq_room_check_drains_all_and_deletes_legacy_streams() -> None:
+    from instance_upgrades.gateway_work import _legacy_durable_name, _legacy_prefix
 
-    prefix = TEAM
+    prefix = _legacy_prefix(TEAM, None)
     work_stream = f"{TEAM.upper()}_WORK"
-    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix=prefix)
-    real_lead_consumer = mapper.durable_name(f"lead_{TEAM}")
+    real_lead_consumer = _legacy_durable_name(f"{prefix}_lead_{TEAM}")
 
     real_user_task_env = MessageEnvelope(
         msg_content=Task(task_id="t_req_1", task_type=MessageMetaType.REQUEST, description="hello"),
@@ -981,30 +992,38 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         }).encode()),
     ]
 
-    kept_payloads = [
-        # Step 10: Delegated worker task on type.<worker>.work stays untouched until step 10 cleanup.
+    stage7_payloads = [
+        # Stage 7 drains EVERY remaining message in <prefix>_WORK: delegated Tasks,
+        # ScheduledMessage (with or without explicit message_class), and unreadable bytes.
         (13, f"{prefix}.type.researcher.work", json.dumps({
             "msg_meta": {"requester_type": "agent_req"},
             "msg_content": {"message_class": "Task", "task_id": "t_sub_1", "parent_task_id": "t_root_1", "task_type": "request"},
         }).encode()),
-        # Step 10: ScheduledMessage stays untouched until step 10 cleanup.
         (14, f"{prefix}.agent.lead_1.work", json.dumps({
-            "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_step10_1"},
+            "msg_content": {
+                "message_class": "ScheduledMessage",
+                "schedule_id": "sched_step10_1",
+                "payload": {"message_class": "Task", "task_id": "t_sched_10", "task_type": "request"},
+            },
         }).encode()),
+        (15, f"{prefix}.agent.lead_1.work", b"\xff\xfenot-valid-json"),
     ]
+    all_payloads = [*moved_payloads, *stage7_payloads]
+    dead_letter_stream = f"{TEAM.upper()}_DEAD_LETTER"
 
-    # Verify classification directly.
-    for _seq, subj, raw in moved_payloads:
-        moved, _cls = classify_legacy_work_message(subject=subj, raw_bytes=raw, prefix=prefix)
-        assert moved is True, subj
-    for _seq, subj, raw in kept_payloads:
-        moved, _cls = classify_legacy_work_message(subject=subj, raw_bytes=raw, prefix=prefix)
-        assert moved is False, subj
+    # Verify Stage-7 classification drains every message and labels unreadable bytes "unreadable".
+    for _seq, subj, raw in all_payloads:
+        cls_name = classify_legacy_work_message(raw)
+        assert cls_name, subj
+        if raw == b"\xff\xfenot-valid-json":
+            assert cls_name == "unreadable"
 
-    # 1. Insufficient UA1_DLQ room stops with a plain error citing dead_letter (F21) and changes NOTHING.
+    # 1. Insufficient UA1_DLQ room stops with a plain error citing dead_letter (F21) and changes NOTHING
+    #    (neither <prefix>_WORK nor <prefix>_DEAD_LETTER is mutated or deleted).
     tight_js = _FakeStreamJS(dlq_max_bytes=1024, dlq_used_bytes=900)
     tight_js.consumers[work_stream] = {real_lead_consumer, f"{TEAM}_{TEAM}", f"lead_{TEAM}"}
-    for seq, subj, raw in (*moved_payloads, *kept_payloads):
+    tight_js.add_empty_stream(dead_letter_stream)
+    for seq, subj, raw in all_payloads:
         tight_js.add_work_msg(work_stream, seq, subj, raw)
     with pytest.raises(DeadLetterRoomInsufficientError, match="Nothing in the old work stream was changed") as exc_dlq:
         await drain_legacy_work_stream_with_host(
@@ -1018,43 +1037,56 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
     assert "transport.queues.max_bytes.dlq" not in str(exc_dlq.value)
     assert tight_js.published == []
     assert tight_js.deleted_seqs == []
-    assert set(tight_js.streams[work_stream]) == {seq for seq, _, _ in (*moved_payloads, *kept_payloads)}
+    assert tight_js.deleted_streams == []
+    assert set(tight_js.streams[work_stream]) == {seq for seq, _, _ in all_payloads}
+    assert dead_letter_stream in tight_js.streams
     assert real_lead_consumer in tight_js.consumers[work_stream]
 
-    # 2. Sufficient UA1_DLQ room sets aside all 8 moved messages, deletes only those sequences, deletes lead consumer,
-    #    and leaves all 4 non-moved messages untouched!
+    # 2. Sufficient UA1_DLQ room sets aside EVERY remaining message in <prefix>_WORK,
+    #    deletes every sequence, removes obsolete lead consumers, and deletes BOTH legacy streams!
     roomy_js = _FakeStreamJS(dlq_max_bytes=10 * 1024 * 1024)
     roomy_js.consumers[work_stream] = {real_lead_consumer, f"{TEAM}_{TEAM}", f"lead_{TEAM}", "other_worker_consumer"}
-    for seq, subj, raw in (*moved_payloads, *kept_payloads):
+    roomy_js.add_empty_stream(dead_letter_stream)
+    for seq, subj, raw in all_payloads:
         roomy_js.add_work_msg(work_stream, seq, subj, raw)
 
-    set_aside, deleted_consumers, issues = await drain_legacy_work_stream_with_host(
+    set_aside, deleted_consumers, deleted_streams, issues = await drain_legacy_work_stream_with_host(
         js=roomy_js,
         setter=DeadLetterSetter(_fake_live_host(roomy_js)),
         team_id=TEAM,
         subject_prefix=prefix,
         now=NOW,
     )
-    assert set_aside == len(moved_payloads)
+    assert set_aside == len(all_payloads)
     assert deleted_consumers == 3
-    assert len(issues) == len(moved_payloads)
-    assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
-    assert set(roomy_js.streams[work_stream]) == {13, 14}
-    assert [seq for _s, seq in roomy_js.deleted_seqs] == [seq for seq, _subj, _raw in moved_payloads]
+    assert deleted_streams == 2
+    assert len(issues) == len(all_payloads)
+    assert work_stream not in roomy_js.streams
+    assert dead_letter_stream not in roomy_js.streams
+    assert roomy_js.deleted_streams == [work_stream, dead_letter_stream]
+    assert {seq for _s, seq in roomy_js.deleted_seqs} == {seq for seq, _subj, _raw in all_payloads}
     # C68: O(existing_messages) RPCs via next=True despite the 1,000,000-sequence gap!
-    assert roomy_js.get_msg_calls == len(moved_payloads) + len(kept_payloads)
+    assert roomy_js.get_msg_calls == len(all_payloads)
+
+    # ScheduledMessage notice carries payload.task_id and schedule_id (C03).
+    sched_issue = next(i for i in issues if i.record_id == "seq:14")
+    assert "task_id=t_sched_10" in sched_issue.detail
+    assert "request_id=sched_step10_1" in sched_issue.detail
+    assert "send it again" in sched_issue.detail
+    unreadable_issue = next(i for i in issues if i.record_id == "seq:15")
+    assert "class=unreadable" in unreadable_issue.detail
 
     # Check dlq.notice frames: oversized #7 has raw.stored=False.
     raw_pubs = [p for p in roomy_js.published if ".dlq.raw." in p[0]]
     notice_pubs = [p for p in roomy_js.published if ".dlq.notice." in p[0]]
-    assert len(raw_pubs) == len(moved_payloads) - 1
-    assert len(notice_pubs) == len(moved_payloads)
+    assert len(raw_pubs) == len(all_payloads) - 1
+    assert len(notice_pubs) == len(all_payloads)
     notices_by_seq = {
         json.loads(payload)["body"]["original"]["stream_sequence"]: json.loads(payload)["body"]
         for _subj, payload, _hdrs in notice_pubs
     }
     for seq in (
-        1, 2, 3, 4, 5, 6, 1_000_000,
+        1, 2, 3, 4, 5, 6, 13, 14, 15, 1_000_000,
         1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
         1_000_008, 1_000_009, 1_000_010, 1_000_011, 1_000_012, 1_000_013,
         1_000_014, 1_000_015, 1_000_016, 1_000_017, 1_000_018, 1_000_019,
@@ -1113,7 +1145,11 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
         check=False,
     )
     assert run1.returncode == 0, run1.stderr + run1.stdout
-    assert gateway_work_upgrade_done(config)
+    assert "deleted 0 legacy stream(s)" in run1.stdout
+    # F4 (F-01): --skip-nats upgrades local DBs and delivers pending notices, but leaves
+    # nats_checked=False so the next normal online start still inspects/deletes legacy streams.
+    assert not gateway_work_upgrade_done(config)
+    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is not None
     assert not has_pending_gateway_work_report(config)
 
     notices = [
@@ -1127,7 +1163,7 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
     assert "task_crashed" in upgrade_notices[0].summary
     assert "seq:99" in upgrade_notices[0].summary
 
-    # Second CLI invocation reports already completed and changes nothing.
+    # Second CLI --skip-nats invocation reports local upgrade already completed and changes nothing.
     marker_before = config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8")
     run2 = subprocess.run(
         [
@@ -1147,6 +1183,13 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
     assert run2.returncode == 0, run2.stderr + run2.stdout
     assert "already completed" in run2.stdout
     assert config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8") == marker_before
+
+    # Subsequent online start (check_nats=True) runs NATS drain/deletion and completes the marker.
+    online_res = upgrade_gateway_work(config, drain_work_stream=lambda _c, _n: (0, 0, 2, []), now=NOW)
+    assert online_res.already_done is False
+    assert online_res.counts.legacy_streams_deleted == 2
+    assert gateway_work_upgrade_done(config)
+    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is None
     del monkeypatch
 
 
@@ -1396,7 +1439,7 @@ def test_c66_gateway_commit_failure_preserves_manager_session_key_and_missing_ga
         assert stored_sched["payload_meta"]["gateway_context"]["session_key"] == "signal:alice:fail_1"
 
     # 2. Retry succeeds: creates missing gateway DB, commits gateway_scheduled_targets, then commits manager DB.
-    result = upgrade_gateway_work(config, check_nats=False, now=NOW)
+    result = upgrade_gateway_work(config, check_nats=False, mark_nats_clean=True, now=NOW)
     assert result.already_done is False
     assert result.counts.scheduled_targets_backfilled == 1
     assert gateway_work_upgrade_done(config)
@@ -1463,8 +1506,12 @@ def test_c66_mid_drain_failure_persists_pending_report_before_delete_and_recover
     fake_js.fail_delete_seq = 2
 
     async def _fake_drain_live(
-        cfg: Any, *, now: datetime, on_issue_set_aside: Any = None
-    ) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        cfg: Any,
+        *,
+        now: datetime,
+        on_issue_set_aside: Any = None,
+        already_copied_seqs: frozenset[int] = frozenset(),
+    ) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
         return await drain_legacy_work_stream_with_host(
             js=fake_js,
             setter=DeadLetterSetter(_fake_live_host(fake_js)),
@@ -1472,6 +1519,7 @@ def test_c66_mid_drain_failure_persists_pending_report_before_delete_and_recover
             subject_prefix=str(cfg.transport.subject_prefix or cfg.manager.team_id),
             now=now,
             on_issue_set_aside=on_issue_set_aside,
+            already_copied_seqs=already_copied_seqs,
         )
 
     monkeypatch.setattr(gw_mod, "_drain_legacy_work_stream_live", _fake_drain_live)
@@ -1493,7 +1541,8 @@ def test_c66_mid_drain_failure_persists_pending_report_before_delete_and_recover
     assert result.notice_stored is True
     assert not has_pending_gateway_work_report(config)
     assert gateway_work_upgrade_done(config)
-    assert fake_js.streams[work_stream] == {}
+    assert work_stream not in fake_js.streams
+    assert result.counts.legacy_streams_deleted == 1
 
     notices = [
         n
@@ -1516,8 +1565,12 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
     """Verify F4 (_row_values on DatabaseRow), F5 (real 'user_req' envelopes on agent subject),
     F6 (mapper.durable_name(f'lead_{team_id}') across prefixes), and F22 (AutomationMessage cleanup)."""
 
-    from custom_transport.subjects import NatsSubjectMapper
-    from instance_upgrades.gateway_work import _delete_obsolete_lead_consumers, _row_values
+    from instance_upgrades.gateway_work import (
+        _delete_obsolete_lead_consumers,
+        _legacy_durable_name,
+        _row_values,
+        legacy_work_stream_name,
+    )
     from storage.postgres_connection import DatabaseRow
 
     # F4: _row_values extracts positional values from PostgreSQL DatabaseRow mappings (not column names).
@@ -1533,12 +1586,8 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
         msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
     )
     assert json.loads(real_task.model_dump_json())["msg_meta"]["requester_type"] == "user_req"
-    moved_t, cls_t = classify_legacy_work_message(
-        subject="ua.agent.lead_1.work",
-        raw_bytes=real_task.model_dump_json().encode("utf-8"),
-        prefix="ua",
-    )
-    assert (moved_t, cls_t) == (True, "Task")
+    cls_t = classify_legacy_work_message(real_task.model_dump_json().encode("utf-8"))
+    assert cls_t == "Task"
 
     real_answer = MessageEnvelope(
         msg_content=TaskQuery(
@@ -1550,22 +1599,20 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
         msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
         msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
     )
-    moved_q, cls_q = classify_legacy_work_message(
-        subject="ua.agent.lead_1.work",
-        raw_bytes=real_answer.model_dump_json().encode("utf-8"),
-        prefix="ua",
-    )
-    assert (moved_q, cls_q) == (True, "TaskQuery")
+    cls_q = classify_legacy_work_message(real_answer.model_dump_json().encode("utf-8"))
+    assert cls_q == "TaskQuery"
 
-    # F6: _delete_obsolete_lead_consumers deletes mapper.durable_name(f"lead_{team_id}") across prefixes.
+    # F6: _delete_obsolete_lead_consumers deletes the legacy lead durable consumer across prefixes.
+    from instance_upgrades.gateway_work import _legacy_prefix
+
     for prefix, team_id in (("ua", "team_1"), ("", "team_1"), ("prod.v1", "team-alpha")):
-        mapper = NatsSubjectMapper(team_id=team_id, subject_prefix=prefix or None)
-        actual_pre6a = mapper.durable_name(f"lead_{team_id}")
+        effective_prefix = _legacy_prefix(team_id, prefix or None)
+        actual_pre6a = _legacy_durable_name(f"{effective_prefix}_lead_{team_id}")
         js = _FakeStreamJS()
-        work_stream = mapper.work_stream_name
+        work_stream = legacy_work_stream_name(team_id, subject_prefix=prefix or None)
         js.consumers[work_stream] = {actual_pre6a, "worker_keep"}
         deleted = await _delete_obsolete_lead_consumers(
-            js, work_stream=work_stream, team_id=team_id, mapper=mapper
+            js, work_stream=work_stream, team_id=team_id, prefix=effective_prefix
         )
         assert deleted == 1
         assert js.consumers[work_stream] == {"worker_keep"}
@@ -1583,9 +1630,7 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
             },
         }
     ).encode("utf-8")
-    for subj in ("ua.agent.lead_1.work", "ua.type.worker_1.work", "ua.gateway.gw_resp.response"):
-        moved_a, cls_a = classify_legacy_work_message(subject=subj, raw_bytes=auto_bytes, prefix="ua")
-        assert (moved_a, cls_a) == (True, "AutomationMessage")
+    assert classify_legacy_work_message(auto_bytes) == "AutomationMessage"
 
     config = _make_config(tmp_path / "f22_auto")
     mgr_path = Path(config.manager_storage_settings.sqlite_path or "")
@@ -1627,9 +1672,7 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
     SecureCredentialCollectionResult/ToolSetupResultV1/delegate rows, removes only retired
     SignupAutomationResult, and becomes idempotent at stage 2."""
 
-    from instance_upgrades.gateway_work import _infer_legacy_message_class
-
-    # 1. _infer_legacy_message_class distinguishes all 6 classes without message_class using real fields.
+    # 1. classify_legacy_work_message distinguishes all 6 classes without message_class using real fields.
     inferred_cases = [
         ({"credential_request_id": "cr1", "request_type": "request", "service_name": "GH"}, "SecureCredentialCollectionRequest"),
         ({"credential_request_id": "cr1", "status": "credential_stored"}, "SecureCredentialCollectionResult"),
@@ -1641,7 +1684,7 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
     ]
     for content, expected_cls in inferred_cases:
         raw = json.dumps({"msg_content": content}).encode("utf-8")
-        assert _infer_legacy_message_class(raw) == expected_cls
+        assert classify_legacy_work_message(raw) == expected_cls
 
     # 2. Seed an already-upgraded step-6a instance (marker has team_id, NO "stage" key -> stage 1)
     #    with active deferred form/setup results + delegate requests + one retired SignupAutomationResult.
@@ -1735,12 +1778,13 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
 
     nats_drain_calls = 0
 
-    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
         nonlocal nats_drain_calls
         nats_drain_calls += 1
         return (
             1,
             0,
+            2,
             [
                 GatewayWorkUpgradeIssue(
                     category="queued_message_set_aside",
@@ -1779,14 +1823,14 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
         "SignupAutomationRequest",
     ]
 
-    # Second run is a clean no-op at stage 2.
-    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
-        raise AssertionError("stage-2 marker must short-circuit before touching NATS")
+    # Second run is a clean no-op at current stage.
+    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("current-stage marker must short-circuit before touching NATS")
 
     res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
     assert res2.already_done is True
 
-    # Stage 1 -> stage 2 with nothing to set aside or prune emits NO Access Inbox notice.
+    # Stage 1 -> current stage with nothing to set aside or prune emits NO Access Inbox notice.
     # C15: a stage-1 marker alone (without expected-hosts.json or populated DB tables) must
     # still count as existing instance state so launch_headless schedules the NATS drain hook.
     clean_cfg = _make_config(tmp_path / "stage1_clean")
@@ -1799,7 +1843,7 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
     assert prepare_gateway_work_for_launch(clean_cfg, clean_cfg.config_path, {}) is not None
     clean_res = upgrade_gateway_work(
         clean_cfg,
-        drain_work_stream=lambda _c, _n: (0, 0, []),
+        drain_work_stream=lambda _c, _n: (0, 0, 0, []),
         now=NOW,
     )
     assert clean_res.already_done is False
@@ -2024,7 +2068,7 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
             conn.commit()
 
         # Run real PostgreSQL upgrade and verify EVERY table converted!
-        result = upgrade_gateway_work(config, check_nats=False, now=NOW)
+        result = upgrade_gateway_work(config, check_nats=False, mark_nats_clean=True, now=NOW)
         assert result.already_done is False
         assert result.counts.chat_contexts_converted >= 6
         assert result.counts.attachments_converted >= 1
@@ -2121,7 +2165,7 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
                 ),
             )
             conn.commit()
-        stage2_pg = upgrade_gateway_work(config, check_nats=False, now=NOW + timedelta(minutes=2))
+        stage2_pg = upgrade_gateway_work(config, check_nats=False, mark_nats_clean=True, now=NOW + timedelta(minutes=2))
         assert stage2_pg.already_done is False
         assert stage2_pg.counts.deferred_messages_removed == 1
         assert gateway_work_upgrade_done(config)
@@ -2131,8 +2175,10 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
             )
             assert [item["msg_content"]["message_class"] for item in def_stage2] == ["ToolSetupResultV1"]
 
-        # Stage-5 -> stage-6 upgrade on PostgreSQL: insert AccessRequestResolvedV1 + ScheduledMessage,
-        # downgrade marker to stage 5, and verify stage-6 prunes only AccessRequestResolvedV1 with FOR UPDATE.
+        # Stage-5 -> stage-7 upgrade on PostgreSQL: insert AccessRequestResolvedV1 + ScheduledMessage +
+        # ControlInstruction + active protocol-1 Task, downgrade marker to stage 5, and verify stage-7
+        # prunes AccessRequestResolvedV1, ScheduledMessage, and ControlInstruction with FOR UPDATE
+        # while keeping active deferred Task intact!
         config.layout.gateway_work_upgrade_path.write_text(
             json.dumps({"team_id": TEAM, "stage": 5, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
             encoding="utf-8",
@@ -2154,10 +2200,25 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
                                 },
                             },
                             {
-                                "msg_header": {"message_id": "m_stage6_sched"},
+                                "msg_header": {"message_id": "m_stage7_sched"},
                                 "msg_content": {
                                     "message_class": "ScheduledMessage",
-                                    "schedule_id": "sched_pg_6",
+                                    "schedule_id": "sched_pg_7",
+                                },
+                            },
+                            {
+                                "msg_header": {"message_id": "m_stage7_ctrl"},
+                                "msg_content": {
+                                    "message_class": "ControlInstruction",
+                                    "instruction_type": "pause",
+                                },
+                            },
+                            {
+                                "msg_header": {"message_id": "m_keep_task"},
+                                "msg_content": {
+                                    "message_class": "Task",
+                                    "task_id": "t_pg_keep",
+                                    "task_type": "request",
                                 },
                             },
                         ]
@@ -2166,16 +2227,59 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
                 ),
             )
             conn.commit()
-        stage6_pg = upgrade_gateway_work(config, check_nats=False, now=NOW + timedelta(minutes=3))
-        assert stage6_pg.already_done is False
-        assert stage6_pg.counts.deferred_messages_removed == 1
+        stage7_pg = upgrade_gateway_work(config, check_nats=False, mark_nats_clean=True, now=NOW + timedelta(minutes=3))
+        assert stage7_pg.already_done is False
+        assert stage7_pg.counts.deferred_messages_removed == 3
         assert gateway_work_upgrade_done(config)
-        assert json.loads(config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8"))["stage"] == 6
+        assert json.loads(config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8"))["stage"] == CURRENT_UPGRADE_STAGE
         with connect_postgres(dsn) as conn:
-            def_stage6 = json.loads(
+            def_stage7 = json.loads(
                 conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = %s", ("lead_pg",)).fetchone()[0]
             )
-            assert [item["msg_content"]["message_class"] for item in def_stage6] == ["ScheduledMessage"]
+            assert [item["msg_header"]["message_id"] for item in def_stage7] == ["m_keep_task"]
+
+        # Direct Stage-6 -> Stage-7 upgrade on PostgreSQL (TST-6): structural schedule_id-only
+        # ScheduledMessage (without message_class) is pruned while active Task stays intact.
+        config.layout.gateway_work_upgrade_path.write_text(
+            json.dumps({"team_id": TEAM, "stage": 6, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+            encoding="utf-8",
+        )
+        assert not gateway_work_upgrade_done(config)
+        with connect_postgres(dsn) as conn:
+            conn.execute(
+                "UPDATE agent_deferred_messages SET messages_json = %s WHERE owner_agent_id = %s",
+                (
+                    json.dumps(
+                        [
+                            {
+                                "msg_header": {"message_id": "m_stage7_struct_sched"},
+                                "msg_content": {"schedule_id": "sched_pg_struct_only"},
+                            },
+                            {
+                                "msg_header": {"message_id": "m_keep_task_s6"},
+                                "msg_content": {
+                                    "message_class": "Task",
+                                    "task_id": "t_pg_keep_s6",
+                                    "task_type": "request",
+                                },
+                            },
+                        ]
+                    ),
+                    "lead_pg",
+                ),
+            )
+            conn.commit()
+        stage6_to_7_pg = upgrade_gateway_work(
+            config, check_nats=False, mark_nats_clean=True, now=NOW + timedelta(minutes=4)
+        )
+        assert stage6_to_7_pg.already_done is False
+        assert stage6_to_7_pg.counts.deferred_messages_removed == 1
+        assert gateway_work_upgrade_done(config)
+        with connect_postgres(dsn) as conn:
+            def_s67 = json.loads(
+                conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = %s", ("lead_pg",)).fetchone()[0]
+            )
+            assert [item["msg_header"]["message_id"] for item in def_s67] == ["m_keep_task_s6"]
 
         # Verify newly added PostgreSQL repository methods directly on real PostgreSQL!
         # 1. GatewayStateRepository: gateway_scheduled_targets backfill + tool_setup step_id + pending departure refs.
@@ -2584,7 +2688,7 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
 ) -> None:
     """F17 / C23: Upgrading from stage 2 runs the stage-3/4 drain and writes CURRENT_UPGRADE_STAGE."""
 
-    assert CURRENT_UPGRADE_STAGE == 6
+    assert CURRENT_UPGRADE_STAGE == 7
     config = _make_config(tmp_path / "stage2_to_3")
     marker_path = config.layout.gateway_work_upgrade_path
     marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2596,12 +2700,13 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
 
     drain_calls = 0
 
-    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
         nonlocal drain_calls
         drain_calls += 1
         return (
             2,
             0,
+            2,
             [
                 GatewayWorkUpgradeIssue(
                     category="queued_message_set_aside",
@@ -2617,6 +2722,7 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
     assert res.already_done is False
     assert drain_calls == 1
     assert res.counts.queued_messages_set_aside == 2
+    assert res.counts.legacy_streams_deleted == 2
     assert res.counts.deferred_messages_removed == 0
     assert res.counts.chat_contexts_converted == 0
     assert res.counts.expected_hosts_backfilled == 0
@@ -2625,7 +2731,7 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
     assert marker["stage"] == CURRENT_UPGRADE_STAGE
 
     # Second run is a clean idempotent no-op at the current stage.
-    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+    def _forbid_nats(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
         raise AssertionError("current-stage marker must short-circuit before touching NATS")
 
     res2 = upgrade_gateway_work(config, drain_work_stream=_forbid_nats, now=NOW)
@@ -2643,12 +2749,10 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
     4. Migrates legacy runtime_task_custody rows into team_services_task_custody and drops runtime_task_custody.
     5. Is strictly idempotent on re-run."""
 
-    from instance_upgrades.gateway_work import _MOVED_ALWAYS_CLASSES
     from storage.team_custody_repository import TeamCustodyRepository
     from storage.worker_handback_repository import WorkerHandbackRepository
 
-    assert CURRENT_UPGRADE_STAGE == 6
-    assert "WorkerTaskHandbackV1" in _MOVED_ALWAYS_CLASSES
+    assert CURRENT_UPGRADE_STAGE == 7
 
     config = _make_config(tmp_path / "stage3_to_4")
     marker_path = config.layout.gateway_work_upgrade_path
@@ -2756,12 +2860,13 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
 
     drain_calls = 0
 
-    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
         nonlocal drain_calls
         drain_calls += 1
         return (
             1,
             0,
+            2,
             [
                 GatewayWorkUpgradeIssue(
                     category="queued_message_set_aside",
@@ -2804,8 +2909,8 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
     migrated_custody = TeamCustodyRepository(storage).get(TEAM, "task_legacy_custody_s4")
     assert migrated_custody is not None and migrated_custody.holder_agent_id == "worker_legacy"
 
-    def _forbid(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
-        raise AssertionError("stage-4 marker must short-circuit")
+    def _forbid(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        raise AssertionError("current-stage marker must short-circuit")
 
     assert upgrade_gateway_work(config, drain_work_stream=_forbid, now=NOW).already_done is True
 
@@ -2830,29 +2935,18 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
         )
         conn.commit()
     with pytest.raises(RuntimeError, match="Unsettled handback row hb_stage4_bad_received"):
-        upgrade_gateway_work(bad_cfg, drain_work_stream=lambda _c, _n: (0, 0, []), now=NOW)
+        upgrade_gateway_work(bad_cfg, drain_work_stream=lambda _c, _n: (0, 0, 0, []), now=NOW)
 
 
 def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_messages(
     tmp_path: Path,
 ) -> None:
-    """Upgrading from Stage 4 to Stage 6 drains Step 8 and Step 9 moved classes from <P>_WORK and
-    agent_deferred_messages while keeping Step 10 ScheduledMessage untouched, and is idempotent."""
+    """Upgrading from Stage 4 to Stage 7 drains Step 8, Step 9, and Step 10 moved classes from
+    agent_deferred_messages while keeping active protocol 1 Task entries untouched, and is idempotent."""
 
-    from instance_upgrades.gateway_work import _MOVED_ALWAYS_CLASSES
+    assert CURRENT_UPGRADE_STAGE == 7
 
-    assert CURRENT_UPGRADE_STAGE == 6
-    for moved_cls in (
-        "ManagerRuntimeWorkCommand",
-        "PersonStandingCommandV1",
-        "TaskProgressStatus",
-        "TaskStatus",
-        "TaskSteering",
-        "AccessRequestResolvedV1",
-    ):
-        assert moved_cls in _MOVED_ALWAYS_CLASSES
-
-    config = _make_config(tmp_path / "stage4_to_6")
+    config = _make_config(tmp_path / "stage4_to_7")
     marker_path = config.layout.gateway_work_upgrade_path
     marker_path.parent.mkdir(parents=True, exist_ok=True)
     marker_path.write_text(
@@ -2870,8 +2964,9 @@ def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_mess
         {"msg_header": {"message_id": "m_stat"}, "msg_meta": {}, "msg_content": {"message_class": "TaskStatus", "status_type": "request", "task_id": "t1"}},
         {"msg_header": {"message_id": "m_steer"}, "msg_meta": {}, "msg_content": {"message_class": "TaskSteering", "steering_type": "status", "target_task_id": "t1"}},
         {"msg_header": {"message_id": "m_step9"}, "msg_meta": {}, "msg_content": {"message_class": "AccessRequestResolvedV1", "request_id": "req_drop"}},
-        # Step 10 ScheduledMessage must be preserved!
-        {"msg_header": {"message_id": "m_step10"}, "msg_meta": {}, "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_keep"}},
+        {"msg_header": {"message_id": "m_step10"}, "msg_meta": {}, "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_drop"}},
+        # Active protocol 1 Task deferred entry must be preserved!
+        {"msg_header": {"message_id": "m_keep_task"}, "msg_meta": {}, "msg_content": {"message_class": "Task", "task_id": "t_keep", "task_type": "request"}},
     ]
     with connect_sqlite(str(mgr_path)) as conn:
         conn.execute(
@@ -2887,19 +2982,20 @@ def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_mess
 
     drain_calls = 0
 
-    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
         nonlocal drain_calls
         drain_calls += 1
-        return (6, 0, [])
+        return (7, 0, 2, [])
 
     res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
     assert res.already_done is False
     assert drain_calls == 1
-    assert res.counts.queued_messages_set_aside == 6
-    assert res.counts.deferred_messages_removed == 6
+    assert res.counts.queued_messages_set_aside == 7
+    assert res.counts.legacy_streams_deleted == 2
+    assert res.counts.deferred_messages_removed == 7
     assert res.notice_stored is True
     assert gateway_work_upgrade_done(config) is True
-    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == 6
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == CURRENT_UPGRADE_STAGE
 
     notices = [
         n
@@ -2917,6 +3013,7 @@ def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_mess
         "TaskStatus",
         "TaskSteering",
         "AccessRequestResolvedV1",
+        "ScheduledMessage",
     ):
         assert moved_cls in notice_body
 
@@ -2924,12 +3021,12 @@ def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_mess
         remaining = json.loads(
             conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'lead_1'").fetchone()[0]
         )
-    assert [item["msg_header"]["message_id"] for item in remaining] == ["m_step10"]
+    assert [item["msg_header"]["message_id"] for item in remaining] == ["m_keep_task"]
 
-    # Idempotent no-op at Stage 6.
+    # Idempotent no-op at Stage 7.
     res2 = upgrade_gateway_work(
         config,
-        drain_work_stream=lambda _c, _n: (_ for _ in ()).throw(AssertionError("must not run at stage 6")),
+        drain_work_stream=lambda _c, _n: (_ for _ in ()).throw(AssertionError("must not run at stage 7")),
         now=NOW,
     )
     assert res2.already_done is True
@@ -2938,11 +3035,11 @@ def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_mess
 def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request_resolved(
     tmp_path: Path,
 ) -> None:
-    """Step 9 (Stage 6, C06): both Stage-5->6 and 0.9->Stage-6 upgrades prune chat-field-free
-    AccessRequestResolvedV1 deferred rows while preserving Step 10 ScheduledMessage and delegated Task."""
+    """Step 9 & 10 (Stage 7, C03/C06): both Stage-5->7 and 0.9->Stage-7 upgrades prune chat-field-free
+    AccessRequestResolvedV1 and ScheduledMessage deferred rows while preserving active delegated Task."""
 
-    # 1. Stage 5 -> Stage 6 incremental upgrade.
-    cfg_s5 = _make_config(tmp_path / "stage5_to_6")
+    # 1. Stage 5 -> Stage 7 incremental upgrade.
+    cfg_s5 = _make_config(tmp_path / "stage5_to_7")
     marker_s5 = cfg_s5.layout.gateway_work_upgrade_path
     marker_s5.parent.mkdir(parents=True, exist_ok=True)
     marker_s5.write_text(
@@ -2987,24 +3084,26 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
             ("lead_1", "Lead", TEAM, "TeamArchitect", canonical_json(deferred_s5), NOW.isoformat()),
         )
 
-    res_s5 = upgrade_gateway_work(cfg_s5, drain_work_stream=lambda _c, _n: (1, 0, []), now=NOW)
+    res_s5 = upgrade_gateway_work(cfg_s5, drain_work_stream=lambda _c, _n: (1, 0, 2, []), now=NOW)
     assert res_s5.already_done is False
     assert res_s5.counts.queued_messages_set_aside == 1
-    assert res_s5.counts.deferred_messages_removed == 1
+    assert res_s5.counts.legacy_streams_deleted == 2
+    assert res_s5.counts.deferred_messages_removed == 2
     assert res_s5.notice_stored is True
-    assert json.loads(marker_s5.read_text(encoding="utf-8"))["stage"] == 6
+    assert json.loads(marker_s5.read_text(encoding="utf-8"))["stage"] == CURRENT_UPGRADE_STAGE
     with connect_sqlite(str(mgr_s5)) as conn:
         kept_s5 = json.loads(
             conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'lead_1'").fetchone()[0]
         )
-    assert [item["msg_header"]["message_id"] for item in kept_s5] == ["m_sched_1", "m_delegated_1"]
+    assert [item["msg_header"]["message_id"] for item in kept_s5] == ["m_delegated_1"]
 
-    # F12 (TST-4): Verify admin-only GATEWAY_WORK_UPGRADE notice stored in AccessRepository for Stage 5 -> 6.
+    # F12 (TST-4): Verify admin-only GATEWAY_WORK_UPGRADE notice stored in AccessRepository for Stage 5 -> 7.
     s5_access_repo = AccessRepository(cfg_s5.manager_storage_settings)
     s5_admin_notices = [n for n, _read in s5_access_repo.notices_for(TEAM, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))]
     s5_upgrade_notices = [n for n in s5_admin_notices if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE]
     assert len(s5_upgrade_notices) == 1
     assert "m_ar_1" in s5_upgrade_notices[0].summary
+    assert "m_sched_1" in s5_upgrade_notices[0].summary
     assert s5_upgrade_notices[0].recipient_roles == (PERSON_ROLE_ADMIN,)
     assert [
         n
@@ -3012,9 +3111,9 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
         if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
     ] == []
 
-    # 2. C06: 0.9 (prior_stage=0) -> Stage 6 with a chat-field-free AccessRequestResolvedV1 row!
-    #    _convert_agent_deferred_messages's fast-skip guard must NOT skip this row.
-    cfg_09 = _make_config(tmp_path / "from_0_9_to_6")
+    # 2. C06/C03: 0.9 (prior_stage=0) -> Stage 7 with chat-field-free AccessRequestResolvedV1 and
+    #    structural (no message_class) ScheduledMessage rows!
+    cfg_09 = _make_config(tmp_path / "from_0_9_to_7")
     mgr_09 = Path(str(cfg_09.manager_storage_settings.sqlite_path))
     mgr_09.parent.mkdir(parents=True, exist_ok=True)
     chat_free_row = [
@@ -3032,7 +3131,7 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
         {
             "msg_header": {"message_id": "m_09_sched"},
             "msg_meta": {},
-            "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_09"},
+            "msg_content": {"schedule_id": "sched_09_structural"},
         },
         {
             "msg_header": {"message_id": "m_09_delegated"},
@@ -3059,14 +3158,15 @@ def test_stage6_upgrade_from_stage5_and_from_0_9_prunes_chat_free_access_request
 
     res_09 = upgrade_gateway_work(cfg_09, check_nats=False, now=NOW)
     assert res_09.already_done is False
-    assert res_09.counts.deferred_messages_removed == 1
+    assert res_09.counts.deferred_messages_removed == 2
     assert res_09.notice_stored is True
     assert any(issue.reason == "obsolete_wrapper_AccessRequestResolvedV1" for issue in res_09.issues)
+    assert any(issue.reason == "obsolete_wrapper_ScheduledMessage" for issue in res_09.issues)
     with connect_sqlite(str(mgr_09)) as conn:
         kept_09 = json.loads(
             conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'worker_1'").fetchone()[0]
         )
-    assert [item["msg_header"]["message_id"] for item in kept_09] == ["m_09_sched", "m_09_delegated"]
+    assert [item["msg_header"]["message_id"] for item in kept_09] == ["m_09_delegated"]
 
     # F12 (TST-4): Verify admin-only GATEWAY_WORK_UPGRADE notice stored in AccessRepository for 0.9 -> Stage 6.
     s09_access_repo = AccessRepository(cfg_09.manager_storage_settings)
@@ -3092,6 +3192,7 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
     from instance_upgrades.gateway_work import (
         _STAGE5_OBSOLETE_DEFERRED_CLASSES,
         _STAGE6_OBSOLETE_DEFERRED_CLASSES,
+        _STAGE7_OBSOLETE_DEFERRED_CLASSES,
         GatewayWorkUpgradeCounts,
         _remove_obsolete_deferred_messages,
     )
@@ -3198,6 +3299,7 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
     for classes, label in (
         (_STAGE5_OBSOLETE_DEFERRED_CLASSES, "stage-5"),
         (_STAGE6_OBSOLETE_DEFERRED_CLASSES, "stage-6"),
+        (_STAGE7_OBSOLETE_DEFERRED_CLASSES, "stage-7"),
     ):
         pg_sql.clear()
         _remove_obsolete_deferred_messages(
@@ -3219,10 +3321,326 @@ def test_stage5_and_stage6_deferred_cleanup_uses_postgres_for_update_and_rolls_b
             team_id=TEAM,
             counts=GatewayWorkUpgradeCounts(),
             persist_issues=_interrupt_after_update,
-            obsolete_classes=_STAGE6_OBSOLETE_DEFERRED_CLASSES,
-            stage_label="stage-6",
+            obsolete_classes=_STAGE7_OBSOLETE_DEFERRED_CLASSES,
+            stage_label="stage-7",
         )
     assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)
     assert any("UPDATE agent_deferred_messages" in sql for sql in pg_sql)
     assert rollbacks == 1
     assert commits == commits_before
+
+
+@pytest.mark.asyncio
+async def test_stage7_deletes_standalone_dead_letter_or_empty_work_without_joining_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C04/A3: Stage 7 deletes <prefix>_DEAD_LETTER even when <prefix>_WORK is absent,
+    deletes empty <prefix>_WORK + <prefix>_DEAD_LETTER without joining MessageHost,
+    and returns zeros when neither stream exists."""
+
+    from custom_transport.protocol1 import host_runtime
+    from instance_upgrades import gateway_work as gw_mod
+    from instance_upgrades.gateway_work import (
+        _drain_legacy_work_stream_live,
+        legacy_dead_letter_stream_name,
+        legacy_work_stream_name,
+    )
+
+    work_stream = legacy_work_stream_name(TEAM, None)
+    dlq_stream = legacy_dead_letter_stream_name(TEAM, None)
+
+    def _forbid_host_init(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("MessageHost must not join when <prefix>_WORK has no messages to set aside")
+
+    monkeypatch.setattr(host_runtime, "MessageHost", _forbid_host_init)
+
+    async def _run_live(fake_js: _FakeStreamJS) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        cfg = _make_config(tmp_path / f"live_{id(fake_js)}")
+        cfg.transport.nats_servers = ["nats://127.0.0.1:4222"]
+
+        class _StubAdapter:
+            def __init__(self, **_kwargs: Any) -> None:
+                self.nats_connection = SimpleNamespace(jetstream=lambda: fake_js)
+
+            async def connect(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        monkeypatch.setattr("custom_transport.nats_adapter.NatsTransportAdapter", _StubAdapter)
+        return await _drain_legacy_work_stream_live(cfg, now=NOW)
+
+    # 1. Standalone <prefix>_DEAD_LETTER only (work stream absent).
+    js_dlq_only = _FakeStreamJS()
+    js_dlq_only.add_empty_stream(dlq_stream)
+    res1 = await _run_live(js_dlq_only)
+    assert res1 == (0, 0, 1, [])
+    assert js_dlq_only.deleted_streams == [dlq_stream]
+    assert dlq_stream not in js_dlq_only.streams
+
+    # 2. Both <prefix>_WORK (empty) and <prefix>_DEAD_LETTER present.
+    js_both_empty = _FakeStreamJS()
+    js_both_empty.add_empty_stream(work_stream)
+    js_both_empty.add_empty_stream(dlq_stream)
+    res2 = await _run_live(js_both_empty)
+    assert res2 == (0, 0, 2, [])
+    assert js_both_empty.deleted_streams == [work_stream, dlq_stream]
+    assert work_stream not in js_both_empty.streams
+    assert dlq_stream not in js_both_empty.streams
+
+    # 3. Neither stream present.
+    js_neither = _FakeStreamJS()
+    res3 = await _run_live(js_neither)
+    assert res3 == (0, 0, 0, [])
+    assert js_neither.deleted_streams == []
+
+    # Direct drain_legacy_work_stream_with_host also handles DLQ-only cleanly.
+    js_direct_dlq = _FakeStreamJS()
+    js_direct_dlq.add_empty_stream(dlq_stream)
+    res4 = await drain_legacy_work_stream_with_host(
+        js=js_direct_dlq,
+        setter=DeadLetterSetter(_fake_live_host(js_direct_dlq)),
+        team_id=TEAM,
+        subject_prefix=None,
+        now=NOW,
+    )
+    assert res4 == (0, 0, 1, [])
+    assert js_direct_dlq.deleted_streams == [dlq_stream]
+    assert gw_mod.CURRENT_UPGRADE_STAGE == 7
+
+
+def test_stage7_upgrade_from_stage6_prunes_all_remaining_legacy_deferred_classes_and_records_stream_deletions(
+    tmp_path: Path,
+) -> None:
+    """C03/C04/A3: Stage 6 -> Stage 7 prunes every Stage-7 legacy deferred class (including structural
+    ScheduledMessage without message_class), keeps active protocol 1 Task/TaskQuery rows intact,
+    propagates legacy_streams_deleted into GatewayWorkUpgradeCounts.as_dict(), and is idempotent."""
+
+    config = _make_config(tmp_path / "stage6_to_7")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 6, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert gateway_work_upgrade_done(config) is False
+
+    mgr_path = Path(str(config.manager_storage_settings.sqlite_path))
+    mgr_path.parent.mkdir(parents=True, exist_ok=True)
+    deferred_rows = [
+        {"msg_header": {"message_id": "m_ctrl"}, "msg_meta": {}, "msg_content": {"message_class": "ControlInstruction"}},
+        {"msg_header": {"message_id": "m_sched_cls"}, "msg_meta": {}, "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "s1"}},
+        {"msg_header": {"message_id": "m_sched_struct"}, "msg_meta": {}, "msg_content": {"schedule_id": "s2"}},
+        {"msg_header": {"message_id": "m_ret"}, "msg_meta": {}, "msg_content": {"message_class": "RetiredGatewayCommand", "command_id": "c1"}},
+        {"msg_header": {"message_id": "m_mem"}, "msg_meta": {}, "msg_content": {"message_class": "ManagerMemoryCommand", "command_id": "c2"}},
+        {"msg_header": {"message_id": "m_know"}, "msg_meta": {}, "msg_content": {"message_class": "ManagerKnowledgeCommand", "command_id": "c3"}},
+        {"msg_header": {"message_id": "m_top"}, "msg_meta": {}, "msg_content": {"message_class": "ManagerTopicCommand", "command_id": "c4"}},
+        {"msg_header": {"message_id": "m_msch"}, "msg_meta": {}, "msg_content": {"message_class": "ManagerScheduleCommand", "command_id": "c5"}},
+        # Active protocol 1 deferred rows stay intact:
+        {"msg_header": {"message_id": "m_keep_task"}, "msg_meta": {}, "msg_content": {"message_class": "Task", "task_id": "t_keep", "task_type": "request"}},
+        {"msg_header": {"message_id": "m_keep_query"}, "msg_meta": {}, "msg_content": {"message_class": "TaskQuery", "task_query_id": "q_keep", "query_type": "request"}},
+    ]
+    with connect_sqlite(str(mgr_path)) as conn:
+        conn.execute(
+            """CREATE TABLE agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY, owner_agent_name TEXT, team_id TEXT,
+                owner_named_agent_type TEXT, messages_json TEXT NOT NULL, updated_at TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO agent_deferred_messages VALUES (?, ?, ?, ?, ?, ?)",
+            ("lead_1", "Lead", TEAM, "TeamArchitect", canonical_json(deferred_rows), NOW.isoformat()),
+        )
+
+    res = upgrade_gateway_work(config, drain_work_stream=lambda _c, _n: (0, 0, 2, []), now=NOW)
+    assert res.already_done is False
+    assert res.had_legacy_data is True
+    assert res.counts.deferred_messages_removed == 8
+    assert res.counts.legacy_streams_deleted == 2
+    assert res.counts.as_dict()["legacy_streams_deleted"] == 2
+    assert gateway_work_upgrade_done(config) is True
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == 7
+
+    with connect_sqlite(str(mgr_path)) as conn:
+        remaining = json.loads(
+            conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'lead_1'").fetchone()[0]
+        )
+    assert [item["msg_header"]["message_id"] for item in remaining] == ["m_keep_task", "m_keep_query"]
+
+    # Repeat run at Stage 7 is strictly idempotent.
+    res2 = upgrade_gateway_work(
+        config,
+        drain_work_stream=lambda _c, _n: (_ for _ in ()).throw(AssertionError("must not run at stage 7")),
+        now=NOW,
+    )
+    assert res2.already_done is True
+
+
+def test_cli_upgrade_gateway_work_reports_legacy_streams_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C12: assistant_cli _upgrade_gateway_work prints legacy_streams_deleted when only empty streams were deleted."""
+    import argparse
+
+    import assistant_cli
+    from instance_upgrades import gateway_work as gw_upgrade
+
+    config = _make_config(tmp_path / "cli_streams_only")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 6, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+
+    async def _fake_drain_live(*_args: Any, **_kwargs: Any) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        return (0, 0, 2, [])
+
+    monkeypatch.setattr(gw_upgrade, "_drain_legacy_work_stream_live", _fake_drain_live)
+
+    assistant_cli._upgrade_gateway_work(argparse.Namespace(config=str(config.config_path), skip_nats=False))
+    captured = capsys.readouterr()
+    assert "deleted 2 legacy stream(s)." in captured.out
+
+
+@pytest.mark.asyncio
+async def test_f1_stage7_sanitizes_untrusted_message_class_nesting_subject_and_pending_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1 (SEC-1, SEC-2, SEC-3, F-03): untrusted message_class, deep JSON nesting, oversized payloads,
+    and invalid legacy subjects never leak text or crash Stage-7 drain; pending_path stays on disk
+    when notice_stored is False."""
+    from instance_upgrades import gateway_work as gw_mod
+
+    # SEC-1: Free-text, multiline, or oversized message_class never leaks into class label.
+    secret_payload = json.dumps(
+        {"msg_content": {"message_class": "Secret personal SSN 123-45-6789\nInjected line"}}
+    ).encode("utf-8")
+    assert classify_legacy_work_message(secret_payload) == "unknown"
+
+    oversized_payload = json.dumps({"msg_content": {"message_class": "A" * 600_000}}).encode("utf-8")
+    assert classify_legacy_work_message(oversized_payload) == "unreadable"
+
+    # SEC-2: Deeply nested JSON (exceeding byte cap or raising RecursionError) is classified safely as "unreadable".
+    deep_payload = b'{"a":' * 100_000 + b"1" + b"}" * 100_000
+    assert classify_legacy_work_message(deep_payload) == "unreadable"
+
+    def _raise_recursion(*_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("custom_transport.protocol1.dead_letters.json.loads", _raise_recursion)
+        assert classify_legacy_work_message(b'{"a": 1}') == "unreadable"
+
+    # SEC-3: Arbitrary non-conforming legacy subject (invalid chars / >16 segments) is sanitized
+    # so DeadLetterSetter.set_aside -> build_dlq_notice_body succeeds without ValidationError.
+    work_stream = f"{TEAM.upper()}_WORK"
+    js = _FakeStreamJS(dlq_max_bytes=10 * 1024 * 1024)
+    bad_subject = f"{TEAM}.bad/char$subject." + ".".join(f"s{i}" for i in range(20))
+    js.add_work_msg(work_stream, 1, bad_subject, secret_payload)
+    set_aside, _del_c, del_s, issues = await drain_legacy_work_stream_with_host(
+        js=js,
+        setter=DeadLetterSetter(_fake_live_host(js)),
+        team_id=TEAM,
+        subject_prefix=TEAM,
+        now=NOW,
+    )
+    assert set_aside == 1
+    assert del_s == 1
+    assert len(issues) == 1
+    assert "Secret personal SSN" not in issues[0].detail
+    assert "class=unknown" in issues[0].detail
+    notice_publishes = [p for subj, p, _h in js.published if ".dlq.notice." in subj]
+    assert len(notice_publishes) == 1
+    notice_frame = json.loads(notice_publishes[0].decode("utf-8"))
+    assert notice_frame["body"]["original"]["subject"] == f"{TEAM}.invalid_legacy_subject"
+
+    # F-03: pending_path is NOT unlinked if _report_issues returns False (e.g. manager_storage is None).
+    config = _make_config(tmp_path / "pending_guard")
+    pending_path = config.layout.gateway_work_pending_report_path
+    gw_mod._write_pending_report(
+        pending_path,
+        team_id=TEAM,
+        issues=[
+            GatewayWorkUpgradeIssue(
+                category="queued_message_set_aside",
+                table=work_stream,
+                record_id="seq:1",
+                reason="upgrade_old_format",
+                detail="class=Task, copy_id=abc",
+            )
+        ],
+        now=NOW,
+    )
+    gw_mod._write_marker(
+        config.layout.gateway_work_upgrade_path,
+        team_id=TEAM,
+        counts=gw_mod.GatewayWorkUpgradeCounts(),
+        now=NOW,
+        nats_checked=True,
+    )
+    orig_resolve = gw_mod._resolve_storages
+    try:
+        gw_mod._resolve_storages = lambda *_a, **_kw: (None, None)  # type: ignore[assignment]
+        res = upgrade_gateway_work(config, check_nats=False, now=NOW)
+    finally:
+        gw_mod._resolve_storages = orig_resolve
+    assert res.notice_stored is False
+    assert pending_path.is_file(), "pending_path must stay on disk when notice_stored is False"
+
+
+def test_f4_mid_drain_retry_does_not_double_count_already_copied_seq_in_dlq_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4 (CON-5): On retry after a crash between set_aside and delete_msg, _check_dlq_room does not
+    double-count sequences already recorded in pending_report, and _jetstream_delete_message ignores NotFoundError."""
+    import asyncio
+
+    from instance_upgrades import gateway_work as gw_mod
+
+    config = _make_config(tmp_path / "tight_retry")
+    work_stream = f"{TEAM.upper()}_WORK"
+    payload = b"X" * 50_000
+    # 60 KB DLQ limit: fits one 50 KB copy + 4 KB overhead (~54 KB) once, but NOT twice!
+    fake_js = _FakeStreamJS(dlq_max_bytes=60_000, dlq_used_bytes=0)
+    fake_js.add_work_msg(work_stream, 7, f"{TEAM}.agent.lead_1.work", payload)
+    fake_js.fail_delete_seq = 7
+
+    async def _fake_drain_live(
+        cfg: Any,
+        *,
+        now: datetime,
+        on_issue_set_aside: Any = None,
+        already_copied_seqs: frozenset[int] = frozenset(),
+    ) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        return await drain_legacy_work_stream_with_host(
+            js=fake_js,
+            setter=DeadLetterSetter(_fake_live_host(fake_js)),
+            team_id=str(cfg.manager.team_id),
+            subject_prefix=str(cfg.transport.subject_prefix or cfg.manager.team_id),
+            now=now,
+            on_issue_set_aside=on_issue_set_aside,
+            already_copied_seqs=already_copied_seqs,
+        )
+
+    monkeypatch.setattr(gw_mod, "_drain_legacy_work_stream_live", _fake_drain_live)
+
+    # First run writes the copy into UA1_DLQ (using ~52 KB of 60 KB), persists seq:7 to pending_report,
+    # and crashes right before delete_msg(7).
+    with pytest.raises(RuntimeError, match="simulated NATS failure deleting seq 7"):
+        upgrade_gateway_work(config, check_nats=True, now=NOW)
+    assert fake_js.dlq_used_bytes > 50_000
+
+    # Retry succeeds without raising DeadLetterRoomInsufficientError because seq:7 is already copied!
+    fake_js.fail_delete_seq = None
+    res = upgrade_gateway_work(config, check_nats=True, now=NOW)
+    assert res.already_done is False
+    assert res.counts.queued_messages_set_aside == 1
+    assert res.counts.legacy_streams_deleted == 1
+    assert gateway_work_upgrade_done(config)
+
+    # Deleting an already-expired sequence ignores NotFoundError cleanly.
+    asyncio.run(gw_mod._jetstream_delete_message(fake_js, work_stream, 999))

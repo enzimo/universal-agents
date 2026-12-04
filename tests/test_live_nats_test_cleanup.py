@@ -33,9 +33,8 @@ from nats.js.manager import JetStreamManager
 
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.queues import team_queue_streams
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+from custom_transport.nats_adapter import NatsTransportConfig
 from custom_transport.protocol1.contract_files import transport
-from custom_transport.subjects import NatsSubjectMapper
 from runtime_settings.instance_layout import InstanceLayout
 from team_services.process import team_services_profile
 from tests import live_nats_support
@@ -327,12 +326,12 @@ async def test_streams_every_team_shares_under_a_subject_prefix_are_neither_mark
 ) -> None:
     mine, _ = connections
     config = NatsTransportConfig(servers=[server], subject_prefix="ua.shared", storage="memory")
-    adapter = NatsTransportAdapter(config=config, mapper=NatsSubjectMapper(team_id="team_a", subject_prefix="ua.shared"))
-    with deleting_created_streams(config) as ownership:
-        await adapter.connect(reconcile_topology=True)
-        await adapter.close()
-
     created = {"UA_SHARED_WORK", "UA_SHARED_DEAD_LETTER"}
+    with deleting_created_streams(config) as ownership:
+        js = mine.jetstream()
+        await js.add_stream(name="UA_SHARED_WORK", subjects=["ua.shared.work.>"])
+        await js.add_stream(name="UA_SHARED_DEAD_LETTER", subjects=["ua.shared.deadletter.>"])
+
     assert ownership.tried == {}
     assert created <= ownership.shared_names
     assert await _stream_names(mine) == created

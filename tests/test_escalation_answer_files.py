@@ -81,7 +81,6 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType
-from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
@@ -175,7 +174,10 @@ def _sent(agent: Any) -> list[tuple[str, MessageEnvelope]]:
     """Every envelope the agent published, as NATS delivers it, with its routing key."""
 
     return [
-        (call.kwargs["routing_key"], decode_envelope(encode_envelope(call.kwargs["message"])))
+        (
+            call.kwargs["routing_key"],
+            MessageEnvelope.model_validate_json(call.kwargs["message"].model_dump_json()),
+        )
         for call in agent.team_comms.send_message.await_args_list
     ]
 
@@ -317,7 +319,7 @@ class _Team:
 
     async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         del routing_key
-        envelope = decode_envelope(encode_envelope(envelope))
+        envelope = MessageEnvelope.model_validate_json(envelope.model_dump_json())
         content = envelope.msg_content
         if isinstance(content, TaskQuery):
             self.answer = envelope

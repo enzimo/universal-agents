@@ -449,14 +449,8 @@ async def test_the_gateway_service_starts_its_host_on_its_connection_and_closes_
         nats_connection = "the gateway's connection"
         connected = False
 
-        async def connect(self, *, reconcile_topology: bool = False) -> None:
+        async def connect(self) -> None:
             events.append(("connect", None))
-
-        async def subscribe_route(self, **_: Any) -> None:
-            return None
-
-        async def subscribe_subject(self, **_: Any) -> None:
-            return None
 
         async def close(self) -> None:
             events.append(("adapter closed", None))
@@ -471,12 +465,9 @@ async def test_the_gateway_service_starts_its_host_on_its_connection_and_closes_
             events.append(("host closed", None))
             raise RuntimeError("the host failed to stop")
 
-    async def handler(_envelope: Any) -> None:
-        return None
-
     runtime = NatsGatewayManagerRuntime.from_gateway_config(_config(tmp_path, prepared=True), adapter=_Adapter(),
                                                             message_host=_Host())
-    await runtime.connect(on_response=handler)
+    await runtime.connect()
     assert events[-1] == ("host started", "the gateway's connection")
     with pytest.raises(RuntimeError, match="failed to stop"):
         await runtime.close()
