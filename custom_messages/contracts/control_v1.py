@@ -462,6 +462,7 @@ class PinnedMemoryFactPayload(BaseModel):
     canonical_user_id: str = ""
     memory_id: int = Field(ge=1)
     fact_text: str
+    summary_text: Optional[str] = None
     valid_from_utc: str
     invalid_after_utc: Optional[str] = None
     tags: List[str] = Field(default_factory=list)

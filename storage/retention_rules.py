@@ -86,10 +86,11 @@ RETENTION_RULES: tuple[RetentionRule, ...] = (
         owner=RetentionProcess.MANAGER,
         timestamp_column="COALESCE(updated_at, created_at)",
         eligibility=(
-            "requester_type = 'timer_req' and terminal-quiet delivery_state "
-            "(suppressed/not_applicable) and finished task_status older than cutoff; "
-            "deletes matching completed_tasks, conversation_turn_tags, task_turn_deltas, "
-            "task_state_snapshots, and emptied timer-only conversation_threads"
+            "(requester_type = 'timer_req' or delivery_mode = 'memory_review') and "
+            "terminal-quiet delivery_state (suppressed/not_applicable) and finished "
+            "task_status older than cutoff; deletes matching completed_tasks, "
+            "conversation_turn_tags, task_turn_deltas, task_state_snapshots, "
+            "and emptied timer-only or memory-review-only conversation_threads"
         ),
         setting_group=RetentionSettingGroup.QUIET_SCHEDULED_RUNS,
         default_days=DEFAULT_QUIET_SCHEDULED_RUNS_DAYS,

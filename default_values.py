@@ -8,6 +8,12 @@ from typing import Any, Generic, Optional, TypeVar
 from custom_messages.contracts.authorization_presentation_mode import (
     AuthorizationPresentationMode,
 )
+from runtime_settings.memory import (
+    DEFAULT_FACT_SUMMARY_MAX_CHARS,
+    DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    FACT_SUMMARY_MAX_CHARS_KEY,
+    FACT_SUMMARY_MIN_CHARS_KEY,
+)
 from runtime_settings.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE
 from storage.backends import STORAGE_BACKEND_SQLITE
@@ -658,6 +664,8 @@ class AgentDefaultValues:
                 "claim_ttl_seconds": 300,
                 "memreview_agent_count": 2,
                 "review_task_ttl_seconds": 14400,
+                FACT_SUMMARY_MIN_CHARS_KEY: DEFAULT_FACT_SUMMARY_MIN_CHARS,
+                FACT_SUMMARY_MAX_CHARS_KEY: DEFAULT_FACT_SUMMARY_MAX_CHARS,
             },
             "notifications": {
                 "quiet_hours_aware": True,

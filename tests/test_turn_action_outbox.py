@@ -3345,3 +3345,72 @@ def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> 
     reloaded.restore_runtime_state()
     assert reloaded.get_turn_action_batch(batch.batch_id) is not None
     assert reloaded.read_runtime_resume_directive(parent.task_id) is None
+
+
+@pytest.mark.parametrize("explicit_suppress", [False, True])
+@pytest.mark.parametrize(
+    "requester_type",
+    [RequesterType.AGENT_REQUESTER, RequesterType.TIMER_REQUESTER],
+)
+def test_suppressed_memory_review_outbox_closes_protocol1_custody(
+    tmp_path,
+    explicit_suppress: bool,
+    requester_type: RequesterType,
+) -> None:
+    """Outbox execution of a no-reply memory review task closes Protocol 1 custody without legacy transport."""
+    from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
+
+    manager = _make_task_manager(tmp_path, owner_id="memreview_1")
+    task = Task(
+        task_id="task_memory_review_outbox",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Summarize long facts.",
+    )
+    header = MessageHeader(
+        from_agent_id="lead_1",
+        to_routing_path="memreview_1",
+        response_routing_key="lead_1",
+    )
+    meta = MessageMeta(
+        from_agent_name="lead_1",
+        requester_type=requester_type,
+        is_response_requested=False,
+        gateway_context=GatewayContext(delivery_mode=MEMORY_REVIEW_DELIVERY_MODE),
+    )
+    assert manager.add_task(task, header, meta, owner_person_id=None)
+    assert manager.get_next_task_to_process() == task.task_id
+    assert manager.update_main_task_state(task.task_id, ProgressState.IN_PROGRESS, _now())
+    bind_task(task.task_id)
+
+    agent = _make_agent(tmp_path, task_manager=manager)
+    sent_results: list[dict] = []
+    closed_tasks: list[str] = []
+
+    async def _send_result(**kwargs) -> None:
+        sent_results.append(kwargs)
+
+    agent._protocol1_work_bridge = SimpleNamespace(send_delegated_task_result=_send_result)
+    agent._protocol1_custody_coordinator = SimpleNamespace(record_task_closed=closed_tasks.append)
+
+    action: dict = {"action_type": "task_response", "task": {"answer": "Done."}}
+    if explicit_suppress:
+        action["suppress_outbound_dispatch"] = True
+    decision = ModelAgentTurnDecision.model_validate({"actions": [action]}).to_runtime_decision()
+    info = manager.get_task_info(task.task_id)
+    assert info is not None
+
+    asyncio.run(
+        agent._execute_turn_decision_outbox(
+            decision=decision,
+            incoming_content=task,
+            incoming_header=info.header,
+            incoming_meta=info.meta,
+        )
+    )
+
+    assert len(sent_results) == 1
+    assert sent_results[0]["requester_agent_id"] == "lead_1"
+    assert sent_results[0]["task"].task_id == task.task_id
+    assert closed_tasks == [task.task_id]
+    assert agent.team_comms.send_message.await_count == 0
+    assert manager.get_task_info(task.task_id) is None

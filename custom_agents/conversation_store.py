@@ -155,8 +155,16 @@ class ConversationStore:
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]:
         return self._repository.get_turn_by_task_id(task_id)
 
-    def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]:
-        return self._repository.get_latest_task_link(conversation_id)
+    def get_latest_task_link(
+        self,
+        conversation_id: str,
+        *,
+        include_memory_review_turns: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        return self._repository.get_latest_task_link(
+            conversation_id,
+            include_memory_review_turns=include_memory_review_turns,
+        )
 
     def append_turn(
         self,
@@ -328,6 +336,7 @@ class ConversationStore:
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]:
         return self._repository.get_conversation_turns(
             conversation_id=conversation_id,
@@ -335,6 +344,7 @@ class ConversationStore:
             limit=limit,
             created_after=created_after,
             created_before=created_before,
+            include_memory_review_turns=include_memory_review_turns,
         )
 
     def get_recent_turns(
@@ -343,12 +353,14 @@ class ConversationStore:
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
         after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         return self._repository.get_recent_turns(
             conversation_id,
             limit=limit,
             include_pending_delivery=include_pending_delivery,
+            include_memory_review_turns=include_memory_review_turns,
             after_turn_index=after_turn_index,
         )
 
@@ -356,7 +368,7 @@ class ConversationStore:
         thread = self.get_thread(conversation_id)
         if not thread:
             return {"error": f"Conversation {conversation_id} not found"}
-        turns = self.get_recent_turns(conversation_id)
+        turns = self.get_recent_turns(conversation_id, include_memory_review_turns=False)
         return {
             "thread": thread,
             "turn_count": len(turns),

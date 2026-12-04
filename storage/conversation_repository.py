@@ -10,13 +10,14 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from pathlib import Path
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Iterator, Optional, Protocol
 
 from custom_agents.conversation_delivery_states import (
     MODEL_VISIBLE_TIMER_DELIVERY_STATES,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from id_generation import new_id
 from topic_tags import TOPIC_TAG_MAX, normalize_topic_tag, normalize_topic_tags
 from storage.operation_outcomes import (
@@ -98,12 +99,31 @@ def enum_value(value: Any) -> Optional[str]:
     return getattr(value, "value", value)
 
 
+def is_memory_review_turn(
+    turn: Optional[Mapping[str, Any]] = None,
+    *,
+    owner_named_agent_type: Optional[str] = None,
+    delivery_mode: Optional[str] = None,
+) -> bool:
+    """Return True when a turn is a memory-review turn, decided by trusted runtime fields only."""
+    if turn is not None:
+        owner = turn.get("owner_named_agent_type")
+        mode = turn.get("delivery_mode")
+    else:
+        owner = owner_named_agent_type
+        mode = delivery_mode
+    return (
+        owner == MEMORY_REVIEW_AGENT_TYPE
+        or mode == MEMORY_REVIEW_DELIVERY_MODE
+    )
+
+
 def _memory_review_initial_status(
     *,
     memory_review_status: Optional[str],
     requester_type: Optional[str],
     owner_named_agent_type: Optional[str],
-    problem_text: str,
+    delivery_mode: Optional[str],
 ) -> str:
     explicit_status = enum_value(memory_review_status)
     if explicit_status:
@@ -114,9 +134,10 @@ def _memory_review_initial_status(
     requester_value = enum_value(requester_type)
     if requester_value is not None and requester_value != "user_req":
         return TURN_MEMORY_REVIEW_IGNORED
-    if owner_named_agent_type == MEMORY_REVIEW_AGENT_TYPE:
-        return TURN_MEMORY_REVIEW_IGNORED
-    if str(problem_text or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX):
+    if is_memory_review_turn(
+        owner_named_agent_type=owner_named_agent_type,
+        delivery_mode=delivery_mode,
+    ):
         return TURN_MEMORY_REVIEW_IGNORED
     return TURN_MEMORY_REVIEW_UNREVIEWED
 
@@ -127,9 +148,7 @@ def _is_memory_review_source_turn(turn: dict[str, Any]) -> bool:
     requester_type = enum_value(turn.get("requester_type"))
     if requester_type is not None and requester_type != "user_req":
         return False
-    if turn.get("owner_named_agent_type") == MEMORY_REVIEW_AGENT_TYPE:
-        return False
-    if str(turn.get("problem_text") or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX):
+    if is_memory_review_turn(turn):
         return False
     return True
 
@@ -170,13 +189,20 @@ TURN_MEMORY_REVIEW_IGNORED = "ignored"
 
 MEMORY_REVIEW_AGENT_TYPE = "MemReviewAgent"
 MEMORY_REVIEW_PROMPT_PREFIX = "Review the queued memory job below."
-MEMORY_REVIEW_PROMPT_LIKE_PATTERN = f"{MEMORY_REVIEW_PROMPT_PREFIX}%"
-def _memory_review_eligible_turn_sql(bind: str) -> str:
+
+
+def _exclude_memory_review_turns_sql() -> str:
     return f"""
-                  AND (requester_type IS NULL OR requester_type = 'user_req')
-                  AND COALESCE(owner_named_agent_type, '') <> 'MemReviewAgent'
-                  AND (problem_text IS NULL OR problem_text NOT LIKE {bind})
+                  AND COALESCE(owner_named_agent_type, '') <> '{MEMORY_REVIEW_AGENT_TYPE}'
+                  AND COALESCE(delivery_mode, '') <> '{MEMORY_REVIEW_DELIVERY_MODE}'
 """
+
+
+def _memory_review_eligible_turn_sql() -> str:
+    return (
+        "\n                  AND (requester_type IS NULL OR requester_type = 'user_req')"
+        + _exclude_memory_review_turns_sql()
+    )
 VALID_TURN_MEMORY_REVIEW_STATUSES = {
     TURN_MEMORY_REVIEW_UNREVIEWED,
     TURN_MEMORY_REVIEW_QUEUED,
@@ -255,7 +281,12 @@ class ConversationRepository(Protocol):
 
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]: ...
 
-    def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]: ...
+    def get_latest_task_link(
+        self,
+        conversation_id: str,
+        *,
+        include_memory_review_turns: bool = False,
+    ) -> Optional[dict[str, Any]]: ...
 
     def append_turn(
         self,
@@ -369,6 +400,7 @@ class ConversationRepository(Protocol):
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]: ...
 
     def get_recent_turns(
@@ -377,6 +409,7 @@ class ConversationRepository(Protocol):
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
         after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]: ...
 
@@ -1097,13 +1130,20 @@ class _RelationalConversationRepository:
             ).fetchone()
         return self._row_to_turn(row) if row else None
 
-    def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]:
+    def get_latest_task_link(
+        self,
+        conversation_id: str,
+        *,
+        include_memory_review_turns: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        review_filter = "" if include_memory_review_turns else _exclude_memory_review_turns_sql()
         with self._connect() as conn:
             row = conn.execute(
                 f"""
                 SELECT {TURN_SELECT_COLUMNS}
                 FROM conversation_task_links
                 WHERE conversation_id = {self._dialect.bind}
+                {review_filter}
                 ORDER BY turn_index DESC
                 LIMIT 1
                 """,
@@ -1223,7 +1263,11 @@ class _RelationalConversationRepository:
             memory_review_status=memory_review_status,
             requester_type=requester_type,
             owner_named_agent_type=owner_named_agent_type,
-            problem_text=problem_text,
+            delivery_mode=delivery_mode,
+        )
+        review_turn = is_memory_review_turn(
+            owner_named_agent_type=owner_named_agent_type,
+            delivery_mode=delivery_mode,
         )
         # Only the caller's verified owner counts, never the gateway context's
         # claim (custom_agents.conversation_runtime).
@@ -1289,18 +1333,19 @@ class _RelationalConversationRepository:
                     now_ts,
                 ),
             )
-            conn.execute(
-                f"""
-                UPDATE conversation_threads
-                SET latest_task_id = {self._dialect.bind},
-                    updated_at = {self._dialect.bind},
-                    status = {self._dialect.bind},
-                    root_task_id = COALESCE(root_task_id, {self._dialect.bind}),
-                    owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind})
-                WHERE conversation_id = {self._dialect.bind}
-                """,
-                (task_id, now_ts, task_status, task_id, resolved_owner, conversation_id),
-            )
+            if not review_turn:
+                conn.execute(
+                    f"""
+                    UPDATE conversation_threads
+                    SET latest_task_id = {self._dialect.bind},
+                        updated_at = {self._dialect.bind},
+                        status = {self._dialect.bind},
+                        root_task_id = COALESCE(root_task_id, {self._dialect.bind}),
+                        owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind})
+                    WHERE conversation_id = {self._dialect.bind}
+                    """,
+                    (task_id, now_ts, task_status, task_id, resolved_owner, conversation_id),
+                )
             conn.commit()
         return self.get_turn_by_task_id(task_id) or {}
 
@@ -1619,14 +1664,15 @@ class _RelationalConversationRepository:
                     task_id,
                 ),
             )
-            conn.execute(
-                f"""
-                UPDATE conversation_threads
-                SET latest_task_id = {self._dialect.bind}, updated_at = {self._dialect.bind}, status = {self._dialect.bind}
-                WHERE conversation_id = {self._dialect.bind}
-                """,
-                (task_id, now_ts, task_status, turn["conversation_id"]),
-            )
+            if not is_memory_review_turn(turn):
+                conn.execute(
+                    f"""
+                    UPDATE conversation_threads
+                    SET latest_task_id = {self._dialect.bind}, updated_at = {self._dialect.bind}, status = {self._dialect.bind}
+                    WHERE conversation_id = {self._dialect.bind}
+                    """,
+                    (task_id, now_ts, task_status, turn["conversation_id"]),
+                )
             conn.commit()
         return self.get_turn_by_task_id(task_id)
 
@@ -1811,6 +1857,7 @@ class _RelationalConversationRepository:
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]:
         safe_start = max(1, start_turn)
         safe_limit = max(1, min(limit, 200))
@@ -1837,6 +1884,8 @@ class _RelationalConversationRepository:
         if normalized_before:
             query += f" AND created_at {before_op} {self._dialect.bind}"
             params.append(normalized_before)
+        if not include_memory_review_turns:
+            query += _exclude_memory_review_turns_sql()
         query += f" ORDER BY turn_index ASC LIMIT {self._dialect.bind}"
         params.append(safe_limit)
 
@@ -1850,6 +1899,7 @@ class _RelationalConversationRepository:
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
         after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         query = f"""
@@ -1872,6 +1922,8 @@ class _RelationalConversationRepository:
             )
             """.format(placeholders=placeholders)
             params.extend(visible_states)
+        if not include_memory_review_turns:
+            query += _exclude_memory_review_turns_sql()
         if limit is not None:
             query = (
                 "SELECT * FROM ("
@@ -1896,6 +1948,7 @@ class _RelationalConversationRepository:
     ) -> Optional[dict[str, Any]]:
         safe_max = max(1, min(int(max_unreviewed_turns or 1), 200))
         safe_overlap = max(0, min(int(overlap_turns or 0), 200))
+        eligible_sql = _memory_review_eligible_turn_sql()
         with self._connect() as conn:
             unreviewed_rows = conn.execute(
                 f"""
@@ -1904,33 +1957,68 @@ class _RelationalConversationRepository:
                 WHERE conversation_id = {self._dialect.bind}
                   AND task_status = 'completed'
                   AND memory_review_status = {self._dialect.bind}
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{eligible_sql}
                 ORDER BY turn_index ASC
                 LIMIT {self._dialect.bind}
                 """,
                 (
                     conversation_id,
                     TURN_MEMORY_REVIEW_UNREVIEWED,
-                    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
                     safe_max,
                 ),
             ).fetchall()
-        if not unreviewed_rows:
-            return None
-        if not allow_partial and len(unreviewed_rows) < safe_max:
-            return None
+            if not unreviewed_rows:
+                return None
+            if not allow_partial and len(unreviewed_rows) < safe_max:
+                return None
 
-        unreviewed_indexes = [int(row["turn_index"]) for row in unreviewed_rows]
-        first_unreviewed = unreviewed_indexes[0]
-        last_unreviewed = unreviewed_indexes[-1]
-        window_start = max(1, first_unreviewed - safe_overlap)
+            unreviewed_indexes = [int(row["turn_index"]) for row in unreviewed_rows]
+            first_unreviewed = unreviewed_indexes[0]
+            last_unreviewed = unreviewed_indexes[-1]
+            overlap_rows = (
+                conn.execute(
+                    f"""
+                    SELECT {TURN_SELECT_COLUMNS}
+                    FROM conversation_task_links
+                    WHERE conversation_id = {self._dialect.bind}
+                      AND turn_index < {self._dialect.bind}
+                      AND task_status = 'completed'
+{eligible_sql}
+                    ORDER BY turn_index DESC
+                    LIMIT {self._dialect.bind}
+                    """,
+                    (conversation_id, first_unreviewed, safe_overlap),
+                ).fetchall()
+                if safe_overlap > 0
+                else []
+            )
+            window_rows = conn.execute(
+                f"""
+                SELECT {TURN_SELECT_COLUMNS}
+                FROM conversation_task_links
+                WHERE conversation_id = {self._dialect.bind}
+                  AND turn_index >= {self._dialect.bind}
+                  AND turn_index <= {self._dialect.bind}
+                  AND task_status = 'completed'
+{eligible_sql}
+                ORDER BY turn_index ASC
+                """,
+                (conversation_id, first_unreviewed, last_unreviewed),
+            ).fetchall()
+
+        overlap_list = [
+            turn
+            for turn in (self._row_to_turn(row) for row in reversed(overlap_rows))
+            if _is_memory_review_source_turn(turn)
+        ]
+        window_list = [
+            turn
+            for turn in (self._row_to_turn(row) for row in window_rows)
+            if _is_memory_review_source_turn(turn)
+        ]
+        turns = overlap_list + window_list
+        window_start = int(overlap_list[0]["turn_index"]) if overlap_list else first_unreviewed
         window_end = last_unreviewed
-        turns = self.get_conversation_turns(
-            conversation_id=conversation_id,
-            start_turn=window_start,
-            limit=(window_end - window_start) + 1,
-        )
-        turns = [turn for turn in turns if _is_memory_review_source_turn(turn)]
         return {
             "conversation_id": conversation_id,
             "window_start_turn": window_start,
@@ -1939,7 +2027,7 @@ class _RelationalConversationRepository:
             "last_unreviewed_turn": last_unreviewed,
             "unreviewed_turn_indexes": unreviewed_indexes,
             "unreviewed_count": len(unreviewed_indexes),
-            "overlap_turns": max(0, first_unreviewed - window_start),
+            "overlap_turns": len(overlap_list),
             "turns": turns,
         }
 
@@ -1967,11 +2055,10 @@ class _RelationalConversationRepository:
             JOIN conversation_task_links tl ON tl.conversation_id = ct.conversation_id
             WHERE tl.task_status = 'completed'
               AND tl.memory_review_status = {self._dialect.bind}
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{_memory_review_eligible_turn_sql()}
         """
         params: list[Any] = [
             TURN_MEMORY_REVIEW_UNREVIEWED,
-            MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
         ]
         if team_id:
             query += f" AND ct.team_id = {self._dialect.bind}"
@@ -2026,7 +2113,7 @@ class _RelationalConversationRepository:
                   AND turn_index BETWEEN {self._dialect.bind} AND {self._dialect.bind}
                   AND task_status = 'completed'
                   AND memory_review_status IN ({self._dialect.bind}, {self._dialect.bind})
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{_memory_review_eligible_turn_sql()}
                 """,
                 (
                     TURN_MEMORY_REVIEW_QUEUED,
@@ -2038,7 +2125,6 @@ class _RelationalConversationRepository:
                     int(end_turn),
                     TURN_MEMORY_REVIEW_UNREVIEWED,
                     TURN_MEMORY_REVIEW_FAILED,
-                    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
                 ),
             )
             conn.commit()
@@ -2070,7 +2156,7 @@ class _RelationalConversationRepository:
                         memory_review_job_id = {self._dialect.bind}
                         OR memory_review_status IN ({self._dialect.bind}, {self._dialect.bind})
                   )
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{_memory_review_eligible_turn_sql()}
                 """,
                 (
                     TURN_MEMORY_REVIEW_REVIEWED,
@@ -2084,7 +2170,6 @@ class _RelationalConversationRepository:
                     review_job_id,
                     TURN_MEMORY_REVIEW_UNREVIEWED,
                     TURN_MEMORY_REVIEW_FAILED,
-                    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
                 ),
             )
             conn.commit()

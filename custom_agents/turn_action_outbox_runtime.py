@@ -30,6 +30,7 @@ from custom_agents.conversation_delivery_states import (
     DELIVERY_STATE_SUPPRESSED,
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -779,9 +780,13 @@ def _should_suppress_unrequested_agent_response(
         and (incoming_content.parent_task_id is None or is_worker_result_report(incoming_meta))
     ):
         return False
+    if getattr(incoming_meta, "is_response_requested", None) is not False:
+        return False
+    requester_type = getattr(incoming_meta, "requester_type", None)
+    delivery_mode = getattr(getattr(incoming_meta, "gateway_context", None), "delivery_mode", None)
     return (
-        getattr(incoming_meta, "requester_type", None) == RequesterType.AGENT_REQUESTER
-        and getattr(incoming_meta, "is_response_requested", None) is False
+        requester_type == RequesterType.AGENT_REQUESTER
+        or delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
     )
 
 
@@ -1926,6 +1931,18 @@ async def _execute_turn_action_record(
             getattr(content, "task_id", None),
             record_id,
         )
+        if local_finalization_task_id is not None:
+            from custom_agents.protocol1_work import close_suppressed_protocol1_task_if_needed
+
+            await close_suppressed_protocol1_task_if_needed(
+                self,
+                incoming_content=incoming_content,
+                incoming_meta=incoming_meta,
+                response_task=content,
+                response_header=header,
+                response_meta=meta,
+                routing_key=routing_key,
+            )
     else:
         if (
             _is_waiting_delegation(content, meta)

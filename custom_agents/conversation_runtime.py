@@ -48,6 +48,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from access_control.ownership import conversation_continuation
 from custom_agents.conversation_attachments import AdmittedRequestFiles
 from custom_agents.conversation_compaction.synopsis import MAX_SYNOPSIS_LIST_ENTRIES
+from custom_agents.conversation_delivery_states import (
+    DELIVERY_STATE_NOT_APPLICABLE,
+    DELIVERY_STATE_PENDING_GATEWAY,
+)
 from custom_agents.conversation_summary import (
     ConversationSummaryGenerator,
     TurnSummaryRequest,
@@ -76,6 +80,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
+from storage.conversation_repository import is_memory_review_turn
 
 logger = logging.getLogger(__name__)
 
@@ -257,10 +262,18 @@ def ensure_task_conversation_context(
     delivery_mode = (
         getattr(gateway_context, "delivery_mode", None) if gateway_context else None
     )
+    review_turn = is_memory_review_turn(
+        owner_named_agent_type=owner_named_agent_type,
+        delivery_mode=delivery_mode,
+    )
     delivery_state = (
-        "pending_gateway"
-        if requester_type == RequesterType.TIMER_REQUESTER
-        else "not_applicable"
+        DELIVERY_STATE_NOT_APPLICABLE
+        if review_turn
+        else (
+            DELIVERY_STATE_PENDING_GATEWAY
+            if requester_type == RequesterType.TIMER_REQUESTER
+            else DELIVERY_STATE_NOT_APPLICABLE
+        )
     )
 
     if followup_to_task_id:
@@ -732,7 +745,11 @@ def _finalize_conversation_turn(
         clarification_summary_text=None,
         tool_artifact_manifest=artifact_manifest,
     )
-    if conversation_compactor is not None and not interrupted:
+    review_turn = is_memory_review_turn(
+        owner_named_agent_type=named_agent_type,
+        delivery_mode=getattr(getattr(task_info.meta, "gateway_context", None), "delivery_mode", None),
+    )
+    if conversation_compactor is not None and not interrupted and not review_turn:
         with summaries_with_person_model(task_info.meta):
             return conversation_compactor.compact_if_needed(
                 store=conversation_store,

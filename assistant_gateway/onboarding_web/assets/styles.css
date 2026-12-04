@@ -4300,6 +4300,7 @@ body.is-theme-customizing {
 }
 
 .memory-fact,
+.memory-summary,
 .memory-meta {
   margin: 0;
 }
@@ -4308,6 +4309,14 @@ body.is-theme-customizing {
   color: var(--ink);
   font-weight: 760;
   line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.memory-summary {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 

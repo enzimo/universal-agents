@@ -1,6 +1,7 @@
 """Config configuration and contracts."""
 
 from __future__ import annotations
+import copy
 import logging
 import os
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ from runtime_settings.legacy_layout import (
 )
 from runtime_settings.appearance import UISettings
 from runtime_settings.common import _normalized_optional_string
+from runtime_settings.memory import validate_agent_type_memory_config
 from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.governance import (
@@ -550,6 +552,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.memory.review.claim_ttl_seconds": "Review-job claim TTL used by MemReview workers.",
     "agent.memory.review.memreview_agent_count": "Default managed MemReview worker count.",
     "agent.memory.review.review_task_ttl_seconds": "MemReview task NATS TTL in seconds.",
+    "agent.memory.review.fact_summary_min_chars": "Facts longer than this many characters are summarized in the background for compact context (minimum 50).",
+    "agent.memory.review.fact_summary_max_chars": "Maximum length in characters of a stored fact summary (minimum 20, maximum 4000, strictly less than fact_summary_min_chars).",
     "agent.memory.notifications": "Memory and topic notice delivery settings.",
     "agent.memory.notifications.quiet_hours_aware": "Route memory/topic notices through quiet-hours-aware gateway delivery.",
     "agent.memory.notifications.active_engagement_grace_seconds": "Grace window for treating a source conversation as actively engaged.",
@@ -2160,6 +2164,25 @@ class GatewayInstanceConfig(BaseModel):
             raise ValueError(
                 "interactive_apps.website has been removed. Use interactive_apps.plugins.builtin.internal_website.settings instead."
             )
+        return value
+
+    @field_validator("agent_types")
+    @classmethod
+    def _validate_merged_agent_type_memory(
+        cls,
+        value: Dict[str, AgentTypeRuntimeSettings],
+        info: Any,
+    ) -> Dict[str, AgentTypeRuntimeSettings]:
+        base_agent = info.data.get("agent")
+        base_memory = (
+            dict(base_agent.memory)
+            if base_agent is not None
+            else copy.deepcopy(AGENT_DEFAULTS.memory.value)
+        )
+        for type_name, type_settings in value.items():
+            if type_settings.agent.memory is None:
+                continue
+            validate_agent_type_memory_config(base_memory, type_name, type_settings.agent.memory)
         return value
 
     @property

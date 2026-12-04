@@ -2,11 +2,72 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from custom_agents.memory_plugins.base import MemoryHydrationSection, MemoryPluginContext
-from custom_agents.memory_plugins.config import plugin_settings
-from custom_agents.pinned_memory_metadata import public_pinned_memory_metadata
+from custom_agents.memory_plugins.config import fact_summary_min_chars, plugin_settings
+from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
+from time_presentation import format_user_date, resolve_user_timezone
 from topic_tags import TopicTagInputError, extract_topic_tags, normalize_topic_tag
+
+FACT_SUMMARY_MARKER = "[summary]"
+
+
+def _single_line_text(value: str) -> str:
+    """Collapse embedded linebreaks into single spaces without truncating text."""
+    return " ".join(part.strip() for part in str(value or "").splitlines() if part.strip())
+
+
+def _format_compact_fact_line(
+    row: Any,
+    *,
+    timezone_name: str | None = None,
+    display_timezone: ZoneInfo | None = None,
+    min_summary_chars: int,
+) -> str:
+    raw_fact = str(row.fact_text or "")
+    single_line_fact = _single_line_text(raw_fact)
+    current_summary = getattr(row, "current_summary_text", None)
+    single_line_summary = _single_line_text(current_summary) if current_summary else ""
+    summarized_text = f"{single_line_summary} {FACT_SUMMARY_MARKER}" if single_line_summary else ""
+    use_summary = (
+        len(raw_fact) > min_summary_chars
+        and bool(single_line_summary)
+        and len(summarized_text) < len(single_line_fact)
+    )
+    rendered_text = summarized_text if use_summary else single_line_fact
+    resolved_timezone = display_timezone if display_timezone is not None else resolve_user_timezone(timezone_name)
+    since_date = format_user_date(row.valid_from_utc, display_timezone=resolved_timezone)
+    if row.invalid_after_utc:
+        until_date = format_user_date(row.invalid_after_utc, display_timezone=resolved_timezone)
+        date_span = f"since {since_date}, until {until_date}"
+    else:
+        date_span = f"since {since_date}"
+    return f"[{row.memory_id}] {rendered_text} ({date_span})"
+
+
+def _render_compact_memory_section(
+    *,
+    heading: str,
+    bank: str,
+    rows: list[Any],
+    timezone_name: str | None,
+    min_summary_chars: int,
+) -> str:
+    display_timezone = resolve_user_timezone(timezone_name)
+    lines = [
+        heading,
+        f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
+    ]
+    for row in rows:
+        lines.append(
+            _format_compact_fact_line(
+                row,
+                display_timezone=display_timezone,
+                min_summary_chars=min_summary_chars,
+            )
+        )
+    return "\n".join(lines)
 
 
 class BaseHydrationPlugin:
@@ -35,7 +96,7 @@ class BaseHydrationPlugin:
 
 
 class CorememHydrationPlugin(BaseHydrationPlugin):
-    plugin_id = "coremem"
+    plugin_id = COREMEM_BANK
     default_priority = 34
     default_pinned = True
     scope_kind = "team_id"
@@ -43,8 +104,8 @@ class CorememHydrationPlugin(BaseHydrationPlugin):
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         return (
             super().enabled(config, context)
-            and bool((config.get("coremem") or {}).get("enabled", True))
-            and bool((config.get("coremem") or {}).get("hydrate_into_context", True))
+            and bool((config.get(COREMEM_BANK) or {}).get("enabled", True))
+            and bool((config.get(COREMEM_BANK) or {}).get("hydrate_into_context", True))
             and bool(context.team_id)
             and context.pinned_memory_repository is not None
         )
@@ -56,25 +117,20 @@ class CorememHydrationPlugin(BaseHydrationPlugin):
         )
         if not rows:
             return []
-        lines = ["## Pinned Memory Context", "", "### Core Memory"]
-        for row in rows:
-            details = [f"valid_from_utc={row.valid_from_utc}"]
-            if row.invalid_after_utc:
-                details.append(f"invalid_after_utc={row.invalid_after_utc}")
-            if row.tags:
-                details.append(f"tags={','.join(row.tags)}")
-            lines.append(f"[{row.memory_id}] {row.fact_text}")
-            lines.append(f"    {'; '.join(details)}")
-            metadata = public_pinned_memory_metadata(row.metadata)
-            if metadata:
-                lines.append(f"    metadata={metadata}")
-        return [self._section(context, name="coremem", text="\n".join(lines), source="PinnedMemoryRepository.list_coremem")]
+        text = _render_compact_memory_section(
+            heading="## Core Memory",
+            bank=COREMEM_BANK,
+            rows=rows,
+            timezone_name=context.request_timezone,
+            min_summary_chars=fact_summary_min_chars(context.config),
+        )
+        return [self._section(context, name=COREMEM_BANK, text=text, source="PinnedMemoryRepository.list_coremem")]
 
 
 class UsermemHydrationPlugin(BaseHydrationPlugin):
     """The verified person's personal facts; none for work for no person (``memory_plugins.base``)."""
 
-    plugin_id = "usermem"
+    plugin_id = USERMEM_BANK
     default_priority = 35
     default_pinned = True
     scope_kind = "canonical_user_id"
@@ -82,8 +138,8 @@ class UsermemHydrationPlugin(BaseHydrationPlugin):
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         return (
             super().enabled(config, context)
-            and bool((config.get("usermem") or {}).get("enabled", True))
-            and bool((config.get("usermem") or {}).get("hydrate_into_context", True))
+            and bool((config.get(USERMEM_BANK) or {}).get("enabled", True))
+            and bool((config.get(USERMEM_BANK) or {}).get("hydrate_into_context", True))
             and bool(context.canonical_user_id)
             and context.pinned_memory_repository is not None
         )
@@ -95,19 +151,14 @@ class UsermemHydrationPlugin(BaseHydrationPlugin):
         )
         if not rows:
             return []
-        lines = ["## User Memory"]
-        for row in rows:
-            details = [f"valid_from_utc={row.valid_from_utc}"]
-            if row.invalid_after_utc:
-                details.append(f"invalid_after_utc={row.invalid_after_utc}")
-            if row.tags:
-                details.append(f"tags={','.join(row.tags)}")
-            lines.append(f"[{row.memory_id}] {row.fact_text}")
-            lines.append(f"    {'; '.join(details)}")
-            metadata = public_pinned_memory_metadata(row.metadata)
-            if metadata:
-                lines.append(f"    metadata={metadata}")
-        return [self._section(context, name="usermem", text="\n".join(lines), source="PinnedMemoryRepository.list_usermem")]
+        text = _render_compact_memory_section(
+            heading="## User Memory",
+            bank=USERMEM_BANK,
+            rows=rows,
+            timezone_name=context.request_timezone,
+            min_summary_chars=fact_summary_min_chars(context.config),
+        )
+        return [self._section(context, name=USERMEM_BANK, text=text, source="PinnedMemoryRepository.list_usermem")]
 
 
 class DomainTopicRecallPlugin(BaseHydrationPlugin):

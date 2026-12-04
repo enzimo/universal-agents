@@ -964,3 +964,49 @@ def test_version_22_export_upgrades_with_team_step_gb_default_and_v23_carries_ch
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     imported_v23 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
     assert imported_v23.gateway.storage_warnings.team_step_gb == 12
+
+
+def test_version_23_export_upgrades_with_fact_summary_defaults_and_v24_carries_choices(
+    tmp_path: Path,
+) -> None:
+    """Settings v24 adds agent.memory.review.fact_summary_min_chars and fact_summary_max_chars."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.agent_types import AgentTypeRuntimeSettings
+
+    class ExportedAsV23(SettingsSection):
+        schema_version = 23
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v23")
+    target = tmp_path / "from-v23"
+    plan = _import(_export(tmp_path / "src-v23", path, ExportedAsV23()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v23 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v23.agent.memory["review"]["fact_summary_min_chars"] == 400
+    assert imported_v23.agent.memory["review"]["fact_summary_max_chars"] == 240
+
+    def set_fact_summary_bounds(config: Any) -> None:
+        config.agent.memory["review"]["fact_summary_min_chars"] = 1000
+        config.agent.memory["review"]["fact_summary_max_chars"] = 300
+        config.agent_types["TeamLead"] = AgentTypeRuntimeSettings.model_validate(
+            {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}
+        )
+
+    path2, _config2 = _old_instance(tmp_path / "src-v24", set_fact_summary_bounds)
+    out2 = _export(tmp_path / "src-v24", path2)
+    carried = {record.dotted: record.value for record in _records(out2)}
+    assert carried["agent.memory.review.fact_summary_min_chars"] == 1000
+    assert carried["agent.memory.review.fact_summary_max_chars"] == 300
+    assert carried["agent_types"]["TeamLead"]["agent"]["memory"]["review"]["fact_summary_max_chars"] == 600
+
+    target2 = tmp_path / "to-v24"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v24 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v24.agent.memory["review"]["fact_summary_min_chars"] == 1000
+    assert imported_v24.agent.memory["review"]["fact_summary_max_chars"] == 300
+    assert imported_v24.agent_types["TeamLead"].agent.memory["review"]["fact_summary_max_chars"] == 600

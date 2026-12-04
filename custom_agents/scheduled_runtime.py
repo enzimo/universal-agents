@@ -35,13 +35,18 @@ from custom_agents.internal_improvement_runtime import (
     enqueue_internal_improvement_job,
 )
 from custom_agents.memory_review_runtime import (
+    CONVERSATION_WINDOW_REVIEW_KIND,
     COREMEM_AUDIT_REVIEW_KIND,
+    FACT_SUMMARY_REVIEW_KIND,
+    MAX_MEMORY_REVIEW_JOB_PICKUPS,
     USERMEM_AUDIT_REVIEW_KIND,
     enqueue_pinned_memory_audit_job,
     enqueue_stale_conversation_review_jobs,
+    handle_failed_memory_review_job,
     memory_review_schedule_kind,
     memory_review_notification_instruction,
 )
+from storage.memory_review_repository import REVIEW_JOB_PICKUP_CAP_ERROR
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.stuck_tasks import report_stuck_tasks
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS, observe_liveness
@@ -965,6 +970,66 @@ async def enqueue_provider_overload_retry(
     return True
 
 
+def _collect_pending_memory_review_job_ids(
+    agent: Any,
+    *,
+    review_kind: str,
+    owner: str,
+    mem_review_agent_type: str,
+    initial_ids: set[str],
+) -> set[str]:
+    allowed_review_kinds = {review_kind}
+    if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
+        allowed_review_kinds.add(FACT_SUMMARY_REVIEW_KIND)
+    known_ids: set[str] = set()
+    seen_ids: set[str] = set()
+    store = agent._memory_review_store
+    for job in store.list_review_jobs(
+        limit=1000,
+        owner_team_id=agent.team_id,
+        owner_named_agent_type=mem_review_agent_type,
+        pending_only=True,
+    ):
+        job_review_kind = job.source_payload.get("review_kind")
+        if not (
+            job.owner_team_id == agent.team_id
+            and job.owner_named_agent_type == mem_review_agent_type
+            and job.status in {"queued", "claimed"}
+            and job_review_kind in allowed_review_kinds
+            and (job_review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
+        ):
+            continue
+        seen_ids.add(job.review_job_id)
+        outcome, updated_job = store.record_review_job_pickup(
+            job.review_job_id,
+            owner_team_id=agent.team_id,
+            owner_named_agent_type=mem_review_agent_type,
+            max_pickups=MAX_MEMORY_REVIEW_JOB_PICKUPS,
+        )
+        if outcome in {"picked", "claimed_active"}:
+            known_ids.add(job.review_job_id)
+        elif outcome == "failed_at_cap":
+            agent._logger.warning(
+                "[%s] Failed unresolved memory review job %s after reaching pickup cap. "
+                "event=memory_review_job_pickup_cap_reached review_job_id=%s review_kind=%s max_pickups=%s",
+                agent.id,
+                job.review_job_id,
+                job.review_job_id,
+                job_review_kind,
+                MAX_MEMORY_REVIEW_JOB_PICKUPS,
+            )
+            handle_failed_memory_review_job(
+                updated_job or job,
+                conversation_store=getattr(agent, "_conversation_store", None),
+                pinned_memory_repository=getattr(agent, "_pinned_memory_repository", None),
+                reason=REVIEW_JOB_PICKUP_CAP_ERROR,
+                count_as_failure=True,
+                logger=getattr(agent, "_logger", None),
+            )
+    known_ids.update(initial_ids - seen_ids)
+    return known_ids
+
+
 def prepare_memory_review_schedule(
     agent: Any,
     schedule_id: str,
@@ -1035,16 +1100,15 @@ def prepare_memory_review_schedule(
 
     # A crash after creating review jobs but before admitting the occurrence
     # must reuse the saved jobs. Claimed jobs are retained for outcome review.
-    known_ids = {job.job_id for job in jobs}
-    for job in agent._memory_review_store.list_review_jobs(limit=1000, owner_team_id=agent.team_id, owner_named_agent_type=MEM_REVIEW_AGENT_TYPE, pending_only=True):
-        if (
-            job.owner_team_id == agent.team_id
-            and job.owner_named_agent_type == MEM_REVIEW_AGENT_TYPE
-            and job.status in {"queued", "claimed"}
-            and job.source_payload.get("review_kind") == review_kind
-            and (review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
-        ):
-            known_ids.add(job.review_job_id)
+    # The person's stale-conversation schedule also picks up pending fact-summary
+    # jobs made for that person whose post-turn dispatch was missed or unsigned.
+    known_ids = _collect_pending_memory_review_job_ids(
+        agent,
+        review_kind=review_kind,
+        owner=owner,
+        mem_review_agent_type=MEM_REVIEW_AGENT_TYPE,
+        initial_ids={job.job_id for job in jobs},
+    )
     prepared = scheduled_message.model_copy(deep=True)
     prepared.payload.problem_statement = (
         "Perform this scheduled memory review locally. Use get_memory_review_job "

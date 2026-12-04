@@ -85,3 +85,35 @@ def test_a_dry_run_plans_the_same_and_writes_nothing(tmp_path: Path) -> None:
 
     assert sum(1 for r in plan.records if r.section == "pinned_memory" and r.outcome is RecordOutcome.IMPORT) == 3
     assert not (target / "instance_config.yaml").exists()
+
+
+def test_derived_fact_summaries_are_omitted_from_transfer(tmp_path: Path) -> None:
+    from assistant_gateway.config import GatewayInstanceConfig
+    from storage.pinned_memory_repository import pinned_memory_record_digest
+
+    old_path = _old_instance(tmp_path)
+    old_config = GatewayInstanceConfig.load(old_path)
+    memory = create_pinned_memory_repository(old_config.manager_storage_settings)
+    long_text = (
+        "Long team procedure that exceeds four hundred characters so the background reviewer "
+        "writes a concise summary for prompt hydration while keeping every detail in storage for "
+        "full-text lookup when needed by any agent working on release tasks, incident response, "
+        "or quarterly operational audits across environments and staging clusters."
+    )
+    created = memory.create_coremem(writer=SYSTEM_MEMORY_WRITER, team_id=TEAM, fact_text=long_text, capacity=10)
+    memory.summarize_coremem(
+        team_id=TEAM,
+        memory_id=created.fact.memory_id,
+        summary_text="Long team procedure for release, incident response, and quarterly audits.",
+        expected_record_digest=pinned_memory_record_digest(created.fact),
+        max_summary_chars=240,
+    )
+
+    _, target = _transfer(tmp_path, old_path)
+
+    new_config = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    arrived = create_pinned_memory_repository(new_config.manager_storage_settings).list_coremem(team_id=TEAM)
+    long_row = next(row for row in arrived if row.fact_text == long_text)
+    assert long_row.summary_text is None
+    assert long_row.summary_source_sha256 is None
+    assert long_row.has_current_summary() is False
