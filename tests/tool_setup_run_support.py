@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,9 +29,10 @@ from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from tests.task_work_support import bind_turn
 from custom_agents import access_request_runtime, access_runtime, task_steering_runtime, tool_setup_runtime
+from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1, AccessReviewChoice
+from custom_messages.contracts.access_v2 import AccessReviewChoice
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -155,13 +157,28 @@ def people_side(agent: Any) -> AccessRequests:
 
 
 async def decide(agent: Any, request_id: str, choice: AccessReviewChoice, person: PersonPrincipal = OWNER) -> None:
-    """A person decides in the Inbox; the gateway tells the agent (ids only)."""
+    """A person decides in the Inbox; ``team_services`` delivers protocol 1 ``access.decision``."""
 
-    people_side(agent).decide(request_id, person, choice)
-    await access_request_runtime.handle_access_request_resolved(
-        agent, message=AccessRequestResolvedV1(message_id=f"m-{request_id}", team_id=TEAM, request_id=request_id),
-        msg_header=MessageHeader(), msg_meta=MessageMeta(),
+    decided = people_side(agent).decide(request_id, person, choice)
+    state = decided.status.value
+    decision = DecodedAccessDecision(
+        request_id=request_id,
+        task_id=str(decided.task_id),
+        state=state,
+        level=decided.level.value if state == "granted" else None,
+        lifetime=decided.lifetime.value if state == "granted" else None,
+        expires_at=None,
+        note=(decided.decision_note or "").strip() or None if state == "denied" else None,
+        withdrawn_by="task_ended" if state == "withdrawn" else None,
+        refused_code="invalid_target" if state == "refused" else None,
+        refused_message=decided.apply_error if state == "refused" else None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
     )
+    await access_request_runtime.handle_access_decision(agent, decision=decision)
 
 
 def the_run(agent: Any, task_id: str = "task-lead") -> Any:

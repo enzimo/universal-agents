@@ -244,7 +244,7 @@ async def test_a_run_seen_ending_twice_at_once_answers_the_paused_turn_once(lead
     pause_on_setup(lead)
     run = ended(lead)
 
-    results = await asyncio.gather(*(tool_setup_run_runtime._resume(lead, run, None, None) for _ in range(2)))
+    results = await asyncio.gather(*(tool_setup_run_runtime._resume(lead, run) for _ in range(2)))
 
     assert sorted(results) == [False, True]
     assert woken == [lead]
@@ -258,7 +258,7 @@ async def test_without_a_live_turn_two_resumes_at_once_queue_the_task_once(lead,
     monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", lambda agent, run: {"status": "ready", "run": run.run_id})
     run = ended(lead)
 
-    results = await asyncio.gather(*(tool_setup_run_runtime._resume(lead, run, None, None) for _ in range(2)))
+    results = await asyncio.gather(*(tool_setup_run_runtime._resume(lead, run) for _ in range(2)))
 
     manager = lead.task_manager
     assert sorted(results) == [False, True]
@@ -576,10 +576,10 @@ async def test_one_task_that_fails_does_not_stop_recovery_for_the_others(lead, w
     lead._interrupted_turn_sessions.clear()
     original = tool_setup_run_runtime._resume
 
-    async def fails_for_the_first(agent, run, header, meta, **kwargs):
+    async def fails_for_the_first(agent, run, **kwargs):
         if run.task_id == TASK:
             raise RuntimeError("database is locked")
-        return await original(agent, run, header, meta, **kwargs)
+        return await original(agent, run, **kwargs)
 
     monkeypatch.setattr(tool_setup_run_runtime, "_resume", fails_for_the_first)
 
@@ -1378,11 +1378,10 @@ async def test_c09_resume_refuses_note_path_while_task_is_executing(lead, woken,
     lead._interrupted_turn_sessions.clear()
     lead.task_manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
     run = run_repository(lead).get("run-1")
-    task_info = lead.task_manager.get_task_info(TASK)
 
     with caplog.at_level(logging.WARNING):
         resumed = await tool_setup_run_runtime._resume(
-            lead, run, task_info.header, task_info.meta, wake=True
+            lead, run, wake=True
         )
 
     assert resumed is False

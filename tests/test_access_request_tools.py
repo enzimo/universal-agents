@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -26,6 +27,7 @@ from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import apply_starter_profile
 from custom_agents import access_request_runtime, access_runtime
+from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     get_human_interaction_blocker,
@@ -37,7 +39,6 @@ from custom_agents.task_steering_runtime import (
     send_interrupt_request_for_result,
 )
 from custom_messages.contracts.access_v2 import (
-    AccessRequestResolvedV1,
     AccessRequestStatus,
     AccessReviewChoice,
     SubjectKind,
@@ -90,6 +91,26 @@ def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     yield resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     forget_task_context_keys()
     set_agent_ref(None)
+
+
+def _decoded_decision(request_id: str, task_id: str, state: str = "granted") -> DecodedAccessDecision:
+    return DecodedAccessDecision(
+        request_id=request_id,
+        task_id=task_id,
+        state=state,
+        level="write" if state == "granted" else None,
+        lifetime="until_revoked" if state == "granted" else None,
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code="invalid_target" if state == "refused" else None,
+        refused_message="refused" if state == "refused" else None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
+    )
 
 
 def a_request(person: PersonPrincipal = OWNER):
@@ -351,31 +372,32 @@ async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(st
     ]
     assert paused[INTERRUPT_WAITS_ON_REQUESTER_KEY] is False
 
-    # A live turn is answered through its interrupt.
+    # A live turn persists its durable recovery directive and stages its interrupt response.
     requests = access_runtime.runtime_requests(worker)
     requests.decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-    steered = AsyncMock()
-    from custom_agents import task_steering_runtime
-
-    original = task_steering_runtime.handle_task_steering_message
-    task_steering_runtime.handle_task_steering_message = steered
-    try:
-        message = AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=request_id)
-        await access_request_runtime.handle_access_request_resolved(
-            worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-        )
-    finally:
-        task_steering_runtime.handle_task_steering_message = original
-    steering = steered.await_args.kwargs["steering"]
+    decision = _decoded_decision(request_id, task_id, "granted")
+    outcome = await access_request_runtime.handle_access_decision(worker, decision=decision)
+    assert outcome == "resumed_live"
+    steering = worker._pending_interrupt_responses[task_id]
     assert steering.interrupt_responses[0]["response"]["status"] == "granted"
+    session = worker._interrupted_turn_sessions[task_id]
+    assert session.pending_recovery_directive
+    assert manager.read_runtime_resume_directive(task_id) == session.pending_recovery_directive
+    # Handler returned before the turn; the retained drain runs it.
+    worker._continue_pending_work.assert_not_awaited()
+    await asyncio.wait_for(worker._pending_work_task, 2)
+    worker._continue_pending_work.assert_awaited()
 
-    # After a restart there is no live turn: the task resumes from a directive.
+    # After a restart there is no live turn: the task resumes from a byte-identical directive (C04 dedupe).
     worker._interrupted_turn_sessions.clear()
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    worker._pending_interrupt_responses.clear()
+    worker._continue_pending_work.reset_mock()
+    worker._pending_work_task = None
+    assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_from_directive"
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    # Byte-identical directive deduplicated to one copy instead of stacking (C04).
+    assert manager.read_runtime_resume_directive(task_id) == session.pending_recovery_directive
     # The decision's handler returned before the turn; the retained drain runs it.
     worker._continue_pending_work.assert_not_awaited()
     await asyncio.wait_for(worker._pending_work_task, 2)
@@ -599,15 +621,13 @@ async def test_a_notice_reaches_the_restarted_agent_of_the_same_type(storage, tm
     worker, request_id, task_id = await _waiting_on_request(storage, tmp_path)
     restarted = _restarted(worker)
     access_runtime.runtime_requests(restarted).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-    message = AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        restarted, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    decision = _decoded_decision(request_id, task_id, "granted")
+    assert await access_request_runtime.handle_access_decision(restarted, decision=decision) == "resumed_from_directive"
     assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
 
     other_type = _restarted(worker)
     other_type.named_agent_type = "PersonalAdminAgent"
-    assert access_request_runtime._decided_request(other_type, message) is None
+    assert access_request_runtime._decided_request_for_decision(other_type, decision) is None
 
 
 @pytest.mark.asyncio
@@ -673,7 +693,6 @@ async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusa
 
     from access_control.decisions import FolderTargetRefused
     from access_control.requests import REFUSED_WHEN_APPLIED
-    from custom_agents import task_steering_runtime
 
     reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
 
@@ -687,15 +706,12 @@ async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusa
     assert refused.status is AccessRequestStatus.REFUSED and refused.apply_error == reason
     assert refused.grant_ids == ()
 
-    # The live turn is answered through its interrupt with the refusal.
-    steered = AsyncMock()
-    monkeypatch.setattr(task_steering_runtime, "handle_task_steering_message", steered)
-    message = AccessRequestResolvedV1(message_id="m-refused", team_id=TEAM, request_id=request_id)
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
-    response = steered.await_args.kwargs["steering"].interrupt_responses[0]["response"]
+    # The live turn is answered through its interrupt with the refusal (and durable recovery directive).
+    decision = _decoded_decision(request_id, task_id, "refused")
+    assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_live"
+    response = worker._pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
     assert response["status"] == "refused" and reason.rstrip(".") in response["reason"]
+    await asyncio.wait_for(worker._pending_work_task, 2)
 
     # The resumed tool call reads the store and returns the refusal; it does not ask again.
     context = Context()
@@ -708,9 +724,9 @@ async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusa
 
     # After a restart there is no live turn: the directive carries the reason.
     worker._interrupted_turn_sessions.clear()
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    worker._pending_interrupt_responses.clear()
+    worker._pending_work_task = None
+    assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_from_directive"
     manager = worker.task_manager
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
@@ -752,10 +768,8 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
     assert requests.decide(refused_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.REFUSED
 
     worker._interrupted_turn_sessions.clear()  # restarted: no live turn
-    message = AccessRequestResolvedV1(message_id="m-batch", team_id=TEAM, request_id=refused_id)
-    await access_request_runtime.handle_access_request_resolved(
-        worker, message=message, msg_header=MessageHeader(), msg_meta=MessageMeta()
-    )
+    decision = _decoded_decision(refused_id, task_id, "refused")
+    assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_from_directive"
 
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED

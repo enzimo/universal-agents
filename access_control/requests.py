@@ -202,6 +202,9 @@ class Decided:
             "decision": self.choice,
             "decision_note": self.note,
             "decided_at_utc": self.at,
+            "keep_hours": self.keep_hours,
+            "decision_keep": self.keep,
+            "decision_hand_on": self.hand_on,
         }
 
 
@@ -935,7 +938,9 @@ class AccessRequests:
         already made.
         """
 
-        if keep_hours is not None and not 1 <= keep_hours <= MAX_REQUEST_HOURS:
+        if keep_hours is not None and (
+            isinstance(keep_hours, bool) or not isinstance(keep_hours, int) or not 1 <= keep_hours <= MAX_REQUEST_HOURS
+        ):
             raise HandDownRefused(f"Keep access for between 1 and {MAX_REQUEST_HOURS} hours, or until removed.")
 
         request = self.waiting_request(request_id)

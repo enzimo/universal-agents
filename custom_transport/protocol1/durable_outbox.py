@@ -50,7 +50,7 @@ from nats.errors import Error as NatsError
 from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.errors import APIError, NoStreamResponseError
 
-from custom_messages.wire.frame import DURABLE, HEADER_ID, HEADER_KIND, HEADER_MSG_ID, sign_frame
+from custom_messages.wire.frame import DURABLE, HEADER_ID, HEADER_KIND, HEADER_MSG_ID, ReplayKey, sign_frame
 from custom_messages.wire.kinds import KINDS, MAX_FRAME_BYTES, MAX_HEADER_BYTES
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.values import parse_timestamp
@@ -68,7 +68,7 @@ from storage.protocol1_durable_repository import (
     OutboxStatus,
     Protocol1DurableOutboxRepository,
 )
-from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,6 +101,22 @@ class DurableFrameTooLarge(DurableOutboxError):
 
 class DurableHeadersTooLarge(DurableOutboxError):
     """Encoded NATS header block exceeds the contract's ``MAX_HEADER_BYTES`` limit."""
+
+
+@dataclass(frozen=True)
+class IdempotentOutboxEntry:
+    """Frame parameters returned lazily by ``publish_or_enqueue_idempotent`` only when signing is needed."""
+
+    team: str
+    body: Mapping[str, Any]
+    audience: Mapping[str, Any]
+    agent: Optional[str] = None
+    authority: Optional[Mapping[str, Any]] = None
+    copy_authority: Optional[Mapping[str, Any]] = None
+    lifetime_seconds: Optional[int] = None
+    correlation: Optional[Mapping[str, Any]] = None
+    traceparent: Optional[str] = None
+    tracestate: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -358,6 +374,17 @@ class Protocol1DurableOutbox:
 
         return self._repo
 
+    @property
+    def partitions(self) -> Optional[int]:
+        """Configured installation partition count, if known."""
+
+        return self._partitions
+
+    def get_entry(self, message_id: str) -> Optional[DurableOutboxEntry]:
+        """Load one persisted outbox entry by primary ``message_id``."""
+
+        return self._repo.get(message_id)
+
     def _is_in_flight(self, message_id: str) -> bool:
         with self._in_flight_lock:
             return message_id in self._in_flight
@@ -553,6 +580,7 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
+        next_attempt_at_utc: Optional[datetime] = None,
     ) -> NewDurableOutboxEntry:
         identity = self._require_identity()
         now = self._clock()
@@ -605,6 +633,7 @@ class Protocol1DurableOutbox:
             copy_headers=None if copy_frame is None else copy_frame.headers,
             copy_frame_text=None if copy_frame is None else copy_frame.frame_text,
             copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
+            next_attempt_at_utc=next_attempt_at_utc,
         )
 
     def _enqueue_entry(
@@ -621,7 +650,9 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
+        next_attempt_at_utc: Optional[datetime] = None,
         deduplicate_unsent: bool = False,
+        deduplicate_published: bool = False,
         signal_wakeup: bool = True,
     ) -> DurableOutboxEntry:
         new_entry = self._prepare_entry(
@@ -636,8 +667,13 @@ class Protocol1DurableOutbox:
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
+            next_attempt_at_utc=next_attempt_at_utc,
         )
-        stored = self._repo.enqueue(new_entry, deduplicate_unsent=deduplicate_unsent)
+        stored = self._repo.enqueue(
+            new_entry,
+            deduplicate_unsent=deduplicate_unsent,
+            deduplicate_published=deduplicate_published,
+        )
         if signal_wakeup:
             self._signal_wakeup()
         return stored
@@ -691,6 +727,7 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
+        next_attempt_at_utc: Optional[datetime] = None,
         signal_wakeup: bool = True,
     ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
         new_entry = self._prepare_entry(
@@ -705,6 +742,7 @@ class Protocol1DurableOutbox:
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
+            next_attempt_at_utc=next_attempt_at_utc,
         )
         status, stored = self._repo.enqueue_with_replay(new_entry, replay_admission)
         if stored is not None and signal_wakeup:
@@ -839,6 +877,87 @@ class Protocol1DurableOutbox:
             if not completed_cleanly:
                 self._signal_wakeup()
 
+    async def publish_or_enqueue_idempotent(
+        self,
+        *,
+        kind: str,
+        idempotency_key: str,
+        build_entry: Callable[[], Awaitable[IdempotentOutboxEntry] | IdempotentOutboxEntry],
+    ) -> PublishAttemptResult:
+        """Reuse a published or active outbox entry for ``idempotency_key``, else lazily sign, enqueue, and publish.
+
+        Checks published and active rows in one query before invoking ``build_entry``, and
+        deduplicates transactionally against both published and active rows inside ``enqueue``
+        so concurrent drainers or callers cannot sign and publish a duplicate frame (F10 / CON-5 / ARC-2).
+        """
+
+        existing = await asyncio.to_thread(
+            self._repo.find_existing_by_idempotency_key,
+            self.owner_scope,
+            kind=kind,
+            idempotency_key=idempotency_key,
+        )
+        if existing is not None:
+            return await self._result_for_existing_idempotent_entry(existing)
+
+        built = build_entry()
+        if inspect.isawaitable(built):
+            built = await built
+        assert isinstance(built, IdempotentOutboxEntry)
+
+        new_entry = self._prepare_entry(
+            kind=kind,
+            team=built.team,
+            body=built.body,
+            audience=built.audience,
+            agent=built.agent,
+            authority=built.authority,
+            copy_authority=built.copy_authority,
+            lifetime_seconds=built.lifetime_seconds,
+            correlation=built.correlation,
+            traceparent=built.traceparent,
+            tracestate=built.tracestate,
+        )
+        stored = await asyncio.to_thread(
+            self._repo.enqueue,
+            new_entry,
+            deduplicate_unsent=True,
+            deduplicate_published=True,
+        )
+        if stored.message_id != new_entry.message_id:
+            return await self._result_for_existing_idempotent_entry(stored)
+
+        completed_cleanly = False
+        try:
+            result = await self.publish_entry(stored.message_id)
+            completed_cleanly = result.published or result.expired
+            return result
+        finally:
+            if not completed_cleanly:
+                self._signal_wakeup()
+
+    async def _result_for_existing_idempotent_entry(
+        self,
+        entry: DurableOutboxEntry,
+    ) -> PublishAttemptResult:
+        if entry.status == STATUS_PUBLISHED:
+            return PublishAttemptResult(
+                entry=entry,
+                status=entry.status,
+                published=True,
+                expired=False,
+            )
+        now = self._clock()
+        if entry.next_attempt_at_utc > now and entry.effective_expires_at_utc > now:
+            return PublishAttemptResult(
+                entry=entry,
+                status=entry.status,
+                published=False,
+                expired=False,
+                reason=entry.last_logged_reason or entry.last_error_code or "retry_scheduled",
+            )
+        return await self.publish_entry(entry.message_id)
+
     async def enqueue_and_publish_with_replay(
         self,
         *,
@@ -854,9 +973,12 @@ class Protocol1DurableOutbox:
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
+        delay_publish_until_utc: Optional[datetime] = None,
     ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
         """Atomically record ``replay_admission`` and enqueue the entry, publishing only when NEW (C24)."""
 
+        now = self._clock()
+        defer_publish = delay_publish_until_utc is not None and delay_publish_until_utc > now
         status, entry = self._enqueue_with_replay_entry(
             replay_admission=replay_admission,
             kind=kind,
@@ -870,15 +992,110 @@ class Protocol1DurableOutbox:
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
+            next_attempt_at_utc=delay_publish_until_utc if defer_publish else None,
             signal_wakeup=False,
         )
         if status is not ReplayStatus.NEW or entry is None:
             return status, None
+        if defer_publish:
+            self._signal_wakeup()
+            return status, PublishAttemptResult(
+                entry=entry,
+                status=entry.status,
+                published=False,
+                expired=False,
+                reason="deferred_duplicate_window",
+            )
         completed_cleanly = False
         try:
             result = await self.publish_entry(entry.message_id)
             completed_cleanly = result.published or result.expired
             return status, result
+        finally:
+            if not completed_cleanly:
+                self._signal_wakeup()
+
+    async def enqueue_and_publish_with_replay_ledger(
+        self,
+        *,
+        replay_ledger: Protocol1ReplayLedger,
+        replay_admission: ReplayAdmission,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+        delay_publish_until_utc: Optional[datetime] = None,
+        replay_lookup: Optional[Callable[[ReplayKey], Optional[str]]] = None,
+    ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
+        """Record ``replay_admission`` and enqueue+publish across shared or separate replay storage (F10 / ARC-1)."""
+
+        if self.shares_storage(replay_ledger.settings):
+            return await self.enqueue_and_publish_with_replay(
+                replay_admission=replay_admission,
+                kind=kind,
+                team=team,
+                body=body,
+                audience=audience,
+                agent=agent,
+                authority=authority,
+                copy_authority=copy_authority,
+                lifetime_seconds=lifetime_seconds,
+                correlation=correlation,
+                traceparent=traceparent,
+                tracestate=tracestate,
+                delay_publish_until_utc=delay_publish_until_utc,
+            )
+
+        existing_digest = (
+            replay_lookup(replay_admission.replay_key)
+            if replay_lookup is not None
+            else await asyncio.to_thread(replay_ledger.lookup, replay_admission.replay_key)
+        )
+        now = self._clock()
+        defer_publish = delay_publish_until_utc is not None and delay_publish_until_utc > now
+        enqueued: Optional[DurableOutboxEntry] = None
+        if existing_digest is None:
+            enqueued = await asyncio.to_thread(
+                self._enqueue_entry,
+                kind=kind,
+                team=team,
+                body=body,
+                audience=audience,
+                agent=agent,
+                authority=authority,
+                copy_authority=copy_authority,
+                lifetime_seconds=lifetime_seconds,
+                correlation=correlation,
+                traceparent=traceparent,
+                tracestate=tracestate,
+                next_attempt_at_utc=delay_publish_until_utc if defer_publish else None,
+                deduplicate_unsent=True,
+                signal_wakeup=False,
+            )
+        status = await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+        if status is not ReplayStatus.NEW or enqueued is None:
+            return status, None
+        if defer_publish:
+            self._signal_wakeup()
+            return status, PublishAttemptResult(
+                entry=enqueued,
+                status=enqueued.status,
+                published=False,
+                expired=False,
+                reason="deferred_duplicate_window",
+            )
+        completed_cleanly = False
+        try:
+            publish_result = await self.publish_entry(enqueued.message_id)
+            completed_cleanly = publish_result.published or publish_result.expired
+            return status, publish_result
         finally:
             if not completed_cleanly:
                 self._signal_wakeup()
@@ -1333,6 +1550,7 @@ __all__ = [
     "DurableHeadersTooLarge",
     "DurableOutboxError",
     "ExpiredCallback",
+    "IdempotentOutboxEntry",
     "JS_ERR_STREAM_FULL",
     "MAX_TRACESTATE_CHARS",
     "OUTBOX_BACKOFF_SECONDS",

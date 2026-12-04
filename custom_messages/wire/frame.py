@@ -34,7 +34,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from pydantic import MISSING, ValidationError
 
 from custom_messages.wire.authority_bindings import (
+    ACCESS_REQUEST_BINDING,
     AUTHORITY_ISSUER_ROLES,
+    GATEWAY_ISSUER_ROLE,
     SCHEDULER_ISSUER_ROLE as SCHEDULE_ISSUER_ROLE,
     is_schedule_permit_binding,
 )
@@ -854,6 +856,25 @@ def verify_authority_token(token: AuthorityToken, fields: Mapping[str, Any], tru
 
     signed = _SignedToken(at, fields, authority_signing_bytes(fields))
     certificate = _token_certificate(signed, trust, AUTHORITY_ISSUER_ROLES, token.audience.team, "a gateway or scheduler", now)
+    if token.bound_to.type == ACCESS_REQUEST_BINDING:
+        if GATEWAY_ISSUER_ROLE not in certificate.roles:
+            raise FrameRefused(
+                "bad_authority",
+                "only a gateway host signs an access_request token",
+                at=at + "/issuer",
+            )
+        if token.schedule_id is not MISSING:
+            raise FrameRefused(
+                "bad_authority",
+                "an access_request token cannot carry schedule_id",
+                at=at + "/schedule_id",
+            )
+        if token.person is MISSING:
+            raise FrameRefused(
+                "bad_authority",
+                "an access_request token must name its deciding person",
+                at=at + "/person",
+            )
     if token.schedule_id is not MISSING and SCHEDULE_ISSUER_ROLE not in certificate.roles:
         raise FrameRefused("bad_authority", "only a scheduler names the schedule a run belongs to", at=at + "/schedule_id")
     if token.person is MISSING and token.schedule_id is MISSING:
@@ -946,6 +967,15 @@ def _verify_binding(raw: Mapping[str, Any], frame: Frame, spec: KindSpec, sender
             allowed = f"only {', '.join(sorted(presenters))} hosts present" if presenters else "no host presents"
             raise FrameRefused("bad_authority", f"{allowed} a token bound to a {bound.type} here",
                                at="/authority/bound_to/type")
+    if bound.type == ACCESS_REQUEST_BINDING and (
+        verified.certificate.installation != sender.installation
+        or verified.certificate.runtime != sender.runtime
+    ):
+        raise FrameRefused(
+            "bad_authority",
+            "an access_request token must be signed by the sending gateway host",
+            at="/authority/issuer",
+        )
     if binding.at is not None:
         verified.require_bound_to(binding.type, str(_pointed(raw, binding.at)))
     return verified

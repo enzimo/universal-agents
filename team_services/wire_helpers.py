@@ -56,23 +56,23 @@ def message_reply(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
 
 
 def valid_record_id(value: Optional[str]) -> Optional[str]:
-    if not value:
+    if not isinstance(value, str):
         return None
-    text = str(value).strip()
+    text = value.strip()
     return text if text and RECORD_ID_RE.fullmatch(text) else None
 
 
 def valid_agent_id(value: Optional[str]) -> Optional[str]:
-    if not value:
+    if not isinstance(value, str):
         return None
-    text = str(value).strip()
+    text = value.strip()
     return text if text and AGENT_ID_RE.fullmatch(text) else None
 
 
 def valid_agent_type(value: Optional[str]) -> Optional[str]:
-    if not value:
+    if not isinstance(value, str):
         return None
-    text = str(value).strip()
+    text = value.strip()
     return text if text and AGENT_TYPE_RE.fullmatch(text) else None
 
 

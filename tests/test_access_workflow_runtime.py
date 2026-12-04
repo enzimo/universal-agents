@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,18 +28,17 @@ from tests.task_work_support import bind_turn
 from custom_agents import access_request_runtime, access_runtime, task_steering_runtime
 from custom_agents.access_workflow_runtime import WorkflowCompletionRefused, defer_workflow_completion
 from custom_agents.access_workflows import workflow_service_for
+from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     clear_answered_blocker,
     get_human_interaction_blocker,
 )
 from custom_messages.contracts.access_v2 import (
-    AccessRequestResolvedV1,
     AccessRequestStatus,
     AccessReviewChoice,
     ChangeApprovalMode,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import ProgressState
 from custom_tools.providers import access_workflows as tools
 from custom_tools.providers.changes import apply_change
@@ -198,6 +198,26 @@ def test_a_batch_is_refused_before_asking_when_a_change_has_no_running_step(lead
     assert store(lead).list_requests(TEAM) == [], "nothing was asked"
 
 
+def _decoded_decision(request_id: str, task_id: str, state: str = "granted") -> DecodedAccessDecision:
+    return DecodedAccessDecision(
+        request_id=request_id,
+        task_id=task_id,
+        state=state,
+        level="write" if state == "granted" else None,
+        lifetime="until_revoked" if state == "granted" else None,
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code=None,
+        refused_message=None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
+    )
+
+
 @pytest.mark.asyncio
 async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided(lead, changes) -> None:
     _workflow_id, _ids, call, raised = start_batch(lead, changes)
@@ -212,26 +232,29 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
     first, second = call.reasons[0]["access_request_ids"]
     assert blocker["kind"] == ACCESS_REQUEST_BLOCKER and blocker["access_request_ids"] == [first, second]
 
-    steered = AsyncMock()
-    original = task_steering_runtime.handle_task_steering_message
-    task_steering_runtime.handle_task_steering_message = steered
-    try:
-        for request_id in (first, second):
-            people_side(lead).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-            await access_request_runtime.handle_access_request_resolved(
-                lead, message=AccessRequestResolvedV1(message_id=f"m-{request_id}", team_id=TEAM, request_id=request_id),
-                msg_header=MessageHeader(), msg_meta=MessageMeta(),
-            )
-            if request_id == first:
-                steered.assert_not_awaited()
-    finally:
-        task_steering_runtime.handle_task_steering_message = original
-    steered.assert_awaited_once()
-    steering = steered.await_args.kwargs["steering"]
+    people_side(lead).decide(first, OWNER, AccessReviewChoice.APPROVE)
+    assert (
+        await access_request_runtime.handle_access_decision(
+            lead, decision=_decoded_decision(first, "task-lead", "granted")
+        )
+        == "batch_waiting"
+    )
+    assert "task-lead" not in getattr(lead, "_pending_interrupt_responses", {})
+
+    people_side(lead).decide(second, OWNER, AccessReviewChoice.APPROVE)
+    assert (
+        await access_request_runtime.handle_access_decision(
+            lead, decision=_decoded_decision(second, "task-lead", "granted")
+        )
+        == "resumed_live"
+    )
+    steering = lead._pending_interrupt_responses["task-lead"]
     assert steering.idempotency_key == f"access_resume:{raised.interrupt.id}"
+    assert lead._interrupted_turn_sessions["task-lead"].pending_recovery_directive
     answered = [(item["interrupt_id"], item["response"]) for item in steering.interrupt_responses]
     assert clear_answered_blocker(manager, "task-lead", answered)
     assert get_human_interaction_blocker(manager, "task-lead") is None
+    await asyncio.wait_for(lead._pending_work_task, 2)
 
 
 @pytest.mark.asyncio
@@ -248,17 +271,21 @@ async def test_after_a_restart_the_task_resumes_from_a_directive_once_the_batch_
     first, second = call.reasons[0]["access_request_ids"]
 
     people_side(lead).decide(first, OWNER, AccessReviewChoice.APPROVE)
-    await access_request_runtime.handle_access_request_resolved(
-        lead, message=AccessRequestResolvedV1(message_id="m1", team_id=TEAM, request_id=first),
-        msg_header=MessageHeader(), msg_meta=MessageMeta(),
+    assert (
+        await access_request_runtime.handle_access_decision(
+            lead, decision=_decoded_decision(first, "task-lead", "granted")
+        )
+        == "batch_waiting"
     )
     assert get_human_interaction_blocker(manager, "task-lead") is not None
     assert manager.get_task_info("task-lead").state == ProgressState.WAITING
 
     people_side(lead).decide(second, OWNER, AccessReviewChoice.DENY)
-    await access_request_runtime.handle_access_request_resolved(
-        lead, message=AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=second),
-        msg_header=MessageHeader(), msg_meta=MessageMeta(),
+    assert (
+        await access_request_runtime.handle_access_decision(
+            lead, decision=_decoded_decision(second, "task-lead", "denied")
+        )
+        == "resumed_from_directive"
     )
     assert get_human_interaction_blocker(manager, "task-lead") is None
     assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED

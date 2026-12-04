@@ -844,7 +844,6 @@ async def test_the_settings_accounts_tab_reads_the_same_rows_as_the_signed_in_pe
     gateway.access_inbox = GatewayAccessInbox(
         settings=replace(access_inbox_settings(config), team_id=TEST_TEAM, storage_settings=links.settings),
         memberships=MembershipRoles(state_store.identity_repository),
-        manager_client=SimpleNamespace(),
         session_repository=state_store.session_repository,
         proactive_session=lambda: None,
         emit_delivery_event=gateway.emit_delivery_event,

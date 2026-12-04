@@ -649,6 +649,14 @@ class Protocol1CustodyCoordinator:
             return None
         return tk.from_holder_agent_id
 
+    def any_pending_takeover_from_holder(self, task_id: str) -> Optional[str]:
+        """Former holder id for any pending takeover (pre-adoption or post-adoption), if any (F2)."""
+
+        tk = self._pending_takeovers.get(task_id)
+        if tk is None:
+            return None
+        return tk.from_holder_agent_id
+
     def buffer_pre_adoption_message(
         self,
         task_id: str,

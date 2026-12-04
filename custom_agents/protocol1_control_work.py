@@ -1,4 +1,4 @@
-"""Agent-side protocol 1 control-plane work: ``task.stop`` and ``task.steer`` (Step 7b, A1/A2/C06/C16-C20).
+"""Agent-side protocol 1 control-plane work: ``task.stop``, ``task.steer``, and ``access.decision`` (Steps 7b–9).
 
 This module owns the codec, verification, and bounded in-memory early-delivery buffering for
 durable control frames arriving on ``work.control.<agent>``:
@@ -43,6 +43,17 @@ durable control frames arriving on ``work.control.<agent>``:
   question resumes the paused turn (C02), other guidance is saved, recorded with its
   files on the request's conversation turn and passed on to delegated subtasks; every
   refusal raises ``DeliveryRefused`` so the team services tell the person (C03).
+- **Access decisions (``access.decision`` from ``team_services``, Step 9 A3, Decision 37):**
+  - Verifies the frame came from this installation's ``team_services`` host (without an agent
+    session) for the expected team and agent (predecessor-aware during gone-agent control
+    draining), quarantining sender/team/audience violations via ``FrameRefused`` (F4).
+  - Checks ``team_services_task_custody`` via ``verify_access_decision_custody``: refuses
+    deposed holders with ``DeliveryRefused("not_holder")``, defers with ``DeferDelivery``
+    while a pre-adoption or post-adoption custody takeover against the recorded holder is
+    still in flight (F2), and clears stale ``ACCESS_REQUEST_BLOCKER`` entries on terminal tasks.
+  - Dispatches decided states to ``access_request_runtime.handle_access_decision`` (which
+    always re-reads ``AccessRequestV1`` from ``AccessRepository`` as source of truth, durably
+    persists recovery directives before JetStream ACK, and integrates with ``set_up_tools``).
 """
 
 from __future__ import annotations
@@ -56,10 +67,11 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Annotated, Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence, get_args, get_origin
 
 from custom_agents.conversation_attachments import task_files_details
 from custom_agents.requester_waits import ANSWER_TAKEN_EVENTS
+from custom_agents.task_human_interaction_blockers import clear_stale_access_blocker
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task, TaskSteering
@@ -72,7 +84,8 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import FrameRefused, VerifiedFrame
+from custom_messages.wire.models import AccessDecisionBody
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.blob_errors import MAX_TASK_ATTACHMENT_BYTES
 from custom_transport.protocol1.blobs import (
@@ -105,6 +118,22 @@ DEFAULT_MAX_STOPPED_TASK_ENTRIES = 4096
 VALID_STEER_ACTIONS = frozenset({"hold", "guidance", "release"})
 VALID_GUIDANCE_SOURCES = frozenset({"lead", "person_as_is", "person_after_timeout"})
 VALID_REPLIED_AUTHORS = frozenset({"assistant", "requester", "other"})
+def _access_decision_states_from_contract() -> frozenset[str]:
+    """Derive valid ``access.decision`` ``status.state`` literals from generated ``AccessDecisionBody`` (ARC-7)."""
+
+    ann: Any = AccessDecisionBody.model_fields["status"].annotation
+    while get_origin(ann) is Annotated:
+        ann = get_args(ann)[0]
+    states: set[str] = set()
+    for member in get_args(ann):
+        state_field = getattr(member, "model_fields", {}).get("state")
+        if state_field is not None:
+            states.update(str(value) for value in get_args(state_field.annotation))
+    return frozenset(states)
+
+
+VALID_ACCESS_DECISION_STATES = _access_decision_states_from_contract()
+PHASE4_CHANGE_DECISION_STATES = frozenset({"change_decided", "change_not_decided"})
 
 STEERING_HOLD_APPLIED_EVENT = "task_steering_hold_applied"
 STEERING_RELEASE_APPLIED_EVENT = "task_steering_release_applied"
@@ -277,6 +306,27 @@ class DecodedTaskSteer:
 
 
 @dataclass(frozen=True)
+class DecodedAccessDecision:
+    """Decoded agent-side representation of a verified protocol 1 ``access.decision`` frame."""
+
+    request_id: str
+    task_id: str
+    state: str
+    level: Optional[str]
+    lifetime: Optional[str]
+    expires_at: Optional[str]
+    note: Optional[str]
+    withdrawn_by: Optional[str]
+    refused_code: Optional[str]
+    refused_message: Optional[str]
+    decider: Optional[str]
+    sender_agent_id: Optional[str]
+    sender_runtime: str
+    sender_is_team_services: bool
+    expires_at_frame: datetime
+
+
+@dataclass(frozen=True)
 class EarlyStopEntry:
     """Bounded buffered ``task.stop`` that arrived before its matching ``task.request``."""
 
@@ -443,6 +493,171 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
         sender_is_lead=is_lead,
         expires_at=expires_at,
     )
+
+
+def _opt_str(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return None
+
+
+def decode_access_decision(verified: VerifiedFrame) -> DecodedAccessDecision:
+    """Decode a verified protocol 1 ``access.decision`` frame."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise ValueError("access.decision frame body must be a mapping")
+    request_id = _opt_str(body.get("request_id"))
+    task_id = _opt_str(body.get("task_id"))
+    if not request_id or not task_id:
+        raise ValueError("access.decision body requires non-empty request_id and task_id")
+    status = body.get("status")
+    if not isinstance(status, Mapping):
+        raise ValueError("access.decision body must include status mapping")
+    state = _opt_str(status.get("state"))
+    if not state or state not in VALID_ACCESS_DECISION_STATES:
+        raise ValueError(f"Unsupported access.decision status.state: {status.get('state')!r}")
+    sender_agent_id, sender_runtime, is_ts, _is_lead = _verified_sender_flags(verified)
+    expires_at_frame = parse_timestamp(str(verified.frame.expires_at))
+    return DecodedAccessDecision(
+        request_id=request_id,
+        task_id=task_id,
+        state=state,
+        level=_opt_str(status.get("level")),
+        lifetime=_opt_str(status.get("lifetime")),
+        expires_at=_opt_str(status.get("expires_at")),
+        note=_opt_str(status.get("note")),
+        withdrawn_by=_opt_str(status.get("by")),
+        refused_code=_opt_str(status.get("code")),
+        refused_message=_opt_str(status.get("message")),
+        decider=_opt_str(status.get("decider")),
+        sender_agent_id=sender_agent_id,
+        sender_runtime=sender_runtime,
+        sender_is_team_services=is_ts,
+        expires_at_frame=expires_at_frame,
+    )
+
+
+def verify_access_decision_sender_and_audience(
+    decoded: DecodedAccessDecision,
+    verified: VerifiedFrame,
+    *,
+    expected_agent_id: str,
+    team_id: str,
+    logger: logging.Logger = _LOGGER,
+) -> None:
+    """Verify ``access.decision`` came from this installation's ``team_services`` for ``expected_agent_id`` (C01, F4)."""
+
+    frame = verified.frame
+    issuer = frame.issuer
+    audience = frame.audience
+    cert = verified.certificate
+    if (
+        cert is None
+        or not decoded.sender_is_team_services
+        or issuer.installation != audience.installation
+        or cert.installation != audience.installation
+        or issuer.team != team_id
+    ):
+        logger.warning(
+            "Refused access.decision from unauthorized or cross-installation/cross-team sender. "
+            "event=holder_access_decision_wrong_sender team_id=%s task_id=%s request_id=%s "
+            "issuer_installation=%s audience_installation=%s issuer_team=%s sender_agent=%s sender_runtime=%s",
+            team_id,
+            decoded.task_id,
+            decoded.request_id,
+            issuer.installation,
+            audience.installation,
+            issuer.team,
+            decoded.sender_agent_id or "-",
+            decoded.sender_runtime,
+        )
+        raise FrameRefused(
+            "wrong_sender",
+            "access.decision must be sent by this installation's team_services without an agent session",
+            at="/issuer",
+        )
+    if audience.team != team_id:
+        logger.warning(
+            "Refused access.decision with mismatched audience team. "
+            "event=holder_access_decision_audience_mismatch team_id=%s task_id=%s request_id=%s "
+            "expected_agent=%s audience=%s:%s:%s",
+            team_id,
+            decoded.task_id,
+            decoded.request_id,
+            expected_agent_id,
+            audience.target,
+            audience.team,
+            audience.id,
+        )
+        raise FrameRefused(
+            "wrong_team",
+            f"access.decision audience team {audience.team!r} does not match {team_id!r}",
+            at="/audience/team",
+        )
+    if audience.target != "agent" or audience.id != expected_agent_id:
+        logger.warning(
+            "Refused access.decision with mismatched audience. "
+            "event=holder_access_decision_audience_mismatch team_id=%s task_id=%s request_id=%s "
+            "expected_agent=%s audience=%s:%s:%s",
+            team_id,
+            decoded.task_id,
+            decoded.request_id,
+            expected_agent_id,
+            audience.target,
+            audience.team,
+            audience.id,
+        )
+        raise FrameRefused(
+            "wrong_audience",
+            f"access.decision audience {audience.target}:{audience.id} does not match agent:{expected_agent_id}",
+            at="/audience/id",
+        )
+
+
+def verify_access_decision_custody(
+    team_custody_repo: Optional[TeamCustodyRepository],
+    *,
+    team_id: str,
+    task_id: str,
+    receiver_agent_id: str,
+    pending_takeover_from_holder: Optional[str] = None,
+    logger: logging.Logger = _LOGGER,
+) -> Any:
+    """Check ``team_services_task_custody`` before resuming an access wait (C01).
+
+    Returns the custody row when present (caller handles ``row.is_terminal`` by
+    clearing stale access blockers). Refuses with ``DeliveryRefused('not_holder')``
+    when custody names a different holder than ``receiver_agent_id`` and
+    ``pending_takeover_from_holder``.
+    """
+
+    row = team_custody_repo.get(team_id, task_id) if team_custody_repo is not None else None
+    if row is None or row.is_terminal:
+        return row
+    if (
+        row.holder_agent_id is not None
+        and row.holder_agent_id != receiver_agent_id
+        and (
+            not pending_takeover_from_holder
+            or row.holder_agent_id != pending_takeover_from_holder
+        )
+    ):
+        logger.warning(
+            "Refused access.decision because another agent holds the task in team custody. "
+            "event=holder_access_decision_not_holder team_id=%s task_id=%s receiver=%s holder=%s",
+            team_id,
+            task_id,
+            receiver_agent_id,
+            row.holder_agent_id,
+        )
+        raise DeliveryRefused(
+            "not_holder",
+            task_id=task_id,
+            current_custody_token=row.custody_token if row.custody_token >= 1 else None,
+        )
+    return row
 
 
 def _expected_root_task_id(row: Any, task_info: Any) -> Optional[str]:
@@ -840,12 +1055,15 @@ class SavedProactiveGuidanceFn(Protocol):
 MidTurnSteeringEnabledFn = Callable[[Any], bool]
 # ``task_steering_runtime.apply_person_task_steer``: a person's guidance from ``tasks.steer``.
 PersonGuidanceFn = Callable[..., Awaitable[str]]
+# ``access_request_runtime.handle_access_decision``: protocol 1 ``access.decision`` on ``work.control.<agent>``.
+AccessDecisionExecutor = Callable[..., Awaitable[str]]
 
 _TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
 _RECORD_GUIDANCE_HISTORY_FN: Optional[RecordGuidanceHistoryFn] = None
 _SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
 _MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
 _PERSON_GUIDANCE_FN: Optional[PersonGuidanceFn] = None
+_ACCESS_DECISION_HANDLER: Optional[AccessDecisionExecutor] = None
 # The ``task.steer`` guidance source of a person's own message (``tasks.steer``, Step 8 A3).
 PERSON_GUIDANCE_SOURCE = "person_as_is"
 
@@ -855,6 +1073,13 @@ def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
 
     global _TASK_STOP_EXECUTOR
     _TASK_STOP_EXECUTOR = handler
+
+
+def register_access_decision_handler(handler: Optional[AccessDecisionExecutor]) -> None:
+    """Register the higher-layer ``handle_access_decision`` handler without a module cycle."""
+
+    global _ACCESS_DECISION_HANDLER
+    _ACCESS_DECISION_HANDLER = handler
 
 
 def register_task_steering_hooks(
@@ -889,6 +1114,55 @@ def _resolve_task_stop_executor() -> TaskStopExecutor:
             "Protocol 1 task.stop executor is not registered yet; deferring stop execution for retry."
         )
     return handler
+
+
+def _resolve_access_decision_handler() -> AccessDecisionExecutor:
+    handler = _ACCESS_DECISION_HANDLER
+    if handler is None:
+        raise RuntimeError(
+            "Protocol 1 access.decision handler is not registered yet; deferring decision handling for retry."
+        )
+    return handler
+
+
+def pending_takeover_from_holder(
+    agent: Any,
+    task_id: str,
+    *,
+    include_adopted: bool = False,
+    task_info: Any = None,
+) -> Optional[str]:
+    """Return the former holder id for a pending custody takeover of ``task_id`` (F2, ARC-6).
+
+    When ``include_adopted`` is ``False`` (the default), only pre-adoption takeovers
+    (``source_owner_agent_id is not None``) are returned. When ``include_adopted`` is ``True``,
+    post-adoption takeovers (``source_owner_agent_id is None``) and ``task_info.awaiting_custody``
+    are also covered.
+    """
+
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
+    holder: Any = None
+    if custody_coord is not None:
+        if include_adopted and callable(getattr(custody_coord, "any_pending_takeover_from_holder", None)):
+            holder = custody_coord.any_pending_takeover_from_holder(task_id)
+        elif callable(getattr(custody_coord, "pending_takeover_from_holder", None)):
+            holder = custody_coord.pending_takeover_from_holder(task_id)
+    if not holder and include_adopted and task_info is not None and bool(getattr(task_info, "awaiting_custody", False)):
+        holder = getattr(task_info, "takeover_from_agent_id", None)
+    cleaned = str(holder).strip() if isinstance(holder, str) and holder.strip() else None
+    return cleaned
+
+
+async def _clear_stale_access_blocker(agent: Any, task_id: str) -> None:
+    """Remove a stale ``ACCESS_REQUEST_BLOCKER`` on a task that custody already closed."""
+
+    manager = getattr(agent, "task_manager", None)
+    if manager is None:
+        return
+    await _run_tm_op(manager, functools.partial(clear_stale_access_blocker, manager), task_id)
 
 
 def _resolve_task_steering_hooks() -> tuple[
@@ -1462,15 +1736,7 @@ class Protocol1ControlCoordinator:
 
         async with self._task_lock_for(decoded.task_id, agent=agent):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
-            bridge = getattr(agent, "_protocol1_work_bridge", None)
-            custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-                agent, "_protocol1_custody_coordinator", None
-            )
-            pending_from_holder = (
-                custody_coord.pending_takeover_from_holder(decoded.task_id)
-                if custody_coord is not None and callable(getattr(custody_coord, "pending_takeover_from_holder", None))
-                else None
-            )
+            pending_from_holder = pending_takeover_from_holder(agent, decoded.task_id)
             try:
                 await asyncio.to_thread(
                     verify_task_steer_sender_and_holder,
@@ -1559,6 +1825,102 @@ class Protocol1ControlCoordinator:
                 logger=self._logger,
             )
 
+    async def handle_access_decision(
+        self,
+        decoded: DecodedAccessDecision,
+        verified: VerifiedFrame,
+        *,
+        agent: Any,
+        team_id: str,
+        team_custody_repo: Optional[TeamCustodyRepository] = None,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> str:
+        """Handle one verified protocol 1 ``access.decision`` on ``work.control.<agent>`` (A3, C01)."""
+
+        async with self._task_lock_for(decoded.task_id, agent=agent):
+            expected_agent_id = taken_over_from_agent_id or self._agent_id
+            verify_access_decision_sender_and_audience(
+                decoded,
+                verified,
+                expected_agent_id=expected_agent_id,
+                team_id=team_id,
+                logger=self._logger,
+            )
+            if decoded.state == "waiting":
+                return "waiting_noop"
+            if decoded.state in PHASE4_CHANGE_DECISION_STATES:
+                self._logger.warning(
+                    "Ignored Phase 4 change-review access.decision state on Step 9. "
+                    "event=holder_access_decision_unsupported_phase4_state team_id=%s task_id=%s "
+                    "request_id=%s state=%s agent_id=%s",
+                    team_id,
+                    decoded.task_id,
+                    decoded.request_id,
+                    decoded.state,
+                    self._agent_id,
+                )
+                return "unsupported_phase4_state"
+
+            manager = getattr(agent, "task_manager", None)
+            task_info = (
+                await _run_tm_op(manager, manager.get_task_info, decoded.task_id)
+                if manager is not None and callable(getattr(manager, "get_task_info", None))
+                else None
+            )
+            pending_from_holder = pending_takeover_from_holder(
+                agent,
+                decoded.task_id,
+                include_adopted=True,
+                task_info=task_info,
+            )
+            row = await asyncio.to_thread(
+                verify_access_decision_custody,
+                team_custody_repo,
+                team_id=team_id,
+                task_id=decoded.task_id,
+                receiver_agent_id=self._agent_id,
+                pending_takeover_from_holder=pending_from_holder,
+                logger=self._logger,
+            )
+            if row is not None and row.is_terminal:
+                await _clear_stale_access_blocker(agent, decoded.task_id)
+                self._logger.info(
+                    "Ignored access.decision because team custody already closed the task. "
+                    "event=holder_access_decision_task_terminal team_id=%s task_id=%s request_id=%s agent_id=%s",
+                    team_id,
+                    decoded.task_id,
+                    decoded.request_id,
+                    self._agent_id,
+                )
+                return "task_terminal"
+            if (
+                row is not None
+                and row.holder_agent_id is not None
+                and row.holder_agent_id != self._agent_id
+                and pending_from_holder is not None
+                and row.holder_agent_id == pending_from_holder
+            ):
+                from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                self._logger.info(
+                    "Deferring access.decision while custody takeover against previous holder is in flight. "
+                    "event=holder_access_decision_deferred_pending_takeover team_id=%s task_id=%s "
+                    "request_id=%s from_holder=%s agent_id=%s",
+                    team_id,
+                    decoded.task_id,
+                    decoded.request_id,
+                    pending_from_holder,
+                    self._agent_id,
+                )
+                raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+
+            handler = _resolve_access_decision_handler()
+            return await handler(
+                agent,
+                decision=decoded,
+                pending_takeover_from_holder=pending_from_holder,
+            )
+
 
 # -- outbound agent helpers ---------------------------------------------------------
 
@@ -1632,29 +1994,37 @@ async def send_protocol1_task_steer(
 
 
 __all__ = [
+    "AccessDecisionExecutor",
     "DEFAULT_MAX_EARLY_CONTROL_ENTRIES",
     "DEFAULT_MAX_EARLY_STEERS_PER_TASK",
     "DEFAULT_MAX_STOPPED_TASK_ENTRIES",
+    "DecodedAccessDecision",
     "DecodedTaskSteer",
     "DecodedTaskStop",
     "EarlyStopEntry",
+    "PHASE4_CHANGE_DECISION_STATES",
     "Protocol1ControlCoordinator",
     "STEERING_HOLD_APPLIED_EVENT",
     "STEERING_RELEASE_APPLIED_EVENT",
+    "VALID_ACCESS_DECISION_STATES",
     "VALID_GUIDANCE_SOURCES",
     "VALID_STEER_ACTIONS",
     "apply_protocol1_task_steer",
     "build_task_steer_body",
     "build_task_stop_body",
+    "decode_access_decision",
     "decode_task_steer",
     "decode_task_stop",
     "deterministic_steer_id",
     "deterministic_stop_id",
     "get_team_custody_repository",
     "normalize_control_id",
+    "register_access_decision_handler",
     "send_compensating_cancelled_result",
     "send_protocol1_task_steer",
     "send_protocol1_task_stop",
+    "verify_access_decision_custody",
+    "verify_access_decision_sender_and_audience",
     "verify_and_keep_protocol1_steer_attachments",
     "verify_task_steer_sender_and_holder",
     "verify_task_stop_sender",

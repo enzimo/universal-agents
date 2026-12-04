@@ -32,9 +32,11 @@ the gateway is where people see and decide them:
   ends grants that carry the approval id of a request that was not granted
   (``end_grants_without_granted_outcome``; only an older version left such
   grants).
-- **Waking the agent.** After a decision the gateway sends
-  ``AccessRequestResolvedV1`` to the requesting agent. When the transport is
-  down the message is sent by the next maintenance pass
+- **Waking the agent.** After a decision the gateway sends a signed protocol 1
+  ``access.resolved`` frame to ``work.team`` via its durable outbox (carrying an
+  ``access_request`` authority token for the deciding person), and ``team_services``
+  delivers ``access.decision`` to the waiting agent holder. When the transport is
+  down the message is retried by the outbox drainer and the maintenance pass
   (``AccessRepository.unsent_resolutions``).
 - **Notices** are silent (decision D3): listed here, read-marked per person,
   never pushed to a chat.
@@ -99,13 +101,20 @@ from assistant_gateway.application.account_links import (
 )
 from assistant_gateway.application.access_inbox_ports import NoticeQuery
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+from assistant_gateway.application.team_commands import PersonCopyNotCurrent
 from assistant_gateway.application.tool_setup import PageEnding
 from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
+    GatewayAccessResolvedDispatch,
+    GatewayProtocol1WorkPort,
+    deterministic_access_decision_id,
+)
 from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessNoticeKind,
     AccessNoticeV1,
-    AccessRequestResolvedV1,
     AccessRequestStatus,
     AccessRequestV1,
     AccessReviewChoice,
@@ -115,10 +124,6 @@ from custom_messages.contracts.access_v2 import (
     SubjectKind,
     ToolKind,
 )
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import RequesterType
-from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from secure_tools.broker_pages import card_view_url
 from access_control.data_folders import DataFolderRegistry, folder_roots_provider, protected_locations
 from access_control.folders import FolderRoots
@@ -145,7 +150,6 @@ LIFETIME_WORDS = {
 class GatewayAccessInboxSettings:
     team_id: str
     instance_name: str
-    response_route: str
     lead_agent_type: str
     inbox_url: str  # the web chat page; the Inbox view is ?view=inbox
     instance_root: Any
@@ -254,18 +258,20 @@ class GatewayAccessInbox:
         *,
         settings: GatewayAccessInboxSettings,
         memberships: MembershipRoles,
-        manager_client: Any,
         session_repository: Any,
         proactive_session: Callable[[], Any],
         emit_delivery_event: Callable[[GatewayDeliveryEvent], Awaitable[None]],
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
+        person_ref_resolver: Callable[[str], str | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
         self._memberships = memberships
-        self._manager_client = manager_client
         self._sessions = session_repository
         self._proactive_session = proactive_session
         self._emit = emit_delivery_event
+        self._protocol1_work = protocol1_work
+        self._person_ref_resolver = person_ref_resolver
         self._logger = logger or logging.getLogger(__name__)
         self._source = GatewayAccessRequestsSource(settings)
         self.file_sharing = GatewayFileSharing(
@@ -294,9 +300,11 @@ class GatewayAccessInbox:
         # approved proposal asks for (assistant_gateway.application.tool_setup).
         self._tool_setups: Any = None
         # Approved proposals whose decision notice waits until their account
-        # link forms end, so the waiting task resumes with the links made.
+        # link forms end (or while decide() is opening links / sending), so
+        # maintenance never races decide() or wakes TeamLead prematurely.
         # Memory only: after a restart the maintenance loop sends the notice.
         self._held_resolutions: set[str] = set()
+        self._resolution_hold_counts: dict[str, int] = {}
         # Live proposal follow-up account-link forms and recent outcomes,
         # scoped strictly to the approving person.
         self._follow_ups = ProposalFollowUpTracker()
@@ -854,6 +862,18 @@ class GatewayAccessInbox:
             hand_on=hand_on,
         )
 
+    def _hold_resolution(self, request_id: str) -> None:
+        self._resolution_hold_counts[request_id] = self._resolution_hold_counts.get(request_id, 0) + 1
+        self._held_resolutions.add(request_id)
+
+    def _release_resolution_hold(self, request_id: str) -> None:
+        remaining = self._resolution_hold_counts.get(request_id, 0) - 1
+        if remaining > 0:
+            self._resolution_hold_counts[request_id] = remaining
+        else:
+            self._resolution_hold_counts.pop(request_id, None)
+            self._held_resolutions.discard(request_id)
+
     async def decide(
         self,
         person_id: str,
@@ -875,25 +895,33 @@ class GatewayAccessInbox:
         ``kept_item_ids`` the rows ticked on a proposal.
         """
 
-        requests, finished = await asyncio.to_thread(
-            self._decide, person_id, request_id, choice, note, keep, tuple(kept_item_ids), keep_hours, hand_on
-        )
-        pending_links, forms = await self._open_account_links(person_id, finished)
-        if pending_links:
-            self._follow_ups.register(
-                finished.request_id,
-                approver_person_id=person_id,
-                links=pending_links,
-                now=requests.service.clock(),
+        self._hold_resolution(request_id)
+        try:
+            requests, finished = await asyncio.to_thread(
+                self._decide, person_id, request_id, choice, note, keep, tuple(kept_item_ids), keep_hours, hand_on
             )
-        if forms and self.tool_setups is not None:
-            hold_resolution = finished.requester_agent_id is not None
-            self._watch_proposal_links(finished, forms, hold_resolution=hold_resolution)
-            if not hold_resolution:
+            pending_links, forms = await self._open_account_links(person_id, finished)
+            if pending_links:
+                self._follow_ups.register(
+                    finished.request_id,
+                    approver_person_id=person_id,
+                    links=pending_links,
+                    now=requests.service.clock(),
+                )
+            if forms and self.tool_setups is not None:
+                hold_resolution = finished.requester_agent_id is not None
+                self._watch_proposal_links(
+                    finished,
+                    forms,
+                    hold_resolution=hold_resolution,
+                )
+                if not hold_resolution:
+                    await self.send_resolution(finished)
+            else:
                 await self.send_resolution(finished)
-        else:
-            await self.send_resolution(finished)
-        return self.review_view(requests, finished, can_decide=False, viewer_id=person_id)
+            return self.review_view(requests, finished, can_decide=False, viewer_id=person_id)
+        finally:
+            self._release_resolution_hold(request_id)
 
     def _watch_proposal_links(
         self,
@@ -910,7 +938,7 @@ class GatewayAccessInbox:
         """
 
         if hold_resolution:
-            self._held_resolutions.add(request.request_id)
+            self._hold_resolution(request.request_id)
 
         def on_form_ended(form: AccountLinkForm, tool_id: str, owner: str, ending: PageEnding) -> None:
             message = (ending.closing or ending.message).strip()
@@ -924,16 +952,21 @@ class GatewayAccessInbox:
         async def release() -> None:
             if not hold_resolution:
                 return
-            self._held_resolutions.discard(request.request_id)
+            self._release_resolution_hold(request.request_id)
             current = await asyncio.to_thread(self.requests().service.store.get_request, request.request_id)
             await self.send_resolution(current or request)
 
-        self.tool_setups.after_proposal_links(
-            request_id=request.request_id,
-            forms=forms,
-            then=release,
-            on_form_ended=on_form_ended,
-        )
+        try:
+            self.tool_setups.after_proposal_links(
+                request_id=request.request_id,
+                forms=forms,
+                then=release,
+                on_form_ended=on_form_ended,
+            )
+        except BaseException:
+            if hold_resolution:
+                self._release_resolution_hold(request.request_id)
+            raise
 
     async def _open_account_links(
         self, person_id: str, request: AccessRequestV1
@@ -1081,61 +1114,170 @@ class GatewayAccessInbox:
 
     # -- messages ---------------------------------------------------------------
 
-    async def send_resolution(self, request: AccessRequestV1) -> bool:
-        """Tell the waiting agent its request was decided; retried by maintenance."""
+    def _resolve_decider_person_ref(self, team_id: str, decider_id: str) -> str | None:
+        """Resolve the deciding person's opaque ``person_ref`` for ``access_request`` authority signing.
+
+        Prefers the live people-directory resolver (which keeps the access store's copy current
+        and returns ``person_ref`` for active, disabled, and removed memberships) and falls back
+        to ``AccessRepository.team_person`` so retries still succeed if the gateway membership row
+        was deleted after the decision was made.
+        """
+
+        if self._person_ref_resolver is not None:
+            ref = self._person_ref_resolver(decider_id)
+            if ref:
+                return ref
+        stored = self.requests().service.store.team_person(team_id, decider_id)
+        return stored.person_ref if stored is not None and stored.person_ref else None
+
+    async def _mark_resolution_sent_safe(self, request: AccessRequestV1, *, log_message: str) -> bool:
+        try:
+            await asyncio.to_thread(self.requests().service.store.mark_resolution_sent, request.request_id)
+        except Exception as exc:  # noqa: BLE001 - decision is already saved; maintenance retries
+            self._logger.error(
+                "%s event=access_resolution_mark_sent_failed request_id=%s agent_id=%s error_type=%s error=%s",
+                log_message,
+                request.request_id,
+                request.requester_agent_id or "-",
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        return True
+
+    async def _dispatch_access_resolved_safe(
+        self,
+        request: AccessRequestV1,
+        dispatch: GatewayAccessResolvedDispatch,
+    ) -> bool:
+        assert self._protocol1_work is not None
+        try:
+            result = await self._protocol1_work.send_access_resolved(dispatch)
+        except PersonCopyNotCurrent:
+            self._logger.warning(
+                "Access decision saved while the people copy could not be refreshed; retried later. "
+                "event=access_resolution_deferred request_id=%s agent_id=%s reason=person_copy_not_current",
+                request.request_id,
+                request.requester_agent_id,
+            )
+            return False
+        except AccessDecisionPersonRefMissing:
+            self._logger.warning(
+                "Deciding person has no recorded person_ref; cannot sign access.resolved. "
+                "event=access_resolution_person_ref_missing request_id=%s agent_id=%s",
+                request.request_id,
+                request.requester_agent_id,
+            )
+            return False
+        except (GatewayMessageServerReconnecting, RuntimeError) as exc:
+            self._logger.warning(
+                "Access decision saved while the message host or server is unavailable; retried later. "
+                "event=access_resolution_deferred request_id=%s agent_id=%s error=%s",
+                request.request_id,
+                request.requester_agent_id,
+                exc,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001 - decision is already saved; return committed view and retry
+            self._logger.error(
+                "Access decision saved but dispatching access.resolved failed; retried later. "
+                "event=access_resolution_dispatch_failed request_id=%s agent_id=%s error_type=%s error=%s",
+                request.request_id,
+                request.requester_agent_id,
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        if not bool(getattr(result, "published", False)):
+            self._logger.warning(
+                "Access decision queued in durable outbox; retried when JetStream accepts it. "
+                "event=access_resolution_deferred request_id=%s agent_id=%s status=%s reason=%s",
+                request.request_id,
+                request.requester_agent_id,
+                getattr(result, "status", None),
+                getattr(result, "reason", None),
+            )
+            return False
+        return True
+
+    async def send_resolution(
+        self,
+        request: AccessRequestV1,
+    ) -> bool:
+        """Send a signed protocol 1 ``access.resolved`` frame to ``work.team``; retried by maintenance."""
 
         if request.status is AccessRequestStatus.WITHDRAWN:
             return True
         if request.requester_agent_id is None:
             # A person asked (a file delivery); no agent waits for a message.
-            await asyncio.to_thread(self.requests().service.store.mark_resolution_sent, request.request_id)
-            return True
-        if not getattr(self._manager_client, "connected", False):
+            return await self._mark_resolution_sent_safe(
+                request,
+                log_message="Could not mark person-asked access decision as sent; retried later.",
+            )
+        if self._protocol1_work is None:
             self._logger.warning(
-                "Access decision saved while the transport is down; the agent is told later. "
-                "event=access_resolution_deferred request_id=%s agent_id=%s",
+                "Access decision saved while protocol 1 work bridge is unavailable; the agent is told later. "
+                "event=access_resolution_deferred request_id=%s agent_id=%s reason=protocol1_work_unavailable",
                 request.request_id,
                 request.requester_agent_id,
             )
             return False
-        message = AccessRequestResolvedV1(
-            message_id=f"access_res:{request.request_id}",
-            team_id=request.team_id,
+        decider = request.decided_by
+        if decider is None or decider.kind is not SubjectKind.USER or not decider.id:
+            self._logger.warning(
+                "Access decision lacks a deciding person; cannot sign access.resolved. "
+                "event=access_resolution_person_ref_missing request_id=%s agent_id=%s reason=missing_user_decider",
+                request.request_id,
+                request.requester_agent_id,
+            )
+            return False
+
+        if request.decision is not None:
+            choice = request.decision.value
+        else:
+            choice = "deny" if request.status is AccessRequestStatus.DENIED else "approve"
+            self._logger.warning(
+                "Decided access request lacked a recorded review choice; derived fallback choice from status. "
+                "event=access_resolution_choice_derived request_id=%s status=%s choice=%s",
+                request.request_id,
+                request.status.value,
+                choice,
+            )
+        decision_id = deterministic_access_decision_id(
+            request.request_id,
+            decided_at_utc=request.decided_at_utc,
+            choice=choice,
+            decided_by_id=decider.id,
+        )
+        # Resolve decider person_ref lazily inside send_access_resolved only when signing a new
+        # outbox entry, so already-published rows still mark_resolution_sent during transient
+        # PersonCopyNotCurrent errors (F9 / CON-6).
+        dispatch = GatewayAccessResolvedDispatch(
             request_id=request.request_id,
+            decision_id=decision_id,
+            choice=choice,
+            person_ref_resolver=functools.partial(self._resolve_decider_person_ref, request.team_id, decider.id),
+            task_id=request.task_id,
+            note=request.decision_note or None,
+            kept_item_ids=tuple(request.kept_item_ids),
+            keep_hours=request.keep_hours,
+            keep=request.decision_keep,
+            hand_on=request.decision_hand_on,
         )
-        envelope = MessageEnvelope(
-            msg_content=message,
-            msg_header=MessageHeader(
-                from_agent_id=self._settings.response_route,
-                to_routing_path=request.requester_agent_id,
-                response_routing_key=self._settings.response_route,
-                idempotency_key=message.message_id,
-                agent_signature="",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name=f"{self._settings.instance_name}_gateway",
-                conversation_id=request.conversation_id,
-                requester_type=RequesterType.USER_REQUESTER,
-                is_response_requested=False,
-            ),
-        )
-        try:
-            await self._manager_client.publish_durable(envelope, routing_key=request.requester_agent_id)
-        except GatewayMessageServerReconnecting:
-            # Nothing was sent; the decision is saved and maintenance sends it later, as above.
-            self._logger.warning(
-                "Access decision saved while the message server is reconnecting; the agent is told later. "
-                "event=access_resolution_deferred request_id=%s agent_id=%s",
-                request.request_id,
-                request.requester_agent_id,
-            )
+        if not await self._dispatch_access_resolved_safe(request, dispatch):
             return False
-        await asyncio.to_thread(self.requests().service.store.mark_resolution_sent, request.request_id)
+        if not await self._mark_resolution_sent_safe(
+            request,
+            log_message="Sent protocol 1 access.resolved but failed to mark resolution sent; retried later.",
+        ):
+            return False
         self._logger.info(
-            "Told the agent about its access decision. event=access_resolution_sent request_id=%s agent_id=%s status=%s",
+            "Sent protocol 1 access.resolved to team services. "
+            "event=access_resolution_sent request_id=%s agent_id=%s status=%s decision_id=%s",
             request.request_id,
             request.requester_agent_id,
             request.status.value,
+            decision_id,
         )
         return True
 
@@ -1290,7 +1432,6 @@ def access_inbox_settings(config: Any) -> GatewayAccessInboxSettings:
     return GatewayAccessInboxSettings(
         team_id=config.manager.team_id,
         instance_name=config.instance_name,
-        response_route=config.manager.response_queue_name,
         lead_agent_type=config.manager.named_agent_type,
         inbox_url=_inbox_url(config.internal_website_base_url),
         instance_root=config.instance_root_path,
@@ -1310,19 +1451,21 @@ def build_gateway_access_inbox(
     config: Any,
     *,
     identity_repository: Any,
-    manager_client: Any,
     session_repository: Any,
     proactive_sessions: Any,
     event_output: Any,
+    protocol1_work: GatewayProtocol1WorkPort | None = None,
+    person_ref_resolver: Callable[[str], str | None] | None = None,
     logger: logging.Logger | None = None,
 ) -> GatewayAccessInbox:
     return GatewayAccessInbox(
         settings=access_inbox_settings(config),
         memberships=MembershipRoles(identity_repository),
-        manager_client=manager_client,
         session_repository=session_repository,
         proactive_session=proactive_sessions.resolve_session,
         emit_delivery_event=event_output.emit,
+        protocol1_work=protocol1_work,
+        person_ref_resolver=person_ref_resolver,
         logger=logger,
     )
 

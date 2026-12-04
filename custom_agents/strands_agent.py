@@ -349,7 +349,6 @@ from custom_messages.system_schedules import (
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-from custom_agents.access_request_runtime import handle_access_request_resolved
 from custom_tools.comms_tools import TeamComms
 from custom_tools.tool_stop import ToolStop
 from custom_tools.runtime_context import TaskWork, current_task_work, task_work
@@ -386,14 +385,14 @@ def _is_legacy_moved_gateway_delivery(
     is_team_lead: bool = False,
     transport_subject: str = "",
 ) -> bool:
-    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, 7b, and 8).
+    """True when a legacy NATS wrapper carries a message kind moved to protocol 1 (steps 6a, 6b, 7a, 7b, 8, and 9).
 
     All gateway<->agent kinds (steps 6a + 6b), all agent-to-agent delegation, claim, report,
     question/answer, and credential/signup escalation kinds (step 7a), all ``ControlInstruction``
-    (step 7b), and all moved step 8 operational/control wrappers (``ManagerRuntimeWorkCommand``,
-    ``PersonStandingCommandV1``, ``TaskProgressStatus``, ``TaskStatus``, and ``TaskSteering``)
-    are refused on legacy agent subjects. Step 9 (``AccessRequestResolvedV1``) and Step 10
-    (``ScheduledMessage``) remain allowed.
+    (step 7b), all moved step 8 operational/control wrappers (``ManagerRuntimeWorkCommand``,
+    ``PersonStandingCommandV1``, ``TaskProgressStatus``, ``TaskStatus``, and ``TaskSteering``),
+    and step 9 access resolution notices (``AccessRequestResolvedV1``) are refused on legacy
+    agent subjects. Only Step 10 (``ScheduledMessage``) remains allowed.
     """
 
     _ = (msg_meta, msg_header, is_team_lead, transport_subject)
@@ -417,6 +416,7 @@ def _is_legacy_moved_gateway_delivery(
             TaskProgressStatus,
             TaskStatus,
             TaskSteering,
+            AccessRequestResolvedV1,
         ),
     )
 MARKDOWN_BOLD_PATTERN = re.compile(r"(?<!\\)\*\*")
@@ -4141,13 +4141,6 @@ class UniversalAgent(BaseModel):
                 msg_header=msg_header,
                 msg_meta=msg_meta,
             )
-        elif isinstance(msg_content, AccessRequestResolvedV1):
-            await handle_access_request_resolved(
-                self,
-                message=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, Task):
             if msg_content.task_type is MessageMetaType.RESPONSE:
                 await self._handle_task_response(
@@ -5007,6 +5000,7 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
+        from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
         from custom_agents.control_runtime import register_protocol1_stop_executor_hook
         from custom_agents.delegated_work_runtime import register_expired_delegation_hook
         from custom_agents.pool_intake import register_pool_ready_hook
@@ -5018,6 +5012,7 @@ class UniversalAgent(BaseModel):
         from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
         from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 
+        register_protocol1_access_decision_hook()
         register_protocol1_stop_executor_hook()
         register_protocol1_steering_hooks()
         register_protocol1_recovery_hooks()

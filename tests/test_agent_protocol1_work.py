@@ -2219,8 +2219,10 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    # Step 8 refuses all TaskSteering (including on deleted .operational); Step 9 remains allowed.
+    # Step 8 refuses all TaskSteering (including on deleted .operational); Step 9 refuses
+    # AccessRequestResolvedV1; only Step 10 (ScheduledMessage) remains allowed.
     from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
 
@@ -2233,8 +2235,15 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.USER_REQUESTER),
         transport_subject=f"{TEAM}.operational",
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+        ),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
 
@@ -4072,5 +4081,127 @@ async def test_send_task_cancel_response_routes_through_protocol1_work_bridge() 
     assert enqueued[0]["delivery_ref"] == dref
     assert enqueued[0]["task"].task_id == "task_cancel_p1_1"
     assert enqueued[0]["task"].task_state[-1][0] == ProgressState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_agent_protocol1_bridge_dispatches_access_decision_and_threads_taken_over_from(
+    tmp_path: Path,
+) -> None:
+    """AgentProtocol1WorkBridge.handle_control_delivery decodes access.decision, runs on_access_decision
+    on the agent loop, threads taken_over_from_agent_id (C01), and records replay."""
+
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from tests import message_contract_support as contract_fixtures
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    clock = _FakeClock()
+    trust = contract_fixtures.trust_store()
+    _lead_id = example_identity("lead-host-1", "test-lead-key-1", 3, sessions={"lead": "s-lead-1"})
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_bridge_ad.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"{TEAM}:agent:lead_new")
+
+    seen: list[tuple[DecodedAccessDecision, Optional[str], str]] = []
+    loop_invocations = 0
+
+    async def _run_on_agent_loop(work: Any) -> Any:
+        nonlocal loop_invocations
+        loop_invocations += 1
+        return await work()
+
+    async def _on_access_decision(
+        decoded: DecodedAccessDecision,
+        verified: Any,
+        admission: ReplayAdmission,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        seen.append((decoded, taken_over_from_agent_id, verified.frame.audience.id))
+        return replay_ledger.record_standalone(admission)
+
+    async def _noop_task_request(_decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
+        return replay_ledger.record_standalone(admission)
+
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _BindOnlyFakeJetStream(),
+        owner_scope=f"{TEAM}:agent:lead_new",
+        identity_provider=lambda: _lead_id,
+        clock=lambda: clock.now,
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead_new",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: _lead_id,
+        on_task_request=_noop_task_request,
+        on_access_decision=_on_access_decision,
+        run_on_agent_loop=_run_on_agent_loop,
+        clock=lambda: clock.now,
+    )
+
+    def _make_delivery(target_agent_id: str, req_id: str) -> DurableDelivery:
+        body = {
+            "request_id": req_id,
+            "task_id": "task_bridge_1",
+            "status": {"state": "granted", "level": "write", "lifetime": "until_revoked"},
+        }
+        audience = {
+            "installation": INSTALLATION,
+            "team": TEAM,
+            "target": "agent",
+            "id": target_agent_id,
+        }
+        signed = sign_durable_frame(
+            identity=ts_id,
+            kind="access.decision",
+            team=TEAM,
+            body=body,
+            audience=audience,
+            issued_at=clock.now,
+        )
+        subject = signed.subject
+        receiver = Receiver(INSTALLATION, TEAM, "agent", target_agent_id, "lead-host-1", agent_role="lead")
+        verified = verify_frame(
+            signed.frame_bytes,
+            arrived_on=subject,
+            trust=trust,
+            receiver=receiver,
+            replay=lambda _key: None,
+            now=clock.now,
+            stored_at=clock.now,
+            headers=signed.headers,
+        )
+        admission = ReplayAdmission.from_verified(
+            f"{TEAM}:agent:{target_agent_id}",
+            verified,
+            now=clock.now,
+        )
+        return DurableDelivery(
+            verified=verified,
+            admission=admission,
+            message=None,
+            stored_at=clock.now,
+            arrived_on=subject,
+        )
+
+    own_status = await bridge.handle_control_delivery(_make_delivery("lead_new", "req_own"))
+    taken_over_status = await bridge.handle_control_delivery(
+        _make_delivery("lead_gone", "req_gone"),
+        taken_over_from_agent_id="lead_gone",
+    )
+
+    assert own_status is ReplayStatus.NEW
+    assert taken_over_status is ReplayStatus.NEW
+    assert loop_invocations == 2
+    assert len(seen) == 2
+    assert seen[0][0].request_id == "req_own"
+    assert seen[0][1] is None
+    assert seen[0][2] == "lead_new"
+    assert seen[1][0].request_id == "req_gone"
+    assert seen[1][1] == "lead_gone"
+    assert seen[1][2] == "lead_gone"
 
 

@@ -1404,6 +1404,10 @@ class AccessRequestV1(AccessContractModel):
     # many hours (None: until removed).
     kept_item_ids: tuple[str, ...] = ()
     keep_hours: int | None = Field(default=None, ge=1)
+    # Reviewer keep / hand-on overrides recorded at decision time so retries
+    # rebuild the exact same protocol 1 access.resolved body for the same decision_id.
+    decision_keep: bool | None = None
+    decision_hand_on: bool | None = None
 
     @model_validator(mode="after")
     def _one_requester(self) -> "AccessRequestV1":
@@ -1439,10 +1443,12 @@ class AccessRequestV1(AccessContractModel):
 
 
 class AccessRequestResolvedV1(BaseModel):
-    """Tells the requesting agent that its waiting request was decided.
+    """Legacy 0.9 notice telling a requesting agent that its waiting request was decided.
 
-    Carries only identifiers: the agent reads the decision from the access
-    store, so the message grants nothing and a forged one changes nothing.
+    Retired in Phase 3 Step 9 (replaced by protocol 1 ``access.resolved`` and
+    ``access.decision``, Decision 37; refused on legacy subjects across NATS, gateway,
+    and agent runtimes) and retained only for Stage-6 upgrade drain and legacy refusal
+    until Step 10 removes the 0.9 message wrapper.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)

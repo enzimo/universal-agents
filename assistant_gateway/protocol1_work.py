@@ -33,7 +33,7 @@ import logging
 import re
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence, get_args
+from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Sequence, get_args, get_origin
 
 from nats.errors import (
     ConnectionClosedError as NatsConnectionClosedError,
@@ -63,7 +63,9 @@ from assistant_gateway.application.team_commands import (
     TeamServicesUnavailable,
 )
 from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
     AdminNotifyNoTarget,
+    GatewayAccessResolvedDispatch,
     GatewayCredentialFormResultDispatch,
     GatewayDeliveryReceiptDispatch,
     GatewayDirectPublishResult,
@@ -71,6 +73,7 @@ from assistant_gateway.domain.protocol1_ports import (
     GatewayTaskRequestDispatch,
     GatewayToolSetupResultDispatch,
     TargetWorkerEndedError,
+    deterministic_access_decision_id,
 )
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
@@ -119,8 +122,9 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
 from custom_messages.wire.models import (
+    AccessResolvedBody,
     CredentialFieldKind,
     CredentialVisibleKind,
     DeliveryReceiptBody,
@@ -129,7 +133,7 @@ from custom_messages.wire.queues import edge_consumer
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.base import TransportMessageNotSentError
-from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.authority_tokens import access_request_token, root_task_token
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
     BlobDeleted,
@@ -142,6 +146,7 @@ from custom_transport.protocol1.blobs import (
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
     ExpiredCallback,
+    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
@@ -202,6 +207,9 @@ PROTOCOL1_ANSWER_DECISIONS = frozenset(decision.value for decision in TaskQueryD
 PROTOCOL1_DELIVERY_RECEIPT_VIA: frozenset[str] = frozenset(
     str(via) for via in get_args(DeliveryReceiptBody.model_fields["via"].annotation)
 )
+PROTOCOL1_ACCESS_RESOLVED_CHOICES: frozenset[str] = frozenset(
+    str(choice) for choice in get_args(AccessResolvedBody.model_fields["choice"].annotation)
+)
 PROTOCOL1_CREDENTIAL_FIELD_KINDS: frozenset[str] = frozenset(
     str(kind) for kind in get_args(CredentialFieldKind)
 )
@@ -220,7 +228,50 @@ _BROKER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _DELIVERY_REF_RE = re.compile(r"^dr_[A-Za-z0-9_-]{16,124}$")
 _STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 _REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_NOTE_TEXT_MAX = 2000
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+def _annotated_metadata(annotation: Any) -> tuple[Any, ...]:
+    """Flatten ``Annotated`` and ``FieldInfo`` metadata from a generated Pydantic field annotation."""
+
+    collected: list[Any] = []
+    stack = [annotation]
+    while stack:
+        current = stack.pop()
+        origin = get_origin(current)
+        if origin is Annotated:
+            args = get_args(current)
+            stack.append(args[0])
+            for meta in args[1:]:
+                collected.append(meta)
+                nested = getattr(meta, "metadata", None)
+                if nested:
+                    collected.extend(nested)
+        elif origin is not None:
+            stack.extend(get_args(current))
+    return tuple(collected)
+
+
+def _access_resolved_bounds() -> tuple[int, int, int, int]:
+    """Derive ``(note_max, kept_items_max, keep_hours_min, keep_hours_max)`` from ``AccessResolvedBody``."""
+
+    note_max = next(
+        int(meta.max_length)
+        for meta in _annotated_metadata(AccessResolvedBody.model_fields["note"].annotation)
+        if getattr(meta, "max_length", None) is not None
+    )
+    kept_max = next(
+        int(meta.max_length)
+        for meta in _annotated_metadata(AccessResolvedBody.model_fields["kept_item_ids"].annotation)
+        if getattr(meta, "max_length", None) is not None
+    )
+    hours_meta = _annotated_metadata(AccessResolvedBody.model_fields["keep_hours"].annotation)
+    hours_min = next(int(meta.ge) for meta in hours_meta if getattr(meta, "ge", None) is not None)
+    hours_max = next(int(meta.le) for meta in hours_meta if getattr(meta, "le", None) is not None)
+    return note_max, kept_max, hours_min, hours_max
+
+
+_NOTE_TEXT_MAX, _ACCESS_RESOLVED_KEPT_ITEMS_MAX, _ACCESS_RESOLVED_KEEP_HOURS_MIN, _ACCESS_RESOLVED_KEEP_HOURS_MAX = (
+    _access_resolved_bounds()
+)
 _CREDENTIAL_VALUE_MAX = 1000
 _DELEGATED_SETUP_CORR_PREFIX = "p1_setup:"
 
@@ -1364,6 +1415,94 @@ def build_delivery_receipt_body(
     return body
 
 
+def _require_access_resolved_id(value: str, *, field_name: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or not _RECORD_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid access.resolved {field_name} {value!r}")
+    return cleaned
+
+
+def _normalize_kept_item_ids(kept_item_ids: Sequence[str]) -> list[str]:
+    cleaned_items = list(dict.fromkeys(str(item).strip() for item in kept_item_ids if str(item).strip()))
+    if len(cleaned_items) > _ACCESS_RESOLVED_KEPT_ITEMS_MAX:
+        raise ValueError(
+            f"access.resolved kept_item_ids has {len(cleaned_items)} items, "
+            f"exceeding limit of {_ACCESS_RESOLVED_KEPT_ITEMS_MAX}"
+        )
+    for item_id in cleaned_items:
+        if not _RECORD_ID_RE.match(item_id):
+            raise ValueError(f"Invalid access.resolved kept_item_id {item_id!r}")
+    return cleaned_items
+
+
+def _validate_optional_keep_hours(keep_hours: Optional[int]) -> Optional[int]:
+    if keep_hours is None:
+        return None
+    if isinstance(keep_hours, bool) or not isinstance(keep_hours, int):
+        raise ValueError(f"access.resolved keep_hours must be an integer, got {keep_hours!r}")
+    if keep_hours < _ACCESS_RESOLVED_KEEP_HOURS_MIN or keep_hours > _ACCESS_RESOLVED_KEEP_HOURS_MAX:
+        raise ValueError(
+            f"access.resolved keep_hours must be between {_ACCESS_RESOLVED_KEEP_HOURS_MIN} "
+            f"and {_ACCESS_RESOLVED_KEEP_HOURS_MAX}, got {keep_hours}"
+        )
+    return keep_hours
+
+
+def _validate_optional_bool(value: Optional[bool], *, field_name: str) -> Optional[bool]:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ValueError(f"access.resolved {field_name} must be a boolean, got {value!r}")
+    return value
+
+
+def build_access_resolved_body(
+    *,
+    request_id: str,
+    decision_id: str,
+    choice: str,
+    note: Optional[str] = None,
+    kept_item_ids: Sequence[str] = (),
+    keep_hours: Optional[int] = None,
+    keep: Optional[bool] = None,
+    hand_on: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``access.resolved`` body (no chat fields)."""
+
+    clean_request_id = _require_access_resolved_id(request_id, field_name="request_id")
+    clean_decision_id = _require_access_resolved_id(decision_id, field_name="decision_id")
+    clean_choice = str(choice or "").strip()
+    if clean_choice not in PROTOCOL1_ACCESS_RESOLVED_CHOICES:
+        raise ValueError(f"Unsupported access.resolved choice {choice!r}")
+
+    body: dict[str, Any] = {
+        "request_id": clean_request_id,
+        "decision_id": clean_decision_id,
+        "choice": clean_choice,
+    }
+    clean_note = str(note).strip() if note is not None else ""
+    if clean_note:
+        body["note"] = clean_note[:_NOTE_TEXT_MAX]
+
+    cleaned_items = _normalize_kept_item_ids(kept_item_ids)
+    if cleaned_items:
+        body["kept_item_ids"] = cleaned_items
+
+    validated_hours = _validate_optional_keep_hours(keep_hours)
+    if validated_hours is not None:
+        body["keep_hours"] = validated_hours
+
+    validated_keep = _validate_optional_bool(keep, field_name="keep")
+    if validated_keep is not None:
+        body["keep"] = validated_keep
+
+    validated_hand_on = _validate_optional_bool(hand_on, field_name="hand_on")
+    if validated_hand_on is not None:
+        body["hand_on"] = validated_hand_on
+
+    return body
+
+
 def _issuer_agent_id(verified: VerifiedFrame) -> Optional[str]:
     raw_agent = verified.frame.issuer.agent
     if isinstance(raw_agent, str) and raw_agent.strip():
@@ -1705,6 +1844,65 @@ class GatewayProtocol1WorkBridge:
                 "task_id": dispatch.task_id,
                 "conversation_id": dispatch.conversation_id,
             },
+        )
+
+    async def send_access_resolved(
+        self,
+        dispatch: GatewayAccessResolvedDispatch,
+    ) -> PublishAttemptResult:
+        """Sign and enqueue a protocol 1 ``access.resolved`` frame to ``work.team`` (Step 9 A1, C07, F10)."""
+
+        body = build_access_resolved_body(
+            request_id=dispatch.request_id,
+            decision_id=dispatch.decision_id,
+            choice=dispatch.choice,
+            note=dispatch.note,
+            kept_item_ids=dispatch.kept_item_ids,
+            keep_hours=dispatch.keep_hours,
+            keep=dispatch.keep,
+            hand_on=dispatch.hand_on,
+        )
+        idem_key = idempotency_key("access.resolved", body["request_id"], body["decision_id"])
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            person_ref = dispatch.person_ref
+            if not person_ref and dispatch.person_ref_resolver is not None:
+                person_ref = await asyncio.to_thread(dispatch.person_ref_resolver)
+            if not person_ref:
+                raise AccessDecisionPersonRefMissing(
+                    f"Deciding person for access request {body['request_id']!r} has no recorded person_ref"
+                )
+            identity = self._identity_provider()
+            issued = self._clock()
+            authority = access_request_token(
+                identity,
+                team=self.team_id,
+                person_ref=person_ref,
+                request_id=body["request_id"],
+                issued=issued,
+            )
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                authority=authority,
+                correlation={
+                    "request_id": body["request_id"],
+                    "decision_id": body["decision_id"],
+                    "task_id": dispatch.task_id or "",
+                },
+            )
+
+        return await self._outbox.publish_or_enqueue_idempotent(
+            kind="access.resolved",
+            idempotency_key=idem_key,
+            build_entry=_build_entry,
         )
 
     async def send_task_answer(
@@ -3556,6 +3754,7 @@ def create_gateway_protocol1_work_bridge(
 
 __all__ = [
     "AdminNotifyNoTarget",
+    "GatewayAccessResolvedDispatch",
     "GatewayCredentialFormResultDispatch",
     "GatewayDeliveryReceiptDispatch",
     "GatewayDirectPublishResult",
@@ -3563,6 +3762,7 @@ __all__ = [
     "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
     "GatewayToolSetupResultDispatch",
+    "PROTOCOL1_ACCESS_RESOLVED_CHOICES",
     "PROTOCOL1_ANSWER_DECISIONS",
     "PROTOCOL1_CREDENTIAL_FIELD_KINDS",
     "PROTOCOL1_CREDENTIAL_VALUE_SOURCES",
@@ -3571,6 +3771,7 @@ __all__ = [
     "PROTOCOL1_DELIVERY_RECEIPT_VIA",
     "PROTOCOL1_GATEWAY_ORIGINS",
     "TargetWorkerEndedError",
+    "build_access_resolved_body",
     "build_credential_form_result_body",
     "build_delivery_receipt_body",
     "build_task_answer_body",
@@ -3583,6 +3784,7 @@ __all__ = [
     "decode_task_result_envelope",
     "decode_tool_setup_request_envelope",
     "default_origin_for_delivery_mode",
+    "deterministic_access_decision_id",
     "jetstream_provider_for_message_host",
     "publish_owner_default_delivery_ref",
     "render_task_result_outcome",

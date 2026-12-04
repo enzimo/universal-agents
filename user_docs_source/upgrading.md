@@ -363,13 +363,15 @@ supported, because it may not read what a newer one saved.
   - Checks that `UA1_DLQ_<team>` has room, sets aside any old queued messages
     of the moved kinds in `<prefix>_WORK` (including gateway requests/replies,
     delegation requests/claims/results, worker handbacks, agent-to-agent stops
-    and steering, and moved gateway operational commands such as task
-    inventory/cancel, Objectives controls, and person standing commands) into
-    `UA1_DLQ_<team>` with reason `upgrade_old_format` (deleting them from
-    `<prefix>_WORK` only after set-aside succeeds and reporting them to
-    administrators), and removes obsolete legacy consumers. The legacy
-    `.operational` subject is retired; messages for non-moved paths (scheduled
-    messages and access resolution notices) stay untouched.
+    and steering, moved gateway operational commands such as task
+    inventory/cancel, Objectives controls, and person standing commands, and
+    legacy access resolution notices) into `UA1_DLQ_<team>` with reason
+    `upgrade_old_format` (deleting them from `<prefix>_WORK` only after
+    set-aside succeeds and reporting them to administrators), prunes obsolete
+    deferred access resolution rows, and removes obsolete legacy consumers.
+    The legacy `.operational` subject is retired and access decisions now
+    travel via signed protocol 1 `access.resolved` and `access.decision`
+    frames; messages for non-moved paths (scheduled messages) stay untouched.
   - Migrates any remaining legacy `runtime_task_custody` rows into
     `team_services_task_custody`, drops the retired `runtime_task_custody`
     table idempotently, and preserves settled 0.9 worker handback records
