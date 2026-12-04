@@ -1074,16 +1074,13 @@ def _collect_pending_memory_review_job_ids(
         ):
             continue
         seen_ids.add(job.review_job_id)
-        if job.status == "claimed":
-            known_ids.add(job.review_job_id)
-            continue
         outcome, updated_job = store.record_review_job_pickup(
             job.review_job_id,
             owner_team_id=agent.team_id,
             owner_named_agent_type=mem_review_agent_type,
             max_pickups=MAX_MEMORY_REVIEW_JOB_PICKUPS,
         )
-        if outcome == "picked":
+        if outcome in {"picked", "claimed_active"}:
             known_ids.add(job.review_job_id)
         elif outcome == "failed_at_cap":
             agent._logger.warning(

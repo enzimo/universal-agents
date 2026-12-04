@@ -2719,3 +2719,245 @@ def test_repeated_stale_queued_replacements_emit_pickup_stalled_warning(
     assert f"person_id={PERSON_A}" in stalled_logs[0]
     assert f"conversation_id={queue_key}" in stalled_logs[0]
     assert "consecutive_unpicked_replacements=3" in stalled_logs[0]
+
+
+def test_expired_claimed_review_jobs_fail_at_pickup_cap_over_ticks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1: Expired claimed jobs count toward the pickup cap and fail at cap; active claims stay intact."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    conv_store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "conv_f1_claimed")
+
+    fact = _add_user(pinned_repo, PERSON_A, _long_fact("expired-claim-loop"))
+    fs_job = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t_fs_exp"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=BASE_NOW.isoformat(),
+    )
+    assert fs_job is not None
+
+    conv_store.ensure_thread(
+        conversation_id="conv_f1_exp_win",
+        team_id=TEAM,
+        owner_canonical_user_id=PERSON_A,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="Alpha",
+        requester_id="req_a",
+        root_task_id="u_exp_1",
+        subject_preview="F1 expired claim test",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_f1_exp_win",
+        task_id="u_exp_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alpha",
+        requester_id="req_a",
+        correlation_id="c_exp_1",
+        problem_text="Please remember that I prefer trains over planes.",
+        requester_type=RequesterType.USER_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id=PERSON_A,
+    )
+    cw_job = enqueue_conversation_window_review_job(
+        memory_review_store=review_store,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        task=_turn_task(task_id="u_exp_1", problem_statement="Please remember that I prefer trains over planes."),
+        msg_meta=_turn_meta(conversation_id="conv_f1_exp_win"),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        trigger="explicit_cue",
+        allow_partial=True,
+    )
+    assert cw_job is not None
+
+    # Active (non-expired) claimed job for the same person must NOT be counted or failed.
+    live_job = review_store.enqueue_review_job(
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        task_id="t_live_claim",
+        conversation_id="conv_live_claim",
+        turn_index=0,
+        source_payload={"review_kind": FACT_SUMMARY_REVIEW_KIND, "canonical_user_id": PERSON_A, "bank": USERMEM_BANK},
+    )
+
+    for job_id, ttl in ((fs_job.job_id, 60), (cw_job.job_id, 60), (live_job.review_job_id, 3600)):
+        claimed = review_store.claim_review_job(
+            job_id,
+            owner_team_id=TEAM,
+            owner_named_agent_type="MemReviewAgent",
+            claimer_agent_id="mem_crashed",
+            claim_ttl_seconds=ttl,
+        )
+        assert claimed is not None
+
+    expired_at = "2000-01-01T00:00:00+00:00"
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE memory_review_jobs SET claim_expires_at = ? WHERE review_job_id IN (?, ?)",
+            (expired_at, fs_job.job_id, cw_job.job_id),
+        )
+        conn.commit()
+
+    sched = ScheduledMessage(
+        schedule_id="sched_stale_f1_exp",
+        schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}{PERSON_A}",
+        management_class=ScheduleManagementClass.SYSTEM,
+        payload=Task(task_id="tpl", task_type=MessageMetaType.REQUEST, problem_statement="Review"),
+        payload_header=MessageHeader(from_agent_id="mem_1", to_routing_path="mem_1"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=PERSON_A)),
+        interval_ms=3_600_000,
+    )
+    fake_mem = SimpleNamespace(
+        id="mem_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        _memory_review_store=review_store,
+        _conversation_store=conv_store,
+        _pinned_memory_repository=pinned_repo,
+        _logger=logging.getLogger("test_f1_expired_claim"),
+    )
+
+    fs_picked: list[bool] = []
+    cw_picked: list[bool] = []
+    live_picked: list[bool] = []
+    with caplog.at_level(logging.WARNING, logger="test_f1_expired_claim"):
+        for _tick in range(1, MAX_MEMORY_REVIEW_JOB_PICKUPS + 3):
+            prepared = prepare_memory_review_schedule(fake_mem, sched.schedule_id, sched)
+            fs_picked.append(fs_job.job_id in prepared.payload.problem_statement)
+            cw_picked.append(cw_job.job_id in prepared.payload.problem_statement)
+            live_picked.append(live_job.review_job_id in prepared.payload.problem_statement)
+
+    assert fs_picked == [True, True, True, False, False]
+    assert cw_picked == [True, True, True, False, False]
+    assert live_picked == [True, True, True, True, True]
+
+    fs_after = review_store.get_review_job(fs_job.job_id)
+    cw_after = review_store.get_review_job(cw_job.job_id)
+    live_after = review_store.get_review_job(live_job.review_job_id)
+    assert fs_after is not None and fs_after.status == "failed" and fs_after.claim_expires_at is None
+    assert fs_after.error_text == "exceeded_max_pickup_attempts"
+    assert cw_after is not None and cw_after.status == "failed" and cw_after.claim_expires_at is None
+    assert cw_after.error_text == "exceeded_max_pickup_attempts"
+    assert live_after is not None and live_after.status == "claimed" and live_after.pickup_count == 0
+    assert _user_row(pinned_repo, PERSON_A, fact.memory_id).summary_attempt_count == 1
+    assert _user_row(pinned_repo, PERSON_A, fact.memory_id).summary_attempt_job_id is None
+    assert conv_store.get_turn_by_task_id("u_exp_1")["memory_review_status"] == TURN_MEMORY_REVIEW_FAILED
+    assert "event=memory_review_job_pickup_cap_reached" in caplog.text
+
+
+def test_enqueue_fact_summary_retry_cap_fails_expired_claimed_job(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1: Reaching MAX_FACT_SUMMARY_ATTEMPTS on an expired claimed job fails that job instead of leaving it claimed."""
+    review_store, pinned_repo, db_path = _stores(tmp_path)
+    fact = _add_user(pinned_repo, PERSON_A, _long_fact("retry-cap-expired-claim"))
+
+    # Exhaust attempts 1 and 2 via ordinary failed jobs, then enqueue attempt 3.
+    t = BASE_NOW
+    for idx in (1, 2):
+        ref = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id=f"t_cap_{idx}"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=t.isoformat(),
+        )
+        assert ref is not None
+        review_store.claim_review_job(
+            ref.job_id,
+            owner_team_id=TEAM,
+            owner_named_agent_type="MemReviewAgent",
+            claimer_agent_id="mem_1",
+        )
+        review_store.mark_review_job_failed(ref.job_id, claimer_agent_id="mem_1", error_text="transient")
+        t = t + timedelta(minutes=10)
+
+    j3 = enqueue_fact_summary_review_job(
+        memory_review_store=review_store,
+        pinned_memory_repository=pinned_repo,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        is_team_lead=True,
+        task=_turn_task(task_id="t_cap_3"),
+        msg_meta=_turn_meta(),
+        canonical_user_id=PERSON_A,
+        task_status="completed",
+        memory_config={},
+        bank=USERMEM_BANK,
+        now_utc=t.isoformat(),
+    )
+    assert j3 is not None
+    assert _user_row(pinned_repo, PERSON_A, fact.memory_id).summary_attempt_count == 2
+
+    # Claim attempt 3 and let the claim expire without completing.
+    review_store.claim_review_job(
+        j3.job_id,
+        owner_team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        claimer_agent_id="mem_crashed",
+    )
+    expired_at = (t - timedelta(minutes=5)).isoformat()
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            "UPDATE memory_review_jobs SET claim_expires_at = ? WHERE review_job_id = ?",
+            (expired_at, j3.job_id),
+        )
+        conn.commit()
+
+    # Next enqueue hits the retry cap (2 + 1 == 3) with nothing new to select: j3 MUST transition to failed.
+    with caplog.at_level(logging.WARNING):
+        j4 = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=_turn_task(task_id="t_cap_4"),
+            msg_meta=_turn_meta(),
+            canonical_user_id=PERSON_A,
+            task_status="completed",
+            memory_config={},
+            bank=USERMEM_BANK,
+            now_utc=(t + timedelta(minutes=10)).isoformat(),
+        )
+    assert j4 is None
+    j3_after = review_store.get_review_job(j3.job_id)
+    assert j3_after is not None and j3_after.status == "failed"
+    assert j3_after.claim_expires_at is None
+    assert j3_after.error_text == "superseded_expired_claim"
+    fact_after = _user_row(pinned_repo, PERSON_A, fact.memory_id)
+    assert fact_after.summary_attempt_count == 3
+    assert fact_after.summary_attempt_job_id is None
+    assert "event=memory_review_job_failed_at_retry_cap" in caplog.text
+    assert "event=fact_summary_retry_cap_reached" in caplog.text
+    assert review_store.list_review_jobs(
+        owner_team_id=TEAM, owner_named_agent_type="MemReviewAgent", pending_only=True
+    ) == []

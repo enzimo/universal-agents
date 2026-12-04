@@ -950,14 +950,38 @@ def _select_facts_for_summary(
 
 def _record_capped_fact_summaries(
     *,
+    memory_review_store: Any,
     pinned_memory_repository: Any,
     bank: str,
     team_id: str,
     canonical_user_id: str,
     capped_by_job: dict[tuple[str, str], dict[int, str]],
+    stale_before_utc: str,
+    now_utc: str,
     active_logger: logging.Logger,
 ) -> None:
     for (prior_job_id, reason), expected_hashes in capped_by_job.items():
+        if prior_job_id and reason in {"prior_job_claim_expired", "prior_job_stale_queued"}:
+            failed_row, fail_reason = memory_review_store.fail_stale_review_job(
+                prior_job_id,
+                owner_team_id=team_id,
+                owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+                stale_queued_before_utc=stale_before_utc,
+                now_utc=now_utc,
+            )
+            if failed_row is not None:
+                active_logger.warning(
+                    "Failed stale pending memory review job at fact summary retry cap. "
+                    "event=memory_review_job_failed_at_retry_cap review_job_id=%s bank=%s reason=%s",
+                    prior_job_id,
+                    bank,
+                    fail_reason,
+                )
+            else:
+                refreshed = memory_review_store.get_review_job(prior_job_id)
+                refreshed_status = str(getattr(refreshed, "status", "") or "").strip().lower()
+                if refreshed is not None and refreshed_status not in {"failed", "expired", "archived"}:
+                    continue
         record_failed_fact_summary_job_outcome(
             pinned_memory_repository=pinned_memory_repository,
             bank=bank,
@@ -1132,6 +1156,7 @@ def enqueue_fact_summary_review_job(
     if not rows:
         return None
 
+    stale_before = (now_dt - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS)).isoformat()
     selected, requeue_by_job, capped_by_job = _select_facts_for_summary(
         rows,
         memory_review_store=memory_review_store,
@@ -1140,11 +1165,14 @@ def enqueue_fact_summary_review_job(
     )
     if capped_by_job:
         _record_capped_fact_summaries(
+            memory_review_store=memory_review_store,
             pinned_memory_repository=pinned_memory_repository,
             bank=normalized_bank,
             team_id=team_id,
             canonical_user_id=str(canonical_user_id),
             capped_by_job=capped_by_job,
+            stale_before_utc=stale_before,
+            now_utc=now_dt.isoformat(),
             active_logger=active_logger,
         )
     if not selected:
@@ -1172,7 +1200,6 @@ def enqueue_fact_summary_review_job(
         "instructions": fact_summary_instructions(),
         "persisted": True,
     }
-    stale_before = (now_dt - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS)).isoformat()
     superseded_jobs: list[tuple[Any, str]] = []
     # Commit the review-job insert before updating pinned-memory attempt rows
     # (separate transactions avoid self-contention when both share SQLite).

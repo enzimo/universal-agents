@@ -95,6 +95,23 @@ class MemoryReviewStore:
             now_utc=now_utc,
         )
 
+    def fail_stale_review_job(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+    ) -> tuple[Optional[MemoryReviewJobRow], Optional[str]]:
+        return self._repository.fail_stale_review_job(
+            review_job_id,
+            owner_team_id=owner_team_id,
+            owner_named_agent_type=owner_named_agent_type,
+            stale_queued_before_utc=stale_queued_before_utc,
+            now_utc=now_utc,
+        )
+
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]:
         return self._repository.get_review_job(review_job_id)
 

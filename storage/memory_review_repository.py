@@ -113,6 +113,16 @@ class MemoryReviewRepository(Protocol):
         now_utc: Optional[str] = None,
     ) -> tuple[str, Optional[MemoryReviewJobRow]]: ...
 
+    def fail_stale_review_job(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+    ) -> tuple[Optional[MemoryReviewJobRow], Optional[str]]: ...
+
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]: ...
 
     def list_review_jobs(
@@ -412,18 +422,81 @@ class _RelationalMemoryReviewRepository:
         *,
         now_dt: datetime,
         stale_before_dt: Optional[datetime],
+        allow_expired_claim: bool = False,
     ) -> Optional[str]:
         if row.status == "queued" and stale_before_dt is not None:
             created_dt = _parse_utc_iso(row.created_at)
             if created_dt is not None and created_dt <= stale_before_dt:
                 return REVIEW_JOB_SUPERSEDED_STALE_QUEUED
             return None
-        if row.status == "claimed" and stale_before_dt is not None:
+        if row.status == "claimed" and (allow_expired_claim or stale_before_dt is not None):
             expires_dt = _parse_utc_iso(row.claim_expires_at)
             if expires_dt is not None and expires_dt <= now_dt:
                 return REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM
             return None
         return None
+
+    def fail_stale_review_job(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+    ) -> tuple[Optional[MemoryReviewJobRow], Optional[str]]:
+        """Atomically fail one stale-queued or expired-claimed pending job.
+
+        Re-checks status and expiry under ``conn.begin_write()`` so a job that
+        completed or still has an active claim is never overwritten.
+        """
+        b = self._dialect.bind
+        now_iso = now_utc or utc_now_iso()
+        now_dt = _parse_utc_iso(now_iso) or datetime.now(timezone.utc)
+        stale_before_dt = _parse_utc_iso(stale_queued_before_utc) if stale_queued_before_utc else None
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"""
+                SELECT review_job_id, owner_team_id, owner_named_agent_type, task_id,
+                       conversation_id, turn_index, agent_subject_id, user_subject_id,
+                       team_subject_id, source_payload_json, status,
+                       claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
+                       created_at, updated_at
+                FROM memory_review_jobs
+                WHERE review_job_id = {b}
+                  AND owner_team_id = {b}
+                  AND owner_named_agent_type = {b}
+                  AND status IN ('queued', 'claimed')
+                """,
+                (review_job_id, owner_team_id, owner_named_agent_type),
+            ).fetchone()
+            row_obj = self._row_to_review_job(row)
+            if row_obj is None:
+                conn.commit()
+                return (None, None)
+            reason = self._stale_pending_reason(
+                row_obj,
+                now_dt=now_dt,
+                stale_before_dt=stale_before_dt,
+                allow_expired_claim=True,
+            )
+            if reason is None:
+                conn.commit()
+                return (None, None)
+            conn.execute(
+                f"""
+                UPDATE memory_review_jobs
+                SET status = 'failed',
+                    claim_expires_at = NULL,
+                    error_text = {b},
+                    updated_at = {b}
+                WHERE review_job_id = {b}
+                """,
+                (reason, now_iso, review_job_id),
+            )
+            conn.commit()
+        return (self.get_review_job(review_job_id), reason)
 
     def record_review_job_pickup(
         self,
@@ -434,20 +507,25 @@ class _RelationalMemoryReviewRepository:
         max_pickups: int,
         now_utc: Optional[str] = None,
     ) -> tuple[str, Optional[MemoryReviewJobRow]]:
-        """Record one scheduled pickup of a queued review job, or fail it once ``max_pickups`` is reached.
+        """Record one scheduled pickup of a queued or expired-claimed review job, or fail it at ``max_pickups``.
 
+        Actively claimed jobs (``claim_expires_at`` still in the future or
+        unparseable) are preserved without incrementing ``pickup_count`` and
+        return ``("claimed_active", row)``. Expired claimed jobs count toward
+        ``max_pickups`` and transition to ``failed`` once the cap is reached.
         Atomically serializes under ``conn.begin_write()`` so concurrent scheduled
         runs cannot bypass the pickup cap or double-fail the same job.
         """
         b = self._dialect.bind
         now_iso = now_utc or utc_now_iso()
+        now_dt = _parse_utc_iso(now_iso) or datetime.now(timezone.utc)
         limit = max(1, int(max_pickups))
         outcome = "unchanged"
         with self._connect() as conn:
             conn.begin_write()
             row = conn.execute(
                 f"""
-                SELECT status, pickup_count
+                SELECT status, pickup_count, claim_expires_at
                 FROM memory_review_jobs
                 WHERE review_job_id = {b}
                   AND owner_team_id = {b}
@@ -455,7 +533,16 @@ class _RelationalMemoryReviewRepository:
                 """,
                 (review_job_id, owner_team_id, owner_named_agent_type),
             ).fetchone()
-            if row is None or str(row["status"]) != "queued":
+            if row is None:
+                conn.commit()
+                return ("unchanged", self.get_review_job(review_job_id))
+            status = str(row["status"])
+            if status == "claimed":
+                expires_dt = _parse_utc_iso(row["claim_expires_at"])
+                if expires_dt is None or expires_dt > now_dt:
+                    conn.commit()
+                    return ("claimed_active", self.get_review_job(review_job_id))
+            elif status != "queued":
                 conn.commit()
                 return ("unchanged", self.get_review_job(review_job_id))
             current_pickups = int(row["pickup_count"] or 0)

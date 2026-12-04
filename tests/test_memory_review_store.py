@@ -588,3 +588,95 @@ def test_record_review_job_pickup_and_stale_superseding_on_both_backends(
         assert j2_after is not None and j2_after.status == "failed"
         assert j2_after.error_text == "superseded_stale_queued"
         assert "event=memory_review_job_superseded" in caplog.text
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_expired_claimed_pickup_cap_and_fail_stale_job_on_both_backends(
+    backend: str, tmp_path: Path
+) -> None:
+    with _store_settings(backend, tmp_path) as settings:
+        store = MemoryReviewStore(storage_settings=settings, logger=logging.getLogger("test_expired_claim"))
+        j1 = store.enqueue_review_job(
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            task_id="t_exp_1",
+            conversation_id="conv_exp_1",
+            turn_index=0,
+            source_payload={"review_kind": "fact_summary"},
+        )
+        claimed = store.claim_review_job(
+            j1.review_job_id,
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            claimer_agent_id="worker_crashed",
+            claim_ttl_seconds=60,
+        )
+        assert claimed is not None and claimed.claim_expires_at is not None
+
+        # Active (unexpired) claim is preserved without incrementing pickup_count.
+        outcome, active_row = store.record_review_job_pickup(
+            j1.review_job_id,
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            max_pickups=3,
+            now_utc="2000-01-01T00:00:00+00:00",
+        )
+        assert outcome == "claimed_active"
+        assert active_row is not None and active_row.status == "claimed" and active_row.pickup_count == 0
+        assert store.fail_stale_review_job(
+            j1.review_job_id,
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            now_utc="2000-01-01T00:00:00+00:00",
+        ) == (None, None)
+
+        # Once expired, pickups count toward max_pickups and fail at the cap.
+        expired_now = "2099-01-01T00:00:00+00:00"
+        for expected in (1, 2, 3):
+            outcome, updated = store.record_review_job_pickup(
+                j1.review_job_id,
+                owner_team_id="team_c",
+                owner_named_agent_type="MemReviewAgent",
+                max_pickups=3,
+                now_utc=expired_now,
+            )
+            assert outcome == "picked"
+            assert updated is not None and updated.status == "claimed" and updated.pickup_count == expected
+        outcome, failed_row = store.record_review_job_pickup(
+            j1.review_job_id,
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            max_pickups=3,
+            now_utc=expired_now,
+        )
+        assert outcome == "failed_at_cap"
+        assert failed_row is not None and failed_row.status == "failed"
+        assert failed_row.claim_expires_at is None
+        assert failed_row.error_text == "exceeded_max_pickup_attempts"
+
+        # fail_stale_review_job atomically transitions an expired claimed job to failed.
+        j2 = store.enqueue_review_job(
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            task_id="t_exp_2",
+            conversation_id="conv_exp_2",
+            turn_index=0,
+            source_payload={"review_kind": "fact_summary"},
+        )
+        store.claim_review_job(
+            j2.review_job_id,
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            claimer_agent_id="worker_crashed",
+            claim_ttl_seconds=60,
+        )
+        failed_j2, reason = store.fail_stale_review_job(
+            j2.review_job_id,
+            owner_team_id="team_c",
+            owner_named_agent_type="MemReviewAgent",
+            now_utc=expired_now,
+        )
+        assert reason == "superseded_expired_claim"
+        assert failed_j2 is not None and failed_j2.status == "failed"
+        assert failed_j2.claim_expires_at is None
+        assert failed_j2.error_text == "superseded_expired_claim"
