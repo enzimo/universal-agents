@@ -624,7 +624,6 @@ class AccessRequests:
                 )
                 return current
             return None
-        self._stored(withdrawn)
         logger.info(
             "Withdrew stale waiting access request because person_lacks_access flipped to True on retry. "
             "event=access_request_superseded_person_lacks request_id=%s task_id=%s agent_type=%s target=%s level=%s",
