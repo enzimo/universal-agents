@@ -2787,8 +2787,6 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
     from docker.launch_headless import terminate_process
     from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
     from team_services.serving import serving_process
-    from tests.own_nats_server import own_nats_server
-    from tests.test_live_message_contract import nats_server
 
     config = _make_config(tmp_path)
     config.security_layer.sealbox.manage_service = False
@@ -2880,7 +2878,17 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         encoding="utf-8",
     )
 
-    with own_nats_server(nats_server(), tmp_path) as broker_url:
+    from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
+    from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc
+
+    op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(config.layout)
+    nats_proc, broker_url, _nats_port = _start_operator_nats(
+        tmp_path / "nats-service",
+        operator_keys=op_keys,
+        account_signing_keys=signing_keys,
+        partitions=config.transport.queues.partitions,
+    )
+    try:
         config.transport.nats_url = broker_url
         config.transport.nats_servers = [broker_url]
         config.save(config.config_path)
@@ -2916,8 +2924,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
                             reply_inbox_runtime=runtime_name,
                         )
                         adapter = NatsTransportAdapter(config=cfg, team_id=TEAM)
-                        await adapter.connect()
-                        host = MessageHost(config.layout, profile, adapter.nats_connection)
+                        host = MessageHost(config.layout, profile, None, adapter=adapter)
                         live = await host.start(report=False)
                         return adapter, host, live
 
@@ -2994,3 +3001,5 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         monkeypatch.setattr(_sys, "argv", ["run_bundle.py", "--config", str(config.config_path)])
         monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "services"))
         assert run_bundle_module.main() == 2
+    finally:
+        _stop_proc(nats_proc)

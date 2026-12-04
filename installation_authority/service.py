@@ -779,7 +779,9 @@ class InstallationAuthority:
 
         active = self._active_nats_revocations(now)
         if not active:
-            self._startup_revocations_synced = True
+            async with self._issue_lock:
+                self._startup_revocations_synced = True
+                self._write_nats_revocations_signal(now)
             return
         valid_active: dict[str, int] = {}
         for key, revoke_until in active.items():
@@ -794,7 +796,9 @@ class InstallationAuthority:
                 continue
             valid_active[key] = revoke_until
         if not valid_active:
-            self._startup_revocations_synced = True
+            async with self._issue_lock:
+                self._startup_revocations_synced = True
+                self._write_nats_revocations_signal(now)
             return
         target_key = sorted(valid_active)[0]
         outcome = await self._revoke_nats_key(
@@ -969,6 +973,16 @@ class InstallationAuthority:
                 self._ledger.record_confirmed_nats_revocation(nats_public_key, outcome.revoked_at)
                 if mark_startup_synced:
                     self._startup_revocations_synced = True
+                elif not self._startup_revocations_synced:
+                    confirmed_now = dict(outcome.confirmed_revocations)
+                    confirmed_now[nats_public_key] = max(
+                        confirmed_now.get(nats_public_key, 0), outcome.revoked_at
+                    )
+                    if all(
+                        confirmed_now.get(k, 0) >= v
+                        for k, v in self._active_nats_revocations(now).items()
+                    ):
+                        self._startup_revocations_synced = True
                 self._ledger.save(now)
                 self._write_nats_revocations_signal(now)
         return outcome
@@ -1319,7 +1333,7 @@ class InstallationAuthority:
             (self._revocations_due(now), self._sign_revocations, "revocations_resign_failed", next_check),
             (self._own_certificate_due(now), self._renew_own_certificate, "authority_certificate_renewal_failed",
              next_check),
-            (not self._startup_revocations_synced and bool(self._active_nats_revocations(now)),
+            (not self._startup_revocations_synced,
              self._sync_active_nats_revocations, "nats_revocation_startup_reconcile_failed", next_check),
             (bool(self._unconfirmed_nats_revocations(now)), self._reconcile_nats_revocations,
              "nats_revocation_reconcile_failed", next_check),

@@ -102,6 +102,7 @@ from docker.message_hosts import (
     build_installation_authority_command,
     build_team_services_command,
     expected_host,
+    refresh_host_bootstrap_credentials,
 )
 from env_secrets import (
     PROCESS_ACTIVITY_COLLECTOR,
@@ -2654,6 +2655,12 @@ def run_supervised(
         nonlocal manager
         if manager is not None:
             terminate_process(manager, "manager")
+        if message_services is not None:
+            refresh_host_bootstrap_credentials(
+                message_services.layout,
+                (LEAD_HOST_RUNTIME,),
+                lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+            )
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
             " ".join(manager_command),
@@ -2669,6 +2676,12 @@ def run_supervised(
         nonlocal gateway
         if gateway is not None:
             terminate_process(gateway, "gateway")
+        if message_services is not None:
+            refresh_host_bootstrap_credentials(
+                message_services.layout,
+                (GATEWAY_RUNTIME,),
+                lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+            )
         LOGGER.info(
             "Restarting gateway after runtime restart request: %s",
             " ".join(gateway_command),

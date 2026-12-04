@@ -26,7 +26,7 @@ from nats.js.errors import (
     ServiceUnavailableError,
 )
 
-from custom_messages.wire.encoding import b64url
+from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_messages.wire.partitions import OWNED, RELEASED, account_mappings
 from custom_messages.wire.queues import QueueLimits
@@ -49,6 +49,7 @@ from custom_transport.protocol1.nats_operator import (
     write_host_bootstrap_nats_credential,
 )
 from custom_transport.protocol1.nats_revocations_signal import (
+    DEFAULT_SIGNAL_RETENTION_SECONDS,
     NatsRevocationsSignalError,
     NatsRevocationsSignalReader,
     read_verified_nats_revocations_signal,
@@ -99,16 +100,24 @@ def test_nats_revocations_signal_roundtrip_permissions_and_pruning(tmp_path: Pat
     authority, trust, now = _make_trust_fixture(tmp_path)
     path = tmp_path / "trust" / "nats-revocations.json"
     k_live = _fresh_user_key()
-    k_expired = _fresh_user_key()
+    k_past_jwt_but_within_cert = _fresh_user_key()
+    k_beyond_retention = _fresh_user_key()
     live_ts = int(now.timestamp()) + 300
-    expired_ts = int(now.timestamp()) - CLOCK_SKEW_SECONDS - 1
+    # Expired JWT (> 908s ago) but still inside the 30-day certificate retention horizon (C18): MUST be retained!
+    past_jwt_ts = int(now.timestamp()) - 3600
+    # Beyond 30-day certificate retention horizon: pruned.
+    beyond_retention_ts = int(now.timestamp()) - DEFAULT_SIGNAL_RETENTION_SECONDS - 1
 
     write_nats_revocations_signal(
         path,
         authority,
         sequence=10,
         supports_instant_revocation=True,
-        confirmed_revocations={k_live: live_ts, k_expired: expired_ts},
+        confirmed_revocations={
+            k_live: live_ts,
+            k_past_jwt_but_within_cert: past_jwt_ts,
+            k_beyond_retention: beyond_retention_ts,
+        },
         now=now,
     )
 
@@ -118,12 +127,196 @@ def test_nats_revocations_signal_roundtrip_permissions_and_pruning(tmp_path: Pat
     assert verified.key_id == authority.key_id
     assert verified.sequence == 10
     assert verified.supports_instant_revocation is True
-    assert dict(verified.confirmed_revocations) == {k_live: live_ts}
+    assert dict(verified.confirmed_revocations) == {
+        k_live: live_ts,
+        k_past_jwt_but_within_cert: past_jwt_ts,
+    }
 
     reader = NatsRevocationsSignalReader(path, trust, INSTALLATION)
     assert reader.is_revoked(k_live) is True
-    assert reader.is_revoked(k_expired) is False
+    assert reader.is_revoked(k_past_jwt_but_within_cert) is True
+    assert reader.is_revoked(k_beyond_retention) is False
     assert reader.changed() is False
+
+
+@pytest.mark.asyncio
+async def test_c18_signal_retains_prior_epoch_keys_past_jwt_expiry_for_second_handover(tmp_path: Path) -> None:
+    """C18: after K1's short JWT expires (>908s), K1 remains in trust/nats-revocations.json so a second
+    handover (K2 -> K3) on the same host still completes promptly while epoch 1's 30-day cert is active."""
+
+    cluster = _ClusterFixture(tmp_path, partitions=4)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
+    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+
+    lifetime = 900
+    confirmed: dict[str, int] = {}
+    seq = 0
+
+    def _write_signal() -> None:
+        nonlocal seq
+        seq = max(seq + 1, int(cluster.now.timestamp() * 1000))
+        write_nats_revocations_signal(
+            cluster.nats_revocations_path,
+            cluster.authority_keys,
+            sequence=seq,
+            supports_instant_revocation=True,
+            confirmed_revocations=confirmed,
+            now=cluster.now,
+        )
+
+    _write_signal()
+    _sessions, partitions = cluster.make_services(
+        credentials_enforced=True,
+        credential_lifetime_seconds=lifetime,
+        instant_revocation=True,
+    )
+    await partitions.reconcile()
+    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    assert len(w1_parts) == 2
+    p1, p2 = w1_parts[0], w1_parts[1]
+    k1 = cluster.host_keys["worker-1"].nats_public_key
+
+    # Handover 1: worker-1 rotates K1 -> K2; K1 is revoked with realistic short JWT-bounded revoke_until = t0 + 900.
+    assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
+    cluster.advance(5)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
+    k2 = cluster.host_keys["worker-1"].nats_public_key
+    confirmed[k1] = int(cluster.now.timestamp()) + lifetime
+    _write_signal()
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+    await partitions.reconcile()
+    assert (await cluster.owners())[p1] == (OWNED, "worker-2")
+    assert (await cluster.owners())[p2] == (OWNED, "worker-1")
+
+    # Advance well past K1's JWT expiry + CLOCK_SKEW_SECONDS (e.g. +1800s), while epoch 1's 30-day cert is still active!
+    cluster.advance(lifetime + CLOCK_SKEW_SECONDS + 900)
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+
+    # Handover 2: worker-1 releases p2, rotates K2 -> K3, and authority revokes K2 and rewrites signal.
+    assert await partitions.release_partition(p2, reason="operator", target_host="worker-2") is True
+    cluster.advance(5)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
+    confirmed[k2] = int(cluster.now.timestamp()) + lifetime
+    _write_signal()
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+
+    # K1 MUST still be present in the freshly written signal so handover 2 completes promptly without stalling 908s!
+    verified = read_verified_nats_revocations_signal(
+        cluster.nats_revocations_path, cluster.trust, cluster.authority_keys.installation
+    )
+    assert k1 in verified.confirmed_revocations and k2 in verified.confirmed_revocations
+    await partitions.reconcile()
+    assert (await cluster.owners())[p2] == (OWNED, "worker-2")
+
+
+@pytest.mark.asyncio
+async def test_c19_startup_revocations_synced_recovers_on_expiry_upkeep_and_live_revoke(tmp_path: Path) -> None:
+    """C19: after a failed startup re-sync, _startup_revocations_synced recovers both (1) via upkeep() after
+    startup keys expire, and (2) immediately when a live _revoke_nats_key() confirms all active keys."""
+
+    from datetime import timedelta
+
+    layout = InstanceLayout.at(tmp_path / "instance-1")
+    authority_keys, _ = host_keys.ensure_authority_keys(layout, INSTALLATION)
+    auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    now = [datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)]
+    bundle = BootstrapBundle(INSTALLATION, ((authority_keys.key_id, authority_keys.public_key_text),), partitions=PARTITIONS)
+    trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now[0])
+
+    k1 = _fresh_user_key()
+    k2 = _fresh_user_key()
+
+    class _CumulativeRevoker:
+        def __init__(self) -> None:
+            self.fail = False
+
+        @property
+        def supports_instant_revocation(self) -> bool:
+            return True
+
+        async def revoke(
+            self,
+            nats_public_key: str,
+            *,
+            revoke_until: int,
+            all_revocations: Any = None,
+            prune_before: Any = None,
+        ) -> RevocationOutcome:
+            if self.fail:
+                return RevocationOutcome(revoked=False, revoked_at=revoke_until, detail="simulated outage")
+            confirmed_map = {str(k): int(v) for k, v in (all_revocations or {}).items()}
+            confirmed_map[nats_public_key] = max(confirmed_map.get(nats_public_key, 0), int(revoke_until))
+            return RevocationOutcome(revoked=True, revoked_at=revoke_until, confirmed_revocations=confirmed_map)
+
+    # Path 1: startup sync fails on k1; before upkeep runs, k1 expires -> upkeep() MUST clear the latch and rewrite signal!
+    revoker1 = _CumulativeRevoker()
+    auth1 = InstallationAuthority(
+        layout,
+        authority_keys,
+        auth_host_keys,
+        partitions=PARTITIONS,
+        queues=QUEUE_LIMITS,
+        clock=lambda: now[0],
+        revoker=revoker1,
+    )
+    auth1._trust = trust
+    k1_ts = int(now[0].timestamp()) + 30
+    auth1._ledger.record_confirmed_nats_revocation(k1, k1_ts)
+    auth1._startup_revocations_synced = False
+    async with auth1._issue_lock:
+        auth1._write_nats_revocations_signal(now[0])
+    sig_before = read_verified_nats_revocations_signal(layout.trust_nats_revocations_path, trust, INSTALLATION)
+    assert dict(sig_before.confirmed_revocations) == {}
+
+    # Advance past k1_ts + CLOCK_SKEW_SECONDS so _active_nats_revocations becomes empty, then call upkeep()!
+    now[0] = now[0] + timedelta(seconds=60)
+    # Prevent unrelated upkeep steps (revocations/own/forget/dlq/pools) from needing NATS.
+    auth1._revocations = {"issued_at": format_timestamp(now[0])}
+    auth1._forgotten_at = now[0]
+    auth1._dlq_swept_at = now[0]
+    await auth1.upkeep(now[0])
+    assert auth1._startup_revocations_synced is True
+    sig_after_upkeep = read_verified_nats_revocations_signal(layout.trust_nats_revocations_path, trust, INSTALLATION)
+    assert sig_after_upkeep.sequence > sig_before.sequence
+    assert dict(sig_after_upkeep.confirmed_revocations) == {k1: k1_ts}
+
+    # Path 2: startup sync failed on k1 (still unexpired); live handover revokes k2 (pushing k1+k2) ->
+    # _startup_revocations_synced flips True immediately and signal contains both k1 and k2!
+    layout2 = InstanceLayout.at(tmp_path / "instance-2")
+    auth_keys2, _ = host_keys.ensure_authority_keys(layout2, INSTALLATION)
+    auth_host_keys2, _ = host_keys.ensure_host_keys(layout2, AUTHORITY_RUNTIME)
+    now2 = datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc)
+    bundle2 = BootstrapBundle(INSTALLATION, ((auth_keys2.key_id, auth_keys2.public_key_text),), partitions=PARTITIONS)
+    trust2 = PersistentTrustStore.open(bundle2, layout2.host_trust_dir(AUTHORITY_RUNTIME), now2)
+    revoker2 = _CumulativeRevoker()
+    auth2 = InstallationAuthority(
+        layout2,
+        auth_keys2,
+        auth_host_keys2,
+        partitions=PARTITIONS,
+        queues=QUEUE_LIMITS,
+        clock=lambda: now2,
+        revoker=revoker2,
+    )
+    auth2._trust = trust2
+    k1_ts2 = int(now2.timestamp()) + 300
+    k2_ts2 = int(now2.timestamp()) + 300
+    auth2._ledger.record_confirmed_nats_revocation(k1, k1_ts2)
+    auth2._startup_revocations_synced = False
+    async with auth2._issue_lock:
+        auth2._write_nats_revocations_signal(now2)
+    assert dict(read_verified_nats_revocations_signal(layout2.trust_nats_revocations_path, trust2, INSTALLATION).confirmed_revocations) == {}
+
+    outcome = await auth2._revoke_nats_key(k2, revoke_until=k2_ts2, now=now2)
+    assert outcome.revoked is True
+    assert auth2._startup_revocations_synced is True
+    sig2 = read_verified_nats_revocations_signal(layout2.trust_nats_revocations_path, trust2, INSTALLATION)
+    assert dict(sig2.confirmed_revocations) == {k1: k1_ts2, k2: k2_ts2}
 
 
 def test_nats_revocations_signal_fails_closed_on_tamper_mode_symlink_wrong_install_and_external(

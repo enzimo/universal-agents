@@ -2002,11 +2002,35 @@ async def _drain_legacy_work_stream_live(
     on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
     already_copied_seqs: frozenset[int] = frozenset(),
 ) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
-    """Connect briefly to NATS as ``gateway`` to drain ``<prefix>_WORK`` and delete both legacy streams."""
+    """Connect briefly to NATS to drain ``<prefix>_WORK`` and delete both legacy streams.
+
+    Under operator-mode NATS, connects using a short-lived ``installation_authority``-scoped
+    user JWT (which holds legacy stream-delete and ``dlq.raw``/``dlq.notice`` publish grants that
+    the least-privilege ``gateway`` role does not hold) and signs dead-letter frames using the
+    authority's active certificate from ``bootstrap.json`` plus ``trust/hosts/authority/keys.json``.
+    """
+
+    import tempfile
 
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
-    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+    from custom_transport.nats_adapter import (
+        NatsJwtCredentialSource,
+        NatsTransportAdapter,
+        NatsTransportConfig,
+    )
+    from custom_transport.protocol1.bootstrap import read_bundle
+    from custom_transport.protocol1.host_keys import load_host_keys
     from custom_transport.protocol1.host_runtime import MessageHost
+    from custom_transport.protocol1.identity import HostIdentity
+    from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
+    from custom_transport.protocol1.live import LiveHost
+    from custom_transport.protocol1.nats_jwt import NatsSigningKey
+    from custom_transport.protocol1.nats_operator import (
+        account_signing_keys_path,
+        load_nats_account_signing_keys,
+        sign_authority_user_jwt,
+    )
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
 
     team_id = str(config.manager.team_id)
     transport = config.transport
@@ -2014,13 +2038,32 @@ async def _drain_legacy_work_stream_live(
     if not servers:
         return 0, 0, 0, []
 
+    use_authority_operator_auth = account_signing_keys_path(config.layout).exists()
+    credential_source: NatsJwtCredentialSource | None = None
+    reply_inbox_runtime = GATEWAY_RUNTIME
+    if use_authority_operator_auth:
+        bundle = read_bundle(config.layout.trust_bootstrap_path)
+        signing_keys = load_nats_account_signing_keys(config.layout)
+        upgrade_user_key = NatsSigningKey.generate("user")
+        upgrade_jwt, _exp = sign_authority_user_jwt(
+            signing_keys,
+            user_public_key=upgrade_user_key.public_key,
+            installation=bundle.installation,
+            teams=(team_id,),
+            lifetime_seconds=300,
+            runtime=AUTHORITY_RUNTIME,
+        )
+        credential_source = NatsJwtCredentialSource(upgrade_jwt, upgrade_user_key)
+        reply_inbox_runtime = AUTHORITY_RUNTIME
+
     cfg = NatsTransportConfig(
         servers=servers,
         name=f"{config.instance_name}-gateway-work-upgrade",
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=True,
         credentials_file=transport.credentials_file,
-        reply_inbox_runtime=GATEWAY_RUNTIME,
+        credential_source=credential_source,
+        reply_inbox_runtime=reply_inbox_runtime,
     )
     adapter = NatsTransportAdapter(
         config=cfg,
@@ -2028,10 +2071,30 @@ async def _drain_legacy_work_stream_live(
         logger=LOGGER,
     )
     await adapter.connect()
+    temp_trust_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
         js = _jetstream_context(adapter.nats_connection)
 
         async def _build_live_setter() -> DeadLetterSetter:
+            nonlocal temp_trust_dir
+            if use_authority_operator_auth:
+                bundle_now = read_bundle(config.layout.trust_bootstrap_path)
+                temp_trust_dir = tempfile.TemporaryDirectory(prefix="ua-stage7-trust-")
+                trust = PersistentTrustStore.open(bundle_now, Path(temp_trust_dir.name), now)
+                certs = trust.store.certificates_of_runtime(bundle_now.installation, AUTHORITY_RUNTIME)
+                if not certs:
+                    raise RuntimeError(
+                        f"Bootstrap bundle {config.layout.trust_bootstrap_path} does not hold an active "
+                        f"{AUTHORITY_RUNTIME!r} certificate for Stage-7 dead-letter signing."
+                    )
+                auth_keys = load_host_keys(config.layout, AUTHORITY_RUNTIME)
+                live = LiveHost(
+                    adapter.nats_connection,
+                    HostIdentity(auth_keys, certs[-1]),
+                    trust,
+                    logger=LOGGER,
+                )
+                return DeadLetterSetter(live, logger=LOGGER)
             host = MessageHost(
                 config.layout,
                 gateway_profile(team_id),
@@ -2051,6 +2114,8 @@ async def _drain_legacy_work_stream_live(
             already_copied_seqs=already_copied_seqs,
         )
     finally:
+        if temp_trust_dir is not None:
+            temp_trust_dir.cleanup()
         with contextlib.suppress(Exception):
             await adapter.close()
 

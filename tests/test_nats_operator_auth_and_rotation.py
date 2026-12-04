@@ -915,3 +915,133 @@ async def test_live_operator_mode_join_cutover_renewal_rotation_and_revocation(t
         if auth_adapter is not None:
             await auth_adapter.close()
         _stop_proc(proc)
+
+
+@pytest.mark.asyncio
+async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margins(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C20: MessageHost._connect_and_join_with_adapter() falls back on corrupt/non-0600 nats-credential.json
+    and enforces 30s remaining margin when bootstrap-nats.json exists vs 5s when absent."""
+
+    import contextlib
+    import logging
+    import os
+    from types import SimpleNamespace
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_transport.protocol1 import host_runtime as hr
+    from custom_transport.protocol1.nats_operator import write_host_nats_credential
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    _op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    authority_keys, _ = ensure_authority_keys(layout, "inst-c20")
+    gw_keys, _ = ensure_host_keys(layout, "gateway")
+    bundle = BootstrapBundle(
+        authority_keys.installation,
+        ((authority_keys.key_id, authority_keys.public_key_text),),
+        partitions=4,
+    )
+    write_bundle(layout.trust_bootstrap_path, bundle)
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    trust = PersistentTrustStore.open(bundle, layout.host_trust_dir("gateway"), now)
+    gw_profile = HostProfile("gateway", ("team_c20",), ("gateway",))
+
+    # Track which join path ran (persisted reuse vs bootstrap_join_connection).
+    join_paths: list[str] = []
+
+    class _FakeAdapter:
+        def __init__(self) -> None:
+            self.config = NatsTransportConfig(servers=["nats://127.0.0.1:4222"], name="gw")
+            self.connected = False
+            self.source: Any = None
+            self.nats_connection = SimpleNamespace(name="main-nc", jetstream=lambda: SimpleNamespace())
+
+        def set_credential_source(self, source: Any) -> None:
+            self.source = source
+
+        async def connect(self) -> None:
+            self.connected = True
+
+        async def close(self) -> None:
+            self.connected = False
+
+        @property
+        def last_connect_refused_credentials(self) -> bool:
+            return False
+
+    @contextlib.asynccontextmanager
+    async def _fake_bootstrap_join_connection(*args: Any, **kwargs: Any) -> Any:
+        join_paths.append("bootstrap")
+        yield SimpleNamespace(name="boot-nc")
+
+    async def _fake_join(nc: Any, _keys: Any, _profile: Any, _trust: Any, **kwargs: Any) -> Any:
+        if getattr(nc, "name", "") == "main-nc":
+            join_paths.append("persisted")
+        on_conn = kwargs.get("on_connection")
+        if on_conn is not None:
+            on_conn({"jwt": "issued-jwt", "expires_at": format_timestamp(now + timedelta(seconds=300))})
+        return SimpleNamespace(nats_public_key=gw_keys.nats_public_key)
+
+    monkeypatch.setattr(hr, "bootstrap_join_connection", _fake_bootstrap_join_connection)
+    monkeypatch.setattr(hr, "join", _fake_join)
+
+    # Case (a1): Corrupt JSON in nats-credential.json logs protocol1_persisted_nats_cred_damaged and falls back.
+    write_host_bootstrap_nats_credential(layout, signing_keys, runtime="gateway", lifetime_seconds=300)
+    cred_path = host_nats_credential_path(layout, "gateway")
+    cred_path.write_text("{corrupt-json", encoding="utf-8")
+    os.chmod(cred_path, 0o600)
+
+    adapter1 = _FakeAdapter()
+    host1 = MessageHost(layout, gw_profile, nc=None, adapter=adapter1, clock=lambda: now)
+    with caplog.at_level(logging.WARNING):
+        await host1._connect_and_join_with_adapter(gw_keys, trust, now)
+    assert join_paths == ["bootstrap"]
+    assert any("protocol1_persisted_nats_cred_damaged" in r.message for r in caplog.records)
+
+    # Case (a2): Non-0600 nats-credential.json logs protocol1_persisted_nats_cred_damaged and falls back.
+    caplog.clear()
+    join_paths.clear()
+    write_host_nats_credential(
+        layout,
+        "gateway",
+        nats_public_key=gw_keys.nats_public_key,
+        jwt="valid-jwt",
+        expires_at=now + timedelta(seconds=300),
+    )
+    os.chmod(cred_path, 0o644)
+    adapter2 = _FakeAdapter()
+    host2 = MessageHost(layout, gw_profile, nc=None, adapter=adapter2, clock=lambda: now)
+    with caplog.at_level(logging.WARNING):
+        await host2._connect_and_join_with_adapter(gw_keys, trust, now)
+    assert join_paths == ["bootstrap"]
+    assert any("protocol1_persisted_nats_cred_damaged" in r.message for r in caplog.records)
+
+    # Case (b1): Persisted credential with 15s remaining + bootstrap-nats.json present -> falls back to bootstrap!
+    join_paths.clear()
+    write_host_nats_credential(
+        layout,
+        "gateway",
+        nats_public_key=gw_keys.nats_public_key,
+        jwt="short-lived-jwt",
+        expires_at=now + timedelta(seconds=15),
+    )
+    adapter3 = _FakeAdapter()
+    host3 = MessageHost(layout, gw_profile, nc=None, adapter=adapter3, clock=lambda: now)
+    await host3._connect_and_join_with_adapter(gw_keys, trust, now)
+    assert join_paths == ["bootstrap"]
+
+    # Case (b2): Persisted credential with 15s remaining + NO bootstrap-nats.json -> reused directly (>= 5s margin)!
+    join_paths.clear()
+    host_bootstrap_nats_path(layout, "gateway").unlink()
+    write_host_nats_credential(
+        layout,
+        "gateway",
+        nats_public_key=gw_keys.nats_public_key,
+        jwt="short-lived-jwt",
+        expires_at=now + timedelta(seconds=15),
+    )
+    adapter4 = _FakeAdapter()
+    host4 = MessageHost(layout, gw_profile, nc=None, adapter=adapter4, clock=lambda: now)
+    await host4._connect_and_join_with_adapter(gw_keys, trust, now)
+    assert join_paths == ["persisted"]

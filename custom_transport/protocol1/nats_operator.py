@@ -522,6 +522,48 @@ def sign_joining_host_jwt(
     return token, exp
 
 
+def cli_inspector_permissions(cli_runtime: str) -> dict[str, Any]:
+    """Minimal read-only JetStream inspection permissions for one-shot CLI ``UserGateway`` runs (C04)."""
+
+    if not isinstance(cli_runtime, str) or not _READER_ID_RE.fullmatch(cli_runtime) or cli_runtime.startswith(("x-", "_")):
+        raise ValueError(f"Not a CLI runtime id: {cli_runtime!r}")
+    return {
+        "publish": [
+            "$JS.API.INFO",
+            "$JS.API.STREAM.LIST",
+            "$JS.API.STREAM.NAMES",
+            "$JS.API.STREAM.INFO.*",
+        ],
+        "subscribe": [
+            f"_INBOX.{cli_runtime}.>",
+        ],
+    }
+
+
+def sign_cli_inspector_jwt(
+    account_signing_keys: NatsAccountSigningKeys,
+    *,
+    cli_runtime: str,
+    user_public_key: str,
+    lifetime_seconds: int = 300,
+    now_ts: Optional[int] = None,
+) -> tuple[str, int]:
+    """Sign a short-lived read-only JetStream inspection NATS user JWT for a one-shot CLI run (C04)."""
+
+    iat = int(time.time()) if now_ts is None else int(now_ts)
+    exp = iat + max(1, int(lifetime_seconds))
+    token = encode_user_jwt(
+        account_signing_keys.signing_key,
+        account_signing_keys.account_public_key,
+        user_public_key,
+        cli_runtime,
+        cli_inspector_permissions(cli_runtime),
+        issued_at=iat,
+        expires_at=exp,
+    )
+    return token, exp
+
+
 def sign_trust_reader_jwt(
     account_signing_keys: NatsAccountSigningKeys,
     *,

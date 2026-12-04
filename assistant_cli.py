@@ -4505,6 +4505,7 @@ async def _run_secure_tool_broker_service(
         from custom_transport.nats_adapter import NatsTransportAdapter
         from custom_transport.protocol1.trust_reader import (
             TrustReader,
+            build_file_trust_reader_credential_source,
             trust_reader_transport_config,
         )
         from runtime_settings.services import web_service_urls
@@ -4526,8 +4527,15 @@ async def _run_secure_tool_broker_service(
         trust_reader: TrustReader | None = None
         if config.layout.trust_bootstrap_path.exists():
             trust_logger = logging.getLogger("secure_tool_broker.trust_reader")
+            trust_cred_source = build_file_trust_reader_credential_source(
+                config.layout, "secure-tool-broker"
+            )
             trust_adapter = NatsTransportAdapter(
-                config=trust_reader_transport_config(config, reader_id="secure-tool-broker"),
+                config=trust_reader_transport_config(
+                    config,
+                    reader_id="secure-tool-broker",
+                    credential_source=trust_cred_source,
+                ),
                 team_id=config.manager.team_id,
                 logger=trust_logger,
             )
@@ -4540,14 +4548,15 @@ async def _run_secure_tool_broker_service(
                 return trust_adapter.nats_connection
 
             # Open offline so broker HTTP serving starts immediately even if NATS is down;
-            # run_secure_tool_broker starts TrustReader.watch_and_refresh to connect and sync
-            # UA1_CERTS in the background while trust checks fail closed until synced (C18).
+            # run_secure_tool_broker starts TrustReader.watch_and_refresh to connect, rotate
+            # credentials on authority refreshes, and sync UA1_CERTS in the background (C18).
             trust_reader = TrustReader.open(
                 config.layout,
                 "secure-tool-broker",
                 None,
                 connect=_connect_trust_nats,
                 logger=trust_logger,
+                adapter=trust_adapter,
             )
         try:
             access_gate = build_broker_access_gate(

@@ -1347,7 +1347,6 @@ def _secret_env() -> dict[str, str]:
 
     return {
         "PATH": "/usr/bin",
-        "NATS_PASSWORD": "nats",
         "OPENAI_API_KEY": "model",
         "EMBEDDING_API_KEY": "embedding",
         "XAI_API_KEY": "voice",
@@ -1409,7 +1408,7 @@ def test_gateway_and_services_get_only_their_own_secrets(tmp_path: Path) -> None
     broker = environments.secure_broker
     assert broker["VAULT_TOKEN"] == "vault" and broker["SECURE_TOOL_BROKER_TOKEN"] == "root"
     assert not {"WEB_CHAT_AUTH_TOKEN", "TELEGRAM_BOT_TOKEN", "OPENAI_API_KEY"} & set(broker)
-    assert set(environments.execution_controller) - {"UA_RUNTIME_MANIFEST"} == {"PATH", "NATS_PASSWORD"}
+    assert set(environments.execution_controller) - {"UA_RUNTIME_MANIFEST"} == {"PATH"}
     collector = environments.activity_collector
     assert collector["ACTIVITY_COLLECTOR_ADMIN_TOKEN"] == "activity-admin"
     assert "WEB_CHAT_AUTH_TOKEN" not in collector

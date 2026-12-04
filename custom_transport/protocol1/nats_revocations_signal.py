@@ -44,6 +44,10 @@ from custom_transport.protocol1.trust_state import PersistentTrustStore
 
 NATS_REVOCATIONS_SIGNAL_VERSION = 1
 NATS_REVOCATIONS_SIGNAL_DOMAIN = b"universal-agents/nats-key-revocations/v1\n"
+# Retain confirmed revocations across the full 30-day host certificate lifetime plus clock skew (C18):
+# PartitionService checks all unexpired host certificates (up to 30 days) for revocation, whereas
+# OperatorModeRevoker prunes the NATS account JWT at the shorter user-JWT expiry (~900s).
+DEFAULT_SIGNAL_RETENTION_SECONDS = 30 * 24 * 3600 + CLOCK_SKEW_SECONDS
 _EXPECTED_UNSIGNED_KEYS = frozenset({
     "version",
     "installation",
@@ -88,6 +92,7 @@ def sign_nats_revocations_signal(
     supports_instant_revocation: bool,
     confirmed_revocations: Mapping[str, int],
     now: datetime,
+    retention_seconds: int = DEFAULT_SIGNAL_RETENTION_SECONDS,
 ) -> dict[str, Any]:
     """Build and sign a NATS revocations signal document with ``authority``'s Ed25519 private key."""
 
@@ -95,8 +100,10 @@ def sign_nats_revocations_signal(
         raise ValueError("sequence must be a positive integer")
     if not isinstance(supports_instant_revocation, bool):
         raise ValueError("supports_instant_revocation must be a bool")
+    if not _is_strict_int(retention_seconds) or retention_seconds < CLOCK_SKEW_SECONDS:
+        raise ValueError("retention_seconds must be an integer >= CLOCK_SKEW_SECONDS")
 
-    cutoff = int(now.timestamp()) - CLOCK_SKEW_SECONDS
+    cutoff = int(now.timestamp()) - int(retention_seconds)
     pruned: dict[str, int] = {}
     if supports_instant_revocation:
         for key, revoke_until in confirmed_revocations.items():
@@ -127,6 +134,7 @@ def write_nats_revocations_signal(
     supports_instant_revocation: bool,
     confirmed_revocations: Mapping[str, int],
     now: datetime,
+    retention_seconds: int = DEFAULT_SIGNAL_RETENTION_SECONDS,
 ) -> dict[str, Any]:
     """Sign and atomically write ``trust/nats-revocations.json`` as a mode ``0600`` private file."""
 
@@ -136,6 +144,7 @@ def write_nats_revocations_signal(
         supports_instant_revocation=supports_instant_revocation,
         confirmed_revocations=confirmed_revocations,
         now=now,
+        retention_seconds=retention_seconds,
     )
     encoded = json.dumps(document, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
     write_private_file(path, encoded)
