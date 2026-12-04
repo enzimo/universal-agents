@@ -211,6 +211,234 @@ async def test_c04_cli_user_gateway_local_commands_skip_nats_connect(tmp_path: P
         assert runtime._adapter.connected is False
 
 
+# -- C21-C24 regression tests ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c21_lazy_cli_runtime_serializes_concurrent_connect_and_closes_reconnecting_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C21: concurrent lazy CLI calls connect once under lock; close() always closes even while reconnecting."""
+
+    config = _gateway_config(tmp_path, nats_url="nats://127.0.0.1:4222")
+    ensure_bundled_nats_operator_keys(config.layout)
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(config)
+    await runtime.connect()
+    assert runtime._lazy_cli_connect is True
+
+    connect_calls = 0
+    close_calls = 0
+    is_connected = False
+
+    async def _fake_connect() -> None:
+        nonlocal connect_calls, is_connected
+        connect_calls += 1
+        await asyncio.sleep(0.05)
+        is_connected = True
+
+    async def _fake_close() -> None:
+        nonlocal close_calls, is_connected
+        close_calls += 1
+        is_connected = False
+
+    async def _fake_usage():
+        return SimpleNamespace(memory_bytes=0, storage_bytes=0)
+
+    async def _fake_streams(*_args, **_kwargs):
+        return SimpleNamespace(streams=(), missing=())
+
+    monkeypatch.setattr(type(runtime._adapter), "connected", property(lambda _self: is_connected))
+    monkeypatch.setattr(runtime._adapter, "connect", _fake_connect)
+    monkeypatch.setattr(runtime._adapter, "close", _fake_close)
+    monkeypatch.setattr(runtime._adapter, "jetstream_account_usage", _fake_usage)
+    monkeypatch.setattr(runtime._adapter, "jetstream_streams", _fake_streams)
+
+    usage, streams = await asyncio.gather(runtime.jetstream_usage(), runtime.team_streams(TEAM))
+    assert usage is not None and streams is not None
+    assert connect_calls == 1
+    assert runtime._adapter.has_credential_source is True
+    assert runtime._adapter.config.reply_inbox_runtime is not None
+    assert runtime._adapter.config.reply_inbox_runtime.startswith("cli-")
+
+    # Simulate a transient disconnect where _nc is open/reconnecting so adapter.connected is False.
+    is_connected = False
+    await runtime.close()
+    assert close_calls == 1
+
+
+def test_c22_run_supervised_refreshes_non_team_services_bootstrap_creds_before_spawning_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C22: run_supervised refreshes bootstrap creds for manager, startup agents, and gateway after
+    first_start_tasks and right before spawning them, without touching team-services."""
+
+    from custom_agents.agent_host import agent_host_runtime, startup_agent_host_profile
+    from docker import launch_headless as lh
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    ensure_bundled_nats_operator_keys(layout)
+    worker_runtime = agent_host_runtime("worker-1")
+    hosts = {
+        LEAD_HOST_RUNTIME: message_hosts.expected_host(
+            layout, lead_host_profile(TEAM, (), 4), agent_types_from_catalog=True
+        ),
+        worker_runtime: message_hosts.expected_host(
+            layout, startup_agent_host_profile(TEAM, worker_runtime, "Researcher")
+        ),
+        TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, team_services_profile(TEAM)),
+        GATEWAY_RUNTIME: message_hosts.expected_host(
+            layout, gateway_profile(TEAM), edges={TEAM: (GATEWAY_RUNTIME,)}
+        ),
+    }
+    message_hosts.prepare_message_host_trust(
+        layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=60
+    )
+    before = read_expected_hosts(layout.trust_expected_hosts_path)
+    before_keys = {rt: before[rt].bootstrap_nats_public_key for rt in hosts}
+
+    services = message_hosts.MessageServices(
+        layout,
+        lambda: hosts,
+        lambda: TransportSettings(nats={"credential_lifetime_seconds": 60}),  # type: ignore[arg-type]
+        ["authority"],
+        {},
+        ["team-services"],
+        {},
+        tmp_path,
+    )
+    services.started_host_runtimes = tuple(hosts.keys())
+    services.started_credential_lifetime_seconds = 60
+
+    keys_at_manager_spawn: dict[str, str | None] = {}
+
+    class _ExitedProc:
+        def __init__(self, code: int = 0) -> None:
+            self._code = code
+
+        def poll(self) -> int | None:
+            return self._code
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._code
+
+    def _fake_popen(command, **_kwargs):
+        if command == ["manager"]:
+            cur = read_expected_hosts(layout.trust_expected_hosts_path)
+            for rt in hosts:
+                keys_at_manager_spawn[rt] = cur[rt].bootstrap_nats_public_key
+        return _ExitedProc(0)
+
+    monkeypatch.setattr(lh.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(lh, "terminate_process", lambda *_a, **_kw: None)
+    monkeypatch.setattr(lh.signal, "signal", lambda *_a, **_kw: None)
+
+    code = lh.run_supervised(
+        manager_command=["manager"],
+        activity_collector_command=["collector"],
+        gateway_command=["gateway"],
+        manager_env={},
+        activity_collector_env={},
+        gateway_env={},
+        restart_request_dir=tmp_path / "restarts",
+        message_services=services,
+        startup_agent_commands=[(worker_runtime, ["worker"])],
+        startup_agent_envs={worker_runtime: {}},
+    )
+    assert code == 0
+    assert keys_at_manager_spawn[LEAD_HOST_RUNTIME] != before_keys[LEAD_HOST_RUNTIME]
+    assert keys_at_manager_spawn[worker_runtime] != before_keys[worker_runtime]
+    assert keys_at_manager_spawn[GATEWAY_RUNTIME] != before_keys[GATEWAY_RUNTIME]
+    assert keys_at_manager_spawn[TEAM_SERVICES_RUNTIME] == before_keys[TEAM_SERVICES_RUNTIME]
+
+
+@pytest.mark.asyncio
+async def test_c23_secure_tool_broker_connect_trust_nats_closes_and_loads_late_reader_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C23: broker _connect_trust_nats closes unconditionally and picks up reader creds written after startup."""
+
+    import assistant_cli
+
+    config = _gateway_config(tmp_path, nats_url="nats://127.0.0.1:4222")
+    config.security_layer.sealbox.enabled = False
+    saved_path = str(config.save())
+    layout = config.layout
+    _, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    message_hosts.prepare_message_host_trust(
+        layout,
+        {TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, team_services_profile(TEAM))},
+        partitions=PARTITIONS,
+        credential_lifetime_seconds=300,
+    )
+    # Remove secure-tool-broker reader credentials to simulate bootstrap.json existing before reader creds.
+    reader_nats_credential_path(layout, "secure-tool-broker").unlink(missing_ok=True)
+    reader_nats_key_path(layout, "secure-tool-broker").unlink(missing_ok=True)
+
+    captured: dict[str, object] = {}
+
+    async def _fake_run_broker(*_args, **kwargs) -> None:
+        captured["access_gate"] = kwargs["access_gate"]
+
+    def _fake_build_gate(*_args, **kwargs):
+        captured["trust"] = kwargs["trust"]
+        return SimpleNamespace()
+
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "test-broker-token")
+    monkeypatch.setattr("secure_tool_broker.access_gate.build_broker_access_gate", _fake_build_gate)
+    monkeypatch.setattr("assistant_cli.run_secure_tool_broker", _fake_run_broker)
+    monkeypatch.setattr("assistant_cli.resolve_secure_tool_broker_internal_base_url", lambda _c: "http://127.0.0.1:0")
+
+    await assistant_cli._run_secure_tool_broker_service(
+        saved_path,
+        host="127.0.0.1",
+        port=8765,
+    )
+    reader = captured["trust"]
+    assert isinstance(reader, TrustReader)
+    adapter = reader._adapter
+    assert adapter is not None
+    assert adapter.has_credential_source is False
+
+    close_calls = 0
+    connect_calls = 0
+
+    async def _fake_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+
+    async def _fake_connect() -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+
+    monkeypatch.setattr(adapter, "close", _fake_close)
+    monkeypatch.setattr(adapter, "connect", _fake_connect)
+    monkeypatch.setattr(type(adapter), "connected", property(lambda _self: False))
+    monkeypatch.setattr(type(adapter), "nats_connection", property(lambda _self: SimpleNamespace()))
+
+    # Now write secure-tool-broker reader credentials AFTER broker startup and call _connect_trust_nats().
+    write_trust_reader_nats_credential(
+        layout, signing_keys, reader_id="secure-tool-broker", lifetime_seconds=300
+    )
+    assert reader._connect is not None
+    await reader._connect()
+    assert close_calls == 1
+    assert connect_calls == 1
+    assert adapter.has_credential_source is True
+
+
+def test_c24_cli_inspector_permissions_strict_subset_of_gateway() -> None:
+    """C24: cli_inspector_permissions grants only $JS.API.INFO and $JS.API.STREAM.LIST (subset of gateway.json)."""
+
+    from custom_transport.protocol1.contract_files import role_permissions
+    from custom_transport.protocol1.nats_operator import cli_inspector_permissions
+
+    perms = cli_inspector_permissions("cli-deadbeef")
+    assert perms["publish"] == ["$JS.API.INFO", "$JS.API.STREAM.LIST"]
+    assert perms["subscribe"] == ["_INBOX.cli-deadbeef.>"]
+    gateway_publish = set(role_permissions("gateway")["publish"])
+    assert set(perms["publish"]).issubset(gateway_publish)
+
+
 # -- Live operator-mode NATS 2.15.3 end-to-end tests for CP4 --------------------------------------
 
 

@@ -2651,6 +2651,29 @@ def run_supervised(
         items.extend(external_processes)
         return tuple((name, process) for name, process in items if process is not None)
 
+    def refresh_app_host_bootstrap_credentials() -> None:
+        """Re-mint bootstrap credentials for non-team-services hosts right before spawning them (C22).
+
+        After an unclean stop, ``start_team_services`` may wait out the dead instance's
+        ``UA1_LOCKS`` lease (~38s+) and ``first_start_tasks`` may run before manager,
+        startup agents, and gateway spawn. Refreshing here ensures short-lived (e.g. 60s)
+        bootstrap credentials are fresh when those processes start.
+        """
+        if message_services is None:
+            return
+        runtimes = tuple(
+            runtime
+            for runtime in message_services.started_host_runtimes
+            if runtime != TEAM_SERVICES_RUNTIME
+        )
+        if not runtimes:
+            return
+        refresh_host_bootstrap_credentials(
+            message_services.layout,
+            runtimes,
+            lifetime_seconds=message_services.started_credential_lifetime_seconds,
+        )
+
     def restart_manager() -> None:
         nonlocal manager
         if manager is not None:
@@ -2724,6 +2747,7 @@ def run_supervised(
             terminate_process(manager, "manager")
         if message_services is not None and not restart_message_services(message_services):
             return
+        refresh_app_host_bootstrap_credentials()
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
             " ".join(manager_command),
@@ -2814,6 +2838,7 @@ def run_supervised(
             return first_start_code
         if stop_requested:
             return 0
+        refresh_app_host_bootstrap_credentials()
         LOGGER.info("Starting manager: %s", " ".join(manager_command))
         manager = subprocess.Popen(
             manager_command, cwd=REPO_ROOT, env=dict(manager_env), pass_fds=agent_pass_fds

@@ -2869,21 +2869,19 @@ def test_load_cli_env_file_allows_onboarding_template_to_use_nats_env_overrides(
         "schema_version: 1\ntransport: {}\nagent: {}\nllm: {}\nworkspace: {}\n",
         encoding="utf-8",
     )
-    user_secret_path = tmp_path / "nats_user.txt"
-    password_secret_path = tmp_path / "nats_password.txt"
-    user_secret_path.write_text("nova\n", encoding="utf-8")
-    password_secret_path.write_text("secret\n", encoding="utf-8")
+    creds_path = tmp_path / "nats.creds"
+    creds_path.write_text("creds-placeholder\n", encoding="utf-8")
     env_path = tmp_path / "debug.env"
     env_path.write_text(
         "NATS_SERVERS=nats://nats-a.example.com:4222,nats://nats-b.example.com:4222\n"
-        f"NATS_USER_FILE={user_secret_path}\n"
-        f"NATS_PASSWORD_FILE={password_secret_path}\n",
+        f"NATS_CREDENTIALS_FILE={creds_path}\n",
         encoding="utf-8",
     )
 
     nats_env_keys = [
         "NATS_URL",
         "NATS_SERVERS",
+        "NATS_CREDENTIALS_FILE",
         "NATS_USER",
         "NATS_USER_FILE",
         "NATS_PASSWORD",
@@ -2909,8 +2907,7 @@ def test_load_cli_env_file_allows_onboarding_template_to_use_nats_env_overrides(
             "nats://nats-a.example.com:4222",
             "nats://nats-b.example.com:4222",
         ]
-        assert loaded.transport.nats_user == "nova"
-        assert loaded.transport.nats_password == "secret"
+        assert loaded.transport.credentials_file == str(creds_path)
     finally:
         for key, value in original_env.items():
             if value is None:
@@ -3223,8 +3220,8 @@ def test_onboard_generated_instance_config_omits_transport_credentials_and_postg
     assert "postgresql://team:topsecret@db.internal:5432/team_runtime" not in saved_text
     assert "dsn:" not in saved_text
     env_text = (tmp_path / "instance" / "team.env").read_text(encoding="utf-8")
-    assert "NATS_USER=team_mybot" in env_text
-    assert "NATS_PASSWORD=nats_" in env_text
+    assert "NATS_USER=" not in env_text
+    assert "NATS_PASSWORD=" not in env_text
     assert (
         "POSTGRES_DSN=postgresql://team:topsecret@db.internal:5432/team_runtime"
         in env_text
@@ -3937,20 +3934,22 @@ def test_load_gateway_instance_config_applies_env_nats_overrides(monkeypatch, tm
         timezone="America/Chicago",
     )
     config.save()
+    creds_path = tmp_path / "broker.creds"
     env_path = tmp_path / "debug.env"
     env_path.write_text(
         "NATS_SERVERS=nats://broker-a.internal:4222,nats://broker-b.internal:4222\n"
-        "NATS_USER=test-user\n"
-        "NATS_PASSWORD=topsecret\n",
+        f"NATS_CREDENTIALS_FILE={creds_path}\n",
         encoding="utf-8",
     )
 
     nats_env_keys = [
         "NATS_URL",
         "NATS_SERVERS",
+        "NATS_CREDENTIALS_FILE",
         "NATS_USER",
         "NATS_USER_FILE",
         "NATS_PASSWORD",
+        "NATS_PASSWORD_FILE",
     ]
     original_env = {key: os.environ.get(key) for key in nats_env_keys}
     for key in nats_env_keys:
@@ -3965,8 +3964,7 @@ def test_load_gateway_instance_config_applies_env_nats_overrides(monkeypatch, tm
             "nats://broker-a.internal:4222",
             "nats://broker-b.internal:4222",
         ]
-        assert loaded.transport.nats_user == "test-user"
-        assert loaded.transport.nats_password == "topsecret"
+        assert loaded.transport.credentials_file == str(creds_path)
     finally:
         for key, value in original_env.items():
             if value is None:

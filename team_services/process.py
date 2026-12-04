@@ -131,11 +131,19 @@ def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:
 async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
                      families: Sequence[OperationFamily] = (),
                      *,
-                     credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value) -> None:
+                     credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+                     credentials_enforced: bool = True) -> None:
     """Serve while holding the team's lock, then close family resources after requests finish."""
 
     try:
-        await _serve_team(host, team, stop, families, credential_lifetime_seconds=credential_lifetime_seconds)
+        await _serve_team(
+            host,
+            team,
+            stop,
+            families,
+            credential_lifetime_seconds=credential_lifetime_seconds,
+            credentials_enforced=credentials_enforced,
+        )
     finally:
         for family in families:
             if family.close is not None:
@@ -148,7 +156,8 @@ async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
 async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
                       families: Sequence[OperationFamily],
                       *,
-                      credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value) -> None:
+                      credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+                      credentials_enforced: bool = True) -> None:
     """Hold the lock, serve the team's address and keep the host and the lock up until ``stop``.
 
     ``families`` are the handlers of people's commands (``team_operations``).
@@ -176,6 +185,7 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
             stop,
             families,
             credential_lifetime_seconds=credential_lifetime_seconds,
+            credentials_enforced=credentials_enforced,
         )
     finally:
         if not keeper.done():
@@ -205,7 +215,8 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
                               keeper: asyncio.Task[None], team: str, stop: asyncio.Event,
                               families: Sequence[OperationFamily],
                               *,
-                              credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value) -> None:
+                              credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+                              credentials_enforced: bool = True) -> None:
     preparing = asyncio.create_task(_prepare(host))
     await asyncio.wait({preparing, keeper}, return_when=asyncio.FIRST_COMPLETED)
     if keeper.done():
@@ -229,6 +240,7 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         host.clock,
         host.logger,
         credential_lifetime_seconds=credential_lifetime_seconds,
+        credentials_enforced=credentials_enforced,
         nats_revocations_path=nats_revocations_path,
         held_partition_owners=getattr(sessions, "held_partition_owners", None),
     )

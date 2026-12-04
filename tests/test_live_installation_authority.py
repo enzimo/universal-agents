@@ -651,35 +651,60 @@ async def test_a_join_asking_for_other_grants_gets_a_new_certificate(broker: str
 
 
 @pytest.mark.asyncio
-async def test_the_launcher_starts_the_real_authority_and_a_listed_host_joins(broker: str, tmp_path: Path,
+async def test_the_launcher_starts_the_real_authority_and_a_listed_host_joins(tmp_path: Path,
                                                                               monkeypatch) -> None:
-    """docker.message_hosts with ``assistant_cli run-installation-authority`` as a real process."""
+    """docker.message_hosts with ``assistant_cli run-installation-authority`` as a real process in operator mode."""
+
+    from custom_transport.nats_adapter import bootstrap_join_connection
+    from custom_transport.protocol1.nats_operator import (
+        ensure_bundled_nats_operator_keys,
+        load_host_bootstrap_nats_credential,
+    )
+    from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc
 
     config = GatewayInstanceConfig.create(instance_name="authority-test", instance_root=str(tmp_path / "instance"),
                                           team_id=TEAM, timezone="UTC")
-    config.save()
     layout = config.layout
-    worker_keys, _ = host_keys.ensure_host_keys(layout, WORKER.runtime)
-    expected = {WORKER.runtime: ExpectedHost(WORKER.runtime, worker_keys.key_id, worker_keys.public_key_text,
-                                             frozenset(WORKER.roles), frozenset(WORKER.teams), frozenset(WORKER.agent_types),
-                                             WORKER.session_limit)}
-    installation = message_hosts.prepare_message_host_trust(layout, expected,
-                                                            partitions=config.transport.queues.partitions)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
-    env["NATS_URL"] = broker
-    repo = Path(__file__).resolve().parents[1]
-    process = message_hosts.start_installation_authority(
-        layout, message_hosts.build_installation_authority_command(config.config_path, repo_root=repo),
-        environment_for(PROCESS_INSTALLATION_AUTHORITY, env), cwd=repo, timeout_seconds=60)
+    op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    proc, nats_url, _port = _start_operator_nats(
+        tmp_path / "nats",
+        operator_keys=op_keys,
+        account_signing_keys=signing_keys,
+        partitions=config.transport.queues.partitions,
+    )
     try:
-        async with AsyncExitStack() as stack:
+        config.transport.nats_url = nats_url
+        config.transport.nats_servers = [nats_url]
+        config.save()
+        worker_keys, _ = host_keys.ensure_host_keys(layout, WORKER.runtime)
+        expected = {WORKER.runtime: ExpectedHost(WORKER.runtime, worker_keys.key_id, worker_keys.public_key_text,
+                                                 frozenset(WORKER.roles), frozenset(WORKER.teams), frozenset(WORKER.agent_types),
+                                                 WORKER.session_limit)}
+        installation = message_hosts.prepare_message_host_trust(layout, expected,
+                                                                partitions=config.transport.queues.partitions)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
+        env["NATS_URL"] = nats_url
+        repo = Path(__file__).resolve().parents[1]
+        process = message_hosts.start_installation_authority(
+            layout, message_hosts.build_installation_authority_command(config.config_path, repo_root=repo),
+            environment_for(PROCESS_INSTALLATION_AUTHORITY, env), cwd=repo, timeout_seconds=60)
+        try:
             trust = host_trust(layout, WORKER.runtime)
             assert trust.store.installation == installation
-            certificate = await join(await connect(stack, broker, WORKER.runtime), worker_keys, trust, WORKER)
+            boot_cred = load_host_bootstrap_nats_credential(layout, WORKER.runtime)
+            async with bootstrap_join_connection(
+                [nats_url],
+                WORKER.runtime,
+                boot_cred,
+                name="test-worker-join",
+            ) as join_nc:
+                certificate = await join(join_nc, worker_keys, trust, WORKER)
             assert certificate.installation == installation and certificate.membership_epoch == 1
+        finally:
+            process.terminate()
+            assert process.wait(timeout=10) == 0
     finally:
-        process.terminate()
-        assert process.wait(timeout=10) == 0
+        _stop_proc(proc)
 
 
 @pytest.mark.asyncio

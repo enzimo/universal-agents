@@ -462,6 +462,8 @@ class MessageServices:
     after_authority_ready: Optional[Callable[[], None]] = None
     authority: Optional[subprocess.Popen[bytes]] = None
     team_services: Optional[subprocess.Popen[bytes]] = None
+    started_host_runtimes: tuple[str, ...] = ()
+    started_credential_lifetime_seconds: int = 900
 
     def start(self, environment: Callable[[Mapping[str, str], str], dict[str, str]] = _unchanged,
               stop_requested: Callable[[], bool] = _never) -> bool:
@@ -474,6 +476,8 @@ class MessageServices:
         transport = self.transport()
         hosts = self.hosts()
         lifetime_seconds = transport.nats.credential_lifetime_seconds
+        self.started_host_runtimes = tuple(hosts.keys())
+        self.started_credential_lifetime_seconds = lifetime_seconds
         prepare_message_host_trust(
             self.layout,
             hosts,

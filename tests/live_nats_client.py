@@ -90,7 +90,10 @@ def nats_connect_options(config: NatsTransportConfig) -> dict[str, Any]:
     """
 
     options: dict[str, Any] = {"servers": list(config.servers)}
-    if config.credentials_file:
+    if config.credential_source is not None:
+        options["user_jwt_cb"] = config.credential_source.user_jwt_cb
+        options["signature_cb"] = config.credential_source.signature_cb
+    elif config.credentials_file:
         options["user_credentials"] = config.credentials_file
     return options
 

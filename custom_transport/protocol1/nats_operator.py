@@ -531,8 +531,6 @@ def cli_inspector_permissions(cli_runtime: str) -> dict[str, Any]:
         "publish": [
             "$JS.API.INFO",
             "$JS.API.STREAM.LIST",
-            "$JS.API.STREAM.NAMES",
-            "$JS.API.STREAM.INFO.*",
         ],
         "subscribe": [
             f"_INBOX.{cli_runtime}.>",

@@ -373,8 +373,38 @@ async def test_the_cleanup_gives_up_on_a_server_that_never_answers(monkeypatch: 
 
 
 async def test_the_cleanup_logs_in_as_the_live_transport_does_and_names_a_refused_login(tmp_path: Path) -> None:
-    with own_nats_server(nats_server(), tmp_path, "--user", "team", "--pass", "team-pass") as url:
-        config = NatsTransportConfig(servers=[url], user="team", password="team-pass")
+    from custom_transport.nats_adapter import NatsJwtCredentialSource
+    from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
+    from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
+    from docker.nats_service import write_local_nats_server_config
+    from runtime_settings.instance_layout import InstanceLayout
+
+    op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(tmp_path / "inst"))
+    conf_path = write_local_nats_server_config(
+        tmp_path / "nats",
+        operator_keys=op_keys,
+        account_signing_keys=signing_keys,
+        partitions=8,
+    )
+    user_key = NatsSigningKey.generate("user")
+    user_jwt = encode_user_jwt(
+        signing_keys.signing_key,
+        signing_keys.account_public_key,
+        user_key.public_key,
+        "cleanup-user",
+        {"publish": [">"], "subscribe": [">"]},
+    )
+    rogue_acct = NatsSigningKey.generate("account")
+    rogue_user = NatsSigningKey.generate("user")
+    rogue_jwt = encode_user_jwt(
+        rogue_acct,
+        rogue_acct.public_key,
+        rogue_user.public_key,
+        "rogue-user",
+        {"publish": [">"], "subscribe": [">"]},
+    )
+    with own_nats_server(nats_server(), tmp_path / "nats", "-c", str(conf_path)) as url:
+        config = NatsTransportConfig(servers=[url], credential_source=NatsJwtCredentialSource(user_jwt, user_key))
         connection = await nats.connect(**nats_connect_options(config), allow_reconnect=False)
         try:
             with deleting_created_streams(config):
@@ -384,13 +414,13 @@ async def test_the_cleanup_logs_in_as_the_live_transport_does_and_names_a_refuse
             await connection.close()
 
         # A refusal after the TCP connect: nats-py raises it as itself, not as NoServersError.
-        refused = NatsTransportConfig(servers=[url], user="team", password="wrong-password")
+        refused = NatsTransportConfig(servers=[url], credential_source=NatsJwtCredentialSource(rogue_jwt, rogue_user))
         with pytest.raises(RuntimeError, match="LEFT_BEHIND") as raised:
             delete_owned_streams(_left_behind(url), refused)
 
     message = str(raised.value)
     assert "Authorization Violation" in message
-    assert "wrong-password" not in message
+    assert rogue_user.seed() not in message
     cause = raised.value.__cause__
     assert cause is not None and cause.__cause__ is not cause  # not chained to itself
 

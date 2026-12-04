@@ -4542,8 +4542,13 @@ async def _run_secure_tool_broker_service(
 
             async def _connect_trust_nats() -> Any:
                 assert trust_adapter is not None
-                if trust_adapter.connected:
-                    await trust_adapter.close()
+                await trust_adapter.close()
+                if not trust_adapter.has_credential_source:
+                    refreshed_source = build_file_trust_reader_credential_source(
+                        config.layout, "secure-tool-broker"
+                    )
+                    if refreshed_source is not None:
+                        trust_adapter.set_credential_source(refreshed_source)
                 await trust_adapter.connect()
                 return trust_adapter.nats_connection
 

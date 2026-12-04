@@ -385,7 +385,15 @@ class _LiveCluster:
             logging.getLogger("test.live_authority.schedules"),
             on_schedule_installed=scheduler_ops.issue_permit_for_schedule,
         )
-        serving = asyncio.create_task(serve_team(ts_host, TEAM, self.stop, [schedule_ops.family(), scheduler_ops.family()]))
+        serving = asyncio.create_task(
+            serve_team(
+                ts_host,
+                TEAM,
+                self.stop,
+                [schedule_ops.family(), scheduler_ops.family()],
+                credentials_enforced=False,
+            )
+        )
         stack.push_async_callback(lambda: serving)
         stack.callback(self.stop.set)
         await until_team_services_serve(ts_host, serving)

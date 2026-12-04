@@ -44,7 +44,7 @@ async def _relayed_runtime(url, tmp_path, handlers):
         await installation(stack, url, layout, team_services_profile(TEAM), gateway_profile(TEAM), profile)
         services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, url, TEAM_SERVICES_RUNTIME))
         relays = Relays(services, TEAM, "TeamArchitect", logging.getLogger(__name__))
-        serving = asyncio.create_task(serve_team(services, TEAM, stop, [relays.family()]))
+        serving = asyncio.create_task(serve_team(services, TEAM, stop, [relays.family()], credentials_enforced=False))
         gateway = GatewayMessageHost(layout, TEAM)
         gateway.start(await connect(stack, url, GATEWAY_RUNTIME))
         process = AgentProcessHost(layout, profile, TEAM, handlers=handlers)
@@ -167,7 +167,7 @@ async def test_abandoned_placements_release_capacity_but_handovers_stay(broker, 
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), profile)
         services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
         earlier = MessageHost(layout, profile, await connect(stack, broker, profile.runtime))
         await earlier.start()
         try:
@@ -253,7 +253,7 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(b
         async with AsyncExitStack() as stack:
             await installation(stack, broker, layout, team_services_profile(TEAM), profile)
             services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-            serving = asyncio.create_task(serve_team(services, TEAM, stop))
+            serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
             running = asyncio.create_task(agent.connect())
             try:
                 await asyncio.wait_for(startup_paused.wait(), 20)

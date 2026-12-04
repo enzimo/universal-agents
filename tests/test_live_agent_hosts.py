@@ -79,7 +79,7 @@ async def test_a_persons_task_list_is_relayed_to_the_agents_host_and_back(
         await installation(stack, broker, layout, team_services_profile(TEAM), gateway_profile(TEAM), profile, extra_profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         relays = Relays(services_host, TEAM, "TeamArchitect", logging.getLogger("test.relays"))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, [relays.family()]))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, [relays.family()], credentials_enforced=False))
         gateway = GatewayMessageHost(layout, TEAM)
         gateway.start(await connect(stack, broker, GATEWAY_RUNTIME))
         await gateway.ready(timeout=20)
@@ -200,7 +200,7 @@ async def _team_with_a_lead_host(stack: AsyncExitStack, broker: str, layout: Ins
                                       catalog_agent_types=lambda: frozenset(catalog))
     await authority.start(await connect(stack, broker, AUTHORITY_RUNTIME), teams=[TEAM])
     services = MessageHost(layout, services_profile, await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-    return services, asyncio.create_task(serve_team(services, TEAM, stop))
+    return services, asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
 
 
 def _has_session(host: AgentProcessHost, agent_id: str) -> bool:
@@ -389,7 +389,7 @@ async def test_a_host_on_another_contract_drains_hands_back_its_task_and_gives_u
                            b_profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         relays = Relays(services_host, TEAM, "TeamArchitect", logging.getLogger("test.relays"))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, [relays.family()]))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, [relays.family()], credentials_enforced=False))
         gateway = GatewayMessageHost(layout, TEAM)
         gateway.start(await connect(stack, broker, GATEWAY_RUNTIME))
         await gateway.ready(timeout=20)
