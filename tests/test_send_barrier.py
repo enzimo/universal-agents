@@ -1,14 +1,12 @@
 """Nothing leaves an agent process before what it recorded is on the disk (decision 82).
 
 ``custom_transport.send_barrier`` and ``storage.sqlite_connection`` ("Flushing before
-sending"): the NATS adapter awaits the installed barrier before every publish, dead-letter
-copy, and queued-message withdrawal, and before acknowledging or ending
-a delivery. ``custom_agents.commit_flushes`` installs the SQLite flush as that barrier.
+sending"): ``custom_agents.commit_flushes`` installs the SQLite flush as the barrier
+awaited by protocol 1 publishing and ``nats_pull.return_or_end``.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 from types import SimpleNamespace
@@ -17,10 +15,8 @@ import pytest
 
 from custom_agents import commit_flushes
 from custom_transport import send_barrier
-from custom_transport.base import TransportPublishOptions
 from storage import sqlite_connection
 from tests.commit_flush_support import reset_flush_state
-from tests.test_nats_pull_delivery import _adapter, _valid_envelope_json
 
 
 @pytest.fixture
@@ -36,34 +32,11 @@ def events(monkeypatch) -> list[str]:
     return happened
 
 
-class _JetStream:
-    def __init__(self, events: list[str]) -> None:
-        self.events = events
-
-    async def publish(self, subject, payload, headers=None):
-        self.events.append("js.publish")
-
-    async def delete_msg(self, stream, sequence):
-        self.events.append("js.delete_msg")
-        return True
-
-
-class _Core:
-    max_payload = 1024 * 1024
-    is_connected = True
-
-    def __init__(self, events: list[str]) -> None:
-        self.events = events
-
-    async def publish(self, subject, body, headers=None):
-        self.events.append("core.publish")
-
-
 class _Message:
     def __init__(self, events: list[str]) -> None:
         self.events = events
-        self.data = json.dumps(_valid_envelope_json()).encode()
-        self.subject = "team_t.agent.agent_a.work"
+        self.data = b"{}"
+        self.subject = "ua.v1.team_t.work"
         self.headers = {}
         self.metadata = SimpleNamespace(num_delivered=1, sequence=SimpleNamespace(stream=7), num_pending=0)
 
@@ -75,95 +48,6 @@ class _Message:
 
     async def nak(self, delay=None):
         self.events.append("msg.nak")
-
-
-def _connected(events: list[str]):
-    adapter = _adapter()
-    adapter._js = _JetStream(events)
-    adapter._nc = _Core(events)
-    return adapter
-
-
-def _envelope():
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
-
-    return MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="sender", to_routing_path="agent_b"),
-        msg_meta=MessageMeta(),
-        msg_content=ScheduledMessage(
-            schedule_id="sched_1",
-            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-        ),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("options", "call"),
-    [
-        (TransportPublishOptions(durable=True), "js.publish"),
-        (TransportPublishOptions(durable=False), "core.publish"),
-    ],
-)
-async def test_every_publish_waits_for_the_barrier(events, options, call):
-    adapter = _connected(events)
-
-    await adapter.publish_subject(subject="team_t.agent.agent_b.work", envelope=_envelope(), options=options)
-
-    assert events == ["barrier", call]
-
-
-@pytest.mark.asyncio
-async def test_settling_a_delivery_waits_for_the_barrier_except_returning_it(events):
-    adapter = _connected(events)
-
-    await adapter._delivery_from_msg(_Message(events), logical_route="agent_a").ack()
-    await adapter._delivery_from_msg(_Message(events), logical_route="agent_a").term("done")
-    # A returned message comes back for another try; nothing it recorded is relied on.
-    await adapter._delivery_from_msg(_Message(events), logical_route="agent_a").nak()
-
-    assert events == ["barrier", "msg.ack", "barrier", "msg.term", "msg.nak"]
-
-
-@pytest.mark.asyncio
-async def test_withdrawals_and_set_aside_copies_wait_for_the_barrier(events):
-    adapter = _connected(events)
-
-    assert not hasattr(adapter, "put_object")
-    assert not hasattr(adapter, "get_object")
-    assert not hasattr(adapter, "delete_work_message")
-    await adapter._publish_dead_letter("team_t.dead_letter.x", b"{}", headers=None)
-
-    assert events == ["barrier", "js.publish"]
-
-
-@pytest.mark.asyncio
-async def test_acknowledging_a_reported_set_aside_message_waits_for_the_barrier(events):
-    from custom_transport.dead_letters import HEADER_COPY_ID
-
-    adapter = _connected(events)
-    message = _Message(events)
-    message.headers = {HEADER_COPY_ID: "copy-1"}
-
-    async def fetch(batch, timeout=None):
-        return [message]
-
-    adapter._dead_letter_subscriptions[adapter.mapper.durable_name("dead_letter_watch")] = SimpleNamespace(
-        fetch=fetch
-    )
-
-    async def consumer_info(stream, durable):
-        return SimpleNamespace(num_pending=1, num_ack_pending=0)
-
-    adapter._js.consumer_info = consumer_info
-    [record] = await adapter.fetch_dead_letters(consumer_route="dead_letter_watch")
-    await record.ack()
-
-    assert events == ["barrier", "msg.ack"]
 
 
 @pytest.mark.asyncio
@@ -273,4 +157,3 @@ async def test_a_message_ends_after_its_last_failed_try_only_once_the_barrier_pa
     events.clear()
     assert await return_or_end(message, max_deliver=5) == RETURNED
     assert events == ["msg.nak"], "kept in its stream rather than ended"
-

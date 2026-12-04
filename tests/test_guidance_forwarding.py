@@ -34,7 +34,6 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-from custom_transport.subjects import NatsSubjectMapper
 from tests.knowledge_support import BACKENDS, knowledge_storage
 
 TEAM = "team_guidance"
@@ -42,7 +41,6 @@ GATEWAY = "team_guidance_gateway_response"
 LEAD = "lead_now"
 PARENT, CHILD = "task_parent", "task_child"
 WORKER_TYPE = "WebResearchAgent"
-MAPPER = NatsSubjectMapper(team_id=TEAM)
 
 
 @dataclass

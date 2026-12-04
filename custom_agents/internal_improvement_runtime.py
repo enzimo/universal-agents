@@ -224,52 +224,153 @@ def build_internal_improvement_schedule(agent: Any) -> Optional[ScheduledMessage
     )
 
 
-async def publish_internal_improvement_schedule_ensure(agent: Any) -> bool:
-    """Ask TeamArchitect to install the singleton schedule without replacement."""
+_ENSURE_SCHEDULE_RETRY_SECONDS = 30.0
 
-    if getattr(agent, "named_agent_type", None) != INTERNAL_IMPROVEMENT_AGENT_TYPE:
+
+def ensure_internal_improvement_schedule_for_manager(
+    agent: Any,
+    *,
+    retry_interval_seconds: float = _ENSURE_SCHEDULE_RETRY_SECONDS,
+) -> bool:
+    """Ensure the team's singleton internal-improvement maintenance schedule exists in the manager's store.
+
+    Called directly during manager bootstrap (in-process) so TeamArchitect owns its
+    maintenance schedule without needing a startup message over NATS. Uses ``add_if_absent``
+    so any operator pause, disable, or custom cadence on an existing schedule is preserved.
+    Distinguishes a database failure (``add_if_absent(...) is None`` or raised exception)
+    from ``False`` (already present): on failure, logs a structured warning and leaves
+    ``agent._internal_improvement_schedule_ensured = False`` so subsequent scheduler passes
+    retry via ``retry_internal_improvement_schedule_ensure_if_pending``.
+    """
+
+    import time
+
+    if (
+        not getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE
+    ):
         return False
-    scheduled_message = build_internal_improvement_schedule(agent)
-    if scheduled_message is None or scheduled_message.payload_meta is None:
+    raw = build_internal_improvement_schedule(agent)
+    if raw is None:
+        agent._internal_improvement_schedule_ensured = True
+        return False
+    prepared = prepare_internal_improvement_schedule_for_manager(agent, raw)
+    if prepared is None:
+        agent._internal_improvement_schedule_ensured = True
         return False
 
-    team_id = str(getattr(agent, "team_id", None) or "NO_TEAM")
-    lead_queue = f"{team_id}_{TEAM_ARCHITECT_AGENT_TYPE}"
-    meta = scheduled_message.payload_meta.model_copy(deep=True)
-    meta.to_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
-    envelope = MessageEnvelope(
-        msg_content=scheduled_message,
-        msg_meta=meta,
-        msg_header=MessageHeader(
-            from_agent_id=getattr(agent, "id", None),
-            to_routing_path=lead_queue,
-            response_routing_key=getattr(agent, "id", None),
-            agent_signature="",
-            idempotency_key=(
-                f"internal_improvement_schedule_ensure:{team_id}:{getattr(agent, 'id', 'unknown')}"
-            ),
-        ),
-    )
-    try:
-        await agent.team_comms.send_message(message=envelope, routing_key=lead_queue)
-    except Exception:
-        agent._logger.exception(
-            "[%s] Failed to request the manager-owned internal improvement schedule. "
-            "event=internal_improvement_schedule_ensure_publish_failed schedule_id=%s team_id=%s",
-            agent.id,
-            scheduled_message.schedule_id,
-            team_id,
+    store = getattr(agent, "_schedule_store", None)
+    if store is None and callable(getattr(agent, "_ensure_schedule_store", None)):
+        try:
+            store = agent._ensure_schedule_store()
+        except Exception as exc:
+            agent._internal_improvement_schedule_ensured = False
+            agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+                0.0, float(retry_interval_seconds)
+            )
+            agent._logger.warning(
+                "[%s] Failed to initialize schedule store while ensuring internal improvement schedule %s; will retry. "
+                "event=internal_improvement_schedule_ensure_failed error=%s",
+                getattr(agent, "id", "unknown"),
+                prepared.schedule_id,
+                exc,
+            )
+            return False
+    if store is None:
+        agent._internal_improvement_schedule_ensured = False
+        agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+            0.0, float(retry_interval_seconds)
+        )
+        agent._logger.warning(
+            "[%s] Skipped internal improvement schedule %s installation because no schedule store is attached; will retry. "
+            "event=internal_improvement_schedule_store_missing",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
         )
         return False
 
-    agent._logger.info(
-        "[%s] Requested ensure-only installation of internal improvement schedule %s for team %s. "
-        "event=internal_improvement_schedule_ensure_published",
-        agent.id,
-        scheduled_message.schedule_id,
-        team_id,
+    try:
+        ensured = store.add_if_absent(
+            prepared,
+            claim_team_id=prepared.claim_team_id,
+            claim_named_agent_type=prepared.claim_named_agent_type,
+            claim_agent_id=prepared.claim_agent_id,
+        )
+    except Exception as exc:
+        agent._internal_improvement_schedule_ensured = False
+        agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+            0.0, float(retry_interval_seconds)
+        )
+        agent._logger.warning(
+            "[%s] Failed to install internal improvement schedule %s due to database error; will retry. "
+            "event=internal_improvement_schedule_ensure_failed error=%s",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+            exc,
+        )
+        return False
+
+    if ensured is True:
+        agent._internal_improvement_schedule_ensured = True
+        agent._logger.info(
+            "[%s] Installed internal improvement schedule %s once. Next fire at %s. "
+            "event=internal_improvement_schedule_ensured",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+            prepared.next_fire_at,
+        )
+        wake = getattr(agent, "_scheduler_wake", None)
+        if wake is not None:
+            wake.set()
+        return True
+    if ensured is False:
+        agent._internal_improvement_schedule_ensured = True
+        agent._logger.info(
+            "[%s] Internal improvement schedule %s already exists; preserved persisted state. "
+            "event=internal_improvement_schedule_preserved",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+        )
+        return False
+
+    # store.add_if_absent returns None when the underlying database write failed.
+    agent._internal_improvement_schedule_ensured = False
+    agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+        0.0, float(retry_interval_seconds)
     )
-    return True
+    agent._logger.warning(
+        "[%s] Internal improvement schedule %s installation failed (database returned None); will retry on next scheduler pass. "
+        "event=internal_improvement_schedule_ensure_failed",
+        getattr(agent, "id", "unknown"),
+        prepared.schedule_id,
+    )
+    return False
+
+
+def retry_internal_improvement_schedule_ensure_if_pending(
+    agent: Any,
+    *,
+    now_monotonic: Optional[float] = None,
+    retry_interval_seconds: float = _ENSURE_SCHEDULE_RETRY_SECONDS,
+) -> bool:
+    """Retry manager-owned internal-improvement schedule installation after a transient startup failure."""
+
+    import time
+
+    if getattr(agent, "_internal_improvement_schedule_ensured", False):
+        return False
+    if (
+        not getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE
+    ):
+        return False
+    now_m = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    next_retry = float(getattr(agent, "_internal_improvement_schedule_next_retry_at", 0.0) or 0.0)
+    if now_m < next_retry:
+        return False
+    return ensure_internal_improvement_schedule_for_manager(
+        agent, retry_interval_seconds=retry_interval_seconds
+    )
 
 
 def prepare_internal_improvement_schedule_for_manager(

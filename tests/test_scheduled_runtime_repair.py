@@ -10,7 +10,6 @@ from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import (
     enqueue_heartbeat_items,
-    handle_scheduled_message,
 )
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -160,62 +159,6 @@ async def test_prepare_install_records_payload_context_repairs():
     ]
     assert agent.records[0][2]["related_task_id"] == "task_scheduled"
     assert agent.records[1][2]["details"]["correlation_id"] == "corr_schedule"
-
-
-@pytest.mark.asyncio
-async def test_handle_scheduled_message_refuses_non_internal_improvement_schedules_f4(
-    tmp_path, caplog
-):
-    """F4 (CRIT-1): inbox ScheduledMessage installs are restricted to the reserved internal-improvement schedule."""
-
-    agent = _FakeAgent()
-    agent._schedule_store = ScheduleStore(db_path=str(tmp_path / "schedules.db"))
-
-    user_schedule = ScheduledMessage(
-        schedule_id="user_sched_inbox",
-        schedule_name="Injected user schedule",
-        management_class=ScheduleManagementClass.USER,
-        payload=Task(
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Run injected work.",
-        ),
-        payload_header=MessageHeader(from_agent_id="rogue_worker", response_routing_key="gateway"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.TIMER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id="usr_owner"),
-        ),
-        interval_ms=60_000,
-    )
-    heartbeat_schedule = ScheduledMessage(
-        schedule_id="hb_sched_runtime_replace",
-        schedule_name="heartbeat:runtime-replace",
-        management_class=ScheduleManagementClass.SYSTEM,
-        system_schedule_kind=SystemScheduleKind.HEARTBEAT_LAUNCHER,
-        payload=Task(
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Launch heartbeat work.",
-        ),
-        payload_header=MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.TIMER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id="usr_owner"),
-        ),
-        interval_ms=60_000,
-        repeat_count=None,
-    )
-    refresh_schedule = heartbeat_schedule.model_copy(update={"install_mode": "refresh"})
-
-    with caplog.at_level(logging.WARNING, logger="test_scheduled_runtime_repair"):
-        await handle_scheduled_message(agent, user_schedule, msg_header=user_schedule.payload_header)
-        await handle_scheduled_message(agent, heartbeat_schedule, msg_header=heartbeat_schedule.payload_header)
-        await handle_scheduled_message(agent, refresh_schedule, msg_header=refresh_schedule.payload_header)
-
-    assert agent._schedule_store.get_scheduled_message("user_sched_inbox") is None
-    assert agent._schedule_store.get_scheduled_message("hb_sched_runtime_replace") is None
-    assert agent._scheduler_wake.was_set is False
-    assert "event=scheduled_message_install_refused" in caplog.text
-    assert "schedule_id=user_sched_inbox" in caplog.text
-    assert "sender=rogue_worker" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,6 @@ from tests.team_services_support import relayed_frame
 
 from custom_agents.conversation_runtime import ensure_task_conversation_context
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.strands_agent import _subscribe_manager_control_route
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_queue_notifications import check_queue_pressure
 from custom_messages.contracts.routing_v1 import (
@@ -24,10 +23,20 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_tools.comms_tools import TeamComms
-from test_live_nats_replacement_semantics import _adapter, _team
+from custom_transport.nats_adapter import NatsTransportAdapter
+from live_nats_client import nats_transport_config_from_env
 from test_turn_action_outbox import _make_agent
+from uuid import uuid4
 from tests.pending_work_support import idle_runtime_coordinator
 from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
+
+
+def _team(prefix: str) -> str:
+    return f"{prefix}_{uuid4().hex[:10]}"
+
+
+def _adapter(team: str) -> NatsTransportAdapter:
+    return NatsTransportAdapter(config=nats_transport_config_from_env(), team_id=team)
 
 
 @pytest.fixture
@@ -108,7 +117,7 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
     agent_p1 = None
     edge_sub = None
     try:
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         created_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])
         agent_p1 = await start_live_agent_protocol1_work(
             agent, js=adapter._js, tmp_path=tmp_path, subscribe_inbox=False
@@ -126,7 +135,6 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
                 deliver_policy=DeliverPolicy.ALL,
             ),
         )
-        await _subscribe_manager_control_route(agent, adapter)
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
         for task_id in ["held", *(f"queued_{index}" for index in range(49))]:
             task = Task(task_id=task_id, problem_statement=task_id, task_type=MessageMetaType.REQUEST)

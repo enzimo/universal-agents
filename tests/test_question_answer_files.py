@@ -74,7 +74,6 @@ from custom_messages.enums import (
     TaskQueryDecision,
     TaskQueryReason,
 )
-from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
@@ -333,7 +332,6 @@ def _web_chat_gateway(tmp_path: Path, layout: InstanceLayout, lead: _TeamLead, m
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=lead,
         team_services=lead,
     )
     bind_gateway_test_signer(gateway)
@@ -446,7 +444,9 @@ async def test_the_chat_bridge_sends_the_files_of_an_answer_with_it(tmp_path: Pa
     )
     assert signed.root_task_id == first.parent_task_id
     assert envelope.msg_meta.conversation_id == chat.session.conversation_id
-    assert signed.request_id == answer_context_id(decode_envelope(encode_envelope(envelope)).msg_content)
+    assert signed.request_id == answer_context_id(
+        MessageEnvelope.model_validate_json(envelope.model_dump_json()).msg_content
+    )
 
 
 @pytest.mark.asyncio

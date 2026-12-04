@@ -109,7 +109,6 @@ def _build_real_gateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         token_signer=gw_host,
     )
     gateway._manager_client._manager_id = "agent_lead_1"
@@ -1004,7 +1003,6 @@ async def test_broker_startup_does_not_block_on_unreachable_nats_and_recovers_af
     import custom_transport.protocol1.trust_reader as tr_mod
     from custom_transport.nats_adapter import NatsTransportAdapter
     from custom_transport.protocol1.bootstrap import write_bundle
-    from custom_transport.subjects import NatsSubjectMapper
 
     # Pick an unbound local TCP port that immediately refuses connections.
     sock = socket.socket()
@@ -1028,11 +1026,11 @@ async def test_broker_startup_does_not_block_on_unreachable_nats_and_recovers_af
     # 1. Real NatsTransportAdapter.connect with trust_reader_transport_config fails fast (< 5s, not 120s).
     adapter = NatsTransportAdapter(
         config=trust_reader_transport_config(config, reader_id="secure-tool-broker"),
-        mapper=NatsSubjectMapper(team_id="team_c18"),
+        team_id="team_c18",
     )
     t0 = time.monotonic()
     with pytest.raises(Exception):
-        await adapter.connect(reconcile_topology=False)
+        await adapter.connect()
     assert time.monotonic() - t0 < 5.0
 
     # 2. Broker service startup builds its gate and hands off to run_secure_tool_broker immediately (< 3s).

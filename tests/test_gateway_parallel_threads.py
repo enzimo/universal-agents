@@ -119,7 +119,6 @@ def _gateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         team_services=transport,
         token_signer=token_signer,
     )

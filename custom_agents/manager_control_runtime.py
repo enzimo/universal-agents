@@ -4,8 +4,8 @@ Step 8 moved gateway task inventory/cancel, task progress/probe, and objective
 controls onto ``svc.team`` on ``team_services`` (``team_services.tasks``,
 ``team_services.objectives``). This module retains only the shared agent-side
 helpers still used by ``relayed_task_controls.py`` (``tasks.list``,
-``tasks.list_finished``, ``tasks.remove``, ``tasks.purge``),
-``runtime_task_controls.py``, and ``retired_gateway_commands.py``.
+``tasks.list_finished``, ``tasks.remove``, ``tasks.purge``) and
+``runtime_task_controls.py``.
 """
 
 from __future__ import annotations
@@ -14,11 +14,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any, Optional
 
-from access_control.authority_verifier import IdentityRejected, REFUSAL_WRONG_ISSUER
 from access_control.ownership import RESOURCE_TASK, private_access
 from custom_agents.control_runtime import stop_task_execution
 from custom_agents.execution_lanes import runs_in_parallel_lane
-from custom_agents.task_context_runtime import context_verifier
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUESTS_BLOCKER,
     PAUSE_BLOCKER_FALLBACK,
@@ -35,7 +33,6 @@ from custom_messages.contracts.control_v1 import (
     RuntimeWorkChildSummary,
     RuntimeWorkSummary,
 )
-from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.enums import ProgressState
 
 
@@ -46,61 +43,6 @@ class CommandPerson:
     canonical_user_id: str
     team_id: str
     roles: tuple[str, ...]
-
-
-def verified_command_person(
-    agent: Any, msg_meta: MessageMeta
-) -> tuple[Optional[CommandPerson], Optional[str]]:
-    """The command's person from its gateway-signed authority token, or why it is refused."""
-
-    gateway_context = getattr(msg_meta, "gateway_context", None)
-    signed = getattr(gateway_context, "task_context", None)
-    refusal: Optional[str] = None
-    verified = None
-    try:
-        verified = context_verifier(agent).verify_root_task(
-            signed,
-            team_id=str(getattr(agent, "team_id", "") or ""),
-            require_issuer="gateway",
-        )
-    except IdentityRejected as exc:
-        if exc.code == REFUSAL_WRONG_ISSUER:
-            refusal = "sender_not_gateway"
-        else:
-            refusal = f"unsigned_sender: {exc}"
-    else:
-        if not verified.is_gateway_issued:
-            refusal = "sender_not_gateway"
-        elif not verified.person_id:
-            refusal = "person_required"
-        elif not verified.person_roles:
-            refusal = "active_team_membership_required"
-    if refusal is not None or verified is None:
-        agent._logger.warning(
-            "[%s] Refused a gateway command without a valid gateway-signed person. "
-            "event=manager_command_sender_refused reason=%s claimed_person_id=%s",
-            getattr(agent, "id", None),
-            refusal,
-            getattr(gateway_context, "canonical_user_id", None),
-        )
-        return None, refusal
-    claimed = str(getattr(gateway_context, "canonical_user_id", "") or "").strip()
-    if claimed and claimed != verified.person_id:
-        agent._logger.warning(
-            "[%s] A gateway command names a person its authority token does not; using the verified one. "
-            "event=manager_command_person_mismatch claimed_person_id=%s person_id=%s",
-            getattr(agent, "id", None),
-            claimed,
-            verified.person_id,
-        )
-    return (
-        CommandPerson(
-            canonical_user_id=str(verified.person_id),
-            team_id=verified.team_id,
-            roles=tuple(verified.person_roles),
-        ),
-        None,
-    )
 
 
 def _latest_task_activity(task_info: Any) -> tuple[Optional[str], Optional[str]]:

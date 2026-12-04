@@ -656,8 +656,7 @@ def test_message_host_renewal_due_tracks_connection_lifetime_and_respects_pause(
 def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subsystems() -> None:
     """A3: _adopt_agent_id updates id, name suffix, task_manager, and context engine without marking id explicit."""
 
-    from custom_agents.strands_agent import UniversalAgent, _agent_consumer_scope
-    from custom_transport.base import ConsumerScope
+    from custom_agents.strands_agent import UniversalAgent
 
     updated_owner: list[tuple[Any, ...]] = []
     maint_plugin = SimpleNamespace(agent_id="old_id_1234")
@@ -682,7 +681,6 @@ def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subs
     assert fake.id == "agent_998877665544"
     assert fake.name == "clever-fox-5544"
     assert "id" not in fake.model_fields_set
-    assert _agent_consumer_scope(fake) == ConsumerScope.PROCESS
     assert updated_owner == [("agent_998877665544", "clever-fox-5544", TEAM, "Researcher")]
     assert ctx.agent_id == "agent_998877665544"
     assert mpm.agent_id == "agent_998877665544"

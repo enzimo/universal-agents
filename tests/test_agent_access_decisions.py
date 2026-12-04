@@ -1282,23 +1282,28 @@ async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_fail
 
 
 def test_legacy_access_request_resolved_removed_from_agent_and_deferred_exemption() -> None:
-    """A4: legacy AccessRequestResolvedV1 dispatch and deferred slot exemption are removed."""
+    """A4/A2: legacy AccessRequestResolvedV1 model, dispatch, and deferred slot exemption are removed."""
 
-    from custom_agents.deferred_message_runtime import requires_execution_slot
-    from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
-    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from pydantic import ValidationError
+
+    from custom_messages.contracts import access_v2
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 
     assert not hasattr(access_request_runtime, "handle_access_request_resolved")
-    resolved = AccessRequestResolvedV1(message_id="m_legacy", team_id=TEAM, request_id="req_legacy")
-    envelope = MessageEnvelope(
-        msg_content=resolved,
-        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="agent-1"),
-        msg_meta=MessageMeta(),
-    )
-    assert _is_legacy_moved_gateway_delivery(resolved, envelope.msg_meta, envelope.msg_header) is True
-    assert requires_execution_slot(envelope) is True
+    assert not hasattr(access_v2, "AccessRequestResolvedV1")
+    with pytest.raises(ValidationError):
+        MessageEnvelope.model_validate(
+            {
+                "msg_content": {
+                    "message_class": "AccessRequestResolvedV1",
+                    "message_id": "m_legacy",
+                    "team_id": TEAM,
+                    "request_id": "req_legacy",
+                },
+                "msg_header": {"from_agent_id": "gateway", "to_routing_path": "agent-1"},
+                "msg_meta": {},
+            }
+        )
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from live_nats_client import nats_transport_config_from_env, resolve_live_transport_settings
+from live_nats_client import resolve_live_transport_settings
 from strands.models import Model
 
 from config_loader import Config
@@ -100,15 +100,6 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
     from tests.scheduled_run_support import bind_test_scheduler
 
     team = "team_" + uuid4().hex[:12]
-    from custom_transport.nats_adapter import NatsTransportAdapter
-    from custom_transport.subjects import NatsSubjectMapper
-
-    topology = NatsTransportAdapter(
-        config=nats_transport_config_from_env(transport=live_transport),
-        mapper=NatsSubjectMapper(team_id=team, subject_prefix=live_transport.subject_prefix),
-    )
-    await topology.connect(reconcile_topology=True)
-    await topology.close()
     database = str(tmp_path / "runtime.db")
     config = Config(
         {

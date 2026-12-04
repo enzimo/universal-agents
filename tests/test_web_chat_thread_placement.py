@@ -56,7 +56,6 @@ def _gateway(tmp_path: Path, monkeypatch, clock: _Clock) -> UserGateway:
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         clock=clock,
     )
     transport.gateway = gateway

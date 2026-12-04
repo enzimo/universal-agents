@@ -377,16 +377,14 @@ async def test_access_and_user_role_through_the_gateway_command_application(tmp_
     from assistant_gateway.application.interactive_commands import GatewayCommandRequest
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.store import GatewayStateStore
-    from tests.test_gateway_phase1 import _build_test_config, _CaptureGatewayManagerTransport
+    from tests.test_gateway_phase1 import _build_test_config
 
     config = _build_test_config(tmp_path)
     config.authorization.enabled = True
     config.authorization.cedar_binary_path = str(BINARY)
     config.authorization.starter_profile = "manual"
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    gateway = UserGateway(
-        config, output_sink=None, state_store=store, manager_transport=_CaptureGatewayManagerTransport()
-    )
+    gateway = UserGateway(config, output_sink=None, state_store=store)
     owner = config.user.canonical_user_id
     member = store.create_gateway_user(display_name="Mia Member", timezone="UTC")
     store.create_team_membership(canonical_user_id=member.canonical_user_id, team_id=config.gateway.team_id, role="member")

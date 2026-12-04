@@ -1,14 +1,10 @@
 """envelope v1 contracts, independent of runtime hosts and SDKs."""
 
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
 from custom_messages.contracts.control_v1 import AgentCreationRequest
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.control_v1 import ControlInstruction
 from custom_messages.contracts.control_v1 import Instruction
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
 from custom_messages.contracts.control_v1 import NoOpMessage
-from custom_messages.contracts.control_v1 import PersonStandingCommandV1
-from custom_messages.contracts.control_v1 import RetiredGatewayCommand
 from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
@@ -23,7 +19,6 @@ from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import AfterActionReport
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.contracts.task_v1 import TaskProgressStatus
 from custom_messages.contracts.task_v1 import TaskQuery
 from custom_messages.contracts.task_v1 import TaskStatus
 from custom_messages.contracts.task_v1 import TaskSteering
@@ -37,18 +32,13 @@ from typing import Union
 
 ContentType = Annotated[
     Union[
-        AccessRequestResolvedV1,
         AgentCreationRequest,
         AgentStatus,
         AfterActionReport,
         ControlInstruction,
         DelegatedTaskClaimedV1,
         Instruction,  # Used directly? Or always via ControlPayload? Let's assume via ControlPayload
-        ManagerRuntimeWorkCommand,
         NoOpMessage,
-        PersonStandingCommandV1,
-        # Read only to answer a command queued before an in-place upgrade (control_v1).
-        RetiredGatewayCommand,
         ScheduledMessage,
         ToolSetupRequestV1,
         ToolSetupResultV1,
@@ -59,7 +49,6 @@ ContentType = Annotated[
         SystemStatusMessage,
         Task,
         TaskQuery,
-        TaskProgressStatus,
         TaskSteering,
         TaskStatus,
         UserNotification,
@@ -72,19 +61,6 @@ ContentType = Annotated[
     ],
     Field(discriminator="message_class"),
 ]
-
-# Requests only the gateway sends to the manager's control route. Transport
-# routing, the gateway's reply matching, the manager's admission rules and the
-# agent-forgery guard (custom_tools.providers.communication) all use this one list.
-# ``RetiredGatewayCommand`` is what a 0.9 gateway sent there and no gateway sends
-# now: it stays on the list so the lead answers it at once, also while busy or
-# paused, so agents cannot send one, and so a 0.9 lead's late reply to one is
-# dropped by the gateway like any unmatched control reply.
-GATEWAY_MANAGER_CONTROL_TYPES = (
-    ManagerRuntimeWorkCommand,
-    PersonStandingCommandV1,
-    RetiredGatewayCommand,
-)
 
 
 class CommsMessage(BaseModel):

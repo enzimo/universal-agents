@@ -1995,8 +1995,6 @@ def test_launch_headless_main_wires_converter_hook_and_isolates_legacy_keys(
         monkeypatch.delenv(f"{removed}_FILE", raising=False)
     monkeypatch.setattr(_sys, "argv", ["launch_headless.py", "--config", str(config.config_path), "--env", str(env_file)])
     monkeypatch.setattr(launch_headless_module, "MessageServices", _FakeMessageServices)
-    monkeypatch.setattr(launch_headless_module, "run_nats_consumer_preflight", lambda **_: None)
-    monkeypatch.setattr(launch_headless_module, "prepare_message_streams_before_services", lambda *a, **kw: True)
     monkeypatch.setattr(launch_headless_module, "validate_memory_graph_embedding_preflight", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_managed_sealbox_service", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_openshell_gateway", lambda *a, **kw: None)
@@ -2786,7 +2784,6 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost
-    from custom_transport.subjects import NatsSubjectMapper
     from docker.launch_headless import terminate_process
     from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
     from team_services.serving import serving_process
@@ -2918,7 +2915,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
                             jetstream_enabled=False,
                             reply_inbox_runtime=runtime_name,
                         )
-                        adapter = NatsTransportAdapter(config=cfg, mapper=NatsSubjectMapper(team_id=TEAM))
+                        adapter = NatsTransportAdapter(config=cfg, team_id=TEAM)
                         await adapter.connect()
                         host = MessageHost(config.layout, profile, adapter.nats_connection)
                         live = await host.start(report=False)
@@ -2988,7 +2985,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         monkeypatch.setattr(_sys, "argv", ["launch_headless.py", "--config", str(config.config_path), "--env", str(env_file)])
         monkeypatch.setattr(launch_headless_module, "run_supervised", _verify_and_stop_in_supervised)
 
-        # Real launch_headless.main() runs: prepare_authority_tokens_for_launch -> prepare_message_streams ->
+        # Real launch_headless.main() runs: prepare_authority_tokens_for_launch ->
         # MessageServices(after_authority_ready=hook).start() -> real authority -> real converter -> real team-services.
         assert launch_headless_module.main() == 0
         assert verified_certs.get("gateway") and verified_certs.get("team_services")

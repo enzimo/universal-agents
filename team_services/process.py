@@ -50,7 +50,6 @@ from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, je
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, TRUST_REFRESH_INTERVAL, MessageHost
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import LiveHost
-from custom_transport.subjects import NatsSubjectMapper
 from custom_transport.unexpected_close import DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS, UnexpectedCloseSignal
 from release_version import release_version
 from runtime_settings.values import deep_merge_dicts
@@ -732,7 +731,7 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
     # A connection that closes for good stops the services and exits with code 1. The lock's renewal
     # (LockConnectionClosed, event=team_services_nats_closed) notices too; whichever comes first ends it.
     unexpected_close = UnexpectedCloseSignal(force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS)
-    adapter = NatsTransportAdapter(config=transport_config(config), mapper=NatsSubjectMapper(team_id=team), logger=_LOGGER,
+    adapter = NatsTransportAdapter(config=transport_config(config), team_id=team, logger=_LOGGER,
                                    on_unexpected_close=unexpected_close.make_handler(
                                        _LOGGER, event="team_services_nats_close", stop=stop.set))
     loop = asyncio.get_running_loop()

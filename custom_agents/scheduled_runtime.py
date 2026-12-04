@@ -33,8 +33,6 @@ from custom_agents.heartbeat_store import (
 )
 from custom_agents.internal_improvement_runtime import (
     enqueue_internal_improvement_job,
-    is_internal_improvement_schedule_name,
-    prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.memory_review_runtime import (
     COREMEM_AUDIT_REVIEW_KIND,
@@ -44,11 +42,9 @@ from custom_agents.memory_review_runtime import (
     memory_review_schedule_kind,
     memory_review_notification_instruction,
 )
-from custom_agents.schedule_installation import prepare_install
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.stuck_tasks import report_stuck_tasks
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS, observe_liveness
-from custom_agents.dead_letter_watch import report_dead_letters
 from custom_agents.storage_usage_runtime import keep_storage_usage_measured
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.access_request_runtime import resume_decided_access_waits
@@ -60,7 +56,6 @@ from custom_agents.turn_failure_runtime import release_orphaned_slot_when_idle
 from custom_agents.schedule_store import (
     DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
     AdvanceOutcome,
-    ScheduleClaimScope,
     compute_next_fire_at,
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
@@ -494,75 +489,6 @@ async def _coalesce_scheduled_fire_if_active(
                 exc,
             )
     return True
-
-
-async def _store_ensure(agent: Any, schedule_msg: ScheduledMessage, claim_scope: ScheduleClaimScope) -> None:
-    """Insert the schedule only when absent; a stored one keeps all of its state."""
-
-    ensured = await agent.task_manager.operations_runtime.run(
-        agent._schedule_store.add_if_absent,
-        schedule_msg,
-        **claim_scope,
-    )
-    if ensured is None:
-        return
-    if ensured:
-        agent._logger.info(
-            "[%s] ScheduledMessage %s installed once. Next fire at %s",
-            agent.id,
-            schedule_msg.schedule_id,
-            schedule_msg.next_fire_at,
-        )
-        return
-    persisted = await agent.task_manager.operations_runtime.run(
-        agent._schedule_store.get_scheduled_message, schedule_msg.schedule_id
-    )
-    agent._logger.info(
-        "[%s] ScheduledMessage %s already exists; preserved persisted state and next fire at %s.",
-        agent.id,
-        schedule_msg.schedule_id,
-        getattr(persisted, "next_fire_at", None),
-    )
-
-
-async def handle_scheduled_message(
-    agent: Any,
-    msg: ScheduledMessage,
-    *,
-    msg_header: Optional[MessageHeader] = None,
-    msg_meta: Optional[MessageMeta] = None,
-) -> None:
-    """Install the reserved internal-improvement schedule sent by InternalImprovementAgent (F4).
-
-    Every other schedule (gateway, user, maintenance, worker, objective) is installed
-    through ``schedules.install`` on team services; any other inbox ``ScheduledMessage``
-    is refused and logged.
-    """
-
-    if not is_internal_improvement_schedule_name(msg.schedule_name):
-        sender = getattr(msg_header, "from_agent_id", None) or getattr(
-            getattr(msg, "payload_header", None), "from_agent_id", None
-        )
-        agent._logger.warning(
-            "[%s] Refused inbox ScheduledMessage %s (%r); only the reserved internal-improvement "
-            "schedule may be installed via inbox messages. "
-            "event=scheduled_message_install_refused schedule_id=%s sender=%s",
-            getattr(agent, "id", "unknown"),
-            msg.schedule_id,
-            msg.schedule_name,
-            msg.schedule_id,
-            sender,
-        )
-        return
-    # Only TeamArchitect installs this reserved schedule, exactly as
-    # InternalImprovementAgent asks for it (ensure-only, logged when refused).
-    reserved = prepare_internal_improvement_schedule_for_manager(agent, msg)
-    if reserved is None:
-        return
-    schedule_msg, claim_scope = await prepare_install(agent, reserved, msg_header, msg_meta)
-    await _store_ensure(agent, schedule_msg, claim_scope)
-    if agent._scheduler_wake:
-        agent._scheduler_wake.set()
 
 
 async def _heartbeat_item_objective_is_inactive(agent: Any, item: Any) -> bool:
@@ -1932,8 +1858,12 @@ async def _scheduler_pass(
 ) -> float | None:
     """Run one pass; return the idle wait, or None to start the next pass now."""
     from custom_agents.agent_instantiation_service import renew_runtime_launch
+    from custom_agents.internal_improvement_runtime import (
+        retry_internal_improvement_schedule_ensure_if_pending,
+    )
 
     observe_liveness(agent)
+    retry_internal_improvement_schedule_ensure_if_pending(agent)
     await agent.task_manager.operations_runtime.run(partial(renew_runtime_launch, agent))
     await agent._refresh_self_agent_state()
     await check_queue_pressure(agent)
@@ -2002,8 +1932,6 @@ async def _scheduler_pass(
     await report_failing_scheduled_runs(agent)
     observe_liveness(agent)
     await report_stuck_tasks(agent)
-    # Tell administrators about messages set aside since the last pass.
-    await report_dead_letters(agent)
     # The team lead measures people's stored data in a task of its own, at start
     # and daily, whatever the maintenance schedules are set to.
     keep_storage_usage_measured(agent)
