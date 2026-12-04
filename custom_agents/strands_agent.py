@@ -52,8 +52,6 @@ from custom_agents.deferred_message_runtime import (
     DeferredHandoff,
     DeferredInboxOwner,
     DeferredMessageInbox,
-    requires_execution_slot,
-    is_priority_deferred_message,
     pending_deferred_handoff,
 )
 from custom_agents.agent_team_runtime import LocalAgentTeamRuntime, unregister_local_worker
@@ -2671,7 +2669,6 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             repair_recorder=self._record_runtime_repair_anomaly,
         )
-        publish_team_id = self._extract_team_id_from_routing_value(routing_key)
         # Admission failures have no saved task custody. Announce the worker
         # reporting the rejection before its result; a failed send leaves the
         # original delivery available for retry.
@@ -2687,9 +2684,6 @@ class UniversalAgent(BaseModel):
             self,
             message=out_envelope,
             routing_key=routing_key,
-            team_id=publish_team_id
-            if publish_team_id and publish_team_id != self.team_id
-            else None,
             custody_token=custody_token,
         )
 
@@ -4059,12 +4053,6 @@ class UniversalAgent(BaseModel):
                 f"[{self.id}] Unhandled message content type: {type(msg_content).__name__}"
             )
 
-    def _is_priority_deferred_message(self, envelope: MessageEnvelope) -> bool:
-        return is_priority_deferred_message(envelope)
-
-    def _requires_execution_slot(self, envelope: MessageEnvelope) -> bool:
-        return requires_execution_slot(envelope)
-
     def _turn_action_from_outbox_record(self, record: Any) -> TurnAction:
         action_payload = dict(record.payload_json.get("action") or {})
         # The full batch was validated before persistence. Recovery reads one
@@ -4523,33 +4511,6 @@ class UniversalAgent(BaseModel):
                 return "_".join(parts[:2])
         return None
 
-    def _message_targets_other_team(self, msg_envelope: MessageEnvelope) -> bool:
-        team_candidates = set()
-        msg_header = msg_envelope.msg_header
-        msg_content = msg_envelope.msg_content
-
-        for routing_value in (
-            msg_header.to_routing_path,
-            msg_header.response_routing_key,
-        ):
-            team_id = self._extract_team_id_from_routing_value(routing_value)
-            if team_id:
-                team_candidates.add(team_id)
-
-        if (
-            isinstance(
-                msg_content,
-                (AgentStatus, AgentCreationRequest),
-            )
-            and msg_content.team_id
-            and msg_content.team_id != "NO_TEAM"
-        ):
-            team_candidates.add(msg_content.team_id)
-
-        if not team_candidates:
-            return False
-        return self.team_id not in team_candidates
-
     def handle_agent_creation_request(
         self,
         request: AgentCreationRequest,
@@ -4723,10 +4684,10 @@ class UniversalAgent(BaseModel):
                     "[%s] Failed to stop the team's local workers: %s", self.id, exc
                 )
 
-        # Its protocol 1 session closes while the connection is still up.
+        # Its protocol 1 session closes while the connection is still up;
+        # Protocol1DurableReceiver.stop() joins any in-flight delivery callback before
+        # clearing replay state and returning, so adapter.close() closes a quiescent client.
         await detach_agent(self)
-        # Delivery callbacks can still be committing task state while shutdown
-        # starts. Join them before releasing their provider and state resources.
         await adapter.close()
 
         # Every agent, the lead included, writes only its own status row as it

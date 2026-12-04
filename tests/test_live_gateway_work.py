@@ -1742,21 +1742,47 @@ async def test_live_drain_legacy_work_stream_sets_aside_all_and_deletes_legacy_s
             assert (await js.stream_info(work_stream)).state.messages == 5
             assert await js.stream_info(legacy_dlq_stream) is not None
 
-            # 2. Restore UA1_DLQ_<team> capacity and run Stage-7 drain.
+            # 2. Restore UA1_DLQ_<team> capacity and run end-to-end upgrade_gateway_work(check_nats=True)
+            #    (TST-6: exercises real public entrypoint, pending report, AccessRepository admin notice,
+            #    Stage-7 marker with nats_checked=True, and decodes real UA1_DLQ_<team> dlq.notice frames).
             restored_cfg = (await js.stream_info(dlq_name)).config
             restored_cfg.max_bytes = orig_max_bytes
             await js.update_stream(restored_cfg)
 
-            set_aside, deleted_consumers, deleted_streams, issues = await _drain_legacy_work_stream_live(
-                config, now=utc_now()
+            from access_control.people import PERSON_ROLE_ADMIN
+            from custom_messages.contracts.access_v2 import AccessNoticeKind
+            from instance_upgrades.gateway_work import (
+                CURRENT_UPGRADE_STAGE,
+                gateway_work_upgrade_done,
+                upgrade_gateway_work,
             )
-            assert set_aside == 5
-            assert deleted_consumers == 1
-            assert deleted_streams == 2
-            assert len(issues) == 5
-            assert any("legacy_sched_task_1" in i.detail and "legacy_sched_1" in i.detail for i in issues)
-            assert any("legacy_worker_task_1" in i.detail for i in issues)
-            assert any("class=unreadable" in i.detail for i in issues)
+            from storage.access_repository import AccessRepository
+
+            res = await asyncio.to_thread(upgrade_gateway_work, config, check_nats=True, now=utc_now())
+            assert res.already_done is False
+            assert res.counts.queued_messages_set_aside == 5
+            assert res.counts.obsolete_consumers_deleted == 1
+            assert res.counts.legacy_streams_deleted == 2
+            assert len(res.issues) == 5
+            assert any("legacy_sched_task_1" in i.detail and "legacy_sched_1" in i.detail for i in res.issues)
+            assert any("legacy_worker_task_1" in i.detail for i in res.issues)
+            assert any("class=unreadable" in i.detail for i in res.issues)
+            assert gateway_work_upgrade_done(config) is True
+            marker = json.loads(config.layout.gateway_work_upgrade_path.read_text(encoding="utf-8"))
+            assert marker["stage"] == CURRENT_UPGRADE_STAGE
+            assert marker["nats_checked"] is True
+
+            # Verify durable administrator Access Inbox notice was persisted.
+            notices = [
+                n
+                for n, _read in AccessRepository(config.manager_storage_settings).notices_for(
+                    team_id, person_id="admin_1", roles=(PERSON_ROLE_ADMIN,)
+                )
+                if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
+            ]
+            assert len(notices) == 1
+            assert "legacy_worker_task_1" in notices[0].summary
+            assert "legacy_sched_task_1" in notices[0].summary
 
             # Both legacy streams are completely deleted.
             with pytest.raises(NotFoundError):
@@ -1764,11 +1790,27 @@ async def test_live_drain_legacy_work_stream_sets_aside_all_and_deletes_legacy_s
             with pytest.raises(NotFoundError):
                 await js.stream_info(legacy_dlq_stream)
 
-            # All 5 drained messages were set aside into live UA1_DLQ_<team>.
+            # Decode actual dlq.notice frames in live UA1_DLQ_<team> and assert upgrade_old_format + raw.stored.
             dlq_info = await js.stream_info(dlq_name)
-            assert dlq_info.state.messages >= 5
+            assert dlq_info.state.messages >= 10  # 5 raw copies + 5 dlq.notice frames
+            decoded_notices = []
+            for seq in range(1, dlq_info.state.last_seq + 1):
+                try:
+                    raw_msg = await js.get_msg(dlq_name, seq=seq)
+                except NotFoundError:
+                    continue
+                if ".dlq.notice." in raw_msg.subject:
+                    decoded_notices.append(json.loads(raw_msg.data.decode("utf-8")))
+            assert len(decoded_notices) == 5
+            for frame in decoded_notices:
+                assert frame["kind"] == "dlq.notice"
+                assert frame["body"]["reason"] == "upgrade_old_format"
+                assert frame["body"]["raw"]["stored"] is True
+                assert frame["body"]["original"]["stream"] == work_stream
 
-            # 3. Repeat run is a clean idempotent no-op.
+            # 3. Repeat public upgrade_gateway_work run is a clean idempotent no-op.
+            res_repeat = await asyncio.to_thread(upgrade_gateway_work, config, check_nats=True, now=utc_now())
+            assert res_repeat.already_done is True
             assert await _drain_legacy_work_stream_live(config, now=utc_now()) == (0, 0, 0, [])
 
             # 4. Standalone <prefix>_DEAD_LETTER without <prefix>_WORK is also deleted cleanly.

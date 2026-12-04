@@ -2677,6 +2677,8 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 on_admitted=lambda: schedule_pending_work(agent),
                 gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
                 on_stopped=getattr(adapter, "record_stopped_receiver", None),
+                on_started=getattr(adapter, "clear_stopped_receiver", None),
+                is_closing=lambda: bool(getattr(adapter, "is_closing", False)),
             )
             agent._protocol1_work_bridge = work_bridge
             if not getattr(agent, "_protocol1_default_edge", None):
@@ -2707,7 +2709,9 @@ async def detach_agent(agent: Any, *, timeout_seconds: float = 5.0) -> None:
         return
     try:
         if host.loop is asyncio.get_running_loop():
-            if getattr(agent, "_runtime_loop", None) is host.loop and len(host.agents) <= 1:
+            if getattr(agent, "_runtime_loop", None) is host.loop:
+                # The host's owning loop is shutting down; stop every hosted session before
+                # adapter.close() closes the shared NATS connection underneath active receivers.
                 await asyncio.wait_for(host.stop(), timeout=timeout_seconds)
             else:
                 await asyncio.wait_for(host._close(str(agent.id), "exited"), timeout=timeout_seconds)

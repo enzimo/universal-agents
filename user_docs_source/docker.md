@@ -262,23 +262,14 @@ the limit in the NATS stream or account configuration when needed; a limit set
 on the stream or the account replaces the default (the smaller one applies
 when both are set), and the default applies only when neither is set.
 
-The team's work stream is checked against the limit NATS enforces on it: by
-the start-up consumer report at each start, after its own cleanup, and by the
-team lead when it starts and then every hour while it runs. The start-up
-report and the lead's line after each cleanup log the stream's count, its
-limit and the server version (`stream_consumer_count`, `stream_consumer_limit`,
-`stream_limit_source`, `nats_server_version`); every check warns with
-`event=nats_stream_consumer_capacity_high` once the stream holds 90 percent of
-its limit (`stream_limit_source` says whether the limit came from the stream,
-the account or NATS's default). On NATS before 2.15, which has no
-default, only a limit set on the stream or the account is checked.
-
-The server setting `jetstream { limits { default_max_consumers: N } }` changes
-NATS's default, but no client can read it: the stream and the account still
-report no limit. The checks then assume 1,000 whatever it is set to, so they
-warn early when it is higher and not at all when it is lower. To make them
-match, set the same limit on the work stream or the account, which the checks
-read and which replaces the default.
+The installation authority owns every protocol 1 JetStream stream and its
+durable pull consumers (`UA1_PART_<team>~<p>`, `UA1_POOL_WORK_<team>`,
+`UA1_EDGE_WORK_<team>`, `UA1_TEAM_WORK_<team>`, and `UA1_DLQ_<team>`), and
+closes or cleans up departed agent sessions rather than leaving per-process
+consumers behind. On NATS 2.15, each stream still has the server's default
+1,000-consumer limit unless you configure a higher limit on the account or
+server (`jetstream { limits { default_max_consumers: N } }`), so raise the
+account limit if a single partition stream hosts a very large team.
 
 For an external NATS cluster, follow the
 [NATS 2.15 upgrade guide](https://docs.nats.io/release-notes/upgrade-to-2.15).
@@ -381,36 +372,35 @@ PVC read-write into workload containers.
 
 ### Message host trust
 
-After the message streams, the container starts the installation authority
+Once NATS is ready, the container starts the installation authority
 (`installation_authority` in the process tables). It signs the certificates that
-the message hosts use to sign their messages, and the list of revoked hosts. The
-container waits until the authority has signed its own certificate and a current
-list (`event=installation_authority_started`) before it starts anything else. If
-the authority cannot start, or is not ready within a minute, the container stops
-the services it started and refuses to start
+the message hosts use to sign their messages, creates and reconciles the team's
+protocol 1 JetStream streams and consumers, and signs the list of revoked hosts.
+The container waits until the authority has signed its own certificate and a
+current list (`event=installation_authority_started`) before it starts anything
+else. If the authority cannot start, or is not ready within a minute, the
+container stops the services it started and refuses to start
 (`event=message_services_start_failed`). The authority's own log line
 `event=installation_authority_start_refused` says why and what to do.
 
-Only part of the traffic is signed in 0.10: processes joining the installation;
-agent sessions; the commands the team services answer, such as memory, knowledge,
-topic, blob registration, and person-data departure cleanup commands; pausing,
-resuming or shutting down an agent, and asking it
-for its status or about a task; the notice that the team's skills changed;
-protocol 1 dead-letter notices (`dlq.notice`); the records of which agents and
-hosts are running; and person-facing work between the gateway and agents:
-person requests (`task.request` with a gateway-signed root-task authority
-token), results (`task.result`), questions (`task.question`), answers
-(`task.answer`), notices (`person.notify`), delivery receipts
-(`delivery.receipt`), credential and manual-signup forms
-(`credential.form.request` and `credential.form.result`), and tool setup
-(`tool.setup.request` and `tool.setup.result`). Those messages carry only an
-opaque delivery reference (`dr_...`) and delivery mode rather than chat or
-account identifiers, travel back to the gateway through its per-edge queue on
-`UA1_EDGE_WORK_<team>`, and store attachments, long text, and credential form
-template variants in `UA1_BLOBS` with SHA-256 verification.
-Delegation between agents, stops, steering, creating schedules and scheduled
-runs, and legacy 0.9 dead letters stay on their current paths until later
-steps. Keep the NATS login private to this instance.
+All team traffic and dead letters now travel as signed protocol 1 messages:
+processes joining the installation; agent sessions and liveness records;
+team-services commands (memory, knowledge, topic, schedule, access, blob
+registration, and person-data departure cleanup); pausing, resuming, or
+shutting down an agent and checking its status; skill change notices;
+person-facing work between the gateway and agents (`task.request` with a
+gateway-signed root-task authority token, `task.result`, `task.question`,
+`task.answer`, `person.notify`, `delivery.receipt`, `credential.form.request` /
+`credential.form.result`, and `tool.setup.request` / `tool.setup.result`);
+delegation between agents (claims, progress, handbacks, stops, and steering);
+schedule installation and scheduled runs; and dead-letter set-asides and notices
+(`dlq.notice` on `UA1_DLQ_<team>`). Messages between the gateway and agents
+carry only an opaque delivery reference (`dr_...`) and delivery mode rather than
+chat or account identifiers, travel back to the gateway through its per-edge
+queue on `UA1_EDGE_WORK_<team>`, and store attachments, long text, and
+credential form template variants in `UA1_BLOBS` with SHA-256 verification.
+Processes still share one NATS login until per-process NATS users arrive in a
+later step, so keep the NATS login private to this instance.
 
 The authority creates the `UA1_*` key-value buckets in NATS on its first start and
 updates their settings on every later start. NATS lists each bucket as a stream

@@ -505,3 +505,44 @@ async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_a
     assert "removed 1 context debug dumps" in problem
     assert "removed 1 expired never-applied skill plans and 1 quarantine folders" in problem
     assert "removed 1 finished team-import review folders" in problem
+
+
+def test_ensure_internal_improvement_schedule_retries_after_transient_db_failure(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """F3 (CON-2): DB failure (add_if_absent returning None) logs a warning and retries on scheduler ticks."""
+    from custom_agents.internal_improvement_runtime import (
+        ensure_internal_improvement_schedule_for_manager,
+        retry_internal_improvement_schedule_ensure_if_pending,
+    )
+
+    manager = _Manager(tmp_path / "schedules.db")
+    real_add = manager._schedule_store.add_if_absent
+    calls = {"n": 0}
+
+    def _flaky_add(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # Transient DB failure
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(manager._schedule_store, "add_if_absent", _flaky_add)
+
+    with caplog.at_level(logging.WARNING):
+        assert ensure_internal_improvement_schedule_for_manager(manager, retry_interval_seconds=10.0) is False
+    assert "event=internal_improvement_schedule_ensure_failed" in caplog.text
+    assert getattr(manager, "_internal_improvement_schedule_ensured", False) is False
+
+    # Throttled before retry deadline: does not hit the DB again yet.
+    next_retry = float(getattr(manager, "_internal_improvement_schedule_next_retry_at"))
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry - 1.0) is False
+    assert calls["n"] == 1
+
+    # Once retry window elapses, retries and succeeds, marking ensured=True.
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry + 1.0) is True
+    assert calls["n"] == 2
+    assert getattr(manager, "_internal_improvement_schedule_ensured", False) is True
+
+    # Subsequent scheduler passes are a zero-DB no-op.
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry + 100.0) is False
+    assert calls["n"] == 2

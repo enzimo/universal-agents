@@ -328,7 +328,7 @@ async def test_nats_transport_error_callback_logs_connection_loss_outside_shutdo
     )
 
     with caplog.at_level(logging.ERROR, logger=logger.name):
-        await adapter._on_nats_error(ConnectionRefusedError("NATS unavailable"))
+        await adapter._handle_nats_error(adapter._lifecycle, ConnectionRefusedError("NATS unavailable"))
 
     assert "NATS client error" in caplog.text
 
@@ -346,8 +346,9 @@ async def test_nats_transport_error_callback_suppresses_connection_loss_during_s
     adapter._closing = True
 
     with caplog.at_level(logging.WARNING, logger=logger.name):
-        await adapter._on_nats_error(
-            ConnectionRefusedError("NATS unavailable during shutdown")
+        await adapter._handle_nats_error(
+            adapter._lifecycle,
+            ConnectionRefusedError("NATS unavailable during shutdown"),
         )
 
     assert not [

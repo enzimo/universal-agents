@@ -117,20 +117,29 @@ async def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.0
 async def test_live_adapter_reconnects_after_outage_longer_than_old_window(
     tmp_path: Path,
 ) -> None:
-    """I1 + C04: adapter survives an outage exceeding the old 60-attempt window,
-    reports connected=False during the outage, and reconnects cleanly when NATS returns."""
+    """I1 + C04 + TST-4: adapter survives an outage exceeding the old 60-attempt window,
+    reports connected=False during the outage, reconnects cleanly when NATS returns,
+    and PullRunner resumes JetStream delivery and acknowledgment."""
+    import logging
+    from types import SimpleNamespace
+
+    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType, StreamConfig
+
+    from custom_transport.base import FetchPolicy
     from custom_transport.nats_adapter import DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS
+    from custom_transport.nats_pull import PullRunner
 
     server = _RestartableNatsServer(tmp_path)
     unexpected_closes: list[Optional[BaseException]] = []
     adapter: Optional[NatsTransportAdapter] = None
+    runner: Optional[PullRunner] = None
     try:
         url = server.start()
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-i1",
-                jetstream_enabled=False,
+                jetstream_enabled=True,
                 reconnect_time_wait_seconds=0.05,
                 max_reconnect_attempts=-1,
             ),
@@ -139,6 +148,47 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window(
         )
         await adapter.connect()
         assert adapter.connected is True
+        js = adapter._js
+        assert js is not None
+
+        stream_name = "TEST_I1_OUTAGE"
+        consumer_name = "test_i1_pull"
+        subject = "test.i1.work"
+        await js.add_stream(
+            StreamConfig(name=stream_name, subjects=[subject], storage=StorageType.FILE)
+        )
+        await js.add_consumer(
+            stream_name,
+            ConsumerConfig(
+                durable_name=consumer_name,
+                filter_subject=subject,
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
+
+        received: list[bytes] = []
+        delivered_event = asyncio.Event()
+
+        async def _on_msg(msg) -> None:
+            received.append(bytes(msg.data))
+            await msg.ack()
+            delivered_event.set()
+
+        runner = PullRunner(
+            name="test:i1:pull",
+            jetstream=js,
+            stream_name=stream_name,
+            consumer_config=SimpleNamespace(durable_name=consumer_name, max_deliver=5),
+            policy=FetchPolicy.CONTINUOUS,
+            ready=None,
+            callback=_on_msg,
+            is_closing=lambda: adapter.is_closing if adapter is not None else True,
+            is_connected=lambda: adapter.connected if adapter is not None else False,
+            is_closed=lambda: bool(adapter._nc is None or adapter._nc.is_closed) if adapter is not None else True,
+            logger=logging.getLogger("test.live_i1"),
+        )
+        await runner.start()
 
         min_attempts = DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS + 5
         server.stop()
@@ -159,10 +209,19 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window(
         assert adapter.connected is True
         assert unexpected_closes == []
 
+        await js.publish(subject, b"recovered-after-outage")
+        await asyncio.wait_for(delivered_event.wait(), timeout=15.0)
+        assert received == [b"recovered-after-outage"]
+        assert unexpected_closes == []
+
+        await runner.unsubscribe()
+        runner = None
         await adapter.close()
         adapter = None
         assert unexpected_closes == []
     finally:
+        if runner is not None:
+            await runner.unsubscribe()
         if adapter is not None:
             await adapter.close()
         server.stop()

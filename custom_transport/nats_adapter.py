@@ -108,7 +108,6 @@ class _ConnectionLifecycle:
     last_reconnect_log_at: Optional[float] = None
     last_reconnect_log_attempt: int = 0
     fatal_error: Optional[BaseException] = None
-    connected_event: asyncio.Event = field(default_factory=asyncio.Event)
     force_close_task: Optional[asyncio.Task[Any]] = None
 
 
@@ -310,6 +309,12 @@ class NatsTransportAdapter:
         return False
 
     @property
+    def is_closing(self) -> bool:
+        """Whether this adapter is deliberately closing or has closed deliberately."""
+
+        return bool(self._closing or self._lifecycle.deliberate_close)
+
+    @property
     def connected(self) -> bool:
         return bool(
             self._nc
@@ -337,6 +342,8 @@ class NatsTransportAdapter:
 
         lifecycle = _ConnectionLifecycle()
         self._lifecycle = lifecycle
+        with self._stopped_receivers_lock:
+            self._stopped_receivers.clear()
 
         async def _error_cb(exc: Exception) -> None:
             await self._handle_nats_error(lifecycle, exc)
@@ -402,14 +409,12 @@ class NatsTransportAdapter:
         options = getattr(self._nc, "options", None)
         if isinstance(options, dict):
             options["max_reconnect_attempts"] = self.config.max_reconnect_attempts
-        lifecycle.connected_event.set()
         if self.config.jetstream_enabled:
             self._js = self._nc.jetstream()
 
     async def close(self) -> None:
         lifecycle = self._lifecycle
         lifecycle.deliberate_close = True
-        lifecycle.connected_event.set()
         current = asyncio.current_task()
         force_close_task = lifecycle.force_close_task
         if (
@@ -458,9 +463,6 @@ class NatsTransportAdapter:
             self._nc = None
             self._js = None
             self._closing = False
-
-    async def _on_nats_error(self, exc: Exception) -> None:
-        await self._handle_nats_error(self._lifecycle, exc)
 
     async def _handle_nats_error(
         self, lifecycle: _ConnectionLifecycle, exc: Exception
@@ -560,7 +562,6 @@ class NatsTransportAdapter:
             return
         lifecycle.aborting = True
         lifecycle.fatal_error = error
-        lifecycle.connected_event.set()
         options = getattr(nc, "options", None)
         if isinstance(options, dict):
             options["allow_reconnect"] = False
@@ -576,7 +577,6 @@ class NatsTransportAdapter:
             await nc.close()
 
     async def _handle_nats_disconnected(self, lifecycle: _ConnectionLifecycle) -> None:
-        lifecycle.connected_event.clear()
         lifecycle.reconnecting = not lifecycle.deliberate_close and not self._closing
         nc = self._nc
         server = _safe_server_label(nc, self.config.servers)
@@ -621,7 +621,6 @@ class NatsTransportAdapter:
         ):
             return
         nc = self._nc
-        lifecycle.connected_event.set()
         lifecycle.reconnecting = False
         lifecycle.disconnected_logged = False
         lifecycle.auth_refusals_since_connected = 0
@@ -645,7 +644,6 @@ class NatsTransportAdapter:
         )
 
     async def _handle_nats_closed(self, lifecycle: _ConnectionLifecycle) -> None:
-        lifecycle.connected_event.set()
         lifecycle.reconnecting = False
         nc = self._nc
         server = _safe_server_label(nc, self.config.servers)
@@ -803,6 +801,12 @@ class NatsTransportAdapter:
         )
         with self._stopped_receivers_lock:
             self._stopped_receivers[subscription] = entry
+
+    def clear_stopped_receiver(self, subscription: str) -> None:
+        """Clear a previously recorded stopped-receiver entry once its receiver starts cleanly."""
+
+        with self._stopped_receivers_lock:
+            self._stopped_receivers.pop(subscription, None)
 
     def stopped_receivers(self) -> tuple[StoppedReceiver, ...]:
         """Receive loops of this adapter's process that ended without being asked to."""

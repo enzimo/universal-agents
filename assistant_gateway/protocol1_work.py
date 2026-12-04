@@ -132,7 +132,6 @@ from custom_messages.wire.models import (
 from custom_messages.wire.queues import edge_consumer
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.base import TransportMessageNotSentError
 from custom_transport.protocol1.authority_tokens import access_request_token, root_task_token
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
@@ -276,7 +275,6 @@ _CREDENTIAL_VALUE_MAX = 1000
 _DELEGATED_SETUP_CORR_PREFIX = "p1_setup:"
 
 _BLOB_UPLOAD_RECONNECT_ERRORS: tuple[type[BaseException], ...] = (
-    TransportMessageNotSentError,
     NatsConnectionClosedError,
     NatsConnectionDrainingError,
     NatsConnectionReconnectingError,
@@ -1544,6 +1542,8 @@ class GatewayProtocol1WorkBridge:
         attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
         outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+        on_started: Optional[Callable[[str], None]] = None,
+        is_closing: Optional[Callable[[], bool]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1567,6 +1567,8 @@ class GatewayProtocol1WorkBridge:
         self._attachment_bytes_loader = attachment_bytes_loader
         self._outbound_attachment_stager = outbound_attachment_stager
         self._on_stopped = on_stopped
+        self._on_started = on_started
+        self._is_closing = is_closing
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -3404,8 +3406,15 @@ class GatewayProtocol1WorkBridge:
         installation: str,
         runtime_id: str,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        stop: Optional[asyncio.Event] = None,
     ) -> tuple[Protocol1DurableReceiver, ...]:
         """Build one ``Protocol1DurableReceiver`` per configured gateway edge on ``UA1_EDGE_WORK_<team>``."""
+
+        def _receiver_is_closing() -> bool:
+            return bool(
+                (stop is not None and stop.is_set())
+                or (self._is_closing is not None and self._is_closing())
+            )
 
         transport = contract_transport()
         receivers: list[Protocol1DurableReceiver] = []
@@ -3427,6 +3436,8 @@ class GatewayProtocol1WorkBridge:
                     outbox=self._outbox,
                     refresh_trust_fn=refresh_trust_fn,
                     on_stopped=self._on_stopped,
+                    on_started=self._on_started,
+                    is_closing=_receiver_is_closing,
                     logger=self._logger,
                 )
             )
@@ -3583,6 +3594,7 @@ class GatewayProtocol1WorkBridge:
             installation=host.identity.installation,
             runtime_id=host.identity.runtime,
             refresh_trust_fn=refresh_trust if callable(refresh_trust) else None,
+            stop=stop,
         )
         drain_task = asyncio.create_task(
             self._outbox.run_drainer(stop),
@@ -3628,14 +3640,28 @@ class GatewayProtocol1WorkBridge:
             if not stop.is_set():
                 await stop.wait()
         finally:
+            for started in started_receivers:
+                started.mark_stopping()
+            cancelled: Optional[asyncio.CancelledError] = None
             for started in reversed(started_receivers):
-                with contextlib.suppress(Exception):
+                try:
                     await started.stop()
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+                except Exception:
+                    self._logger.debug(
+                        "Error stopping gateway protocol 1 edge receiver during shutdown. "
+                        "event=gateway_protocol1_edge_stop_failed receiver=%s",
+                        started.spec.name,
+                        exc_info=True,
+                    )
             prune_task.cancel()
             await asyncio.gather(prune_task, return_exceptions=True)
             await self._outbox.wait_in_flight(timeout=5.0)
             drain_task.cancel()
             await asyncio.gather(drain_task, return_exceptions=True)
+            if cancelled is not None:
+                raise cancelled
 
 
 def publish_owner_default_delivery_ref(
@@ -3710,6 +3736,8 @@ def create_gateway_protocol1_work_bridge(
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
     on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
+    on_started: Optional[Callable[[str], None]] = None,
+    is_closing: Optional[Callable[[], bool]] = None,
     on_expired: Optional[ExpiredCallback] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
@@ -3750,6 +3778,8 @@ def create_gateway_protocol1_work_bridge(
         attachment_bytes_loader=attachment_bytes_loader,
         outbound_attachment_stager=outbound_attachment_stager,
         on_stopped=on_stopped,
+        on_started=on_started,
+        is_closing=is_closing,
         clock=clock,
         logger=logger,
     )

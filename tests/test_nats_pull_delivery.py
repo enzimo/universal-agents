@@ -388,7 +388,6 @@ async def test_pull_runner_start_resets_connection_closed_error_on_restart():
         is_closing=lambda: False,
         logger=logging.getLogger("test.pull.restart"),
         on_stopped=lambda name, err: stopped.append((name, err)),
-        bind_only=True,
     )
 
     await runner.start()

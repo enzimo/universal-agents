@@ -691,7 +691,7 @@ whole limit aside when it is created: each team's message streams about
 temporary blob store (`OBJ_UA1_BLOBS`) 512 MiB by default
 (`transport.queues.max_bytes.blobs`, with blobs kept for
 `agent.blob_retention_days`, 7 days by default, or deleted immediately when
-their last owner departs), plus 64 MB for legacy 0.9 set-aside messages. Leave room for those.
+their last owner departs). Leave room for those.
 
 The bundled NATS server takes as its room, each time the whole instance
 starts, three quarters of the free space on the disk that holds its store plus

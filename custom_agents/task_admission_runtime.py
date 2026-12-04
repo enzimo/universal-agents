@@ -4,7 +4,7 @@ from functools import partial
 from typing import Any
 
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ProgressState
+from custom_messages.enums import ProgressState
 
 
 QUEUE_RECOVERY_MESSAGE = (
@@ -63,26 +63,3 @@ async def report_failed_admission(
             turn_summary_text=message,
         )
     await agent._send_task_error_response(task, header, meta, message)
-
-
-async def reject_full_queue_request(agent: Any, envelope: Any) -> bool:
-    task = envelope.msg_content
-    if not isinstance(task, Task) or task.task_type != MessageMetaType.REQUEST:
-        return False
-    if not await agent.task_manager.operations_runtime.run(
-        agent.task_manager.is_buffer_full
-    ):
-        return False
-    known, full, _ = await agent.task_manager.operations_runtime.run(
-        partial(_admission_status, agent.task_manager),
-        task.task_id,
-    )
-    if known or not full:
-        return False
-    if any(
-        getattr(item.msg_content, "task_id", None) == task.task_id
-        for item in agent.deferred_inbox.messages
-    ):
-        return False  # Already in durable custody; do not contradict acceptance.
-    await report_failed_admission(agent, task, envelope.msg_header, envelope.msg_meta)
-    return True

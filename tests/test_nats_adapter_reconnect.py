@@ -18,10 +18,7 @@ from nats.errors import (
 )
 
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_transport.base import (
-    FetchPolicy,
-    TransportReconnectingError,
-)
+from custom_transport.base import FetchPolicy
 from custom_transport.nats_adapter import (
     NatsTransportAdapter,
     NatsTransportConfig,
@@ -687,6 +684,51 @@ async def test_connect_cancellation_closes_client_deliberately_in_adapter(
     assert adapter._lifecycle.deliberate_close is True
     assert unexpected == []
 
+    # NatsGatewayManagerRuntime.connect() also cleans up cleanly on CancelledError without firing unexpected close (TST-7).
+    from assistant_gateway.nats_manager_runtime import (
+        NatsGatewayManagerRuntime,
+        NatsGatewayManagerRuntimeSettings,
+    )
+
+    fake_nc2 = _FakeNatsClient()
+    fake_nc2.connect = _cancel_connect  # type: ignore[method-assign]
+    monkeypatch.setattr(nats_client, "Client", lambda: fake_nc2)
+    gw_unexpected: list[Optional[BaseException]] = []
+    gw_adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(name="cancel-gw", jetstream_enabled=True),
+        team_id="team_1",
+        on_unexpected_close=lambda exc: gw_unexpected.append(exc),
+    )
+    runtime = NatsGatewayManagerRuntime(
+        settings=NatsGatewayManagerRuntimeSettings(
+            instance_name="inst_cancel",
+            team_id="team_1",
+            servers=("nats://127.0.0.1:4222",),
+            name="cancel-gw",
+            subject_prefix="ua",
+            jetstream_enabled=True,
+            storage="file",
+            replicas=1,
+            ack_wait_seconds=30.0,
+            max_deliver=5,
+            duplicate_window_seconds=60.0,
+            work_max_age_seconds=3600.0,
+            process_consumer_inactive_threshold_seconds=300.0,
+            response_route="gateway_resp",
+            user=None,
+            password=None,
+            credentials_file=None,
+        ),
+        adapter=gw_adapter,
+        on_unexpected_close=lambda exc: gw_unexpected.append(exc),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.connect()
+    assert fake_nc2.is_closed is True
+    assert gw_adapter.is_closing is True
+    assert runtime.connected is False
+    assert gw_unexpected == []
+
 
 @pytest.mark.asyncio
 async def test_pull_runner_deliver_handles_closed_and_disconnected() -> None:
@@ -730,7 +772,7 @@ async def test_pull_runner_deliver_handles_closed_and_disconnected() -> None:
 
     # Final delivery whose handler fails while disconnected skips message.term().
     async def _raise_reconnecting(_msg: Any) -> None:
-        raise TransportReconnectingError()
+        raise ConnectionError("reconnecting")
 
     runner2 = PullRunner(
         name="deliver-disconnected",

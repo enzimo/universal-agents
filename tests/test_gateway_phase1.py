@@ -386,10 +386,11 @@ class _FakeLivenessChannel:
 def _fake_nats_adapter() -> SimpleNamespace:
     return SimpleNamespace(
         connect=AsyncMock(),
-        subscribe_route=AsyncMock(),
-        subscribe_subject=AsyncMock(),
-        publish=AsyncMock(),
         close=AsyncMock(),
+        is_closing=False,
+        record_stopped_receiver=lambda *_a, **_kw: None,
+        clear_stopped_receiver=lambda *_a, **_kw: None,
+        stopped_receivers=lambda: (),
     )
 
 
@@ -6296,13 +6297,12 @@ async def test_gateway_connect_does_not_subscribe_to_the_old_authorization_strea
     )
     await gateway.connect(start_services=False)
 
-    # Neither the old authorization stream nor the removed .operational subject (Step 8 Decision 68) is subscribed.
-    assert fake_adapter.subscribe_subject.await_count == 0
-    subjects = {
-        call.kwargs["subject"]
-        for call in fake_adapter.subscribe_subject.await_args_list
-    }
-    assert not any(".authorization." in subject or ".operational" in subject for subject in subjects)
+    # Legacy subject subscriptions were deleted from NatsTransportAdapter in Phase 3 Step 10 (F-05).
+    from custom_transport.nats_adapter import NatsTransportAdapter
+
+    assert not hasattr(NatsTransportAdapter, "subscribe_subject")
+    assert not hasattr(NatsTransportAdapter, "subscribe_route")
+    assert not hasattr(NatsTransportAdapter, "publish")
     await gateway.close()
 
 

@@ -567,7 +567,7 @@ def may_resume_a_turn(envelope: MessageEnvelope) -> bool:
     answer, or a credential form's or setup page's result.
 
     Such a message is always saved to the deferred inbox and handled by the
-    execution lane of the task it concerns (``task_admission_runtime.handle_busy_delivery``,
+    execution lane of the task it concerns (``custom_agents.protocol1_work``,
     ``custom_agents.execution_lanes``), never inside the delivery callback: the
     mailbox waits for each callback, so a turn there held back every other
     message, such as a new request for a parallel thread.

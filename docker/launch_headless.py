@@ -1073,7 +1073,7 @@ def prepare_gateway_work_for_launch(
         return None
 
     if not pending_report and not has_existing_instance_state(config, env=inherited_env):
-        upgrade_gateway_work(config, env=inherited_env, check_nats=False)
+        upgrade_gateway_work(config, env=inherited_env, check_nats=False, mark_nats_clean=True)
         return None
 
     command = [

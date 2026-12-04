@@ -2754,6 +2754,14 @@ def _upgrade_gateway_work(args: argparse.Namespace) -> None:
     except (DeadLetterRoomInsufficientError, ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
     if result.already_done:
+        from instance_upgrades.gateway_work import gateway_work_upgrade_done
+
+        if not gateway_work_upgrade_done(config):
+            print(
+                "Local gateway-work upgrade was already completed for this team; "
+                "NATS legacy stream cleanup will still run on the next normal start."
+            )
+            return
         print("Gateway-work upgrade was already completed for this team.")
         return
     if not result.had_legacy_data:

@@ -2985,7 +2985,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         monkeypatch.setattr(_sys, "argv", ["launch_headless.py", "--config", str(config.config_path), "--env", str(env_file)])
         monkeypatch.setattr(launch_headless_module, "run_supervised", _verify_and_stop_in_supervised)
 
-        # Real launch_headless.main() runs: prepare_authority_tokens_for_launch -> prepare_message_streams ->
+        # Real launch_headless.main() runs: prepare_authority_tokens_for_launch ->
         # MessageServices(after_authority_ready=hook).start() -> real authority -> real converter -> real team-services.
         assert launch_headless_module.main() == 0
         assert verified_certs.get("gateway") and verified_certs.get("team_services")

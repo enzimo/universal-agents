@@ -177,6 +177,10 @@ class NatsGatewayManagerRuntime:
         )
 
     @property
+    def is_closing(self) -> bool:
+        return self._adapter.is_closing
+
+    @property
     def connected(self) -> bool:
         return bool(self._connected and self._adapter.connected)
 
@@ -206,6 +210,11 @@ class NatsGatewayManagerRuntime:
         """Record a protocol 1 durable receiver loop that ended without being asked to."""
 
         self._adapter.record_stopped_receiver(subscription, exc)
+
+    def clear_stopped_receiver(self, subscription: str) -> None:
+        """Clear a previously recorded stopped-receiver alert once its receiver restarts cleanly."""
+
+        self._adapter.clear_stopped_receiver(subscription)
 
     def stopped_receivers(self) -> tuple[Any, ...]:
         return self._adapter.stopped_receivers()

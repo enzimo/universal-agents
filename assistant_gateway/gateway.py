@@ -1038,6 +1038,8 @@ def _gateway_protocol1_work_bridge(
         attachment_bytes_loader=_load_attachment_bytes,
         outbound_attachment_stager=_stage_outbound_blob,
         on_stopped=getattr(runtime, "record_stopped_receiver", None),
+        on_started=getattr(runtime, "clear_stopped_receiver", None),
+        is_closing=lambda: bool(getattr(runtime, "is_closing", False)),
         logger=logger,
     )
     message_host.observe_team_tasks(team_view_tasks)

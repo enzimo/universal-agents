@@ -350,6 +350,11 @@ supported, because it may not read what a newer one saved.
   gateway start, the launcher runs a one-shot upgrade
   (`assistant_cli.py upgrade gateway-work --config <instance_config.yaml>`) and
   writes `state/upgrades/gateway-work.json`:
+  - **Before upgrading:** let running 0.9 work finish before stopping the
+    instance and starting 0.10. Any messages still queued in the legacy 0.9
+    format when 0.10 starts cannot carry over into protocol 1 and are set aside
+    during the upgrade so administrators can ask the affected people to send
+    them again.
   - Converts stored agent-side chat fields across snapshots, deferred inbox,
     outboxes, handbacks, schedules, conversation links, archives, and held
     person records into opaque delivery references (and ensures
@@ -457,9 +462,12 @@ upgrades it; services you start yourself offer to upgrade it or name the
 after its id check (above). If something from the old version cannot carry
 over, startup says what to do.
 
-A memory, Knowledge page or topic command sent from 0.9 just before the upgrade
-that was still waiting when the new version started is not carried out. You get
-a chat message that says so; send it again.
+Any 0.9 command or message (including memory, Knowledge page, topic, schedule,
+or task messages) that was still queued in the legacy `<prefix>_WORK` stream
+when 0.10 started is not carried out: `upgrade gateway-work` sets it aside in
+`UA1_DLQ_<team>` with reason `upgrade_old_format` and reports the affected
+task/request identifiers to administrators in the Access Inbox (and team owner
+chat) so they can ask the person to send it again if still needed.
 
 Topic tags are limited to 64 characters after normalization. Existing longer
 tags stay stored but are left out of lists, and the team logs a warning. New

@@ -1858,8 +1858,12 @@ async def _scheduler_pass(
 ) -> float | None:
     """Run one pass; return the idle wait, or None to start the next pass now."""
     from custom_agents.agent_instantiation_service import renew_runtime_launch
+    from custom_agents.internal_improvement_runtime import (
+        retry_internal_improvement_schedule_ensure_if_pending,
+    )
 
     observe_liveness(agent)
+    retry_internal_improvement_schedule_ensure_if_pending(agent)
     await agent.task_manager.operations_runtime.run(partial(renew_runtime_launch, agent))
     await agent._refresh_self_agent_state()
     await check_queue_pressure(agent)

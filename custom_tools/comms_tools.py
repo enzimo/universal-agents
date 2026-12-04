@@ -155,13 +155,8 @@ class TeamComms(BaseModel):
         self,
         message: MessageEnvelope,
         routing_key: str | None = None,
-        message_exchange=None,
-        *,
-        team_id: Optional[str] = None,
-        ttl_seconds: Optional[float] = None,
-    ) -> Optional[int]:
+    ) -> None:
         """Dispatch a structured message through the agent's protocol 1 outbound boundary."""
-        _ = message_exchange, team_id, ttl_seconds
         if not routing_key:
             routing_key = message.msg_header.to_routing_path
         dispatcher = self._protocol1_outbound_dispatcher
@@ -176,4 +171,3 @@ class TeamComms(BaseModel):
                 f"Protocol 1 outbound dispatcher declined {type(message.msg_content).__name__} "
                 f"for routing_key={routing_key!r}."
             )
-        return None

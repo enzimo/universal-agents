@@ -64,7 +64,7 @@ ALREADY_SETTLED = "already_settled"
 def _is_connection_closed(exc: BaseException) -> bool:
     """Whether ``exc`` indicates the NATS client closed for good."""
 
-    if exc.__class__.__name__ in {"ConnectionClosedError", "TransportClosedBeforeSendError"}:
+    if exc.__class__.__name__ == "ConnectionClosedError":
         return True
     try:
         from nats.errors import ConnectionClosedError
@@ -83,55 +83,47 @@ def delivery_count(message: Any) -> Optional[int]:
         return None
 
 
+async def _nak_if_connected(
+    message: Any, *, is_disconnected: Optional[Callable[[], bool]]
+) -> None:
+    if is_disconnected is None or not is_disconnected():
+        with contextlib.suppress(Exception):
+            await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
+
+
 async def return_or_end(
     message: Any,
     *,
     max_deliver: int,
-    set_aside: Optional[Callable[[], Awaitable[bool]]] = None,
     is_disconnected: Optional[Callable[[], bool]] = None,
 ) -> str:
     """Give back a message that could not be handled, or end it on its last delivery.
 
     Returns ``RETURNED`` (back to the queue after ``UNHANDLED_RETURN_DELAY_SECONDS``),
-    ``ENDED`` (its last allowed delivery: JetStream stops delivering it, after
-    ``set_aside`` copied it to the dead-letter stream) or ``ALREADY_SETTLED``
-    (the handler had acknowledged, returned or ended it). The caller logs what
-    happened with the message's identity; ``set_aside`` logs the copy.
+    ``ENDED`` (its last allowed delivery: JetStream stops delivering it) or
+    ``ALREADY_SETTLED`` (the handler had acknowledged, returned or ended it).
     """
 
     if getattr(message, "is_acked", False):
         return ALREADY_SETTLED
     delivered = delivery_count(message)
-    if max_deliver > 0 and delivered is not None and delivered >= max_deliver:
-        if is_disconnected is not None and is_disconnected():
-            # When disconnected, skip buffering +TERM into nats-py's pending queue.
-            return RETURNED
-        if set_aside is not None:
-            # A failed copy is logged by set_aside; the message still ends when
-            # connected, as JetStream would stop delivering it anyway.
-            try:
-                stored = bool(await set_aside())
-            except Exception:
-                stored = False
-            if not stored and is_disconnected is not None and is_disconnected():
-                return RETURNED
-        try:
-            # What the failed handler recorded is on the disk before the message ends.
-            await before_send()
-        except Exception:
-            # It is not: keep the message in its stream rather than end it
-            # (JetStream delivers it no more after its last attempt either way).
-            if is_disconnected is None or not is_disconnected():
-                with contextlib.suppress(Exception):
-                    await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
-            return RETURNED
-        with contextlib.suppress(Exception):
-            await message.term()
-        return ENDED
-    if is_disconnected is None or not is_disconnected():
-        with contextlib.suppress(Exception):
-            await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
-    return RETURNED
+    is_last = max_deliver > 0 and delivered is not None and delivered >= max_deliver
+    if not is_last:
+        await _nak_if_connected(message, is_disconnected=is_disconnected)
+        return RETURNED
+    if is_disconnected is not None and is_disconnected():
+        # When disconnected, skip buffering +TERM into nats-py's pending queue.
+        return RETURNED
+    try:
+        # What the failed handler recorded is on the disk before the message ends.
+        await before_send()
+    except Exception:
+        # Keep the message in its stream rather than end it when disk flush failed.
+        await _nak_if_connected(message, is_disconnected=is_disconnected)
+        return RETURNED
+    with contextlib.suppress(Exception):
+        await message.term()
+    return ENDED
 
 
 async def consumer_drain_state(
@@ -185,7 +177,6 @@ class PullRunner:
         is_connected: Optional[Callable[[], bool]] = None,
         is_closed: Optional[Callable[[], bool]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
-        bind_only: bool = True,
         on_handler_error: Optional[Callable[[Any, Exception], Awaitable[str]]] = None,
         is_draining: Optional[Callable[[], bool]] = None,
     ) -> None:
@@ -204,15 +195,13 @@ class PullRunner:
         self._subscription: Any = None
         self._task: Optional[asyncio.Task[Any]] = None
         self._stopping = False
-        # True while a message is being handled; unsubscribe leaves that to finish.
+        # True while a message is being handled; unsubscribe joins the in-flight handler.
         self._handling = False
         # Recorded when the loop stops on ConnectionClosedError so _loop_done
         # reports the stopped receiver without emitting a duplicate warning.
         self._connection_closed_error: Optional[BaseException] = None
         # Told when the loop ends without being asked to (subscription name, error).
         self._on_stopped = on_stopped
-        # Protocol 1 consumers are authority-owned and always bound via pull_subscribe_bind.
-        self._bind_only = bool(bind_only)
         # Optional protocol-specific handler-error containment (replaces default return_or_end).
         self._on_handler_error = on_handler_error
         # When the last request ended (monotonic clock).
@@ -529,20 +518,6 @@ class PullRunner:
             return None
         return time.monotonic() - self._last_request_ended_at
 
-    def _expired_while_quiet(self, consumer_gone: bool, quiet: Optional[float]) -> bool:
-        """Whether NATS removed this process-owned consumer because it asked for nothing for its limit.
-
-        A process-owned consumer carries ``inactive_threshold``
-        (``transport.process_consumer_inactive_threshold_seconds``). NATS removes
-        it once its receiver asks for nothing that long, for example a mailbox
-        whose deferred inbox stays full; that is expected and loses nothing. A
-        consumer that vanished while its receiver was asking, or a lasting one,
-        was removed by something else (an operator, a script, lost NATS state).
-        """
-
-        threshold = getattr(self._config, "inactive_threshold", None)
-        return bool(consumer_gone and threshold and quiet is not None and quiet >= float(threshold))
-
     async def _recover_from_fetch_error(
         self, exc: Exception, failures: int, quiet: Optional[float] = None
     ) -> bool:
@@ -554,17 +529,15 @@ class PullRunner:
             return True
         name = type(exc).__name__
         consumer_gone = name in {"NotFoundError", "ServiceUnavailableError", "NoRespondersError"}
-        expected = self._expired_while_quiet(consumer_gone, quiet)
-        (self._logger.info if expected else self._logger.warning)(
+        self._logger.warning(
             "Asking NATS for the next message failed; retrying. event=nats_pull_fetch_failed "
             "subscription=%s consumer_name=%s error_type=%s retry_in_seconds=%s "
-            "rebinding=%s expected=%s seconds_since_last_request=%s error=%s",
+            "rebinding=%s seconds_since_last_request=%s error=%s",
             self.name,
             self.durable_name,
             name,
             delay,
             consumer_gone,
-            str(expected).lower(),
             None if quiet is None else round(quiet, 1),
             exc,
         )
@@ -602,19 +575,35 @@ class PullRunner:
         with contextlib.suppress(Exception):
             await message.nak()
 
-    async def unsubscribe(self) -> None:
-        """Stop asking for messages; a message being handled is left to finish.
+    def mark_stopping(self) -> None:
+        """Mark the runner as deliberately stopping so loop teardown never reports a stopped receiver."""
 
-        Adapter close cancels a running delivery callback separately, so this
-        returns without waiting for one.
+        self._stopping = True
+
+    async def unsubscribe(self, *, join_timeout_seconds: float = 5.0) -> None:
+        """Stop asking for messages and join any in-flight delivery callback before unsubscribing.
+
+        Because ``Protocol1DurableReceiver.stop()`` owns joining in-flight handlers before
+        clearing replay state or closing the NATS connection, when ``_handling`` is True this
+        waits up to ``join_timeout_seconds`` for the current callback to finish committing and
+        acknowledging before cancelling the task.
         """
 
         self._stopping = True
         task = self._task
-        if task is not None and not task.done() and not self._handling:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        if task is not None and not task.done():
+            if self._handling and join_timeout_seconds > 0:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=join_timeout_seconds)
+                except (asyncio.TimeoutError, Exception):
+                    if not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await task
+            else:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         subscription = self._subscription
         if subscription is not None:
             with contextlib.suppress(Exception):

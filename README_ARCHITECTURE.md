@@ -786,12 +786,14 @@ again after a restart finds its own schedule and creates no second one. Before,
 the action took a schedule id and replaced the stored schedule with that id,
 owner included, so one person's request (a worker's as well as the lead's)
 could overwrite another person's schedule. Existing schedules change only
-through the schedule tools above. Trusted installers keep the replace path: the
-gateway and InternalImprovementAgent send `ScheduledMessage` messages whose
-`install_mode` decides what happens to a stored schedule
-(`scheduled_runtime.handle_scheduled_message`), and runtime code (Objective work
-schedules, retries after provider limits, after-action review schedules, team
-transfer imports) calls the store directly.
+through the schedule tools above. Trusted installers keep the replace/refresh
+path: the gateway installs and refreshes schedules via `schedules.install` on
+`team_services.schedules`, TeamArchitect bootstrap installs the singleton
+`InternalImprovementAgent` maintenance schedule in-process via
+`ensure_internal_improvement_schedule_for_manager` (retrying on scheduler
+passes after transient DB errors), and runtime code (Objective work schedules,
+retries after provider limits, after-action review schedules, team transfer
+imports) calls the store directly.
 
 The comparison includes a one-time reminder's due time and the run-note policy,
 so a stale reschedule or notification edit is refused too. Explicitly moving a
@@ -6119,8 +6121,8 @@ The percentage
 counts bytes stored, not the space streams set aside, and the finding says
 so: every stream sets its whole byte limit aside when it is created, each
 team's protocol 1 work and dead-letter streams about 2.1 GiB at the default
-`transport.queues.max_bytes`, the installation's `OBJ_UA1_BLOBS` blob store
-stream 512 MiB (`transport.queues.max_bytes.blobs`), and the 0.9 dead-letter stream 64 MB, and the
+`transport.queues.max_bytes`, and the installation's `OBJ_UA1_BLOBS` blob store
+stream 512 MiB (`transport.queues.max_bytes.blobs`), and the
 server refuses a new or changed stream in an account allowed less (the
 authority checks before it creates any, `installation_authority/queues.py`). People's and team-owned
 stored-data totals that stopped being measured are warnings on the page too,
@@ -6434,15 +6436,8 @@ processes that looked healthy but never received work again.
   failing for another reason is retried a few times and then logged
   (`event=nats_reconnect_topology_check_failed`) with the connection kept.
 - **Real connected state.** `connected` is True only while the client is
-  connected, never while it is reconnecting. A publish during a reconnect
-  waits up to 10 seconds (`PUBLISH_RECONNECT_WAIT_SECONDS`) and then raises
-  `TransportReconnectingError` (`custom_transport/base.py`) without handing the
-  message to nats-py's buffer, so a message reported as not sent is never
-  delivered later (owner's decision, 2026-11-29). One small gap remains: a
-  connection that drops in the moment between that check and the write keeps
-  that one message in nats-py's buffer and sends it when NATS returns, possibly
-  late. The gateway's NATS runtime (`assistant_gateway/nats_manager_runtime.py`)
-  passes the refusal on as `GatewayMessageServerReconnecting`
+  connected, never while it is reconnecting. Protocol 1 gateway calls that hit
+  a reconnecting or unavailable server raise `GatewayMessageServerReconnecting`
   (`assistant_gateway/application/ports.py`), so the application layer does not
   import the NATS adapter layer (`tests/test_gateway_command_boundaries.py`). Gateway
   callers answer the person instead of failing
@@ -7894,8 +7889,9 @@ They serve the team's address (`svc.team`) and answer, so far:
   gateway refuses empty notes before sending, normalizes tags as the service stores
   them, and keeps the browser's values within the contract's bounds.
   A Knowledge page command a 0.9 gateway queued before the upgrade
-  (`ManagerKnowledgeCommand`) is a retired command like the memory one above: the lead
-  tells the person it was not carried out;
+  (`ManagerKnowledgeCommand`) is drained from `<prefix>_WORK` into
+  `UA1_DLQ_<team>` (`upgrade_old_format`) with an administrator notice by
+  Stage-7 `instance_upgrades.gateway_work` (like memory commands above);
 - the team's `UA1_BLOBS` object-store ownership index and lifecycle command
   `blobs.register` (`team_services.blobs`,
   `storage.blob_index_repository`, SQLite and PostgreSQL): writers register ownership
@@ -7982,8 +7978,9 @@ They serve the team's address (`svc.team`) and answer, so far:
   typed input is refused in plain words before sending. Automatic oversized hashtags
   are skipped with a warning. Existing oversized tags stay stored but are omitted
   from lists with `event=topic_tags_omitted`, without logging the tag text. A queued
-  0.9 `ManagerTopicCommand` is retired like memory and knowledge commands: the person
-  is told nothing was carried out and to send it again.
+  0.9 `ManagerTopicCommand` is drained from `<prefix>_WORK` into `UA1_DLQ_<team>`
+  (`upgrade_old_format`) with an administrator notice by Stage-7
+  `instance_upgrades.gateway_work` (like memory and knowledge commands above).
 - people's schedule lists and controls, `schedules.list`, `.pause`, `.resume`, `.disable`
   and `.remove` (`team_services.schedules`, the durable `ManagerScheduleCommand` until
   phase 2), on the same schedule store and with the same rules
@@ -8021,8 +8018,9 @@ They serve the team's address (`svc.team`) and answer, so far:
   An invalid saved optional time is omitted with a warning; `invalid_time_fields`
   keeps an invalid pause's Resume control available without inventing a timestamp.
   New pause writes reject invalid or zone-less stored times.
-  A queued 0.9 `ManagerScheduleCommand` is retired like the other command families:
-  the lead tells the person it was not carried out and asks them to send it again.
+  A queued 0.9 `ManagerScheduleCommand` is drained from `<prefix>_WORK` into
+  `UA1_DLQ_<team>` (`upgrade_old_format`) with an administrator notice by Stage-7
+  `instance_upgrades.gateway_work` (like the other retired 0.9 command families).
 
 **Delivery references and protocol 1 gateway work** (`custom_transport.protocol1.delivery_refs`,
 `assistant_gateway.protocol1_work`, `custom_agents.protocol1_work`, `team_services.work_inbox`):

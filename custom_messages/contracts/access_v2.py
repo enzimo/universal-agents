@@ -1459,7 +1459,7 @@ class AccessNoticeKind(StrEnum):
     WORK_STUCK = "work_stuck"  # a schedule or task is stuck, or working again (custom_agents.stuck_work)
     WORKER_POOL_CHANGED = "worker_pool_changed"  # TeamArchitect changed a worker pool size (custom_tools.providers.worker_pools)
     CREDENTIALS_IMPORTED = "credentials_imported"  # your sign-ins and keys moved here with a team transfer (team_transfer)
-    MESSAGES_SET_ASIDE = "messages_set_aside"  # messages no receiver could read or handle were set aside (custom_agents.dead_letter_watch)
+    MESSAGES_SET_ASIDE = "messages_set_aside"  # messages no receiver could read or handle were set aside (team_services.dead_letters)
     QUEUED_MESSAGE_EXPIRING = "queued_message_expiring"  # a queued work-stream message is nearing max_age without being handled (team_services.dead_letters, installation_authority)
     ACCOUNT_SHARING_CHANGED = "account_sharing_changed"  # an administrator shared a service's team account or made it private
     TOOL_LIMIT_REACHED = "tool_limit_reached"  # an agent's always-shown tools are more than its model takes in one request (custom_agents.tool_loading)

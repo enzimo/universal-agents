@@ -2369,7 +2369,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     expected_default_ref = owner_refs.ref(proactive_key)
     assert ref_doc["delivery_ref"] == expected_default_ref
 
-    # Record owner as active admin so dead_letter_watch and admin delivery work.
+    # Record owner as active admin so team_services dead-letter reporting and admin delivery work.
     AccessRepository(config.manager_storage_settings).record_person(
         TeamPersonV1(
             person_ref=new_person_ref(),
