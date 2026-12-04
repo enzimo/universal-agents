@@ -3641,7 +3641,9 @@ class GatewayProtocol1WorkBridge:
                 await stop.wait()
         finally:
             for started in started_receivers:
-                started.mark_stopping()
+                mark_stopping = getattr(started, "mark_stopping", None)
+                if callable(mark_stopping):
+                    mark_stopping()
             cancelled: Optional[asyncio.CancelledError] = None
             for started in reversed(started_receivers):
                 try:

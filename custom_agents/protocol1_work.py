@@ -4186,7 +4186,9 @@ class AgentProtocol1WorkBridge:
             if started_control:
                 receivers_to_stop.append(control_rx)
             for rx in receivers_to_stop:
-                rx.mark_stopping()
+                mark_stopping = getattr(rx, "mark_stopping", None)
+                if callable(mark_stopping):
+                    mark_stopping()
             cancelled_stop: Optional[asyncio.CancelledError] = None
             for rx in receivers_to_stop:
                 try:

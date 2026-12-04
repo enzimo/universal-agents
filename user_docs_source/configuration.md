@@ -1256,8 +1256,8 @@ are free, so a busy worker never holds tasks another worker could run. When an
 instance upgrades from 0.9 or an earlier 0.10 build, `upgrade gateway-work`
 drains any remaining messages from the legacy `<prefix>_WORK` stream into
 `UA1_DLQ_<team>` and deletes both legacy `<prefix>_WORK` and
-`<prefix>_DEAD_LETTER` streams. The runtime requires NATS Server 2.15.1 or
-newer (see "Surviving a power loss"); the bundled image pins that release.
+`<prefix>_DEAD_LETTER` streams. The runtime requires NATS Server 2.15.1 or newer
+(see "Surviving a power loss"); the bundled image pins that release.
 
 ### Surviving a power loss
 
