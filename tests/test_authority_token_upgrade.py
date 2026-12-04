@@ -1800,7 +1800,7 @@ def test_runtime_process_and_broker_refuse_removed_signing_keys_directly(
 
 
 def test_signing_keys_removed_from_templates_secrets_yaml_and_internal_credentials() -> None:
-    request = InternalCredentialRequest(instance_name="fresh", storage_backend="postgres", include_nats_credentials=True)
+    request = InternalCredentialRequest(instance_name="fresh", storage_backend="postgres")
     generated = generate_internal_credentials(request)
     names = set(internal_credential_names(request))
     for removed in REMOVED_SIGNING_KEY_ENV_VARS:

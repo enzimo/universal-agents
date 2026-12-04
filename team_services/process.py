@@ -157,7 +157,9 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
     # Every instance writes the same host record, so it is written only by the one that holds the
     # lock and serves (plan 13B.4): a standby never looks like the serving instance, and the
     # record appearing means the team services answer.
-    live = await host.start(report=False)
+    live = getattr(host, "live", None)
+    if live is None:
+        live = await host.start(report=False)
     lock = SingleInstanceLock.on_connection(host.nc, team, TEAM_SERVICES_RUNTIME, host.clock, host.logger)
     if not await lock.acquire(stop):
         return
@@ -733,12 +735,30 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
     adapter = NatsTransportAdapter(config=transport_config(config), team_id=team, logger=_LOGGER,
                                    on_unexpected_close=unexpected_close.make_handler(
                                        _LOGGER, event="team_services_nats_close", stop=stop.set))
+    from custom_transport.protocol1.nats_operator import (
+        host_bootstrap_nats_path,
+        host_nats_credential_path,
+    )
+
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
-    await adapter.connect()
+    has_operator_creds = config.layout is not None and (
+        host_bootstrap_nats_path(config.layout, TEAM_SERVICES_RUNTIME).exists()
+        or host_nats_credential_path(config.layout, TEAM_SERVICES_RUNTIME).exists()
+    )
+    if not has_operator_creds:
+        await adapter.connect()
     try:
-        host = MessageHost(config.layout, team_services_profile(team), adapter.nats_connection, logger=_LOGGER)
+        host = MessageHost(
+            config.layout,
+            team_services_profile(team),
+            nc=None if has_operator_creds else adapter.nats_connection,
+            adapter=adapter,
+            logger=_LOGGER,
+        )
+        if has_operator_creds:
+            await host.start(report=False)
         relays = Relays(host, team, config.manager.named_agent_type, _LOGGER)
         nc = getattr(host, "nc", None)
         js = blob_store_handle(nc) if nc is not None else None

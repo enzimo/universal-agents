@@ -297,6 +297,8 @@ class InstallationAuthority:
         # In-flight ReplyWithAfterFlush outgoing keys: banned from reissue in ledger, but held out
         # of upkeep / piggybacked CLAIMS.UPDATE pushes until their own reply flushes (F5/CR-2).
         self._pending_flush_revocations: dict[str, int] = {}
+        # Whether startup re-sync of unexpired confirmed NATS key revocations succeeded (C01).
+        self._startup_revocations_synced: bool = True
         # Monotonic (sequence, digest) replay protection for partition_owner records (F13/SEC-07).
         self._held_partition_owners: dict[str, tuple[int, str]] = {}
         self._forgotten_at: Optional[datetime] = None
@@ -395,6 +397,18 @@ class InstallationAuthority:
         self._publish_bundle()
         self.live = LiveHost(nc, HostIdentity(self.host_keys, certificate), trust, clock=self.clock, logger=self.logger)
         await self._take_issued_certificates(now)
+        active_revocations = self._active_nats_revocations(now)
+        if active_revocations:
+            self._startup_revocations_synced = False
+            try:
+                await self._sync_active_nats_revocations(now)
+            except Exception:
+                self.logger.warning(
+                    "Startup reconciliation of active NATS key revocations failed; upkeep will retry. "
+                    "event=nats_revocation_startup_reconcile_failed installation=%s",
+                    self.installation,
+                    exc_info=True,
+                )
         if self._unconfirmed_nats_revocations(now):
             try:
                 await self._reconcile_nats_revocations(now)
@@ -737,6 +751,49 @@ class InstallationAuthority:
                 if cert.nats_public_key == nats_public_key and cert.expires_at > now:
                     best = max(best, int(cert.expires_at.timestamp()))
         return self._bound_revoke_until(nats_public_key, best, now)
+
+    def _active_nats_revocations(self, now: datetime) -> dict[str, int]:
+        """All unexpired revoked NATS keys (confirmed and unconfirmed) in the ledger (C01)."""
+
+        if not self.supports_instant_revocation:
+            return {}
+        cutoff = int(now.timestamp()) - CLOCK_SKEW_SECONDS
+        return {
+            key: revoke_until
+            for key, revoke_until in self._ledger.revoked_nats_keys.items()
+            if revoke_until >= cutoff and self._pending_flush_revocations.get(key, 0) == 0
+        }
+
+    async def _sync_active_nats_revocations(self, now: datetime) -> None:
+        """Re-push all unexpired NATS key revocations on startup so a cleared jwt/ dir cannot un-revoke keys (C01)."""
+
+        active = self._active_nats_revocations(now)
+        if not active:
+            self._startup_revocations_synced = True
+            return
+        valid_active: dict[str, int] = {}
+        for key, revoke_until in active.items():
+            try:
+                public_key_bytes(key)
+            except ValueError:
+                self.logger.warning(
+                    "Skipping startup sync of a corrupt NATS user key in ledger. "
+                    "event=authority_corrupt_nats_key_skipped nats_key=%s",
+                    key,
+                )
+                continue
+            valid_active[key] = revoke_until
+        if not valid_active:
+            self._startup_revocations_synced = True
+            return
+        target_key = sorted(valid_active)[0]
+        outcome = await self._revoke_nats_key(
+            target_key,
+            revoke_until=valid_active[target_key],
+            now=now,
+        )
+        if outcome.revoked:
+            self._startup_revocations_synced = True
 
     def _unconfirmed_nats_revocations(self, now: datetime) -> dict[str, int]:
         """Revoked NATS keys within their JWT validity window whose server confirmation is pending (C14, F5)."""
@@ -1181,6 +1238,8 @@ class InstallationAuthority:
             (self._revocations_due(now), self._sign_revocations, "revocations_resign_failed", next_check),
             (self._own_certificate_due(now), self._renew_own_certificate, "authority_certificate_renewal_failed",
              next_check),
+            (not self._startup_revocations_synced and bool(self._active_nats_revocations(now)),
+             self._sync_active_nats_revocations, "nats_revocation_startup_reconcile_failed", next_check),
             (bool(self._unconfirmed_nats_revocations(now)), self._reconcile_nats_revocations,
              "nats_revocation_reconcile_failed", next_check),
             (self._forget_due(now), self.forget, "authority_forget_failed",

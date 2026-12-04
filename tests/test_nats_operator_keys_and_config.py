@@ -450,3 +450,104 @@ def test_schema_upgrade_drops_null_and_refuses_non_empty_retired_nats_auth(
                     "transport": {"nats_user": None},
                 }
             )
+
+
+def test_c08_bundled_operator_keys_refuses_without_writing_when_external_signing_key_exists(
+    tmp_path: Path,
+) -> None:
+    """C08: accidental bundled start on an external instance must not write an orphaned operator key."""
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    external_account = NatsSigningKey.generate("account")
+    ensure_external_account_signing_keys(layout, account_public_key=external_account.public_key)
+    assert not bundled_operator_keys_path(layout).exists()
+
+    with pytest.raises(KeyFileError, match="TEAM_LOCAL_NATS_ENABLED=false"):
+        ensure_bundled_nats_operator_keys(layout)
+
+    assert not bundled_operator_keys_path(layout).exists()
+    assert load_bundled_nats_operator_keys(layout) is None
+
+
+def test_c10_external_account_signing_keys_validates_supplied_seed_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    """C10: passing --signing-seed-file without --overwrite validates and refuses mismatches."""
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    external_account = NatsSigningKey.generate("account")
+    first_signing = NatsSigningKey.generate("account")
+    other_signing = NatsSigningKey.generate("account")
+
+    keys, created = ensure_external_account_signing_keys(
+        layout,
+        account_public_key=external_account.public_key,
+        signing_seed=first_signing.seed(),
+    )
+    assert created is True
+    assert keys.signing_key.public_key == first_signing.public_key
+
+    # Matching seed succeeds idempotently.
+    same, same_created = ensure_external_account_signing_keys(
+        layout,
+        account_public_key=external_account.public_key,
+        signing_seed=first_signing.seed(),
+    )
+    assert same_created is False
+    assert same.signing_key.public_key == first_signing.public_key
+
+    # Mismatching seed without --overwrite raises KeyFileError.
+    with pytest.raises(KeyFileError, match="--overwrite"):
+        ensure_external_account_signing_keys(
+            layout,
+            account_public_key=external_account.public_key,
+            signing_seed=other_signing.seed(),
+        )
+
+    # Invalid seed text raises ValueError even when account already exists.
+    with pytest.raises(ValueError):
+        ensure_external_account_signing_keys(
+            layout,
+            account_public_key=external_account.public_key,
+            signing_seed="not-a-valid-seed",
+        )
+
+
+def test_c12_authority_credential_validation_and_reader_id_guard(tmp_path: Path) -> None:
+    """C12: load_authority_nats_credential wraps damaged files; trust_reader_permissions rejects wildcards."""
+
+    from custom_transport.protocol1.nats_operator import trust_reader_permissions
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.trust_authority_dir.mkdir(parents=True, mode=0o700)
+    cred_path = authority_nats_credential_path(layout)
+
+    # Wrong owner is rejected as KeyFileError.
+    cred_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "owner": "gateway",
+                "nats_public_key": NatsSigningKey.generate("user").public_key,
+                "jwt": "tok",
+                "expires_at": "2026-12-04T12:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cred_path.chmod(0o600)
+    with pytest.raises(KeyFileError, match="belongs to"):
+        load_authority_nats_credential(layout)
+
+    # Bad public key / missing fields are wrapped as KeyFileError.
+    cred_path.write_text(
+        json.dumps({"version": 1, "owner": "authority", "nats_public_key": "BAD", "jwt": "tok", "expires_at": "bad"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(KeyFileError, match="damaged"):
+        load_authority_nats_credential(layout)
+
+    # Wildcard/malformed reader_ids are refused.
+    for bad_id in ("", "*", ">", "a.b", "reader*", "x-reserved", "_hidden", "has space"):
+        with pytest.raises(ValueError, match="Not a trust reader id"):
+            trust_reader_permissions(bad_id)

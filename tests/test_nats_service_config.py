@@ -19,27 +19,50 @@ TRANSPORT = json.loads(nats_service.CONTRACT_TRANSPORT_PATH.read_text(encoding="
 
 
 def test_the_server_configuration_applies_the_contracts_server_settings(tmp_path: Path) -> None:
-    config = nats_service.write_local_nats_server_config(tmp_path, user="ua-runtime", password='p"w', partitions=7)
-    text = config.read_text(encoding="utf-8")
-    # The account mappings at the installation's count (contract README, "Partitions").
-    assert text.endswith(nats_service.mappings_block(7))
-    assert ('  "ua.v1.*.*.ctl.agent.*": "ua.v1.{{wildcard(1)}}.{{wildcard(2)}}.ctl.agent.{{wildcard(3)}}.'
-            '{{partition(7,1,3)}}"\n') in text
-    assert text.count("{{partition(7,1,3)}}") == len(TRANSPORT["partitions"]["account_mappings"]) == 3
-    assert "COUNT" not in text
-    assert 'password: "p\\"w"' in text
-    assert "jetstream {\n  sync_interval: \"always\"\n}\n" in text
+    from custom_transport.protocol1 import nats_jwt
+    from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
+    from runtime_settings.instance_layout import InstanceLayout
+
+    operator_keys, account_signing_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(tmp_path / "inst"))
+    config = nats_service.write_local_nats_server_config(
+        tmp_path,
+        operator_keys=operator_keys,
+        account_signing_keys=account_signing_keys,
+        partitions=7,
+    )
+    conf = json.loads(config.read_text(encoding="utf-8"))
+    acct_claims = nats_jwt.decode_jwt_payload(conf["resolver_preload"][account_signing_keys.account_public_key])
+    mappings = acct_claims["nats"]["mappings"]
+    assert mappings["ua.v1.*.*.ctl.agent.*"] == [
+        {"subject": "ua.v1.{{wildcard(1)}}.{{wildcard(2)}}.ctl.agent.{{wildcard(3)}}.{{partition(7,1,3)}}", "weight": 100}
+    ]
+    assert len(mappings) == len(TRANSPORT["partitions"]["account_mappings"]) == 3
+    block = nats_service.mappings_block(7)
+    assert block.count("{{partition(7,1,3)}}") == 3
+    assert "COUNT" not in block
+    assert conf["jetstream"] == {"sync_interval": "always"}
     control_line = TRANSPORT["limits"]["max_credential_bytes"] + nats_service.CONNECT_LINE_ROOM_BYTES
-    assert f"max_control_line: {control_line}\n" in text
+    assert conf["max_control_line"] == control_line
     assert TRANSPORT["server"]["jetstream"] == {"sync_interval": "always"}
     assert config.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("count", [0, 129, True, "96"])
 def test_no_server_configuration_is_written_for_a_count_no_installation_may_choose(tmp_path: Path, count) -> None:
+    from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
+    from runtime_settings.instance_layout import InstanceLayout
+
+    operator_keys, account_signing_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(tmp_path / "inst"))
+    service_root = tmp_path / "nats"
     with pytest.raises(ValueError, match="a partition count is a whole number from 1 to 128"):
-        nats_service.write_local_nats_server_config(tmp_path, user="ua-runtime", password="pw", partitions=count)
-    assert not (tmp_path / "auth").exists()
+        nats_service.write_local_nats_server_config(
+            service_root,
+            operator_keys=operator_keys,
+            account_signing_keys=account_signing_keys,
+            partitions=count,
+        )
+    assert not (service_root / "auth").exists()
+    assert not (service_root / "jwt").exists()
 
 
 @pytest.mark.parametrize(("output", "reported"), [

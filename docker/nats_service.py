@@ -477,20 +477,22 @@ def write_local_nats_server_config(
     """
 
     jetstream, control_line, _minimum = contract_server_settings()
-    auth_dir = service_root / _AUTH_DIR_NAME
-    jwt_dir = service_root / _JWT_DIR_NAME
-    jwt_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(jwt_dir, 0o700)
-
-    operator_jwt_path = auth_dir / _OPERATOR_JWT_FILE_NAME
-    _write_private_file(operator_jwt_path, sign_operator_jwt(operator_keys) + "\n")
-
+    # Validate inputs and sign all JWTs before creating any directory or file on disk (C11).
+    operator_jwt = sign_operator_jwt(operator_keys)
     system_jwt = sign_system_account_jwt(operator_keys)
     installation_jwt = sign_installation_account_jwt(
         operator_keys,
         account_signing_keys,
         partitions=partitions,
     )
+
+    auth_dir = service_root / _AUTH_DIR_NAME
+    jwt_dir = service_root / _JWT_DIR_NAME
+    jwt_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(jwt_dir, 0o700)
+
+    operator_jwt_path = auth_dir / _OPERATOR_JWT_FILE_NAME
+    _write_private_file(operator_jwt_path, operator_jwt + "\n")
 
     config_payload = {
         "operator": str(operator_jwt_path),

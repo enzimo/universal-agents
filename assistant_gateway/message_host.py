@@ -250,7 +250,29 @@ class GatewayMessageHost:
 
         return self.runtime_id
 
-    def start(self, nc: Any) -> None:
+    def has_operator_credentials(self) -> bool:
+        """Whether this gateway host has operator-mode bootstrap or persisted NATS credentials (C03)."""
+
+        from custom_transport.protocol1.nats_operator import (
+            host_bootstrap_nats_path,
+            host_nats_credential_path,
+        )
+
+        return (
+            host_bootstrap_nats_path(self.layout, self.runtime_id).exists()
+            or host_nats_credential_path(self.layout, self.runtime_id).exists()
+        )
+
+    async def wait_until_connected(self, *, timeout: float = 10.0) -> bool:
+        """Wait up to ``timeout`` seconds for the initial join + operator-mode connect to finish."""
+
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        return self._joined
+
+    def start(self, nc: Any = None, *, adapter: Optional[Any] = None) -> None:
         """Join and keep the host up in the background; returns at once. After ``close`` it joins anew."""
 
         if self._task is not None and not self._task.done():
@@ -264,7 +286,8 @@ class GatewayMessageHost:
         self.host = MessageHost(
             self.layout,
             gateway_profile(self.teams, runtime=self.runtime_id),
-            nc,
+            nc=nc,
+            adapter=adapter,
             logger=self.logger,
             contract_sha256=self.contract_sha256,
         )

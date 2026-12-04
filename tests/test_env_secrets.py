@@ -275,7 +275,8 @@ def test_environment_for_refuses_an_unknown_process() -> None:
 
 def test_is_withheld_from_names_secrets_the_broker_does_not_receive() -> None:
     assert is_withheld_from("secure_broker", "XAI_API_KEY")
-    assert not is_withheld_from("secure_broker", "NATS_PASSWORD")
+    assert is_withheld_from("secure_broker", "NATS_PASSWORD")
+    assert not is_withheld_from("secure_broker", "SECURE_TOOL_BROKER_TOKEN")
     assert not is_withheld_from("secure_broker", "UNLISTED_NAME")
 
 
@@ -356,6 +357,21 @@ def test_environment_for_withholds_removed_signing_keys_from_every_process() -> 
 
     env = {"PATH": "/usr/bin"}
     for name in REMOVED_SIGNING_KEY_ENV_VARS:
+        env[name] = f"secret-{name}"
+        env[f"{name}_FILE"] = f"/run/secrets/{name.lower()}"
+
+    for process in sorted(PROCESS_NAMES):
+        scoped = environment_for(process, env)
+        assert scoped == {"PATH": "/usr/bin"}, f"{process} unexpectedly received {set(scoped) - {'PATH'}}"
+
+
+def test_environment_for_withholds_removed_nats_auth_vars_from_every_process() -> None:
+    """C09: removed shared NATS_USER/NATS_PASSWORD variables and their _FILE forms reach no process."""
+
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+
+    env = {"PATH": "/usr/bin"}
+    for name in REMOVED_NATS_AUTH_ENV_VARS:
         env[name] = f"secret-{name}"
         env[f"{name}_FILE"] = f"/run/secrets/{name.lower()}"
 

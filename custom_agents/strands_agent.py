@@ -4543,11 +4543,63 @@ class UniversalAgent(BaseModel):
     async def _connect_nats(self) -> None:
         """Connect using NATS/JetStream and attach to this process's protocol 1 host."""
 
+        from custom_agents.agent_host import AgentProcessHost
+
         self._runtime_loop = asyncio.get_running_loop()
         if self._activity_client:
             await self._activity_client.start()
-        adapter = self._ensure_nats_transport_adapter()
-        await adapter.connect()
+        host = process_host()
+        shared_host_adapter = False
+        if (
+            isinstance(host, AgentProcessHost)
+            and host.adapter is not None
+            and host.loop is not None
+            and host.loop is not self._runtime_loop
+        ):
+            # C02: dynamically spawned thread workers inside the lead process reuse the
+            # host's single authenticated, rotated NatsTransportAdapter rather than opening
+            # separate per-worker connections.
+            adapter = host.adapter
+            self.team_comms.nats_adapter = adapter
+            shared_host_adapter = True
+        elif (
+            isinstance(host, AgentProcessHost)
+            and host.loop is None
+            and host.has_operator_credentials()
+        ):
+            # C03: connect the primary host adapter only after two-phase bootstrap join
+            # obtains the scoped host JWT (or reuses a valid persisted nats-credential.json).
+            adapter = self._ensure_nats_transport_adapter()
+            host.ensure_started(None, adapter=adapter)
+            join_task = asyncio.create_task(host.wait_until_joined())
+            exit_task = asyncio.create_task(self._should_exit.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {join_task, exit_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                joined = join_task in done and not join_task.cancelled() and bool(join_task.result())
+            except BaseException:
+                join_task.cancel()
+                exit_task.cancel()
+                await asyncio.gather(join_task, exit_task, return_exceptions=True)
+                await self._cleanup_nats_runtime_on_exit(adapter, close_adapter=True)
+                if self._activity_client:
+                    await self._activity_client.close()
+                self._runtime_loop = None
+                raise
+            if not joined or self._should_exit.is_set():
+                await self._cleanup_nats_runtime_on_exit(adapter, close_adapter=True)
+                if self._activity_client:
+                    await self._activity_client.close()
+                self._runtime_loop = None
+                return
+        else:
+            adapter = self._ensure_nats_transport_adapter()
+            await adapter.connect()
         # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
         await assign_partition_agent_id(self, adapter)
         # This process's protocol 1 host gives the agent a session; it never waits for it.
@@ -4636,7 +4688,7 @@ class UniversalAgent(BaseModel):
             )
             await self._should_exit.wait()
         finally:
-            await self._cleanup_nats_runtime_on_exit(adapter)
+            await self._cleanup_nats_runtime_on_exit(adapter, close_adapter=not shared_host_adapter)
             if self._activity_client:
                 await self._activity_client.close()
             self._runtime_loop = None
@@ -4651,7 +4703,10 @@ class UniversalAgent(BaseModel):
             self._scheduler_task.cancel()
 
     async def _cleanup_nats_runtime_on_exit(
-        self, adapter: NatsTransportAdapter
+        self,
+        adapter: NatsTransportAdapter,
+        *,
+        close_adapter: bool = True,
     ) -> None:
         self._cancel_scheduler_pass()
         await close_pending_work(self)
@@ -4684,7 +4739,8 @@ class UniversalAgent(BaseModel):
         # Protocol1DurableReceiver.stop() joins any in-flight delivery callback before
         # clearing replay state and returning, so adapter.close() closes a quiescent client.
         await detach_agent(self)
-        await adapter.close()
+        if close_adapter:
+            await adapter.close()
 
         # Every agent, the lead included, writes only its own status row as it
         # stops. Once the exit flag is set every refresh already marks the row

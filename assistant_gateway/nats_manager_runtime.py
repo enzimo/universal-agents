@@ -181,6 +181,15 @@ class NatsGatewayManagerRuntime:
     async def connect(self) -> None:
         if self._connected:
             return
+        if self.message_host is not None and getattr(
+            self.message_host, "has_operator_credentials", lambda: False
+        )():
+            # C03: connect the main adapter only after obtaining a scoped host JWT via bootstrap
+            # join (or reusing a valid persisted nats-credential.json).
+            self.message_host.start(None, adapter=self._adapter)
+            await self.message_host.wait_until_connected(timeout=10.0)
+            self._connected = True
+            return
         await self._adapter.connect()
         self._connected = True
         if self.message_host is not None:

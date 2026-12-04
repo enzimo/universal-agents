@@ -16,6 +16,7 @@ contracts/messages/v1/README.md ("NATS users and the account", decisions 88, 89,
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,7 @@ READER_NATS_KEY_FILENAME = "nats-key.json"
 READER_NATS_CREDENTIAL_FILENAME = "nats-credential.json"
 
 _FILE_VERSION = 1
+_READER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # Fixed low iat for resolver_preload JWTs so restarting bundled nats-server never overwrites
 # newer account JWTs (carrying confirmed revocations) persisted in the FULL resolver jwt/ dir (C01).
 PRELOAD_ISSUED_AT = 1
@@ -195,6 +197,12 @@ def ensure_bundled_nats_operator_keys(
     layout.trust_authority_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     op_path = bundled_operator_keys_path(layout)
     signing_path = account_signing_keys_path(layout)
+    if not op_path.exists() and signing_path.exists():
+        raise KeyFileError(
+            f"External NATS account signing key already exists at {signing_path} without bundled operator keys "
+            f"({op_path}). Set TEAM_LOCAL_NATS_ENABLED=false when using an external operator-mode NATS server, "
+            f"or remove {signing_path} to switch this instance to the bundled NATS server."
+        )
     created_op = False
     if not op_path.exists():
         operator_key = NatsSigningKey.generate("operator")
@@ -263,6 +271,11 @@ def ensure_external_account_signing_keys(
             f"Bundled NATS operator keys exist at {op_path}. Remove that file (or pass --overwrite) "
             "before configuring an external operator-mode NATS account."
         )
+    candidate_signing_key = (
+        NatsSigningKey.from_seed(signing_seed.strip(), expected_role="account")
+        if signing_seed
+        else None
+    )
     signing_path = account_signing_keys_path(layout)
     if signing_path.exists() and not overwrite:
         loaded = load_nats_account_signing_keys(layout)
@@ -271,10 +284,19 @@ def ensure_external_account_signing_keys(
                 f"{signing_path} is configured for account {loaded.account_public_key}, "
                 f"not {account_public_key}. Pass --overwrite to replace it."
             )
+        if (
+            candidate_signing_key is not None
+            and candidate_signing_key.public_key != loaded.signing_key.public_key
+        ):
+            raise KeyFileError(
+                f"{signing_path} already holds account signing key {loaded.signing_key.public_key}, "
+                f"which differs from the supplied signing seed ({candidate_signing_key.public_key}). "
+                "Pass --overwrite to replace it."
+            )
         return loaded, False
     signing_key = (
-        NatsSigningKey.from_seed(signing_seed.strip(), expected_role="account")
-        if signing_seed
+        candidate_signing_key
+        if candidate_signing_key is not None
         else NatsSigningKey.generate("account")
     )
     _write_json_private(
@@ -424,6 +446,8 @@ def sign_system_user_jwt(
 def trust_reader_permissions(reader_id: str) -> dict[str, Any]:
     """Read-only ``KV_UA1_CERTS`` NATS permissions for non-host trust verifiers (broker, CLI)."""
 
+    if not isinstance(reader_id, str) or not _READER_ID_RE.fullmatch(reader_id) or reader_id.startswith(("x-", "_")):
+        raise ValueError(f"Not a trust reader id: {reader_id!r}")
     return {
         "publish": [
             "$JS.API.CONSUMER.CREATE.KV_UA1_CERTS",
@@ -560,12 +584,19 @@ def write_authority_nats_credential(
 def load_authority_nats_credential(layout: InstanceLayout) -> StoredNatsJwtCredential:
     path = authority_nats_credential_path(layout)
     document = _read_private_json(path, missing_hint="The launcher writes it before starting the authority.")
-    return StoredNatsJwtCredential(
-        owner=str(document["owner"]),
-        nats_public_key=str(document["nats_public_key"]),
-        jwt=str(document["jwt"]),
-        expires_at=parse_timestamp(str(document["expires_at"])),
-    )
+    try:
+        if document["owner"] != "authority":
+            raise KeyFileError(f"Authority NATS credential {path} belongs to {document['owner']!r}, not 'authority'.")
+        pub = str(document["nats_public_key"])
+        nkeys.public_key_bytes(pub)
+        return StoredNatsJwtCredential(
+            owner="authority",
+            nats_public_key=pub,
+            jwt=str(document["jwt"]),
+            expires_at=parse_timestamp(str(document["expires_at"])),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise KeyFileError(f"Authority NATS credential {path} is damaged: {error}") from error
 
 
 def write_host_bootstrap_nats_credential(

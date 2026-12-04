@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import errno
 import inspect
@@ -10,10 +11,15 @@ import json
 import logging
 import threading
 import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from custom_transport.protocol1.nats_jwt import NatsSigningKey
+    from custom_transport.protocol1.nats_operator import HostBootstrapNatsCredential
 
 from custom_transport.dead_letters import StoppedReceiver
 from custom_transport.jetstream_account import reported_bytes, request_account_info
@@ -92,6 +98,123 @@ def _is_credential_refusal(exc: BaseException) -> bool:
     return any(marker in message for marker in _CREDENTIAL_REFUSAL_MARKERS)
 
 
+class NatsJwtCredentialSource:
+    """Thread-safe mutable NATS operator-mode JWT + NKey source for ``nats-py`` callbacks (C06).
+
+    ``nats-py``'s ``Client._connect_command()`` invokes ``signature_cb(nonce)`` first and
+    ``user_jwt_cb()`` immediately afterwards. Snapshot the active JWT during ``signature_cb``
+    under the lock and never overwrite an in-flight ``_handshake_jwt`` during ``update()``,
+    preventing a ``sig``/``jwt`` mismatch if a rotation races mid-CONNECT.
+    """
+
+    def __init__(
+        self,
+        jwt: str = "",
+        signing_key: Optional["NatsSigningKey"] = None,
+        *,
+        refresh_fn: Optional[Callable[[], tuple[str, "NatsSigningKey"]]] = None,
+    ) -> None:
+        if refresh_fn is None and (not jwt or signing_key is None):
+            raise ValueError("NatsJwtCredentialSource requires either (jwt, signing_key) or refresh_fn.")
+        self._lock = threading.Lock()
+        self._jwt: str = jwt
+        self._signing_key: Optional["NatsSigningKey"] = signing_key
+        self._refresh_fn = refresh_fn
+        self._handshake_jwt: Optional[str] = None
+        self._handshake_generation: int = 0
+        self._generation: int = 1
+        self._last_presented_generation: int = 0
+
+    @property
+    def last_presented_generation(self) -> int:
+        with self._lock:
+            return self._last_presented_generation
+
+    def update(self, jwt: str, signing_key: "NatsSigningKey") -> int:
+        """Atomically replace the active JWT and user NKey without disturbing an in-flight handshake."""
+
+        if not jwt:
+            raise ValueError("JWT must be non-empty.")
+        with self._lock:
+            self._jwt = jwt
+            self._signing_key = signing_key
+            self._generation += 1
+            return self._generation
+
+    def signature_cb(self, nonce: str | bytes) -> bytes:
+        """Sign the server's CONNECT nonce and pin the paired JWT for the immediate ``user_jwt_cb`` call."""
+
+        nonce_bytes = nonce.encode("ascii") if isinstance(nonce, str) else bytes(nonce)
+        with self._lock:
+            if self._refresh_fn is not None:
+                jwt, key = self._refresh_fn()
+                self._jwt = jwt
+                self._signing_key = key
+                self._generation += 1
+            assert self._signing_key is not None and self._jwt
+            raw_sig = self._signing_key.private_key.sign(nonce_bytes)
+            self._handshake_jwt = self._jwt
+            self._handshake_generation = self._generation
+            return base64.b64encode(raw_sig)
+
+    def user_jwt_cb(self) -> bytes:
+        """Return the JWT paired with the most recent ``signature_cb`` call (or the current JWT)."""
+
+        with self._lock:
+            token = self._handshake_jwt
+            presented_gen = self._handshake_generation
+            self._handshake_jwt = None
+            self._handshake_generation = 0
+            if not token:
+                if self._refresh_fn is not None and not self._jwt:
+                    jwt, key = self._refresh_fn()
+                    self._jwt = jwt
+                    self._signing_key = key
+                    self._generation += 1
+                token = self._jwt
+                presented_gen = self._generation
+            self._last_presented_generation = max(self._last_presented_generation, presented_gen)
+            return token.encode("ascii")
+
+
+@contextlib.asynccontextmanager
+async def bootstrap_join_connection(
+    servers: Iterable[str],
+    runtime: str,
+    bootstrap_cred: "HostBootstrapNatsCredential",
+    *,
+    name: Optional[str] = None,
+    connect_timeout: Optional[float] = None,
+) -> AsyncIterator[Any]:
+    """Open a short-lived ``joining_host`` NATS connection on ``_INBOX.<runtime>.join`` and always close it.
+
+    Enforces contract README line 1687: a joined host never reuses ``_INBOX.<runtime>.join.>``
+    after ``host.join`` completes.
+    """
+
+    from nats.aio.client import Client as NatsClient
+
+    source = NatsJwtCredentialSource(bootstrap_cred.jwt, bootstrap_cred.signing_key())
+    kwargs: dict[str, Any] = {
+        "servers": list(servers),
+        "allow_reconnect": False,
+        "inbox_prefix": f"_INBOX.{runtime}.join".encode("ascii"),
+        "user_jwt_cb": source.user_jwt_cb,
+        "signature_cb": source.signature_cb,
+    }
+    if name:
+        kwargs["name"] = name
+    if connect_timeout is not None:
+        kwargs["connect_timeout"] = connect_timeout
+    nc = NatsClient()
+    await nc.connect(**kwargs)
+    try:
+        yield nc
+    finally:
+        with contextlib.suppress(Exception):
+            await nc.close()
+
+
 @dataclass
 class _ConnectionLifecycle:
     """Per-connect() state so late callbacks from an old client cannot race a new one."""
@@ -103,6 +226,8 @@ class _ConnectionLifecycle:
     reconnecting: bool = False
     disconnected_logged: bool = False
     aborting: bool = False
+    credential_rotating: bool = False
+    reconnect_event: Optional[asyncio.Event] = None
     reconnect_attempts: int = 0
     auth_refusals_since_connected: int = 0
     last_reconnect_log_at: Optional[float] = None
@@ -238,6 +363,8 @@ class NatsTransportConfig:
     work_max_age_seconds: Optional[float] = 604800.0
     process_consumer_inactive_threshold_seconds: float = 300.0
     credentials_file: Optional[str] = None
+    # Dynamic operator-mode JWT + NKey source for user_jwt_cb/signature_cb auth and live rotation.
+    credential_source: Optional[NatsJwtCredentialSource] = None
     # This process's protocol 1 runtime id: its NATS reply inbox becomes
     # _INBOX.<runtime>., which the message contract requires (transport.yaml
     # reply_inbox_prefix) so a host's credential can grant it only its own replies.
@@ -282,6 +409,9 @@ class NatsTransportAdapter:
         self._js: Any = None
         self._closing = False
         self._lifecycle = _ConnectionLifecycle()
+        self._credential_source: Optional[NatsJwtCredentialSource] = config.credential_source
+        self._rotation_lock: Optional[asyncio.Lock] = None
+        self._rotation_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         # Protocol 1 durable receive loops that ended without being asked to; guarded
         # by a lock because AgentProcessHost's loop records stops while the agent's
         # thread reads status_findings (C02).
@@ -294,6 +424,84 @@ class NatsTransportAdapter:
         """Install or replace the callback invoked if NATS closes unexpectedly."""
 
         self._on_unexpected_close = handler
+
+    @property
+    def has_credential_source(self) -> bool:
+        """Whether this adapter authenticates via a mutable operator-mode ``NatsJwtCredentialSource``."""
+
+        return self._credential_source is not None
+
+    def set_credential_source(self, source: Optional[NatsJwtCredentialSource]) -> None:
+        """Attach an operator-mode ``NatsJwtCredentialSource`` before ``connect()``."""
+
+        self._credential_source = source
+
+    def _get_rotation_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._rotation_lock is None or self._rotation_lock_loop is not loop:
+            self._rotation_lock = asyncio.Lock()
+            self._rotation_lock_loop = loop
+        return self._rotation_lock
+
+    async def rotate_credentials(
+        self,
+        new_jwt: str,
+        new_signing_key: "NatsSigningKey",
+        *,
+        reconnect: bool = True,
+        timeout: float = 15.0,
+    ) -> None:
+        """Atomically switch operator-mode NATS credentials and reconnect in place (C06).
+
+        Keeps the exact ``nats.aio.client.Client`` instance so active protocol 1 receivers,
+        outboxes, ``LiveHost`` subscriptions, ``SingleInstanceLock``, and KV watches stay
+        intact and automatically re-subscribe on the new credential.
+        """
+
+        async with self._get_rotation_lock():
+            if self._credential_source is None:
+                if self._nc is not None:
+                    raise RuntimeError(
+                        "Cannot rotate credentials on a connected NatsTransportAdapter without a credential_source."
+                    )
+                self._credential_source = NatsJwtCredentialSource(new_jwt, new_signing_key)
+                return
+            target_gen = self._credential_source.update(new_jwt, new_signing_key)
+            if not reconnect or self._nc is None:
+                return
+            nc = self._nc
+            lifecycle = self._lifecycle
+            if (
+                bool(getattr(nc, "is_closed", False))
+                or lifecycle.aborting
+                or lifecycle.deliberate_close
+                or self._closing
+            ):
+                raise RuntimeError("NATS connection is closed and cannot rotate credentials.")
+            lifecycle.auth_refusals_since_connected = 0
+            lifecycle.credential_rotating = True
+            deadline = time.monotonic() + timeout
+            event = asyncio.Event()
+            lifecycle.reconnect_event = event
+            try:
+                for _attempt in range(2):
+                    event.clear()
+                    if bool(getattr(nc, "is_connected", False)):
+                        await nc.force_reconnect()
+                    remaining = max(0.05, deadline - time.monotonic())
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                    if (
+                        bool(getattr(nc, "is_closed", False))
+                        or lifecycle.aborting
+                        or lifecycle.deliberate_close
+                    ):
+                        raise RuntimeError("NATS connection closed while rotating credentials.")
+                    if self._credential_source.last_presented_generation >= target_gen:
+                        break
+            finally:
+                lifecycle.credential_rotating = False
+                if lifecycle.reconnect_event is event:
+                    lifecycle.reconnect_event = None
 
     def _is_lifecycle_stopped(
         self, lifecycle: Optional[_ConnectionLifecycle] = None
@@ -311,6 +519,13 @@ class NatsTransportAdapter:
         """Whether this adapter is deliberately closing or has closed deliberately."""
 
         return bool(self._closing or self._lifecycle.deliberate_close)
+
+    @property
+    def last_connect_refused_credentials(self) -> bool:
+        """Whether the most recent connect() failed because NATS refused credentials."""
+
+        err = self._lifecycle.fatal_error
+        return err is not None and _is_credential_refusal(err)
 
     @property
     def connected(self) -> bool:
@@ -369,7 +584,10 @@ class NatsTransportAdapter:
         }
         if self.config.name:
             kwargs["name"] = self.config.name
-        if self.config.credentials_file:
+        if self._credential_source is not None:
+            kwargs["user_jwt_cb"] = self._credential_source.user_jwt_cb
+            kwargs["signature_cb"] = self._credential_source.signature_cb
+        elif self.config.credentials_file:
             kwargs["user_credentials"] = self.config.credentials_file
         if self.config.reply_inbox_runtime:
             # Imported here: the contract's generated module costs about half a second to
@@ -494,6 +712,7 @@ class NatsTransportAdapter:
                         options = getattr(nc, "options", None)
                         if isinstance(options, dict):
                             options["allow_reconnect"] = False
+                        lifecycle.fatal_error = exc
                         lifecycle.aborting = True
                         return
                     self._logger.error(
@@ -585,6 +804,14 @@ class NatsTransportAdapter:
                 server,
             )
             return
+        if lifecycle.credential_rotating:
+            self._logger.debug(
+                "NATS disconnected for scheduled credential rotation; reconnecting. "
+                "event=nats_disconnected_credential_rotation client_name=%s server=%s",
+                self.config.name or "",
+                server,
+            )
+            return
         if lifecycle.disconnected_logged:
             # nats-py invokes disconnected_cb again inside _close(); keep logs clean.
             self._logger.debug(
@@ -627,18 +854,31 @@ class NatsTransportAdapter:
         last_error = format_error_summary(
             getattr(nc, "last_error", None) if nc is not None else None
         )
-        self._logger.info(
-            "NATS connection restored. "
-            "event=nats_reconnected client_name=%s server=%s attempt=%s reconnects=%s last_error=%s",
-            self.config.name or "",
-            _safe_server_label(nc, self.config.servers),
-            attempts,
-            reconnects,
-            last_error,
-        )
+        if lifecycle.credential_rotating:
+            self._logger.debug(
+                "NATS credential rotation reconnect complete. "
+                "event=nats_reconnected_credential_rotation client_name=%s server=%s reconnects=%s",
+                self.config.name or "",
+                _safe_server_label(nc, self.config.servers),
+                reconnects,
+            )
+        else:
+            self._logger.info(
+                "NATS connection restored. "
+                "event=nats_reconnected client_name=%s server=%s attempt=%s reconnects=%s last_error=%s",
+                self.config.name or "",
+                _safe_server_label(nc, self.config.servers),
+                attempts,
+                reconnects,
+                last_error,
+            )
+        if lifecycle.reconnect_event is not None:
+            lifecycle.reconnect_event.set()
 
     async def _handle_nats_closed(self, lifecycle: _ConnectionLifecycle) -> None:
         lifecycle.reconnecting = False
+        if lifecycle.reconnect_event is not None:
+            lifecycle.reconnect_event.set()
         nc = self._nc
         server = _safe_server_label(nc, self.config.servers)
         if lifecycle.deliberate_close:

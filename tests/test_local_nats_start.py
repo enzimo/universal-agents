@@ -41,10 +41,18 @@ needs_nats_server = pytest.mark.skipif(shutil.which("nats-server") is None, reas
 
 
 def _start(tmp_path: Path) -> subprocess.Popen[bytes]:
+    from runtime_settings.instance_layout import InstanceLayout
+
     # Like the launcher, pass a full environment without NATS credentials.
     env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
-    return nats_service.start_local_nats(env=env, logger=_LOGGER, cwd=tmp_path, partitions=96,
-                                         service_root=tmp_path / "nats")
+    return nats_service.start_local_nats(
+        env=env,
+        logger=_LOGGER,
+        cwd=tmp_path,
+        partitions=96,
+        layout=InstanceLayout.at(tmp_path / "instance"),
+        service_root=tmp_path / "nats",
+    )
 
 
 def _refusal(tmp_path: Path) -> str:
