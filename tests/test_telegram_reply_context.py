@@ -371,7 +371,7 @@ async def test_the_replied_report_reaches_the_manager_on_the_request(tmp_path: P
     config.save()
     bootstrap_instance(config)
     transport = _ManagerTransport()
-    gateway = UserGateway(config, state_store=GatewayStateStore(str(tmp_path / "gateway.db")), manager_transport=transport)
+    gateway = UserGateway(config, state_store=GatewayStateStore(str(tmp_path / "gateway.db")))
     transport.gateway = gateway
     attach_gateway_protocol1_work(gateway, on_publish=transport.on_protocol1_publish)
     application = GatewayApplicationFacade(gateway, command_application=gateway.command_application)

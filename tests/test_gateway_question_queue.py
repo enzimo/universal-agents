@@ -209,7 +209,6 @@ class _Chat:
             output_sink=None,
             state_store=GatewayStateStore(str(self.tmp_path / "state.db")),
             event_sink=self.shown.append,
-            manager_transport=self.lead,
             team_services=self.lead,
         )
         bind_gateway_test_signer(gateway)
@@ -219,7 +218,7 @@ class _Chat:
             external_user_id=TELEGRAM_ID,
             chat_scope="",
         )
-        gateway._manager_client.set_runtime(self.lead, use_for_outbound=False)
+        gateway._manager_client.set_runtime(self.lead)
         self.lead.gateway = gateway
         self.p1 = attach_gateway_protocol1_work(
             gateway,

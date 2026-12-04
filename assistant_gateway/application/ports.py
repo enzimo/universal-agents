@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from custom_messages.contracts.access_v2 import (
@@ -11,10 +11,6 @@ from custom_messages.contracts.access_v2 import (
     OnboardingAccountKeysV1,
     PersonCredentialDeletionV1,
 )
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-
-
-GatewayManagerEnvelopeHandler = Callable[[MessageEnvelope], Awaitable[None]]
 
 
 class GatewayMessageServerReconnecting(RuntimeError):
@@ -89,35 +85,18 @@ class GatewayIdGenerator(Protocol):
 
 
 @runtime_checkable
-class GatewayManagerTransport(Protocol):
-    """Publish typed gateway envelopes to the manager transport boundary."""
-
-    async def publish_durable(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish durable user or scheduled work."""
-
-
-@runtime_checkable
-class GatewayManagerRuntime(GatewayManagerTransport, Protocol):
+class GatewayManagerRuntime(Protocol):
     """Own the gateway's connection to its manager messaging runtime."""
 
     @property
     def connected(self) -> bool:
         """Return whether the runtime connection is active."""
 
-    async def connect(
-        self,
-        *,
-        on_response: GatewayManagerEnvelopeHandler,
-    ) -> None:
-        """Connect and install the gateway's inbound envelope handler."""
+    async def connect(self) -> None:
+        """Connect the gateway messaging runtime and start its protocol 1 host."""
 
     async def close(self) -> None:
-        """Close subscriptions and the underlying runtime connection."""
+        """Close the protocol 1 host and the underlying runtime connection."""
 
     def stopped_receivers(self) -> tuple[Any, ...]:
         """Receive loops that ended without being asked to (shown on the Status page)."""

@@ -1633,6 +1633,7 @@ class AgentProtocol1WorkBridge:
             Callable[[UserNotificationAttachment, Optional[str]], tuple[bytes, str, str, str]]
         ] = None,
         owns_outbox_drainer: bool = True,
+        on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         drain_poll_interval: float = 0.25,
         drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
         drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
@@ -1641,6 +1642,7 @@ class AgentProtocol1WorkBridge:
     ) -> None:
         self.team_id = team_id
         self.agent_id = agent_id
+        self._on_stopped = on_stopped
         self._agent_role = agent_role
         self._pool_agent_type = pool_agent_type.strip() if isinstance(pool_agent_type, str) and pool_agent_type.strip() else None
         self._pool_ready = pool_ready
@@ -3560,6 +3562,7 @@ class AgentProtocol1WorkBridge:
         partition_count: int,
         taken_over: bool,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     ) -> tuple[Protocol1DurableReceiver, Protocol1DurableReceiver]:
         transport = contract_transport()
         control_qc, inbox_qc = _split_agent_consumers(
@@ -3616,6 +3619,7 @@ class AgentProtocol1WorkBridge:
             outbox=self._outbox,
             signer_agent_id=self.agent_id,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=on_stopped,
             logger=self._logger,
         )
         inbox_rx = Protocol1DurableReceiver(
@@ -3630,6 +3634,7 @@ class AgentProtocol1WorkBridge:
             signer_agent_id=self.agent_id,
             is_draining=self._is_host_draining,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=on_stopped,
             logger=self._logger,
         )
         return control_rx, inbox_rx
@@ -3657,6 +3662,7 @@ class AgentProtocol1WorkBridge:
             partition_count=partition_count,
             taken_over=False,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=self._on_stopped,
         )
 
     async def stop_pool_receiver(self) -> bool:
@@ -3822,6 +3828,7 @@ class AgentProtocol1WorkBridge:
             signer_agent_id=self.agent_id,
             is_draining=self._is_host_draining,
             refresh_trust_fn=refresh_trust_fn,
+            on_stopped=self._on_stopped,
             logger=self._logger,
         )
 
@@ -4957,6 +4964,7 @@ def create_agent_protocol1_work_bridge(
     ] = None,
     outbox: Optional[Protocol1DurableOutbox] = None,
     on_expired: Optional[ExpiredCallback] = None,
+    on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     owns_outbox_drainer: bool = True,
     drain_poll_interval: float = 0.25,
     drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
@@ -5034,6 +5042,7 @@ def create_agent_protocol1_work_bridge(
         blob_store=blob_store,
         outgoing_attachment_loader=outgoing_attachment_loader,
         owns_outbox_drainer=owns_outbox_drainer,
+        on_stopped=on_stopped,
         drain_poll_interval=drain_poll_interval,
         drain_quiescence_seconds=drain_quiescence_seconds,
         drain_retry_backoff_seconds=drain_retry_backoff_seconds,
@@ -6086,6 +6095,7 @@ def build_agent_protocol1_work_bridge(
     on_admitted: Callable[[], None],
     gone_agent_ids: Sequence[str] = (),
     emit_claim_on_admit: bool = True,
+    on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     clock: Callable[[], datetime] = utc_now,
 ) -> AgentProtocol1WorkBridge:
     """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission, custody, and ``host``'s identity."""
@@ -7425,6 +7435,7 @@ def build_agent_protocol1_work_bridge(
         outgoing_attachment_loader=_load_outgoing_attachment,
         outbox=shared_host_outbox,
         on_expired=_on_expired,
+        on_stopped=on_stopped,
         owns_outbox_drainer=owns_drainer,
         clock=clock,
         logger=agent_logger,

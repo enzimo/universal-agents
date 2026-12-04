@@ -157,12 +157,7 @@ class _Team:
             state_store=GatewayStateStore(str(self.tmp_path / "gateway.db")),
         )
         client = gateway._manager_client
-        publish_durable = client.publish_durable
         handle_response = client.handle_response
-
-        async def record_durable(envelope: MessageEnvelope, **kwargs: object) -> None:
-            self.published_tasks.append(envelope)
-            await publish_durable(envelope, **kwargs)
 
         def record_p1_request(dispatch: object) -> None:
             self.published_tasks.append(
@@ -193,7 +188,6 @@ class _Team:
                 self.final_replies.append(content.task_id)
             await handle_response(envelope)
 
-        client.publish_durable = record_durable
         client.handle_response = hold_statuses
         await gateway.connect(start_services=False)
         p1_handle = await start_live_gateway_protocol1_work(

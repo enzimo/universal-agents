@@ -224,52 +224,66 @@ def build_internal_improvement_schedule(agent: Any) -> Optional[ScheduledMessage
     )
 
 
-async def publish_internal_improvement_schedule_ensure(agent: Any) -> bool:
-    """Ask TeamArchitect to install the singleton schedule without replacement."""
+def ensure_internal_improvement_schedule_for_manager(agent: Any) -> bool:
+    """Ensure the team's singleton internal-improvement maintenance schedule exists in the manager's store.
 
-    if getattr(agent, "named_agent_type", None) != INTERNAL_IMPROVEMENT_AGENT_TYPE:
+    Called directly during manager bootstrap (in-process) so TeamArchitect owns its
+    maintenance schedule without needing a startup message over NATS. Uses ``add_if_absent``
+    so any operator pause, disable, or custom cadence on an existing schedule is preserved.
+    Returns ``True`` when the schedule was newly inserted, ``False`` when ineligible,
+    disabled, already present, or when no schedule store is attached.
+    """
+
+    if (
+        not getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE
+    ):
         return False
-    scheduled_message = build_internal_improvement_schedule(agent)
-    if scheduled_message is None or scheduled_message.payload_meta is None:
+    raw = build_internal_improvement_schedule(agent)
+    if raw is None:
+        return False
+    prepared = prepare_internal_improvement_schedule_for_manager(agent, raw)
+    if prepared is None:
         return False
 
-    team_id = str(getattr(agent, "team_id", None) or "NO_TEAM")
-    lead_queue = f"{team_id}_{TEAM_ARCHITECT_AGENT_TYPE}"
-    meta = scheduled_message.payload_meta.model_copy(deep=True)
-    meta.to_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
-    envelope = MessageEnvelope(
-        msg_content=scheduled_message,
-        msg_meta=meta,
-        msg_header=MessageHeader(
-            from_agent_id=getattr(agent, "id", None),
-            to_routing_path=lead_queue,
-            response_routing_key=getattr(agent, "id", None),
-            agent_signature="",
-            idempotency_key=(
-                f"internal_improvement_schedule_ensure:{team_id}:{getattr(agent, 'id', 'unknown')}"
-            ),
-        ),
-    )
-    try:
-        await agent.team_comms.send_message(message=envelope, routing_key=lead_queue)
-    except Exception:
-        agent._logger.exception(
-            "[%s] Failed to request the manager-owned internal improvement schedule. "
-            "event=internal_improvement_schedule_ensure_publish_failed schedule_id=%s team_id=%s",
-            agent.id,
-            scheduled_message.schedule_id,
-            team_id,
+    store = getattr(agent, "_schedule_store", None)
+    if store is None and callable(getattr(agent, "_ensure_schedule_store", None)):
+        store = agent._ensure_schedule_store()
+    if store is None:
+        agent._logger.warning(
+            "[%s] Skipped internal improvement schedule %s installation because no schedule store is attached. "
+            "event=internal_improvement_schedule_store_missing",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
         )
         return False
 
-    agent._logger.info(
-        "[%s] Requested ensure-only installation of internal improvement schedule %s for team %s. "
-        "event=internal_improvement_schedule_ensure_published",
-        agent.id,
-        scheduled_message.schedule_id,
-        team_id,
+    ensured = store.add_if_absent(
+        prepared,
+        claim_team_id=prepared.claim_team_id,
+        claim_named_agent_type=prepared.claim_named_agent_type,
+        claim_agent_id=prepared.claim_agent_id,
     )
-    return True
+    if ensured is True:
+        agent._logger.info(
+            "[%s] Installed internal improvement schedule %s once. Next fire at %s. "
+            "event=internal_improvement_schedule_ensured",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+            prepared.next_fire_at,
+        )
+        wake = getattr(agent, "_scheduler_wake", None)
+        if wake is not None:
+            wake.set()
+        return True
+    if ensured is False:
+        agent._logger.info(
+            "[%s] Internal improvement schedule %s already exists; preserved persisted state. "
+            "event=internal_improvement_schedule_preserved",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+        )
+    return False
 
 
 def prepare_internal_improvement_schedule_for_manager(

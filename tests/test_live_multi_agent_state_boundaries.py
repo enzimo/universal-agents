@@ -79,9 +79,7 @@ from custom_tools.providers.objectives import (
 from custom_tools.runtime_context import task_work
 from tests.task_work_support import set_agent_ref
 from storage import resolve_storage_settings
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter
-from custom_transport.subjects import NatsSubjectMapper
 from id_generation import new_id, new_id_suffix
 from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_scheduler_key
 from tests.test_live_team_services import broker  # noqa: F401 - isolated NATS fixture
@@ -556,17 +554,13 @@ class LiveNatsChannel:
     def __init__(self, *, team_id: str) -> None:
         self.team_id = team_id
         config = nats_transport_config_from_env(name=f"live-boundary-{new_id_suffix()}")
-        self.mapper = NatsSubjectMapper(
-            team_id=team_id,
-            subject_prefix=config.subject_prefix,
-            named_agent_type_queue_map={
-                named_type: f"{team_id}_{named_type}"
-                for named_type in _LIVE_NAMED_TYPES
-            },
-        )
+        self.named_agent_type_queue_map = {
+            named_type: f"{team_id}_{named_type}"
+            for named_type in _LIVE_NAMED_TYPES
+        }
         self.adapter = NatsTransportAdapter(
             config=config,
-            mapper=self.mapper,
+            team_id=team_id,
             logger=logging.getLogger("LiveNatsChannel"),
         )
         self._connected = False
@@ -599,7 +593,7 @@ class LiveNatsChannel:
 
     async def connect(self) -> None:
         if not self._connected:
-            await self.adapter.connect(reconcile_topology=True)
+            await self.adapter.connect()
             self._connected = True
             _ACTIVE_P1_CHANNELS[self.team_id] = self
             if self._p1_enabled():
@@ -871,21 +865,9 @@ class LiveNatsChannel:
             or "gateway" in name
             or name.endswith("_user_interact_queue")
         )
-        if should_subscribe:
-
-            async def handler(delivery) -> None:
-                await queue.push(delivery.envelope)
-                await delivery.ack()
-
-            await self.adapter.subscribe_route(
-                name=f"live-boundary:{name}",
-                routing_key=name,
-                handler=handler,
-                durable_name=self.mapper.durable_name(new_id("live_boundary")),
-            )
-            if self._p1_enabled():
-                await self._ensure_p1_edge_reply()
-                await self._ensure_p1_agent_reply(name, queue)
+        if should_subscribe and self._p1_enabled():
+            await self._ensure_p1_edge_reply()
+            await self._ensure_p1_agent_reply(name, queue)
         return queue
 
     async def publish(self, routing_key: str, envelope: MessageEnvelope) -> None:
@@ -912,7 +894,7 @@ class LiveNatsChannel:
 
             # Determine whether routing_key targets a worker pool or a specific agent.
             pool_type: str | None = None
-            for ntype, qname in self.mapper.named_agent_type_queue_map.items():
+            for ntype, qname in self.named_agent_type_queue_map.items():
                 if routing_key == qname:
                     pool_type = ntype
                     break
@@ -1186,10 +1168,8 @@ class LiveNatsChannel:
             await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
             return
 
-        await self.adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(durable=True),
+        raise AssertionError(
+            f"Unsupported non-protocol-1 envelope in LiveNatsChannel.publish: {type(content).__name__}"
         )
 
 

@@ -219,17 +219,15 @@ async def _assert_restarted_jetstream_loaded_store(
     transport_cfg: TransportSettings,
     nats_url: str,
 ) -> None:
-    """Verify the restarted nats-server loaded the prior file-backed work stream and its consumers."""
+    """Verify the restarted nats-server loaded the prior file-backed protocol 1 work stream and its consumers."""
     from custom_transport.nats_adapter import NatsTransportAdapter
-    from custom_transport.subjects import NatsSubjectMapper
     from live_nats_client import nats_transport_config_from_env
 
     config = nats_transport_config_from_env(transport=transport_cfg, servers=[nats_url], name="pl-store-check")
-    mapper = NatsSubjectMapper(team_id=team_id, subject_prefix=config.subject_prefix)
-    adapter = NatsTransportAdapter(config=config, mapper=mapper, logger=logging.getLogger("test.pl_store"))
-    await adapter.connect(reconcile_topology=False)
+    adapter = NatsTransportAdapter(config=config, team_id=team_id, logger=logging.getLogger("test.pl_store"))
+    await adapter.connect()
     try:
-        info = await adapter._js.stream_info(mapper.work_stream_name())
+        info = await adapter._js.stream_info(f"UA1_WORK_{team_id}")
         assert str(info.config.storage).lower().endswith("file")
         assert info.state.consumer_count >= 1
     finally:

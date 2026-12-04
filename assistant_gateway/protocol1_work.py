@@ -1543,6 +1543,7 @@ class GatewayProtocol1WorkBridge:
         blob_store: Optional[BlobStore] = None,
         attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
         outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+        on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1565,6 +1566,7 @@ class GatewayProtocol1WorkBridge:
         self._blob_store = blob_store
         self._attachment_bytes_loader = attachment_bytes_loader
         self._outbound_attachment_stager = outbound_attachment_stager
+        self._on_stopped = on_stopped
         self._clock = clock
         self._logger = logger
         # Keys of frames whose chat delivery already succeeded while the subsequent
@@ -3424,6 +3426,7 @@ class GatewayProtocol1WorkBridge:
                     dead_letter_setter=dead_letter_setter,
                     outbox=self._outbox,
                     refresh_trust_fn=refresh_trust_fn,
+                    on_stopped=self._on_stopped,
                     logger=self._logger,
                 )
             )
@@ -3706,6 +3709,7 @@ def create_gateway_protocol1_work_bridge(
     blob_store: Optional[BlobStore] = None,
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+    on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     on_expired: Optional[ExpiredCallback] = None,
     partitions: Optional[int] = None,
     clock: Callable[[], datetime] = utc_now,
@@ -3745,6 +3749,7 @@ def create_gateway_protocol1_work_bridge(
         blob_store=blob_store,
         attachment_bytes_loader=attachment_bytes_loader,
         outbound_attachment_stager=outbound_attachment_stager,
+        on_stopped=on_stopped,
         clock=clock,
         logger=logger,
     )

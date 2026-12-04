@@ -60,6 +60,41 @@ async def flush_adapter_fully(adapter: NatsTransportAdapter) -> None:
     await flush_fully(connection)
 
 
+def live_team_id(prefix: str) -> str:
+    """Return a unique team id for a live NATS test."""
+
+    return new_id(prefix)
+
+
+def live_nats_adapter(
+    team_id: str,
+    *,
+    ack_wait_seconds: float = 2.0,
+    max_deliver: int = 5,
+    duplicate_window_seconds: float = 30.0,
+    work_max_age_seconds: float | None = 60.0,
+    process_consumer_inactive_threshold_seconds: float = 300.0,
+    name: str | None = None,
+) -> NatsTransportAdapter:
+    """Build a NatsTransportAdapter configured for live NATS tests."""
+
+    from custom_transport.nats_adapter import NatsTransportAdapter
+    from id_generation import new_id_suffix
+    from live_nats_client import nats_transport_config_from_env
+
+    return NatsTransportAdapter(
+        config=nats_transport_config_from_env(
+            name=name or f"live-nats-test-{new_id_suffix()}",
+            ack_wait_seconds=ack_wait_seconds,
+            max_deliver=max_deliver,
+            duplicate_window_seconds=duplicate_window_seconds,
+            work_max_age_seconds=work_max_age_seconds,
+            process_consumer_inactive_threshold_seconds=process_consumer_inactive_threshold_seconds,
+        ),
+        team_id=team_id,
+    )
+
+
 def _server_address(url: str) -> tuple[str, int]:
     parts = urlsplit(url if "://" in url else f"nats://{url}")
     return (parts.hostname or "").lower(), parts.port or 4222
@@ -127,12 +162,16 @@ def shared_stream_names(config: NatsTransportConfig) -> frozenset[str]:
     names |= {f"KV_{name}" for name in contract["key_value"] if TEAM_PLACEHOLDER not in name}
     names |= {f"OBJ_{name}" for name in contract["object_store"] if TEAM_PLACEHOLDER not in name}
     if config.subject_prefix:
-        from custom_transport.nats_topology import NatsStreamTopology
-        from custom_transport.subjects import NatsSubjectMapper
+        from instance_upgrades.gateway_work import (
+            legacy_dead_letter_stream_name,
+            legacy_work_stream_name,
+        )
 
-        # The prefix replaces the team in every stream name, so any team id gives the same names.
-        mapper = NatsSubjectMapper(team_id="any_team", subject_prefix=config.subject_prefix)
-        names |= {str(spec.name) for spec in NatsStreamTopology(config, mapper).specifications()}
+        # Legacy prefix streams may still exist on a shared test server during upgrades.
+        names |= {
+            legacy_work_stream_name("any_team", subject_prefix=config.subject_prefix),
+            legacy_dead_letter_stream_name("any_team", subject_prefix=config.subject_prefix),
+        }
     return frozenset(names)
 
 

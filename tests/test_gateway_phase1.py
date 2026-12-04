@@ -5219,7 +5219,6 @@ async def test_late_pause_query_retains_reply_target_after_gateway_restart(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=transport,
     )
     p1 = attach_gateway_protocol1_work(restarted, on_publish=finish)
     responses = await ChannelBridge(restarted.application).handle_inbound(
@@ -5252,7 +5251,6 @@ async def test_query_reply_consumed_only_after_publication(
         config,
         output_sink=None,
         state_store=store,
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     attach_gateway_protocol1_work(gateway)
     if publish_fails:
@@ -5315,7 +5313,6 @@ async def test_answering_query_preserves_next_question(tmp_path: Path) -> None:
         config,
         output_sink=None,
         state_store=store,
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     attach_gateway_protocol1_work(gateway, on_publish=ask_again)
     session = gateway.application.start_new_session()
@@ -5563,7 +5560,6 @@ async def test_gateway_delivers_urgent_user_notification_through_gateway_context
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=state_store,
-        manager_transport=manager_transport,
     )
     p1 = attach_gateway_protocol1_work(gateway)
     envelope = MessageEnvelope(
@@ -5662,7 +5658,6 @@ async def test_gateway_delivers_current_thread_user_notification_during_quiet_ho
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=state_store,
-        manager_transport=manager_transport,
     )
     p1 = attach_gateway_protocol1_work(gateway)
     envelope = MessageEnvelope(
@@ -5728,7 +5723,6 @@ async def test_gateway_delivers_interactive_terminal_task_after_pending_request_
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=manager_transport,
     )
     gateway.state_store.create_session(
         session_key="source_session",
@@ -5826,7 +5820,6 @@ async def test_late_credential_result_preserves_newer_conversation_lineage(
         output_sink=None,
         event_sink=lambda _event: None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     gateway.state_store.create_session(
         session_key="source_session",
@@ -5909,7 +5902,6 @@ async def test_gateway_does_not_restore_interactive_delivery_for_agent_task(
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     envelope = MessageEnvelope(
         msg_content=Task(
@@ -5959,7 +5951,6 @@ async def test_gateway_drops_unsupported_unsolicited_manager_control(
         config,
         output_sink=outputs.append,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     session = gateway.application.start_new_session()
     envelope = MessageEnvelope(
@@ -6006,7 +5997,6 @@ async def test_gateway_fails_unmatched_credential_request_closed_after_restart(
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     session = gateway.application.start_new_session()
     correlation_id = "correlation_unmatched_credential"
@@ -6058,7 +6048,6 @@ async def test_autonomous_force_immediate_intent_is_persisted(tmp_path: Path) ->
     gateway = UserGateway(
         config,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=manager_transport,
         id_generator=_FixedGatewayIds("corr_id_force_immediate"),
     )
     p1 = attach_gateway_protocol1_work(gateway)
@@ -6093,7 +6082,6 @@ async def test_gateway_unsolicited_timer_delivery_emits_receipt_immediately(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=manager_transport,
         clock=_FixedGatewayClock(delivered_at),
     )
     p1 = attach_gateway_protocol1_work(gateway)
@@ -6155,7 +6143,6 @@ async def test_gateway_deferred_timer_delivery_emits_receipt_on_digest_release(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=manager_transport,
     )
     p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
@@ -6225,7 +6212,6 @@ async def test_gateway_automation_reply_still_emits_delivery_receipt(
         config,
         output_sink=lambda text: outputs.append(text),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=manager_transport,
     )
     p1 = attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
@@ -6568,10 +6554,7 @@ async def test_gateway_marks_the_lead_unavailable_when_it_leaves_the_records(
     )
     gateway.manager_transitions.enable_notices()
     manager_runtime = _FakeGatewayManagerRuntime()
-    gateway._manager_client.set_runtime(
-        manager_runtime,
-        use_for_outbound=False,
-    )
+    gateway._manager_client.set_runtime(manager_runtime)
     pending_queue: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
     gateway._manager_client.register_response_channel(
         "corr_id_waiting",
@@ -7364,10 +7347,7 @@ async def test_gateway_lead_returning_in_the_records_sends_the_recovery_notice(
     gateway._started = True
     gateway.manager_transitions.start()
     gateway.manager_transitions.enable_notices()
-    gateway._manager_client.set_runtime(
-        _FakeGatewayManagerRuntime(),
-        use_for_outbound=False,
-    )
+    gateway._manager_client.set_runtime(_FakeGatewayManagerRuntime())
     gateway._maintenance_schedules.ensure_all = AsyncMock()  # type: ignore[method-assign]
     gateway.manager_transitions.set_hooks(
         on_manager_available=lambda: events.append("hook:resume"),

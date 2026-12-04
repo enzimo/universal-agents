@@ -139,15 +139,20 @@ class FakeTaskManager:
 
 
 class DrainAgent:
-    """Real drain, delivery and slot code around fake storage."""
+    """Real drain, deferred inbox and slot code around fake storage."""
 
-    on_nats_delivery = UniversalAgent.on_nats_delivery
     _continue_pending_work = UniversalAgent._continue_pending_work
     _can_continue_pending_work = UniversalAgent._can_continue_pending_work
     _check_and_process_next_task = UniversalAgent._check_and_process_next_task
     _dispatch_deferred_envelope = UniversalAgent._dispatch_deferred_envelope
     _execution_scope = UniversalAgent._execution_scope
     _requires_execution_slot = UniversalAgent._requires_execution_slot
+
+    async def admit_envelope(self, envelope: MessageEnvelope) -> None:
+        from custom_agents.pending_work_runtime import schedule_pending_work
+
+        await self.deferred_inbox.admit(envelope)
+        schedule_pending_work(self)
 
     def __init__(self, agent_id: str = "agent_worker") -> None:
         self.id = agent_id

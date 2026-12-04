@@ -844,7 +844,7 @@ def test_large_facades_cannot_grow(
 # which hold state, never work. The partition mapping check holds one subscription to its
 # own probe addresses while it waits for them, and no stream stores those
 # (custom_transport.protocol1.mapping_check).
-NATS_SUBSCRIBERS = {"custom_transport/nats_adapter.py", "custom_transport/nats_pull.py",
+NATS_SUBSCRIBERS = {"custom_transport/nats_pull.py",
                     "custom_transport/protocol1/live.py", "custom_transport/protocol1/bucket_reads.py",
                     "custom_transport/protocol1/mapping_check.py",
                     "custom_transport/protocol1/dead_letters.py"}
@@ -866,10 +866,9 @@ NATS_CLIENT_CALLS = frozenset({
 # read's first values end (README_ARCHITECTURE.md "Bucket reads"). A module that needs a
 # raw handle is added here in the same change, with its reason.
 NATS_CLIENT_MODULES = {
-    "custom_transport/nats_adapter.py": "the transport adapter: publishing, delivery, object store",
+    "custom_transport/nats_adapter.py": "the transport adapter: connection lifecycle and JetStream inspection",
     "custom_transport/jetstream_account.py": "the raw account information request, for what the streams set aside",
     "custom_transport/nats_pull.py": "pull consumers for queued work",
-    "custom_transport/nats_topology.py": "creates and updates the streams",
     "custom_transport/protocol1/live.py": "protocol 1 requests, replies and served addresses",
     "custom_transport/protocol1/blobs.py": "protocol 1 UA1_BLOBS object store reads, writes, deletes and orphan sweeps via JetStream APIs without rollups or consumers",
     "custom_transport/protocol1/dead_letters.py": "protocol 1 UA1_DLQ set-aside writes, pull-consumer binding for dlq~<team>, CRIT-1 sweeps, and direct JetStream reads/deletes",
@@ -881,6 +880,7 @@ NATS_CLIENT_MODULES = {
     "installation_authority/service.py": "the topology owner's buckets, and the certificates it keeps in UA1_CERTS",
     "installation_authority/queues.py": "the topology owner's work and dead-letter streams and team consumers",
     "installation_authority/revocation.py": "operator-mode account claims updates on $SYS.REQ.CLAIMS.UPDATE over a system-account connection",
+    "instance_upgrades/gateway_work.py": "one-shot upgrade draining and deleting legacy <prefix>_WORK and <prefix>_DEAD_LETTER streams",
     "team_services/lock.py": "the team services' single-instance lock in UA1_LOCKS, an unsigned lease",
 }
 

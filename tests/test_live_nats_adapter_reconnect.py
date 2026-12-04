@@ -5,7 +5,6 @@ and unexpected-close handling against a real nats-server.
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import shutil
 import signal
@@ -17,21 +16,10 @@ from typing import Optional
 import pytest
 from nats.errors import AuthorizationError
 
-import custom_transport.nats_adapter as nats_adapter_module
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_transport.base import (
-    ConsumerScope,
-    FetchPolicy,
-    InboundDelivery,
-    SubscriptionDelivery,
-    TransportPublishOptions,
-    TransportReconnectingError,
-)
 from custom_transport.nats_adapter import (
     NatsTransportAdapter,
     NatsTransportConfig,
 )
-from custom_transport.subjects import NatsSubjectMapper
 from tests.owned_processes import stop_owned_process
 
 pytestmark = [
@@ -117,26 +105,6 @@ class _RestartableNatsServer:
             self.process = None
 
 
-def _envelope(message_id: str) -> MessageEnvelope:
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
-
-    return MessageEnvelope(
-        msg_header=MessageHeader(
-            message_id=message_id,
-            from_agent_id="lead_1",
-            to_routing_path="worker_1",
-        ),
-        msg_meta=MessageMeta(),
-        msg_content=ScheduledMessage(
-            schedule_id=f"sched_{message_id}",
-            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement=f"ping {message_id}"),
-        ),
-    )
-
-
 async def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.05) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -146,54 +114,33 @@ async def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.0
     assert predicate()
 
 
-async def test_live_adapter_reconnects_after_outage_longer_than_old_window_and_receives(
+async def test_live_adapter_reconnects_after_outage_longer_than_old_window(
     tmp_path: Path,
 ) -> None:
     """I1 + C04: adapter survives an outage exceeding the old 60-attempt window,
-    reports connected=False during the outage, then publishes and receives via PullRunner."""
+    reports connected=False during the outage, and reconnects cleanly when NATS returns."""
+    from custom_transport.nats_adapter import DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS
+
     server = _RestartableNatsServer(tmp_path)
     unexpected_closes: list[Optional[BaseException]] = []
     adapter: Optional[NatsTransportAdapter] = None
     try:
         url = server.start()
-        mapper = NatsSubjectMapper(team_id="team_i1")
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-i1",
+                jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
                 max_reconnect_attempts=-1,
             ),
-            mapper=mapper,
+            team_id="team_i1",
             on_unexpected_close=lambda exc: unexpected_closes.append(exc),
         )
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         assert adapter.connected is True
 
-        received: list[str] = []
-        received_event = asyncio.Event()
-
-        async def on_message(delivery: InboundDelivery) -> None:
-            received.append(delivery.envelope.msg_header.message_id)
-            await delivery.ack()
-            received_event.set()
-
-        subject = mapper.route_subject("worker_1", envelope=_envelope("probe"))
-        await adapter.subscribe_subject(
-            name="worker_mailbox",
-            subject=subject,
-            handler=on_message,
-            delivery=SubscriptionDelivery.JETSTREAM_DURABLE,
-            durable_name="worker_i1_mailbox",
-            consumer_scope=ConsumerScope.ROUTE,
-            consumer_role="worker_mailbox",
-            fetch_policy=FetchPolicy.CONTINUOUS,
-        )
-
-        # Stop nats-server and wait until reconnect attempts strictly exceed the
-        # old 60-attempt cap (61 failed attempts evicted the server under the old
-        # setting) regardless of machine load.
-        min_attempts = nats_adapter_module.DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS + 5
+        min_attempts = DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS + 5
         server.stop()
         await _wait_until(lambda: not adapter.connected, timeout=5.0)
         assert adapter.connected is False
@@ -207,21 +154,11 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window_and_r
         assert adapter._nc is not None and not adapter._nc.is_closed
         assert unexpected_closes == []
 
-        # Restart on the same port and store; adapter reconnects, publishes, and PullRunner receives.
         server.start()
         await _wait_until(lambda: adapter.connected, timeout=10.0)
         assert adapter.connected is True
-
-        await adapter.publish_subject(
-            subject=subject,
-            envelope=_envelope("after-outage"),
-            options=TransportPublishOptions(durable=True),
-        )
-        await asyncio.wait_for(received_event.wait(), timeout=10.0)
-        assert received == ["after-outage"]
         assert unexpected_closes == []
 
-        # Deliberate close must not fire the unexpected-close handler.
         await adapter.close()
         adapter = None
         assert unexpected_closes == []
@@ -232,11 +169,10 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window_and_r
 
 
 async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_deliberate_close_does_not(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
 ) -> None:
-    """I2 + C07: live SIGHUP credential rotation closes the client once, invokes the handler once,
-    stops PullRunner, and clears cached dead-letter subscriptions; deliberate close does not."""
-    caplog.set_level(logging.INFO)
+    """I2 + C07: live SIGHUP credential rotation closes the client once and invokes the handler once;
+    deliberate close does not."""
     server = _RestartableNatsServer(tmp_path, user="agent", password="secret-1")
     unexpected_closes: list[Optional[BaseException]] = []
     deliberate_closes: list[Optional[BaseException]] = []
@@ -244,32 +180,20 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
     adapter2: Optional[NatsTransportAdapter] = None
     try:
         url = server.start()
-        mapper = NatsSubjectMapper(team_id="team_i2")
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-i2",
                 user="agent",
                 password="secret-1",
+                jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
             ),
-            mapper=mapper,
+            team_id="team_i2",
             on_unexpected_close=lambda exc: unexpected_closes.append(exc),
         )
-        await adapter.connect(reconcile_topology=True)
+        await adapter.connect()
         assert adapter.connected is True
-
-        subject = mapper.route_subject("worker_2", envelope=_envelope("probe"))
-        handle = await adapter.subscribe_subject(
-            name="worker_i2_mailbox",
-            subject=subject,
-            handler=lambda delivery: delivery.ack(),
-            delivery=SubscriptionDelivery.JETSTREAM_DURABLE,
-            durable_name="worker_i2_mailbox",
-            consumer_scope=ConsumerScope.ROUTE,
-            consumer_role="worker_mailbox",
-            fetch_policy=FetchPolicy.CONTINUOUS,
-        )
 
         # Rotate credentials on the live server via SIGHUP.
         server.write_config(user="agent", password="secret-2")
@@ -283,10 +207,6 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
             "authorization violation" in str(unexpected_closes[0]).lower()
         )
         assert adapter.connected is False
-        runner_task = handle.raw_subscription.task
-        assert runner_task is not None
-        await asyncio.wait_for(runner_task, timeout=5.0)
-        assert "event=nats_pull_connection_closed" in caplog.text
 
         # Deliberate close on a healthy client must never invoke the handler.
         adapter2 = NatsTransportAdapter(
@@ -295,12 +215,13 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
                 name="live-i2-deliberate",
                 user="agent",
                 password="secret-2",
+                jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
             ),
-            mapper=mapper,
+            team_id="team_i2",
             on_unexpected_close=lambda exc: deliberate_closes.append(exc),
         )
-        await adapter2.connect(reconcile_topology=False)
+        await adapter2.connect()
         await adapter2.close()
         adapter2 = None
         assert deliberate_closes == []
@@ -331,7 +252,7 @@ async def test_live_repeated_auth_refusal_during_reconnect_closes_and_calls_hand
                 jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
             ),
-            mapper=NatsSubjectMapper(team_id="team_c02"),
+            team_id="team_c02",
             on_unexpected_close=lambda exc: unexpected_closes.append(exc),
         )
         await adapter.connect()
@@ -349,72 +270,6 @@ async def test_live_repeated_auth_refusal_during_reconnect_closes_and_calls_hand
         assert adapter.connected is False
         assert adapter._nc is not None and adapter._nc.is_closed
         assert "authorization" in str(unexpected_closes[0]).lower()
-    finally:
-        if adapter is not None:
-            await adapter.close()
-        server.stop()
-
-
-async def test_live_publish_blip_publishes_once_and_long_outage_raises_with_no_late_delivery(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """C05: a send during a short blip waits and publishes once; a send during a longer outage
-    raises TransportReconnectingError and delivers nothing after NATS returns."""
-    server = _RestartableNatsServer(tmp_path)
-    adapter: Optional[NatsTransportAdapter] = None
-    try:
-        url = server.start()
-        mapper = NatsSubjectMapper(team_id="team_c05")
-        adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(
-                servers=[url],
-                name="live-c05",
-                reconnect_time_wait_seconds=0.05,
-            ),
-            mapper=mapper,
-        )
-        await adapter.connect(reconcile_topology=True)
-        subject = mapper.route_subject("worker_5", envelope=_envelope("probe"))
-        work_stream = mapper.work_stream_name()
-
-        # Case 1: blip shorter than the publish reconnect wait publishes once.
-        monkeypatch.setattr(nats_adapter_module, "PUBLISH_RECONNECT_WAIT_SECONDS", 5.0)
-        server.stop()
-        await _wait_until(lambda: not adapter.connected, timeout=5.0)
-
-        publish_task = asyncio.create_task(
-            adapter.publish_subject(
-                subject=subject,
-                envelope=_envelope("blip-msg"),
-                options=TransportPublishOptions(durable=True),
-            )
-        )
-        await asyncio.sleep(0.25)
-        server.start()
-        await asyncio.wait_for(publish_task, timeout=8.0)
-        assert adapter.connected is True
-        info = await adapter._js.stream_info(work_stream)
-        assert info.state.messages == 1
-
-        # Case 2: outage longer than the wait raises TransportReconnectingError and delivers nothing later.
-        monkeypatch.setattr(nats_adapter_module, "PUBLISH_RECONNECT_WAIT_SECONDS", 0.35)
-        server.stop()
-        await _wait_until(lambda: not adapter.connected, timeout=5.0)
-
-        with pytest.raises(TransportReconnectingError):
-            await adapter.publish_subject(
-                subject=subject,
-                envelope=_envelope("outage-msg"),
-                options=TransportPublishOptions(durable=True),
-            )
-
-        server.start()
-        await _wait_until(lambda: adapter.connected, timeout=8.0)
-        await adapter._nc.flush(timeout=5.0)
-        await asyncio.sleep(0.2)
-        info_after = await adapter._js.stream_info(work_stream)
-        # Still only the 1 message from Case 1 — the failed Case 2 send was never buffered or delivered.
-        assert info_after.state.messages == 1
     finally:
         if adapter is not None:
             await adapter.close()
@@ -442,11 +297,11 @@ async def test_live_initial_connect_aborts_after_two_credential_refusals(
                 initial_connect_max_reconnect_attempts=60,
                 reconnect_time_wait_seconds=0.05,
             ),
-            mapper=NatsSubjectMapper(team_id="team_c12"),
+            team_id="team_c12",
             on_unexpected_close=lambda exc: unexpected_closes.append(exc),
         )
         with pytest.raises((AuthorizationError, NatsError)):
-            await asyncio.wait_for(adapter.connect(reconcile_topology=False), timeout=5.0)
+            await asyncio.wait_for(adapter.connect(), timeout=5.0)
         assert adapter._lifecycle.auth_refusals_since_connected == 2
         # The second refusal stops it; the socket drop nats-py reports after a refusal
         # may add one counted error in between, never another attempt.

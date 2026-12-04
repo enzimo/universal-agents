@@ -1285,7 +1285,6 @@ def test_legacy_access_request_resolved_removed_from_agent_and_deferred_exemptio
     """A4: legacy AccessRequestResolvedV1 dispatch and deferred slot exemption are removed."""
 
     from custom_agents.deferred_message_runtime import requires_execution_slot
-    from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
     from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -1297,7 +1296,6 @@ def test_legacy_access_request_resolved_removed_from_agent_and_deferred_exemptio
         msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="agent-1"),
         msg_meta=MessageMeta(),
     )
-    assert _is_legacy_moved_gateway_delivery(resolved, envelope.msg_meta, envelope.msg_header) is True
     assert requires_execution_slot(envelope) is True
 
 

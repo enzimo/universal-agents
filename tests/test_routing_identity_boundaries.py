@@ -451,12 +451,9 @@ async def test_explicit_wrong_query_linkage_still_records_repair():
 
 
 def test_operational_subject_and_delivery_handler_are_removed_in_step8():
-    """Decision 68: <prefix>.operational and its UniversalAgent delivery path are gone."""
+    """Decision 68 & Step 10: <prefix>.operational and legacy UniversalAgent delivery paths are gone."""
 
-    from custom_transport.subjects import NatsSubjectMapper
-
-    mapper = NatsSubjectMapper(team_id="team", subject_prefix="team", user_queue_name="team_gw")
-    assert not hasattr(mapper, "operational_subject")
+    assert not hasattr(UniversalAgent, "on_nats_delivery")
     assert not hasattr(UniversalAgent, "on_nats_operational_delivery")
     assert not hasattr(UniversalAgent, "_is_operational_content")
     assert not hasattr(UniversalAgent, "_operational_target_matches")

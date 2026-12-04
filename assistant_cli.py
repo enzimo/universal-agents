@@ -4458,7 +4458,6 @@ async def _run_secure_tool_broker_service(
             TrustReader,
             trust_reader_transport_config,
         )
-        from custom_transport.subjects import NatsSubjectMapper
         from runtime_settings.services import web_service_urls
         from secure_tool_broker.access_gate import build_broker_access_gate
         from secure_tool_broker.execution_ssh import BrokerExecutionSSHConfig
@@ -4480,7 +4479,7 @@ async def _run_secure_tool_broker_service(
             trust_logger = logging.getLogger("secure_tool_broker.trust_reader")
             trust_adapter = NatsTransportAdapter(
                 config=trust_reader_transport_config(config, reader_id="secure-tool-broker"),
-                mapper=NatsSubjectMapper(team_id=config.manager.team_id),
+                team_id=config.manager.team_id,
                 logger=trust_logger,
             )
 
@@ -4488,7 +4487,7 @@ async def _run_secure_tool_broker_service(
                 assert trust_adapter is not None
                 if trust_adapter.connected:
                     await trust_adapter.close()
-                await trust_adapter.connect(reconcile_topology=False)
+                await trust_adapter.connect()
                 return trust_adapter.nats_connection
 
             # Open offline so broker HTTP serving starts immediately even if NATS is down;

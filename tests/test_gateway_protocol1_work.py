@@ -2157,12 +2157,6 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
-    from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task, TaskQuery
-    from custom_messages.enums import MessageMetaType
     from runtime_settings.instance_layout import InstanceLayout
     from tests.test_gateway_phase1 import _build_test_config
 
@@ -2203,115 +2197,11 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     assert gw_host.work_bridge is gateway.protocol1_work_bridge
     assert gateway.protocol1_work_bridge.edge_ids == ("web",)
 
-    # 2. NatsGatewayManagerRuntime.publish_durable unconditionally refuses moved kinds.
-    for moved in (
-        Task(task_type=MessageMetaType.REQUEST, problem_statement="old"),
-        TaskQuery(query_type=MessageMetaType.RESPONSE, message="old"),
-        UserNotification(text="old"),
-    ):
-        env_moved = MessageEnvelope(
-            msg_content=moved,
-            msg_meta=MessageMeta(),
-            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead"),
-        )
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            asyncio.run(runtime.publish_durable(env_moved, routing_key="lead"))
+    # 2. Legacy NatsGatewayManagerRuntime.publish_durable and gateway_response handler are removed.
+    assert not hasattr(runtime, "publish_durable")
+    assert not hasattr(runtime, "_delivery_handler")
 
-    # 3. NatsGatewayManagerRuntime legacy gateway_response handler refuses step 6a and 6b moved kinds
-    #    while still passing step 8 steering/control messages through.
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
-
-    seen_envelopes: list[MessageEnvelope] = []
-
-    async def _on_resp(envelope: MessageEnvelope) -> None:
-        seen_envelopes.append(envelope)
-
-    legacy_handler = runtime._delivery_handler(_on_resp, reject_moved_kinds=True)
-    moved_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.RESPONSE, problem_statement="", answer="legacy"),
-            msg_meta=MessageMeta(msg_correlation_id="corr_legacy_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(legacy_handler(moved_delivery))
-    assert moved_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-    assert "event=gateway_legacy_response_moved_kind_refused" in caplog.text
-
-    form_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=SecureCredentialCollectionRequest(
-                credential_request_id="cred_6b_1",
-                service_name="github",
-                credential_key="token",
-                purpose="GitHub access",
-                parent_task_id="task_1",
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_form_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    with caplog.at_level(logging.WARNING):
-        asyncio.run(legacy_handler(form_delivery))
-    assert form_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-
-    steering_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=TaskSteering(
-                steering_type=TaskSteeringType.INTERRUPT_REQUEST,
-                target_task_id="task_1",
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_steer_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    asyncio.run(legacy_handler(steering_delivery))
-    assert steering_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-
-    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
-
-    step9_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=AccessRequestResolvedV1(
-                message_id="msg_step9_1",
-                team_id=config.manager.team_id,
-                request_id="req_step9_1",
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_step9_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    asyncio.run(legacy_handler(step9_delivery))
-    assert step9_delivery.ack.await_count == 1
-    assert seen_envelopes == []
-
-    step10_delivery = SimpleNamespace(
-        envelope=MessageEnvelope(
-            msg_content=ScheduledMessage(
-                schedule_id="sched_step10_1",
-                payload=Task(task_id="t_sched_10", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-            ),
-            msg_meta=MessageMeta(msg_correlation_id="corr_step10_1"),
-            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
-        ),
-        ack=AsyncMock(),
-    )
-    asyncio.run(legacy_handler(step10_delivery))
-    assert step10_delivery.ack.await_count == 1
-    assert len(seen_envelopes) == 1
-    assert isinstance(seen_envelopes[0].msg_content, ScheduledMessage)
-
-    # 4. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
+    # 3. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
     #    and answering a question from an ended non-lead worker closes it instead of routing to lead (C06).
     session = gateway.application.start_new_session(
         channel_name="web",
@@ -2787,7 +2677,6 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         ensure_delivery_ref_key,
     )
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from custom_transport.subjects import NatsSubjectMapper
     from runtime_settings.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -4039,7 +3928,6 @@ def test_f23_gateway_moved_paths_fail_fast_without_protocol1_work_bridge(tmp_pat
             cfg,
             output_sink=None,
             state_store=GatewayStateStore(str(tmp_path / "f23_gw.db")),
-            manager_transport=transport,
         )
         bind_gateway_test_signer(gateway)
         assert gateway.protocol1_work_bridge is None

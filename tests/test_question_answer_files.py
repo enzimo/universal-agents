@@ -333,7 +333,6 @@ def _web_chat_gateway(tmp_path: Path, layout: InstanceLayout, lead: _TeamLead, m
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=lead,
         team_services=lead,
     )
     bind_gateway_test_signer(gateway)

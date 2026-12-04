@@ -12,7 +12,7 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from test_live_nats_replacement_semantics import _adapter, _team
+from tests.live_nats_support import live_nats_adapter as _adapter, live_team_id as _team
 
 pytestmark = [pytest.mark.live, pytest.mark.integration, pytest.mark.nats, pytest.mark.asyncio]
 
@@ -34,7 +34,7 @@ async def test_delivery_receipt_waits_for_an_undiscovered_lead(tmp_path):
 
     team = _team("rcpt")
     adapter = _adapter(team)
-    await adapter.connect(reconcile_topology=True)
+    await adapter.connect()
     tr = contract_transport()
     team_spec = next(s for s in team_queue_streams(tr, team, 1) if s.name == f"UA1_TEAM_WORK_{team}")
     await adapter._js.add_stream(
@@ -118,7 +118,7 @@ async def test_same_worker_reclaims_within_duplicate_window(tmp_path):
 
     team = _team("cre")
     adapter = _adapter(team)
-    await adapter.connect(reconcile_topology=True)
+    await adapter.connect()
     created_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=("lead",))
     tr = contract_transport()
     lead_control = next(

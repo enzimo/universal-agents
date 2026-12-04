@@ -999,7 +999,6 @@ async def chat_setup_gateway(tmp_path, fake_broker):  # noqa: F811 - the importe
         output_sink=None,
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         secure_broker=client,
     )
     transport._p1_test_harness = attach_gateway_protocol1_work(gateway)
@@ -1489,7 +1488,6 @@ async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pyt
         output_sink=None,
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         secure_broker=client,
     )
     harness = attach_gateway_protocol1_work(gateway)
@@ -1578,7 +1576,6 @@ async def test_a_page_ending_without_a_team_lead_keeps_its_result_for_the_next_s
         gateway.config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=after_restart,
     )
     after_restart._p1_test_harness = attach_gateway_protocol1_work(restarted)
     # This gateway has no team view, so it uses its saved route as it is and sends the kept results at start

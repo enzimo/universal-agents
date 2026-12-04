@@ -14,26 +14,19 @@ receiver asks for its next message only when it can act on it:
   arrives after the worker became busy goes straight back to the queue
   (``nak``), so another worker takes it.
 
-``ensure_pull_consumer`` creates or updates the durable consumer. A consumer left
-by a release that used push delivery cannot be changed into a pull consumer in
-place, and a work-queue stream refuses two consumers with the same filter, so it
-is deleted first (logged). Stored messages stay in the stream and the new
-consumer delivers them.
+Every durable pull consumer is owned by ``InstallationAuthority``; receivers
+bind to existing consumers via ``pull_subscribe_bind`` and never create or
+replace consumers themselves.
 
 One message must never stop a receiver. The loop awaits each message's handling
 before it asks for the next one, so an error that escaped the handling used to
-end the loop: the receiver never asked again, and on a shared worker queue the
-redelivered message stopped every worker in turn (a message of a type another
-release added or removed is enough). ``PullRunner`` therefore contains every
-handling error, and ``return_or_end`` gives the message back with a delay, so a
-receiver that can handle it (another worker, another release) may take it, until
-its last allowed delivery ends it. Before ending it, the receiver copies it to the
-dead-letter stream (``set_aside``, kept three days, ``nats_topology``), and the
-team lead tells administrators (``custom_agents.dead_letter_watch``).
+end the loop. ``PullRunner`` therefore contains every handling error through
+``on_handler_error`` (or ``return_or_end`` as a safe default), so the receiver
+keeps asking for messages.
 
-A loop that ends anyway (it no longer can on one message; this would be a defect
-in the loop itself) is reported, not restarted: ``on_stopped`` records it, the
-agent shows it on administrators' Status page, and the log names it.
+A loop that ends anyway (a defect in the loop itself or permanent connection
+closure) is reported, not restarted: ``on_stopped`` records it, the agent or
+gateway shows it on administrators' Status page, and the log names it.
 Restarting silently would hide the defect.
 """
 
@@ -47,23 +40,7 @@ import time
 from typing import Any, Awaitable, Callable, Optional
 
 from custom_transport.base import FetchPolicy
-from custom_transport.dead_letters import REASON_HANDLER_FAILED
 from custom_transport.send_barrier import before_send
-
-# The metadata schema of consumers this release creates.
-CONSUMER_METADATA_SCHEMA = "consumer-lifecycle-v2"
-# The schema of consumers the push-delivery releases created (until 2026-10-05):
-# push consumers with the same ownership metadata, names and subjects.
-PUSH_CONSUMER_METADATA_SCHEMA = "consumer-lifecycle-v1"
-
-# Worker queues are acknowledged at admission, seconds after a worker takes a
-# task, so a worker that dies before admitting it returns the task to the queue
-# within a minute. Fixed: it follows from acknowledging at admission.
-POOL_ACK_WAIT_SECONDS = 60.0
-# A worker that became busy while its request was open returns the task it was
-# handed (nak), and each return counts as a delivery, so worker queues allow
-# more deliveries than mailboxes before a message is given up.
-POOL_MAX_DELIVER = 20
 
 # A mailbox keeps one request open this long; a request that expires is renewed.
 MAILBOX_FETCH_SECONDS = 10.0
@@ -126,17 +103,18 @@ async def return_or_end(
         return ALREADY_SETTLED
     delivered = delivery_count(message)
     if max_deliver > 0 and delivered is not None and delivered >= max_deliver:
-        stored = True
+        if is_disconnected is not None and is_disconnected():
+            # When disconnected, skip buffering +TERM into nats-py's pending queue.
+            return RETURNED
         if set_aside is not None:
             # A failed copy is logged by set_aside; the message still ends when
-            # connected, as JetStream would stop delivering it anyway. When
-            # disconnected, skip buffering +TERM into nats-py's pending queue.
+            # connected, as JetStream would stop delivering it anyway.
             try:
                 stored = bool(await set_aside())
             except Exception:
                 stored = False
-        if not stored and is_disconnected is not None and is_disconnected():
-            return RETURNED
+            if not stored and is_disconnected is not None and is_disconnected():
+                return RETURNED
         try:
             # What the failed handler recorded is on the disk before the message ends.
             await before_send()
@@ -154,59 +132,6 @@ async def return_or_end(
         with contextlib.suppress(Exception):
             await message.nak(delay=UNHANDLED_RETURN_DELAY_SECONDS)
     return RETURNED
-
-
-def is_push_consumer(consumer_config: Any) -> bool:
-    """Whether a stored consumer is push-style (it has a deliver subject)."""
-
-    return bool(getattr(consumer_config, "deliver_subject", None))
-
-
-def consumer_needs_replacement(consumer_config: Any) -> str | None:
-    """Why an existing consumer must be deleted before this release uses it, or None."""
-
-    if is_push_consumer(consumer_config):
-        return "push_consumer"
-    metadata = dict(getattr(consumer_config, "metadata", None) or {})
-    if metadata.get("ua.managed") == "true" and metadata.get("ua.schema") != CONSUMER_METADATA_SCHEMA:
-        return "old_consumer_schema"
-    return None
-
-
-async def ensure_pull_consumer(
-    jetstream: Any,
-    *,
-    stream_name: str,
-    config: Any,
-    logger: logging.Logger,
-) -> None:
-    """Create or update one durable pull consumer, replacing an old push consumer."""
-
-    from nats.js.errors import NotFoundError
-
-    durable = str(config.durable_name)
-    try:
-        info = await jetstream.consumer_info(stream_name, durable)
-    except NotFoundError:
-        info = None
-    if info is not None:
-        reason = consumer_needs_replacement(info.config)
-        if reason is not None:
-            logger.warning(
-                "Replacing a NATS consumer left by an older release; its stored "
-                "messages stay in the stream. event=nats_consumer_replaced "
-                "stream_name=%s consumer_name=%s reason=%s num_pending=%s num_ack_pending=%s",
-                stream_name,
-                durable,
-                reason,
-                getattr(info, "num_pending", None),
-                getattr(info, "num_ack_pending", None),
-            )
-            with contextlib.suppress(NotFoundError):
-                await jetstream.delete_consumer(stream_name, durable)
-    # Create, or update the editable fields (acknowledgement wait, delivery
-    # limit, metadata) of an existing pull consumer in place.
-    await jetstream.add_consumer(stream_name, config=config)
 
 
 async def consumer_drain_state(
@@ -259,9 +184,8 @@ class PullRunner:
         logger: logging.Logger,
         is_connected: Optional[Callable[[], bool]] = None,
         is_closed: Optional[Callable[[], bool]] = None,
-        set_aside: Optional[Callable[[Any, str, str], Awaitable[bool]]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
-        bind_only: bool = False,
+        bind_only: bool = True,
         on_handler_error: Optional[Callable[[Any, Exception], Awaitable[str]]] = None,
         is_draining: Optional[Callable[[], bool]] = None,
     ) -> None:
@@ -285,19 +209,13 @@ class PullRunner:
         # Recorded when the loop stops on ConnectionClosedError so _loop_done
         # reports the stopped receiver without emitting a duplicate warning.
         self._connection_closed_error: Optional[BaseException] = None
-        # Copies a message to the dead-letter stream before it is ended
-        # (message, reason, error summary -> stored).
-        self._set_aside = set_aside
         # Told when the loop ends without being asked to (subscription name, error).
         self._on_stopped = on_stopped
-        # When True, binds an authority-owned consumer via pull_subscribe_bind without
-        # ever calling ensure_pull_consumer / add_consumer (protocol 1 durable queues).
+        # Protocol 1 consumers are authority-owned and always bound via pull_subscribe_bind.
         self._bind_only = bool(bind_only)
         # Optional protocol-specific handler-error containment (replaces default return_or_end).
         self._on_handler_error = on_handler_error
-        # When the last request ended (monotonic clock). How long the receiver
-        # then asked for nothing tells whether NATS removed a process-owned
-        # consumer for inactivity (_recover_from_fetch_error).
+        # When the last request ended (monotonic clock).
         self._last_request_ended_at: Optional[float] = None
 
     @property
@@ -386,14 +304,10 @@ class PullRunner:
             await self.unsubscribe()
 
     async def start(self) -> None:
-        """Make sure the consumer exists (unless ``bind_only``), bind to it and start asking."""
+        """Bind to the authority-owned durable pull consumer and start asking."""
 
         self._stopping = False
         self._connection_closed_error = None
-        if not self._bind_only:
-            await ensure_pull_consumer(
-                self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
-            )
         self._subscription = await self._js.pull_subscribe_bind(
             durable=self.durable_name, stream=self._stream_name
         )
@@ -570,16 +484,9 @@ class PullRunner:
             if self._on_handler_error is not None:
                 outcome = await self._on_handler_error(message, exc)
             else:
-                set_aside = self._set_aside
-                error_type = type(exc).__name__
                 outcome = await return_or_end(
                     message,
                     max_deliver=self._max_deliver,
-                    set_aside=(
-                        (lambda: set_aside(message, REASON_HANDLER_FAILED, error_type))
-                        if set_aside is not None
-                        else None
-                    ),
                     is_disconnected=lambda: not self._is_connected(),
                 )
             self._logger.error(
@@ -664,12 +571,8 @@ class PullRunner:
         await asyncio.sleep(delay)
         if not consumer_gone or self._stopping or self._is_closing() or not self._is_connected():
             return False
-        # Rebind (and recreate only when this process owns the consumer); stored messages remain.
+        # Rebind to the authority-owned pull consumer; stored messages remain.
         try:
-            if not self._bind_only:
-                await ensure_pull_consumer(
-                    self._js, stream_name=self._stream_name, config=self._config, logger=self._logger
-                )
             old = self._subscription
             self._subscription = await self._js.pull_subscribe_bind(
                 durable=self.durable_name, stream=self._stream_name
@@ -677,39 +580,18 @@ class PullRunner:
             if old is not None:
                 with contextlib.suppress(Exception):
                     await old.unsubscribe()
-            if self._bind_only:
-                self._logger.info(
-                    "Rebound to authority-owned NATS consumer after fetch error. "
-                    "event=nats_pull_consumer_rebound subscription=%s consumer_name=%s",
-                    self.name,
-                    self.durable_name,
-                )
-            elif expected:
-                self._logger.info(
-                    "Recreated this process's NATS consumer, which NATS removed after it asked for nothing "
-                    "for its inactivity limit; expected while a receiver is full or idle, and its messages "
-                    "stayed in the stream. event=nats_pull_consumer_recreated subscription=%s consumer_name=%s "
-                    "expected=true inactive_threshold_seconds=%s seconds_since_last_request=%s",
-                    self.name,
-                    self.durable_name,
-                    getattr(self._config, "inactive_threshold", None),
-                    None if quiet is None else round(quiet, 1),
-                )
-            else:
-                self._logger.warning(
-                    "Recreated a NATS consumer that was removed while this receiver was asking for messages, "
-                    "or that is lasting; its messages stayed in the stream. event=nats_pull_consumer_recreated "
-                    "subscription=%s consumer_name=%s expected=false seconds_since_last_request=%s",
-                    self.name,
-                    self.durable_name,
-                    None if quiet is None else round(quiet, 1),
-                )
+            self._logger.info(
+                "Rebound to authority-owned NATS consumer after fetch error. "
+                "event=nats_pull_consumer_rebound subscription=%s consumer_name=%s",
+                self.name,
+                self.durable_name,
+            )
         except Exception as recreate_exc:
             if _is_connection_closed(recreate_exc):
                 self._stop_on_connection_closed(recreate_exc)
                 return True
             self._logger.exception(
-                "Could not recreate a NATS consumer; retrying. "
+                "Could not rebind NATS consumer; retrying. "
                 "event=nats_pull_consumer_recreate_failed subscription=%s consumer_name=%s",
                 self.name,
                 self.durable_name,

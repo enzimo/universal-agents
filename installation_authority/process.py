@@ -27,7 +27,6 @@ from custom_messages.wire.queues import QueueLimits
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.joining import certificate_agent_types
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
-from custom_transport.subjects import NatsSubjectMapper
 from custom_transport.unexpected_close import DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS, UnexpectedCloseSignal
 from installation_authority.refusals import AuthorityStartRefused
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
@@ -93,7 +92,7 @@ async def run_installation_authority(config: GatewayInstanceConfig) -> None:
     # check (AuthorityDisconnected) would otherwise notice only at the next minute's tick.
     unexpected_close = UnexpectedCloseSignal(force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS)
     adapter = NatsTransportAdapter(config=transport_config(config),
-                                   mapper=NatsSubjectMapper(team_id=config.manager.team_id), logger=_LOGGER,
+                                   team_id=config.manager.team_id, logger=_LOGGER,
                                    on_unexpected_close=unexpected_close.make_handler(
                                        _LOGGER, event="installation_authority_nats_close", stop=stop.set))
     loop = asyncio.get_running_loop()

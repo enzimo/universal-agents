@@ -137,10 +137,9 @@ class GatewayDeferredDeliveryApplication:
         if hasattr(self._protocol1_work, "connected"):
             return not bool(getattr(self._protocol1_work, "connected"))
         manager = self._manager
-        if hasattr(manager, "_runtime") or hasattr(manager, "_outbound_transport"):
-            if getattr(manager, "_runtime", None) is None and getattr(manager, "_outbound_transport", None) is None:
-                return False
-        return not bool(getattr(manager, "outbound_connected", getattr(manager, "connected", True)))
+        if hasattr(manager, "_runtime") and getattr(manager, "_runtime", None) is None:
+            return False
+        return not bool(getattr(manager, "connected", True))
 
     def _log_dropped_receipt(
         self,

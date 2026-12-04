@@ -59,6 +59,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -72,13 +73,6 @@ from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.enums import RequesterType
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
-from custom_transport.nats_topology import (
-    jetstream_context,
-    jetstream_delete_consumer,
-    jetstream_delete_message,
-    jetstream_next_message,
-    jetstream_stream_info,
-)
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
     JS_ERR_STREAM_NOT_FOUND,
@@ -91,7 +85,6 @@ from custom_transport.protocol1.work_blobs import (
     sha256_hex_from_b64url,
     validate_protocol1_media_type,
 )
-from custom_transport.subjects import NatsSubjectMapper, encode_durable_name
 from installation_authority.expected_hosts import (
     GATEWAY_ROLE,
     read_expected_hosts,
@@ -1631,6 +1624,78 @@ def _parse_msg_time(raw_time: Any, fallback: datetime) -> datetime:
     return fallback
 
 
+_SAFE_LEGACY_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _legacy_subject_token(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "_"
+    token = _SAFE_LEGACY_TOKEN_RE.sub("_", raw).strip("_")
+    return token or "_"
+
+
+def _legacy_durable_name(value: str) -> str:
+    return _legacy_subject_token(value).replace(".", "_").replace("*", "_").replace(">", "_")
+
+
+def _legacy_prefix(team_id: str, subject_prefix: str | None) -> str:
+    configured = str(subject_prefix or "").strip() or team_id
+    return ".".join(_legacy_subject_token(part) for part in configured.split(".") if part)
+
+
+def legacy_work_stream_name(team_id: str, subject_prefix: str | None = None) -> str:
+    """Return the pre-protocol-1 ``<PREFIX>_WORK`` stream name matching the deleted NatsSubjectMapper."""
+
+    return _legacy_durable_name(f"{_legacy_prefix(team_id, subject_prefix)}_WORK").upper()
+
+
+def legacy_dead_letter_stream_name(team_id: str, subject_prefix: str | None = None) -> str:
+    """Return the pre-protocol-1 ``<PREFIX>_DEAD_LETTER`` stream name matching the deleted NatsSubjectMapper."""
+
+    return _legacy_durable_name(f"{_legacy_prefix(team_id, subject_prefix)}_DEAD_LETTER").upper()
+
+
+def _jetstream_context(nc: Any) -> Any:
+    return nc.jetstream()
+
+
+async def _jetstream_stream_info(js: Any, stream_name: str) -> Any:
+    return await js.stream_info(stream_name)
+
+
+async def _jetstream_next_message(
+    js: Any,
+    stream_name: str,
+    *,
+    seq: int,
+    subject: str = ">",
+) -> Any:
+    return await js.get_msg(stream_name, seq=seq, subject=subject, next=True)
+
+
+async def _jetstream_delete_message(js: Any, stream_name: str, seq: int) -> Any:
+    return await js.delete_msg(stream_name, seq)
+
+
+async def _jetstream_delete_consumer(js: Any, stream_name: str, consumer_name: str) -> Any:
+    return await js.delete_consumer(stream_name, consumer_name)
+
+
+async def _jetstream_delete_stream(js: Any, stream_name: str) -> bool:
+    """Delete ``stream_name`` if it exists; return True when deleted, False if already absent."""
+
+    try:
+        await js.delete_stream(stream_name)
+    except NotFoundError:
+        return False
+    except APIError as exc:
+        if getattr(exc, "err_code", None) == JS_ERR_STREAM_NOT_FOUND:
+            return False
+        raise
+    return True
+
+
 async def _scan_stream_messages(
     js: Any,
     *,
@@ -1641,7 +1706,7 @@ async def _scan_stream_messages(
     """Read ``stream_name`` and return ``(moved_messages, stream_exists)``."""
 
     try:
-        info = await jetstream_stream_info(js, stream_name)
+        info = await _jetstream_stream_info(js, stream_name)
     except NotFoundError:
         return [], False
     except APIError as exc:
@@ -1660,7 +1725,7 @@ async def _scan_stream_messages(
     cursor = first_seq
     while cursor <= last_seq:
         try:
-            raw_msg = await jetstream_next_message(js, stream_name, seq=cursor, subject=">")
+            raw_msg = await _jetstream_next_message(js, stream_name, seq=cursor, subject=">")
         except NotFoundError:
             break
         except APIError as exc:
@@ -1702,7 +1767,7 @@ async def _check_dlq_room(
         return
     dlq_stream = f"UA1_DLQ_{team_id}"
     try:
-        info = await jetstream_stream_info(js, dlq_stream)
+        info = await _jetstream_stream_info(js, dlq_stream)
     except (NotFoundError, APIError) as exc:
         raise DeadLetterRoomInsufficientError(
             f"Cannot set aside {len(moved_messages)} old queued message(s): dead-letter stream "
@@ -1729,20 +1794,20 @@ async def _check_dlq_room(
 
 
 async def _delete_obsolete_lead_consumers(
-    js: Any, *, work_stream: str, team_id: str, mapper: NatsSubjectMapper
+    js: Any, *, work_stream: str, team_id: str, prefix: str
 ) -> int:
     """Delete the obsolete ``lead_<team>`` consumer(s) on ``<prefix>_WORK`` if present."""
 
     candidate_names = {
-        mapper.durable_name(f"lead_{team_id}"),
-        mapper.durable_name(team_id),
-        encode_durable_name(f"lead_{team_id}"),
+        _legacy_durable_name(f"{prefix}_lead_{team_id}"),
+        _legacy_durable_name(f"{prefix}_{team_id}"),
+        _legacy_durable_name(f"lead_{team_id}"),
         f"lead_{team_id}",
     }
     deleted = 0
     for consumer_name in sorted(candidate_names):
         try:
-            await jetstream_delete_consumer(js, work_stream, consumer_name)
+            await _jetstream_delete_consumer(js, work_stream, consumer_name)
             deleted += 1
             LOGGER.info(
                 "Deleted obsolete pre-6a lead consumer on legacy work stream. "
@@ -1779,14 +1844,11 @@ async def drain_legacy_work_stream_with_host(
     """
 
     moment = _utc(now) if now is not None else datetime.now(timezone.utc)
-    mapper = NatsSubjectMapper(
-        team_id=team_id,
-        subject_prefix=str(subject_prefix or ""),
-        user_queue_name=user_queue_name,
-    )
-    work_stream = mapper.work_stream_name()
+    del user_queue_name
+    prefix = _legacy_prefix(team_id, subject_prefix)
+    work_stream = legacy_work_stream_name(team_id, subject_prefix)
     moved_messages, stream_exists = await _scan_stream_messages(
-        js, stream_name=work_stream, prefix=mapper.prefix, fallback_now=moment
+        js, stream_name=work_stream, prefix=prefix, fallback_now=moment
     )
     if not stream_exists:
         return 0, 0, []
@@ -1824,7 +1886,7 @@ async def drain_legacy_work_stream_with_host(
         if on_issue_set_aside is not None:
             on_issue_set_aside(issue)
         # Delete the exact sequence ONLY after set-aside and pending-report persistence succeeded.
-        await jetstream_delete_message(js, work_stream, msg.seq)
+        await _jetstream_delete_message(js, work_stream, msg.seq)
         set_aside_count += 1
         issues.append(issue)
         LOGGER.info(
@@ -1840,7 +1902,7 @@ async def drain_legacy_work_stream_with_host(
         )
 
     deleted_consumers = await _delete_obsolete_lead_consumers(
-        js, work_stream=work_stream, team_id=team_id, mapper=mapper
+        js, work_stream=work_stream, team_id=team_id, prefix=prefix
     )
     return set_aside_count, deleted_consumers, issues
 
@@ -1875,20 +1937,16 @@ async def _drain_legacy_work_stream_live(
     )
     adapter = NatsTransportAdapter(
         config=cfg,
-        mapper=NatsSubjectMapper(team_id=team_id, subject_prefix=transport.subject_prefix),
+        team_id=team_id,
         logger=LOGGER,
     )
     await adapter.connect()
     try:
-        js = jetstream_context(adapter.nats_connection)
-        mapper = NatsSubjectMapper(
-            team_id=team_id,
-            subject_prefix=transport.subject_prefix,
-            user_queue_name=config.manager.response_queue_name,
-        )
+        js = _jetstream_context(adapter.nats_connection)
+        work_stream = legacy_work_stream_name(team_id, transport.subject_prefix)
         # Fast check before joining installation-authority: if <prefix>_WORK does not exist, skip join.
         try:
-            await jetstream_stream_info(js, mapper.work_stream_name())
+            await _jetstream_stream_info(js, work_stream)
         except NotFoundError:
             return 0, 0, []
         except APIError as exc:

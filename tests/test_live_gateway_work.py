@@ -1557,12 +1557,14 @@ async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_move
     from custom_messages.enums import RequesterType
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from docker import message_hosts
-    from custom_transport.nats_adapter import NatsTransportConfig
-    from custom_transport.nats_topology import NatsStreamTopology
     from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
-    from custom_transport.subjects import NatsSubjectMapper
     from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-    from instance_upgrades.gateway_work import _drain_legacy_work_stream_live
+    from instance_upgrades.gateway_work import (
+        _drain_legacy_work_stream_live,
+        _legacy_durable_name,
+        _legacy_prefix,
+        legacy_work_stream_name,
+    )
     from tests.own_nats_server import own_nats_server
     from tests.queue_limits_support import TEST_QUEUE_LIMITS
     from tests.test_live_message_contract import nats_server
@@ -1602,30 +1604,26 @@ async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_move
             await authority.start(auth_nc, teams=[team_id])
             js = auth_nc.jetstream()
 
-            # Create legacy <prefix>_WORK stream with exact production topology and populate
-            # 2 moved step-6a messages + 1 non-moved message.
-            mapper = NatsSubjectMapper(
-                team_id=team_id,
-                subject_prefix=config.transport.subject_prefix,
-                user_queue_name=config.manager.response_queue_name,
+            # Create legacy <prefix>_WORK stream and populate 2 moved step-6a messages + 1 non-moved message.
+            prefix = _legacy_prefix(team_id, config.transport.subject_prefix)
+            work_stream = legacy_work_stream_name(team_id, subject_prefix=config.transport.subject_prefix)
+            await js.add_stream(
+                name=work_stream,
+                subjects=[
+                    f"{prefix}.lead.work",
+                    f"{prefix}.agent.*.work",
+                    f"{prefix}.agent.*.control",
+                    f"{prefix}.type.*.work",
+                    f"{prefix}.gateway.*.response",
+                ],
             )
-            work_stream = mapper.work_stream_name()
-            topology = NatsStreamTopology(
-                NatsTransportConfig(
-                    servers=[broker_url],
-                    subject_prefix=config.transport.subject_prefix,
-                    jetstream_enabled=True,
-                ),
-                mapper,
-            )
-            await topology.reconcile(js, logging.getLogger("test.live.drain"))
             # Obsolete pre-6a lead durable consumer on <prefix>_WORK.
-            lead_consumer = mapper.durable_name(f"lead_{team_id}")
+            lead_consumer = _legacy_durable_name(f"{prefix}_lead_{team_id}")
             await js.add_consumer(
                 work_stream,
                 config=ConsumerConfig(
                     durable_name=lead_consumer,
-                    filter_subject=f"{mapper.prefix}.lead.work",
+                    filter_subject=f"{prefix}.lead.work",
                     ack_policy=AckPolicy.EXPLICIT,
                 ),
             )
@@ -1679,13 +1677,13 @@ async def test_live_drain_legacy_work_stream_sets_aside_moved_and_keeps_non_move
                 ),
             )
 
-            await js.publish(mapper.route_subject(lead_id), moved_user_task.model_dump_json().encode("utf-8"))
+            await js.publish(f"{prefix}.agent.{lead_id}.work", moved_user_task.model_dump_json().encode("utf-8"))
             await js.publish(
-                mapper.route_subject(config.manager.response_queue_name),
+                f"{prefix}.gateway.{config.manager.response_queue_name}.response",
                 moved_notify.model_dump_json().encode("utf-8"),
             )
             await js.publish(
-                mapper.route_subject(worker_id),
+                f"{prefix}.agent.{worker_id}.work",
                 non_moved_agent_task.model_dump_json().encode("utf-8"),
             )
 

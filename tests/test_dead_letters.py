@@ -1,55 +1,29 @@
-"""Set-aside (dead-letter) messages, the team lead's report on them, and stopped receivers.
-
-Since 0.8.1 a receiver ends a message it cannot read or handle on its last
-allowed delivery. Before ending it, the receiver now copies it to the
-dead-letter stream (kept three days), the team lead tells administrators in
-their Inbox and the owner's chat, and a receive loop that ends anyway is shown
-on the Status page. Fake NATS objects here; ``test_live_undecodable_messages``
-checks the copies against a real server.
-"""
+"""Stopped-receiver observability on protocol 1 and final-delivery settlement helpers."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from assistant_gateway.config import GatewayInstanceConfig
+from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
+from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.status_findings import agent_status_findings
 from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_transport.base import FetchPolicy
-from custom_transport.dead_letters import (
-    HEADER_COPY_ID,
-    HEADER_MESSAGE_CLASS,
-    HEADER_REASON,
-    HEADER_RECEIVER,
-    HEADER_RAW_SUBJECT,
-    REASON_HANDLER_FAILED,
-    REASON_UNDECODABLE,
-    StoppedReceiver,
-)
-from custom_transport.nats_adapter import NatsTransportConfig
+from custom_transport.dead_letters import StoppedReceiver
+from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.nats_pull import ENDED, RETURNED, PullRunner, return_or_end
-from custom_transport.nats_topology import (
-    DEAD_LETTER_MAX_AGE_SECONDS,
-    DEAD_LETTER_MAX_BYTES,
-    NatsStreamTopology,
-)
-from custom_transport.subjects import NatsSubjectMapper
-from release_version import release_version
-from tests.test_nats_pull_delivery import (
-    _adapter,
-    _failing_runner,
-    _JsMessage,
-    _run_briefly,
-    _Subscription,
-    _valid_envelope_json,
-)
+from tests.test_nats_pull_delivery import _JsMessage, _Subscription
 
-# -- Ending a message copies it first -------------------------------------------------
+# -- Ending a message on its last delivery --------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -71,121 +45,6 @@ async def test_a_message_still_ends_when_setting_it_aside_fails() -> None:
     outcome = await return_or_end(last, max_deliver=3, set_aside=AsyncMock(side_effect=RuntimeError("down")))
 
     assert outcome == ENDED and last.terminated
-
-
-@pytest.mark.asyncio
-async def test_a_handler_that_fails_on_the_last_delivery_sets_the_message_aside() -> None:
-    last = _JsMessage("bad", delivered=5)
-    runner = _failing_runner(_Subscription([[last]]), fail_on={"bad"}, handled=[], max_deliver=5)
-    calls: list[tuple] = []
-
-    async def set_aside(message, reason, error) -> bool:
-        calls.append((message.name, reason, error))
-        return True
-
-    runner._set_aside = set_aside
-    await _run_briefly(runner)
-
-    assert calls == [("bad", REASON_HANDLER_FAILED, "RuntimeError")]
-    assert last.terminated
-
-
-# -- The copy -------------------------------------------------------------------------
-
-
-class _PublishingJetStream:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.published: list[tuple[str, bytes, dict]] = []
-        self.error = error
-
-    async def publish(self, subject, payload, headers=None):
-        if self.error is not None:
-            raise self.error
-        self.published.append((subject, payload, dict(headers or {})))
-
-
-@pytest.mark.asyncio
-async def test_an_unreadable_message_is_copied_with_why_and_from_where(caplog) -> None:
-    import json
-
-    document = _valid_envelope_json()
-    document["msg_content"] = {"message_class": "FutureMessageV9", "secret_detail": "do-not-log-me"}
-    payload = json.dumps(document).encode()
-    adapter = _adapter()
-    adapter._js = _PublishingJetStream()
-    adapter._nc = SimpleNamespace(max_payload=1024 * 1024, is_connected=True)
-    message = _JsMessage("unknown", data=payload, delivered=5, subject="team_t.agent.agent_a.work")
-    message.headers = {"Nats-Msg-Id": "original-id", "trace": "t-1"}
-    message.metadata.stream = "TEAM_T_WORK"
-
-    with caplog.at_level(logging.WARNING, logger="test.adapter"):
-        await adapter._decode_or_settle(
-            message,
-            subscription_name="mailbox",
-            logical_route="agent_a",
-            max_deliver=5,
-            ack_wait_seconds=30.0,
-            jetstream=True,
-        )
-
-    [(raw_subject, copied, original_headers), (subject, diagnostic_body, headers)] = adapter._js.published
-    assert raw_subject == adapter.mapper.dead_letter_raw_subject(headers[HEADER_COPY_ID])
-    assert subject == adapter.mapper.dead_letter_notice_subject(headers[HEADER_COPY_ID])
-    assert copied == payload
-    assert original_headers == {"trace": "t-1"}
-    assert diagnostic_body == b""
-    assert headers[HEADER_RAW_SUBJECT] == raw_subject
-    assert headers["Nats-Msg-Id"] == f"dead-letter:{headers[HEADER_COPY_ID]}"
-    assert headers[HEADER_REASON] == REASON_UNDECODABLE
-    assert headers[HEADER_MESSAGE_CLASS] == "FutureMessageV9"
-    assert headers[HEADER_RECEIVER] == "mailbox"
-    assert headers["UA-Release"] == release_version()
-    assert headers["message_id"] == document["msg_header"]["message_id"]
-    assert message.terminated
-    text = next(r.getMessage() for r in caplog.records if "event=nats_message_dead_lettered" in r.getMessage())
-    assert "do-not-log-me" not in text
-
-
-@pytest.mark.asyncio
-async def test_a_copy_that_cannot_be_stored_is_logged_and_the_message_still_ends(caplog) -> None:
-    adapter = _adapter()
-    adapter._js = _PublishingJetStream(error=RuntimeError("stream full"))
-    adapter._nc = SimpleNamespace(max_payload=1024 * 1024, is_connected=True)
-    message = _JsMessage("garbage", data=b"{not json", delivered=5)
-
-    with caplog.at_level(logging.ERROR, logger="test.adapter"):
-        await adapter._decode_or_settle(
-            message, subscription_name="mailbox", logical_route="agent_a", max_deliver=5,
-            ack_wait_seconds=30.0, jetstream=True,
-        )
-
-    assert message.terminated
-    assert any("event=nats_dead_letter_failed" in r.getMessage() for r in caplog.records)
-
-
-def test_diagnostics_and_raw_messages_have_distinct_subjects() -> None:
-    mapper = NatsSubjectMapper(team_id="team_t")
-
-    assert mapper.dead_letter_raw_subject("copy-1") == "team_t.deadletter.raw.copy-1"
-    assert mapper.dead_letter_notice_subject("copy-1") == "team_t.deadletter.notice.copy-1"
-    assert mapper.dead_letter_notice_subjects() == "team_t.deadletter.notice.*"
-
-
-def test_the_dead_letter_stream_keeps_copies_three_days_within_a_size_limit() -> None:
-    from nats.js.api import RetentionPolicy
-
-    topology = NatsStreamTopology(NatsTransportConfig(), NatsSubjectMapper(team_id="team_t"))
-    streams = {stream.name: stream for stream in topology.specifications()}
-    dead_letters = streams[topology.mapper.dead_letter_stream_name()]
-
-    assert dead_letters.subjects == ["team_t.deadletter.>"]
-    assert dead_letters.retention is RetentionPolicy.LIMITS
-    assert dead_letters.max_age == DEAD_LETTER_MAX_AGE_SECONDS == 3 * 24 * 60 * 60
-    assert dead_letters.max_bytes == DEAD_LETTER_MAX_BYTES
-    assert dead_letters.max_msgs_per_subject == 1
-    # No other stream may claim the copies' subjects.
-    others = [s for name, s in streams.items() if name != dead_letters.name]
-    assert not any(subject.startswith("team_t.deadletter") for stream in others for subject in stream.subjects)
 
 
 # -- A receive loop that stops --------------------------------------------------------
@@ -241,8 +100,12 @@ async def test_a_loop_asked_to_stop_is_not_reported() -> None:
 def test_agents_and_the_gateway_show_a_stopped_receiver_as_a_problem() -> None:
     receiver = StoppedReceiver(subscription="mailbox", stopped_at=datetime.now(timezone.utc), error_type="KeyError")
     agent = SimpleNamespace(
-        named_agent_type="TeamArchitect", name="Nova", team_id="team_t", is_team_lead=True,
-        _memory_graph_degraded_reason="", _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
+        named_agent_type="TeamArchitect",
+        name="Nova",
+        team_id="team_t",
+        is_team_lead=True,
+        _memory_graph_degraded_reason="",
+        _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
         _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
         team_comms=SimpleNamespace(nats_adapter=SimpleNamespace(stopped_receivers=lambda: (receiver,))),
     )
@@ -266,3 +129,148 @@ async def test_the_gateway_status_page_lists_its_own_stopped_receivers(tmp_path)
 
     assert "receiver_stopped:Gateway:gateway_responses" in [finding.finding_id for finding in report.findings]
 
+
+# -- Protocol 1 stopped-receiver wiring (A4, C02) ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_protocol1_gateway_bridge_reports_stopped_edge_receiver_to_status_page(tmp_path) -> None:
+    from tests.test_status_page import _config, _page
+
+    gw_config = GatewayInstanceConfig.create(
+        instance_name="stopped_gw",
+        instance_root=str(tmp_path / "gw"),
+        team_id="team_t",
+        timezone="UTC",
+        manager_agent_id="lead_1",
+    )
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(gw_config)
+    bridge = GatewayProtocol1WorkBridge(
+        team_id="team_t",
+        edge_ids=("web",),
+        outbox=SimpleNamespace(),
+        replay_ledger=SimpleNamespace(receiver_scope="gateway:gw:team_t", lookup=lambda *_a, **_kw: None),
+        projection=SimpleNamespace(),
+        requests=SimpleNamespace(),
+        manager_client=SimpleNamespace(),
+        identity_provider=lambda: SimpleNamespace(),
+        admin_targets_resolver=lambda: (),
+        on_stopped=runtime.record_stopped_receiver,
+    )
+    [edge_rx] = bridge.build_edge_receivers(
+        js=SimpleNamespace(),
+        live=SimpleNamespace(),
+        dead_letter_setter=AsyncMock(),
+        installation="inst_1",
+        runtime_id="gateway",
+    )
+
+    async def boom() -> None:
+        raise RuntimeError("edge receiver failed")
+
+    task = asyncio.create_task(boom())
+    await asyncio.gather(task, return_exceptions=True)
+    edge_rx._runner._loop_done(task)
+
+    stopped = runtime.stopped_receivers()
+    assert len(stopped) == 1
+    assert stopped[0].subscription == "p1:edge:team_t:web"
+    assert stopped[0].error_type == "RuntimeError"
+
+    page = _page(_config(tmp_path))
+    page._stopped_receivers = runtime.stopped_receivers
+    report = await page.report()
+    assert "receiver_stopped:Gateway:p1:edge:team_t:web" in [finding.finding_id for finding in report.findings]
+
+
+@pytest.mark.asyncio
+async def test_protocol1_agent_bridge_reports_own_receivers_but_not_gone_agent_drains() -> None:
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id="team_t")
+    bridge = AgentProtocol1WorkBridge(
+        team_id="team_t",
+        agent_id="worker_1",
+        pool_agent_type="Researcher",
+        outbox=SimpleNamespace(),
+        replay_ledger=SimpleNamespace(receiver_scope="lead:team_t", lookup=lambda *_a, **_kw: None),
+        identity_provider=lambda: SimpleNamespace(),
+        on_task_request=AsyncMock(),
+        on_stopped=adapter.record_stopped_receiver,
+    )
+
+    control_rx, inbox_rx = bridge.build_receivers(
+        js=SimpleNamespace(),
+        live=SimpleNamespace(),
+        dead_letter_setter=AsyncMock(),
+        installation="inst_1",
+        runtime_id="worker-host",
+    )
+    pool_rx = bridge.build_pool_receiver(
+        js=SimpleNamespace(),
+        live=SimpleNamespace(),
+        dead_letter_setter=AsyncMock(),
+        installation="inst_1",
+        runtime_id="worker-host",
+    )
+    assert pool_rx is not None
+    assert control_rx._on_stopped == adapter.record_stopped_receiver
+    assert inbox_rx._on_stopped == adapter.record_stopped_receiver
+    assert pool_rx._on_stopped == adapter.record_stopped_receiver
+
+    # Gone-agent drain pairs must NOT carry on_stopped so transient drain retries
+    # never leave permanent stale Status-page problems (C02).
+    gone_control_rx, gone_inbox_rx = bridge._build_pair(
+        target_agent_id="gone_lead_0",
+        js=SimpleNamespace(),
+        live=SimpleNamespace(),
+        dead_letter_setter=AsyncMock(),
+        installation="inst_1",
+        runtime_id="worker-host",
+        partition_count=96,
+        taken_over=True,
+    )
+    assert gone_control_rx._on_stopped is None
+    assert gone_inbox_rx._on_stopped is None
+
+    async def boom() -> None:
+        raise ValueError("pool loop died")
+
+    task = asyncio.create_task(boom())
+    await asyncio.gather(task, return_exceptions=True)
+    pool_rx._runner._loop_done(task)
+
+    agent = SimpleNamespace(
+        named_agent_type="Researcher",
+        name="Ada",
+        team_id="team_t",
+        is_team_lead=False,
+        _memory_graph_degraded_reason="",
+        _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
+        _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
+        team_comms=SimpleNamespace(nats_adapter=adapter),
+    )
+    findings = [item for item in agent_status_findings(agent) if item.finding_id.startswith("receiver_stopped")]
+    assert len(findings) == 1
+    assert findings[0].finding_id == "receiver_stopped:Researcher (Ada):p1:pool:team_t:Researcher:worker_1"
+    assert "ValueError" in (findings[0].details or "")
+
+
+def test_adapter_stopped_receivers_is_thread_safe() -> None:
+    adapter = NatsTransportAdapter(config=NatsTransportConfig(), team_id="team_t")
+    errors: list[BaseException] = []
+
+    def writer(worker_idx: int) -> None:
+        try:
+            for item_idx in range(50):
+                adapter.record_stopped_receiver(f"sub_{worker_idx}_{item_idx}", RuntimeError("boom"))
+                _ = adapter.stopped_receivers()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(idx,)) for idx in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    assert errors == []
+    assert len(adapter.stopped_receivers()) == 200

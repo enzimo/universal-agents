@@ -2784,7 +2784,6 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost
-    from custom_transport.subjects import NatsSubjectMapper
     from docker.launch_headless import terminate_process
     from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
     from team_services.serving import serving_process
@@ -2916,7 +2915,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
                             jetstream_enabled=False,
                             reply_inbox_runtime=runtime_name,
                         )
-                        adapter = NatsTransportAdapter(config=cfg, mapper=NatsSubjectMapper(team_id=TEAM))
+                        adapter = NatsTransportAdapter(config=cfg, team_id=TEAM)
                         await adapter.connect()
                         host = MessageHost(config.layout, profile, adapter.nats_connection)
                         live = await host.start(report=False)

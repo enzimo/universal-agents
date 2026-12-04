@@ -122,8 +122,6 @@ async def drain_agent(
         report = getattr(agent, "_report_record_state", None)
         if callable(report):
             report()
-    # Startup may have been subscribing when the drain began; a repeat leaves those queues too.
-    state.left_queues += await _leave_shared_queues(agent)
     # A5: Immediately stop protocol 1 pool pulling (inbox_ready also halts protocol 1 inbox pulls
     # while keeping control~<agent> open for stops, steers, and custody updates).
     bridge = getattr(agent, "_protocol1_work_bridge", None)
@@ -169,18 +167,6 @@ async def drain_agent(
             partial(_wind_down_after_running_turns, agent, state, exit_on_complete=worker),
             name=f"{agent.id}:contract_drain",
         )
-
-
-async def _leave_shared_queues(agent: Any) -> int:
-    from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE
-
-    ensure_adapter = getattr(agent, "_ensure_nats_transport_adapter", None)
-    if not callable(ensure_adapter):
-        return 0
-    adapter = ensure_adapter()
-    if adapter is None:
-        return 0
-    return int(await adapter.unsubscribe_consumer_role(NAMED_WORKER_CONSUMER_ROLE))
 
 
 async def _wind_down_after_running_turns(

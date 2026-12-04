@@ -839,12 +839,11 @@ def _fake_live_host(js: _FakeStreamJS) -> Any:
 
 @pytest.mark.asyncio
 async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_untouched() -> None:
-    from custom_transport.subjects import NatsSubjectMapper
+    from instance_upgrades.gateway_work import _legacy_durable_name, _legacy_prefix
 
-    prefix = TEAM
+    prefix = _legacy_prefix(TEAM, None)
     work_stream = f"{TEAM.upper()}_WORK"
-    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix=prefix)
-    real_lead_consumer = mapper.durable_name(f"lead_{TEAM}")
+    real_lead_consumer = _legacy_durable_name(f"{prefix}_lead_{TEAM}")
 
     real_user_task_env = MessageEnvelope(
         msg_content=Task(task_id="t_req_1", task_type=MessageMetaType.REQUEST, description="hello"),
@@ -1516,8 +1515,12 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
     """Verify F4 (_row_values on DatabaseRow), F5 (real 'user_req' envelopes on agent subject),
     F6 (mapper.durable_name(f'lead_{team_id}') across prefixes), and F22 (AutomationMessage cleanup)."""
 
-    from custom_transport.subjects import NatsSubjectMapper
-    from instance_upgrades.gateway_work import _delete_obsolete_lead_consumers, _row_values
+    from instance_upgrades.gateway_work import (
+        _delete_obsolete_lead_consumers,
+        _legacy_durable_name,
+        _row_values,
+        legacy_work_stream_name,
+    )
     from storage.postgres_connection import DatabaseRow
 
     # F4: _row_values extracts positional values from PostgreSQL DatabaseRow mappings (not column names).
@@ -1557,15 +1560,17 @@ async def test_f4_f5_f6_f22_row_values_user_req_lead_consumers_and_automation_me
     )
     assert (moved_q, cls_q) == (True, "TaskQuery")
 
-    # F6: _delete_obsolete_lead_consumers deletes mapper.durable_name(f"lead_{team_id}") across prefixes.
+    # F6: _delete_obsolete_lead_consumers deletes the legacy lead durable consumer across prefixes.
+    from instance_upgrades.gateway_work import _legacy_prefix
+
     for prefix, team_id in (("ua", "team_1"), ("", "team_1"), ("prod.v1", "team-alpha")):
-        mapper = NatsSubjectMapper(team_id=team_id, subject_prefix=prefix or None)
-        actual_pre6a = mapper.durable_name(f"lead_{team_id}")
+        effective_prefix = _legacy_prefix(team_id, prefix or None)
+        actual_pre6a = _legacy_durable_name(f"{effective_prefix}_lead_{team_id}")
         js = _FakeStreamJS()
-        work_stream = mapper.work_stream_name
+        work_stream = legacy_work_stream_name(team_id, subject_prefix=prefix or None)
         js.consumers[work_stream] = {actual_pre6a, "worker_keep"}
         deleted = await _delete_obsolete_lead_consumers(
-            js, work_stream=work_stream, team_id=team_id, mapper=mapper
+            js, work_stream=work_stream, team_id=team_id, prefix=effective_prefix
         )
         assert deleted == 1
         assert js.consumers[work_stream] == {"worker_keep"}

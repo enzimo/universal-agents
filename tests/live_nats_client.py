@@ -20,9 +20,7 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import MessageMetaType
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
 from id_generation import new_id, new_id_suffix
 from runtime_settings.transport import TransportSettings
 
@@ -142,51 +140,18 @@ class LiveNatsClient:
             servers=servers,
             name=f"live-nats-client-{new_id_suffix()}",
         )
-        self.mapper = NatsSubjectMapper(
-            team_id=team_id,
-            subject_prefix=config.subject_prefix,
-            user_queue_name=f"{team_id}_user_interact_queue",
-        )
         self.adapter = NatsTransportAdapter(
             config=config,
-            mapper=self.mapper,
+            team_id=team_id,
             logger=logger,
         )
 
     async def __aenter__(self) -> "LiveNatsClient":
-        await self.adapter.connect(reconcile_topology=True)
+        await self.adapter.connect()
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.adapter.close()
-
-    async def subscribe_route(self, route: str) -> LiveNatsQueue:
-        queue = LiveNatsQueue(route)
-
-        async def handler(delivery) -> None:
-            await queue.push(delivery.envelope)
-            await delivery.ack()
-
-        await self.adapter.subscribe_route(
-            name=f"live-client:{route}",
-            routing_key=route,
-            handler=handler,
-            durable_name=self.mapper.durable_name(new_id("live_client")),
-        )
-        return queue
-
-    async def publish(
-        self,
-        routing_key: str,
-        envelope: MessageEnvelope,
-        *,
-        durable: bool = True,
-    ) -> None:
-        await self.adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(durable=durable),
-        )
 
 
 def _ensure_response_metadata(envelope: MessageEnvelope, default_from_agent_name: str = "user") -> MessageEnvelope:

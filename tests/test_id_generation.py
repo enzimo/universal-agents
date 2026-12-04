@@ -43,10 +43,6 @@ ALLOWED_DIRECT_UUID4_CALLERS = {
         "tests/live_gateway_scenarios.py",
         "run_test_54",
     ),
-    (
-        "tests/test_live_nats_replacement_semantics.py",
-        "test_live_duplicate_nats_message_id_suppresses_duplicate_work",
-    ),
 }
 
 

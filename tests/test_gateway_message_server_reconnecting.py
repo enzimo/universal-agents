@@ -187,53 +187,21 @@ async def test_web_chat_retry_of_a_request_not_sent_while_reconnecting_shows_the
 async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_close_keeps_running(
     tmp_path: Path,
 ) -> None:
-    """F2: TransportClosedBeforeSendError translates to GatewayMessageServerReconnecting and frees run_state,
+    """F2: pre-send GatewayMessageServerReconnecting frees run_state,
     while an ambiguous in-flight ConnectionClosedError leaves run_state='running'."""
 
     from nats.errors import ConnectionClosedError
-    from assistant_gateway.nats_manager_runtime import (
-        NatsGatewayManagerRuntime,
-        NatsGatewayManagerRuntimeSettings,
-    )
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
-    from custom_transport.base import TransportClosedBeforeSendError
 
-    # 1. Pre-send close on NatsGatewayManagerRuntime translates to GatewayMessageServerReconnecting,
-    #    and interactive submission frees run_state when send_task_request raises it.
+    # 1. Pre-send failure on protocol 1 send_task_request frees run_state.
     chat = _Chat(tmp_path)
     chat.config.gateway.users.enabled = False
     chat.restart()
-    runtime = NatsGatewayManagerRuntime(
-        settings=NatsGatewayManagerRuntimeSettings.from_gateway_config(chat.config)
-    )
-    control_envelope = MessageEnvelope(
-        msg_content=ScheduledMessage(
-            schedule_id="sched_close_test",
-            payload=Task(task_id="t_close_test", task_type=MessageMetaType.REQUEST, problem_statement="run"),
-        ),
-        msg_header=MessageHeader(
-            from_agent_id="gateway",
-            to_routing_path="manager_1234",
-            idempotency_key="idem_close_test",
-        ),
-        msg_meta=MessageMeta(msg_correlation_id="corr_close_test"),
-    )
 
-    async def _pre_send_close(**_kwargs):
-        raise TransportClosedBeforeSendError()
-
-    runtime._adapter.publish = _pre_send_close  # type: ignore[method-assign]
-    with pytest.raises(GatewayMessageServerReconnecting):
-        await runtime.publish_durable(control_envelope, routing_key="manager_1234")
-
-    async def _send_via_runtime(_dispatch):
-        await runtime.publish_durable(control_envelope, routing_key="manager_1234")
+    async def _pre_send_close(_dispatch):
+        raise GatewayMessageServerReconnecting()
 
     chat.lead.connected = False
-    chat.p1.bridge.send_task_request = _send_via_runtime  # type: ignore[method-assign]
+    chat.p1.bridge.send_task_request = _pre_send_close  # type: ignore[method-assign]
 
     replies = await chat.person_says("Check quarterly totals")
 
@@ -242,10 +210,10 @@ async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_c
     assert (req.status, req.run_state) == (REQUEST_STATUS_NOT_SENT, RUN_STATE_FINISHED)
 
     # 2. Ambiguous in-flight ConnectionClosedError is NOT translated and keeps run_state='running'.
-    async def _in_flight_close(**_kwargs):
+    async def _in_flight_close(_dispatch):
         raise ConnectionClosedError
 
-    runtime._adapter.publish = _in_flight_close  # type: ignore[method-assign]
+    chat.p1.bridge.send_task_request = _in_flight_close  # type: ignore[method-assign]
     with pytest.raises(ConnectionClosedError):
         await chat.person_says("Second request after in-flight failure")
     req2 = chat.store.list_requests_for_session(chat.session.session_key, limit=1)[0]

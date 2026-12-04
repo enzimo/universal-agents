@@ -58,6 +58,7 @@ class _HandbackBridge:
     def __init__(self, failures: int = 0) -> None:
         self.sent: list[dict[str, object]] = []
         self.failures = failures
+        self.pool_stops = 0
 
     async def send_task_handback(self, **kwargs):
         if self.failures:
@@ -65,6 +66,10 @@ class _HandbackBridge:
             raise RuntimeError("nats unavailable")
         self.sent.append(dict(kwargs))
         return SimpleNamespace(published=True, status="published")
+
+    async def stop_pool_receiver(self) -> bool:
+        self.pool_stops += 1
+        return True
 
     def handbacks(self) -> list[dict[str, object]]:
         return list(self.sent)
@@ -315,7 +320,7 @@ async def test_wind_down_hands_back_running_and_unstarted_work_then_exits(
     )
     await _wait_for_exit(agent)
 
-    assert agent.adapter.roles == ["named_worker"]
+    assert agent._protocol1_work_bridge.pool_stops == 1
     assert turn_cancelled.is_set()
     agent._cancel_task_tree_locally.assert_not_awaited()
     assert agent.team_comms.sent == []
@@ -488,31 +493,6 @@ async def test_a_running_task_whose_answer_was_sent_is_finished_not_handed_back(
     assert not manager.is_execution_cancelled("answered")
 
 
-@pytest.mark.asyncio
-async def test_diverted_delivery_is_acked_when_handed_back_and_refused_on_failure(
-    manager, monkeypatch
-):
-    agent = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)
-    delivery = SimpleNamespace(
-        envelope=_request_envelope("new"), ack=AsyncMock(), nak=AsyncMock()
-    )
-    assert not await wind_down.divert_request_during_wind_down(agent, delivery)
-
-    agent._lease_loss_wind_down = _wind_down_state()
-    assert await wind_down.divert_request_during_wind_down(agent, delivery)
-    delivery.ack.assert_awaited_once()
-
-    failing = SimpleNamespace(
-        envelope=_request_envelope("later"), ack=AsyncMock(), nak=AsyncMock()
-    )
-    agent._lease_loss_wind_down = _wind_down_state()
-    agent._lease_loss_wind_down.deadline = datetime.now(timezone.utc)
-    agent._protocol1_work_bridge = _HandbackBridge(failures=1)
-    assert await wind_down.divert_request_during_wind_down(agent, failing)
-    failing.nak.assert_awaited_once()
-    failing.ack.assert_not_awaited()
-
-
 # --- lead receipt -----------------------------------------------------------
 
 
@@ -630,12 +610,12 @@ async def test_shutdown_stops_and_joins_the_wind_down(manager, monkeypatch):
     agent._pending_work_timers = set()
     leaving, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_unsubscribe(role):
+    async def slow_stop_pool():
         leaving.set()
         await release.wait()
-        return 1
+        return True
 
-    agent.adapter.unsubscribe_consumer_role = slow_unsubscribe
+    agent._protocol1_work_bridge.stop_pool_receiver = slow_stop_pool
     state = wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease", recent_scheduler_errors=[])
     await asyncio.wait_for(leaving.wait(), 5)
     assert state.task in agent._owned_tasks

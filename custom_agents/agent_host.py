@@ -2676,6 +2676,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 ),
                 on_admitted=lambda: schedule_pending_work(agent),
                 gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
+                on_stopped=getattr(adapter, "record_stopped_receiver", None),
             )
             agent._protocol1_work_bridge = work_bridge
             if not getattr(agent, "_protocol1_default_edge", None):
