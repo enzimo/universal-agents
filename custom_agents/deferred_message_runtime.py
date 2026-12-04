@@ -21,10 +21,7 @@ from custom_messages.contracts.envelope_v1 import GATEWAY_MANAGER_CONTROL_TYPES,
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
-    TaskProgressStatus,
     TaskQuery,
-    TaskStatus,
-    TaskSteering,
 )
 from custom_messages.enums import MessageMetaType
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -599,9 +596,6 @@ def requires_execution_slot(envelope: MessageEnvelope) -> bool:
             ControlInstruction,
             AgentStatus,
             *GATEWAY_MANAGER_CONTROL_TYPES,
-            TaskProgressStatus,
-            TaskStatus,
-            TaskSteering,
             AfterActionReport,
             AccessRequestResolvedV1,
             # Bookkeeping only: records which worker holds a delegated task.

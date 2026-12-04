@@ -45,6 +45,7 @@ from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableO
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import (
     CustodyRequestRefused,
+    CustodyStopResult,
     NewTaskCustodyRequest,
     STATE_CLAIMED,
     STATE_WITHDRAWN,
@@ -1130,8 +1131,128 @@ class TeamCustodyService:
                 )
         return result.replay_status
 
+    def _build_forward_stop_entry(
+        self,
+        rec: TeamTaskCustodyRecord,
+        *,
+        stop_id: str,
+        cascade: bool,
+        reason: Optional[str],
+        defer_when_not_ready: bool,
+    ) -> NewDurableOutboxEntry:
+        """Build the signed ``task.stop`` outbox entry forwarded to a claimed task's holder (C06)."""
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            if defer_when_not_ready:
+                raise DeferDelivery(delay_seconds=0.25, reason="team_services_outbox_not_ready")
+            raise RuntimeError("team_services outbox is not ready to emit task.stop")
+        assert rec.holder_agent_id is not None
+        fwd_id = forwarded_stop_id(stop_id, rec.holder_agent_id)
+        stop_body: dict[str, Any] = {
+            "task_id": rec.task_id,
+            "stop_id": fwd_id,
+            "cascade_to_subtasks": cascade,
+        }
+        if reason is not None:
+            stop_body["reason"] = reason
+        return outbox.prepare_entry(
+            kind="task.stop",
+            team=self._team_id,
+            body=stop_body,
+            audience={
+                "installation": installation,
+                "team": self._team_id,
+                "target": "agent",
+                "id": rec.holder_agent_id,
+            },
+            correlation={
+                "task_id": rec.task_id,
+                "stop_id": fwd_id,
+                "origin_stop_id": stop_id,
+                "holder": rec.holder_agent_id,
+            },
+        )
+
+    async def _finalize_stop_result(
+        self,
+        result: CustodyStopResult,
+        *,
+        stop_id: str,
+        now: datetime,
+        blob_ended_at: Optional[datetime] = None,
+    ) -> None:
+        """Shared post-commit step for ``withdrawn`` and ``forwarded_to_holder`` stop results (C06)."""
+
+        if result.action == "withdrawn" and result.record is not None:
+            task_id = result.record.task_id
+            await self._sync_view_best_effort(result.record, now)
+            if self._stream_withdrawal is not None:
+                await self._stream_withdrawal.withdraw_task(task_id, record=result.record)
+            if self._blobs is not None and result.record.task_id == result.record.root_task_id:
+                await self._blobs.mark_request_ended_for_task(
+                    task_id,
+                    ended_at=blob_ended_at or now,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+            self._logger.info(
+                "Withdrew unclaimed task on task.stop. event=team_custody_task_withdrawn "
+                "team=%s task_id=%s stop_id=%s target=%s:%s",
+                self._team_id,
+                task_id,
+                stop_id,
+                result.record.target_kind,
+                result.record.target_id,
+            )
+        elif result.action == "forwarded_to_holder" and result.record is not None:
+            await self._publish_entry_best_effort(result.outbox_entry)
+            self._logger.info(
+                "Forwarded task.stop to active holder while keeping custody claimed for cancelled result. "
+                "event=team_custody_stop_forwarded team=%s task_id=%s stop_id=%s holder=%s",
+                self._team_id,
+                result.record.task_id,
+                stop_id,
+                result.record.holder_agent_id or "-",
+            )
+
+    async def stop_task_from_service(
+        self,
+        task_id: str,
+        *,
+        stop_id: str,
+        reason: Optional[str] = None,
+        cascade_to_subtasks: bool = True,
+        now: Optional[datetime] = None,
+        scrub_authority: bool = False,
+    ) -> CustodyStopResult:
+        """Stop one task from a ``team_services`` command using the shared stop state machine (C06)."""
+
+        moment = now or self._clock()
+
+        def _build_forward_stop(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            return self._build_forward_stop_entry(
+                rec,
+                stop_id=stop_id,
+                cascade=cascade_to_subtasks,
+                reason=reason,
+                defer_when_not_ready=False,
+            )
+
+        result = await asyncio.to_thread(
+            self._repository.record_service_task_stop,
+            team_id=self._team_id,
+            task_id=task_id,
+            now=moment,
+            build_forward_stop_outbox=_build_forward_stop,
+            scrub_authority=scrub_authority,
+        )
+        await self._finalize_stop_result(result, stop_id=stop_id, now=moment)
+        return result
+
     async def handle_task_stop_copy(self, delivery: DurableDelivery) -> ReplayStatus:
-        """Process ``task.stop`` on ``work.team``: withdraw unclaimed work or forward to active holder (A1, C01)."""
+        """Process ``task.stop`` on ``work.team``: withdraw unclaimed work or forward to active holder (A1, C01, C06)."""
 
         verified = delivery.verified
         body = verified.raw.get("body")
@@ -1155,37 +1276,14 @@ class TeamCustodyService:
                 if bound_id:
                     authority_root_task_id = bound_id
         now = self._clock()
-        outbox = self._outbox_fn()
-        installation = self._installation_fn()
 
         def _build_forward_stop(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
-            if outbox is None or not installation:
-                raise DeferDelivery(delay_seconds=0.25, reason="team_services_outbox_not_ready")
-            assert rec.holder_agent_id is not None
-            fwd_id = forwarded_stop_id(stop_id, rec.holder_agent_id)
-            stop_body: dict[str, Any] = {
-                "task_id": rec.task_id,
-                "stop_id": fwd_id,
-                "cascade_to_subtasks": cascade,
-            }
-            if reason is not None:
-                stop_body["reason"] = reason
-            return outbox.prepare_entry(
-                kind="task.stop",
-                team=self._team_id,
-                body=stop_body,
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "agent",
-                    "id": rec.holder_agent_id,
-                },
-                correlation={
-                    "task_id": rec.task_id,
-                    "stop_id": fwd_id,
-                    "origin_stop_id": stop_id,
-                    "holder": rec.holder_agent_id,
-                },
+            return self._build_forward_stop_entry(
+                rec,
+                stop_id=stop_id,
+                cascade=cascade,
+                reason=reason,
+                defer_when_not_ready=True,
             )
 
         result = await asyncio.to_thread(
@@ -1223,36 +1321,12 @@ class TeamCustodyService:
             )
             return result.replay_status
 
-        if result.action == "withdrawn" and result.record is not None:
-            await self._sync_view_best_effort(result.record, now)
-            if self._stream_withdrawal is not None:
-                await self._stream_withdrawal.withdraw_task(task_id, record=result.record)
-            if self._blobs is not None and result.record.task_id == result.record.root_task_id:
-                await self._blobs.mark_request_ended_for_task(
-                    task_id,
-                    ended_at=delivery.stored_at,
-                    sender_is_lead=False,
-                    sender_is_team_services=True,
-                )
-            self._logger.info(
-                "Withdrew unclaimed task on task.stop. event=team_custody_task_withdrawn "
-                "team=%s task_id=%s stop_id=%s target=%s:%s",
-                self._team_id,
-                task_id,
-                stop_id,
-                result.record.target_kind,
-                result.record.target_id,
-            )
-        elif result.action == "forwarded_to_holder" and result.record is not None:
-            await self._publish_entry_best_effort(result.outbox_entry)
-            self._logger.info(
-                "Forwarded task.stop to active holder while keeping custody claimed for cancelled result. "
-                "event=team_custody_stop_forwarded team=%s task_id=%s stop_id=%s holder=%s",
-                self._team_id,
-                task_id,
-                stop_id,
-                result.record.holder_agent_id or "-",
-            )
+        await self._finalize_stop_result(
+            result,
+            stop_id=stop_id,
+            now=now,
+            blob_ended_at=delivery.stored_at,
+        )
         return result.replay_status
 
     async def handle_task_progress_copy(self, delivery: DurableDelivery) -> ReplayStatus:
@@ -1550,25 +1624,46 @@ class TeamCustodyService:
                 )
 
     async def depart_person(self, person_ref: str, *, now: Optional[datetime] = None) -> int:
-        """Cancel open tasks and remove ``UA1_TEAM_VIEW_<team>`` entries for a departed person."""
+        """Stop open tasks (emitting signed ``task.stop`` to claimed holders and withdrawing queued work) and remove ``UA1_TEAM_VIEW_<team>`` entries for a departed person (C01, C06)."""
 
         moment = now or self._clock()
-        affected = await asyncio.to_thread(
+
+        def _build_depart_stop(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            return self._build_forward_stop_entry(
+                rec,
+                stop_id=f"depart:{person_ref}:{rec.task_id}",
+                cascade=True,
+                reason="Person departed from the team.",
+                defer_when_not_ready=False,
+            )
+
+        results = await asyncio.to_thread(
             self._repository.depart_person_tasks,
             team_id=self._team_id,
             person_ref=person_ref,
             now=moment,
+            build_forward_stop_outbox=_build_depart_stop,
         )
-        for record in affected:
-            await self._sync_view_best_effort(record, moment)
-        if affected:
+        for result in results:
+            if result.action in ("withdrawn", "forwarded_to_holder"):
+                task_id = result.record.task_id if result.record is not None else ""
+                await self._finalize_stop_result(
+                    result,
+                    stop_id=f"depart:{person_ref}:{task_id}",
+                    now=moment,
+                )
+            elif result.record is not None:
+                await self._sync_view_best_effort(result.record, moment)
+        if results:
             self._logger.info(
-                "Cleaned up departed person's task custody and team view entries. "
-                "event=team_custody_person_departed team=%s tasks=%d",
+                "Stopped and cleaned up departed person's task custody and team view entries. "
+                "event=team_custody_person_departed team=%s tasks=%d withdrawn=%d forwarded=%d",
                 self._team_id,
-                len(affected),
+                len(results),
+                sum(1 for r in results if r.action == "withdrawn"),
+                sum(1 for r in results if r.action == "forwarded_to_holder"),
             )
-        return len(affected)
+        return len(results)
 
 
 __all__ = [

@@ -959,17 +959,37 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         (1_000_013, f"{prefix}.agent.lead_1.work", json.dumps({
             "msg_content": {"message_class": "WorkerTaskHandbackV1", "handback_id": "hb_stream_1"},
         }).encode()),
+        # Stage 5 (Step 8): all five moved operational classes (including gateway TaskSteering STATUS) move to protocol 1.
+        (1_000_014, f"{prefix}.gateway.user_queue.response", json.dumps({
+            "msg_content": {"message_class": "TaskSteering", "steering_type": "status"},
+        }).encode()),
+        (1_000_015, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "ManagerRuntimeWorkCommand", "action": "cancel", "scope": "user"},
+        }).encode()),
+        (1_000_016, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "PersonStandingCommandV1", "person_id": "alice", "standing": "disabled"},
+        }).encode()),
+        (1_000_017, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "TaskProgressStatus", "status_type": "request"},
+        }).encode()),
+        (1_000_018, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "TaskStatus", "status_type": "request", "task_id": "t1"},
+        }).encode()),
     ]
 
     kept_payloads = [
-        # 10. Step 8 gateway response TaskSteering(STATUS) stays untouched
-        (10, f"{prefix}.gateway.user_queue.response", json.dumps({
-            "msg_content": {"message_class": "TaskSteering", "steering_type": "status"},
+        # Step 9: AccessRequestResolvedV1 stays untouched until step 9 cleanup.
+        (10, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "AccessRequestResolvedV1", "request_id": "req_1"},
         }).encode()),
-        # 13. Delegated worker task on type.<worker>.work stays untouched until step 10 cleanup
+        # Step 10: Delegated worker task on type.<worker>.work stays untouched until step 10 cleanup.
         (13, f"{prefix}.type.researcher.work", json.dumps({
             "msg_meta": {"requester_type": "agent_req"},
             "msg_content": {"message_class": "Task", "task_id": "t_sub_1", "parent_task_id": "t_root_1", "task_type": "request"},
+        }).encode()),
+        # Step 10: ScheduledMessage stays untouched until step 10 cleanup.
+        (14, f"{prefix}.agent.lead_1.work", json.dumps({
+            "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_step10_1"},
         }).encode()),
     ]
 
@@ -1019,7 +1039,7 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
     assert deleted_consumers == 3
     assert len(issues) == len(moved_payloads)
     assert roomy_js.consumers[work_stream] == {"other_worker_consumer"}
-    assert set(roomy_js.streams[work_stream]) == {10, 13}
+    assert set(roomy_js.streams[work_stream]) == {10, 13, 14}
     assert [seq for _s, seq in roomy_js.deleted_seqs] == [seq for seq, _subj, _raw in moved_payloads]
     # C68: O(existing_messages) RPCs via next=True despite the 1,000,000-sequence gap!
     assert roomy_js.get_msg_calls == len(moved_payloads) + len(kept_payloads)
@@ -1037,6 +1057,7 @@ async def test_legacy_work_stream_dlq_room_check_set_aside_and_leave_non_moved_u
         1, 2, 3, 4, 5, 6, 1_000_000,
         1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005, 1_000_006, 1_000_007,
         1_000_008, 1_000_009, 1_000_010, 1_000_011, 1_000_012, 1_000_013,
+        1_000_014, 1_000_015, 1_000_016, 1_000_017, 1_000_018,
     ):
         assert notices_by_seq[seq]["reason"] == "upgrade_old_format"
         assert notices_by_seq[seq]["raw"]["stored"] is True
@@ -2517,7 +2538,7 @@ def test_stage3_upgrade_from_step6b_stage2_instance_drains_step7a_legacy_work_an
 ) -> None:
     """F17 / C23: Upgrading from stage 2 runs the stage-3/4 drain and writes CURRENT_UPGRADE_STAGE."""
 
-    assert CURRENT_UPGRADE_STAGE == 4
+    assert CURRENT_UPGRADE_STAGE == 5
     config = _make_config(tmp_path / "stage2_to_3")
     marker_path = config.layout.gateway_work_upgrade_path
     marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2580,7 +2601,7 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
     from storage.team_custody_repository import TeamCustodyRepository
     from storage.worker_handback_repository import WorkerHandbackRepository
 
-    assert CURRENT_UPGRADE_STAGE == 4
+    assert CURRENT_UPGRADE_STAGE == 5
     assert "WorkerTaskHandbackV1" in _MOVED_ALWAYS_CLASSES
 
     config = _make_config(tmp_path / "stage3_to_4")
@@ -2717,7 +2738,7 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
         for issue in res.issues
     )
     assert gateway_work_upgrade_done(config) is True
-    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == 4
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == CURRENT_UPGRADE_STAGE
 
     with sqlite3.connect(str(db_path)) as conn:
         migrated_payload = json.loads(
@@ -2764,3 +2785,158 @@ def test_stage4_upgrade_from_stage3_converts_handbacks_records_invalid_settled_i
         conn.commit()
     with pytest.raises(RuntimeError, match="Unsettled handback row hb_stage4_bad_received"):
         upgrade_gateway_work(bad_cfg, drain_work_stream=lambda _c, _n: (0, 0, []), now=NOW)
+
+
+def test_stage5_upgrade_from_stage4_drains_step8_work_and_obsolete_deferred_messages(
+    tmp_path: Path,
+) -> None:
+    """Step 8 (Stage 5): upgrading from Stage 4 drains all 5 moved Step 8 classes from <P>_WORK and
+    agent_deferred_messages while keeping Step 9 AccessRequestResolvedV1 untouched, and is idempotent."""
+
+    from instance_upgrades.gateway_work import _MOVED_ALWAYS_CLASSES
+
+    assert CURRENT_UPGRADE_STAGE == 5
+    for moved_cls in (
+        "ManagerRuntimeWorkCommand",
+        "PersonStandingCommandV1",
+        "TaskProgressStatus",
+        "TaskStatus",
+        "TaskSteering",
+    ):
+        assert moved_cls in _MOVED_ALWAYS_CLASSES
+
+    config = _make_config(tmp_path / "stage4_to_5")
+    marker_path = config.layout.gateway_work_upgrade_path
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"team_id": TEAM, "stage": 4, "upgraded_at": NOW.isoformat(), "version": "0.10.0"}),
+        encoding="utf-8",
+    )
+    assert gateway_work_upgrade_done(config) is False
+
+    mgr_path = Path(str(config.manager_storage_settings.sqlite_path))
+    mgr_path.parent.mkdir(parents=True, exist_ok=True)
+    deferred_rows = [
+        {"msg_header": {"message_id": "m_cmd"}, "msg_meta": {}, "msg_content": {"message_class": "ManagerRuntimeWorkCommand", "action": "cancel", "scope": "user"}},
+        {"msg_header": {"message_id": "m_standing"}, "msg_meta": {}, "msg_content": {"message_class": "PersonStandingCommandV1", "person_id": "alice", "standing": "disabled"}},
+        {"msg_header": {"message_id": "m_prog"}, "msg_meta": {}, "msg_content": {"message_class": "TaskProgressStatus", "status_type": "request"}},
+        {"msg_header": {"message_id": "m_stat"}, "msg_meta": {}, "msg_content": {"message_class": "TaskStatus", "status_type": "request", "task_id": "t1"}},
+        {"msg_header": {"message_id": "m_steer"}, "msg_meta": {}, "msg_content": {"message_class": "TaskSteering", "steering_type": "status", "target_task_id": "t1"}},
+        # Step 9 AccessRequestResolvedV1 and Step 10 ScheduledMessage must be preserved!
+        {"msg_header": {"message_id": "m_step9"}, "msg_meta": {}, "msg_content": {"message_class": "AccessRequestResolvedV1", "request_id": "req_keep"}},
+        {"msg_header": {"message_id": "m_step10"}, "msg_meta": {}, "msg_content": {"message_class": "ScheduledMessage", "schedule_id": "sched_keep"}},
+    ]
+    with connect_sqlite(str(mgr_path)) as conn:
+        conn.execute(
+            """CREATE TABLE agent_deferred_messages (
+                owner_agent_id TEXT PRIMARY KEY, owner_agent_name TEXT, team_id TEXT,
+                owner_named_agent_type TEXT, messages_json TEXT NOT NULL, updated_at TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO agent_deferred_messages VALUES (?, ?, ?, ?, ?, ?)",
+            ("lead_1", "Lead", TEAM, "TeamArchitect", canonical_json(deferred_rows), NOW.isoformat()),
+        )
+
+    drain_calls = 0
+
+    def _fake_drain(_cfg: GatewayInstanceConfig, _now: datetime) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
+        nonlocal drain_calls
+        drain_calls += 1
+        return (5, 0, [])
+
+    res = upgrade_gateway_work(config, drain_work_stream=_fake_drain, now=NOW)
+    assert res.already_done is False
+    assert drain_calls == 1
+    assert res.counts.queued_messages_set_aside == 5
+    assert res.counts.deferred_messages_removed == 5
+    assert res.notice_stored is True
+    assert gateway_work_upgrade_done(config) is True
+    assert json.loads(marker_path.read_text(encoding="utf-8"))["stage"] == 5
+
+    notices = [
+        n
+        for n, _read in AccessRepository(config.manager_storage_settings).notices_for(
+            TEAM, person_id="admin_1", roles=(PERSON_ROLE_ADMIN,)
+        )
+        if n.kind is AccessNoticeKind.GATEWAY_WORK_UPGRADE
+    ]
+    assert len(notices) == 1
+    notice_body = notices[0].summary
+    for moved_cls in (
+        "ManagerRuntimeWorkCommand",
+        "PersonStandingCommandV1",
+        "TaskProgressStatus",
+        "TaskStatus",
+        "TaskSteering",
+    ):
+        assert moved_cls in notice_body
+
+    with connect_sqlite(str(mgr_path)) as conn:
+        remaining = json.loads(
+            conn.execute("SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = 'lead_1'").fetchone()[0]
+        )
+    assert [item["msg_header"]["message_id"] for item in remaining] == ["m_step9", "m_step10"]
+
+    # Idempotent no-op at Stage 5.
+    res2 = upgrade_gateway_work(
+        config,
+        drain_work_stream=lambda _c, _n: (_ for _ in ()).throw(AssertionError("must not run at stage 5")),
+        now=NOW,
+    )
+    assert res2.already_done is True
+
+
+def test_stage5_deferred_cleanup_uses_postgres_for_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TST-4: Stage-5 deferred cleanup locks rows with FOR UPDATE on PostgreSQL."""
+
+    from instance_upgrades import gateway_work
+    from instance_upgrades.gateway_work import (
+        GatewayWorkUpgradeCounts,
+        _remove_stage5_obsolete_deferred_messages,
+    )
+    from storage.config import resolve_storage_settings
+
+    pg_sql: list[str] = []
+
+    class _FakePgCursor:
+        def __init__(self, rows: list[Any]):
+            self._rows = rows
+
+        def fetchone(self) -> Any:
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _FakePgConn:
+        def __enter__(self) -> "_FakePgConn":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def execute(self, sql: str, params: Any = ()) -> _FakePgCursor:
+            del params
+            pg_sql.append(sql.strip())
+            if "information_schema" in sql or "to_regclass" in sql:
+                return _FakePgCursor([(True,)])
+            return _FakePgCursor([])
+
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    pg_settings = resolve_storage_settings(
+        {"backend": "postgres", "postgres": {"dsn": "postgresql://u:p@localhost:5432/db"}}
+    )
+    monkeypatch.setattr(gateway_work, "_open_connection_if_exists", lambda _s: (lambda: _FakePgConn()))
+    _remove_stage5_obsolete_deferred_messages(
+        pg_settings,
+        team_id=TEAM,
+        counts=GatewayWorkUpgradeCounts(),
+        persist_issues=lambda _i: None,
+    )
+    assert any("FROM agent_deferred_messages" in sql and "FOR UPDATE" in sql for sql in pg_sql)

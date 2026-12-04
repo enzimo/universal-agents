@@ -46,7 +46,7 @@ def _reconnecting(chat: _Chat) -> None:
 
     chat.lead.connected = False
     chat.lead.publish_durable = refuse  # type: ignore[method-assign]
-    chat.lead.publish_operational = refuse  # type: ignore[method-assign]
+    chat.lead.command = refuse  # type: ignore[method-assign]
     chat.p1.bridge.send_task_request = refuse  # type: ignore[method-assign]
     chat.p1.bridge.send_task_answer = refuse  # type: ignore[method-assign]
 
@@ -56,7 +56,7 @@ def _reconnected(chat: _Chat) -> None:
 
     chat.lead.connected = True
     del chat.lead.publish_durable  # the class method again
-    del chat.lead.publish_operational  # the class method again
+    del chat.lead.command  # the class method again
     del chat.p1.bridge.send_task_request
     del chat.p1.bridge.send_task_answer
 
@@ -195,9 +195,8 @@ async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_c
         NatsGatewayManagerRuntime,
         NatsGatewayManagerRuntimeSettings,
     )
-    from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.enums import MessageMetaType
     from custom_transport.base import TransportClosedBeforeSendError
 
     # 1. Pre-send close on NatsGatewayManagerRuntime translates to GatewayMessageServerReconnecting,
@@ -209,11 +208,10 @@ async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_c
         settings=NatsGatewayManagerRuntimeSettings.from_gateway_config(chat.config)
     )
     control_envelope = MessageEnvelope(
-        msg_content=ManagerRuntimeWorkCommand(
-            command_id="cmd_close_test",
-            command_type=MessageMetaType.REQUEST,
-            action="cancel",
-            scope="user",
+        msg_content=AccessRequestResolvedV1(
+            message_id="msg_close_test",
+            team_id=chat.config.gateway.team_id,
+            request_id="req_close_test",
         ),
         msg_header=MessageHeader(
             from_agent_id="gateway",

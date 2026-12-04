@@ -37,21 +37,29 @@ durable control frames arriving on ``work.control.<agent>``:
   - Early ``task.steer`` arriving before ``task.request`` is kept in a bounded in-memory buffer
     (C20(4): early guidance for an unadmitted task is lost if the holder process restarts after
     acknowledging it).
+- **A person's guidance (``task.steer`` from the team services' ``tasks.steer``, Step 8 A3):**
+  source ``person_as_is`` signed by ``team_services`` goes to
+  ``task_steering_runtime.apply_person_task_steer``: an answer to the task's waiting
+  question resumes the paused turn (C02), other guidance is saved, recorded with its
+  files on the request's conversation turn and passed on to delegated subtasks; every
+  refusal raises ``DeliveryRefused`` so the team services tell the person (C03).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import logging
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence
 
 from custom_agents.conversation_attachments import task_files_details
+from custom_agents.requester_waits import ANSWER_TAKEN_EVENTS
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task, TaskSteering
@@ -830,11 +838,16 @@ class SavedProactiveGuidanceFn(Protocol):
 
 
 MidTurnSteeringEnabledFn = Callable[[Any], bool]
+# ``task_steering_runtime.apply_person_task_steer``: a person's guidance from ``tasks.steer``.
+PersonGuidanceFn = Callable[..., Awaitable[str]]
 
 _TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
 _RECORD_GUIDANCE_HISTORY_FN: Optional[RecordGuidanceHistoryFn] = None
 _SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
 _MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
+_PERSON_GUIDANCE_FN: Optional[PersonGuidanceFn] = None
+# The ``task.steer`` guidance source of a person's own message (``tasks.steer``, Step 8 A3).
+PERSON_GUIDANCE_SOURCE = "person_as_is"
 
 
 def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
@@ -849,13 +862,24 @@ def register_task_steering_hooks(
     record_guidance_history: Optional[RecordGuidanceHistoryFn],
     saved_proactive_guidance: Optional[SavedProactiveGuidanceFn],
     mid_turn_steering_enabled: Optional[MidTurnSteeringEnabledFn],
+    person_guidance: Optional[PersonGuidanceFn],
 ) -> None:
     """Register higher-layer steering hooks invoked by ``apply_protocol1_task_steer``."""
 
     global _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
+    global _PERSON_GUIDANCE_FN
     _RECORD_GUIDANCE_HISTORY_FN = record_guidance_history
     _SAVED_PROACTIVE_GUIDANCE_FN = saved_proactive_guidance
     _MID_TURN_STEERING_ENABLED_FN = mid_turn_steering_enabled
+    _PERSON_GUIDANCE_FN = person_guidance
+
+
+def _resolve_person_guidance_hook() -> PersonGuidanceFn:
+    if _PERSON_GUIDANCE_FN is None:
+        raise RuntimeError(
+            "Protocol 1 person guidance hook is not registered yet; deferring steer application for retry."
+        )
+    return _PERSON_GUIDANCE_FN
 
 
 def _resolve_task_stop_executor() -> TaskStopExecutor:
@@ -915,6 +939,10 @@ async def apply_protocol1_task_steer(
       without pausing execution until Phase 4 introduces bounded holds and ``task.account``.
     - ``guidance`` enforces ``mid_turn_steering_enabled(agent)`` (C20(3)), verifies ``UA1_BLOBS``
       attachments (C06), deduplicates by ``steer_id``, records guidance history, and wakes execution.
+    - A person's own guidance (source ``person_as_is`` from the team services' ``tasks.steer``)
+      goes to ``task_steering_runtime.apply_person_task_steer`` (Step 8 A3/C02): it answers the
+      task's waiting question when there is one, records its files on the request's conversation
+      turn, and a lead passes it on to the workers of its delegated subtasks.
     """
 
     from custom_agents.pending_work_runtime import schedule_pending_work
@@ -975,6 +1003,18 @@ async def apply_protocol1_task_steer(
         return "release_recorded"
 
     # action_type == "guidance"
+    if decoded.guidance_source == PERSON_GUIDANCE_SOURCE and decoded.sender_is_team_services:
+        # A person's own message from tasks.steer (Step 8 A3): it may answer the task's
+        # question (C02), and a lead passes it on to its delegated subtasks.
+        person_guidance = _resolve_person_guidance_hook()
+        return await person_guidance(
+            agent,
+            task_info=task_info,
+            decoded=decoded,
+            keep_files=functools.partial(
+                verify_and_keep_protocol1_steer_attachments, blob_store=blob_store, logger=logger
+            ),
+        )
     if not mid_turn_steering_enabled(agent):
         logger.info(
             "Refused protocol 1 task.steer guidance because mid-turn steering is disabled for this agent. "
@@ -1028,6 +1068,64 @@ async def apply_protocol1_task_steer(
 
 
 # -- control-plane coordinator ------------------------------------------------------
+
+
+_GUIDANCE_TAKEN_EVENTS = frozenset(
+    {
+        "task_steering_proactive_guidance_accepted",
+        "task_steering_proactive_guidance_applied",
+    }
+)
+
+
+def _task_history_recorded_steer(task: Any, steer_id: str) -> bool:
+    """Whether ``task.execution_history`` already recorded ``steer_id`` as taken guidance or answer (C15)."""
+
+    for entry in getattr(task, "execution_history", None) or []:
+        details = getattr(entry, "details", None) or {}
+        event = details.get("event")
+        if event in _GUIDANCE_TAKEN_EVENTS:
+            key = details.get("dedupe_key") or details.get("steering_id")
+            if key == steer_id:
+                return True
+        elif event in ANSWER_TAKEN_EVENTS and details.get("steering_id") == steer_id:
+            return True
+    return False
+
+
+async def _steer_was_already_taken(
+    agent: Any,
+    task_id: str,
+    steer_id: str,
+    *,
+    task_info: Any = None,
+    archived: Any = None,
+) -> bool:
+    """Whether ``steer_id`` was already applied to ``task_id`` before the task finished or archived (C15).
+
+    Prevents a deferred subtask-forwarding redelivery from raising ``DeliveryRefused("task_closed")``
+    and triggering a false "your message was not added" notice after the root task completed.
+    """
+
+    seen = getattr(agent, "_processed_task_steering_ids", None)
+    if isinstance(seen, set) and steer_id in seen:
+        return True
+    if task_info is not None and _task_history_recorded_steer(getattr(task_info, "task", None), steer_id):
+        return True
+    if archived is None:
+        archived = await _run_tm_op(
+            agent.task_manager,
+            agent.task_manager.get_task_from_db,
+            task_id,
+        )
+    if archived is None:
+        return False
+    archived_task = (
+        archived.get("main_task")
+        if isinstance(archived, Mapping)
+        else getattr(archived, "task", archived)
+    )
+    return _task_history_recorded_steer(archived_task, steer_id)
 
 
 class Protocol1ControlCoordinator:
@@ -1373,22 +1471,37 @@ class Protocol1ControlCoordinator:
                 if custody_coord is not None and callable(getattr(custody_coord, "pending_takeover_from_holder", None))
                 else None
             )
-            await asyncio.to_thread(
-                verify_task_steer_sender_and_holder,
-                verified,
-                team_custody_repo=team_custody_repo,
-                team_id=team_id,
-                task_id=decoded.task_id,
-                receiver_agent_id=self._agent_id,
-                task_info=task_info,
-                pending_takeover_from_holder=pending_from_holder,
-                logger=self._logger,
-            )
+            try:
+                await asyncio.to_thread(
+                    verify_task_steer_sender_and_holder,
+                    verified,
+                    team_custody_repo=team_custody_repo,
+                    team_id=team_id,
+                    task_id=decoded.task_id,
+                    receiver_agent_id=self._agent_id,
+                    task_info=task_info,
+                    pending_takeover_from_holder=pending_from_holder,
+                    logger=self._logger,
+                )
+            except DeliveryRefused as refused:
+                if (
+                    refused.reason == "task_closed"
+                    and decoded.action_type == "guidance"
+                    and await _steer_was_already_taken(
+                        agent, decoded.task_id, decoded.steer_id, task_info=task_info
+                    )
+                ):
+                    return "duplicate_guidance"
+                raise
             if task_info is None:
                 task_info = await _run_tm_op(
                     agent.task_manager, agent.task_manager.get_task_info, decoded.task_id
                 )
             if decoded.task_id in self._stopped_tasks or decoded.task_id in self._early_stops:
+                if decoded.action_type == "guidance" and await _steer_was_already_taken(
+                    agent, decoded.task_id, decoded.steer_id, task_info=task_info
+                ):
+                    return "duplicate_guidance"
                 raise DeliveryRefused("task_closed", task_id=decoded.task_id)
 
             if task_info is None:
@@ -1403,7 +1516,18 @@ class Protocol1ControlCoordinator:
                     decoded.task_id,
                 )
                 if archived is not None:
+                    if decoded.action_type == "guidance" and await _steer_was_already_taken(
+                        agent, decoded.task_id, decoded.steer_id, archived=archived
+                    ):
+                        return "duplicate_guidance"
                     raise DeliveryRefused("task_closed", task_id=decoded.task_id)
+                if decoded.guidance_source == PERSON_GUIDANCE_SOURCE and decoded.sender_is_team_services:
+                    # CON-7: keep person_as_is task.steer durable in JetStream rather than buffering/ACKing
+                    # early so refusal propagation (delivery.refused -> person.notify) and subtask-forwarding
+                    # DeferDelivery stay on the durable control receiver path.
+                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                    raise DeferDelivery(delay_seconds=0.5, reason="person_steer_task_not_admitted")
                 self._buffer_early_steer(decoded)
                 self._logger.info(
                     "Buffered early task.steer arriving before task.request admission. "
@@ -1421,6 +1545,10 @@ class Protocol1ControlCoordinator:
                 task_info.state,
             )
             if is_terminal:
+                if decoded.action_type == "guidance" and await _steer_was_already_taken(
+                    agent, decoded.task_id, decoded.steer_id, task_info=task_info
+                ):
+                    return "duplicate_guidance"
                 raise DeliveryRefused("task_closed", task_id=decoded.task_id)
 
             return await apply_protocol1_task_steer(

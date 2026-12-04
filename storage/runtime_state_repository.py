@@ -91,6 +91,28 @@ class RuntimeTaskCancellationRow:
     cancelled_at: str
 
 
+@dataclass(frozen=True)
+class HeldTaskRecords:
+    """One holder's saved records of one task, read without assembling its whole snapshot.
+
+    Each value is the record's saved JSON (``runtime_snapshot_layout`` sections): ``task``
+    is the ``TaskSnapshotRecord``, ``task_queries`` its ``TaskQuery`` list,
+    ``human_interaction_blocker`` its one wait record, ``recoverable_pauses`` its pause
+    records. They show the holder's last save, so a change the holder has not saved yet
+    is not among them (``team_services.task_activity``).
+    """
+
+    task: Optional[dict[str, Any]] = None
+    task_queries: tuple[dict[str, Any], ...] = ()
+    human_interaction_blocker: Optional[dict[str, Any]] = None
+    recoverable_pauses: tuple[dict[str, Any], ...] = ()
+
+
+# Sections read by ``read_held_task_records`` under the task's id (``runtime_snapshot_layout``).
+_HELD_TASK_SECTIONS = ("tasks", "task_queries", "human_interaction_blockers")
+_HELD_PAUSE_SECTION = "recoverable_pause_records"
+
+
 class RuntimeStateRepository(Protocol):
     def save_task_runtime_task(
         self, *, owner_agent_id: str, task: TaskSnapshotRecord,
@@ -224,6 +246,12 @@ class RuntimeStateRepository(Protocol):
         reason: str,
         cancelled_at: str,
     ) -> None: ...
+
+    def read_held_task_records(self, owner_agent_id: str, task_id: str) -> HeldTaskRecords: ...
+
+    def list_task_cancellations_for_command(
+        self, *, team_id: str, command_id: str
+    ) -> List[RuntimeTaskCancellationRow]: ...
 
     def get_task_cancellation(
         self,
@@ -700,6 +728,14 @@ class _RelationalRuntimeStateRepository:
                     """
                     CREATE INDEX IF NOT EXISTS idx_runtime_task_cancellations_root
                     ON runtime_task_cancellations(team_id, root_task_id, cancelled_at DESC)
+                    """
+                )
+                # A repeated tasks.cancel finds what it already stopped by its command id
+                # (team_services.tasks, Step 8 C10).
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_runtime_task_cancellations_command
+                    ON runtime_task_cancellations(team_id, command_id)
                     """
                 )
                 conn.commit()
@@ -1392,6 +1428,53 @@ class _RelationalRuntimeStateRepository:
             skip_unreadable=True,
         )
 
+    def read_held_task_records(self, owner_agent_id: str, task_id: str) -> HeldTaskRecords:
+        """The saved records of ``task_id`` in ``owner_agent_id``'s snapshot (``HeldTaskRecords``).
+
+        Reads only that holder's rows of four sections by primary key, never another
+        agent's snapshot or the whole of this one (team services read it per task,
+        ``team_services.task_activity``). A record that does not parse is logged and left out.
+        """
+
+        p = self._dialect.bind
+        placeholders = ", ".join(p for _ in _HELD_TASK_SECTIONS)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT section, record_id, payload_json FROM active_task_runtime_records
+                    WHERE owner_agent_id = {p}
+                      AND ((section IN ({placeholders}) AND record_id = {p}) OR section = {p})""",
+                (owner_agent_id, *_HELD_TASK_SECTIONS, task_id, _HELD_PAUSE_SECTION),
+            ).fetchall()
+        task: Optional[dict[str, Any]] = None
+        queries: tuple[dict[str, Any], ...] = ()
+        blocker: Optional[dict[str, Any]] = None
+        pauses: list[dict[str, Any]] = []
+        for row in rows:
+            section, record_id = str(row[0]), str(row[1])
+            try:
+                payload = json.loads(row[2])
+            except (TypeError, ValueError):
+                self._logger.error(
+                    "A saved task record could not be read. event=held_task_record_unreadable "
+                    "owner_agent_id=%s section=%s record_id=%s",
+                    owner_agent_id, section, record_id,
+                )
+                continue
+            if section == "tasks" and isinstance(payload, dict):
+                task = payload
+            elif section == "task_queries" and isinstance(payload, list):
+                queries = tuple(item for item in payload if isinstance(item, dict))
+            elif section == "human_interaction_blockers" and isinstance(payload, dict):
+                blocker = payload
+            elif section == _HELD_PAUSE_SECTION and isinstance(payload, dict) and payload.get("task_id") == task_id:
+                pauses.append(payload)
+        return HeldTaskRecords(
+            task=task,
+            task_queries=queries,
+            human_interaction_blocker=blocker,
+            recoverable_pauses=tuple(pauses),
+        )
+
     def _locked_deferred_messages(self, conn: Any, owner_agent_id: str) -> Optional[list[Any]]:
         """The owner's deferred messages, locked for this transaction; None without a row."""
         row = conn.execute(
@@ -1668,6 +1751,35 @@ class _RelationalRuntimeStateRepository:
                 now=datetime.now(timezone.utc),
                 verifier=self._authority_verifier,
             )
+
+    def list_task_cancellations_for_command(
+        self, *, team_id: str, command_id: str
+    ) -> List[RuntimeTaskCancellationRow]:
+        """The restart barriers one stop command recorded, by task id (index ``..._command``)."""
+
+        if not team_id or not command_id:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT team_id, task_id, root_task_id, canonical_user_id, command_id, reason, cancelled_at
+                    FROM runtime_task_cancellations
+                    WHERE team_id = {p} AND command_id = {p}
+                    ORDER BY root_task_id, task_id""",
+                (team_id, command_id),
+            ).fetchall()
+        return [
+            RuntimeTaskCancellationRow(
+                team_id=row[0],
+                task_id=row[1],
+                root_task_id=row[2],
+                canonical_user_id=row[3],
+                command_id=row[4],
+                reason=row[5],
+                cancelled_at=row[6],
+            )
+            for row in rows
+        ]
 
     def get_task_cancellation(
         self,

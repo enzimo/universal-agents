@@ -53,13 +53,19 @@ from custom_transport.protocol1.live import LiveHost
 from custom_transport.subjects import NatsSubjectMapper
 from custom_transport.unexpected_close import DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS, UnexpectedCloseSignal
 from release_version import release_version
+from runtime_settings.values import deep_merge_dicts
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from runtime_settings.knowledge import knowledge_settings
 from custom_agents.schedule_store import ScheduleStore
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
 from storage.knowledge_repository import create_knowledge_repository
+from storage.objective_repository import create_objective_repository
+from storage.objective_work_repository import create_objective_work_repository
+from storage.person_departure_repository import PersonDepartureRepository
 from storage.pinned_memory_repository import create_pinned_memory_repository
+from storage.plan_repository import create_plan_repository
 from default_values import TRANSPORT_DEFAULTS
 from installation_authority.expected_hosts import read_expected_hosts, validate_expected_host_edges
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -81,10 +87,15 @@ from team_services.work_inbox import TeamWorkInbox
 from team_services.lock import LockLost, SingleInstanceLock
 from team_services.knowledge import KnowledgeOperations
 from team_services.memory import MemoryOperations
+from team_services.objectives import ObjectiveOperations
 from team_services.partitions import PartitionService
 from team_services.relays import Relays
 from team_services.scheduler import SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
+from team_services.person_standing import PersonStandingOperations
+from team_services.person_steering import PersonSteeringService
+from team_services.task_activity import TaskActivityReader
+from team_services.tasks import MidTurnSteeringFor, TaskOperations, TeamTaskStopper
 from team_services.topics import TopicOperations
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
@@ -409,11 +420,12 @@ def team_operations(
         HEARTBEAT_SOURCE_ID_PREFIX, config.instance_name
     )
     runtime_state_repo = create_runtime_state_repository(storage_settings=storage, logger=_LOGGER)
+    system_schedule_check = SystemScheduleCheck(config, people)
     schedules = ScheduleOperations(
         schedule_store,
         people,
         _delivery_refs(config),
-        SystemScheduleCheck(config, people),
+        system_schedule_check,
         clock,
         _LOGGER,
         blobs=blob_service,
@@ -538,6 +550,75 @@ def team_operations(
         )
         custody_service.set_holder_window_checker(custody_operations.holder_custody_window_open_until)
         families.append(custody_operations.family())
+        plan_repository = create_plan_repository(storage_settings=storage, logger=_LOGGER)
+        task_stopper = TeamTaskStopper(
+            team_id=team_id,
+            custody_repository=custody_repo,
+            custody_service=custody_service,
+            people=people,
+            runtime_state_repository=runtime_state_repo,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        person_steering = PersonSteeringService(
+            team_id=team_id,
+            repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        task_operations = TaskOperations(
+            team_id=team_id,
+            custody_repository=custody_repo,
+            custody_service=custody_service,
+            stopper=task_stopper,
+            people=people,
+            schedule_store=schedule_store,
+            plan_repository=plan_repository,
+            activity=TaskActivityReader(
+                team_id=team_id,
+                held_records=runtime_state_repo,
+                access_requests=access_repo,
+                clock=clock,
+                logger=_LOGGER,
+            ),
+            steering=person_steering,
+            mid_turn_steering_for=mid_turn_steering_settings(config),
+            attachment_owned_by=blob_service.attachment_owned_by if blob_service is not None else None,
+            lead_agent_type=config.manager.named_agent_type,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(task_operations.family())
+        objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
+        objective_work_repository = create_objective_work_repository(storage, logger=_LOGGER)
+        durable_owner_scope_repository = create_durable_owner_scope_repository(
+            storage_settings=storage, logger=_LOGGER
+        )
+        heartbeat_store = HeartbeatStore(
+            db_path=storage.sqlite_path or "",
+            logger_=_LOGGER,
+            storage_settings=storage,
+        )
+        objective_operations = ObjectiveOperations(
+            team_id=team_id,
+            lead_agent_type=config.manager.named_agent_type,
+            objective_repository=objective_repository,
+            durable_owner_scope_repository=durable_owner_scope_repository,
+            plan_repository=plan_repository,
+            objective_work_repository=objective_work_repository,
+            custody_repository=custody_repo,
+            stopper=task_stopper,
+            people=people,
+            schedule_store=schedule_store,
+            heartbeat_store=heartbeat_store,
+            may_change_system_schedule=system_schedule_check,
+            blobs=blob_service,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(objective_operations.family())
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,
@@ -546,6 +627,7 @@ def team_operations(
             replay_ledger=replay_ledger,
             blobs=blob_service,
             custody=custody_service,
+            person_steering=person_steering,
             outbox=shared_outbox,
             on_expired=_on_team_outbox_expired,
             refresh_trust_fn=host.refresh_trust,
@@ -582,7 +664,43 @@ def team_operations(
                 logger=_LOGGER,
             ).family()
         )
+        person_standing_operations = PersonStandingOperations(
+            team_id=team_id,
+            people=people,
+            custody_repository=custody_repo,
+            stopper=task_stopper,
+            objectives=objective_operations,
+            objective_repository=objective_repository,
+            departure_repository=PersonDepartureRepository(storage),
+            schedule_store=schedule_store,
+            heartbeat_store=heartbeat_store,
+            departure_service=departure,
+            access_repository=access_repo,
+            layout=config.layout,
+            security_layer_mode=config.security_layer.mode,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(person_standing_operations.family())
     return families
+
+
+def mid_turn_steering_settings(config: GatewayInstanceConfig) -> MidTurnSteeringFor:
+    """Each agent type's effective ``mid_turn_steering`` setting, as its agents read it.
+
+    The team default (``agent.mid_turn_steering``, with the shipped defaults merged in by
+    ``runtime_settings.agents``) with the type's own override from ``agent_types`` laid
+    over it, as ``config_loader.resolve_agent_type_settings`` builds an agent's settings.
+    ``tasks.steer`` answers ``feature_off`` from it before accepting guidance (Step 8 C03).
+    """
+
+    def _for(agent_type: Optional[str]) -> dict[str, Any]:
+        base = dict(config.agent.mid_turn_steering or {})
+        override = config.agent_types.get(agent_type or "") if agent_type else None
+        own = getattr(getattr(override, "agent", None), "mid_turn_steering", None)
+        return deep_merge_dicts(base, dict(own)) if own else base
+
+    return _for
 
 
 def _delivery_refs(config: GatewayInstanceConfig) -> DeliveryRefs | None:

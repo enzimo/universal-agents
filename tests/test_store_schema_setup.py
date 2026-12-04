@@ -117,7 +117,8 @@ SETUP_LOCK_EXEMPT = {
     # The knowledge store's setup first takes the store's write lock
     # (KNOWLEDGE_WRITE_LOCK_KEY), which every opener waits for.
     "storage/knowledge_repository.py",
-    # SQLite only.
+    # SQLite only (db_locks is also called from inside callers' begin_schema_setup; PG uses advisory locks).
+    "storage/db_locks.py",
     "storage/execution_control_repository.py",
     "secure_tool_broker/credential_catalog_store.py",
     "assistant_gateway/adapter_host/client_state.py",

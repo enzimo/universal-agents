@@ -656,7 +656,7 @@ class Protocol1CustodyCoordinator:
         kind: str,
         replay: Callable[[], Any],
     ) -> bool:
-        """Buffer non-durable gateway operational guidance for a task pending pre-adoption takeover (C35, C43)."""
+        """Buffer incoming protocol 1 control messages for a task pending pre-adoption takeover (C35, C43)."""
 
         if not self.has_pending_pre_adoption_takeover(task_id):
             return False
@@ -664,7 +664,7 @@ class Protocol1CustodyCoordinator:
         if len(bucket) >= 64:
             dropped_kind, _ = bucket.pop(0)
             self._logger.warning(
-                "Pre-adoption operational guidance buffer reached limit (64); dropped oldest entry (C43). "
+                "Pre-adoption takeover message buffer reached limit (64); dropped oldest entry (C43). "
                 "event=protocol1_takeover_message_buffer_overflow agent_id=%s task_id=%s "
                 "dropped_kind=%s incoming_kind=%s limit=64",
                 self._agent_id,

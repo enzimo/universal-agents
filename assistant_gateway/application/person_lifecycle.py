@@ -7,9 +7,10 @@ what follows, after that change is committed, and says plainly in the reply
 what stopped, what was deleted and what is held until when:
 
 - **Disable** (reversible): waiting access requests for their work or made by
-  them are withdrawn here; the manager cancels their running and queued
-  work, stops their objectives and deletes their schedules
-  (``PersonStandingCommandV1``, ``custom_agents.person_departure_runtime``).
+  them are withdrawn here; team services cancel their running and queued
+  work, stop their objectives and delete their schedules
+  (``people.set_standing``, ``team_services.person_standing``,
+  ``custom_agents.person_departure_runtime``).
   Their folder, memory, conversations, grants and linked accounts are kept.
 - **Remove**: the same, and here the gateway records the hold of their data
   and moves their folder to the holding area
@@ -19,8 +20,8 @@ what stopped, what was deleted and what is held until when:
   their requests, notices and starter-profile choice, and asks the broker to
   delete their stored credentials, their GitHub, Google and X sign-ins and
   their private credentials folder (``secure_tool_broker.departed_person_credentials``).
-  The manager deletes their task records,
-  objectives, memory-review jobs and sandbox, and holds their personal memory
+  Team services delete their task records,
+  objectives, memory-review jobs and sandbox, and hold their personal memory
   and conversations. The folder, memory, own knowledge pages and conversations are purged after
   ``gateway.users.removed_data_retention_days`` by a maintenance run.
 - **Added** (new, or added back): the administrator's choices are stored and
@@ -31,8 +32,8 @@ what stopped, what was deleted and what is held until when:
 - **Active again** (enabled, added, added back, restored): their per-person
   system schedules (memory review) are installed (``GatewayPersonSchedules``).
   A removed person who comes back while their data is still held gets it
-  back: their folder here, their memory, own knowledge pages and conversations
-  in the manager. Tasks, schedules, objectives, stored credentials and sign-ins
+  back: their folder here, and their memory, own knowledge pages and conversations
+  in team services. Tasks, schedules, objectives, stored credentials and sign-ins
   never come back: they sign in again with ``/link``.
 
 Repeating ``/user disable`` or ``/user remove`` for someone already in that
@@ -46,7 +47,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol, runtime_checkable
@@ -80,16 +81,16 @@ from custom_messages.contracts.access_v2 import (
     PersonStanding,
     SignInService,
 )
-from custom_messages.contracts.control_v1 import PersonStandingCommandV1, PersonWorkOutcomeV1
+from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
 
 _DATE_FORMAT = "%Y-%m-%d %H:%M UTC"
-_MANAGER_NOT_CONFIRMED = (
-    "The manager has not confirmed yet, so their work may still be running; it stops as soon as "
-    "the manager answers, and at the latest at its next start or maintenance run."
+_TEAM_SERVICES_NOT_CONFIRMED = (
+    "Team services has not confirmed yet, so their work may still be running; it stops as soon as "
+    "team services answers, and at the latest on its next startup or periodic upkeep sweep."
 )
-_MANAGER_RESTORE_NOT_CONFIRMED = (
-    "The manager has not confirmed yet, so their held personal memory, own knowledge pages and "
-    "conversations are not back yet; they come back at the manager's next start or maintenance run."
+_TEAM_SERVICES_RESTORE_NOT_CONFIRMED = (
+    "Team services has not confirmed yet, so their held personal memory, own knowledge pages and "
+    "conversations are not back yet; they come back on team services' next startup or periodic upkeep sweep."
 )
 _SIGN_IN_AGAIN = (
     "Their stored credentials and GitHub, Google and X sign-ins were deleted when they were removed; "
@@ -109,6 +110,7 @@ class HeldPersonData:
     restored: bool = False
     purged: bool = False
     folder_moved: bool = False  # this call moved or restored the folder
+    already_restored: bool = False  # another concurrent request restored the hold first
     problem: str | None = None
 
     def restorable(self, now: datetime) -> bool:
@@ -147,8 +149,13 @@ class GatewayPersonRecords(Protocol):
     def held(self, person_id: str) -> HeldPersonData | None:
         """The person's hold, or None when nothing was ever held."""
 
-    def restore(self, person_id: str) -> HeldPersonData:
-        """Move the held folder back and mark the hold restored."""
+    def restore(
+        self,
+        person_id: str,
+        *,
+        on_folder_restored: Callable[[], None] | None = None,
+    ) -> HeldPersonData:
+        """Move the held folder back, run optional locked identity callback, and mark restored."""
 
 
 @dataclass(frozen=True)
@@ -175,14 +182,26 @@ class GatewayPersonTeamData(Protocol):
         """Send ``team.delete_person_data`` for ``person_id``, authorized for ``actor_person_id``."""
 
 
+@dataclass(frozen=True)
+class PersonStandingResult:
+    """Result of calling ``svc.team.people.set_standing``."""
+
+    outcome: PersonWorkOutcomeV1 | None = None
+    refused_reason: str | None = None
+
+
 @runtime_checkable
 class GatewayPersonWork(Protocol):
-    """Tell the manager a person's standing changed (``GatewayManagerCommandService``)."""
+    """Tell the team services a person's standing changed (``people.set_standing``)."""
 
-    async def request_person_standing(
-        self, command: PersonStandingCommandV1, *, actor_person_id: str
-    ) -> PersonStandingCommandV1:
-        """Send the command, signed for the acting administrator, and wait for the manager's answer."""
+    async def set_standing(
+        self,
+        person_id: str,
+        *,
+        expected_standing: PersonStanding,
+        actor_person_id: str,
+    ) -> PersonStandingResult:
+        """Send ``people.set_standing``, signed for the acting administrator, and wait for the answer."""
 
 
 @dataclass(frozen=True)
@@ -274,19 +293,32 @@ class GatewayPersonLifecycle:
         held = self._records.held(person_id)
         if held is None or not held.restorable(self._clock.now_utc()):
             return _nothing_to_restore(person.display_name, person_id, held)
-        # The folder first: if it cannot move back, nothing changes and the
-        # person stays removed with their data held.
+        # CON-9 / C37: Hold person_departure_lock across restore_folder, identity.restore_user,
+        # and mark_restored so a failure in restore_user rolls the folder back and never marks restored_at.
+        restored_change: list[PersonChange] = []
+
+        def _restore_identity() -> None:
+            restored_change.append(self._identity.restore_user(actor=actor, person=person))
+
         try:
-            restored = self._records.restore(person_id)
+            try:
+                restored = self._records.restore(person_id, on_folder_restored=_restore_identity)
+            except TypeError:
+                restored = self._records.restore(person_id)
+                if not restored.already_restored and not restored.problem:
+                    _restore_identity()
         except Exception:  # noqa: BLE001 - reported; nothing changed
             self._logger.exception(
-                "Could not restore a removed person's held folder. event=person_folder_restore_failed person_id=%s",
+                "Could not restore a removed person's held folder or standing. "
+                "event=person_folder_restore_failed person_id=%s",
                 person_id,
             )
             restored = HeldPersonData(hold_until=held.hold_until, problem="Their held folder could not be moved back.")
+        if restored.already_restored:
+            return f"{person.display_name} ({person_id}) was already restored by another request."
         if restored.problem:
             return f"{restored.problem} Nothing was restored; {person.display_name} is still removed."
-        change = self._identity.restore_user(actor=actor, person=person)
+        change = restored_change[0] if restored_change else self._identity.restore_user(actor=actor, person=person)
         return await self._activated(actor, change, restored_folder=restored.folder_moved)
 
     async def after_added(
@@ -299,6 +331,9 @@ class GatewayPersonLifecycle:
 
         if actor is None or change.person_id is None or not change.became_active:
             return change.text
+        # CON-1: Clear any stale purged_at hold row under person_departure_lock so a future
+        # second removal never mistakes an earlier purge for the new removal.
+        self._clear_purged_hold(change.person_id)
         text = await self._activated(actor, change)
         if self._setup is None:
             return text
@@ -360,8 +395,10 @@ class GatewayPersonLifecycle:
         reply = _Reply([change.text])
         withdrawn = self._withdraw(person_id, reply)
         delivery_refs = self._record_departure_refs(person_id, actor_id=actor.user.canonical_user_id)
+        # COR-8: call people.set_standing BEFORE team.delete_person_data so stop_for_person counts
+        # withdrawn queued tasks accurately and writes restart barriers before remaining cleanup.
+        outcome = await self._set_standing_on_team_services(actor, person_id, PersonStanding.DISABLED, reply)
         await self._delete_team_data(actor, person_id, reply, delivery_refs=delivery_refs)
-        outcome = await self._tell_manager(actor, person_id, PersonStanding.DISABLED, reply)
         reply.lines += _work_lines(outcome, removed=False, withdrawn=withdrawn)
         reply.lines.append(
             "Kept: their folder, memory, conversations, access grants, linked accounts and sign-ins. Enabling "
@@ -378,9 +415,14 @@ class GatewayPersonLifecycle:
         pre_refs = self._record_departure_refs(person_id, actor_id=actor.user.canonical_user_id)
         forgotten = self._forget(actor, person_id, reply)
         delivery_refs = tuple(sorted(set(pre_refs) | set(forgotten.delivery_refs) | set(self._delivery_refs_for(person_id))))
+        # CON-1 / COR-8: call people.set_standing BEFORE team.delete_person_data when the fresh
+        # hold row is recorded; if _hold failed, skip people.set_standing(REMOVED) so a stale
+        # purged_at row cannot destroy new data before the admin retries /user remove.
+        outcome: PersonWorkOutcomeV1 | None = None
+        if held is not None:
+            outcome = await self._set_standing_on_team_services(actor, person_id, PersonStanding.REMOVED, reply)
         await self._delete_team_data(actor, person_id, reply, delivery_refs=delivery_refs)
         credentials = await self._delete_credentials(person_id, forgotten, reply)
-        outcome = await self._tell_manager(actor, person_id, PersonStanding.REMOVED, reply)
         reply.lines += _work_lines(outcome, removed=True, withdrawn=withdrawn)
         reply.lines.append(_deleted_line(forgotten, credentials))
         reply.lines.append(_broker_line(credentials))
@@ -404,8 +446,8 @@ class GatewayPersonLifecycle:
         elif change.previous is PersonStanding.REMOVED:
             self._restore_held(person_id, reply)
         if change.previous is PersonStanding.REMOVED:
-            # Only a removed person has records the manager holds.
-            outcome = await self._tell_manager(actor, person_id, PersonStanding.ACTIVE, reply)
+            # Only a removed person has records team services holds.
+            outcome = await self._set_standing_on_team_services(actor, person_id, PersonStanding.ACTIVE, reply)
             if outcome is not None and outcome.restored_record_count:
                 reply.lines.append(
                     f"Restored {outcome.restored_record_count} record(s) of their personal memory, own knowledge pages and conversations."
@@ -432,6 +474,20 @@ class GatewayPersonLifecycle:
             )
             reply.problems.append("Their waiting access requests could not be withdrawn.")
             return 0
+
+    def _clear_purged_hold(self, person_id: str) -> None:
+        clear_fn = getattr(self._records, "clear_purged_hold", None)
+        if clear_fn is None:
+            return
+        try:
+            clear_fn(person_id)
+        except Exception:  # noqa: BLE001 - logged; _hold_records_with_deps also guards stale purged_at
+            self._logger.warning(
+                "Could not clear a stale purged hold row while re-adding a person. "
+                "event=person_purged_hold_clear_failed person_id=%s",
+                person_id,
+                exc_info=True,
+            )
 
     def _hold(self, person_id: str, until: datetime, reply: _Reply) -> HeldPersonData | None:
         try:
@@ -780,60 +836,64 @@ class GatewayPersonLifecycle:
         elif restored.folder_moved:
             reply.lines.append("Restored their folder.")
 
-    async def _tell_manager(
+    async def _set_standing_on_team_services(
         self, actor: ResolvedGatewayUser, person_id: str, standing: PersonStanding, reply: _Reply
     ) -> PersonWorkOutcomeV1 | None:
-        command = PersonStandingCommandV1(
-            person_id=person_id,
-            standing=standing,
-        )
         try:
-            response = await self._work.request_person_standing(
-                command, actor_person_id=actor.user.canonical_user_id
+            result = await self._work.set_standing(
+                person_id,
+                expected_standing=standing,
+                actor_person_id=actor.user.canonical_user_id,
             )
         except GatewayAuthorityTokenUnavailable as exc:
             self._logger.warning(
-                "Could not sign a person standing command yet; nothing was published. "
-                "event=person_standing_signer_unavailable person_id=%s standing=%s command_id=%s error=%s",
+                "Could not sign a person standing command yet; nothing was sent. "
+                "event=person_standing_signer_unavailable person_id=%s standing=%s error=%s",
                 person_id,
                 standing.value,
-                command.command_id,
                 exc,
             )
             reply.problems.append(SIGNER_UNAVAILABLE_USER_MESSAGE)
             reply.lines.append(
-                _MANAGER_RESTORE_NOT_CONFIRMED
+                _TEAM_SERVICES_RESTORE_NOT_CONFIRMED
                 if standing is PersonStanding.ACTIVE
-                else _MANAGER_NOT_CONFIRMED
+                else _TEAM_SERVICES_NOT_CONFIRMED
             )
             return None
         except (RuntimeError, TimeoutError) as exc:
             self._logger.warning(
-                "The manager did not confirm a person standing change yet. event=person_standing_unconfirmed "
-                "person_id=%s standing=%s command_id=%s error=%s",
+                "Team services did not confirm a person standing change yet. event=person_standing_unconfirmed "
+                "person_id=%s standing=%s error=%s",
                 person_id,
                 standing.value,
-                command.command_id,
                 exc,
             )
             reply.lines.append(
-                _MANAGER_RESTORE_NOT_CONFIRMED
+                _TEAM_SERVICES_RESTORE_NOT_CONFIRMED
                 if standing is PersonStanding.ACTIVE
-                else _MANAGER_NOT_CONFIRMED
+                else _TEAM_SERVICES_NOT_CONFIRMED
             )
             return None
-        if not response.success:
+        if result.refused_reason is not None or result.outcome is None:
+            reason = result.refused_reason or "refused"
             self._logger.warning(
-                "The manager reported problems with a person standing change. event=person_standing_problems "
-                "person_id=%s standing=%s message=%s",
+                "Team services refused a person standing change. event=person_standing_refused "
+                "person_id=%s standing=%s reason=%s",
                 person_id,
                 standing.value,
-                response.message,
+                reason,
             )
-        outcome = response.outcome
-        if outcome is None:
-            reply.problems.append(f"The manager refused the change ({response.message}).")
+            reply.problems.append(f"The team services refused the change ({reason}).")
             return None
+        outcome = result.outcome
+        if outcome.problems:
+            self._logger.warning(
+                "Team services reported problems with a person standing change. event=person_standing_problems "
+                "person_id=%s standing=%s problems=%s",
+                person_id,
+                standing.value,
+                " | ".join(outcome.problems),
+            )
         reply.problems.extend(outcome.problems)
         return outcome
 
@@ -926,5 +986,6 @@ __all__ = [
     "GatewayPersonTeamData",
     "GatewayPersonWork",
     "HeldPersonData",
+    "PersonStandingResult",
     "PersonTeamDataDeletionResult",
 ]

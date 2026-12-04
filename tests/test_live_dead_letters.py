@@ -813,6 +813,7 @@ async def test_live_departure_deletion_including_old_format_copy_and_orphan_clea
 
     async with AsyncExitStack() as stack:
         admin = await connect(stack, isolated_broker, "admin")
+        gateway = await connect(stack, isolated_broker, "gateway")
         lead = await connect(stack, isolated_broker, "lead")
         worker = await connect(stack, isolated_broker, "worker")
         services = await connect(stack, isolated_broker, "services")
@@ -820,6 +821,8 @@ async def test_live_departure_deletion_including_old_format_copy_and_orphan_clea
         admin_js = admin.nc.jetstream()
         dlq_stream = await _add_dlq_stream_and_consumer(admin_js, team=TEAM)
 
+        gw_identity = _fixture_identity("gateway-1", "test-gateway-key-1", 1)
+        gw_live = _live_host_on_client(gateway.nc, "gateway-1", "test-gateway-key-1", 1)
         lead_live = _live_host_on_client(lead.nc, "lead-host-1", "test-lead-key-1", 3)
         worker_live = _live_host_on_client(worker.nc, "worker-host-1", "test-worker-key-1", 3)
         services_live = _live_host_on_client(services.nc, "team-services-1", "test-services-key-1", 2)
@@ -909,7 +912,10 @@ async def test_live_departure_deletion_including_old_format_copy_and_orphan_clea
         await services_live.serve("svc.team", services_receiver, ops.handle_delete_person_data)
         await services.nc.flush()
 
-        # Alice departs -> lead_host sends real signed team.delete_person_data over svc.team!
+        # Alice departs -> lead_host is refused (wrong_sender); gateway host with admin command_token succeeds!
+        from custom_transport.protocol1.authority_tokens import command_token
+        from custom_transport.protocol1.live import RequestRefused
+
         access.record_person(
             TeamPersonV1(
                 team_id=TEAM,
@@ -921,11 +927,28 @@ async def test_live_departure_deletion_including_old_format_copy_and_orphan_clea
             )
         )
         to_services = {"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM}
-        reply = await lead_live.request(
+        with pytest.raises(RequestRefused) as lead_refused:
+            await lead_live.request(
+                "team.delete_person_data",
+                {"request_id": "live_dep_alice_lead_nope", "person": ALICE_REF},
+                to_services,
+                team=TEAM,
+            )
+        assert lead_refused.value.code == "wrong_sender"
+
+        admin_tok = command_token(
+            gw_identity,
+            team=TEAM,
+            command_id="live_dep_alice_1",
+            person_ref=ADMIN_REF,
+            issued=fixtures.NOW,
+        )
+        reply = await gw_live.request(
             "team.delete_person_data",
             {"request_id": "live_dep_alice_1", "person": ALICE_REF},
             to_services,
             team=TEAM,
+            authority=admin_tok,
         )
         assert reply.raw["body"] == {
             "outcome": "ok",

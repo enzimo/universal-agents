@@ -1539,8 +1539,8 @@ not recopy or re-encode the image first.
 
 ## User-Provided Attachments
 
-User-uploaded files arrive on `Task.attachments`, on guidance
-(`TaskSteering.attachments`) and on answers to questions as structured
+User-uploaded files arrive on `Task.attachments`, on mid-turn guidance
+(`tasks.steer` / `task.steer` attachments) and on answers to questions as structured
 metadata references, each with an `attachment_id`. The prompt's Conversation
 Attachments section lists the files the task may use, newest first (at most
 20): its own and, unless it is delegated work, those sent earlier in the same

@@ -39,6 +39,7 @@ class GatewayLocalResponseFactory:
         message_type: str = "system_status",
         correlation_id: str | None = None,
         conversation_id: str | None = None,
+        task_id: str | None = None,
     ) -> GatewayResponse:
         resolved_correlation_id = (
             correlation_id or self._id_generator.new_local_correlation_id()
@@ -62,7 +63,7 @@ class GatewayLocalResponseFactory:
         return GatewayResponse(
             correlation_id=resolved_correlation_id,
             conversation_id=conversation_id,
-            task_id=None,
+            task_id=task_id,
             message_type=message_type,
             text=text,
             raw_envelope=envelope,

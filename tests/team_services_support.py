@@ -36,7 +36,8 @@ class InProcessTeamServices:
                  sender_roles: frozenset[str] = frozenset({"gateway"})) -> None:
         self.team = config.manager.team_id
         self.handlers: dict[str, Any] = {}
-        for family in team_operations(config, clock):
+        stand_in_host = SimpleNamespace(live=None, records=None, nc=None, refresh_trust=None)
+        for family in team_operations(config, clock, host=stand_in_host):  # type: ignore[arg-type]
             self.handlers.update(family.handlers)
         self.sender_roles = sender_roles
         self.sent: list[tuple[str, dict[str, Any], str]] = []

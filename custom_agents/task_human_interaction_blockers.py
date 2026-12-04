@@ -68,6 +68,13 @@ _WAIT_ID_KEYS: Mapping[str, str] = {
 ANSWER_HELD_AT_KEY = "answer_held_at"
 ANSWER_HELD_BY_KEY = "answer_held_by"
 
+# Shared plain-language blocker prose used by team_services.task_activity and
+# custom_agents.manager_control_runtime (ARC-6).
+PAUSE_BLOCKER_FALLBACK = "Waiting for operator guidance."
+ACCESS_REQUESTS_BLOCKER = "Waiting for a person to decide access request(s) in the Inbox: {ids}."
+REQUIRED_INPUT_BLOCKER = "Waiting for required input."
+WAITING_BLOCKER = "Waiting for delegated work or required input."
+
 
 def wait_id_key(kind: str) -> str:
     """The record and log field that identifies one locally-ended wait of ``kind``."""

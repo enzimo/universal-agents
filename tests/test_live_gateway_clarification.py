@@ -19,20 +19,66 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskStatus
+from datetime import timedelta
+
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType, TaskQueryReason
-from custom_transport.base import SubscriptionDelivery
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+from custom_transport.protocol1.live import utc_now
 from id_generation import new_id
 from live_nats_client import LiveNatsClient, resolve_live_transport_settings
+from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayStatus
-from tests.live_nats_support import flush_adapter_fully
+from storage.team_custody_repository import NewTaskCustodyRequest
+from tests.broker_access_support import broker_people_store
 from tests.live_protocol1_work_support import (
     delete_live_protocol1_streams,
     ensure_live_protocol1_streams,
     start_live_agent_protocol1_work,
     start_live_gateway_protocol1_work,
+    start_live_team_services_custody,
 )
+
+
+def _seed_open_task(custody_repo, *, team_id: str, manager_id: str, task_id: str, person_id: str, conversation_id: str, delivery_ref: str) -> None:
+    now = utc_now()
+    person_ref = broker_people_store().register(team_id, person_id, roles=("member",)).person_ref
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=team_id,
+            task_id=task_id,
+            root_task_id=task_id,
+            parent_task_id=None,
+            request_id=f"req_{task_id}",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id=manager_id,
+            dispatch_message_id=f"msg_{task_id}",
+            authority_token={"token_id": f"tok_{task_id}"},
+            person_ref=person_ref,
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref=delivery_ref,
+            conversation_id=conversation_id,
+            copy_expires_at=now + timedelta(hours=1),
+            now=now,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=team_id,
+        task_id=task_id,
+        claimant_agent_id=manager_id,
+        claimant_runtime_id=f"rt_{manager_id}",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset({"TeamArchitect"}),
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
 
 
 class _RecordingDeferredInbox:
@@ -124,39 +170,26 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
         created_streams = await ensure_live_protocol1_streams(
             js, team_id, agent_ids=[config.manager.manager_agent_id]
         )
+        custody = await start_live_team_services_custody(
+            js=js,
+            team_id=team_id,
+            storage_settings=StorageSettings(
+                backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "custody1.db"))
+            ),
+        )
+        _seed_open_task(
+            custody.custody_repository,
+            team_id=team_id,
+            manager_id=config.manager.manager_agent_id,
+            task_id=parent,
+            person_id=config.user.canonical_user_id,
+            conversation_id=session.conversation_id,
+            delivery_ref=delivery_ref,
+        )
         lead_p1 = await start_live_agent_protocol1_work(
             fake_lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
         )
         gw_p1 = None
-
-        async def answer_status(delivery):
-            request = delivery.envelope.msg_content
-            if (
-                not isinstance(request, TaskStatus)
-                or request.status_type != MessageMetaType.REQUEST
-            ):
-                return
-            await manager.publish(
-                config.manager.response_queue_name,
-                envelope(
-                    request.model_copy(
-                        update={
-                            "status_type": MessageMetaType.RESPONSE,
-                            "is_known_task": True,
-                        }
-                    ),
-                    response_meta=delivery.envelope.msg_meta,
-                ),
-            )
-
-        await manager.adapter.subscribe_subject(
-            name="pause-parent-status",
-            subject=manager.mapper.operational_subject(),
-            handler=answer_status,
-            logical_route="status",
-            delivery=SubscriptionDelivery.CORE,
-        )
-        await flush_adapter_fully(manager.adapter)
         await gateway._manager_client.connect()
         gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
         try:
@@ -241,6 +274,7 @@ async def test_late_and_repeated_pause_replies_over_nats(tmp_path):
             if gw_p1 is not None:
                 await gw_p1.stop()
             await lead_p1.stop()
+            await custody.stop()
             await gateway._manager_client.close()
             await delete_live_protocol1_streams(js, created_streams)
 
@@ -334,33 +368,27 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
         created_streams = await ensure_live_protocol1_streams(
             js, team_id, agent_ids=[config.manager.manager_agent_id]
         )
+        custody = await start_live_team_services_custody(
+            js=js,
+            team_id=team_id,
+            storage_settings=StorageSettings(
+                backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "custody2.db"))
+            ),
+        )
+        for _corr_id, q in asks.values():
+            _seed_open_task(
+                custody.custody_repository,
+                team_id=team_id,
+                manager_id=config.manager.manager_agent_id,
+                task_id=q.parent_task_id,
+                person_id=config.user.canonical_user_id,
+                conversation_id=session.conversation_id,
+                delivery_ref=delivery_ref,
+            )
         lead_p1 = await start_live_agent_protocol1_work(
             fake_lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
         )
         gw_p1 = None
-
-        async def answer_status(delivery):
-            request = delivery.envelope.msg_content
-            if not isinstance(request, TaskStatus) or request.status_type != MessageMetaType.REQUEST:
-                return
-            await manager.publish(
-                config.manager.response_queue_name,
-                envelope(
-                    request.model_copy(
-                        update={"status_type": MessageMetaType.RESPONSE, "is_known_task": True}
-                    ),
-                    delivery.envelope.msg_meta,
-                ),
-            )
-
-        await manager.adapter.subscribe_subject(
-            name="queue-parent-status",
-            subject=manager.mapper.operational_subject(),
-            handler=answer_status,
-            logical_route="status",
-            delivery=SubscriptionDelivery.CORE,
-        )
-        await flush_adapter_fully(manager.adapter)
         await gateway._manager_client.connect()
         gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
         try:
@@ -431,5 +459,6 @@ async def test_two_questions_in_one_chat_are_answered_in_order_over_nats(tmp_pat
             if gw_p1 is not None:
                 await gw_p1.stop()
             await lead_p1.stop()
+            await custody.stop()
             await gateway._manager_client.close()
             await delete_live_protocol1_streams(js, created_streams)

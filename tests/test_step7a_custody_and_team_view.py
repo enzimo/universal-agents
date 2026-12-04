@@ -55,6 +55,7 @@ from storage.team_custody_repository import (
     STATE_FAILED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
+    STATE_WITHDRAWN,
     NewTaskCustodyRequest,
     TeamCustodyRepository,
 )
@@ -749,8 +750,10 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             )
         )
         departed = custody.depart_person_tasks(team_id=TEAM, person_ref="person_bo", now=NOW + timedelta(seconds=5))
-        assert [r.task_id for r in departed] == ["task_depart_1"]
-        assert departed[0].state == STATE_CANCELLED and departed[0].authority_token is None
+        assert [r.record.task_id for r in departed if r.record is not None] == ["task_depart_1"]
+        assert departed[0].action == "withdrawn"
+        assert departed[0].record is not None
+        assert departed[0].record.state == STATE_WITHDRAWN and departed[0].record.authority_token is None
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -1214,7 +1217,7 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
         assert dep_reply.outcome == "ok"
         assert await records.read_report("team_view", team_view_task_key(TEAM, "task_dirty_1"), now=clock.now) is None
         departed_row = custody_repo.get(TEAM, "task_dirty_1")
-        assert departed_row is not None and departed_row.state == STATE_CANCELLED
+        assert departed_row is not None and departed_row.state == STATE_WITHDRAWN
 
     asyncio.run(scenario())
 
@@ -2164,6 +2167,22 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
             )
         )
         assert await service.depart_person("p-depart1111111111111111") == 1
+        row_stopping = repo.get(TEAM, "task_c13_depart")
+        assert row_stopping is not None
+        assert row_stopping.state == STATE_CLAIMED
+        assert row_stopping.stop_requested is True
+        assert row_stopping.holder_agent_id == "lead_1"
+        assert row_stopping.authority_token is None
+        # Once the unresponsive holder is closed by dead-holder stop sweep, KV entry is gone and late result is refused.
+        closed_dep, _ = repo.close_dead_holder_stop_requested(
+            team_id=TEAM,
+            task_id="task_c13_depart",
+            expected_custody_token=row_stopping.custody_token,
+            expected_custody_sequence=row_stopping.custody_sequence,
+            now=clock.now,
+        )
+        assert closed_dep is not None and closed_dep.state == STATE_CANCELLED
+        await service.sync_pending_team_view(now=clock.now)
         assert team_view_task_key(TEAM, "task_c13_depart") not in js.buckets[bucket_name].entries
 
         with pytest.raises(DeliveryRefused) as exc_dep_res:
@@ -2332,12 +2351,21 @@ def test_c15_concurrent_team_view_sync_never_clobbers_or_resurrects(tmp_path: Pa
         final_row = repo.get(TEAM, "task_c15_race")
         assert final_row is not None and not final_row.team_view_dirty
 
-        # 2. Stale sync_record(row_v2) racing against person departure delete never resurrects KV entry.
+        # 2. Stale sync_record(row_v2) racing against person departure stop + close delete never resurrects KV entry.
         t_depart = NOW + timedelta(seconds=5)
         affected = repo.depart_person_tasks(team_id=TEAM, person_ref="p-race111111111111111111", now=t_depart)
         assert len(affected) == 1
+        assert affected[0].action == "forwarded_to_holder" and affected[0].record is not None
+        closed_race, _ = repo.close_dead_holder_stop_requested(
+            team_id=TEAM,
+            task_id="task_c15_race",
+            expected_custody_token=affected[0].record.custody_token,
+            expected_custody_sequence=affected[0].record.custody_sequence,
+            now=t_depart,
+        )
+        assert closed_race is not None
         await asyncio.gather(
-            writer.sync_record(affected[0], now=t_depart),
+            writer.sync_record(closed_race, now=t_depart),
             writer.sync_record(row_v2, now=t_claim),
         )
         assert key not in pausing_bucket.entries
@@ -3881,10 +3909,24 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
     )
     affected = repo.depart_person_tasks(team_id=TEAM, person_ref=departed_ref, now=clock.now)
     assert len(affected) == 1
-    assert affected[0].state == STATE_CANCELLED
-    assert affected[0].holder_agent_id is None
-    assert affected[0].prior_holder_agent_id == "lead_1"
-    assert affected[0].authority_token is None
+    assert affected[0].action == "forwarded_to_holder"
+    assert affected[0].record is not None
+    assert affected[0].record.state == STATE_CLAIMED
+    assert affected[0].record.stop_requested is True
+    assert affected[0].record.holder_agent_id == "lead_1"
+    assert affected[0].record.authority_token is None
+    closed_f27, _ = repo.close_dead_holder_stop_requested(
+        team_id=TEAM,
+        task_id="task_f27_active",
+        expected_custody_token=affected[0].record.custody_token,
+        expected_custody_sequence=affected[0].record.custody_sequence,
+        now=clock.now,
+    )
+    assert closed_f27 is not None
+    assert closed_f27.state == STATE_CANCELLED
+    assert closed_f27.holder_agent_id is None
+    assert closed_f27.prior_holder_agent_id == "lead_1"
+    assert closed_f27.authority_token is None
 
     async def _run() -> None:
         # Late task.request copy for departed person is refused with task_closed.

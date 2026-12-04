@@ -362,13 +362,14 @@ supported, because it may not read what a newer one saved.
     disjoint gateway edges.
   - Checks that `UA1_DLQ_<team>` has room, sets aside any old queued messages
     of the moved kinds in `<prefix>_WORK` (including gateway requests/replies,
-    delegation requests/claims/results, worker handbacks, and non-operational
-    agent-to-agent stops and steering) into `UA1_DLQ_<team>` with reason
-    `upgrade_old_format` (deleting them from `<prefix>_WORK` only after
-    set-aside succeeds and reporting them to administrators), and removes
-    obsolete legacy consumers. Messages for non-moved paths (`.operational`
-    gateway commands, scheduled messages, and access resolution notices) stay
-    untouched.
+    delegation requests/claims/results, worker handbacks, agent-to-agent stops
+    and steering, and moved gateway operational commands such as task
+    inventory/cancel, Objectives controls, and person standing commands) into
+    `UA1_DLQ_<team>` with reason `upgrade_old_format` (deleting them from
+    `<prefix>_WORK` only after set-aside succeeds and reporting them to
+    administrators), and removes obsolete legacy consumers. The legacy
+    `.operational` subject is retired; messages for non-moved paths (scheduled
+    messages and access resolution notices) stay untouched.
   - Migrates any remaining legacy `runtime_task_custody` rows into
     `team_services_task_custody`, drops the retired `runtime_task_custody`
     table idempotently, and preserves settled 0.9 worker handback records

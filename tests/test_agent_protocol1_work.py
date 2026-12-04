@@ -1911,15 +1911,13 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     from unittest.mock import AsyncMock
 
     from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
-    from custom_agents.manager_control_runtime import _runtime_work_scope_matches, _task_owner_matches
     from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
     from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
-    from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
     from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
     from custom_messages.contracts.delivery_v1 import UserNotification
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskProgressStatus, TaskQuery
+    from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
     from custom_messages.enums import MessageMetaType, RequesterType
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.subjects import NatsSubjectMapper
@@ -2221,7 +2219,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    # Step 7b refuses non-operational agent-to-agent TaskSteering; Step 8 (.operational) and Step 9 remain allowed.
+    # Step 8 refuses all TaskSteering (including on deleted .operational); Step 9 remains allowed.
     from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
@@ -2230,7 +2228,7 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root_1"),
         MessageMeta(requester_type=RequesterType.USER_REQUESTER),
         transport_subject=f"{TEAM}.operational",
@@ -2248,33 +2246,6 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     adapter._nc = SimpleNamespace()  # avoid connecting
     with pytest.raises(RuntimeError, match="moved to protocol 1"):
         asyncio.run(adapter.publish(envelope=n_env, routing_key=f"{TEAM}_user_queue"))
-
-    # 5. Step 8 manager_control_runtime matches protocol 1 tasks by delivery_ref when session_key is absent.
-    p1_task_info = SimpleNamespace(
-        owner_person_id="alice",
-        task=SimpleNamespace(task_id="task_root_1"),
-        meta=MessageMeta(
-            conversation_id="conv_1",
-            gateway_context=GatewayContext(delivery_ref=dref, delivery_mode="interactive"),
-        ),
-    )
-    progress_req = TaskProgressStatus(
-        status_type=MessageMetaType.REQUEST,
-        canonical_user_id="alice",
-        session_key="web:alice:main",
-        conversation_id="conv_1",
-    )
-    assert _task_owner_matches(p1_task_info, progress_req, request_delivery_ref=dref) is True
-    assert _task_owner_matches(p1_task_info, progress_req, request_delivery_ref="dr_other") is False
-
-    work_cmd = ManagerRuntimeWorkCommand(
-        action="cancel",
-        scope="session",
-        session_key="web:alice:main",
-        canonical_user_id="alice",
-    )
-    assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref=dref) is True
-    assert _runtime_work_scope_matches(p1_task_info, work_cmd, command_delivery_ref="dr_other") is False
 
 
 def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_all_callers(

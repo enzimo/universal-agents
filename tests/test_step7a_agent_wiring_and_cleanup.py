@@ -99,7 +99,6 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsSubjectMapper, NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
@@ -1101,8 +1100,7 @@ async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while
             await adapter.publish(envelope=env, routing_key="worker_1")
     assert adapter.publish_subject.await_count == 0
 
-    # Step 8 (ScheduledMessage, .operational commands, lead->gateway TaskSteering STATUS/INTERRUPT_REQUEST replies)
-    # and Step 9 (AccessRequestResolvedV1) remain allowed.
+    # Step 9 (AccessRequestResolvedV1) remains allowed.
     preserved_contents = [
         AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
     ]
@@ -1114,15 +1112,16 @@ async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while
         )
         assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is False
         await adapter.publish(envelope=env, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == len(preserved_contents)
+
+    # Step 8 moved TaskSteering and deleted .operational (Decision 68): both are now refused!
     gw_reply_env = MessageEnvelope(
         msg_content=TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="r1"),
         msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_gateway_response"),
         msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    await adapter.publish(envelope=gw_reply_env, routing_key=f"{TEAM}_gateway_response")
-    assert adapter.publish_subject.await_count == len(preserved_contents) + 1
-
-    # Operational publishes remain allowed (Step 8).
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=gw_reply_env, routing_key=f"{TEAM}_gateway_response")
     op_env = MessageEnvelope(
         msg_content=TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="r1"),
         msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
@@ -1130,9 +1129,8 @@ async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while
     )
     assert _is_legacy_moved_gateway_delivery(
         op_env.msg_content, op_env.msg_meta, op_env.msg_header, transport_subject=f"{TEAM}.operational"
-    ) is False
-    await adapter.publish(envelope=op_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
-    assert adapter.publish_subject.await_count == len(preserved_contents) + 2
+    ) is True
+    assert adapter.publish_subject.await_count == len(preserved_contents)
 
 
 @pytest.mark.asyncio

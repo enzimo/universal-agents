@@ -12,20 +12,19 @@ reaches the team lead.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.ownership import request_context_id, sent_files_access, steering_context_id
+from access_control.ownership import request_context_id, sent_files_access
 from access_control.task_identity import resolve_task_identity
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RoutingType
-from custom_messages.transport_codec import decode_envelope, encode_envelope
+from custom_messages.enums import MessageMetaType
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from storage.access_repository import AccessRepository
@@ -57,13 +56,18 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         token_signer=BrokerGatewayTokenSigner(),
     )
 
-    async def unanswered(envelope, *, routing_key):
-        # The lead does not answer, so the guidance stays held and is sent again.
-        transport.operational.append((envelope, routing_key))
+    from assistant_gateway.application.team_commands import TeamServicesNoAnswer
 
-    monkeypatch.setattr(transport, "publish_operational", unanswered)
+    steers: list[tuple[dict[str, Any], str, str]] = []
+
+    async def unanswered(kind, body, *, person_ref, request_id):
+        # Team services do not confirm, so the guidance stays held and is sent again.
+        assert kind == "tasks.steer"
+        steers.append((dict(body), person_ref, request_id))
+        raise TeamServicesNoAnswer("unconfirmed")
+
+    monkeypatch.setattr(transport, "command", unanswered)
     guidance_service = gateway._thread_guidance
-    guidance_service._settings = dataclasses.replace(guidance_service._settings, status_timeout_seconds=0.2)
     app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
     async with TestClient(TestServer(app.build_app())) as client:
         thread = await _web_chat_thread(client)
@@ -84,7 +88,7 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         await guidance_service.retry_held()
 
     [request_frame] = transport.protocol1_requests
-    [(guidance, routing_key), (resent, _)] = transport.operational
+    [(first_steer, first_person_ref, first_req_id), (resent_steer, resent_person_ref, resent_req_id)] = steers
     request_body = request_frame.body
     request_work = request_body.get("work") or {}
     request_task = Task(
@@ -94,9 +98,16 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         attachments=decode_protocol1_attachments(request_body.get("attachments")),
     )
     request_token = AuthorityTokenRecord.model_validate(request_frame.authority)
-    assert request_task.attachments and guidance.msg_content.attachments
-    # Guidance goes to every agent process of the team, not only the lead.
-    assert routing_key == RoutingType.ALL_AGENTS_ROUTE.value
+    first_attachments = decode_protocol1_attachments(first_steer.get("attachments"))
+    resent_attachments = decode_protocol1_attachments(resent_steer.get("attachments"))
+    assert request_task.attachments and first_attachments and resent_attachments
+    # Guidance travels via svc.team.tasks.steer with a stable steer_id across retries.
+    assert first_steer["task_id"] == "task_open"
+    assert resent_steer["task_id"] == "task_open"
+    assert first_steer["steer_id"] == first_req_id == resent_steer["steer_id"] == resent_req_id
+    assert first_person_ref == resent_person_ref
+    assert [a.attachment_id for a in first_attachments] == [a.attachment_id for a in resent_attachments]
+
     verifier = AuthorityTokenVerifier(
         broker_trust_store(),
         people=AccessRepository(gateway.config.manager_storage_settings),
@@ -109,30 +120,11 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         schedule_run=None,
         schedule_runs=None,
     )
-    guidance_context = resolve_task_identity(
-        verifier=verifier,
-        team_id=team_id,
-        task_context=guidance.msg_meta.gateway_context.task_context,
-        schedule_run=None,
-        schedule_runs=None,
-    )
-    resent_context = resolve_task_identity(
-        verifier=verifier,
-        team_id=team_id,
-        task_context=resent.msg_meta.gateway_context.task_context,
-        schedule_run=None,
-        schedule_runs=None,
-    )
     task_id = request_task.task_id
     assert request_context.root_task_id == task_id
-    assert guidance_context.root_task_id == "task_open"
-    assert guidance_context.person_id == request_context.person_id
-    # Each context is bound to its message and files; a resend is the same message.
+    # Request context is bound to its message and files.
     assert request_context.context_id == request_context_id(request_task)
-    assert guidance_context.context_id == steering_context_id(guidance.msg_content)
-    assert resent_context.context_id == guidance_context.context_id
-    assert resent.msg_meta.gateway_context.task_context.signature != guidance.msg_meta.gateway_context.task_context.signature
-    # The lead derives the same ids from the messages as NATS delivers them.
+    # The lead derives the same id from the message as NATS delivers it.
     wire_frame = json.loads(request_frame.raw.decode("utf-8"))
     wire_body = wire_frame["body"]
     wire_request_task = Task(
@@ -141,11 +133,9 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         problem_statement=str(wire_body.get("instructions") or ""),
         attachments=decode_protocol1_attachments(wire_body.get("attachments")),
     )
-    guidance = decode_envelope(encode_envelope(guidance))
     assert request_context_id(wire_request_task) == request_context.context_id
-    assert steering_context_id(guidance.msg_content) == guidance_context.context_id
 
-    # What the team lead decides for each message's files, from the message as it arrives.
+    # What the team lead decides for the request's files, from the message as it arrives.
     person = request_context.person_id
     assert sent_files_access(
         sender=request_context,
@@ -155,32 +145,14 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         person_id=person,
         message_context_id=request_context_id(wire_request_task),
     ).allowed
-    assert sent_files_access(
-        sender=guidance_context,
-        task_id="task_open",
-        conversation_id=conversation_id,
-        message_conversation_id=guidance.msg_meta.conversation_id,
-        person_id=person,
-        message_context_id=steering_context_id(guidance.msg_content),
-    ).allowed
-    # The request's own context sent back with a guidance (a worker's copy) is refused.
-    copied = sent_files_access(
+    # The request's own context reused with a different message or different file is refused.
+    other_file = request_task.attachments[0].model_copy(update={"attachment_id": "att_bobs"})
+    reused = sent_files_access(
         sender=request_context,
         task_id=task_id,
         conversation_id=conversation_id,
-        message_conversation_id=guidance.msg_meta.conversation_id,
+        message_conversation_id=request_work.get("conversation_id"),
         person_id=person,
-        message_context_id=steering_context_id(guidance.msg_content),
-    )
-    assert (copied.allowed, copied.reason) == (False, "context_not_for_message")
-    # The guidance's context, which every agent process received, reused with another file.
-    other_file = guidance.msg_content.attachments[0].model_copy(update={"attachment_id": "att_bobs"})
-    reused = sent_files_access(
-        sender=guidance_context,
-        task_id="task_open",
-        conversation_id=conversation_id,
-        message_conversation_id=guidance.msg_meta.conversation_id,
-        person_id=person,
-        message_context_id=steering_context_id(guidance.msg_content.model_copy(update={"attachments": [other_file]})),
+        message_context_id=request_context_id(request_task.model_copy(update={"attachments": [other_file]})),
     )
     assert (reused.allowed, reused.reason) == (False, "context_not_for_message")

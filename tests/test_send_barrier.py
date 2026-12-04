@@ -85,15 +85,14 @@ def _connected(events: list[str]):
 
 
 def _envelope():
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import TaskStatus
-    from custom_messages.enums import MessageMetaType
 
     return MessageEnvelope(
         msg_header=MessageHeader(from_agent_id="sender", to_routing_path="agent_b"),
         msg_meta=MessageMeta(),
-        msg_content=TaskStatus(status_type=MessageMetaType.REQUEST, task_id="task_1"),
+        msg_content=AccessRequestResolvedV1(message_id="msg_1", team_id="team_t", request_id="req_1"),
     )
 
 
@@ -103,7 +102,6 @@ def _envelope():
     [
         (TransportPublishOptions(durable=True), "js.publish"),
         (TransportPublishOptions(durable=False), "core.publish"),
-        (TransportPublishOptions(operational=True), "core.publish"),
     ],
 )
 async def test_every_publish_waits_for_the_barrier(events, options, call):

@@ -79,7 +79,7 @@ from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
@@ -418,21 +418,20 @@ class _Team:
             ),
         )
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        # The gateway checks that a question's task is still known.
-        request = envelope.msg_content
-        if not isinstance(request, TaskStatus) or self.gateway is None:
-            return
-        known = self.lead.task_manager.get_task_info(request.task_id) is not None
-        await self.gateway._manager_client.get_control_channel(envelope.msg_meta.msg_correlation_id).put(
-            MessageEnvelope(
-                msg_content=request.model_copy(
-                    update={"status_type": MessageMetaType.RESPONSE, "is_known_task": known, "responder_agent_id": self.lead.id}
-                ),
-                msg_header=MessageHeader(from_agent_id=self.lead.id),
-                msg_meta=envelope.msg_meta,
-            )
-        )
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        person_ref: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        del person_ref, request_id
+        # The gateway checks that a question's task is still known via svc.team.tasks.probe.
+        if kind == "tasks.probe":
+            known = self.lead.task_manager.get_task_info(str(body.get("task_id") or "")) is not None
+            return {"outcome": "ok", "known": known, "active": known}
+        raise AssertionError(f"Unexpected team service command {kind!r} in _Team")
 
     async def reply(self, envelope: MessageEnvelope, content: Any) -> None:
         await self.gateway._manager_client.handle_response(

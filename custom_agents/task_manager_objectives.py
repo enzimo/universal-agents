@@ -1495,7 +1495,8 @@ class ObjectiveCoordinator:
             objective.satisfied_by_task_id = satisfied_by_task_id or task_id or objective.satisfied_by_task_id
             objective.satisfied_at = objective.satisfied_at or timestamp
         if target_status == ObjectiveStatus.DELETING:
-            objective.deletion_operation_id = objective.deletion_operation_id or deletion_operation_id
+            if deletion_operation_id:
+                objective.deletion_operation_id = deletion_operation_id
             objective.deletion_requested_at = objective.deletion_requested_at or timestamp
         if target_status == ObjectiveStatus.DELETED:
             # Commit the completed tombstone in one write. Once DELETED is

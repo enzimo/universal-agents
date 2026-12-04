@@ -4,10 +4,10 @@ A person reported that an agent "sits there" while its model call hangs and
 that new messages seem not to reach it. This test holds a real Strands model
 call open (the provider stream never finishes), then sends, over real NATS:
 
-- a new task on the agent's work route, which must be admitted to the agent's
+- a new task on the agent's protocol 1 work inbox, which must be admitted to the agent's
   visible task queue and acknowledged, not left waiting behind the running turn;
-- same-conversation guidance as ``TaskSteering`` on the operational subject,
-  which must be accepted and answered while the turn is still running.
+- same-conversation guidance as a signed protocol 1 ``task.steer`` on the agent's control
+  queue, which must be accepted while the turn is still running.
 
 Both deliveries must finish before the test releases the provider, under
 bounded waits. This checks that the stuck call cannot hold up subscriptions
@@ -32,17 +32,13 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     RequesterType,
-    RoutingType,
-    TaskSteeringStatus,
-    TaskSteeringType,
 )
 from custom_tools.comms_tools import TeamComms
-from custom_transport.base import SubscriptionDelivery, TransportPublishOptions
-from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
+from test_live_nats_replacement_semantics import _adapter, _team
 from test_turn_action_outbox import _make_agent
 
 
@@ -147,7 +143,6 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
     # No runtime mailbox events: every lane's drain finds none.
     object.__setattr__(agent, "_runtime_coordinator", idle_runtime_coordinator)
     agent._nats_transport_adapter = adapter
-    reply = f"{team}_test_responses"
     p1_handle = None
     p1_streams: list[str] = []
     try:
@@ -155,25 +150,21 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
             delete_live_protocol1_streams,
             ensure_live_protocol1_streams,
             publish_live_protocol1_task_request,
+            publish_live_protocol1_task_steer,
             start_live_agent_protocol1_work,
         )
 
         await adapter.connect(reconcile_topology=True)
-        # The agent's own protocol 1 work inbox and operational subject subscription.
-        await adapter.subscribe_subject(
-            name=f"{agent.id}:operational", subject=adapter.mapper.operational_subject(),
-            handler=agent.on_nats_operational_delivery,
-            logical_route=RoutingType.ALL_AGENTS_ROUTE.value, delivery=SubscriptionDelivery.CORE,
-        )
-        responses = await _subscribe_queue(
-            adapter, name="responses", routing_key=reply,
-            durable_name=adapter.mapper.durable_name("responses"),
-        )
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
         assert adapter._js is not None
         p1_streams = await ensure_live_protocol1_streams(adapter._js, team, agent_ids=[agent.id])
         p1_handle = await start_live_agent_protocol1_work(
-            agent, js=adapter._js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True
+            agent,
+            js=adapter._js,
+            tmp_path=tmp_path,
+            default_edge="web",
+            subscribe_inbox=True,
+            subscribe_control=True,
         )
 
         await publish_live_protocol1_task_request(
@@ -198,35 +189,19 @@ async def test_new_messages_reach_agent_while_model_stream_is_stuck(tmp_path, mo
         )
         await _wait_until(lambda: manager.get_task_info("second") is not None, 3)
 
-        # A message in the same conversation: accepted as guidance while stuck.
-        steering = TaskSteering(
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id="first",
+        # A message in the same conversation: accepted as protocol 1 task.steer guidance while stuck.
+        await publish_live_protocol1_task_steer(
+            js=adapter._js,
+            team_id=team,
             target_agent_id=agent.id,
-            guidance_text="Draft the email instead of sending it.",
-            idempotency_key="steer_first",
+            task_id="first",
+            steer_id="steer_first",
+            text="Draft the email instead of sending it.",
         )
-        await adapter.publish(
-            envelope=MessageEnvelope(
-                msg_content=steering,
-                msg_header=MessageHeader(
-                    from_agent_id=reply, to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
-                    response_routing_key=reply, idempotency_key="steer_first",
-                ),
-                msg_meta=MessageMeta(
-                    msg_correlation_id="corr_steer",
-                    requester_type=RequesterType.AGENT_REQUESTER,
-                    is_response_requested=True,
-                ),
-            ),
-            routing_key=RoutingType.ALL_AGENTS_ROUTE.value,
-            options=TransportPublishOptions(operational=True, durable=False),
+        await _wait_until(lambda: bool(agent._pending_proactive_task_steering.get("first")), 5)
+        assert agent._pending_proactive_task_steering["first"][0].guidance_text == (
+            "Draft the email instead of sending it."
         )
-        status = await asyncio.wait_for(responses.get(), 3)
-        await status.ack()
-        assert isinstance(status.envelope.msg_content, TaskSteering)
-        assert status.envelope.msg_content.status == TaskSteeringStatus.ACCEPTED
-        assert agent._pending_proactive_task_steering["first"]
 
         # Both messages were handled while the model call was still held.
         # An invocation that holds up delivery fails the bounded waits above;

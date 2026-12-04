@@ -119,6 +119,7 @@ class _RestartableNatsServer:
 
 def _envelope(message_id: str) -> MessageEnvelope:
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
 
@@ -129,7 +130,10 @@ def _envelope(message_id: str) -> MessageEnvelope:
             to_routing_path="worker_1",
         ),
         msg_meta=MessageMeta(),
-        msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement=f"ping {message_id}"),
+        msg_content=ScheduledMessage(
+            schedule_id=f"sched_{message_id}",
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement=f"ping {message_id}"),
+        ),
     )
 
 

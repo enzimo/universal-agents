@@ -3500,9 +3500,18 @@ def test_f26_sec4_sec5_recipient_role_and_cancelled_custody_refusal(tmp_path: Pa
         == "researcher_2"
     )
 
-    # SEC-5 item 2: After departure cancels the row, even TeamLead refuses reports & results from former holder.
-    custody_repo.depart_person_tasks(
+    # SEC-5 item 2: After departure stops and closes the row, even TeamLead refuses reports & results from former holder.
+    depart_results = custody_repo.depart_person_tasks(
         team_id=TEAM, person_ref="p-victim111111111111111", now=clock.now + timedelta(seconds=5)
+    )
+    assert len(depart_results) == 1 and depart_results[0].action == "forwarded_to_holder"
+    assert depart_results[0].record is not None and depart_results[0].record.stop_requested is True
+    custody_repo.close_dead_holder_stop_requested(
+        team_id=TEAM,
+        task_id="sub_f26",
+        expected_custody_token=depart_results[0].record.custody_token,
+        expected_custody_sequence=depart_results[0].record.custody_sequence,
+        now=clock.now + timedelta(seconds=6),
     )
     with pytest.raises(DeliveryRefused) as exc_dep_rep:
         verify_report_or_question_holder(

@@ -246,7 +246,6 @@ async def _publish(
     envelope: MessageEnvelope,
     *,
     durable: bool = True,
-    operational: bool = False,
     idempotency_key: str | None = None,
 ) -> None:
     await adapter.publish(
@@ -254,7 +253,6 @@ async def _publish(
         routing_key=routing_key,
         options=TransportPublishOptions(
             durable=durable,
-            operational=operational,
             idempotency_key=idempotency_key,
         ),
     )
@@ -579,58 +577,6 @@ async def test_live_worker_pool_single_delivery() -> None:
     finally:
         for adapter in adapters:
             await adapter.close()
-
-
-@pytest.mark.parametrize(
-    ("steering_type", "guidance"),
-    [
-        (TaskSteeringType.PROACTIVE_GUIDANCE, "apply this new constraint"),
-        (TaskSteeringType.INTERRUPT_RESPONSE, "approved"),
-    ],
-)
-async def test_live_task_steering_routes_to_active_agent(
-    steering_type: TaskSteeringType, guidance: str
-) -> None:
-    team_id = _team("nats_steering")
-    route = new_id("manager")
-    adapter = _adapter(team_id)
-    try:
-        await adapter.connect(reconcile_topology=True)
-        # Step 7b: non-operational agent-to-agent TaskSteering commands moved to protocol 1
-        # (task.steer) and are refused on legacy NATS subjects.
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            await _publish(
-                adapter,
-                route,
-                _steering(route, steering_type, text=guidance),
-                idempotency_key=f"steering_refused_{steering_type.value}_{uuid.uuid4().hex}",
-            )
-        # Gateway-to-lead operational steering stays active on the .operational subject until Step 8.
-        queue = await _subscribe_queue(
-            adapter,
-            name="steering-target",
-            subject=adapter.mapper.operational_subject(),
-            durable=False,
-        )
-        await _publish(
-            adapter,
-            route,
-            _steering(route, steering_type, text=guidance),
-            durable=False,
-            operational=True,
-        )
-        delivered = await asyncio.wait_for(queue.get(), timeout=5)
-        await delivered.ack()
-        assert isinstance(delivered.envelope.msg_content, TaskSteering)
-        assert delivered.envelope.msg_content.steering_type == steering_type
-        assert delivered.envelope.msg_content.guidance_text == guidance
-        if steering_type == TaskSteeringType.INTERRUPT_RESPONSE:
-            assert (
-                delivered.envelope.msg_content.interrupt_responses[0]["response"]
-                == guidance
-            )
-    finally:
-        await adapter.close()
 
 
 async def test_live_multi_team_subjects_are_isolated_on_same_nats_server() -> None:

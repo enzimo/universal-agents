@@ -8,43 +8,39 @@ the request waits for a credential form.
 
 Each guidance message is saved before it is sent: its request row and a held
 copy (``HeldGuidanceRecord``) are written with the person's message. Sending
-names the request's own task and correlation id, never an earlier task of the
-conversation, and uses the guidance's correlation id as the idempotency key,
-so sending it again is a duplicate the team lead ignores. The lead's answer
-settles the held copy:
+calls signed protocol 1 ``svc.team.tasks.steer`` with ``steer_id`` equal to the
+held guidance's correlation id, so sending it again is an idempotent duplicate
+at ``team_services`` (``storage.operation_outcomes``). The reply settles the
+held copy:
 
-- accepted: the lead saved it with the request's task, which applies it at
-  its next safe point (``custom_agents.task_steering_runtime``);
-- pending: the lead saved it but could not yet pass it on to every worker
-  holding one of the request's delegated tasks; the copy stays held and is
-  sent again like an unanswered one, and the lead passes it on again. The
-  lead accepts it on the fourth send (``GUIDANCE_PASS_ON_ATTEMPTS``): at most
-  about a minute on the retry timer, sooner when the person writes again or
-  the sender is woken, so later messages of the thread are not held back for
-  long;
-- the lead does not hold the request's task yet (it waits behind other work),
-  or no answer came in time, or no lead is reachable: the copy stays held and
-  is sent again when the lead's record in the team's records changes (its
-  host writes it when a turn starts or ends; ``assistant_gateway.team_view``),
-  when a lead becomes available, and at least every ``retry_seconds``;
-- the request ended first, or the lead refused it: the person is told, and
-  the message is not used. Guidance never becomes a new request: the person
-  starts new work themselves (New Chat, ``/new``, or a message after the
-  request finished).
-
-A late answer, after the sending attempt stopped waiting, settles the held
-copy the same way instead of appearing in the chat.
+- ``ok`` (``state == "accepted"``): ``team_services`` durably recorded the
+  guidance and queued signed ``task.steer`` to the lead's control queue, which
+  applies it at its next safe point and forwards it to delegated subtask
+  holders (``custom_agents.protocol1_control_work``);
+- ``not_started`` (or timeout / unavailable): the lead does not hold the
+  request's task yet (it waits behind other work) or ``team_services`` did not
+  answer in time; the copy stays held and is sent again when the lead's record
+  changes, when a request ends, or at least every ``retry_seconds``;
+- ``request_finished``: the request ended first; the person is told and the
+  message is not used. Guidance never becomes a new request: the person starts
+  new work themselves (New Chat, ``/new``, or a message after the request
+  finished);
+- ``feature_off`` or ``not_allowed``: the guidance was refused; the person is
+  told and the held copy is settled as rejected.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
-from collections.abc import Callable
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any, get_args
 
-from access_control.ownership import steering_context_id
+from pydantic import ValidationError
+
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.local_responses import GatewayLocalResponseFactory
 from assistant_gateway.application.manager_client import GatewayManagerClient
@@ -56,11 +52,15 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
+from assistant_gateway.application.team_commands import (
+    GatewayTeamCommandService,
+    TeamCommandRefused,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.domain.message_types import TASK_STEERING_MESSAGE_TYPE
 from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_REQUEST_FINISHED,
-    REQUEST_KIND_TASK_STEERING,
     REQUEST_STATUS_WAITING_FOR_STEERING,
     RUN_STATE_RUNNING,
     HeldGuidanceRecord,
@@ -69,20 +69,21 @@ from assistant_gateway.domain.request_state import (
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
+from custom_messages.contracts.replied_message_v1 import (
+    REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS,
+    REPLIED_MESSAGE_MAX_CHARS,
+    RepliedMessage,
+    RepliedMessageAuthor,
+)
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import (
-    RequesterType,
-    RoutingType,
     TaskSteeringStatus,
-    TaskSteeringStatusCode,
     TaskSteeringType,
 )
 
 GUIDANCE_MESSAGE_TYPE = TASK_STEERING_MESSAGE_TYPE
 
+ACCEPTED_TEXT = "👍"
 NOT_STARTED_TEXT = (
     "Your request in this thread has not started yet. "
     "This message will be passed to it when it starts."
@@ -119,26 +120,111 @@ _HELD_REPLIES = {
 }
 
 
+DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS = 5.0
+
+
 @dataclass(frozen=True)
 class GatewayThreadGuidanceSettings:
-    """Stable routing and timing for guidance delivery."""
+    """Stable timing for guidance delivery."""
 
-    response_route: str
-    # How long one attempt waits for the lead's answer before it keeps the
-    # message held; the answer may still arrive later.
-    status_timeout_seconds: float = 5.0
     retry_seconds: float = 15.0
 
 
 @dataclass(frozen=True)
 class _Attempt:
     outcome: GuidanceDelivery
-    status_envelope: MessageEnvelope | None = None
     target_task_id: str | None = None
+    message: str | None = None
+    status_value: str | None = None
+
+
+@functools.lru_cache(maxsize=1)
+def _tasks_steer_limits() -> tuple[int, int]:
+    """Read protocol 1 ``tasks.steer`` text and attachment limits lazily so CLI gateway imports stay fast."""
+
+    from custom_messages.wire.models import TasksSteerBody
+
+    properties = TasksSteerBody.model_json_schema()["properties"]
+    return int(properties["text"]["maxLength"]), int(properties["attachments"]["maxItems"])
+
+
+_REPLIED_AUTHORS = frozenset(get_args(RepliedMessageAuthor))
+_PERMANENT_STEER_REFUSAL_CODES = frozenset({"invalid_body", "not_allowed", "wrong_sender"})
+
+
+def _encode_wire_replied_message(replied: RepliedMessage) -> dict[str, Any]:
+    encoded: dict[str, Any] = {
+        "author": replied.author,
+        "text": replied.text,
+        "shortened": bool(replied.shortened),
+    }
+    if replied.author_name:
+        encoded["author_name"] = replied.author_name
+    if replied.quoted_text:
+        encoded["quoted_text"] = replied.quoted_text
+    if replied.sent_at:
+        parsed = datetime.fromisoformat(replied.sent_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        encoded["sent_at"] = (
+            parsed.astimezone(timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+    return encoded
+
+
+def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate protocol 1 ``tasks.steer`` bounds before sending so invalid guidance settles as refused."""
+
+    max_text_chars, max_attachments = _tasks_steer_limits()
+    text = str(steering.guidance_text or "")
+    if not text:
+        return "Mid-turn guidance cannot be empty, so this message was not sent.", None
+    if len(text) > max_text_chars:
+        return (
+            f"Mid-turn guidance is too long ({len(text)} characters; maximum is "
+            f"{max_text_chars}), so this message was not sent.",
+            None,
+        )
+    if len(steering.attachments) > max_attachments:
+        return (
+            f"Mid-turn guidance cannot include more than {max_attachments} "
+            "attachments, so this message was not sent.",
+            None,
+        )
+    if steering.replied_message is None:
+        return None, None
+    replied = steering.replied_message
+    if replied.author not in _REPLIED_AUTHORS:
+        return "The replied message author is not supported, so this guidance was not sent.", None
+    if not replied.text or len(replied.text) > REPLIED_MESSAGE_MAX_CHARS:
+        return (
+            f"The replied message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
+            "so this guidance was not sent.",
+            None,
+        )
+    if replied.author_name and len(replied.author_name) > REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS:
+        return (
+            f"The replied message author name exceeds {REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS} characters, "
+            "so this guidance was not sent.",
+            None,
+        )
+    if replied.quoted_text and len(replied.quoted_text) > REPLIED_MESSAGE_MAX_CHARS:
+        return (
+            f"The quoted message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
+            "so this guidance was not sent.",
+            None,
+        )
+    try:
+        encoded = _encode_wire_replied_message(replied)
+    except ValueError:
+        return "The replied message timestamp could not be read, so this guidance was not sent.", None
+    return None, encoded
 
 
 class GatewayThreadGuidance:
-    """Hold, send and settle guidance for each thread's running request."""
+    """Hold, send and settle guidance for each thread's running request via ``svc.team.tasks.steer``."""
 
     def __init__(
         self,
@@ -149,9 +235,9 @@ class GatewayThreadGuidance:
         manager: GatewayManagerClient,
         request_context: GatewayRequestContextService,
         local_responses: GatewayLocalResponseFactory,
-        render_envelope: Callable[[MessageEnvelope], str],
         event_output: GatewayEventOutput,
         clock: GatewayClock,
+        team_commands: GatewayTeamCommandService,
         protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -161,15 +247,13 @@ class GatewayThreadGuidance:
         self._manager = manager
         self._request_context = request_context
         self._local_responses = local_responses
-        self._render_envelope = render_envelope
         self._event_output = event_output
         self._clock = clock
+        self._team_commands = team_commands
         self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
         self._wake = asyncio.Event()
-        # One sending attempt per guidance at a time in this process; a second
-        # would register the same reply correlation. Repeats across processes
-        # are harmless duplicates for the lead.
+        # One sending attempt per guidance at a time in this process.
         self._in_flight: set[str] = set()
 
     # Building held guidance -------------------------------------------------
@@ -241,127 +325,31 @@ class GatewayThreadGuidance:
                 await self._send_and_settle(held, notify=True)
 
     async def _send_and_settle(self, held: HeldGuidanceRecord, *, notify: bool) -> _Attempt:
-        attempt = await self._attempt(held)
-        await self._settle(held, attempt, notify=notify)
-        return attempt
-
-    async def _attempt(self, held: HeldGuidanceRecord) -> _Attempt:
+        # CON-8: Hold _in_flight across BOTH _attempt and _settle so retry_held() cannot race
+        # release_guidance() and emit a duplicate refusal/finished notice.
         if held.correlation_id in self._in_flight:
             return _Attempt(GuidanceDelivery.UNCONFIRMED)
-        # Reserve before the first await. Direct sends, retries and wakeups from
-        # the lead's record must not register the same reply wait concurrently.
         self._in_flight.add(held.correlation_id)
         try:
-            # The durable held copies decide order across gateway processes
-            # too. A timeout or an older in-flight send never lets newer
-            # instructions pass it; acceptance removes the older copy.
-            if await self._earlier_held(held):
-                return _Attempt(GuidanceDelivery.UNCONFIRMED)
-            return await self._send_attempt(held)
+            attempt = await self._attempt(held)
+            await self._settle(held, attempt, notify=notify)
+            return attempt
         finally:
             self._in_flight.discard(held.correlation_id)
+
+    async def _attempt(self, held: HeldGuidanceRecord) -> _Attempt:
+        if await self._earlier_held(held):
+            return _Attempt(GuidanceDelivery.UNCONFIRMED)
+        return await self._send_attempt(held)
 
     async def _send_attempt(self, held: HeldGuidanceRecord) -> _Attempt:
         target = await asyncio.to_thread(self._requests.get, held.target_correlation_id)
         if target is None or target.run_state != RUN_STATE_RUNNING:
             return _Attempt(GuidanceDelivery.REQUEST_FINISHED)
-        manager_id = self._manager.manager_id
-        if not manager_id:
-            return _Attempt(GuidanceDelivery.NO_LEAD, target_task_id=target.active_task_id)
-        await self._request_context.ensure_signer_ready()
-        try:
-            envelope = await asyncio.to_thread(self._envelope, held, target, manager_id)
-        except GatewayAuthorityTokenUnavailable:
-            self._logger.warning(
-                "Held guidance could not be signed yet; keeping it held to retry once the gateway host joins. "
-                "event=gateway_held_guidance_signer_unavailable correlation_id=%s target_task_id=%s",
-                held.correlation_id,
-                target.active_task_id or "-",
-            )
-            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
-        if envelope is None:
-            return _Attempt(GuidanceDelivery.REQUEST_FINISHED)
-        steering = envelope.msg_content
-        assert isinstance(steering, TaskSteering)
-        if steering.attachments and self._protocol1_work is not None:
-            gateway_ctx = envelope.msg_meta.gateway_context if envelope.msg_meta else None
-            token = getattr(gateway_ctx, "task_context", None)
-            person_ref = getattr(token, "person", None)
-            if not person_ref:
-                self._logger.warning(
-                    "Held guidance attachments could not be uploaded to UA1_BLOBS because no signed "
-                    "person_ref was available; keeping guidance held. "
-                    "event=gateway_held_guidance_blob_owner_missing correlation_id=%s target_task_id=%s",
-                    held.correlation_id,
-                    target.active_task_id or "-",
-                )
-                return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
-            try:
-                await self._protocol1_work.upload_guidance_attachments(
-                    steering.attachments,
-                    request_id=steering_context_id(steering),
-                    person_ref=str(person_ref),
-                )
-            except Exception as exc:  # noqa: BLE001 - keep the guidance held for retry_held()
-                self._logger.warning(
-                    "Held guidance attachments could not be uploaded to UA1_BLOBS; keeping guidance held. "
-                    "event=gateway_held_guidance_blob_upload_failed correlation_id=%s target_task_id=%s "
-                    "error_type=%s",
-                    held.correlation_id,
-                    target.active_task_id or "-",
-                    type(exc).__name__,
-                )
-                return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
-        status_envelope = await self._publish_and_wait(held, envelope, target)
-        if status_envelope is None:
-            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
-        return self._classify(status_envelope, manager_id, target_task_id=target.active_task_id)
+        if not target.active_task_id:
+            return _Attempt(GuidanceDelivery.NOT_STARTED)
 
-    async def _publish_and_wait(
-        self,
-        held: HeldGuidanceRecord,
-        envelope: MessageEnvelope,
-        target: RequestRecord,
-    ) -> MessageEnvelope | None:
-        steering = envelope.msg_content
-        assert isinstance(steering, TaskSteering)
-        self._logger.info(
-            "Gateway sending guidance to the thread's running request. "
-            "event=gateway_task_steering_publish correlation_id=%s target_correlation_id=%s "
-            "target_task_id=%s session_key=%s steering_type=%s attachment_count=%d",
-            held.correlation_id,
-            target.correlation_id,
-            target.active_task_id or "-",
-            held.session_key,
-            steering.steering_type.value,
-            len(steering.attachments),
-        )
-        try:
-            async with self._manager.response_channel(held.correlation_id) as replies:
-                await self._manager.publish_operational(envelope)
-                return await asyncio.wait_for(
-                    replies.get(), timeout=self._settings.status_timeout_seconds
-                )
-        except TimeoutError:
-            return None
-        except Exception as exc:  # noqa: BLE001 - the copy stays held and is sent again
-            self._logger.warning(
-                "Guidance could not be sent; it stays held. "
-                "event=gateway_held_guidance_send_failed correlation_id=%s error_type=%s",
-                held.correlation_id,
-                type(exc).__name__,
-            )
-            return None
-
-    def _envelope(
-        self,
-        held: HeldGuidanceRecord,
-        target: RequestRecord,
-        manager_id: str,
-    ) -> MessageEnvelope | None:
-        """The guidance addressed to the request's own task (storage reads: worker thread)."""
-
-        session = self._sessions.get_session(held.session_key)
+        session = await asyncio.to_thread(self._sessions.get_session, held.session_key)
         if session is None:
             self._logger.warning(
                 "Held guidance belongs to a thread that no longer exists. "
@@ -369,7 +357,8 @@ class GatewayThreadGuidance:
                 held.correlation_id,
                 held.session_key,
             )
-            return None
+            return _Attempt(GuidanceDelivery.REQUEST_FINISHED)
+
         route = GatewayRequestRoute(
             channel_name=session.channel_name,
             user_id=session.user_id,
@@ -377,76 +366,180 @@ class GatewayThreadGuidance:
             thread_id=session.thread_id,
             canonical_user_id=session.owner_canonical_user_id,
         )
-        presentation = self._request_context.requester_presentation_for_session(session, route)
-        # A running request's active task is always its own task: the store
-        # never moves a running request to another task (update_request_coordination),
-        # so a delegated task's setup page or steering reply cannot redirect the
-        # guidance, its signed context or its files to that task, whose files the
-        # lead refuses (tests/test_guidance_files_after_setup_page.py).
-        steering = TaskSteering.model_validate_json(held.steering_json).model_copy(
-            update={
-                "target_task_id": target.active_task_id,
-                "target_correlation_id": target.correlation_id,
-                "target_agent_id": manager_id,
-            }
-        )
-        return MessageEnvelope(
-            msg_content=steering,
-            msg_meta=MessageMeta(
-                from_agent_name=presentation.display_name,
-                msg_correlation_id=held.correlation_id,
-                conversation_id=held.conversation_id,
-                request_timezone=presentation.timezone,
-                requester_type=RequesterType.USER_REQUESTER,
-                is_response_requested=True,
-                gateway_context=self._request_context.build_gateway_context(
-                    session_key=session.session_key,
-                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
-                    route=route,
-                    manager_agent_id=manager_id,
-                    # A fresh context naming the request's task and
-                    # conversation, with an id bound to this message's key
-                    # and files, vouches for exactly these files; the same
-                    # id on every resend (access_control.ownership.sent_files_access).
-                    root_task_id=target.active_task_id,
-                    conversation_id=held.conversation_id,
-                    context_id=steering_context_id(steering),
-                ),
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=self._settings.response_route,
-                to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
-                response_routing_key=self._settings.response_route,
-                agent_signature="",
-                idempotency_key=held.correlation_id,
-            ),
-        )
-
-    def _classify(
-        self,
-        status_envelope: MessageEnvelope,
-        manager_id: str | None,
-        *,
-        target_task_id: str | None,
-    ) -> _Attempt:
-        content = status_envelope.msg_content
-        if (
-            not isinstance(content, TaskSteering)
-            or not manager_id
-            or status_envelope.msg_header.from_agent_id != manager_id
-        ):
-            # Only the current lead's answer settles guidance; anything else
-            # leaves it held for that lead.
-            self._logger.warning(
-                "Ignored a guidance answer that is not from the current team lead. "
-                "event=gateway_guidance_answer_ignored correlation_id=%s from_agent_id=%s content_type=%s",
-                status_envelope.msg_meta.msg_correlation_id if status_envelope.msg_meta else None,
-                status_envelope.msg_header.from_agent_id,
-                type(content).__name__,
+        person_id = str(
+            session.owner_canonical_user_id
+            or self._request_context.canonical_user_id(route)
+            or ""
+        ).strip()
+        if not person_id:
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message="Mid-turn guidance could not be sent without a verified person.",
+                status_value=TaskSteeringStatus.REJECTED.value,
             )
-            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target_task_id)
-        outcome = _lead_answer_outcome(content)
-        return _Attempt(outcome, status_envelope=status_envelope, target_task_id=target_task_id)
+
+        try:
+            steering = TaskSteering.model_validate_json(held.steering_json)
+        except (ValidationError, ValueError) as exc:
+            self._logger.warning(
+                "Held guidance payload is malformed; settling as refused. "
+                "event=gateway_held_guidance_invalid correlation_id=%s target_task_id=%s error_type=%s",
+                held.correlation_id,
+                target.active_task_id,
+                type(exc).__name__,
+            )
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message="This guidance message could not be read, so it was not sent.",
+                status_value=TaskSteeringStatus.REJECTED.value,
+            )
+
+        validation_error, encoded_replied = _validate_steer_payload(steering)
+        if validation_error is not None:
+            self._logger.warning(
+                "Held guidance failed protocol 1 bounds validation; settling as refused. "
+                "event=gateway_held_guidance_invalid correlation_id=%s target_task_id=%s reason=%s",
+                held.correlation_id,
+                target.active_task_id,
+                validation_error,
+            )
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message=validation_error,
+                status_value=TaskSteeringStatus.REJECTED.value,
+            )
+
+        try:
+            person_ref = await self._team_commands.resolve_person_ref(
+                person_id, kind="tasks.steer"
+            )
+        except (TeamServicesUnavailable, GatewayAuthorityTokenUnavailable) as exc:
+            self._logger.warning(
+                "Held guidance could not resolve person reference yet; keeping it held. "
+                "event=gateway_held_guidance_person_ref_unavailable correlation_id=%s target_task_id=%s error=%s",
+                held.correlation_id,
+                target.active_task_id,
+                exc,
+            )
+            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+
+        wire_attachments: list[dict[str, Any]] = []
+        if steering.attachments:
+            if self._protocol1_work is None:
+                self._logger.warning(
+                    "Held guidance attachments could not be uploaded because protocol 1 work bridge is absent. "
+                    "event=gateway_held_guidance_blob_bridge_missing correlation_id=%s target_task_id=%s",
+                    held.correlation_id,
+                    target.active_task_id,
+                )
+                return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+            try:
+                wire_attachments = await self._protocol1_work.upload_guidance_attachments(
+                    steering.attachments,
+                    request_id=held.correlation_id,
+                    person_ref=person_ref,
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the guidance held for retry_held()
+                self._logger.warning(
+                    "Held guidance attachments could not be uploaded to UA1_BLOBS; keeping guidance held. "
+                    "event=gateway_held_guidance_blob_upload_failed correlation_id=%s target_task_id=%s "
+                    "error_type=%s",
+                    held.correlation_id,
+                    target.active_task_id,
+                    type(exc).__name__,
+                )
+                return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+
+        body: dict[str, Any] = {
+            "task_id": target.active_task_id,
+            "text": str(steering.guidance_text or ""),
+        }
+        if wire_attachments:
+            body["attachments"] = wire_attachments
+        if encoded_replied is not None:
+            body["replied_message"] = encoded_replied
+
+        self._logger.info(
+            "Gateway sending guidance via svc.team.tasks.steer. "
+            "event=gateway_task_steering_publish correlation_id=%s target_correlation_id=%s "
+            "target_task_id=%s session_key=%s steering_type=%s attachment_count=%d",
+            held.correlation_id,
+            target.correlation_id,
+            target.active_task_id,
+            held.session_key,
+            steering.steering_type.value,
+            len(wire_attachments),
+        )
+        try:
+            reply = await self._team_commands.request(
+                "tasks.steer",
+                body,
+                person_id=person_id,
+                request_id=held.correlation_id,
+                person_ref=person_ref,
+                attempts=1,
+            )
+        except TeamCommandRefused as exc:
+            if exc.code in _PERMANENT_STEER_REFUSAL_CODES:
+                self._logger.warning(
+                    "Guidance permanently refused by team services; settling as refused. "
+                    "event=gateway_held_guidance_refused correlation_id=%s code=%s",
+                    held.correlation_id,
+                    exc.code,
+                )
+                return _Attempt(
+                    GuidanceDelivery.REFUSED,
+                    target_task_id=target.active_task_id,
+                    message=str(exc),
+                    status_value=TaskSteeringStatus.REJECTED.value,
+                )
+            self._logger.warning(
+                "Guidance could not be confirmed by team services; it stays held. "
+                "event=gateway_held_guidance_send_failed correlation_id=%s error_type=%s code=%s",
+                held.correlation_id,
+                type(exc).__name__,
+                exc.code,
+            )
+            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+        except (ValidationError, ValueError) as exc:
+            self._logger.warning(
+                "Guidance failed local contract validation; settling as refused. "
+                "event=gateway_held_guidance_invalid correlation_id=%s target_task_id=%s error_type=%s",
+                held.correlation_id,
+                target.active_task_id,
+                type(exc).__name__,
+            )
+            return _Attempt(
+                GuidanceDelivery.REFUSED,
+                target_task_id=target.active_task_id,
+                message="This guidance message could not be sent because its content did not meet the message format limits.",
+                status_value=TaskSteeringStatus.REJECTED.value,
+            )
+        except (
+            TeamServicesUnavailable,
+            GatewayAuthorityTokenUnavailable,
+            TimeoutError,
+        ) as exc:
+            self._logger.warning(
+                "Guidance could not be confirmed by team services; it stays held. "
+                "event=gateway_held_guidance_send_failed correlation_id=%s error_type=%s",
+                held.correlation_id,
+                type(exc).__name__,
+            )
+            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+        except Exception as exc:  # noqa: BLE001 - the copy stays held and is sent again
+            self._logger.warning(
+                "Guidance could not be sent; it stays held. "
+                "event=gateway_held_guidance_send_failed correlation_id=%s error_type=%s",
+                held.correlation_id,
+                type(exc).__name__,
+            )
+            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
+
+        return _classify_steer_reply(reply, target_task_id=target.active_task_id)
 
     # Settling ---------------------------------------------------------------
 
@@ -465,7 +558,7 @@ class GatewayThreadGuidance:
             self._requests.release_guidance, held.correlation_id, status=status
         )
         if not released:
-            return  # Another answer or process settled it first.
+            return
         self._logger.info(
             "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
             "target_correlation_id=%s outcome=%s status=%s",
@@ -478,14 +571,27 @@ class GatewayThreadGuidance:
             await self._notify(held, self._unused_notice(held, attempt))
 
     def _unused_notice(self, held: HeldGuidanceRecord, attempt: _Attempt) -> str:
-        quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
+        # COR-3: Guard malformed steering_json so settling corrupt rows still notifies cleanly
+        # without aborting deliver() or retry_held().
+        quoted: str | None = None
+        try:
+            quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
+        except (ValidationError, ValueError):
+            quoted = None
         if attempt.outcome == GuidanceDelivery.REQUEST_FINISHED:
+            if quoted:
+                return (
+                    f"Your request in this thread finished before your message “{quoted}” "
+                    "reached it, so the message was not used. Send it again to start a new request."
+                )
             return (
-                f"Your request in this thread finished before your message “{quoted}” "
-                "reached it, so the message was not used. Send it again to start a new request."
+                "Your request in this thread finished before your earlier message reached it, "
+                "so the message was not used. Send it again to start a new request."
             )
-        reason = self._render_envelope(attempt.status_envelope) if attempt.status_envelope else ""
-        return f"Your message “{quoted}” was not passed to your request. {reason}".strip()
+        reason = str(attempt.message or "").strip()
+        if quoted:
+            return f"Your message “{quoted}” was not passed to your request. {reason}".strip()
+        return f"Your earlier message was not passed to your request. {reason}".strip()
 
     async def _notify(self, held: HeldGuidanceRecord, text: str) -> None:
         session = await asyncio.to_thread(self._sessions.get_session, held.session_key)
@@ -516,17 +622,21 @@ class GatewayThreadGuidance:
             )
 
     def _reply(self, held: HeldGuidanceRecord, attempt: _Attempt) -> GatewayResponse:
-        if attempt.status_envelope is not None and attempt.outcome in {
-            GuidanceDelivery.ACCEPTED,
-            GuidanceDelivery.REFUSED,
-        }:
-            return GatewayResponse(
+        if attempt.outcome == GuidanceDelivery.ACCEPTED:
+            return self._local_responses.create(
+                text=ACCEPTED_TEXT,
+                message_type=GUIDANCE_MESSAGE_TYPE,
                 correlation_id=held.correlation_id,
                 conversation_id=held.conversation_id,
                 task_id=attempt.target_task_id,
+            )
+        if attempt.outcome == GuidanceDelivery.REFUSED:
+            return self._local_responses.create(
+                text=str(attempt.message or "Mid-turn guidance was not applied."),
                 message_type=GUIDANCE_MESSAGE_TYPE,
-                text=self._render_envelope(attempt.status_envelope),
-                raw_envelope=attempt.status_envelope,
+                correlation_id=held.correlation_id,
+                conversation_id=held.conversation_id,
+                task_id=attempt.target_task_id,
             )
         text = _HELD_REPLIES.get(attempt.outcome, REQUEST_FINISHED_TEXT)
         return self._local_responses.create(
@@ -534,32 +644,10 @@ class GatewayThreadGuidance:
             message_type=GUIDANCE_MESSAGE_TYPE,
             correlation_id=held.correlation_id,
             conversation_id=held.conversation_id,
+            task_id=attempt.target_task_id,
         )
 
-    # Late answers and retries ---------------------------------------------------
-
-    async def handle_late_status(self, envelope: MessageEnvelope) -> bool:
-        """Settle a guidance answer that arrived after its attempt stopped waiting."""
-
-        content = envelope.msg_content
-        if not isinstance(content, TaskSteering) or content.steering_type != TaskSteeringType.STATUS:
-            return False
-        correlation_id = envelope.msg_meta.msg_correlation_id if envelope.msg_meta else None
-        if not correlation_id:
-            return False
-        held = await asyncio.to_thread(self._requests.get_held_guidance, correlation_id)
-        if held is None:
-            record = await asyncio.to_thread(self._requests.get, correlation_id)
-            # A repeated answer to settled guidance is not news for the person.
-            return record is not None and record.request_kind == REQUEST_KIND_TASK_STEERING
-        target = await asyncio.to_thread(self._requests.get, held.target_correlation_id)
-        attempt = self._classify(
-            envelope,
-            self._manager.manager_id,
-            target_task_id=target.active_task_id if target is not None else None,
-        )
-        await self._settle(held, attempt, notify=True)
-        return True
+    # Retries ----------------------------------------------------------------
 
     def wake(self) -> None:
         """Try held guidance again now (a request ended or a lead became available)."""
@@ -594,21 +682,44 @@ class GatewayThreadGuidance:
             self._wake.clear()
 
 
-def _lead_answer_outcome(content: TaskSteering) -> GuidanceDelivery:
-    if content.status == TaskSteeringStatus.ACCEPTED:
-        return GuidanceDelivery.ACCEPTED
-    if content.status == TaskSteeringStatus.STALE:
-        if content.status_code == TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND:
-            # The lead does not hold the request's task: it waits behind other
-            # work, or it ended and left the lead's task list. The request's
-            # final reply settles the second case.
-            return GuidanceDelivery.NOT_STARTED
-        if content.status_code == TaskSteeringStatusCode.TARGET_TASK_TERMINAL:
-            return GuidanceDelivery.REQUEST_FINISHED
-        return GuidanceDelivery.REFUSED
-    if content.status in {TaskSteeringStatus.REJECTED, TaskSteeringStatus.EXPIRED}:
-        return GuidanceDelivery.REFUSED
-    return GuidanceDelivery.UNCONFIRMED
+def _classify_steer_reply(
+    reply: dict[str, Any],
+    *,
+    target_task_id: str | None,
+) -> _Attempt:
+    outcome = str(reply.get("outcome") or "")
+    message = str(reply.get("message") or "").strip() or None
+    if outcome == "ok" and reply.get("state") == "accepted":
+        return _Attempt(
+            GuidanceDelivery.ACCEPTED,
+            target_task_id=target_task_id,
+            message=ACCEPTED_TEXT,
+            status_value=TaskSteeringStatus.ACCEPTED.value,
+        )
+    if outcome == "not_started":
+        return _Attempt(
+            GuidanceDelivery.NOT_STARTED,
+            target_task_id=target_task_id,
+            message=message,
+        )
+    if outcome == "request_finished":
+        return _Attempt(
+            GuidanceDelivery.REQUEST_FINISHED,
+            target_task_id=target_task_id,
+            message=message,
+        )
+    if outcome in {"feature_off", "not_allowed"}:
+        return _Attempt(
+            GuidanceDelivery.REFUSED,
+            target_task_id=target_task_id,
+            message=message or "Mid-turn guidance was not applied.",
+            status_value=TaskSteeringStatus.REJECTED.value,
+        )
+    return _Attempt(
+        GuidanceDelivery.UNCONFIRMED,
+        target_task_id=target_task_id,
+        message=message,
+    )
 
 
 def _released_status(attempt: _Attempt) -> str | None:
@@ -616,10 +727,10 @@ def _released_status(attempt: _Attempt) -> str | None:
 
     if attempt.outcome == GuidanceDelivery.REQUEST_FINISHED:
         return GUIDANCE_STATUS_REQUEST_FINISHED
-    if attempt.outcome in {GuidanceDelivery.ACCEPTED, GuidanceDelivery.REFUSED}:
-        content = attempt.status_envelope.msg_content if attempt.status_envelope else None
-        assert isinstance(content, TaskSteering)
-        return content.status.value
+    if attempt.outcome == GuidanceDelivery.ACCEPTED:
+        return attempt.status_value or TaskSteeringStatus.ACCEPTED.value
+    if attempt.outcome == GuidanceDelivery.REFUSED:
+        return attempt.status_value or TaskSteeringStatus.REJECTED.value
     return None
 
 
@@ -629,6 +740,8 @@ def _excerpt(text: str | None, limit: int = 80) -> str:
 
 
 __all__ = [
+    "ACCEPTED_TEXT",
+    "DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS",
     "GUIDANCE_MESSAGE_TYPE",
     "GatewayThreadGuidance",
     "GatewayThreadGuidanceSettings",
