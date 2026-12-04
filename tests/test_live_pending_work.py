@@ -10,21 +10,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
-from live_nats_client import LiveNatsClient, resolve_live_transport_settings
 
 from custom_agents import task_message_runtime
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from id_generation import new_id
 from runtime_settings.projection import _project_transport
+from tests.live_nats_client import LiveNatsClient, resolve_live_transport_settings
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -80,7 +78,6 @@ async def test_live_exit_during_resumed_drain_joins_before_transport_close(tmp_p
     monkeypatch.setattr(task_message_runtime, "_check_and_process_next_task", turn_until_stopped)
     team_id = new_id("live_pending")
     agent = _worker(tmp_path, team_id)
-    # The client creates the team's streams, as the launcher does before agents start.
     async with LiveNatsClient(team_id, transport=resolve_live_transport_settings()):
         run = asyncio.create_task(agent.connect())
         try:
@@ -137,10 +134,28 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
         dispatched.append(getattr(content, "task_id", None) or content.payload.task_id)
 
     object.__setattr__(agent, "_dispatch_message", record_dispatch)
+    from custom_agents.protocol1_work import build_task_result_body
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from tests.broker_access_support import TEST_INSTALLATION
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        live_agent_identity,
+        start_live_agent_protocol1_work,
+    )
+
+    p1_handle = None
+    p1_streams: list[str] = []
     async with LiveNatsClient(team_id, transport=resolve_live_transport_settings()) as client:
+        js = client.adapter._js
+        assert js is not None
+        p1_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=(agent.id,))
         run = asyncio.create_task(agent.connect())
         try:
             await _wait_until(lambda: getattr(agent, "_worker_ready", False), what="the agent to finish NATS setup")
+            p1_handle = await start_live_agent_protocol1_work(
+                agent, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True, enable_custody=True
+            )
             await _wait_until(
                 lambda: agent._pending_work_task is None or agent._pending_work_task.done(),
                 what="the startup drain to finish",
@@ -150,30 +165,65 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
             await asyncio.wait_for(holding.wait(), timeout=10)
             assert agent.is_executing, "the drain holds the slot for its empty check"
 
+            from storage.delegated_task_repository import DelegatedTaskRepository
+
             result_task_id = new_id("task_id")
-            result = ScheduledMessage(
-                schedule_id=f"sched_{result_task_id}",
-                payload=Task(
-                    task_type=MessageMetaType.REQUEST,
-                    task_id=result_task_id,
-                    parent_task_id="task_parent",
-                    problem_statement="done",
-                ),
+            now_utc = datetime.now(timezone.utc)
+            delegated_repo = DelegatedTaskRepository(agent.task_manager.storage_settings)
+            delegated_repo.record_published(
+                team_id=team_id,
+                task_id=result_task_id,
+                parent_task_id="task_parent",
+                root_task_id="task_parent",
+                requester_agent_id=agent.id,
+                named_agent_type="WebResearchAgent",
+                target_agent_name=None,
+                publish_sequence=1,
             )
-            await client.publish(
-                agent.id,
-                MessageEnvelope(
-                    msg_content=result,
-                    msg_header=MessageHeader(from_agent_id="agent_other", to_routing_path=agent.id),
-                    msg_meta=MessageMeta(),
-                ),
+            delegated_repo.record_claim(
+                team_id=team_id,
+                task_id=result_task_id,
+                worker_agent_id="agent_other",
+                worker_agent_name="OtherWorker",
+                claimed_at=now_utc,
             )
+            result_task = Task(
+                task_type=MessageMetaType.RESPONSE,
+                task_id=result_task_id,
+                parent_task_id="task_parent",
+                problem_statement="done",
+                answer="done",
+            )
+            sender_identity = live_agent_identity(
+                team_id, "agent_other", is_lead=False, agent_type="WebResearchAgent"
+            )
+            signed = sign_durable_frame(
+                identity=sender_identity,
+                kind="task.result",
+                body=build_task_result_body(
+                    task=result_task,
+                    delivery_ref=None,
+                    require_delivery_ref=False,
+                ),
+                audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": agent.id},
+                team=team_id,
+                agent="agent_other",
+                authority=None,
+                issued_at=now_utc,
+            )
+            await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
             await _wait_until(lambda: len(agent.deferred_inbox) == 1, what="the result to be saved")
             release.set()
             await _wait_until(lambda: dispatched == [result_task_id], what="the saved result to be handled")
             assert len(agent.deferred_inbox) == 0
         finally:
             release.set()
+            if p1_handle is not None:
+                with contextlib.suppress(Exception):
+                    await p1_handle.close()
             agent.set_exit_flag()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(run, timeout=15)
+            if p1_streams:
+                with contextlib.suppress(Exception):
+                    await delete_live_protocol1_streams(js, p1_streams)

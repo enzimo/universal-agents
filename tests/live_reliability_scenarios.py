@@ -1108,18 +1108,6 @@ class ReliabilitySession:
         self._received_event_buffer: list[ReceivedEvent] = []
 
     async def __aenter__(self):
-        if self.auto_manager:
-            await self.launch_agent_process(
-                agent_type=self.auto_manager.get("agent_type", "TeamArchitect"),
-                agent_id=self.auto_manager.get("agent_id"),
-                is_lead=True,
-                agent_result_transformer=self.auto_manager.get("agent_result_transformer"),
-                config_path=self.auto_manager.get("config_path"),
-                extra_env=self.auto_manager.get("extra_env"),
-            )
-
-        self.connection = live_nats_client.LiveNatsClient(self.team_id)
-        await self.connection.__aenter__()
         raise RuntimeError(
             "ReliabilitySession legacy <P>_WORK route subscriptions were removed with the old message wrapper; "
             "use protocol 1 live harnesses instead."

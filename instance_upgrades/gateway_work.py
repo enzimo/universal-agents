@@ -29,23 +29,25 @@ Plan 13C.9 / step 6a (A8):
     kind is never silently dropped: the obsolete fields/entries are cleared or removed, logged with
     identifiers, and reported to administrators in one durable Access Inbox notice
     (``AccessNoticeKind.GATEWAY_WORK_UPGRADE``).
-- **Old queued messages in ``<prefix>_WORK`` (NATS JetStream, Stages 1–6):**
-  - Scans ``<prefix>_WORK`` via ``STREAM.MSG.GET`` (``next_by_subj``) and sets aside every
-    moved kind through Phase 3 Step 9 — messages on deleted ``<prefix>.lead.work`` /
-    ``.operational`` subjects, gateway work, credential forms, tool setup, signup automation,
-    agent/pool delegation, stops, steering, and Stage-6 ``AccessRequestResolvedV1`` — leaving
-    only Step 10 ``ScheduledMessage`` (and non-moved delegated ``Task`` records where still
-    retained) untouched.
-  - Prunes obsolete deferred-inbox rows in ``agent_deferred_messages`` (including Stage-6
-    ``AccessRequestResolvedV1`` on both 0.9 and Stage-5→6 upgrades) inside a transaction
-    (``BEGIN IMMEDIATE`` on SQLite, ``ORDER BY owner_agent_id FOR UPDATE`` on PostgreSQL)
-    while preserving Step 10 ``ScheduledMessage`` and delegated ``Task`` entries.
+- **Old queued messages in ``<prefix>_WORK`` and legacy stream removal (NATS JetStream, Stage 7):**
+  - Checks whether ``<prefix>_WORK`` or ``<prefix>_DEAD_LETTER`` exist; if neither exists,
+    skips joining ``MessageHost`` and makes no NATS changes.
+  - Scans ``<prefix>_WORK`` via ``STREAM.MSG.GET`` (``next_by_subj``) and drains every
+    remaining message (including ``ScheduledMessage``, delegated ``Task``, unknown classes,
+    and unreadable/malformed bytes).
   - Checks ``UA1_DLQ_<team>`` room before moving anything; stops with a plain error without
-    modifying ``<prefix>_WORK`` or writing the upgrade marker if room is insufficient.
-  - Sets each moved message aside into ``UA1_DLQ_<team>`` with reason ``upgrade_old_format`` via
-    ``DeadLetterSetter``, persists the administrator notice entry to the pending report, and
+    modifying ``<prefix>_WORK``, deleting legacy streams, or writing the upgrade marker if
+    room is insufficient.
+  - Sets each remaining message aside into ``UA1_DLQ_<team>`` with reason ``upgrade_old_format``
+    via ``DeadLetterSetter``, persists the administrator notice entry to the pending report, and
     deletes that exact sequence from ``<prefix>_WORK`` only after both succeed.
-  - Deletes the obsolete ``lead_<team>`` consumer on ``<prefix>_WORK`` if present.
+  - Deletes any obsolete ``lead_<team>`` consumer and then deletes both ``<prefix>_WORK`` and
+    ``<prefix>_DEAD_LETTER`` (including when only ``<prefix>_DEAD_LETTER`` exists).
+  - Prunes remaining obsolete deferred-inbox rows in ``agent_deferred_messages`` (including
+    Stage-7 ``ControlInstruction``, ``ScheduledMessage``, ``RetiredGatewayCommand``, and the
+    four retired 0.9 command class names on both 0.9→7 and Stage-6→7 upgrades) inside a
+    transaction (``BEGIN IMMEDIATE`` on SQLite, ``ORDER BY owner_agent_id FOR UPDATE`` on
+    PostgreSQL) while preserving active protocol 1 deferred ``Task`` / ``TaskQuery`` / result rows.
 - **Idempotency:** once ``state/upgrades/gateway-work.json`` records completion for the current
   team and no pending report remains, a second start returns ``already_done=True`` without touching
   any store, trust file, or NATS stream.
@@ -71,7 +73,6 @@ from nats.js.errors import APIError, NotFoundError
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
-from custom_messages.enums import RequesterType
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
@@ -152,50 +153,9 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Stage 4 = step 7b (WorkerTaskHandbackV1 wrapper drain/conversion + runtime_task_custody migration and drop).
 # Stage 5 = step 8 (moved operational/control wrapper drain: ManagerRuntimeWorkCommand, PersonStandingCommandV1, TaskProgressStatus, TaskStatus, TaskSteering).
 # Stage 6 = step 9 (moved access resolution notice drain: AccessRequestResolvedV1).
-CURRENT_UPGRADE_STAGE: Final[int] = 6
+# Stage 7 = step 10 (delete old message wrapper: drain every remaining message in <prefix>_WORK into UA1_DLQ_<team>, delete <prefix>_WORK and <prefix>_DEAD_LETTER, and prune remaining legacy deferred wrapper rows).
+CURRENT_UPGRADE_STAGE: Final[int] = 7
 
-# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, 7a, 7b, 8, and 9.
-_MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
-    {
-        "UserNotification",
-        "DeliveryReceipt",
-        "AutomationMessage",
-        "ToolSetupRequestV1",
-        "ToolSetupResultV1",
-        "SignupAutomationResult",
-        "SecureCredentialCollectionRequest",
-        "SecureCredentialCollectionResult",
-        "SignupAutomationRequest",
-        "WorkerTaskHandbackV1",
-        "ManagerRuntimeWorkCommand",
-        "PersonStandingCommandV1",
-        "TaskProgressStatus",
-        "TaskStatus",
-        "TaskSteering",
-        "AccessRequestResolvedV1",
-    }
-)
-_MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
-    {
-        "Task",
-        "TaskQuery",
-        "UserNotification",
-        "DeliveryReceipt",
-        "AutomationMessage",
-        "SecureCredentialCollectionRequest",
-        "SecureCredentialCollectionResult",
-        "SignupAutomationRequest",
-        "SignupAutomationResult",
-        "ToolSetupRequestV1",
-        "ToolSetupResultV1",
-        "ManagerRuntimeWorkCommand",
-        "PersonStandingCommandV1",
-        "TaskProgressStatus",
-        "TaskStatus",
-        "TaskSteering",
-        "AccessRequestResolvedV1",
-    }
-)
 _STAGE5_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "ManagerRuntimeWorkCommand",
@@ -210,6 +170,17 @@ _STAGE6_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
         "AccessRequestResolvedV1",
     }
 )
+_STAGE7_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
+    {
+        "ControlInstruction",
+        "ScheduledMessage",
+        "RetiredGatewayCommand",
+        "ManagerMemoryCommand",
+        "ManagerKnowledgeCommand",
+        "ManagerTopicCommand",
+        "ManagerScheduleCommand",
+    }
+)
 _OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "UserNotification",
@@ -219,6 +190,7 @@ _OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
         "WorkerTaskHandbackV1",
         *_STAGE5_OBSOLETE_DEFERRED_CLASSES,
         *_STAGE6_OBSOLETE_DEFERRED_CLASSES,
+        *_STAGE7_OBSOLETE_DEFERRED_CLASSES,
     }
 )
 
@@ -270,6 +242,7 @@ class GatewayWorkUpgradeCounts:
     worker_handbacks_converted: int = 0
     queued_messages_set_aside: int = 0
     obsolete_consumers_deleted: int = 0
+    legacy_streams_deleted: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -284,6 +257,7 @@ class GatewayWorkUpgradeCounts:
             "worker_handbacks_converted": self.worker_handbacks_converted,
             "queued_messages_set_aside": self.queued_messages_set_aside,
             "obsolete_consumers_deleted": self.obsolete_consumers_deleted,
+            "legacy_streams_deleted": self.legacy_streams_deleted,
         }
 
 
@@ -865,6 +839,8 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
         return "AutomationMessage"
     if "signup_request_id" in content and ("status" in content or "result_type" in content):
         return "SignupAutomationResult"
+    if "schedule_id" in content:
+        return "ScheduledMessage"
     return None
 
 
@@ -886,6 +862,7 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
                 and '"delivery_via"' not in raw_messages
                 and '"automation_id"' not in raw_messages
                 and '"signup_request_id"' not in raw_messages
+                and '"schedule_id"' not in raw_messages
                 and not any(f'"{cls}"' in raw_messages for cls in _OBSOLETE_DEFERRED_CLASSES)
             ):
                 continue
@@ -1503,60 +1480,30 @@ def classify_legacy_work_message(
     raw_bytes: bytes,
     prefix: str,
 ) -> tuple[bool, str]:
-    """Return ``(is_moved_to_protocol1, message_class)`` for one message in ``<prefix>_WORK``.
+    """Return ``(True, message_class)`` for every remaining message in ``<prefix>_WORK``.
 
-    Every message on ``<prefix>.lead.work`` is set aside unconditionally because its consumer
-    is deleted in step 6a (leaving any message there would strand it unread). Always-moved
-    classes (``UserNotification``, ``DeliveryReceipt``, ``AutomationMessage``,
-    ``ToolSetupRequestV1``, ``ToolSetupResultV1``, ``SignupAutomationResult``,
-    ``SecureCredentialCollectionRequest``, ``SecureCredentialCollectionResult``,
-    ``SignupAutomationRequest``), all moved step-6a/6b classes on
-    ``<prefix>.gateway.*.response``, and gateway person-requester ``Task`` / ``TaskQuery``
-    envelopes are set aside with ``upgrade_old_format``. Remaining non-moved classes on
-    remaining subjects stay untouched in ``<prefix>_WORK`` until step 10.
+    Stage 7 deletes ``<prefix>_WORK`` completely, so every remaining message in the stream —
+    including ``ScheduledMessage``, delegated ``Task``, retired command envelopes, unknown
+    classes, and unreadable or malformed bytes — is drained into ``UA1_DLQ_<team>`` with
+    ``reason="upgrade_old_format"``.
     """
 
+    del subject, prefix
     summary = extract_old_envelope_summary(raw_bytes)
-    msg_class = (summary.message_class if summary is not None else None) or _infer_legacy_message_class(raw_bytes) or "unknown"
-    lead_subject = f"{prefix}.lead.work"
-    if subject == lead_subject:
-        return True, msg_class
-    if msg_class in _MOVED_ALWAYS_CLASSES:
-        return True, msg_class
-    if subject.startswith(f"{prefix}.gateway.") and subject.endswith(".response"):
-        if msg_class in _MOVED_GATEWAY_CLASSES:
-            return True, msg_class
-        return False, msg_class
-    # Stage 4 (Step 7b, C09): non-operational ControlInstruction and agent-to-agent TaskSteering
-    # sitting in <prefix>_WORK moved to protocol 1 (task.stop / task.steer).
-    if msg_class in ("ControlInstruction", "TaskSteering"):
-        return True, msg_class
-    if msg_class in ("Task", "TaskQuery") and _is_gateway_user_requester_envelope(raw_bytes, msg_class):
-        return True, msg_class
-    return False, msg_class
-
-
-def _is_gateway_user_requester_envelope(raw_bytes: bytes, msg_class: str) -> bool:
-    """Whether a queued ``Task`` or ``TaskQuery`` on an agent subject came from a gateway person request/answer."""
-
+    if summary is not None and summary.message_class:
+        return True, summary.message_class
+    inferred = _infer_legacy_message_class(raw_bytes)
+    if inferred is not None:
+        return True, inferred
+    if not raw_bytes:
+        return True, "unreadable"
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return False
+        return True, "unreadable"
     if not isinstance(parsed, Mapping):
-        return False
-    meta = parsed.get("msg_meta")
-    content = parsed.get("msg_content")
-    if not isinstance(meta, Mapping) or not isinstance(content, Mapping):
-        return False
-    requester_type = str(meta.get("requester_type") or "").strip().lower()
-    if requester_type != RequesterType.USER_REQUESTER.value:
-        return False
-    if msg_class == "Task":
-        # Delegated tasks always carry parent_task_id and stay on the delegation path until step 7a.
-        return not content.get("parent_task_id")
-    # Person's answer to an asking agent (TaskQuery response from gateway -> agent.<id>.work).
-    return True
+        return True, "unreadable"
+    return True, "unknown"
 
 
 def _infer_legacy_message_class(raw_bytes: bytes) -> str | None:
@@ -1598,6 +1545,8 @@ def _infer_legacy_message_class(raw_bytes: bytes) -> str | None:
         if "status" in content or "result_type" in content:
             return "ToolSetupResultV1"
         return "ToolSetupRequestV1"
+    if "schedule_id" in content:
+        return "ScheduledMessage"
     if "task_id" in content and "task_type" in content:
         return "Task"
     return None
@@ -1682,6 +1631,18 @@ async def _jetstream_delete_consumer(js: Any, stream_name: str, consumer_name: s
     return await js.delete_consumer(stream_name, consumer_name)
 
 
+async def _jetstream_stream_exists(js: Any, stream_name: str) -> bool:
+    try:
+        await _jetstream_stream_info(js, stream_name)
+    except NotFoundError:
+        return False
+    except APIError as exc:
+        if getattr(exc, "err_code", None) == JS_ERR_STREAM_NOT_FOUND:
+            return False
+        raise
+    return True
+
+
 async def _jetstream_delete_stream(js: Any, stream_name: str) -> bool:
     """Delete ``stream_name`` if it exists; return True when deleted, False if already absent."""
 
@@ -1693,6 +1654,11 @@ async def _jetstream_delete_stream(js: Any, stream_name: str) -> bool:
         if getattr(exc, "err_code", None) == JS_ERR_STREAM_NOT_FOUND:
             return False
         raise
+    LOGGER.info(
+        "Deleted obsolete legacy JetStream stream during gateway-work upgrade. "
+        "event=gateway_work_upgrade_stream_deleted stream=%s",
+        stream_name,
+    )
     return True
 
 
@@ -1824,37 +1790,15 @@ async def _delete_obsolete_lead_consumers(
     return deleted
 
 
-async def drain_legacy_work_stream_with_host(
+async def _set_aside_scanned_work_messages(
     *,
     js: Any,
     setter: DeadLetterSetter,
     team_id: str,
-    subject_prefix: str | None,
-    user_queue_name: str | None = None,
-    now: datetime | None = None,
+    work_stream: str,
+    moved_messages: Sequence[_ScannedWorkMessage],
     on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
-) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
-    """Inspect ``<prefix>_WORK``, set aside moved step-6a messages in ``UA1_DLQ_<team>``, and delete ``lead_<team>``.
-
-    When ``on_issue_set_aside`` is supplied, it is invoked after ``setter.set_aside(...)`` succeeds
-    and BEFORE ``js.delete_msg(...)`` removes the sequence from ``<prefix>_WORK`` so a mid-drain
-    failure never loses an administrator notice for an already-deleted message.
-
-    Returns ``(set_aside_count, deleted_consumer_count, issues)``.
-    """
-
-    moment = _utc(now) if now is not None else datetime.now(timezone.utc)
-    del user_queue_name
-    prefix = _legacy_prefix(team_id, subject_prefix)
-    work_stream = legacy_work_stream_name(team_id, subject_prefix)
-    moved_messages, stream_exists = await _scan_stream_messages(
-        js, stream_name=work_stream, prefix=prefix, fallback_now=moment
-    )
-    if not stream_exists:
-        return 0, 0, []
-
-    await _check_dlq_room(js, team_id=team_id, moved_messages=moved_messages)
-
+) -> tuple[int, list[GatewayWorkUpgradeIssue]]:
     issues: list[GatewayWorkUpgradeIssue] = []
     set_aside_count = 0
     for msg in moved_messages:
@@ -1900,11 +1844,91 @@ async def drain_legacy_work_stream_with_host(
             result.copy_id,
             result.raw_stored,
         )
+    return set_aside_count, issues
 
-    deleted_consumers = await _delete_obsolete_lead_consumers(
-        js, work_stream=work_stream, team_id=team_id, prefix=prefix
+
+async def _delete_legacy_streams(
+    js: Any,
+    *,
+    work_stream: str,
+    dead_letter_stream: str,
+    work_exists: bool,
+    dead_letter_exists: bool,
+) -> int:
+    deleted_streams = 0
+    if work_exists and await _jetstream_delete_stream(js, work_stream):
+        deleted_streams += 1
+    if dead_letter_exists and await _jetstream_delete_stream(js, dead_letter_stream):
+        deleted_streams += 1
+    return deleted_streams
+
+
+async def drain_legacy_work_stream_with_host(
+    *,
+    js: Any,
+    setter: DeadLetterSetter,
+    team_id: str,
+    subject_prefix: str | None,
+    user_queue_name: str | None = None,
+    now: datetime | None = None,
+    on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
+) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+    """Drain every remaining message from ``<prefix>_WORK`` into ``UA1_DLQ_<team>`` and delete both legacy streams.
+
+    Checks existence of both ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER``. When ``<prefix>_WORK``
+    holds messages, verifies ``UA1_DLQ_<team>`` capacity before mutating anything, sets aside each
+    message with ``reason="upgrade_old_format"``, persists its administrator notice via
+    ``on_issue_set_aside`` BEFORE deleting that sequence, removes obsolete ``lead_<team>`` consumers,
+    and deletes both ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` cleanly.
+
+    Returns ``(set_aside_count, deleted_consumer_count, legacy_streams_deleted, issues)``.
+    """
+
+    moment = _utc(now) if now is not None else datetime.now(timezone.utc)
+    del user_queue_name
+    prefix = _legacy_prefix(team_id, subject_prefix)
+    work_stream = legacy_work_stream_name(team_id, subject_prefix)
+    dead_letter_stream = legacy_dead_letter_stream_name(team_id, subject_prefix)
+
+    work_exists = await _jetstream_stream_exists(js, work_stream)
+    dead_letter_exists = await _jetstream_stream_exists(js, dead_letter_stream)
+    if not work_exists and not dead_letter_exists:
+        return 0, 0, 0, []
+
+    moved_messages: list[_ScannedWorkMessage] = []
+    if work_exists:
+        moved_messages, work_exists = await _scan_stream_messages(
+            js, stream_name=work_stream, prefix=prefix, fallback_now=moment
+        )
+
+    set_aside_count = 0
+    issues: list[GatewayWorkUpgradeIssue] = []
+    if moved_messages:
+        await _check_dlq_room(js, team_id=team_id, moved_messages=moved_messages)
+        set_aside_count, issues = await _set_aside_scanned_work_messages(
+            js=js,
+            setter=setter,
+            team_id=team_id,
+            work_stream=work_stream,
+            moved_messages=moved_messages,
+            on_issue_set_aside=on_issue_set_aside,
+        )
+
+    deleted_consumers = (
+        await _delete_obsolete_lead_consumers(
+            js, work_stream=work_stream, team_id=team_id, prefix=prefix
+        )
+        if work_exists
+        else 0
     )
-    return set_aside_count, deleted_consumers, issues
+    deleted_streams = await _delete_legacy_streams(
+        js,
+        work_stream=work_stream,
+        dead_letter_stream=dead_letter_stream,
+        work_exists=work_exists,
+        dead_letter_exists=dead_letter_exists,
+    )
+    return set_aside_count, deleted_consumers, deleted_streams, issues
 
 
 async def _drain_legacy_work_stream_live(
@@ -1912,8 +1936,8 @@ async def _drain_legacy_work_stream_live(
     *,
     now: datetime,
     on_issue_set_aside: Callable[[GatewayWorkUpgradeIssue], None] | None = None,
-) -> tuple[int, int, list[GatewayWorkUpgradeIssue]]:
-    """Connect briefly to NATS as ``gateway`` to drain moved step-6a messages from ``<prefix>_WORK``."""
+) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+    """Connect briefly to NATS as ``gateway`` to drain ``<prefix>_WORK`` and delete both legacy streams."""
 
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
@@ -1923,7 +1947,7 @@ async def _drain_legacy_work_stream_live(
     transport = config.transport
     servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
     if not servers:
-        return 0, 0, []
+        return 0, 0, 0, []
 
     cfg = NatsTransportConfig(
         servers=servers,
@@ -1943,34 +1967,57 @@ async def _drain_legacy_work_stream_live(
     await adapter.connect()
     try:
         js = _jetstream_context(adapter.nats_connection)
+        prefix = _legacy_prefix(team_id, transport.subject_prefix)
         work_stream = legacy_work_stream_name(team_id, transport.subject_prefix)
-        # Fast check before joining installation-authority: if <prefix>_WORK does not exist, skip join.
-        try:
-            await _jetstream_stream_info(js, work_stream)
-        except NotFoundError:
-            return 0, 0, []
-        except APIError as exc:
-            if getattr(exc, "err_code", None) == JS_ERR_STREAM_NOT_FOUND:
-                return 0, 0, []
-            raise
+        dead_letter_stream = legacy_dead_letter_stream_name(team_id, transport.subject_prefix)
 
-        host = MessageHost(
-            config.layout,
-            gateway_profile(team_id),
-            adapter.nats_connection,
-            logger=LOGGER,
+        work_exists = await _jetstream_stream_exists(js, work_stream)
+        dead_letter_exists = await _jetstream_stream_exists(js, dead_letter_stream)
+        if not work_exists and not dead_letter_exists:
+            return 0, 0, 0, []
+
+        moved_messages: list[_ScannedWorkMessage] = []
+        if work_exists:
+            moved_messages, work_exists = await _scan_stream_messages(
+                js, stream_name=work_stream, prefix=prefix, fallback_now=now
+            )
+
+        set_aside_count = 0
+        issues: list[GatewayWorkUpgradeIssue] = []
+        if moved_messages:
+            await _check_dlq_room(js, team_id=team_id, moved_messages=moved_messages)
+            host = MessageHost(
+                config.layout,
+                gateway_profile(team_id),
+                adapter.nats_connection,
+                logger=LOGGER,
+            )
+            live = await host.start(report=False)
+            setter = DeadLetterSetter(live, logger=LOGGER)
+            set_aside_count, issues = await _set_aside_scanned_work_messages(
+                js=js,
+                setter=setter,
+                team_id=team_id,
+                work_stream=work_stream,
+                moved_messages=moved_messages,
+                on_issue_set_aside=on_issue_set_aside,
+            )
+
+        deleted_consumers = (
+            await _delete_obsolete_lead_consumers(
+                js, work_stream=work_stream, team_id=team_id, prefix=prefix
+            )
+            if work_exists
+            else 0
         )
-        live = await host.start(report=False)
-        setter = DeadLetterSetter(live, logger=LOGGER)
-        return await drain_legacy_work_stream_with_host(
-            js=js,
-            setter=setter,
-            team_id=team_id,
-            subject_prefix=transport.subject_prefix,
-            user_queue_name=config.manager.response_queue_name,
-            now=now,
-            on_issue_set_aside=on_issue_set_aside,
+        deleted_streams = await _delete_legacy_streams(
+            js,
+            work_stream=work_stream,
+            dead_letter_stream=dead_letter_stream,
+            work_exists=work_exists,
+            dead_letter_exists=dead_letter_exists,
         )
+        return set_aside_count, deleted_consumers, deleted_streams, issues
     finally:
         with contextlib.suppress(Exception):
             await adapter.close()
@@ -2453,8 +2500,12 @@ def _remove_obsolete_deferred_messages(
             ).fetchall()
             for row in rows:
                 owner_agent_id, raw_messages = _row_values(row)
-                if not raw_messages or not any(
-                    f'"{cls}"' in raw_messages for cls in obsolete_classes
+                if not raw_messages or (
+                    not any(f'"{cls}"' in raw_messages for cls in obsolete_classes)
+                    and not (
+                        "ScheduledMessage" in obsolete_classes
+                        and '"schedule_id"' in raw_messages
+                    )
                 ):
                     continue
                 parsed = json.loads(raw_messages)
@@ -2730,7 +2781,10 @@ def upgrade_gateway_work(
     *,
     env: Mapping[str, str] | None = None,
     check_nats: bool = True,
-    drain_work_stream: Callable[["GatewayInstanceConfig", datetime], tuple[int, int, list[GatewayWorkUpgradeIssue]]]
+    drain_work_stream: Callable[
+        ["GatewayInstanceConfig", datetime],
+        tuple[int, int, int, list[GatewayWorkUpgradeIssue]],
+    ]
     | None = None,
     now: datetime | None = None,
 ) -> GatewayWorkUpgradeResult:
@@ -2785,23 +2839,26 @@ def upgrade_gateway_work(
         backfilled_hosts = backfill_expected_host_edges(config.layout, team_id=team_id)
         counts.expected_hosts_backfilled = len(backfilled_hosts)
 
-    # 2. Drain old queued moved-kind messages from <prefix>_WORK FIRST (after checking UA1_DLQ room).
-    #    If UA1_DLQ lacks room, this raises DeadLetterRoomInsufficientError before changing DBs or marker!
+    # 2. Drain remaining messages from <prefix>_WORK FIRST (after checking UA1_DLQ room) and delete
+    #    both <prefix>_WORK and <prefix>_DEAD_LETTER. If UA1_DLQ lacks room, this raises
+    #    DeadLetterRoomInsufficientError before changing DBs, deleting streams, or writing the marker.
     nats_issues: list[GatewayWorkUpgradeIssue] = []
     if drain_work_stream is not None:
-        set_aside, deleted_consumers, nats_issues = drain_work_stream(config, moment)
+        set_aside, deleted_consumers, deleted_streams, nats_issues = drain_work_stream(config, moment)
         counts.queued_messages_set_aside = set_aside
         counts.obsolete_consumers_deleted = deleted_consumers
+        counts.legacy_streams_deleted = deleted_streams
         if nats_issues:
             _persist_issues(nats_issues)
     elif check_nats:
-        set_aside, deleted_consumers, nats_issues = asyncio.run(
+        set_aside, deleted_consumers, deleted_streams, nats_issues = asyncio.run(
             _drain_legacy_work_stream_live(
                 config, now=moment, on_issue_set_aside=_persist_one_issue
             )
         )
         counts.queued_messages_set_aside = set_aside
         counts.obsolete_consumers_deleted = deleted_consumers
+        counts.legacy_streams_deleted = deleted_streams
 
     # 3. Database conversion:
     #    - Stage 0 -> 6 (0.9 upgrade): run full stage-1..6 conversions (including handback conversion,
@@ -2875,6 +2932,17 @@ def upgrade_gateway_work(
                     stage_label="stage-6",
                 )
             )
+        if prior_stage < 7:
+            stage_incremental_issues.extend(
+                _remove_obsolete_deferred_messages(
+                    manager_storage,
+                    team_id=team_id,
+                    counts=counts,
+                    persist_issues=_persist_issues,
+                    obsolete_classes=_STAGE7_OBSOLETE_DEFERRED_CLASSES,
+                    stage_label="stage-7",
+                )
+            )
         if nats_issues and not stage_incremental_issues:
             _persist_issues(nats_issues)
 
@@ -2890,7 +2958,7 @@ def upgrade_gateway_work(
         "Protocol 1 gateway-work upgrade completed (stage=%d). event=gateway_work_upgraded "
         "team_id=%s prior_stage=%d had_legacy=%s chat_converted=%d chat_unconvertible=%d pinned_cleared=%d "
         "scheduled_targets=%d attachments_converted=%d attachments_unconvertible=%d "
-        "deferred_removed=%d queued_set_aside=%d consumers_deleted=%d edges_backfilled=%d",
+        "deferred_removed=%d queued_set_aside=%d consumers_deleted=%d streams_deleted=%d edges_backfilled=%d",
         CURRENT_UPGRADE_STAGE,
         team_id,
         prior_stage,
@@ -2904,6 +2972,7 @@ def upgrade_gateway_work(
         counts.deferred_messages_removed,
         counts.queued_messages_set_aside,
         counts.obsolete_consumers_deleted,
+        counts.legacy_streams_deleted,
         counts.expected_hosts_backfilled,
     )
     return GatewayWorkUpgradeResult(
@@ -2929,5 +2998,7 @@ __all__ = [
     "gateway_work_upgrade_done",
     "has_existing_instance_state",
     "has_pending_gateway_work_report",
+    "legacy_dead_letter_stream_name",
+    "legacy_work_stream_name",
     "upgrade_gateway_work",
 ]
