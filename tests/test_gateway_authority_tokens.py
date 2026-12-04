@@ -1422,7 +1422,7 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
             clock=gateway._clock,
         )
         reply_acc = _Reply()
-        outcome = await lifecycle._tell_manager(
+        outcome = await lifecycle._set_standing_on_team_services(
             actor, person_id, PersonStanding.ACTIVE, reply_acc
         )
         assert outcome is None

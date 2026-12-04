@@ -413,6 +413,7 @@ async def start_live_team_services_custody(
     nc: Any = None,
     partitions: int = DEFAULT_PARTITION_COUNT,
     serve_task_ops: bool = True,
+    extra_families: Sequence[Any] = (),
 ) -> LiveTeamServicesCustodyHandle:
     """Start a real ``TeamWorkInbox`` + ``TeamCustodyService`` + ``TaskOperations`` on ``svc.team``."""
 
@@ -522,9 +523,15 @@ async def start_live_team_services_custody(
     svc_sub = None
     if serve_task_ops and resolved_nc is not None:
         family = task_ops.family()
+        handlers: dict[str, Any] = dict(family.handlers)
+        side_by_side: set[str] = set(family.side_by_side)
+        for extra in extra_families:
+            for k, h in extra.handlers.items():
+                handlers.setdefault(k, h)
+            side_by_side.update(extra.side_by_side)
 
         async def _dispatch_svc(verified: Any) -> dict[str, Any]:
-            handler = family.handlers.get(verified.frame.kind)
+            handler = handlers.get(verified.frame.kind)
             if handler is None:
                 raise Unsupported(verified.frame.kind)
             return await handler(verified)
@@ -540,7 +547,7 @@ async def start_live_team_services_custody(
             "svc.team",
             svc_receiver,
             _dispatch_svc,
-            side_by_side_kinds=family.side_by_side,
+            side_by_side_kinds=frozenset(side_by_side),
         )
         await resolved_nc.flush()
 

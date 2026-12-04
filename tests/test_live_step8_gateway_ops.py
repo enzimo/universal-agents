@@ -110,7 +110,11 @@ from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
 from team_services.objectives import ObjectiveOperations
-from team_services.dead_letters import TeamPersonDepartureService
+from team_services.dead_letters import (
+    DeadLetterService,
+    TeamPersonDataOperations,
+    TeamPersonDepartureService,
+)
 from team_services.person_standing import PersonStandingOperations
 from team_services.service import OperationFamily
 from team_services.person_steering import PersonSteeringService
@@ -522,6 +526,22 @@ def _start_step8_team_services(
     ]
     if blob_service is not None:
         families.append(BlobOperations(blob_service, people, logging.getLogger("test.live.step8.blobs")).family())
+        dlq_service = DeadLetterService(
+            team_id=TEAM,
+            live_fn=lambda: ts_live,
+            access_repository=access_repo,
+            people=people,
+            chat_sender=None,
+            clock=utc_now,
+        )
+        families.append(
+            TeamPersonDataOperations(
+                dead_letters=dlq_service,
+                departure=departure_service,
+                people=people,
+                logger=logging.getLogger("test.live.step8.person_data"),
+            ).family()
+        )
 
     return {
         "layout": layout,
@@ -535,6 +555,7 @@ def _start_step8_team_services(
         "objective_repo": objective_repo,
         "objective_work_repo": objective_work_repo,
         "departure_repo": departure_repo,
+        "conversations": conversations,
         "blob_service": blob_service,
         "families": families,
     }
@@ -1108,7 +1129,7 @@ async def test_live_step8_tasks_progress_and_probe_enforce_person_authorization(
         assert alice_prog["state"] == "active"
         assert alice_prog["root_task_id"] == task_id
 
-        # 2) Bob attempts tasks.progress on Alice's conversation -> refused or idle (never sees Alice's task).
+        # 2) Bob attempts tasks.progress on Alice's conversation -> exact contract: ok with idle and no root_task_id.
         bob_prog = await _gw_command(
             gw_live,
             "tasks.progress",
@@ -1119,10 +1140,9 @@ async def test_live_step8_tasks_progress_and_probe_enforce_person_authorization(
             },
             person_ref=BOB_REF,
         )
-        assert bob_prog["outcome"] in {"not_allowed", "ok"}
-        if bob_prog["outcome"] == "ok":
-            assert bob_prog["state"] == "idle"
-            assert bob_prog.get("root_task_id") is None
+        assert bob_prog["outcome"] == "ok"
+        assert bob_prog["state"] == "idle"
+        assert bob_prog.get("root_task_id") is None
 
         # 3) Alice probes her active task -> known=True, state=in_progress.
         alice_probe = await _gw_command(
@@ -1686,14 +1706,14 @@ async def test_live_step8_objectives_lifecycle_digest_blob_and_task_stop(
         )
         assert stale["outcome"] == "changed_since_read"
 
-        # 3) Cross-person Bob refused (not_found/not_allowed — never sees or modifies Alice's objective).
+        # 3) Cross-person Bob refused with exact not_found so ownership never leaks existence.
         bob_pause = await _gw_command(
             gw_live,
             "objectives.pause",
             {"request_id": new_message_id(), "objective_id": obj1_id, "seen_version": v1},
             person_ref=BOB_REF,
         )
-        assert bob_pause["outcome"] in {"not_found", "not_allowed"}
+        assert bob_pause["outcome"] == "not_found"
 
         # 4) pause -> resume -> stop (stops active objective worker task via signed task.stop!).
         paused = await _gw_command(
@@ -1885,6 +1905,61 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
             heartbeat_source_id="hb_src_s8_live",
         )
 
+        # Seed Alice's personal workspace file (checking inode preservation on move),
+        # personal memory, conversation turn, and owned UA1_BLOBS object while Alice is ACTIVE!
+        from access_control.held_person_folders import restore_folder
+        from custom_transport.protocol1.blobs import BlobDeleted
+        from runtime_settings.instance_layout import person_folder_name
+        from storage.pinned_memory_repository import create_pinned_memory_repository
+        from tests.memory_support import SYSTEM_MEMORY_WRITER
+
+        alice_ws = ts["layout"].person_dir(ALICE_ID)
+        alice_ws.mkdir(parents=True, exist_ok=True)
+        alice_file = alice_ws / "private_notes.txt"
+        alice_file.write_text("alice personal workspace note", encoding="utf-8")
+        original_inode = alice_file.stat().st_ino
+
+        mem_repo = create_pinned_memory_repository(storage)
+        mem_repo.create_usermem(
+            canonical_user_id=ALICE_ID,
+            fact_text="Prefers concise updates",
+            capacity=100,
+            tags=["preference"],
+            writer=SYSTEM_MEMORY_WRITER,
+        )
+        assert len(mem_repo.list_usermem(canonical_user_id=ALICE_ID)) == 1
+
+        ts["conversations"].ensure_thread(
+            conversation_id="conv_alice_held_live",
+            team_id=TEAM,
+            owner_agent_id=f"manager_scope:{TEAM}:{LEAD_TYPE}",
+            owner_agent_name=LEAD_TYPE,
+            requester_name="Alice",
+            requester_id=ALICE_ID,
+            root_task_id="task_conv_alice_live",
+            owner_canonical_user_id=ALICE_ID,
+        )
+        ts["conversations"].append_turn(
+            conversation_id="conv_alice_held_live",
+            task_id="task_conv_alice_live",
+            followup_to_task_id=None,
+            owner_agent_id=f"manager_scope:{TEAM}:{LEAD_TYPE}",
+            requester_name="Alice",
+            requester_id=ALICE_ID,
+            correlation_id="corr_conv_alice_live",
+            problem_text="Keep my notes private",
+            owner_canonical_user_id=ALICE_ID,
+        )
+        assert len(ts["conversations"].get_conversation_turns(conversation_id="conv_alice_held_live")) == 1
+
+        gw_blobs = _gateway_blob_store_for(gw_live, gw_conn.nc)
+        alice_blob = await gw_blobs.put(
+            b"alice owned live blob bytes",
+            owner=BlobOwner(request_id="req_alice_blob_s5", person_ref=ALICE_REF),
+            media_type="text/plain",
+        )
+        assert await gw_blobs.get(alice_blob) == b"alice owned live blob bytes"
+
         # 1) Non-admin caller (Bob) is refused with administrator_required.
         non_admin = await _gw_command(
             gw_live,
@@ -1950,6 +2025,88 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
             person_ref=ADMIN_REF,
         )
         assert replay == settled
+
+        # 5) TST-5: Exercise REMOVED (people.set_standing + team.delete_person_data) -> ACTIVE (restore)
+        #    over live operator-mode NATS, verifying inode-preserving folder move, memory/conversation hold+restore, and blob delete!
+        removed_at = now + timedelta(seconds=2)
+        access_repo.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ALICE_ID,
+                person_ref=ALICE_REF,
+                roles=(),
+                standing=PersonStanding.REMOVED,
+                changed_at_utc=removed_at,
+            )
+        )
+        ts["departure_repo"].record_hold(
+            TEAM,
+            ALICE_ID,
+            at=removed_at,
+            hold_until=removed_at + timedelta(days=30),
+        )
+        removed_reply = await _gw_command(
+            gw_live,
+            "people.set_standing",
+            {
+                "request_id": new_message_id(),
+                "person": ALICE_REF,
+                "expected_standing": "removed",
+            },
+            person_ref=ADMIN_REF,
+        )
+        assert removed_reply["outcome"] == "ok"
+        assert removed_reply["state"] == "settled"
+        assert not alice_ws.exists()
+        held_file = ts["layout"].held_people_dir / person_folder_name(ALICE_ID) / "private_notes.txt"
+        assert held_file.exists()
+        assert held_file.stat().st_ino == original_inode
+        assert mem_repo.list_usermem(canonical_user_id=ALICE_ID) == []
+        assert ts["conversations"].get_conversation_turns(conversation_id="conv_alice_held_live") == []
+
+        # Alice's owned UA1_BLOBS object was deleted immediately by people.set_standing; repeating
+        # team.delete_person_data over live svc.team is idempotent and returns outcome == "ok".
+        with pytest.raises(BlobDeleted):
+            await gw_blobs.get(alice_blob)
+        del_reply = await _gw_command(
+            gw_live,
+            "team.delete_person_data",
+            {"request_id": new_message_id(), "person": ALICE_REF},
+            person_ref=ADMIN_REF,
+        )
+        assert del_reply["outcome"] == "ok"
+        assert del_reply["blobs_deleted"] == 0
+
+        # Restore Alice back to ACTIVE: restore folder + mark restored + settle over live NATS.
+        restored_at = now + timedelta(seconds=3)
+        assert restore_folder(ts["layout"], ALICE_ID) is True
+        ts["departure_repo"].mark_restored(TEAM, ALICE_ID, at=restored_at)
+        access_repo.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ALICE_ID,
+                person_ref=ALICE_REF,
+                roles=("member",),
+                standing=PersonStanding.ACTIVE,
+                changed_at_utc=restored_at,
+            )
+        )
+        restored_reply = await _gw_command(
+            gw_live,
+            "people.set_standing",
+            {
+                "request_id": new_message_id(),
+                "person": ALICE_REF,
+                "expected_standing": "active",
+            },
+            person_ref=ADMIN_REF,
+        )
+        assert restored_reply["outcome"] == "ok"
+        assert restored_reply["state"] == "settled"
+        assert alice_file.exists()
+        assert alice_file.stat().st_ino == original_inode
+        assert len(mem_repo.list_usermem(canonical_user_id=ALICE_ID)) == 1
+        assert len(ts["conversations"].get_conversation_turns(conversation_id="conv_alice_held_live")) == 1
 
         await admin.nc.flush()
         assert op_spy == []

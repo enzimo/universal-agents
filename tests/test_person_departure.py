@@ -1067,7 +1067,7 @@ def test_the_safety_net_at_manager_start_ends_work_the_manager_missed(world: Wor
 
     reply = world.remove(ADAM, MIA)
 
-    assert "The manager has not confirmed yet" in reply
+    assert "Team services has not confirmed yet" in reply
     assert not world.tasks.is_execution_cancelled(ids["task"]) and _usermem(world, MIA)
     world.run(settle_departed_people_with_deps(world.departure_deps))
     assert world.tasks.is_execution_cancelled(ids["task"])
@@ -1994,7 +1994,7 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     assert reply.startswith("Added Mia (mia) back to the team as a member.")
     assert "Restored their folder." in reply
     assert "not back yet" in reply
-    assert "next start or maintenance run" in reply
+    assert "next startup or periodic upkeep sweep" in reply
     assert world.access.team_person(TEAM, MIA).standing is PersonStanding.ACTIVE
     hold = world.departures.hold_of(TEAM, MIA)
     assert hold is not None and hold.restored_at is not None and hold.purged_at is None

@@ -452,8 +452,17 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
                 await ops.handle(f_spoof)
             assert exc_bad.value.code == "bad_authority"
 
-            # 7. C18: lead_host root_task token defaults include_closed to False and sees team + person's open objectives.
-            def _lead_list_frame(body: dict[str, Any], *, person_ref: Optional[str]) -> Any:
+            # 7. C18 / SEC-1 / SEC-5: lead_host root_task token requires lead session, defaults include_closed
+            # to False, sees team + person's open objectives, and handles pydantic.MISSING for system tasks.
+            from pydantic import MISSING as PYDANTIC_MISSING
+
+            def _lead_list_frame(
+                body: dict[str, Any],
+                *,
+                person_ref: Any,
+                schedule_id: Any = PYDANTIC_MISSING,
+                agent_role: Optional[str] = "lead",
+            ) -> Any:
                 return SimpleNamespace(
                     frame=SimpleNamespace(
                         kind="objectives.list",
@@ -461,14 +470,36 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
                     ),
                     raw={"body": body},
                     certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
+                    session=SimpleNamespace(agent_role=agent_role) if agent_role is not None else None,
                     authority=SimpleNamespace(
                         token=SimpleNamespace(
                             bound_to=SimpleNamespace(type="root_task", id="root_obj_1"),
                             person=person_ref,
+                            schedule_id=schedule_id,
                         ),
                         certificate=SimpleNamespace(runtime="gateway-1", roles=("gateway",)),
                     ),
                 )
+
+            # SEC-1: worker session or no session on lead_host MUST be refused.
+            r_worker_refused = await ops.handle(
+                _lead_list_frame(
+                    {"request_id": "olist_lead_worker", "offset": 0, "limit": 10},
+                    person_ref=env["alice_ref"],
+                    agent_role="worker",
+                )
+            )
+            assert r_worker_refused["outcome"] == "runtime_error"
+            assert "team lead" in r_worker_refused["message"].lower()
+
+            r_nosess_refused = await ops.handle(
+                _lead_list_frame(
+                    {"request_id": "olist_lead_nosess", "offset": 0, "limit": 10},
+                    person_ref=env["alice_ref"],
+                    agent_role=None,
+                )
+            )
+            assert r_nosess_refused["outcome"] == "runtime_error"
 
             r_lead_default = await ops.handle(
                 _lead_list_frame(
@@ -509,15 +540,26 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
             )
             assert [o["objective_id"] for o in r_lead_filtered["objectives"]] == ["obj_team", "obj_a1"]
 
-            # 8. C18: lead_host system root task (person=None) sees team Objectives only.
+            # 8. C18 / SEC-5: lead_host system root task (person=MISSING + schedule_id) sees team Objectives only;
+            # missing schedule_id is refused.
             r_lead_system = await ops.handle(
                 _lead_list_frame(
                     {"request_id": "olist_lead_sys", "offset": 0, "limit": 10},
-                    person_ref=None,
+                    person_ref=PYDANTIC_MISSING,
+                    schedule_id="sched_sys_maint",
                 )
             )
             assert r_lead_system["outcome"] == "ok"
             assert [o["objective_id"] for o in r_lead_system["objectives"]] == ["obj_team"]
+
+            r_lead_sys_nosched = await ops.handle(
+                _lead_list_frame(
+                    {"request_id": "olist_lead_sys_bad", "offset": 0, "limit": 10},
+                    person_ref=PYDANTIC_MISSING,
+                    schedule_id=PYDANTIC_MISSING,
+                )
+            )
+            assert r_lead_sys_nosched["outcome"] == "runtime_error"
 
         asyncio.run(_run())
 
@@ -1336,12 +1378,14 @@ def test_objectives_delete_same_operation_retry_after_save_failure(
         asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_objective_work_session_set_schedule_and_start_session_serialize_with_pause(
+    backend: str,
     tmp_path: Path,
 ) -> None:
-    """C20: set_schedule and start_session acquire objective_lifecycle_lock and never clobber a concurrent pause."""
+    """C20 / TST-7: set_schedule and start_session acquire objective_lifecycle_lock and never clobber a concurrent pause."""
 
-    with backend_storage("sqlite", tmp_path) as storage:
+    with backend_storage(backend, tmp_path) as storage:
         env = _objective_env(storage, tmp_path)
         ops: ObjectiveOperations = env["obj_ops"]
         obj_repo = env["obj_repo"]
@@ -1503,16 +1547,18 @@ def test_c22_delete_retry_after_deleted_commit_before_command_once_save(
         )
 
         # Simulate crash right after _finish_deletion_locked commits DELETED, before CommandOnce persists the reply.
-        orig_store = ops._store_control_reply
+        from team_services.outcomes import CommandOnce
+
+        orig_store = CommandOnce.store_applied
         crashed = {"done": False}
 
-        def _fail_first_store(once: Any, reply: dict[str, Any]) -> dict[str, Any]:
+        def _fail_first_store(self_once: CommandOnce, reply: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             if not crashed["done"] and reply.get("outcome") == "ok":
                 crashed["done"] = True
                 raise RuntimeError("simulated process crash before CommandOnce commit")
-            return orig_store(once, reply)
+            return orig_store(self_once, reply, **kwargs)
 
-        monkeypatch.setattr(ops, "_store_control_reply", _fail_first_store)
+        monkeypatch.setattr(CommandOnce, "store_applied", _fail_first_store)
 
         req_body = {
             "request_id": "req_delete_c22",
@@ -1554,7 +1600,7 @@ def test_c27_lead_host_objectives_list_propagates_db_errors_as_runtime_error(
         def _boom(*_args: Any, **_kwargs: Any) -> Any:
             raise RuntimeError("simulated database outage")
 
-        monkeypatch.setattr(obj_repo, "list_objectives", _boom)
+        monkeypatch.setattr(obj_repo, "list_objectives_page", _boom)
 
         frame = SimpleNamespace(
             frame=SimpleNamespace(
@@ -1563,6 +1609,7 @@ def test_c27_lead_host_objectives_list_propagates_db_errors_as_runtime_error(
             ),
             raw={"body": {"request_id": "req_lead_c27", "offset": 0, "limit": 20}},
             certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
+            session=SimpleNamespace(agent_role="lead"),
             authority=SimpleNamespace(
                 token=SimpleNamespace(
                     bound_to=SimpleNamespace(type="root_task", id="root_obj_1"),
@@ -1574,3 +1621,265 @@ def test_c27_lead_host_objectives_list_propagates_db_errors_as_runtime_error(
         reply = asyncio.run(ops.handle(frame))
         assert reply["outcome"] == "runtime_error"
         assert "could not be loaded" in reply["message"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f5_objective_control_retries_all_five_actions_and_guards_deleted_summary(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5 / COR-1 / CON-2: all 5 control actions converge on retry before CommandOnce, second-pass delete overwrites deletion_operation_id, stop_by_objective error is retryable, and DELETED summary is protected."""
+
+    from team_services.outcomes import CommandOnce
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        custody_repo = env["custody_repo"]
+        scope = _durable_scope()
+
+        # 1. Crash before CommandOnce commit on pause, resume, stop, abandon -> retry with SAME (request_id, seen_version) succeeds!
+        _seed_objective(obj_repo, objective_id="obj_f5_all", owner_canonical_user_id="usr_alice")
+        orig_store = CommandOnce.store_applied
+
+        for action in ("pause", "resume", "stop", "abandon"):
+            current = obj_repo.get_objective("obj_f5_all", owner_agent_id=scope)
+            assert current is not None
+            seen_v = contract_sha256(current.model_dump(mode="json"))
+            req_id = f"req_f5_{action}"
+            body = {"request_id": req_id, "objective_id": "obj_f5_all", "seen_version": seen_v}
+            if action == "stop":
+                _seed_task(
+                    custody_repo,
+                    task_id="task_f5_stop",
+                    root_task_id="task_f5_stop",
+                    person_ref=env["alice_ref"],
+                    now=env["clock"].now,
+                    objective_id="obj_f5_all",
+                )
+            fail_once = {"flag": True}
+
+            def _crash_once(self_once: CommandOnce, reply: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+                if fail_once["flag"] and reply.get("outcome") == "ok":
+                    fail_once["flag"] = False
+                    raise RuntimeError("crash before CommandOnce")
+                return orig_store(self_once, reply, **kwargs)
+
+            monkeypatch.setattr(CommandOnce, "store_applied", _crash_once)
+            frame = env["verify_cmd"](f"objectives.{action}", body, person_ref=env["alice_ref"])
+            with pytest.raises(RuntimeError, match="crash before CommandOnce"):
+                asyncio.run(ops.handle(frame))
+
+            # Retry with identical request_id and original seen_version: MUST NOT return changed_since_read!
+            retry_reply = asyncio.run(ops.handle(frame))
+            assert retry_reply["outcome"] == "ok", f"{action} retry failed: {retry_reply}"
+            if action == "stop":
+                assert len(retry_reply["receipts"]) == 1
+                assert retry_reply["receipts"][0]["cancelled_task_count"] == 1
+
+        # 2. stop_by_objective raising returns retryable runtime_error (NOT cached) and retry succeeds and stops tasks!
+        obj_stop = _seed_objective(obj_repo, objective_id="obj_f5_stop_err", owner_canonical_user_id="usr_alice")
+        _seed_task(
+            custody_repo,
+            task_id="task_f5_err_root",
+            root_task_id="task_f5_err_root",
+            person_ref=env["alice_ref"],
+            now=env["clock"].now,
+            objective_id="obj_f5_stop_err",
+        )
+        seen_stop = contract_sha256(obj_stop.model_dump(mode="json"))
+        orig_stop_by_obj = ops._stopper.stop_by_objective
+        fail_stop = {"flag": True}
+
+        async def _flaky_stop_by_obj(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            if fail_stop["flag"]:
+                fail_stop["flag"] = False
+                raise RuntimeError("simulated stop_by_objective failure")
+            return await orig_stop_by_obj(*args, **kwargs)
+
+        monkeypatch.setattr(ops._stopper, "stop_by_objective", _flaky_stop_by_obj)
+        f_stop = env["verify_cmd"](
+            "objectives.abandon",
+            {"request_id": "req_f5_abandon_err", "objective_id": "obj_f5_stop_err", "seen_version": seen_stop},
+            person_ref=env["alice_ref"],
+        )
+        r_err = asyncio.run(ops.handle(f_stop))
+        assert r_err["outcome"] == "runtime_error"
+        r_ok = asyncio.run(ops.handle(f_stop))
+        assert r_ok["outcome"] == "ok" and r_ok["status"] == "abandoned"
+        assert len(r_ok["receipts"]) == 1 and r_ok["receipts"][0]["cancelled_task_count"] == 1
+
+        # 3. Second-pass delete overwrites deletion_operation_id and _finish_deletion_locked never overwrites DELETED summary.
+        _seed_objective(obj_repo, objective_id="obj_f5_del2", owner_canonical_user_id="usr_alice")
+        ops._manager.update_objective_status(
+            "obj_f5_del2", ObjectiveStatus.DELETING, deletion_operation_id="req_del_first"
+        )
+        mid = obj_repo.get_objective("obj_f5_del2", owner_agent_id=scope)
+        assert mid is not None and mid.deletion_operation_id == "req_del_first"
+        seen_mid = contract_sha256(mid.model_dump(mode="json"))
+        f_del2 = env["verify_cmd"](
+            "objectives.delete",
+            {"request_id": "req_del_second", "objective_id": "obj_f5_del2", "seen_version": seen_mid},
+            person_ref=env["alice_ref"],
+        )
+        r_del2 = asyncio.run(ops.handle(f_del2))
+        assert r_del2["outcome"] == "ok" and r_del2["status"] == "deleted"
+        final_del = obj_repo.get_objective("obj_f5_del2", owner_agent_id=scope)
+        assert final_del is not None
+        assert final_del.deletion_operation_id == "req_del_second"
+        original_summary = final_del.deletion_summary
+
+        # Racing _finish_deletion_locked with incomplete items MUST NOT clobber DELETED summary!
+        ops._finish_deletion_locked(
+            "obj_f5_del2",
+            incomplete=[{"part": "task", "id": "late_task"}],
+            fallback=final_del,
+        )
+        after_race = obj_repo.get_objective("obj_f5_del2", owner_agent_id=scope)
+        assert after_race is not None
+        assert after_race.status == ObjectiveStatus.DELETED
+        assert after_race.deletion_summary == original_summary
+
+
+def test_f7_sqlite_objective_lifecycle_lock_expired_lease_takeover(tmp_path: Path) -> None:
+    """F7 / TST-7: crashed holder's expired row in objective_lifecycle_locks is taken over immediately."""
+
+    import time
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        obj_repo = env["obj_repo"]
+        lock_key = f"{TEAM}::obj_expired_lock"
+        with obj_repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "INSERT INTO objective_lifecycle_locks (lock_key, owner_token, acquired_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (lock_key, "crashed_owner", time.time() - 60.0, time.time() - 10.0),
+            )
+            conn.commit()
+        with obj_repo.objective_lifecycle_lock(TEAM, "obj_expired_lock", timeout_seconds=0.5, lease_seconds=5.0):
+            with obj_repo._connect() as conn:
+                row = conn.execute(
+                    "SELECT owner_token FROM objective_lifecycle_locks WHERE lock_key = ?",
+                    (lock_key,),
+                ).fetchone()
+            assert row is not None and row[0] != "crashed_owner"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f18_objectives_list_sql_filtering_and_paging_past_100_rows(backend: str, tmp_path: Path) -> None:
+    """F18 / COR-5: SQL-pushed statuses/horizons/offset/limit/COUNT(*) works past 100 rows without dropping active Objectives."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+
+        # Seed 110 objectives for Alice: 5 older ACTIVE + 105 newer SATISFIED.
+        for idx in range(5):
+            _seed_objective(
+                obj_repo,
+                objective_id=f"obj_act_{idx:03d}",
+                owner_canonical_user_id="usr_alice",
+                status=ObjectiveStatus.ACTIVE,
+                updated_at=NOW - timedelta(days=10) + timedelta(seconds=idx),
+            )
+        for idx in range(105):
+            _seed_objective(
+                obj_repo,
+                objective_id=f"obj_done_{idx:03d}",
+                owner_canonical_user_id="usr_alice",
+                status=ObjectiveStatus.SATISFIED,
+                updated_at=NOW + timedelta(seconds=idx),
+            )
+
+        async def _run() -> None:
+            # Gateway filtered for statuses=["active"] MUST find all 5 older ACTIVE rows even with 105 newer closed rows!
+            r_active = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.list",
+                    {"request_id": "f18_gw_active", "offset": 0, "limit": 20, "statuses": ["active"]},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert r_active["outcome"] == "ok"
+            assert r_active["total"] == 5
+            assert len(r_active["objectives"]) == 5
+
+            # Gateway paging past 100 rows sees total == 110 and reaches offset=100!
+            r_p2 = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.list",
+                    {"request_id": "f18_gw_p2", "offset": 100, "limit": 20, "include_closed": True},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert r_p2["outcome"] == "ok"
+            assert r_p2["total"] == 110
+            assert len(r_p2["objectives"]) == 10
+            assert "next_offset" not in r_p2
+
+            # lead_host paging past 100 rows also sees total == 110 and reaches offset=100!
+            lead_frame = SimpleNamespace(
+                frame=SimpleNamespace(kind="objectives.list", issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1")),
+                raw={"body": {"request_id": "f18_lead_p2", "offset": 100, "limit": 20, "include_closed": True}},
+                certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
+                session=SimpleNamespace(agent_role="lead"),
+                authority=SimpleNamespace(
+                    token=SimpleNamespace(bound_to=SimpleNamespace(type="root_task", id="rt_1"), person=env["alice_ref"]),
+                    certificate=SimpleNamespace(runtime="gateway-1", roles=("gateway",)),
+                ),
+            )
+            r_lead_p2 = await ops.handle(lead_frame)
+            assert r_lead_p2["outcome"] == "ok"
+            assert r_lead_p2["total"] == 110
+            assert len(r_lead_p2["objectives"]) == 10
+
+        asyncio.run(_run())
+
+
+def test_f22_link_switch_enforces_schedule_ownership_and_system_schedule_check(tmp_path: Path) -> None:
+    """F22 / SEC-6: _TeamPersonLinkSwitch refuses another person's schedule and skips non-Objective system schedules for non-admins."""
+
+    from custom_agents.objective_lifecycle import LinkSwitchResult
+    from team_services.objectives import _TeamPersonLinkSwitch
+    from team_services.people import CommandPerson
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        schedule_store: ScheduleStore = env["schedule_store"]
+
+        # Bob's schedule linked mistakenly to Alice's Objective -> FAILED, remains enabled!
+        _seed_objective_schedule(
+            schedule_store, schedule_id="sched_bob_stolen", owner_id="usr_bob", objective_id="obj_alice"
+        )
+        # Alice's MEMORY_REVIEW system schedule -> SKIPPED for non-admin!
+        _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_alice_mem",
+            owner_id="usr_alice",
+            objective_id="obj_alice",
+            system_kind=SystemScheduleKind.MEMORY_REVIEW_USERMEM,
+        )
+        alice = CommandPerson("usr_alice", TEAM, ("member",))
+        switch = _TeamPersonLinkSwitch(
+            person=alice,
+            schedule_store=schedule_store,
+            heartbeat_store=env["heartbeat_store"],
+            logger=env["obj_ops"]._logger,
+            may_change_system_schedule=lambda _person: False,
+        )
+        assert (
+            switch.switch_schedule("obj_alice", ObjectiveScheduleLink(schedule_id="sched_bob_stolen"), False)
+            == LinkSwitchResult.FAILED
+        )
+        bob_sched = schedule_store.get_scheduled_message("sched_bob_stolen")
+        assert bob_sched is not None and bob_sched.enabled is True
+
+        assert (
+            switch.switch_schedule("obj_alice", ObjectiveScheduleLink(schedule_id="sched_alice_mem"), False)
+            == LinkSwitchResult.SKIPPED
+        )
+        mem_sched = schedule_store.get_scheduled_message("sched_alice_mem")
+        assert mem_sched is not None and mem_sched.enabled is True

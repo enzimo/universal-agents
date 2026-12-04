@@ -701,7 +701,8 @@ def test_tasks_inventory_roots_children_schedules_pagination_and_scoping(
         )
 
         async def _run() -> None:
-            # 1. Alice lists page 1 (limit=1, child_limit=2) -> root_2 (newest) + Alice's schedule only.
+            # 1. DOC-1: combined sequence [root_1, root_2, sched_alice_1] sorted ascending by id; total=3.
+            # Page 1 (offset=0, limit=1, child_limit=2) -> root_1 with plan_id and paginated children.
             frame_p1 = env["verify_cmd"](
                 "tasks.inventory",
                 {"request_id": "inv_1", "offset": 0, "limit": 1, "child_offset": 0, "child_limit": 2},
@@ -709,29 +710,10 @@ def test_tasks_inventory_roots_children_schedules_pagination_and_scoping(
             )
             r1 = await ops.handle(frame_p1)
             assert r1["outcome"] == "ok"
-            assert r1["total"] == 2
+            assert r1["total"] == 3
             assert r1["next_offset"] == 1
-            assert [item["root_task_id"] for item in r1["roots"]] == ["root_2"]
-            assert r1["roots"][0]["state"] == "not_started"
-            assert len(r1["schedules"]) == 1
-            sched = r1["schedules"][0]
-            assert sched["schedule_id"] == "sched_alice_1"
-            assert sched["action"] == {"type": "task"}
-            assert sched["name"] == "Morning brief"
-            assert sched["enabled"] is True
-            assert sched["objective_id"] == "obj_a1"
-
-            # 2. Alice lists page 2 (offset=1, child_limit=2) -> root_1 with plan_id and paginated children.
-            frame_p2 = env["verify_cmd"](
-                "tasks.inventory",
-                {"request_id": "inv_2", "offset": 1, "limit": 1, "child_offset": 0, "child_limit": 2},
-                person_ref=env["alice_ref"],
-            )
-            r2 = await ops.handle(frame_p2)
-            assert r2["outcome"] == "ok"
-            assert r2["total"] == 2
-            assert "next_offset" not in r2
-            root_1 = r2["roots"][0]
+            assert r1["schedules"] == []
+            root_1 = r1["roots"][0]
             assert root_1["root_task_id"] == "root_1"
             assert root_1["plan_id"] == "plan_a1"
             assert root_1["conversation_id"] == "conv_a1"
@@ -744,16 +726,36 @@ def test_tasks_inventory_roots_children_schedules_pagination_and_scoping(
             assert root_1["children"][1]["agent_type"] == "Writer"
             assert root_1["children"][1]["state"] == "not_started"
 
-            # 3. Child page 2 shows finished child_1c_done.
-            frame_p2c = env["verify_cmd"](
+            # 2. Child page 2 of root_1 shows finished child_1c_done.
+            frame_p1c = env["verify_cmd"](
                 "tasks.inventory",
-                {"request_id": "inv_2c", "offset": 1, "limit": 1, "child_offset": 2, "child_limit": 2},
+                {"request_id": "inv_1c", "offset": 0, "limit": 1, "child_offset": 2, "child_limit": 2},
                 person_ref=env["alice_ref"],
             )
-            r2c = await ops.handle(frame_p2c)
-            assert [c["task_id"] for c in r2c["roots"][0]["children"]] == ["child_1c_done"]
-            assert r2c["roots"][0]["children"][0]["state"] == "completed"
-            assert "next_child_offset" not in r2c["roots"][0]
+            r1c = await ops.handle(frame_p1c)
+            assert [c["task_id"] for c in r1c["roots"][0]["children"]] == ["child_1c_done"]
+            assert r1c["roots"][0]["children"][0]["state"] == "completed"
+            assert "next_child_offset" not in r1c["roots"][0]
+
+            # 3. Page 2 (offset=1, limit=2) -> root_2 AND sched_alice_1, finishing the combined sequence.
+            frame_p2 = env["verify_cmd"](
+                "tasks.inventory",
+                {"request_id": "inv_2", "offset": 1, "limit": 2, "child_offset": 0, "child_limit": 2},
+                person_ref=env["alice_ref"],
+            )
+            r2 = await ops.handle(frame_p2)
+            assert r2["outcome"] == "ok"
+            assert r2["total"] == 3
+            assert "next_offset" not in r2
+            assert [item["root_task_id"] for item in r2["roots"]] == ["root_2"]
+            assert r2["roots"][0]["state"] == "not_started"
+            assert len(r2["schedules"]) == 1
+            sched = r2["schedules"][0]
+            assert sched["schedule_id"] == "sched_alice_1"
+            assert sched["action"] == {"type": "task"}
+            assert sched["name"] == "Morning brief"
+            assert sched["enabled"] is True
+            assert sched["objective_id"] == "obj_a1"
 
             # 4. Admin sees ONLY their own private work (empty), never Alice's or Bob's tasks/schedules.
             frame_admin = env["verify_cmd"](
@@ -1406,8 +1408,8 @@ def test_tasks_cancel_repeat_after_unstored_reply_answers_from_barriers(backend:
             def _store_fails(*_args: Any, **_kwargs: Any) -> Any:
                 raise RuntimeError("simulated outcome store outage")
 
-            original = repo.save_command_refusal
-            repo.save_command_refusal = _store_fails  # type: ignore[method-assign]
+            original = repo.save_command_outcome
+            repo.save_command_outcome = _store_fails  # type: ignore[method-assign]
             try:
                 claimed_frame = env["verify_cmd"](
                     "tasks.cancel",
@@ -1416,7 +1418,7 @@ def test_tasks_cancel_repeat_after_unstored_reply_answers_from_barriers(backend:
                 )
                 unstored = await ops.handle(claimed_frame)
             finally:
-                repo.save_command_refusal = original  # type: ignore[method-assign]
+                repo.save_command_outcome = original  # type: ignore[method-assign]
             assert unstored["outcome"] == "ok"
             # C11: the root claimed by the lead was only sent task.stop, so it is unconfirmed.
             assert unstored["receipts"][0]["cancelled_task_count"] == 0
@@ -1524,5 +1526,134 @@ def test_c16_tasks_cancel_partial_retry_merges_mixed_queued_and_claimed_barriers
                 "unconfirmed_worker_count": 1,
                 "state": "confirmed",
             }
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f8_tasks_inventory_combined_pagination_past_100_schedules(backend: str, tmp_path: Path) -> None:
+    """F8 / DOC-1: tasks.inventory pages [roots..., schedules...] sorted asc by id with no 100-schedule cap."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = env["ops"]
+        schedule_store: ScheduleStore = env["schedule_store"]
+        clock: _FakeClock = env["clock"]
+
+        for idx in (3, 1, 2):
+            _seed_task(
+                repo,
+                task_id=f"root_{idx:03d}",
+                person_ref=env["alice_ref"],
+                now=clock.now + timedelta(seconds=idx),
+            )
+        for idx in range(105):
+            _seed_schedule(
+                schedule_store,
+                schedule_id=f"sched_{idx:03d}",
+                owner_id="usr_alice",
+                name=f"Job {idx:03d}",
+                next_fire_at=format_timestamp(clock.now + timedelta(hours=1)),
+                enabled=True,
+            )
+
+        async def _run() -> None:
+            collected_roots: list[str] = []
+            collected_schedules: list[str] = []
+            offset = 0
+            pages = 0
+            while True:
+                pages += 1
+                frame = env["verify_cmd"](
+                    "tasks.inventory",
+                    {"request_id": f"inv_big_{pages}", "offset": offset, "limit": 50, "child_offset": 0, "child_limit": 10},
+                    person_ref=env["alice_ref"],
+                )
+                reply = await ops.handle(frame)
+                assert reply["outcome"] == "ok"
+                assert reply["total"] == 108
+                collected_roots.extend(item["root_task_id"] for item in reply["roots"])
+                collected_schedules.extend(item["schedule_id"] for item in reply["schedules"])
+                if "next_offset" not in reply:
+                    break
+                assert reply["next_offset"] > offset
+                offset = int(reply["next_offset"])
+            assert pages == 3
+            assert collected_roots == ["root_001", "root_002", "root_003"]
+            assert collected_schedules == [f"sched_{idx:03d}" for idx in range(105)]
+
+        asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f13_tasks_cancel_does_not_cache_failed_receipts_and_counts_concurrent_barriers(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F13 / CON-5: failed receipts stay uncached in CommandOnce, and concurrent retries count own-barrier stops."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        custody_service = env["custody_service"]
+        ops: TaskOperations = env["ops"]
+        stopper: TeamTaskStopper = env["stopper"]
+        clock: _FakeClock = env["clock"]
+
+        _seed_task(repo, task_id="root_f13", person_ref=env["alice_ref"], now=clock.now)
+        _seed_task(
+            repo,
+            task_id="child_f13",
+            root_task_id="root_f13",
+            parent_task_id="root_f13",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+        )
+
+        orig_stop = custody_service.stop_task_from_service
+        fail_once = {"flag": True}
+
+        async def _flaky_stop(task_id: str, **kwargs: Any) -> Any:
+            if fail_once["flag"] and task_id == "child_f13":
+                fail_once["flag"] = False
+                raise RuntimeError("transient jetstream outage")
+            return await orig_stop(task_id, **kwargs)
+
+        monkeypatch.setattr(custody_service, "stop_task_from_service", _flaky_stop)
+
+        async def _run() -> None:
+            frame = env["verify_cmd"](
+                "tasks.cancel",
+                {"request_id": "req_f13_retry", "selector": {"by": "task", "task_id": "root_f13"}},
+                person_ref=env["alice_ref"],
+            )
+            r1 = await ops.handle(frame)
+            assert r1["outcome"] == "ok"
+            assert r1["all_confirmed"] is False
+            assert r1["receipts"][0]["state"] == "failed"
+
+            # Same request_id retry MUST NOT serve cached state="failed"; it retries and confirms!
+            r2 = await ops.handle(frame)
+            assert r2["outcome"] == "ok"
+            assert r2["all_confirmed"] is True
+            assert r2["receipts"][0]["state"] == "confirmed"
+            assert r2["receipts"][0]["cancelled_task_count"] == 2
+
+            # Concurrent retry simulation: open_rows discovered before sibling withdrew them -> already_terminal
+            # rows whose barrier belongs to this command_id are still counted.
+            _seed_task(repo, task_id="root_f13_conc", person_ref=env["alice_ref"], now=clock.now)
+            row = repo.get(TEAM, "root_f13_conc")
+            assert row is not None
+            # Sibling already withdrew row and wrote barrier for req_f13_conc.
+            await orig_stop("root_f13_conc", stop_id="req_f13_conc", reason="stop", cascade_to_subtasks=True, now=clock.now)
+            receipt = await stopper.stop_root_tree(
+                root_task_id="root_f13_conc",
+                open_rows=[row],
+                canonical_user_id="usr_alice",
+                command_id="req_f13_conc",
+                reason="stop",
+            )
+            assert receipt["state"] == "confirmed"
+            assert receipt["cancelled_task_count"] == 1
 
         asyncio.run(_run())

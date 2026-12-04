@@ -47,7 +47,6 @@ def startup_probe(tmp_path):
     agent.instance_timezone = "UTC"
     agent.model_fields_set = set()
     agent.authorization_config = {"enabled": False}
-    agent.on_nats_operational_delivery = AsyncMock()
     agent._cleanup_nats_runtime_on_exit = AsyncMock()
     agent._bind_task_manager_authority_verifier = lambda: None
     agent._nats_mapper = lambda: NatsSubjectMapper(

@@ -579,35 +579,6 @@ async def test_live_worker_pool_single_delivery() -> None:
             await adapter.close()
 
 
-@pytest.mark.parametrize(
-    ("steering_type", "guidance"),
-    [
-        (TaskSteeringType.PROACTIVE_GUIDANCE, "apply this new constraint"),
-        (TaskSteeringType.INTERRUPT_RESPONSE, "approved"),
-    ],
-)
-async def test_live_task_steering_routes_to_active_agent(
-    steering_type: TaskSteeringType, guidance: str
-) -> None:
-    team_id = _team("nats_steering")
-    route = new_id("manager")
-    adapter = _adapter(team_id)
-    try:
-        await adapter.connect(reconcile_topology=True)
-        # Step 7b + Step 8: all TaskSteering commands moved to protocol 1 (tasks.steer / task.steer),
-        # the .operational subject is deleted, and legacy NATS publishes are refused.
-        assert not hasattr(adapter.mapper, "operational_subject")
-        with pytest.raises(RuntimeError, match="moved to protocol 1"):
-            await _publish(
-                adapter,
-                route,
-                _steering(route, steering_type, text=guidance),
-                idempotency_key=f"steering_refused_{steering_type.value}_{uuid.uuid4().hex}",
-            )
-    finally:
-        await adapter.close()
-
-
 async def test_live_multi_team_subjects_are_isolated_on_same_nats_server() -> None:
     team_a = _team("nats_iso_a")
     team_b = _team("nats_iso_b")

@@ -33,10 +33,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -460,14 +462,21 @@ def test_tasks_steer_refusals_retries_and_feature_off(backend: str, tmp_path: Pa
             assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 2
 
             # The holder changed between the check and the store: not_started, nothing stored.
+            from team_services.outcomes import CommandOnce
+
             row = repo.get(TEAM, "root_files")
             assert row is not None and row.state == STATE_CLAIMED
             stale = row.__class__(**{**row.__dict__, "holder_agent_id": "lead_old"})
-            once = ops._command_once(  # noqa: SLF001 - exercising the store's own race check
+            once = CommandOnce.for_frame(
+                repo,
                 _verify(env, "tasks.steer", _steer_body("s_race", "root_files"), person_ref=env["alice_ref"],
                         command_id="s_race"),
-                "usr_alice",
-                key_taken=lambda _e: {}, not_stored={},
+                team_id=TEAM,
+                person_id="usr_alice",
+                clock=lambda: clock.now,
+                key_taken=lambda _e: {},
+                not_stored={},
+                logger=ops._logger,
             )
             with pytest.raises(PersonSteerRefused) as refused:
                 steer["steering"].accept_guidance(row=stale, body=_steer_body("s_race", "root_files"),
@@ -506,12 +515,26 @@ def test_holder_refusal_of_accepted_guidance_tells_the_person_once(backend: str,
             assert accepted["outcome"] == "ok"
             message_id = _outbox_entries(env["outbox_repo"], "task.steer")[0]["message_id"]
             refusal = SimpleNamespace(
-                verified=SimpleNamespace(raw={"body": {
-                    "refused_message_id": message_id, "refused_kind": "task.steer",
-                    "reason": "task_closed", "task_id": "root_r",
-                }}),
+                verified=SimpleNamespace(
+                    frame=SimpleNamespace(issuer=SimpleNamespace(agent="lead_1")),
+                    raw={"body": {
+                        "refused_message_id": message_id, "refused_kind": "task.steer",
+                        "reason": "task_closed", "task_id": "root_r",
+                    }},
+                ),
                 admission="admission_1",
             )
+            # SEC-4: forged refusal from a non-holder agent must be ignored and leave the record unclaimed!
+            forged_refusal = SimpleNamespace(
+                verified=SimpleNamespace(
+                    frame=SimpleNamespace(issuer=SimpleNamespace(agent="rogue_worker")),
+                    raw=refusal.verified.raw,
+                ),
+                admission="admission_forged",
+            )
+            await inbox._handle_delivery_refused(forged_refusal)  # noqa: SLF001
+            assert _outbox_entries(env["outbox_repo"], "person.notify") == []
+
             await inbox._handle_delivery_refused(refusal)  # noqa: SLF001 - the work inbox's own handler
             notices = _outbox_entries(env["outbox_repo"], "person.notify")
             assert len(notices) == 1
@@ -522,12 +545,17 @@ def test_holder_refusal_of_accepted_guidance_tells_the_person_once(backend: str,
             assert notice["body"]["task_id"] == "root_r" and notice["body"]["conversation_id"] == "conv_r"
             assert "finished, or stopped accepting new messages" in notice["body"]["text"]
             assert "Please also include the appendix." in notice["body"]["text"]
-            assert recorded == ["admission_1"]
+            assert recorded == ["admission_forged", "admission_1"]
 
             # A repeated refusal tells nobody again; an unrelated refusal is only logged.
             await inbox._handle_delivery_refused(refusal)  # noqa: SLF001
             assert len(_outbox_entries(env["outbox_repo"], "person.notify")) == 1
-            assert await steer["steering"].notify_refused(refused_message_id="msg_other", reason="task_closed") is False
+            assert (
+                await steer["steering"].notify_refused(
+                    refused_message_id="msg_other", reason="task_closed", sender_agent_id="lead_1"
+                )
+                is False
+            )
 
             # The record quotes the person, so it goes with their tasks when they leave.
             await env["custody_service"].depart_person(env["alice_ref"], now=clock.now + timedelta(seconds=5))
@@ -1088,3 +1116,359 @@ def test_c15_deferred_pass_on_redelivery_after_root_completes_acks_cleanly(
 
         (tmp_path / "lead").mkdir()
         asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_returns_true(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F14 / COR-6 / CON-6 / COR-7 / DOC-8: stop_requested rejected under lock; concurrent duplicate returns duplicate=True."""
+
+    from team_services.outcomes import CommandOnce
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        steer = _steer_env(env)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = steer["ops"]
+        clock: _FakeClock = env["clock"]
+
+        _seed_task(
+            repo,
+            task_id="root_f14",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        # Transition claimed row to stop_requested=True.
+        repo.record_service_task_stop(team_id=TEAM, task_id="root_f14", now=clock.now + timedelta(seconds=1))
+        stopping_row = repo.get(TEAM, "root_f14")
+        assert stopping_row is not None and stopping_row.stop_requested
+
+        # Even if _check_steer passed before stop_requested was set, accept_person_steer rejects under lock!
+        once = CommandOnce.for_frame(
+            repo,
+            _verify(env, "tasks.steer", _steer_body("steer_stopping", "root_f14"), person_ref=env["alice_ref"], command_id="steer_stopping"),
+            team_id=TEAM,
+            person_id="usr_alice",
+            clock=lambda: clock.now,
+            key_taken=lambda _e: {},
+            not_stored={},
+            logger=ops._logger,
+        )
+        with pytest.raises(PersonSteerRefused) as refused:
+            steer["steering"].accept_guidance(
+                row=stopping_row,
+                body=_steer_body("steer_stopping", "root_f14"),
+                command_outcome=once.outcome,
+            )
+        assert refused.value.code == "request_finished"
+        assert refused.value.row is not None and refused.value.row.stop_requested
+
+        # Concurrent duplicate race: both pass stored_reply() -> second loses to OutcomeAlreadyStored -> duplicate=True!
+        _seed_task(
+            repo,
+            task_id="root_f14_dup",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+
+        async def _run() -> None:
+            frame = _verify(
+                env,
+                "tasks.steer",
+                _steer_body("steer_race_dup", "root_f14_dup", text="Second concurrent call"),
+                person_ref=env["alice_ref"],
+                command_id="steer_race_dup",
+            )
+            first = await ops.handle(frame)
+            assert first["outcome"] == "ok" and first["duplicate"] is False
+
+            # Bypass stored_reply fast-path to simulate concurrent race entering once.run -> OutcomeAlreadyStored.
+            monkeypatch.setattr(CommandOnce, "stored_reply", lambda _self: None)
+            second = await ops.handle(frame)
+            assert second["outcome"] == "ok" and second["duplicate"] is True
+
+        asyncio.run(_run())
+
+
+def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F6 / CON-3: transient DB failure does not poison _processed_task_steering_ids, and live resume persists recovery directive."""
+
+    from custom_agents.protocol1_control_work import DecodedTaskSteer
+    from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+    from custom_agents.runtime_recovery import _transition_recovered_tasks
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_steering_runtime import (
+        ANSWER_TAKEN_LIVE,
+        ANSWER_TAKEN_RECOVERY,
+        StrandsInterruptedTurnSession,
+        apply_person_task_steer,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskSteeringInterruptRecord
+    from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
+
+    # Case A: transient DB error during recovery branch leaves _processed_task_steering_ids clean so redelivery succeeds!
+    manager = TaskManager(db_path=str(tmp_path / "f6_a.db"))
+    manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    task = Task(task_id="task_f6_a", task_type=MessageMetaType.REQUEST)
+    header = MessageHeader(from_agent_id="gateway", to_routing_path="lead_1", response_routing_key="gateway")
+    meta = MessageMeta(conversation_id="conv_f6", msg_correlation_id="corr_f6")
+    manager.add_task(task, header, meta, owner_person_id="usr_alice")
+    manager.append_history_entry(
+        "task_f6_a",
+        "Waiting for requester answer.",
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={"event": INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY: True, "steering_id": "ask_1"},
+    )
+    manager.update_main_task_state("task_f6_a", ProgressState.WAITING, NOW.isoformat())
+
+    agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        task_manager=manager,
+        _logger=logging.getLogger("test.f6"),
+        _interrupted_turn_sessions={},
+        _pending_interrupt_responses={},
+        _processed_task_steering_ids=set(),
+        mid_turn_steering={"enabled": True},
+        paused=True,
+    )
+    decoded = DecodedTaskSteer(
+        task_id="task_f6_a",
+        steer_id="steer_f6_retry",
+        action_type="guidance",
+        guidance_text="Use option B",
+        guidance_source="person_as_is",
+        sender_agent_id="team_services",
+        sender_runtime="team_services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        replied_message=None,
+        attachments=(),
+        person_steering_id="psteer_f6_retry",
+        expires_at=None,
+    )
+
+    orig_enqueue = manager.enqueue_task
+    fail_once = {"flag": True}
+
+    def _flaky_enqueue(task_id: str, **kwargs: Any) -> Any:
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise RuntimeError("transient sqlite busy")
+        return orig_enqueue(task_id, **kwargs)
+
+    monkeypatch.setattr(manager, "enqueue_task", _flaky_enqueue)
+
+    async def _no_files(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return []
+
+    async def _run_a() -> None:
+        info = manager.get_task_info("task_f6_a")
+        assert info is not None
+        with pytest.raises(RuntimeError, match="transient sqlite busy"):
+            await apply_person_task_steer(agent, task_info=info, decoded=decoded, keep_files=_no_files)
+        assert "steer_f6_retry" not in agent._processed_task_steering_ids
+        # Redelivery succeeds instead of returning duplicate_answer!
+        res = await apply_person_task_steer(agent, task_info=info, decoded=decoded, keep_files=_no_files)
+        assert res == ANSWER_TAKEN_RECOVERY
+        assert "steer_f6_retry" in agent._processed_task_steering_ids
+
+    asyncio.run(_run_a())
+
+    # Case B: live branch persists recovery directive BEFORE returning ANSWER_TAKEN_LIVE; crash before resume recovers on restart!
+    manager_b = TaskManager(db_path=str(tmp_path / "f6_b.db"))
+    manager_b.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    task_b = Task(task_id="task_f6_b", task_type=MessageMetaType.REQUEST)
+    manager_b.add_task(task_b, header, meta, owner_person_id="usr_alice")
+    manager_b.append_history_entry(
+        "task_f6_b",
+        "Waiting for requester answer.",
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={"event": INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY: True, "steering_id": "ask_b"},
+    )
+    manager_b.update_main_task_state("task_f6_b", ProgressState.WAITING, NOW.isoformat())
+    agent_b = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        task_manager=manager_b,
+        _logger=logging.getLogger("test.f6b"),
+        _interrupted_turn_sessions={
+            "task_f6_b": StrandsInterruptedTurnSession(
+                task_id="task_f6_b",
+                strands=SimpleNamespace(agent=object()),
+                invoke_kwargs={},
+                callback_handler=lambda **_: None,
+                full_prompt="",
+                msg_content=task_b,
+                msg_header=header,
+                msg_meta=meta,
+                created_at=NOW.isoformat(),
+                interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_b", name="ask", reason={"q": "?"})],
+                steering_id="ask_b",
+            )
+        },
+        _pending_interrupt_responses={},
+        _processed_task_steering_ids=set(),
+        mid_turn_steering={"enabled": True},
+        paused=True,
+    )
+    decoded_b = DecodedTaskSteer(
+        task_id="task_f6_b",
+        steer_id="steer_f6_live",
+        action_type="guidance",
+        guidance_text="Ship the report now",
+        guidance_source="person_as_is",
+        sender_agent_id="team_services",
+        sender_runtime="team_services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        replied_message=None,
+        attachments=(),
+        person_steering_id="psteer_f6_live",
+        expires_at=None,
+    )
+
+    async def _run_b() -> None:
+        info_b = manager_b.get_task_info("task_f6_b")
+        assert info_b is not None
+        res = await apply_person_task_steer(agent_b, task_info=info_b, decoded=decoded_b, keep_files=_no_files)
+        assert res == ANSWER_TAKEN_LIVE
+        # Durable recovery directive was persisted BEFORE returning ANSWER_TAKEN_LIVE!
+        assert "Ship the report now" in (manager_b.read_runtime_resume_directive("task_f6_b") or "")
+
+        # Simulate crash before _resume_interrupted_task_turn runs: fresh TaskManager + recover_task_states.
+        manager_restarted = TaskManager(db_path=str(tmp_path / "f6_b.db"))
+        manager_restarted.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+        manager_restarted.restore_runtime_state()
+        restarted_agent = SimpleNamespace(
+            id="lead_1",
+            name="TeamArchitect",
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            task_manager=manager_restarted,
+            _logger=logging.getLogger("test.f6b.restart"),
+            _protocol1_work_bridge=None,
+        )
+        await _transition_recovered_tasks(restarted_agent)
+        recovered_info = manager_restarted.get_task_info("task_f6_b")
+        assert recovered_info is not None
+        assert recovered_info.state == ProgressState.ACCEPTED
+        assert "Ship the report now" in (manager_restarted.read_runtime_resume_directive("task_f6_b") or "")
+
+    asyncio.run(_run_b())
+
+
+def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(tmp_path: Path) -> None:
+    """F9 / COR-2: send_interrupt_request_for_result refuses upstream interrupt on protocol 1 BEFORE WAITING."""
+
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_steering_runtime import UnroutableTaskInterruptError, send_interrupt_request_for_result
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from tests.task_work_support import bind_turn
+
+    manager = TaskManager(db_path=str(tmp_path / "f9.db"))
+    manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    task = Task(task_id="task_f9", task_type=MessageMetaType.REQUEST)
+    header = MessageHeader(from_agent_id="gateway", to_routing_path="lead_1", response_routing_key="gateway")
+    meta = MessageMeta(conversation_id="conv_f9", msg_correlation_id="corr_f9")
+    manager.add_task(task, header, meta, owner_person_id="usr_alice")
+    manager.update_main_task_state("task_f9", ProgressState.IN_PROGRESS, NOW.isoformat())
+
+    agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        task_manager=manager,
+        _protocol1_work_bridge=object(),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _agent_id_by_name={},
+        named_agent_type_queue_map={},
+        _logger=logging.getLogger("test.f9"),
+        _interrupted_turn_sessions={},
+        _pending_interrupt_responses={},
+    )
+    bind_turn("task_f9")
+    with pytest.raises(UnroutableTaskInterruptError):
+        asyncio.run(
+            send_interrupt_request_for_result(
+                agent,
+                result=SimpleNamespace(interrupts=[SimpleNamespace(id="int_1", name="ask", reason={"kind": "question"})]),
+                task=task,
+                msg_header=header,
+                msg_meta=meta,
+                invoke_kwargs={},
+                callback_handler=lambda **_: None,
+                full_prompt="",
+            )
+        )
+    assert not agent._interrupted_turn_sessions
+    info = manager.get_task_info("task_f9")
+    assert info is not None and info.state == ProgressState.IN_PROGRESS
+    assert not any(
+        entry.details.get("event") == "task_steering_interrupt_request"
+        for entry in info.task.execution_history
+    )
+    agent.team_comms.send_message.assert_not_awaited()
+
+
+def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path: Path) -> None:
+    """F15 / CON-7: unknown person_as_is task.steer from team_services raises DeferDelivery instead of buffering/ACKing."""
+
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, Protocol1ControlCoordinator
+    from custom_agents.task_manager import TaskManager
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+    manager = TaskManager(db_path=str(tmp_path / "f15.db"))
+    manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
+    agent = SimpleNamespace(
+        id="lead_1",
+        task_manager=manager,
+        _logger=logging.getLogger("test.f15"),
+    )
+    coord = Protocol1ControlCoordinator(agent_id="lead_1", logger=logging.getLogger("test.f15"))
+    decoded = DecodedTaskSteer(
+        task_id="task_not_yet_admitted",
+        steer_id="steer_early_person",
+        action_type="guidance",
+        guidance_text="Wait for me",
+        guidance_source="person_as_is",
+        sender_agent_id="team_services",
+        sender_runtime="team_services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        replied_message=None,
+        attachments=(),
+        person_steering_id="psteer_early_person",
+        expires_at=None,
+    )
+    verified = SimpleNamespace(
+        certificate=SimpleNamespace(roles=("team_services",)),
+        session=None,
+        authority=None,
+        frame=SimpleNamespace(issuer=SimpleNamespace(agent=None, runtime="team_services")),
+    )
+    with pytest.raises(DeferDelivery):
+        asyncio.run(
+            coord.handle_task_steer(
+                decoded,
+                verified=verified,  # type: ignore[arg-type]
+                agent=agent,
+                team_custody_repo=None,
+                team_id=TEAM,
+                blob_store=None,
+            )
+        )
+    assert coord.consume_early_steers("task_not_yet_admitted") == []

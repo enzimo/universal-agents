@@ -2548,8 +2548,8 @@ the caller from verified identity; routing and certificate agent ids keep
 their subject-safe type.
 
 There are two Objective versions. A list row's `seen_version` is
-`contract_sha256(objective.model_dump(mode="json"))`, from
-`manager_control_runtime._runtime_objective_summary`. The gateway sends it
+`contract_sha256(objective.model_dump(mode="json"))`, computed by
+`team_services.objectives._whole_record_digest`. The gateway sends it
 on `pause`, `resume`, `stop`, `abandon` and `delete`; these controls check the
 whole record, including progress, status and events. The row's
 `objective_version`, and `objectives.get` and lead-write replies' `seen_version`,

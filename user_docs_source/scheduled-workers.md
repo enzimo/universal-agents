@@ -468,12 +468,16 @@ saved tool outputs past their retention periods
 and gives the run the counts to record. Then it checks every schedule
 (settings under `agent.schedule_maintenance.stale_schedules`):
 
-- It ends the work of anyone an administrator disabled or removed
-  (`/user disable`, `/user remove`), in case that did not finish when it
-  happened: their schedules are deleted, and the team's own schedules they
-  owned move to another active administrator, who is told in the Inbox. It
-  also deletes the held folder, memory, own knowledge pages and conversations of removed people
-  once `gateway.users.removed_data_retention_days` has passed.
+- Departed-person cleanup and expired-hold purges are owned by `team_services`
+  at startup and on its periodic upkeep sweeps: it ends any remaining work of
+  anyone an administrator disabled or removed (`/user disable`, `/user remove`),
+  deletes their schedules, moves the team's own schedules they owned to another
+  active administrator (who is told in the Inbox), and deletes the held folder,
+  memory, own knowledge pages and conversations of removed people once
+  `gateway.users.removed_data_retention_days` has passed. Before each
+  maintenance run, the stale-schedule check reads `team_services`'s latest
+  sweep summary and reports any remaining departed-owner schedules to
+  administrators.
 - Owners get one Inbox notice listing their schedules that look unused: turned
   off for at least 30 days, paused more than 90 days ahead, set up for an agent
   type that no longer exists, or tied to a closed objective. Nothing changes

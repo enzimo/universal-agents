@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -160,7 +159,6 @@ class _Team:
         client = gateway._manager_client
         publish_durable = client.publish_durable
         handle_response = client.handle_response
-        held: list[MessageEnvelope] = []
 
         async def record_durable(envelope: MessageEnvelope, **kwargs: object) -> None:
             self.published_tasks.append(envelope)
@@ -273,7 +271,7 @@ class _Team:
             )
 
         gateway._team_commands.request = _recording_team_request  # type: ignore[method-assign]
-        self.current = _Gateway(gateway, held, handle_response, p1_handle=p1_handle)
+        self.current = _Gateway(gateway, [], handle_response, p1_handle=p1_handle)
         return gateway
 
     async def stop_gateway(self) -> None:
@@ -286,10 +284,6 @@ class _Team:
     async def release_held_statuses(self) -> None:
         assert self.current is not None
         self.hold_steering_status = False
-        held = list(self.current.held_statuses)
-        self.current.held_statuses.clear()
-        for envelope in held:
-            await self.current.deliver_inbound(envelope)
         await self.current.gateway._thread_guidance.retry_held()
 
     def send(self, text: str, *, session_key: str) -> asyncio.Task:
@@ -469,7 +463,6 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         _Turn("BRAVO-REQUEST", _answer("Bravo finished with guidance."), release=hold_bravo),
     )
     async with _team(tmp_path, *turns) as team:
-        _short_steering_status_wait(team.gateway)
         session = team.gateway.application.start_new_session().session_key
         other = team.gateway.application.start_new_session().session_key
         await asyncio.wait_for(team.send("ALPHA-REQUEST", session_key=session), WAIT_SECONDS)
@@ -554,7 +547,6 @@ async def test_message_after_a_guidance_status_timeout_is_guidance(tmp_path: Pat
         _Turn("BRAVO-GUIDANCE", _answer("Bravo finished with the guidance.")),
     )
     async with _team(tmp_path, *turns) as team:
-        _short_steering_status_wait(team.gateway)
         session = team.gateway.application.start_new_session().session_key
         bravo = team.send("BRAVO-REQUEST", session_key=session)
         await asyncio.wait_for(turns[0].started.wait(), WAIT_SECONDS)
@@ -577,7 +569,6 @@ async def test_message_after_a_guidance_status_timeout_is_guidance(tmp_path: Pat
             [task.task_id for task in team.root_tasks_named("BRAVO-MORE-GUIDANCE")],
         )
         await team.release_held_statuses()
-        await team.gateway._thread_guidance.retry_held()
         await _wait_until(
             lambda: bool(team.steering_with("BRAVO-MORE-GUIDANCE"))
             and any(
@@ -635,7 +626,6 @@ async def test_late_guidance_acknowledgment_is_recorded_and_next_message_is_guid
         _Turn("BRAVO-GUIDANCE", _answer("Bravo finished with the guidance.")),
     )
     async with _team(tmp_path, *turns) as team:
-        _short_steering_status_wait(team.gateway)
         delivered: list[str] = []
         team.gateway._event_output.emit = _recording_emit(team.gateway._event_output.emit, delivered)
         session = team.gateway.application.start_new_session().session_key
@@ -754,11 +744,6 @@ async def test_message_while_a_credential_form_waits_is_guidance_for_that_reques
         assert team.root_tasks_named("BRAVO-GUIDANCE") == []
         history = team.lead.task_manager.get_task_info(task_b).task.execution_history
         assert any("BRAVO-GUIDANCE" in (entry.summary or "") for entry in history)
-
-
-def _short_steering_status_wait(gateway: UserGateway) -> None:
-    guidance = gateway._thread_guidance
-    guidance._settings = dataclasses.replace(guidance._settings, status_timeout_seconds=0.5)
 
 
 def _recording_emit(emit, delivered: list[str]):

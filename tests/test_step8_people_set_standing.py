@@ -1088,3 +1088,182 @@ def test_c28_prepare_skips_immediate_iteration_0_upkeep_sweep(tmp_path: Path, mo
 
         asyncio.run(_exercise())
         assert len(calls) == 2
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f3_delete_objective_records_checks_owner_before_touching_dependents(backend: str, tmp_path: Path) -> None:
+    """F3 / SEC-2: delete_objective_records checks owner_canonical_user_id on objectives FIRST and preserves other owner's plans/policies."""
+
+    from custom_agents.durable_owner_scope import manager_durable_scope_id
+    from custom_messages.enums import ObjectiveWorkPolicyStatus, PlanStatus
+    from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkPolicy
+    from custom_messages.records.plans import PlanRecord
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _standing_env(storage, tmp_path)
+        dep_repo: PersonDepartureRepository = env["dep_repo"]
+        obj_repo = env["obj_repo"]
+        plan_repo = env["plan_repo"]
+        work_repo = env["work_repo"]
+        scope = manager_durable_scope_id(team_id=TEAM, named_agent_type="TeamArchitect")
+        assert scope is not None
+
+        _seed_objective(obj_repo, objective_id="obj_bob_owned", owner_canonical_user_id="usr_bob")
+        plan_repo.save_plan(
+            PlanRecord(
+                plan_id="plan_bob_1",
+                objective_id="obj_bob_owned",
+                owner_agent_id=scope,
+                team_id=TEAM,
+                plan_summary="Bob's plan",
+                status=PlanStatus.ACTIVE,
+            )
+        )
+        work_repo.save_policy(
+            ObjectiveWorkPolicy(
+                objective_id="obj_bob_owned",
+                owner_agent_id=scope,
+                owner_canonical_user_id="usr_bob",
+                status=ObjectiveWorkPolicyStatus.ACTIVE,
+                profile_name="standard",
+                cadence_cron="0 9 * * *",
+                budget=ObjectiveWorkBudget(
+                    active_seconds=300,
+                    checkpoint_reserve_seconds=30,
+                    turns=5,
+                    total_tokens=10000,
+                    tool_calls=20,
+                ),
+                accepted_by_task_id="task_bob_accept",
+                acceptance_summary="Accepted by Bob",
+            )
+        )
+
+        # Calling delete_objective_records with departing usr_alice MUST return {} and preserve Bob's Objective, plan, and policy!
+        deleted = dep_repo.delete_objective_records("obj_bob_owned", owner_canonical_user_id="usr_alice")
+        assert deleted == {}
+        assert obj_repo.get_objective("obj_bob_owned", owner_agent_id=scope) is not None
+        assert plan_repo.get_plan("plan_bob_1", owner_agent_id=scope) is not None
+        assert work_repo.get_policy("obj_bob_owned", owner_agent_id=scope) is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_f4_stale_purged_hold_row_never_destroys_new_data_on_second_removal(backend: str, tmp_path: Path) -> None:
+    """F4 / CON-1: stale purged_at row predating a second removal is cleared on re-add and guarded in _hold_records_with_deps."""
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _standing_env(storage, tmp_path)
+        dep_repo: PersonDepartureRepository = env["dep_repo"]
+        mem_repo = env["mem_repo"]
+        ops: PersonStandingOperations = env["ops"]
+
+        # Simulate prior removal + expired purge at NOW - 10 days.
+        dep_repo.record_hold(TEAM, "usr_alice", at=NOW - timedelta(days=40), hold_until=NOW - timedelta(days=10))
+        dep_repo.mark_purged(TEAM, "usr_alice", at=NOW - timedelta(days=10))
+
+        # Alice is re-added, accumulates fresh memory, and is removed AGAIN (standing changed_at_utc = NOW > purged_at),
+        # BEFORE gateway writes a fresh hold row (racing sweep!).
+        mem_repo.create_usermem(
+            canonical_user_id="usr_alice",
+            fact_text="Fresh memory after re-add",
+            capacity=100,
+            tags=["new"],
+            writer=SYSTEM_MEMORY_WRITER,
+        )
+        _set_person_standing(env["access_repo"], person_id="usr_alice", standing=PersonStanding.REMOVED, roles=())
+
+        reply = asyncio.run(
+            ops.handle(
+                env["verify_cmd"](
+                    PEOPLE_SET_STANDING_KIND,
+                    {"request_id": "req_f4_stale", "person": env["alice_ref"], "expected_standing": "removed"},
+                    person_ref=env["admin_ref"],
+                )
+            )
+        )
+        assert reply["outcome"] == "ok"
+        assert reply["state"] == "settled_with_problems"
+        # Fresh memory MUST NOT be destroyed by the stale purged_at row!
+        facts = mem_repo.list_usermem(canonical_user_id="usr_alice")
+        assert any(f.fact_text == "Fresh memory after re-add" for f in facts)
+        assert dep_repo.held_row_count(TEAM, "usr_alice") == 0
+
+        # Also verify clear_purged_hold clears the stale row cleanly.
+        assert dep_repo.clear_purged_hold(TEAM, "usr_alice") is True
+        assert dep_repo.hold_of(TEAM, "usr_alice") is None
+
+
+def test_f7_person_departure_lock_expired_takeover_and_reentrancy(tmp_path: Path) -> None:
+    """F7 / CON-4 / ARC-5 / TST-7: expired SQLite lease takeover, re-entrant person_departure_lock, and lease renewal."""
+
+    import time
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        dep_repo = PersonDepartureRepository(storage)
+        lock_key = f"{TEAM}::usr_expired"
+        with dep_repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "INSERT INTO person_departure_locks (lock_key, owner_token, acquired_at, expires_at) "
+                "VALUES (?, ?, ?, ?)",
+                (lock_key, "crashed_owner", time.time() - 120.0, time.time() - 10.0),
+            )
+            conn.commit()
+
+        # Expired lease is immediately taken over; nested person_departure_lock on same thread does not deadlock!
+        with dep_repo.person_departure_lock(TEAM, "usr_expired", timeout_seconds=0.5, lease_seconds=5.0) as outer:
+            assert dep_repo.is_person_departure_lease_held(outer) is True
+            assert dep_repo.renew_person_departure_lease(outer, lease_seconds=30.0) is True
+            with dep_repo.person_departure_lock(TEAM, "usr_expired", timeout_seconds=0.1, lease_seconds=5.0) as inner:
+                assert inner.owner_token == outer.owner_token
+        assert dep_repo.is_person_departure_lease_held(outer) is False
+
+
+def test_f11_openshell_sandbox_deletion_strips_team_services_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F11 / SEC-3: _delete_sandbox_with_deps strips NATS_USER, NATS_PASSWORD, POSTGRES_DSN, and *_FILE before openshell CLI."""
+
+    captured_env: list[dict[str, str]] = []
+
+    def _capture_delete(cli: str, person_id: str, proc_env: Any) -> bool:
+        captured_env.append(dict(proc_env))
+        return True
+
+    monkeypatch.setattr("custom_agents.person_departure_runtime.shutil.which", lambda _cmd: "/usr/local/bin/openshell")
+    monkeypatch.setattr("custom_agents.person_departure_runtime.delete_person_sandbox", _capture_delete)
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _standing_env(
+            storage,
+            tmp_path / "f11_inst",
+            security_layer_mode="openshell",
+            env_override={
+                "SECURITY_LAYER_MODE": "openshell",
+                "OPENSHELL_SANDBOX_NAME": "ua-f11",
+                "NATS_USER": "team_services",
+                "NATS_PASSWORD": "super-secret-nats-password",
+                "NATS_PASSWORD_FILE": "/run/secrets/nats_pw",
+                "POSTGRES_DSN": "postgresql://postgres:secret@127.0.0.1/ua",
+                "POSTGRES_DSN_FILE": "/run/secrets/pg_dsn",
+            },
+            use_real_departure_service=False,
+        )
+        env["dep_repo"].record_hold(TEAM, "usr_alice", at=NOW, hold_until=NOW + timedelta(days=7))
+        _set_person_standing(env["access_repo"], person_id="usr_alice", standing=PersonStanding.REMOVED, roles=())
+
+        reply = asyncio.run(
+            env["ops"].handle(
+                env["verify_cmd"](
+                    PEOPLE_SET_STANDING_KIND,
+                    {"request_id": "req_f11_sec3", "person": env["alice_ref"], "expected_standing": "removed"},
+                    person_ref=env["admin_ref"],
+                )
+            )
+        )
+        assert reply["outcome"] == "ok" and reply["sandbox_deleted"] is True
+        assert len(captured_env) == 1
+        passed = captured_env[0]
+        assert passed.get("OPENSHELL_SANDBOX_NAME") == "ua-f11"
+        for secret_key in ("NATS_USER", "NATS_PASSWORD", "NATS_PASSWORD_FILE", "POSTGRES_DSN", "POSTGRES_DSN_FILE"):
+            assert secret_key not in passed, f"{secret_key} leaked into openshell CLI env!"

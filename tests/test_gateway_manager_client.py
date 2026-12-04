@@ -79,16 +79,6 @@ class _FakeManagerRuntime:
         if self.durable_publish_hook is not None:
             await self.durable_publish_hook(envelope, routing_key)
 
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
-        if self.operational_publish_hook is not None:
-            await self.operational_publish_hook(envelope)
-
     def stopped_receivers(self) -> tuple:
         return ()
 
@@ -600,13 +590,8 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
     team_commands = _FakeTeamCommands()
     service = GatewayTaskProgressService(
         settings=GatewayTaskProgressSettings(
-            instance_name="inst",
-            response_route="gateway",
-            request_timezone="UTC",
-            manager_named_agent_type="TeamArchitect",
             default_session_key="sess_1",
             default_owner_canonical_user_id="u1",
-            timeout_seconds=1.0,
         ),
         manager=client,
         sessions=SimpleNamespace(resolve_session=lambda **_kw: session),

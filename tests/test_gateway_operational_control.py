@@ -141,9 +141,6 @@ class _FakeManager:
         finally:
             self.open_channels.remove(correlation_id)
 
-    async def publish_operational(self, envelope: MessageEnvelope) -> None:
-        self.published.append(envelope)
-
 
 class _FakeResponses:
     def __init__(self) -> None:
@@ -229,7 +226,6 @@ def _application(
     application = GatewayOperationalControlApplication(
         settings=GatewayOperationalControlSettings(
             response_route="gateway_response",
-            manager_named_agent_type="TeamArchitect",
             default_session_key="default",
             default_owner_canonical_user_id="usr_default",
         ),
@@ -237,7 +233,6 @@ def _application(
         request_context=_FakeRequestContext(),  # type: ignore[arg-type]
         requests=requests,  # type: ignore[arg-type]
         manager=manager,  # type: ignore[arg-type]
-        responses=responses,  # type: ignore[arg-type]
         id_generator=_FixedIds(),  # type: ignore[arg-type]
         team_commands=team_commands,  # type: ignore[arg-type]
         local_responses=GatewayLocalResponseFactory(

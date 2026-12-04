@@ -1546,9 +1546,8 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     from custom_agents import task_steering_runtime
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task, TaskSteering
-    from custom_messages.enums import MessageMetaType, TaskSteeringStatus, TaskSteeringType
-    from custom_messages.transport_codec import decode_envelope, encode_envelope
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_tools.user_attachment_tools import inspect_user_attachment
     from custom_transport.protocol1.authority_tokens import root_task_token
@@ -1627,7 +1626,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         person_ref_resolver=lambda _uid: ALICE_REF,
     )
 
-    published_operational: list[MessageEnvelope] = []
     reply_queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
 
     class _ManagerStub:
@@ -1641,23 +1639,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
                 yield q
             finally:
                 reply_queues.pop(correlation_id, None)
-
-        async def publish_operational(self, envelope: MessageEnvelope) -> None:
-            published_operational.append(decode_envelope(encode_envelope(envelope)))
-            corr = envelope.msg_meta.msg_correlation_id if envelope.msg_meta else ""
-            q = reply_queues.get(corr or "")
-            if q is not None:
-                status_env = MessageEnvelope(
-                    msg_header=MessageHeader(from_agent_id=LEAD_ID, to_routing_path="gw_resp"),
-                    msg_meta=MessageMeta(msg_correlation_id=corr, conversation_id="conv_c61"),
-                    msg_content=TaskSteering(
-                        steering_type=TaskSteeringType.STATUS,
-                        target_task_id="task_root_c61",
-                        conversation_id="conv_c61",
-                        status=TaskSteeringStatus.ACCEPTED,
-                    ),
-                )
-                await q.put(status_env)
 
     from datetime import timezone
     from assistant_gateway.application.team_commands import GatewayTeamCommandService
@@ -1686,7 +1667,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
             return f"{prefix}_c61"
 
     guidance = GatewayThreadGuidance(
-        settings=GatewayThreadGuidanceSettings(response_route="gw_resp", status_timeout_seconds=2.0),
+        settings=GatewayThreadGuidanceSettings(),
         requests=gw_requests,
         sessions=h["projection"]._sessions,
         manager=_ManagerStub(),

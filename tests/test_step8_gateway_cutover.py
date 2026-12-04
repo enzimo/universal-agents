@@ -69,9 +69,11 @@ class _RealTeamServicesAdapter:
         if handler is None and kind == "team.delete_person_data":
             return {
                 "outcome": "ok",
-                "deleted_blobs": 0,
-                "deleted_dead_letters": 0,
-                "skipped_dead_letters": 0,
+                "owners_removed": 0,
+                "blobs_deleted": 0,
+                "blobs_kept": 0,
+                "dlq_copies_deleted": 0,
+                "dlq_copies_kept": 0,
             }
         if handler is None and kind == "schedules.install":
             return {"outcome": "ok", "schedule_id": "sched_mem_1", "created": True}
@@ -504,8 +506,7 @@ async def test_gateway_person_lifecycle_and_c28_departure_lock(
     ) -> Any:
         return orig_lock(self, team_id, person_id, timeout_seconds=0.05, lease_seconds=lease_seconds)
 
-    held_lock = dep_repo.person_departure_lock(TEAM, ALICE_ID, timeout_seconds=1.0)
-    held_lock.__enter__()
+    lease = dep_repo.acquire_person_departure_lease(TEAM, ALICE_ID, timeout_seconds=1.0)
     try:
         monkeypatch.setattr(PersonDepartureRepository, "person_departure_lock", _fast_timeout_lock)
         with pytest.raises(PersonDepartureLockTimeout):
@@ -514,7 +515,7 @@ async def test_gateway_person_lifecycle_and_c28_departure_lock(
             departure.restore(ALICE_ID)
     finally:
         monkeypatch.setattr(PersonDepartureRepository, "person_departure_lock", orig_lock)
-        held_lock.__exit__(None, None, None)
+        dep_repo.release_person_departure_lease(lease)
 
     removed_text = await lifecycle.remove(
         actor=actor,
@@ -796,9 +797,9 @@ async def test_c35_concurrent_restore_reports_already_restored_even_after_hold_e
     #    held() check and GatewayPersonDeparture.restore() acquiring the lock.
     orig_restore = departure.restore
 
-    def _race_restore_then_restore(person_id: str) -> Any:
+    def _race_restore_then_restore(person_id: str, *args: Any, **kwargs: Any) -> Any:
         dep_repo.mark_restored(TEAM, person_id, at=NOW + timedelta(seconds=1))
-        return orig_restore(person_id)
+        return orig_restore(person_id, *args, **kwargs)
 
     monkeypatch.setattr(departure, "restore", _race_restore_then_restore)
     calls_before = len(w["adapter"].calls)
@@ -824,3 +825,291 @@ async def test_c35_concurrent_restore_reports_already_restored_even_after_hold_e
     assert late_result.problem is not None
     assert "already restored" in late_result.problem.lower()
     assert "expired" not in late_result.problem.lower()
+
+
+@pytest.mark.asyncio
+async def test_f8_gateway_inventory_collects_schedules_on_later_pages_and_objectives_paginate_past_10_pages(
+    tmp_path: Path,
+) -> None:
+    """F8 / DOC-1 & DOC-2: _run_inventory collects schedules on every page and _fetch_objectives paginates 15 1-item frames."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    controls = gateway._operational_controls
+
+    # 1) _run_inventory receives roots on page 0 and schedules on page 1.
+    pages = {
+        0: {
+            "outcome": "ok",
+            "roots": [{"root_task_id": "task_1", "state": "in_progress"}],
+            "schedules": [],
+            "total": 2,
+            "next_offset": 1,
+        },
+        1: {
+            "outcome": "ok",
+            "roots": [],
+            "schedules": [{"schedule_id": "sched_late_page", "schedule_name": "Daily digest"}],
+            "total": 2,
+            "next_offset": None,
+        },
+    }
+
+    async def _fake_request(kind: str, body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if kind == "tasks.inventory":
+            return pages[int(body.get("offset", 0))]
+        if kind == "objectives.list":
+            idx = int(body.get("offset", 0))
+            next_off = idx + 1 if idx < 14 else None
+            return {
+                "outcome": "ok",
+                "objectives": [
+                    {
+                        "objective_id": f"obj_{idx:02d}",
+                        "seen_version": f"{idx:064x}",
+                        "title": f"Objective {idx}",
+                        "status": "active",
+                    }
+                ],
+                "total": 15,
+                "next_offset": next_off,
+            }
+        raise AssertionError(f"Unexpected kind {kind}")
+
+    orig_team_commands = controls._team_commands
+    controls._team_commands = AsyncMock(request=AsyncMock(side_effect=_fake_request))  # type: ignore[assignment]
+    try:
+        from assistant_gateway.application.operational_control import GatewayStopControlRequest
+        from assistant_gateway.application.request_context import GatewayRequestRoute
+
+        route = GatewayRequestRoute(
+            channel_name="website",
+            user_id="alice_web",
+            chat_id="web-chat",
+            canonical_user_id=ALICE_ID,
+        )
+        reply = await controls.stop(GatewayStopControlRequest(session_key="sess_f8", route=route))
+        assert "task_1" in reply.text
+        assert "1 scheduled item" in reply.text
+
+        # 2) _fetch_objectives paginates 15 1-item-per-frame pages (exceeding old _MAX_LIST_PAGES=10 cap).
+        objs = await controls._fetch_objectives(person_id=ALICE_ID)
+        assert len(objs) == 15
+        assert objs[0].objective_id == "obj_00"
+        assert objs[-1].objective_id == "obj_14"
+    finally:
+        controls._team_commands = orig_team_commands
+
+
+@pytest.mark.asyncio
+async def test_f16_thread_guidance_malformed_steering_json_and_in_flight_covers_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F16 / CON-6: _unused_notice handles malformed steering_json safely; _in_flight stays held through _settle."""
+
+    import asyncio
+    from assistant_gateway.application.thread_guidance import (
+        GatewayThreadGuidance,
+        GuidanceDelivery,
+        _Attempt,
+    )
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    tg: GatewayThreadGuidance = gateway._thread_guidance
+
+    # 1) Malformed steering_json does not crash _unused_notice.
+    notice = tg._unused_notice(
+        AsyncMock(steering_json="{not-valid-json", text="Fallback text"),
+        _Attempt(GuidanceDelivery.REQUEST_FINISHED, "The request already finished."),
+    )
+    assert "was not used" in notice.lower()
+
+    # 2) _in_flight stays held across BOTH _attempt and _settle so a concurrent deliver() waits/dedupes.
+    session = gateway.application.start_new_session()
+    _seed_task(
+        w["custody_repo"],
+        task_id="task_f16",
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_run_f16",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Run work",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_f16",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_run_f16")
+    assert running is not None
+    held = tg.held_record(
+        correlation_id="corr_steer_f16",
+        running=running,
+        text="Update approach",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_f16",
+        session_key=session.session_key,
+        request_text="Update approach",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held,
+    )
+
+    entered_settle = asyncio.Event()
+    release_settle = asyncio.Event()
+    in_flight_during_settle: list[bool] = []
+    orig_settle = tg._settle
+
+    async def _slow_settle(*args: Any, **kwargs: Any) -> Any:
+        in_flight_during_settle.append("corr_steer_f16" in tg._in_flight)
+        entered_settle.set()
+        await release_settle.wait()
+        return await orig_settle(*args, **kwargs)
+
+    monkeypatch.setattr(tg, "_settle", _slow_settle)
+    t1 = asyncio.create_task(tg.deliver("corr_steer_f16"))
+    await asyncio.wait_for(entered_settle.wait(), timeout=2.0)
+    assert "corr_steer_f16" in tg._in_flight
+    # Concurrent retry_held() while first deliver is inside _settle must NOT duplicate-deliver.
+    calls_before = len(w["adapter"].calls)
+    await tg.retry_held()
+    assert len(w["adapter"].calls) == calls_before
+    release_settle.set()
+    res = await t1
+    assert res.text == "👍"
+    assert in_flight_during_settle == [True]
+    assert "corr_steer_f16" not in tg._in_flight
+
+
+@pytest.mark.asyncio
+async def test_f17_objectives_list_non_ok_and_details_file_failures_surface_unavailable(
+    tmp_path: Path,
+) -> None:
+    """F17 / CON-8 & TST-7: non-ok objectives.list and details_file blob/JSON errors become TeamServicesUnavailable."""
+
+    from assistant_gateway.application.operational_control import GatewayStopControlRequest
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    controls = gateway._operational_controls
+    orig_tc = controls._team_commands
+    orig_blobs = controls._blobs
+    route = GatewayRequestRoute(
+        channel_name="website",
+        user_id="alice_web",
+        chat_id="web-chat",
+        canonical_user_id=ALICE_ID,
+    )
+    try:
+        # 1) Non-ok objectives.list reply raises TeamServicesUnavailable and marks /stop failed with warning.
+        controls._team_commands = AsyncMock(
+            request=AsyncMock(return_value={"outcome": "error", "message": "db down"})
+        )  # type: ignore[assignment]
+        with pytest.raises(TeamServicesUnavailable):
+            await controls._fetch_objectives(person_id=ALICE_ID)
+        resp = await controls.stop(
+            GatewayStopControlRequest(session_key="sess_f17_1", action="list_objectives", route=route)
+        )
+        assert resp.message_level == "warning"
+        assert "db down" in resp.text.lower()
+
+        # 2) details_file with blobs=None raises TeamServicesUnavailable.
+        controls._team_commands = AsyncMock(
+            request=AsyncMock(
+                return_value={
+                    "outcome": "ok",
+                    "objectives": [{"objective_id": "obj_1", "details_file": {"blob_sha256": "a" * 64}}],
+                    "total": 1,
+                }
+            )
+        )  # type: ignore[assignment]
+        controls._blobs = None
+        with pytest.raises(TeamServicesUnavailable, match="blob storage"):
+            await controls._fetch_objectives(person_id=ALICE_ID)
+
+        # 3) details_file with failing blobs.get raises TeamServicesUnavailable.
+        controls._blobs = AsyncMock(get=AsyncMock(side_effect=RuntimeError("blob missing")))  # type: ignore[assignment]
+        with pytest.raises(TeamServicesUnavailable, match="blob storage"):
+            await controls._fetch_objectives(person_id=ALICE_ID)
+    finally:
+        controls._team_commands = orig_tc
+        controls._blobs = orig_blobs
+
+
+@pytest.mark.asyncio
+async def test_f23_and_f24_departure_command_order_and_locked_restore_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F23 & F24: disable/remove call people.set_standing BEFORE team.delete_person_data; restore rolls back folder under lock."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    dep_repo: PersonDepartureRepository = w["dep_repo"]
+    lifecycle = gateway._person_lifecycle
+    admin_user = gateway.state_store.get_gateway_user(ADMIN_ID)
+    assert admin_user is not None
+    actor = ResolvedGatewayUser(
+        user=admin_user,
+        memberships=tuple(gateway.state_store.list_team_memberships(ADMIN_ID)),
+    )
+
+    # Seed Alice's personal workspace folder so restore_folder / rollback has real files on disk.
+    alice_folder = gateway.config.layout.person_dir(ALICE_ID)
+    alice_folder.mkdir(parents=True, exist_ok=True)
+    (alice_folder / "note.txt").write_text("alice secret", encoding="utf-8")
+
+    # 1) F23: disable calls people.set_standing BEFORE team.delete_person_data.
+    w["adapter"].calls.clear()
+    await lifecycle.set_enabled(
+        actor=actor, target=ALICE_ID, enabled=False, channel_name="website", chat_scope="web-chat"
+    )
+    disable_kinds = [c[0] for c in w["adapter"].calls]
+    assert "people.set_standing" in disable_kinds
+    assert "team.delete_person_data" in disable_kinds
+    assert disable_kinds.index("people.set_standing") < disable_kinds.index("team.delete_person_data")
+
+    # 2) F23: remove calls people.set_standing BEFORE team.delete_person_data.
+    w["adapter"].calls.clear()
+    await lifecycle.remove(actor=actor, target=ALICE_ID, channel_name="website", chat_scope="web-chat")
+    remove_kinds = [c[0] for c in w["adapter"].calls]
+    assert "people.set_standing" in remove_kinds
+    assert "team.delete_person_data" in remove_kinds
+    assert remove_kinds.index("people.set_standing") < remove_kinds.index("team.delete_person_data")
+    assert not alice_folder.exists()
+    hold_after_remove = dep_repo.hold_of(TEAM, ALICE_ID)
+    assert hold_after_remove is not None and hold_after_remove.restored_at is None
+
+    # 3) F24: if identity.restore_user fails during restore(), person_departure_lock is held,
+    #    folder is rolled back into hold, and restored_at remains None.
+    lock_held_inside_restore_user: list[bool] = []
+
+    def _failing_restore_user(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        with pytest.raises(PersonDepartureLockTimeout):
+            dep_repo.acquire_person_departure_lease(TEAM, ALICE_ID, timeout_seconds=0.05)
+        lock_held_inside_restore_user.append(True)
+        raise RuntimeError("identity db write failed")
+
+    monkeypatch.setattr(lifecycle._identity, "restore_user", _failing_restore_user)
+    restore_reply = await lifecycle.restore(
+        actor=actor, target=ALICE_ID, channel_name="website", chat_scope="web-chat"
+    )
+    assert "still removed" in restore_reply.lower() or "could not" in restore_reply.lower()
+    assert lock_held_inside_restore_user == [True]
+    assert not alice_folder.exists()
+    hold_after_failed_restore = dep_repo.hold_of(TEAM, ALICE_ID)
+    from runtime_settings.instance_layout import person_folder_name
+
+    assert hold_after_failed_restore is not None and hold_after_failed_restore.restored_at is None
+    held_dir = gateway.config.layout.held_people_dir / person_folder_name(ALICE_ID)
+    assert (held_dir / "note.txt").read_text(encoding="utf-8") == "alice secret"

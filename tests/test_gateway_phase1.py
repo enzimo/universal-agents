@@ -117,11 +117,9 @@ class _AsyncNullContext:
 
 
 class _CaptureGatewayManagerTransport:
-    def __init__(self, on_durable=None, on_operational=None) -> None:
+    def __init__(self, on_durable=None) -> None:
         self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
         self._on_durable = on_durable
-        self._on_operational = on_operational
 
     async def publish_durable(
         self,
@@ -132,16 +130,6 @@ class _CaptureGatewayManagerTransport:
         self.durable.append((envelope, routing_key))
         if self._on_durable is not None:
             await self._on_durable(envelope, routing_key)
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
-        if self._on_operational is not None:
-            await self._on_operational(envelope, routing_key)
 
 
 class _FixedGatewayIds:
@@ -188,7 +176,6 @@ class _FakeGatewayManagerRuntime:
     def __init__(self) -> None:
         self.connected = True
         self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
 
     async def connect(self, **_kwargs) -> None:
         self.connected = True
@@ -203,14 +190,6 @@ class _FakeGatewayManagerRuntime:
         routing_key: str,
     ) -> None:
         self.durable.append((envelope, routing_key))
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
 
     def stopped_receivers(self) -> tuple:
         return ()

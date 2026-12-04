@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from tests.memory_support import SYSTEM_MEMORY_WRITER
-from tests.team_services_support import InProcessTeamServices
 import asyncio
 import contextlib
 import sqlite3
@@ -189,19 +189,40 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
         named_agent_type="TeamArchitect",
     )
     config.transport = live_transport.model_copy(deep=True)
-    # Memory and schedule commands go to the team services (tests/test_live_team_memory.py covers
-    # them over NATS); here they run in process on the manager's database, which the gateway never
-    # opens. A chat's schedule list names the chat with the launcher's delivery reference key.
+    # Serve team_services over live NATS svc.team (TaskOperations + memory/schedule families)
+    # on manager_db so gateway commands genuinely traverse NATS while the manager work consumer is blocked.
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from custom_transport.protocol1.delivery_refs import DeliveryRefs
-    from tests.broker_access_support import bind_gateway_test_signer
+    from custom_transport.protocol1.live import utc_now
+    from storage.access_repository import AccessRepository
+    from team_services.process import team_operations
+    from tests.broker_access_support import bind_gateway_test_signer, broker_people_store
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_gateway_protocol1_work,
+        start_live_team_services_custody,
+    )
 
     ensure_delivery_ref_key(config.layout)
     delivery_refs = DeliveryRefs.load(config.layout, team_id)
+
+    class _LiveTeamServicesProxy:
+        def __init__(self) -> None:
+            self.target = None
+
+        async def command(self, kind: str, body: dict, *, person_ref: str, request_id: str) -> dict:
+            assert self.target is not None, "live svc.team client not attached yet"
+            return await self.target.command(
+                kind, body, person_ref=person_ref, request_id=request_id
+            )
+
+    live_proxy = _LiveTeamServicesProxy()
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(gateway_db)),
-        team_services=InProcessTeamServices(config),
+        team_services=live_proxy,
     )
     bind_gateway_test_signer(gateway)
     session = gateway.application.resolve_session(
@@ -229,8 +250,19 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
     from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 
     now_utc = datetime.now(timezone.utc)
-    person_ref = await gateway._operational_controls._team_commands.resolve_person_ref(
-        config.user.canonical_user_id, kind="tasks.progress"
+    person_rec = broker_people_store().register(
+        team_id, config.user.canonical_user_id, roles=("owner", "admin")
+    )
+    person_ref = person_rec.person_ref
+    AccessRepository(config.manager_storage_settings).record_person(
+        TeamPersonV1(
+            team_id=team_id,
+            person_id=config.user.canonical_user_id,
+            person_ref=person_ref,
+            standing=PersonStanding.ACTIVE,
+            roles=("owner", "admin"),
+            changed_at_utc=now_utc,
+        )
     )
     custody_repo = TeamCustodyRepository(config.manager_storage_settings)
     custody_repo.record_task_request_copy(
@@ -282,6 +314,20 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
     )
 
     async with LiveNatsClient(team_id, transport=live_transport) as manager_client:
+        js = manager_client.adapter._js
+        created_streams = await ensure_live_protocol1_streams(js, team_id, agent_ids=[manager_id])
+        stand_in_host = SimpleNamespace(live=None, records=None, nc=None, refresh_trust=None)
+        extra_families = [
+            f
+            for f in team_operations(config, utc_now, host=stand_in_host)  # type: ignore[arg-type]
+            if not any(k.startswith("tasks.") for k in f.handlers)
+        ]
+        custody = await start_live_team_services_custody(
+            js=js,
+            team_id=team_id,
+            storage_settings=config.manager_storage_settings,
+            extra_families=extra_families,
+        )
         work_started = asyncio.Event()
         release_work = asyncio.Event()
 
@@ -302,8 +348,11 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             durable_name=manager_client.mapper.durable_name(f"manager_{manager_id}"),
         )
 
+        gw_p1 = None
         try:
             await gateway.connect(start_services=False)
+            gw_p1 = await start_live_gateway_protocol1_work(gateway, js=js, edge_id="web")
+            live_proxy.target = gateway._team_commands._team_services
             blocking_task = MessageEnvelope(
                 msg_content=ScheduledMessage(
                     schedule_id="sched_live_blocking",
@@ -368,7 +417,11 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport, team_id:
             ]
         finally:
             release_work.set()
+            if gw_p1 is not None:
+                await gw_p1.stop()
+            await custody.stop()
             await gateway.close()
+            await delete_live_protocol1_streams(js, created_streams)
 
     with sqlite3.connect(manager_db) as connection:
         manager_tables = {

@@ -4289,11 +4289,13 @@ gateway's own `PersonChangeCheck`, which the gateway also uses for showing
 controls). The decision runs in the team services' worker thread before the
 store checks the listed version and the permit, so a change made meanwhile is
 still caught in the write.
-The gateway-to-manager commands still in the team lead's process (task and
-objective controls, person standing) name their person only through the
-gateway-signed context (`manager_control_runtime.verified_command_person`), and
-the team services' commands only through the command token; neither carries a
-person, roles or an authority flag. Until 2026-10-07 the manager trusted a person
+All gateway operational commands (memory, knowledge, topics, schedules, task
+and Objective controls, and person standing) run on `team_services` via
+`svc.team` and name their person only through the gateway-signed command token
+(`team_services.people.command_person`), carrying no person, roles or authority
+flag in the body (`manager_control_runtime.verified_command_person` remains only
+for pre-upgrade retired 0.9 commands). Until 2026-10-07 the manager trusted a
+person
 and roles written in the command body, checked only against an unsigned copy,
 and a "may change system schedules" flag the gateway set. Scheduled
 workers get their tools like any agent type: `prepare_scheduled_job_access`
@@ -5046,10 +5048,9 @@ first, as if it had arrived after the close:
 - one from the response route takes the path of a message that nothing waits
   for: a late setup page opens, forms fail closed, replies and notifications
   are delivered, and late guidance answers settle their held copy;
-- one from the operational subject is dropped;
 - the gateway's own notice is not passed on.
 
-On either route an agent status message is ignored, as it is on arrival: the
+An agent status message is ignored, as it is on arrival: the
 gateway learns who leads and who is live only from the team's records
 (`assistant_gateway.team_view`).
 
@@ -5415,7 +5416,8 @@ team's default chat delivers through the team's notification session, not the
 replying person's. So a reply such as "expected" means nothing to the agent
 alone (reported 2026-10-12). Telegram passes the replied message as the chat
 showed it, beside the person's text (`Task.replied_message`,
-`TaskQuery.replied_message` and `TaskSteering.replied_message`,
+`TaskQuery.replied_message`, and protocol 1 mid-turn guidance `tasks.steer` /
+`task.steer` `replied_message` encoded via
 `custom_messages/contracts/replied_message_v1.py`;
 the adapter-host protocol carries it too). The agent sees it quoted and labeled
 by author (the assistant, the person, or another member) as background for the
@@ -5706,8 +5708,8 @@ A person can refer to a file sent in an earlier turn of the same chat, and the
 team opens it by its `attachment_id`. The gateway stores the bytes in
 `state/uploads`, also for chat apps an adapter host runs, and puts a
 `UserTaskAttachment` record on the message: a request's files on
-`Task.attachments`, files sent while it runs on its guidance and interrupt
-answers (`TaskSteering.attachments`), and files sent with an answer to a
+`Task.attachments`, files sent while it runs on mid-turn guidance and interrupt
+answers (`tasks.steer` / `task.steer` `attachments`), and files sent with an answer to a
 question on `TaskQuery.attachments`. Web Chat and chat apps send an answer's
 files with the answer.
 
@@ -8035,9 +8037,10 @@ They serve the team's address (`svc.team`) and answer, so far:
   `$JS.API.STREAM.MSG.GET.OBJ_UA1_BLOBS` chunk reads without reader consumer-create
   grants). Ownership registration, retention expiration (`agent.blob_retention_days`,
   default 7, operator-only, exported in team transfer settings schema v16), and
-  immediate person-departure deletion (called via unified `team.delete_person_data`
-  below from both `assistant_gateway.application.person_lifecycle` and
-  `team_services.person_standing` on disable/remove) are serialized under one
+  immediate person-departure deletion (called via gateway-only `team.delete_person_data`
+  on `svc.team` from `assistant_gateway.application.person_lifecycle` and invoked
+  in-process through the same `TeamPersonDepartureService.delete_person_data`
+  helper from `team_services.person_standing` on disable/remove) are serialized under one
   lock in the single lock-holding `team_services` instance so reusing an existing blob
   cannot race last-owner deletion. Unowned blobs are queued durably in
   `protocol1_blob_pending_deletes` in the same transaction that removes the last owner,
@@ -8596,13 +8599,15 @@ normally, fails only its own replies. A refused join fails every waiting reply w
 is routed, because the gateway can then hear no lead at all.
 The legacy `.operational` subject and all agent `.operational` subscriptions are deleted
 (Step 8, plan decision 68). The gateway's task progress, parent-task probe, and thread
-guidance (including clarifying-question answers) now travel exclusively as signed protocol 1
+guidance (including live Strands interrupt answers) now travel exclusively as signed protocol 1
 `svc.team` commands (`tasks.progress`, `tasks.probe`, `tasks.steer`) handled by
-`team_services` (`team_services.tasks`, `team_services.person_steering`). For `tasks.steer`,
+`team_services` (`team_services.tasks`, `team_services.person_steering`); clarifying-question
+answers travel over `task.answer`, while `tasks.probe` checks whether the question's parent
+task is still open. For `tasks.steer`,
 `team_services` authorizes the person, checks mid-turn steering and `UA1_BLOBS` attachment
 ownership, durably stores the guidance before replying `accepted`, and queues a signed
 protocol 1 `task.steer` frame to the lead's control queue (`work.control.<lead>`). The lead
-either routes a waiting clarifying-question answer to its interrupted turn or applies the
+either routes a waiting live Strands interrupt answer to its interrupted turn or applies the
 guidance and forwards signed protocol 1 `task.steer` frames (`action.type='guidance'`,
 `source='person_as_is'`) to each active delegated subtask holder on `work.control.<holder>`
 (Phase 3 Step 7b); a subtask no worker has taken yet gets none. The holder of each subtask
