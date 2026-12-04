@@ -135,9 +135,10 @@ class ContextSigner:
     ) -> SignedTaskContextV1:
         """A signed context with a new random id, or ``context_id`` for one bound to a single message.
 
-        The gateway binds the context of each message that brings a person's
-        files to that message and those files
-        (``access_control.ownership.request_context_id``, ``steering_context_id``).
+        The gateway binds the context of each request, guidance message (with
+        or without files) and question answer to that message
+        (``access_control.ownership.request_context_id``,
+        ``steering_context_id``, ``answer_context_id``).
         """
 
         issued = now or datetime.now(timezone.utc)

@@ -41,7 +41,12 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1, PersonSettingsV1
 from custom_messages.endpoints import EndpointKind
-from storage.access_repository import AccessRepository, AccessStoreConflict, DecisionInProgress
+from storage.access_repository import (
+    AccessRepository,
+    AccessStoreConflict,
+    ChangeClaimConflict,
+    DecisionInProgress,
+)
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.person_departure_repository import PersonDepartureRepository
 
@@ -890,3 +895,64 @@ def test_waiting_for_task_filters_and_orders_on_postgres(settings) -> None:
         r.request_id
         for r in store.waiting_for_task(TEAM, "task_pg_wait", agent_id="agent_w2", agent_type="WebResearchAgent")
     ] == ["req_pg_b"]
+
+
+def _one_time_grant(grant_id: str, tool_id: str) -> GrantV1:
+    return GrantV1(
+        grant_id=grant_id,
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-pg-1",
+        uses_remaining=1,
+        granted_by=OWNER,
+        created_at_utc=NOW,
+    )
+
+
+def test_two_consume_all_calls_sharing_a_grant_at_once_allow_one(settings: StorageSettings) -> None:
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    first.create(_one_time_grant("g_pg_shared", "fn:changes"))
+    first.create(_one_time_grant("g_pg_other", "fn:team_skills"))
+
+    outcomes = _race(
+        first,
+        "FROM access_grants WHERE grant_id=",
+        lambda: first.consume_all(("g_pg_other", "g_pg_shared"), at=NOW),
+        lambda: second.consume_all(("g_pg_shared",), at=NOW),
+    )
+
+    succeeded = [o for o in outcomes if isinstance(o, tuple)]
+    refused = [o for o in outcomes if isinstance(o, AccessStoreConflict)]
+    assert len(succeeded) == 1 and len(refused) == 1, outcomes
+    shared = first.get("g_pg_shared")
+    other = first.get("g_pg_other")
+    assert shared is not None and shared.uses_remaining == 0
+    # Because first acquired the advisory write lock first, it consumed both;
+    # if second had won, g_pg_other would still have 1 use remaining.
+    expected_other = 0 if outcomes[0] == ("g_pg_other", "g_pg_shared") else 1
+    assert other is not None and other.uses_remaining == expected_other
+
+
+def test_consume_and_claim_change_at_once_claims_and_consumes_once(settings: StorageSettings) -> None:
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    first.create(_one_time_grant("g_pg_claim", "fn:changes"))
+    first.create_request(_request("access_req_pg_atomic"))
+    first.finish_request(_request("access_req_pg_atomic").model_copy(update={"status": AccessRequestStatus.GRANTED}))
+
+    outcomes = _race(
+        first,
+        "applied=0",
+        lambda: first.consume_and_claim_change(("g_pg_claim",), "access_req_pg_atomic", at=NOW),
+        lambda: second.consume_and_claim_change(("g_pg_claim",), "access_req_pg_atomic", at=NOW),
+    )
+
+    claimed = [o for o in outcomes if isinstance(o, AccessRequestV1)]
+    refused = [o for o in outcomes if isinstance(o, ChangeClaimConflict)]
+    assert len(claimed) == 1 and len(refused) == 1, outcomes
+    claim_grant = first.get("g_pg_claim")
+    assert claim_grant is not None and claim_grant.uses_remaining == 0
+    consumed_events = [e for e in first.events(TEAM, grant_id="g_pg_claim") if e.kind == "grant_consumed"]
+    assert len(consumed_events) == 1

@@ -571,3 +571,156 @@ async def test_sibling_schedule_final_never_finishes_the_original_chat_request(t
     finally:
         original.cancel()
         await asyncio.gather(original, return_exceptions=True)
+
+
+async def _append_async(items: list[object], item: object) -> None:
+    items.append(item)
+
+
+@pytest.mark.asyncio
+async def test_genuine_gateway_signed_refusal_reaches_person_and_does_not_block_later_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C13: a genuinely gateway-signed message refused by the lead reaches the person and does not block later messages."""
+    from assistant_gateway.application.thread_guidance import UNCONFIRMED_TEXT
+    from custom_agents.task_steering_runtime import (
+        GUIDANCE_CONTEXT_REJECTED_REASON,
+        consume_pending_proactive_guidance_message,
+        handle_task_steering_message,
+    )
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        use_gateway_key,
+    )
+    from tests.test_nats_transport_and_task_steering import (
+        _F15_CONV,
+        _F15_TASK,
+        _F15_TEAM,
+        _f15_harness,
+    )
+
+    use_gateway_key(monkeypatch)
+    try:
+        _mgr, lead_agent, lead_replies, _fw = _f15_harness(tmp_path / "lead")
+        config = _config(tmp_path)
+        config.gateway.team_id = _F15_TEAM
+        config.manager.manager_agent_id = lead_agent.id
+        config.save()
+        bootstrap_instance(config)
+        store = GatewayStateStore(str(tmp_path / "gateway.db"))
+
+        emitted: list[object] = []
+
+        class _RealLeadTransport:
+            def __init__(self) -> None:
+                self.gateway: UserGateway | None = None
+                self.deliver_reply_inline = True
+                self.sent_envelopes: list[MessageEnvelope] = []
+                self.deferred_replies: list[MessageEnvelope] = []
+
+            async def publish_durable(self, envelope, *, routing_key):
+                del envelope, routing_key
+
+            async def publish_operational(self, envelope, *, routing_key):
+                del routing_key
+                self.sent_envelopes.append(envelope)
+                before = len(lead_replies)
+                await handle_task_steering_message(
+                    lead_agent,
+                    envelope.msg_content,
+                    envelope.msg_header,
+                    envelope.msg_meta,
+                )
+                assert len(lead_replies) == before + 1
+                reply = lead_replies[-1]
+                if self.deliver_reply_inline:
+                    assert self.gateway is not None
+                    await self.gateway._manager_client.handle_response(reply)
+                else:
+                    self.deferred_replies.append(reply)
+
+        transport = _RealLeadTransport()
+        gateway = UserGateway(config, state_store=store, manager_transport=transport)
+        transport.gateway = gateway
+        gateway._event_output.emit = lambda event: _append_async(emitted, event)  # type: ignore[method-assign]
+        gateway._thread_guidance._settings = type(gateway._thread_guidance._settings)(
+            response_route=gateway._thread_guidance._settings.response_route,
+            status_timeout_seconds=0.02,
+            retry_seconds=15.0,
+        )
+        # Session owned by another person: the gateway signs a genuine context for
+        # "usr_other", which the real lead refuses (reason=another_person).
+        session = store.create_session(
+            session_key="website:web-chat:other",
+            conversation_id=_F15_CONV,
+            manager_agent_id=lead_agent.id,
+            channel_name="website",
+            user_id="usr_other",
+            chat_id="web-chat",
+            owner_canonical_user_id="usr_other",
+        )
+        store.record_request(
+            correlation_id="corr_running",
+            session_key=session.session_key,
+            request_kind="interactive",
+            request_text="Prepare the report",
+            conversation_id=_F15_CONV,
+            followup_to_task_id=None,
+            active_task_id=_F15_TASK,
+            run_state=RUN_STATE_RUNNING,
+        )
+
+        # 1. Inline refusal: person is told it was not used, copy is released.
+        refused_reply = await gateway.application.send_user_message(
+            "Change the chart to Q4.",
+            session_key=session.session_key,
+            canonical_user_id="usr_other",
+        )
+        assert len(transport.sent_envelopes) == 1
+        assert lead_replies[-1].msg_content.status == TaskSteeringStatus.REJECTED
+        assert lead_replies[-1].msg_content.status_code is None
+        assert GUIDANCE_CONTEXT_REJECTED_REASON in refused_reply.text
+        assert refused_reply.text != UNCONFIRMED_TEXT
+        assert gateway.request_repository.get_held_guidance(refused_reply.correlation_id) is None
+        assert await consume_pending_proactive_guidance_message(lead_agent, _F15_TASK) == ""
+
+        # 2. A later message on the same request is NOT blocked behind the refused copy.
+        second_reply = await gateway.application.send_user_message(
+            "Second message on same request.",
+            session_key=session.session_key,
+            canonical_user_id="usr_other",
+        )
+        assert len(transport.sent_envelopes) == 2
+        assert lead_replies[-1].msg_content.status == TaskSteeringStatus.REJECTED
+        assert GUIDANCE_CONTEXT_REJECTED_REASON in second_reply.text
+        assert gateway.request_repository.get_held_guidance(second_reply.correlation_id) is None
+
+        # 3. Late refusal (arriving after inline timeout) also tells the person,
+        # releases the held copy, and allows subsequent messages to flow.
+        transport.deliver_reply_inline = False
+        late_reply = await gateway.application.send_user_message(
+            "Late refused guidance.",
+            session_key=session.session_key,
+            canonical_user_id="usr_other",
+        )
+        assert late_reply.text == UNCONFIRMED_TEXT
+        assert gateway.request_repository.get_held_guidance(late_reply.correlation_id) is not None
+        assert len(transport.deferred_replies) == 1
+        await gateway._manager_client.handle_response(transport.deferred_replies.pop())
+        assert gateway.request_repository.get_held_guidance(late_reply.correlation_id) is None
+        assert len(emitted) == 1
+        assert GUIDANCE_CONTEXT_REJECTED_REASON in emitted[0].text
+
+        transport.deliver_reply_inline = True
+        after_late_reply = await gateway.application.send_user_message(
+            "Follow-up after late refusal.",
+            session_key=session.session_key,
+            canonical_user_id="usr_other",
+        )
+        assert len(transport.sent_envelopes) == 4
+        assert lead_replies[-1].msg_content.status == TaskSteeringStatus.REJECTED
+        assert GUIDANCE_CONTEXT_REJECTED_REASON in after_late_reply.text
+        assert gateway.request_repository.get_held_guidance(after_late_reply.correlation_id) is None
+    finally:
+        forget_task_context_keys()

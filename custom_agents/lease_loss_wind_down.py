@@ -21,8 +21,8 @@ refused to start a replacement for the live worker. The wind-down instead:
    wind-down loop resumes due timed waits because the scheduler loop has
    stopped), after which remaining waits fail with an explanation to the
    requester. Any ``WAITING`` timed wait whose saved ``resume_at`` is already
-   after the wind-down deadline, or within one poll interval of it (with no held
-   answer and not yet resumed), fails at once, when the wind-down starts and on
+   after the wind-down deadline, or within one poll interval of it (and not
+   yet resumed), fails at once, when the wind-down starts and on
    each poll, instead of holding the old worker until the deadline;
 4. exits once it holds no unfinished task.
 

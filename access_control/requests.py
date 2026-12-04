@@ -36,12 +36,16 @@ team lead acts under its configured agent type.
 Crash-window retry reuse (``_find_or_decided_access_request``, ``rebind_waiting_request``):
 when a worker crashes after ``submit`` stores a request and before the task's
 durable wait blocker is saved, a retried call for the same task, person,
-requester agent type, target, and level reuses the existing ``WAITING`` request
-(re-binding ``requester_agent_id`` if the process id changed) instead of opening
-a second Inbox card. Only ``WAITING`` requests are ever reused, never decided or
-withdrawn ones. Because both ``request_access`` and ``set_up_tools`` call
-``submit``, ``request_access`` may reuse and wait on a still-``WAITING`` request
-first created by an orphaned or stopped ``set_up_tools`` run of the same task.
+requester agent type, target, level, hand-on, lifetime, duration, and
+``person_lacks_access`` reuses the existing ``WAITING`` request (re-binding
+``requester_agent_id`` if the process id changed) instead of opening a second
+Inbox card. If the person lost access meanwhile (so ``person_lacks_access``
+flipped from ``False`` to ``True``), the stale card is withdrawn before a new
+administrator review opens, leaving only one ``WAITING`` card. Only ``WAITING``
+requests are ever reused, never decided or withdrawn ones. Because both
+``request_access`` and ``set_up_tools`` call ``submit``, ``request_access`` may
+reuse and wait on a still-``WAITING`` request first created by an orphaned or
+stopped ``set_up_tools`` run of the same task.
 
 The Inbox is reached through ``AccessInbox`` so this module stays free of
 gateway and messaging code. Trusted code that shows requests elsewhere (the
@@ -67,7 +71,7 @@ from access_control.entities import (
 )
 from access_control.people import PERSON_ROLE_ADMIN, is_administrator
 from access_control.standard_grants import is_standard_grant
-from access_catalog.catalog import change_operation, missing_operation
+from access_catalog.catalog import missing_operation
 from custom_messages.contracts.access_v2 import (
     TASK_BOUND_LIFETIMES,
     AccessLevel,
@@ -344,8 +348,10 @@ class AccessRequests:
         expires_at: datetime | None = None,
         delegation_depth: int = 0,
         for_person_id: str | None = None,
+        for_agent_type: str | None = None,
     ) -> GrantV1:
         task_bound = lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME}
+        bound_agent = str(for_agent_type or "").strip() or None
         return GrantV1(
             grant_id="new",
             team_id=self.service.team_id,
@@ -361,6 +367,11 @@ class AccessRequests:
             reason=reason,
             created_at_utc=self.service.clock(),
             for_person_id=for_person_id if subject.kind is not SubjectKind.USER else None,
+            for_agent_type=(
+                bound_agent
+                if subject.kind is SubjectKind.USER and lifetime is GrantLifetime.ONE_TIME
+                else None
+            ),
         )
 
     def approval_specs(
@@ -396,7 +407,13 @@ class AccessRequests:
         lasting = lifetime not in TASK_BOUND_LIFETIMES
         is_lead = request.requester_agent_type == self.lead_agent_type
 
-        def grant(subject: SubjectRefV1, when: GrantLifetime, *, depth: int = 0) -> GrantV1:
+        def grant(
+            subject: SubjectRefV1,
+            when: GrantLifetime,
+            *,
+            depth: int = 0,
+            for_agent_type: str | None = None,
+        ) -> GrantV1:
             return self._spec(
                 subject=subject,
                 target=request.target,
@@ -408,6 +425,7 @@ class AccessRequests:
                 reason=reason,
                 expires_at=expires_at,
                 for_person_id=request.person_id,
+                for_agent_type=for_agent_type,
                 delegation_depth=depth,
             )
 
@@ -423,7 +441,13 @@ class AccessRequests:
             if request.work_id:
                 specs.append(grant(request.subject, GrantLifetime.TASK))
         if request.person_lacks_access and request.person_id:
-            specs.append(grant(SubjectRefV1(kind=SubjectKind.USER, id=request.person_id), lifetime))
+            specs.append(
+                grant(
+                    SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
+                    lifetime,
+                    for_agent_type=request.requester_agent_type if lifetime is GrantLifetime.ONE_TIME else None,
+                )
+            )
         return specs
 
     def access_beside(self, request: AccessRequestV1) -> tuple[SubjectRefV1 | None, list[GrantV1], list[GrantV1]]:
@@ -505,7 +529,9 @@ class AccessRequests:
         agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
             not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
         )
-        person_lacks = person is not None and not self.service.holds(person, target, level, task_id=work_id)
+        person_lacks = person is not None and not self.service.holds(
+            person, target, level, task_id=work_id, agent_type=requester.agent_type
+        )
         return agent_holds and not person_lacks, person_lacks
 
     def rebind_waiting_request(
@@ -565,6 +591,94 @@ class AccessRequests:
             return self._matches_until_hours(candidate, hours, now=now)
         return True
 
+    def _withdraw_superseded_person_lacks(
+        self,
+        candidate: AccessRequestV1,
+        *,
+        task_id: str,
+        requester: AgentPrincipal,
+        target: TargetRefV1,
+        level: AccessLevel,
+    ) -> AccessRequestV1 | None:
+        """Withdraw a stale ``person_lacks_access=False`` card after the person lost access.
+
+        Returns the request if a concurrent reviewer already denied it so the
+        caller honours the denial; returns ``None`` once withdrawn (or if a
+        concurrent approval landed, letting the post-lookup holds re-check decide).
+        """
+
+        try:
+            withdrawn = self.withdraw(
+                candidate.request_id,
+                why="The person no longer holds this access; superseded by an administrator review.",
+            )
+        except HandDownRefused:
+            current = self.service.store.get_request(candidate.request_id)
+            if current is not None and current.status is AccessRequestStatus.DENIED:
+                logger.info(
+                    "Existing waiting access request was decided during retry reuse. "
+                    "event=access_request_decided_during_reuse request_id=%s task_id=%s status=%s",
+                    current.request_id,
+                    task_id,
+                    current.status.value,
+                )
+                return current
+            return None
+        self._stored(withdrawn)
+        logger.info(
+            "Withdrew stale waiting access request because person_lacks_access flipped to True on retry. "
+            "event=access_request_superseded_person_lacks request_id=%s task_id=%s agent_type=%s target=%s level=%s",
+            withdrawn.request_id,
+            task_id,
+            requester.agent_type,
+            target.id,
+            level.value,
+        )
+        return None
+
+    def _resolve_waiting_candidate(
+        self,
+        candidate: AccessRequestV1,
+        *,
+        task_id: str,
+        requester: AgentPrincipal,
+        target: TargetRefV1,
+        level: AccessLevel,
+        person_lacks: bool,
+    ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
+        """Rebind a matching WAITING candidate, withdraw if stale on ``person_lacks``, or return its concurrent decision."""
+
+        if person_lacks and not candidate.person_lacks_access:
+            return None, self._withdraw_superseded_person_lacks(
+                candidate, task_id=task_id, requester=requester, target=target, level=level
+            )
+        rebound = self.rebind_waiting_request(candidate, requester)
+        if rebound is not None:
+            logger.info(
+                "Reused existing waiting access request on retry. event=access_request_reused "
+                "request_id=%s task_id=%s agent_type=%s target=%s level=%s",
+                rebound.request_id,
+                task_id,
+                requester.agent_type,
+                target.id,
+                level.value,
+            )
+            return rebound, None
+        current = self.service.store.get_request(candidate.request_id)
+        if current is not None and current.status in {
+            AccessRequestStatus.GRANTED,
+            AccessRequestStatus.DENIED,
+        }:
+            logger.info(
+                "Existing waiting access request was decided during retry reuse. "
+                "event=access_request_decided_during_reuse request_id=%s task_id=%s status=%s",
+                current.request_id,
+                task_id,
+                current.status.value,
+            )
+            return None, current
+        return None, None
+
     def _find_or_decided_access_request(
         self,
         *,
@@ -576,15 +690,19 @@ class AccessRequests:
         hand_on: bool = False,
         lifetime: GrantLifetime | None = None,
         hours: int | None = None,
+        person_lacks: bool = False,
         now: datetime | None = None,
     ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
         """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, and duration, or one concurrently decided during rebind.
 
         Used to avoid duplicate Inbox cards when a worker crashes after
         ``submit`` and before the task's WAITING blocker is saved. Only WAITING
-        requests are reused; if a matching request is decided while rebinding,
-        the decided row is returned as the second tuple element so ``submit``
-        reports the decision instead of opening a second Inbox card.
+        requests are reused; if a matching ``person_lacks_access=False`` card
+        is stale because ``person_lacks`` flipped to ``True``, it is withdrawn
+        before opening a new administrator review so only one card stays open.
+        If a matching request is decided while rebinding, the decided row is
+        returned as the second tuple element so ``submit`` reports the decision
+        instead of opening a second Inbox card.
         """
 
         if not task_id:
@@ -608,31 +726,16 @@ class AccessRequests:
                 now=moment,
             ):
                 continue
-            rebound = self.rebind_waiting_request(candidate, requester)
-            if rebound is not None:
-                logger.info(
-                    "Reused existing waiting access request on retry. event=access_request_reused "
-                    "request_id=%s task_id=%s agent_type=%s target=%s level=%s",
-                    rebound.request_id,
-                    task_id,
-                    requester.agent_type,
-                    target.id,
-                    level.value,
-                )
-                return rebound, None
-            current = self.service.store.get_request(candidate.request_id)
-            if current is not None and current.status in {
-                AccessRequestStatus.GRANTED,
-                AccessRequestStatus.DENIED,
-            }:
-                logger.info(
-                    "Existing waiting access request was decided during retry reuse. "
-                    "event=access_request_decided_during_reuse request_id=%s task_id=%s status=%s",
-                    current.request_id,
-                    task_id,
-                    current.status.value,
-                )
-                return None, current
+            rebound, decided = self._resolve_waiting_candidate(
+                candidate,
+                task_id=task_id,
+                requester=requester,
+                target=target,
+                level=level,
+                person_lacks=person_lacks,
+            )
+            if rebound is not None or decided is not None:
+                return rebound, decided
         return None, None
 
     def submit(
@@ -680,6 +783,7 @@ class AccessRequests:
             hand_on=hand_on,
             lifetime=lifetime,
             hours=hours,
+            person_lacks=person_lacks,
             now=now,
         )
         if existing is not None:
@@ -881,10 +985,10 @@ class AccessRequests:
     # -- staged changes (access_control.changes) ----------------------------------
 
     def change_target(self, kind: str) -> tuple[TargetRefV1, AccessLevel]:
-        tool_id, level = self.service.catalog.changes.get(kind, (None, None))
-        if tool_id is None or level is None:
+        resolution = self.service.catalog.resolve_change(kind)
+        if resolution is None:
             raise HandDownRefused(f"{kind} is not a kind of change in the tool catalog.")
-        return TargetRefV1(kind=TargetKind.OPERATION, id=f"{tool_id}#{change_operation(kind)}"), level
+        return TargetRefV1(kind=TargetKind.OPERATION, id=f"{resolution.tool_id}#{resolution.operation}"), resolution.level
 
     def submit_change(
         self,
@@ -903,7 +1007,9 @@ class AccessRequests:
         agent_holds = self.service.holds(
             requester, target, level, task_id=requester.work_id, person_id=person.person_id if person else None
         )
-        person_holds = person is None or self.service.holds(person, target, level, task_id=requester.work_id)
+        person_holds = person is None or self.service.holds(
+            person, target, level, task_id=requester.work_id, agent_type=requester.agent_type
+        )
         if agent_holds and person_holds:
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)
         request = AccessRequestV1(
@@ -990,7 +1096,9 @@ class AccessRequests:
         if request.kind is AccessRequestKind.ACCESS and request.person_id and not request.person_lacks_access:
             if request.person_id != person.person_id:
                 return False
-            return self.service.holds(person, request.target, request.level, task_id=request.task_id)
+            return self.service.holds(
+                person, request.target, request.level, task_id=request.task_id, agent_type=request.requester_agent_type
+            )
         return self.service.may_give(person, request.target, request.level, task_id=request.task_id)
 
     def may_change_directly(self, person: PersonPrincipal, kind: str) -> bool:

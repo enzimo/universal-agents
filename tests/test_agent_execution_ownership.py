@@ -327,33 +327,57 @@ async def test_a_failed_presence_broadcast_never_affects_the_turn(host, caplog):
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host):
+async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host, monkeypatch):
     from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message, handle_task_steering_message
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
-
-    task = add_task(host, "guided")
-    host.mid_turn_steering = {"enabled": True}
-    host._pending_proactive_task_steering = {}
-    host._processed_task_steering_ids = set()
-    host._consumed_task_steering_ids = {}
-    await handle_task_steering_message(
-        host,
-        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id=task.task_id, guidance_text="Use the revised budget."),
-        MessageHeader(), MessageMeta(is_response_requested=False),
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_key,
     )
-    read = []
-    async def invoke(content, _header, _meta):
-        read.append(await consume_pending_proactive_guidance_message(host, content.task_id))
-        if len(read) == 1:
-            raise RuntimeError("provider failed before recording a decision")
-        return Task(task_id=content.task_id, task_type=MessageMetaType.RESPONSE)
-    host.turn_executor.process_llm_interaction = invoke
-    with pytest.raises(RuntimeError, match="before recording a decision"):
+
+    use_gateway_key(monkeypatch)
+    try:
+        task = add_task(host, "guided")
+        host.task_manager.get_task_info(task.task_id).meta.conversation_id = "conv_guided"
+        host.mid_turn_steering = {"enabled": True}
+        host._pending_proactive_task_steering = {}
+        host._processed_task_steering_ids = set()
+        host._consumed_task_steering_ids = {}
+        steering = TaskSteering(
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+            target_task_id=task.task_id,
+            conversation_id="conv_guided",
+            guidance_text="Use the revised budget.",
+        )
+        await handle_task_steering_message(
+            host,
+            steering,
+            MessageHeader(from_agent_id="gateway"),
+            signed_guidance_meta(
+                steering,
+                team_id=host.team_id,
+                task_id=task.task_id,
+                conversation_id="conv_guided",
+                person_id=None,
+                is_response_requested=False,
+            ),
+        )
+        read = []
+        async def invoke(content, _header, _meta):
+            read.append(await consume_pending_proactive_guidance_message(host, content.task_id))
+            if len(read) == 1:
+                raise RuntimeError("provider failed before recording a decision")
+            return Task(task_id=content.task_id, task_type=MessageMetaType.RESPONSE)
+        host.turn_executor.process_llm_interaction = invoke
+        with pytest.raises(RuntimeError, match="before recording a decision"):
+            await host.run_turn(task, MessageHeader(), MessageMeta())
         await host.run_turn(task, MessageHeader(), MessageMeta())
-    await host.run_turn(task, MessageHeader(), MessageMeta())
-    assert len(read) == 2
-    assert all("Use the revised budget." in guidance for guidance in read)
+        assert len(read) == 2
+        assert all("Use the revised budget." in guidance for guidance in read)
+    finally:
+        forget_task_context_keys()
 
 
 @pytest.mark.asyncio

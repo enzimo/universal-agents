@@ -102,7 +102,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
 )
-from custom_messages.contracts.task_v1 import Task, access_interrupt_request_ids
+from custom_messages.contracts.task_v1 import Task, access_interrupt_request_ids, written_by_this_task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
@@ -324,7 +324,7 @@ def _awaits_outside_result(work: SavedWork, record: TaskSnapshotRecord) -> bool:
     if started is not None and started > waiting_since:
         return False
     return not any(
-        (entry.details or {}).get("event") == SECURE_CREDENTIAL_RESULT_EVENT
+        written_by_this_task(entry, events=SECURE_CREDENTIAL_RESULT_EVENT)
         and (arrived := parse_utc(entry.timestamp)) is not None
         and arrived > waiting_since
         for entry in record.task.execution_history or []

@@ -137,6 +137,7 @@ def grant_covers(outer: GrantV1, inner: GrantV1, tools_in_set: ToolsInSet) -> bo
         and inner.kind is GrantKind.ACCESS
         and outer.subject == inner.subject
         and outer.for_person_id == inner.for_person_id
+        and (outer.for_agent_type is None or outer.for_agent_type == inner.for_agent_type)
         and target_covers(outer.target, inner.target, tools_in_set)
         and outer.level.covers(inner.level)
         and lasts_as_long(outer, inner)

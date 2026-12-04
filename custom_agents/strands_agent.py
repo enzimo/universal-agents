@@ -1325,7 +1325,7 @@ class UniversalAgent(BaseModel):
     _pending_proactive_task_steering: Dict[str, List[TaskSteering]] = PrivateAttr(
         default_factory=dict
     )
-    _processed_task_steering_ids: set[str] = PrivateAttr(default_factory=set)
+    _processed_task_steering_ids: set[tuple[str, str]] = PrivateAttr(default_factory=set)
     _consumed_task_steering_ids: Dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _runtime_repair_anomaly_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
     _runtime_repair_anomalies: List[Dict[str, Any]] = PrivateAttr(default_factory=list)

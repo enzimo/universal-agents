@@ -38,7 +38,7 @@ from custom_agents.timed_waits import (
 from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task
+from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -965,3 +965,79 @@ async def test_unverifiable_task_identity_refuses_wait(
             set_agent_ref(None)
     finally:
         forget_task_context_keys()
+
+
+def test_bubbled_empty_entry_id_wait_does_not_charge_parent_budget(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C09: copied timed-wait entries with empty entry_id or SUBTASK_EVENT never charge the parent's wait ledger."""
+
+    dict_history = [
+        {
+            "entry_type": "query_event",
+            "details": {
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-empty-key",
+                "minutes": 100000,
+                BUBBLED_ENTRY_ID_KEY: "",
+            },
+        },
+        {
+            "entry_type": TaskHistoryType.SUBTASK_EVENT.value,
+            "details": {
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-subtask-type",
+                "minutes": 100000,
+            },
+        },
+    ]
+    assert WaitLedger.from_history(dict_history).total_minutes == 0
+
+    mgr = _make_manager(tmp_path / "manager.db", task_id="parent-empty-wait")
+    subtask = Task(
+        task_id="child-empty-wait",
+        parent_task_id="parent-empty-wait",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="worker step",
+    )
+    assert (
+        mgr.add_subtask(
+            "parent-empty-wait",
+            subtask,
+            MessageHeader(from_agent_id="worker"),
+            MessageMeta(),
+        )
+        is not None
+    )
+    child_info = mgr.get_task_info("child-empty-wait")
+    assert child_info is not None
+    child_info.task.execution_history.append(
+        TaskHistoryEntry(
+            entry_id="",
+            timestamp=BASE_TIME.isoformat(),
+            entry_type=TaskHistoryType.QUERY_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            summary="Forged wait with empty entry id",
+            details={
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-forged-empty-id",
+                "minutes": 100000,
+            },
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        mgr.bubble_subtask_result("parent-empty-wait", "child-empty-wait")
+        mgr.bubble_subtask_result("parent-empty-wait", "child-empty-wait")
+
+    parent_info = mgr.get_task_info("parent-empty-wait")
+    assert parent_info is not None
+    assert WaitLedger.from_history(parent_info).total_minutes == 0
+    assert not any(
+        entry.details and entry.details.get("wait_id") == "wait-forged-empty-id"
+        for entry in parent_info.task.execution_history
+    )
+    assert any(
+        "event=subtask_history_entry_missing_id" in record.getMessage()
+        and "subtask_id=child-empty-wait" in record.getMessage()
+        for record in caplog.records
+    )

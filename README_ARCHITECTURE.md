@@ -140,13 +140,34 @@ sides of every action: **the agent side and the person the task works for.**
 
 - **Verified identity:** Who a task works for comes strictly from a
   gateway-signed task context or a manager-signed schedule permit—never from
-  unsigned message fields or model text.
+  unsigned message fields or model text. Proactive guidance sent to a person's
+  top-level task—with or without attachments—requires a gateway-signed context
+  bound to that task, conversation, and message (`task_guidance_access` and
+  `steering_context_id`); because `steering_context_id` binds the guidance key,
+  text, replied message, and files on both sides, the gateway and every
+  team-lead runtime must run the same build (upgrade them together rather than
+  running mixed builds). Incoming task requests arrive with no trusted
+  `execution_history` (any entries present are dropped at admission), and
+  `written_by_this_task` keeps a task's own runtime events separate from
+  bubbled subtask copies. `get_proposal_status` reports only proposals
+  belonging to the task's verified person (or system work's own), and unmapped
+  turn faults return a fixed plain message naming only the fault type and task
+  id to both people and agent requesters (preserving trusted setup/limit
+  messages such as `ProviderConnectivityError` and keeping full tracebacks in
+  logs).
 - **Access follows the work:** Every callable operation has an explicit access
   level in the tool catalog. Grants apply per tool and per person's work (or to
   a `SubjectKind.SCHEDULE` for a recurring worker job—workers never keep lasting
   grants for a person's work). Administrators hold team controls; members hold
   standard everyday tools, sandboxed code execution, MCP servers, and knowledge
-  review. Blocks take effect immediately and always override grants.
+  review. Blocks take effect immediately and always override grants. One-time
+  grants are consumed on both the agent side and the person side in one
+  all-or-nothing store transaction (consuming nothing on a side already covered
+  by an unlimited grant or built-in policy, and never caching folder allows
+  backed by a one-time grant). For a folder, one use covers one tool call—that
+  call may check or open several files in the folder while each check is still
+  evaluated fresh by Cedar so blocks, removals, levels, and single-file scope
+  take effect immediately, and the next tool call is refused.
 - **Approval-driven changes and durable waits:** Agents request missing access
   through `request_access`. All waiting operations (`request_access`,
   `apply_change`, `request_access_workflow_approvals`, `propose_access_change`,
@@ -164,7 +185,11 @@ sides of every action: **the agent side and the person the task works for.**
   links—go through `propose_access_change`. Platform changes (runtime settings,
   restarts, specialists, team skills, managed services, SSH targets) are staged
   as digest-bound plans and applied once through `apply_change` after approval
-  (with a narrow admin-only exception for switching model choice). Team skill
+  (with narrow held-access paths for admin-only model choice on `fn:model_choice`
+  and team skill management on `fn:team_skills`). Held-access changes consume
+  any one-time grants on both `fn:changes` and the change target together right
+  before applying, and Inbox-approved changes consume any `fn:changes` one-time
+  grant and claim the approval in one store transaction. Team skill
   installations run static SkillSpector checks and optional native semantic
   review before approval.
 - **Tools follow access:** An agent's available tools are synchronized from its

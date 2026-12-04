@@ -674,3 +674,48 @@ def test_f9_setup_run_with_missing_or_decided_access_request_is_not_excused() ->
         )
         is None
     )
+
+
+def test_bubbled_subtask_credential_result_does_not_clear_parent_outside_result_wait(tmp_path) -> None:
+    """F8: a bubbled worker SECURE_CREDENTIAL_RESULT_EVENT never clears the parent's outside-result wait."""
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+    from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
+    from custom_messages.records.task_results import TaskResultUpdate
+
+    manager = TaskManager(db_path=str(tmp_path / "wait_reasons_bubble.db"))
+    manager.set_owner_identity("lead", "Lead", "team_t", "TeamArchitect")
+    assert manager.add_task(
+        Task(task_id="t", task_type=MessageMetaType.REQUEST, problem_statement="root"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="c_root", conversation_id="conv_wr"),
+        owner_person_id=None,
+    )
+    assert manager.add_subtask(
+        "t",
+        Task(task_id="sub_wr", parent_task_id="t", task_type=MessageMetaType.REQUEST, problem_statement="sub"),
+        MessageHeader(from_agent_id="lead", to_routing_path="team_t_Worker"),
+        MessageMeta(msg_correlation_id="c_sub", conversation_id="conv_wr", to_named_agent_type="Worker"),
+    )
+    worker_result = TaskHistoryEntry(
+        summary="Worker received credential result",
+        timestamp=at(1.8),
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={"event": SECURE_CREDENTIAL_RESULT_EVENT},
+    )
+    assert manager.update_task_result("sub_wr", TaskResultUpdate(execution_history=[worker_result])) is not None
+    manager.bubble_subtask_result("t", "sub_wr")
+
+    parent_info = manager.get_task_info("t")
+    assert parent_info is not None
+    assert any(
+        (item.details or {}).get("event") == SECURE_CREDENTIAL_RESULT_EVENT
+        for item in parent_info.task.execution_history
+    )
+    saved = work(
+        record(history=list(parent_info.task.execution_history)),
+        turn_action_batches=dict([batch("b1", BATCH_WAITING_EXTERNAL_RESULT, 1.5)]),
+    )
+    assert saved_wait_reason(saved, saved.tasks["t"]) is WaitReason.OUTSIDE_RESULT

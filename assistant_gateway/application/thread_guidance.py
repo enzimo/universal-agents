@@ -348,9 +348,11 @@ class GatewayThreadGuidance:
                     route=route,
                     manager_agent_id=manager_id,
                     # A fresh context naming the request's task and
-                    # conversation, with an id bound to this message's key
-                    # and files, vouches for exactly these files; the same
-                    # id on every resend (access_control.ownership.sent_files_access).
+                    # conversation, with an id bound to this message's key,
+                    # text, replied message and files, vouches for this
+                    # guidance message; the same id on every resend
+                    # (access_control.ownership.task_guidance_access,
+                    # sent_files_access).
                     root_task_id=target.active_task_id,
                     conversation_id=held.conversation_id,
                     context_id=steering_context_id(steering),

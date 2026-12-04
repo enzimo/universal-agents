@@ -8,7 +8,12 @@ from typing import Optional
 from custom_agents.model_key_errors import ModelKeyError
 
 class ProviderConnectivityError(RuntimeError):
-    """A provider request could not reach its configured endpoint."""
+    """A provider request could not reach its configured endpoint.
+
+    Built by trusted code from configured provider settings without underlying
+    exception text, so ``turn_failure_runtime.task_runtime_error_message``
+    surfaces it directly to requesters.
+    """
 
 
 PROVIDER_TIMEOUT_USER_MESSAGE = (

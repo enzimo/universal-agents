@@ -37,6 +37,7 @@ so maintenance findings reach a person.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -75,6 +76,36 @@ def context_verifier() -> ContextVerifier:
     """This process's task-context verifier (public keys from ``ACCESS_CONTEXT_VERIFY_KEYS``)."""
 
     return _verifier()
+
+
+@dataclass(frozen=True)
+class VerifiedMessageContext:
+    """The result of verifying a message's own signed context."""
+
+    context: TaskContextV1 | None
+    error: str | None = None
+
+
+def verified_message_context(
+    meta: Any,
+    *,
+    team_id: str,
+    event: str,
+) -> VerifiedMessageContext:
+    """Verify the message's own signed context with this process's keys (``context_verifier``).
+
+    Every verification failure is logged under ``event`` so a forged or expired
+    signature is never silently treated as a missing context.
+    """
+
+    signed = getattr(getattr(meta, "gateway_context", None), "task_context", None)
+    if signed is None:
+        return VerifiedMessageContext(context=None)
+    try:
+        return VerifiedMessageContext(context=context_verifier().verify(signed, team_id=team_id or None))
+    except (IdentityRejected, ValueError) as exc:
+        logger.info("A message's signed context was not accepted. event=%s error=%s", event, exc)
+        return VerifiedMessageContext(context=None, error=str(exc))
 
 
 def scheduler_contexts_verified() -> bool:
@@ -444,6 +475,7 @@ def sign_for_maintenance_owner(
 
 
 __all__ = [
+    "VerifiedMessageContext",
     "context_verifier",
     "gateway_vouches",
     "inactive_owner",
@@ -456,4 +488,5 @@ __all__ = [
     "sign_scheduled_context",
     "sign_system_context",
     "sign_system_escalation",
+    "verified_message_context",
 ]

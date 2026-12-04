@@ -32,7 +32,7 @@ import logging
 from collections import deque
 from functools import partial
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
@@ -3405,20 +3405,20 @@ class TaskManager(
         self._persist_runtime_state()
         return task_info
 
-    def _bubble_subtask_entries(self, parent_task_id: str, subtask_task: Task):
+    def _bubble_subtask_entries(self, parent_task_id: str, subtask_task: Task) -> None:
         parent_task = self.get_task(parent_task_id)
         if not parent_task:
             return
 
         existing_bubbles = {
-            entry.details.get(BUBBLED_ENTRY_ID_KEY)
+            entry.details[BUBBLED_ENTRY_ID_KEY].strip()
             for entry in parent_task.execution_history
-            if entry.details.get(BUBBLED_ENTRY_ID_KEY)
+            if isinstance(entry.details, Mapping)
+            and BUBBLED_ENTRY_ID_KEY in entry.details
+            and isinstance(entry.details[BUBBLED_ENTRY_ID_KEY], str)
         }
 
         for entry in subtask_task.execution_history:
-            if entry.entry_id in existing_bubbles:
-                continue
             should_bubble = (
                 entry.importance
                 in {TaskHistoryImportance.HIGH, TaskHistoryImportance.CRITICAL}
@@ -3426,6 +3426,17 @@ class TaskManager(
                 or entry.source == TaskHistorySource.AGENT
             )
             if not should_bubble:
+                continue
+            entry_id = entry.entry_id.strip() if isinstance(entry.entry_id, str) else ""
+            if not entry_id:
+                self._logger.warning(
+                    "Skipping bubbled subtask history entry with empty entry_id. "
+                    "event=subtask_history_entry_missing_id parent_task_id=%s subtask_id=%s",
+                    parent_task_id,
+                    subtask_task.task_id,
+                )
+                continue
+            if entry_id in existing_bubbles:
                 continue
             self.append_history_entry(
                 parent_task_id,
@@ -3439,8 +3450,9 @@ class TaskManager(
                 related_task_id=subtask_task.task_id,
                 plan_step_id=entry.plan_step_id,
                 tracks_to_plan=entry.tracks_to_plan,
-                details={**entry.details, BUBBLED_ENTRY_ID_KEY: entry.entry_id},
+                details={**(entry.details or {}), BUBBLED_ENTRY_ID_KEY: entry_id},
             )
+            existing_bubbles.add(entry_id)
 
     def bubble_subtask_result(self, parent_task_id: str, subtask_id: str) -> None:
         """Bubble the owned result; detached caller snapshots cannot replace task state."""

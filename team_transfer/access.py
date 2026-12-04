@@ -179,7 +179,8 @@ class AccessSection:
     # 2: the team's sharing choices (AccountSharingV1) travel.
     # 3: blocks name the operations as this version calls them (RENAMED_OPERATIONS).
     # 4: account links carry purpose (account or gate).
-    schema_version: ClassVar[int] = 4
+    # 5: GrantV1 carries optional for_agent_type for person one-time grants.
+    schema_version: ClassVar[int] = 5
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = AccessRecordV1
@@ -536,6 +537,8 @@ def _check_grant(document: dict[str, Any], known: _Known) -> str:
         return f"its parent grant {grant.parent_grant_id} is not imported"
     if grant.for_person_id and grant.for_person_id not in known.people:
         return f"it serves {grant.for_person_id}, who is not imported"
+    if grant.for_agent_type and grant.for_agent_type not in known.agent_types:
+        return f"it serves agent type {grant.for_agent_type}, which is not imported"
     return known.subject_problem(
         grant.subject.kind.value, grant.subject.id, grant.team_id
     ) or known.target_problem(grant.target.kind.value, grant.target.id)
@@ -824,6 +827,13 @@ def _upgrade_v3_to_v4(records: SectionRecords) -> SectionRecords:
     return converted
 
 
+def _upgrade_v4_to_v5(records: SectionRecords) -> SectionRecords:
+    """Convert version 4 access records to version 5: GrantV1.for_agent_type defaults to None."""
+
+    return _rename_operations(records)
+
+
 SECTION_UPGRADES[(AccessSection.name, 3, AccessSection.schema_version)] = _upgrade_v3_to_v4
+SECTION_UPGRADES[(AccessSection.name, 4, AccessSection.schema_version)] = _upgrade_v4_to_v5
 
 __all__ = ["AccessKind", "AccessRecordV1", "AccessSection", "RENAMED_OPERATIONS", "known_agent_types"]

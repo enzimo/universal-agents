@@ -38,16 +38,19 @@ task's prompt. The files earlier turns received follow the same rule
 works for the conversation's person.
 
 Which files become a task's and its conversation's in the first place is
-decided by ``sent_files_access``: only files the gateway vouches it sent for
-that task, in that conversation, for that person, with a signed context
-bound to that one message and its files (``request_context_id``,
-``steering_context_id``, ``answer_context_id``; see its docstring for why a
+decided by ``sent_files_access``, and whether a top-level task accepts a
+proactive guidance message at all (with or without files) is decided by
+``task_guidance_access``: the gateway must vouch that it sent that exact
+message for that task, in that conversation, for that person, with a signed
+context bound to that one message (``request_context_id``,
+``steering_context_id``, ``answer_context_id``; see their docstrings for why a
 context another agent process holds or overheard cannot pass). Work done for
 a request (a plan step, an isolated recovery task, work the team lead does
 for an escalation) shares the request's files only when both work for the
 same person (``request_files_access``), and the files people's answers bring
 back to a worker with its escalation's result stay only with work for a
-person (``escalation_result_files_access``).
+person (``escalation_result_files_access``). Access proposals follow the same
+person-scoped rule when their status is read (``access_proposal_access``).
 
 Objectives are the team lead's records, all kept in its one durable scope, so
 its Objective tools ask ``objective_access`` which ones a task may reach: the
@@ -83,6 +86,7 @@ PRIVATE_UPDATE = "private.update"
 PRIVATE_DELETE = "private.delete"
 PRIVATE_ACTIONS = frozenset({PRIVATE_CREATE, PRIVATE_READ, PRIVATE_UPDATE, PRIVATE_DELETE})
 
+RESOURCE_ACCESS_PROPOSAL = "AccessProposal"
 RESOURCE_CONVERSATION = "Conversation"
 # A memory review job: made for one person (its source's canonical_user_id)
 # and holding that person's conversation turns or memory facts.
@@ -225,6 +229,35 @@ def conversation_files_access(
     return _conversation_person(person_id, owner_id, conversation_id, PRIVATE_READ)
 
 
+def _gateway_vouched_message_access(
+    *,
+    sender: TaskContextV1 | None,
+    task_id: str,
+    conversation_id: str | None,
+    person_id: str | None,
+    message_context_id: str,
+    resource_type: str,
+    resource_id: str,
+) -> OwnershipDecision:
+    if sender is None:
+        reason = "gateway_context_required"
+    elif sender.issuer != ISSUER_GATEWAY:
+        reason = "sender_not_gateway"
+    elif _person(sender.person_id) != _person(person_id):
+        reason = "another_person"
+    elif not sender.root_task_id:
+        reason = CONTEXT_NAMES_NO_TASK
+    elif not task_id or sender.root_task_id != task_id:
+        reason = "another_task"
+    elif not conversation_id or sender.conversation_id != conversation_id:
+        reason = "another_conversation"
+    elif sender.context_id != message_context_id:
+        reason = "context_not_for_message"
+    else:
+        return OwnershipDecision(True, "sent_by_gateway_for_task")
+    return _denied(reason, person_id, resource_type, resource_id, PRIVATE_UPDATE)
+
+
 def sent_files_access(
     *,
     sender: TaskContextV1 | None,
@@ -246,18 +279,19 @@ def sent_files_access(
     message as it arrived (``message_context_id``: ``request_context_id``,
     ``steering_context_id`` or ``answer_context_id``). The gateway signs
     ``root_task_id`` and ``conversation_id``, and an id derived the same way,
-    only on a new request's context, on the context of each guidance message
-    it sends to that request, and on the context of each answer to a question,
-    which names the task that asked: the request, a plan step or isolated
-    recovery task of it, or the team lead's record of a worker's escalation
-    (``assistant_gateway.application.request_context``,
+    on a new request's context, on the context of each guidance message it
+    sends to that request (with or without files), and on the context of each
+    answer to a question, which names the task that asked: the request, a plan
+    step or isolated recovery task of it, or the team lead's record of a
+    worker's escalation (``assistant_gateway.application.request_context``,
     ``assistant_gateway.application.clarification``). A gateway context that
     names no task is refused as ``CONTEXT_NAMES_NO_TASK`` rather than
-    ``another_task``, because the gateway never signs one for a message with
-    files: on a request it is the context a gateway from before this rule
-    signed, for a request still queued when the instance was updated, whose
-    files the person must send again. Guidance messages are signed again each
-    time they are sent, and that gateway sent no files with answers to questions, so on those it is a context taken from another
+    ``another_task``, because the gateway never signs one for a request,
+    guidance or answer message: on a request it is the context a gateway from
+    before this rule signed, for a request still queued when the instance was
+    updated, whose files the person must send again. Guidance messages are
+    signed again each time they are sent, and that gateway sent no files with
+    answers to questions, so on those it is a context taken from another
     message, such as the gateway's status check. This rule decides only
     whether the gateway vouches for the files; which tasks then keep them is
     the agent runtime's decision (``custom_agents.sent_files_runtime``).
@@ -267,33 +301,60 @@ def sent_files_access(
     subtask, and guidance and answers travel on the operational subject that
     every agent process of the team receives, so any of them can see each
     guidance's context. Signed contexts are bearer proofs, so a process
-    could send one again with other files. The id names one message (the
-    request's task id, or the key the lead deduplicates guidance and answers
-    on) and digests its file records exactly as the gateway sent them. A
-    context reused on another message, or with any other file, has the wrong
-    id. Sent again on the same message with the same files, it brings only
-    files the gateway sent for the task, and recording them again adds
+    could send one again with other files or text. The id names one message
+    (the request's task id, or the key the lead deduplicates guidance and
+    answers on) and digests its payload (its file records, and for guidance
+    its text and replied message as well) exactly as the gateway sent them. A
+    context reused on another message, or with changed text, replied message
+    or files, has the wrong id. Sent again on the same message, it carries
+    only what the gateway sent for the task, and recording it again adds
     nothing. A request's own context has a request id, so a worker's copy
     never passes for a guidance or an answer.
     """
 
-    if sender is None:
-        reason = "gateway_context_required"
-    elif sender.issuer != ISSUER_GATEWAY:
-        reason = "sender_not_gateway"
-    elif _person(sender.person_id) != _person(person_id):
-        reason = "another_person"
-    elif not sender.root_task_id:
-        reason = CONTEXT_NAMES_NO_TASK
-    elif not task_id or sender.root_task_id != task_id:
-        reason = "another_task"
-    elif not conversation_id or sender.conversation_id != conversation_id:
-        reason = "another_conversation"
-    elif sender.context_id != message_context_id:
-        reason = "context_not_for_message"
-    else:
-        return OwnershipDecision(True, "sent_by_gateway_for_task")
-    return _denied(reason, person_id, RESOURCE_CONVERSATION, conversation_id or "", PRIVATE_UPDATE)
+    return _gateway_vouched_message_access(
+        sender=sender,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        person_id=person_id,
+        message_context_id=message_context_id,
+        resource_type=RESOURCE_CONVERSATION,
+        resource_id=conversation_id or "",
+    )
+
+
+def task_guidance_access(
+    *,
+    sender: TaskContextV1 | None,
+    task_id: str,
+    conversation_id: str | None,
+    person_id: str | None,
+    message_context_id: str,
+) -> OwnershipDecision:
+    """Whether the gateway vouches for a guidance message sent to a person's top-level task.
+
+    Applies the same gateway-vouched message check as ``sent_files_access``
+    for all top-level proactive guidance (with or without files), logging any
+    refusal against the task itself. ``message_context_id`` is
+    ``steering_context_id(steering)``, which binds the guidance's key, text,
+    replied message and attachments: because guidance travels on
+    ``ALL_AGENTS_ROUTE`` and a lead that does not yet hold the task answers
+    ``NOT_FOUND`` while the gateway keeps resending, binding the text and
+    replied message stops another runtime process from replaying an overheard
+    context with altered guidance before the real message is accepted.
+    Forwarded guidance from the team lead to delegated workers is outside this
+    check.
+    """
+
+    return _gateway_vouched_message_access(
+        sender=sender,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        person_id=person_id,
+        message_context_id=message_context_id,
+        resource_type=RESOURCE_TASK,
+        resource_id=task_id,
+    )
 
 
 def request_files_access(
@@ -347,14 +408,28 @@ def request_context_id(task: Task) -> str:
 
 
 def steering_context_id(steering: TaskSteering) -> str:
-    """The id of the signed context the gateway issues for one guidance or answer (``sent_files_access``).
+    """The id of the signed context the gateway issues for one guidance message (``task_guidance_access``, ``sent_files_access``).
 
     It names the message by the key the lead deduplicates it on
-    (``idempotency_key``, else ``steering_id``); the gateway keeps both
-    across resends of the same held message, so every resend gets the same id.
+    (``idempotency_key``, else ``steering_id``) and digests its guidance text,
+    replied message and file records; the gateway keeps all of them across
+    resends of the same held message, so every resend gets the same id while
+    altered text, reply context or files never match an overheard context.
     """
 
-    return _message_context_id(_STEERING_MESSAGE, steering.idempotency_key or steering.steering_id, steering.attachments)
+    return _message_context_id(
+        _STEERING_MESSAGE,
+        steering.idempotency_key or steering.steering_id,
+        steering.attachments,
+        extra={
+            "text": steering.guidance_text,
+            "replied_message": (
+                steering.replied_message.model_dump(mode="json")
+                if steering.replied_message is not None
+                else None
+            ),
+        },
+    )
 
 
 def answer_context_id(answer: TaskQuery) -> str:
@@ -369,14 +444,24 @@ def answer_context_id(answer: TaskQuery) -> str:
     return _message_context_id(_ANSWER_MESSAGE, answer.task_query_id, answer.attachments)
 
 
-def _message_context_id(kind: str, message_key: str, attachments: Sequence[UserTaskAttachment]) -> str:
-    # Canonical JSON of what the message is and every field of each file
-    # record, in order; 80 characters, inside TaskContextV1.context_id's 120.
-    material = json.dumps(
-        {"kind": kind, "key": message_key, "files": [attachment.model_dump(mode="json") for attachment in attachments]},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+def _message_context_id(
+    kind: str,
+    message_key: str,
+    attachments: Sequence[UserTaskAttachment],
+    *,
+    extra: dict[str, object] | None = None,
+) -> str:
+    # Canonical JSON of what the message is, every field of each file record in
+    # order, and any message-kind-specific payload fields; 80 characters,
+    # inside TaskContextV1.context_id's 120.
+    payload: dict[str, object] = {
+        "kind": kind,
+        "key": message_key,
+        "files": [attachment.model_dump(mode="json") for attachment in attachments],
+    }
+    if extra:
+        payload.update(extra)
+    material = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return f"{MESSAGE_CONTEXT_ID_PREFIX}_{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
 
 
@@ -430,6 +515,24 @@ def objective_access(
     if person == owner:
         return OwnershipDecision(True, "resource_owner")
     return _denied("resource_owner_required", person, RESOURCE_OBJECTIVE, objective_id, action)
+
+
+def access_proposal_access(
+    *, person_id: str | None, owner_id: str | None, proposal_id: str
+) -> OwnershipDecision:
+    """Whether a task may read the status of one access proposal.
+
+    Proposals belong to the person whose work submitted them (``owner_id``),
+    so a task reads only proposals from the same person's work, and work for
+    no person reads only proposals from work for no person: a missing person
+    and a person differ in both directions.
+    """
+
+    person = _person(person_id)
+    owner = _person(owner_id)
+    if person == owner:
+        return OwnershipDecision(True, "same_person_proposal" if person else "no_person_proposal")
+    return _denied("same_person_proposal_required", person, RESOURCE_ACCESS_PROPOSAL, proposal_id, PRIVATE_READ)
 
 
 def named_task_access(
@@ -534,6 +637,7 @@ __all__ = [
     "PRIVATE_DELETE",
     "PRIVATE_READ",
     "PRIVATE_UPDATE",
+    "RESOURCE_ACCESS_PROPOSAL",
     "RESOURCE_CONVERSATION",
     "RESOURCE_FILE_PATH",
     "RESOURCE_KNOWLEDGE_CONTRIBUTION",
@@ -547,6 +651,7 @@ __all__ = [
     "RESOURCE_USER_MEMORY",
     "WORKSPACE_FILE_READ",
     "WORK_FOR_A_PERSON_REQUIRED",
+    "access_proposal_access",
     "answer_context_id",
     "conversation_continuation",
     "conversation_files_access",
@@ -559,4 +664,5 @@ __all__ = [
     "sent_files_access",
     "steering_context_id",
     "system_work_schedule_access",
+    "task_guidance_access",
 ]

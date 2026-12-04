@@ -58,6 +58,7 @@ from access_control.data_folders import DataFolderRefused, DataFolderRegistry, r
 from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
 from access_control.identity import IdentityRejected
+from access_control.ownership import access_proposal_access
 from access_control.proposals import (
     ACCESS_PROPOSAL_KIND,
     ProposalCompiler,
@@ -1031,15 +1032,29 @@ async def propose_access_change(
 def get_proposal_status(proposal_id: str) -> str:
     """The state of a proposal you made (the proposal_id propose_access_change returned)."""
 
-    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+    from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
 
     agent = get_agent_ref()
+    if agent is None:
+        return _json({"status": "refused", "reason": "No agent is running this tool."})
     try:
         requests = runtime_requests(agent)
+        access = runtime_access(agent)
+        _principal, person, _task_id = task_access(agent, access)
     except AuthorizationOff as exc:
         return _json({"status": "not_needed", "reason": str(exc)})
+    except (IdentityRejected, RuntimeError) as exc:
+        return _json({"status": "refused", "reason": str(exc)})
+    clean_id = str(proposal_id or "").strip()
+    person_id = person.person_id if person is not None else None
     for request in requests.service.store.list_requests(requests.service.team_id):
-        if request.change is not None and request.change.change_id == str(proposal_id).strip():
+        if request.change is not None and request.change.change_id == clean_id:
+            if not access_proposal_access(
+                person_id=person_id,
+                owner_id=request.person_id,
+                proposal_id=clean_id,
+            ).allowed:
+                continue
             return _json(_result(request, requests.service.store, requests.service.catalog))
     return _json({"status": "unknown", "reason": f"There is no proposal {proposal_id}."})
 

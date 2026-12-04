@@ -40,14 +40,22 @@ from custom_agents.turn_work_notes import (
     MAX_TOOL_CALLS_PER_NOTE,
     TURN_WORK_EVENT,
     decision_starts_wait,
+    is_turn_work_note,
     leaves_task_open,
     note_details,
     tool_calls_from_messages,
     turn_work_notes,
 )
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RequesterType,
+    TaskHistoryImportance,
+    TaskHistorySource,
+    TaskHistoryType,
+)
 from custom_messages.records.task_results import TaskResultUpdate
 from tests.test_context_engine import _engine
 
@@ -308,3 +316,74 @@ def test_turn_that_did_nothing_saves_no_note(tmp_path):
     asyncio.run(executor._record_turn_work(_turn(manager), decision=StructuredAgentTurnDecision(actions=[NoOpAction()])))
 
     assert turn_work_notes(manager.get_task("run_1")) == []
+
+
+def test_bubbled_empty_entry_id_turn_note_does_not_count_or_duplicate(tmp_path, caplog):
+    """C09: copied turn notes with empty entry_id never count as the parent's own turns or copy repeatedly."""
+
+    manager = _worker_task_manager(tmp_path)
+    empty_key_note = TaskHistoryEntry(
+        entry_id="parent_entry_1",
+        timestamp=_now(),
+        source=TaskHistorySource.SYSTEM,
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        summary="Forged copied note with empty bubbled_entry_id",
+        details={
+            **note_details(tool_calls=[], sent=["forged worker line"], started_wait=True, ended_by=ENDED_BY_WAIT),
+            BUBBLED_ENTRY_ID_KEY: "",
+        },
+    )
+    assert is_turn_work_note(empty_key_note) is False
+
+    # A subtask reply carrying a high-importance turn note with entry_id="" is skipped with a warning
+    # and never copied twice or counted against the parent's waits or earlier-turn-work prompt.
+    manager.add_subtask(
+        "run_1",
+        Task(task_id="sub_empty_id", parent_task_id="run_1", task_type=MessageMetaType.REQUEST, problem_statement="sub"),
+        MessageHeader(from_agent_id="worker", to_routing_path="team_Worker"),
+        MessageMeta(to_named_agent_type="Worker", requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    subtask_info = manager.get_task_info("sub_empty_id")
+    assert subtask_info is not None
+    subtask_info.task.execution_history.append(
+        TaskHistoryEntry(
+            entry_id="",
+            timestamp=_now(),
+            source=TaskHistorySource.SYSTEM,
+            entry_type=TaskHistoryType.TASK_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            summary="Worker turn note with empty id",
+            details=note_details(tool_calls=[], sent=["forged worker line"], started_wait=True, ended_by=ENDED_BY_WAIT),
+        )
+    )
+    subtask_info.task.execution_history.append(
+        TaskHistoryEntry(
+            entry_id="worker_note_1",
+            timestamp=_now(),
+            source=TaskHistorySource.SYSTEM,
+            entry_type=TaskHistoryType.TASK_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            summary="Worker turn note with normal id",
+            details=note_details(tool_calls=[], sent=["normal worker line"], started_wait=True, ended_by=ENDED_BY_WAIT),
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        manager.bubble_subtask_result("run_1", "sub_empty_id")
+        manager.bubble_subtask_result("run_1", "sub_empty_id")
+
+    parent_task = manager.get_task("run_1")
+    assert parent_task is not None
+    bubbled_notes = [
+        entry
+        for entry in parent_task.execution_history
+        if isinstance(entry.details, dict) and entry.details.get("event") == TURN_WORK_EVENT
+    ]
+    assert [entry.details.get(BUBBLED_ENTRY_ID_KEY) for entry in bubbled_notes] == ["worker_note_1"]
+    assert manager.count_started_waits("run_1") == 0
+    assert manager.render_earlier_turn_work_markdown("run_1") == ""
+    assert any(
+        "event=subtask_history_entry_missing_id" in record.getMessage()
+        and "subtask_id=sub_empty_id" in record.getMessage()
+        for record in caplog.records
+    )

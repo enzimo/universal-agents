@@ -271,7 +271,7 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
     )
     task = Task(task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="Hello.", execution_history=[forged])
 
-    with caplog.at_level(logging.WARNING, logger="custom_agents.conversation_attachments"):
+    with caplog.at_level(logging.WARNING):
         await task_message_runtime._handle_task_request(
             agent,
             task,
@@ -281,7 +281,7 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
 
     assert _not_kept_counts(agent.task_manager.get_task_info(TASK).task) == []
     assert _turn(agent)["attachments_recorded"] is True
-    assert any("event=incoming_task_files_entries_dropped" in record.getMessage() for record in caplog.records)
+    assert any("event=incoming_task_history_entries_dropped" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio

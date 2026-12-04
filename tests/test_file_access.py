@@ -284,3 +284,151 @@ def test_a_blocked_folder_cannot_be_sent_as_an_attachment(layout: InstanceLayout
 
     assert len(errors) == 1
     assert errors[0].startswith("attachments[1].path cannot be sent")
+
+
+def test_attachment_access_errors_notify_user_and_inspect_preserve_one_time_grant_on_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: multi-attachment refusal, validation error, and invalid copy_to_workspace never burn a one-time grant."""
+
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from access_control.entities import PersonPrincipal
+    from custom_agents import access_runtime, folder_access
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools.providers import communication as comm_provider
+    from custom_tools.user_attachment_tools import inspect_user_attachment
+    from tests.broker_access_support import context_verify_keys
+    from tests.data_folder_support import store_data_folder
+    from tests.task_work_support import set_agent_ref
+    from tests.test_workspace_scope_policy import TEAM, task_agent
+
+    if not BINARY.is_file():
+        pytest.skip("ua-cedar-authorizer binary missing")
+
+    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
+    access_runtime._runtime_access.cache_clear()
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    agent = task_agent(layout, "alice")
+    agent.authorization_config = {"enabled": True, "cedar_binary_path": str(BINARY)}
+    agent.named_agent_type = "WebResearchAgent"
+    set_agent_ref(agent)
+    folder_access.forget_kept_answers()
+
+    dir_ok = tmp_path / "dir_ok"
+    dir_denied = tmp_path / "dir_denied"
+    dir_ok.mkdir()
+    dir_denied.mkdir()
+    ok_file = dir_ok / "report.txt"
+    denied_file = dir_denied / "secret.txt"
+    ok_file.write_text("ok", encoding="utf-8")
+    denied_file.write_text("secret", encoding="utf-8")
+
+    storage = agent.task_manager.storage_settings
+    store_data_folder(storage, "dir_ok", dir_ok, writable=False, team_id=TEAM)
+    store_data_folder(storage, "dir_denied", dir_denied, writable=False, team_id=TEAM)
+    service = access_runtime.runtime_access(agent).service
+    assert service is not None
+    work_id = access_runtime.verified_context_id(agent)
+    assert work_id
+    now = datetime.now(timezone.utc)
+    owner = PersonPrincipal("owner-1", TEAM, ("owner",))
+
+    ot_grant = service.grant_by_person(
+        owner,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/dir_ok"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+            created_at_utc=now,
+            for_person_id="alice",
+        ),
+    )
+    service.grant_by_person(
+        owner,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/dir_ok"),
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+            created_at_utc=now,
+        ),
+    )
+
+    try:
+        # 1. Attachment 0 allowed by one-time grant, attachment 1 denied -> refuses index 1, grant intact.
+        errors = comm_provider._attachment_access_errors(
+            agent, [SimpleNamespace(path=str(ok_file)), SimpleNamespace(path=str(denied_file))]
+        )
+        assert len(errors) == 1
+        assert errors[0].startswith("attachments[1].path cannot be sent")
+        assert service.store.get(ot_grant.grant_id).uses_remaining == 1
+
+        # 2. Attachment 0 allowed by one-time grant, attachment 1 outside workspace -> refuses index 1, grant intact.
+        outside = tmp_path / "outside.txt"
+        outside.write_text("nope", encoding="utf-8")
+        policy_errors = comm_provider._attachment_access_errors(
+            agent, [SimpleNamespace(path=str(ok_file)), SimpleNamespace(path=str(outside))]
+        )
+        assert len(policy_errors) == 1
+        assert policy_errors[0].startswith("attachments[1].path cannot be sent")
+        assert service.store.get(ot_grant.grant_id).uses_remaining == 1
+
+        # 3. notify_user returns early on validation errors without calling access checks.
+        config_path = layout.root / "instance_config.yaml"
+        config_path.write_text("{}", encoding="utf-8")
+        agent.instance_config_path = str(config_path)
+        fake_cfg = SimpleNamespace(
+            manager=SimpleNamespace(response_queue_name="gw.responses"),
+            user=SimpleNamespace(canonical_user_id="alice", timezone="UTC"),
+        )
+        from assistant_gateway import config as gw_config
+
+        monkeypatch.setattr(gw_config.GatewayInstanceConfig, "load_for_process", lambda p: fake_cfg)
+        monkeypatch.setattr(
+            comm_provider,
+            "_notify_user_gateway_context",
+            lambda *a, **kw: SimpleNamespace(channel_name="local", chat_id="chat-1"),
+        )
+        monkeypatch.setattr(
+            comm_provider,
+            "validate_user_notification_attachments",
+            lambda *a, **kw: ([SimpleNamespace(path=str(ok_file))], ["attachments[1] is missing path"]),
+        )
+        notify_res = comm_provider.notify_user._tool_func(
+            message="Hello",
+            attachments=[{"path": str(ok_file)}, {}],
+        )
+        assert notify_res["status"] == "error"
+        assert notify_res["attachment_errors"] == ["attachments[1] is missing path"]
+        assert service.store.get(ot_grant.grant_id).uses_remaining == 1
+
+        # 4. inspect_user_attachment with path + copy_to_workspace=True refuses before checking path access.
+        inspect_res = inspect_user_attachment._tool_func(path=str(ok_file), copy_to_workspace=True)
+        assert inspect_res["status"] == "error"
+        assert "copy_to_workspace needs an attachment_id" in inspect_res["content"][0]["text"]
+        assert service.store.get(ot_grant.grant_id).uses_remaining == 1
+
+        # 5. Valid single-attachment check succeeds and consumes the one-time grant once.
+        assert comm_provider._attachment_access_errors(agent, [SimpleNamespace(path=str(ok_file))]) == []
+        assert service.store.get(ot_grant.grant_id).uses_remaining == 0
+    finally:
+        set_agent_ref(None)

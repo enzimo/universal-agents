@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import task_resume_runtime
-from custom_agents.turn_failure_runtime import ORPHANED_SLOT_MESSAGE
+from custom_agents.turn_failure_runtime import INTERNAL_FAULT_MESSAGE_WITH_TASK, ORPHANED_SLOT_MESSAGE
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
@@ -114,7 +114,9 @@ async def test_a_resume_with_directive_that_raises_ends_the_task_and_frees_the_s
 
     assert manager.get_task_info("task_resumed") is None
     assert manager.can_start_new_task()
-    assert "Runtime error: model call failed" in _sent_errors(agent)["task_resumed"]
+    expected = INTERNAL_FAULT_MESSAGE_WITH_TASK.format(error_type="RuntimeError", task_id="task_resumed")
+    assert expected in _sent_errors(agent)["task_resumed"]
+    assert all("model call failed" not in entry for entry in _sent_errors(agent)["task_resumed"])
 
 
 @pytest.mark.asyncio
