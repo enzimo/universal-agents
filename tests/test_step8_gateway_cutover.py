@@ -22,7 +22,7 @@ import pytest
 from assistant_gateway.application.identity_service import ResolvedGatewayUser
 from assistant_gateway.application.operational_control import GatewayStopControlRequest
 from assistant_gateway.application.task_progress import GatewayTaskProgressRequest
-from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
 from assistant_gateway.gateway import UserGateway
@@ -690,6 +690,58 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     assert "format limits" in local_err_reply.text.lower()
     assert gateway._request_service.get_held_guidance("corr_steer_local_err") is None
 
+    # 3b) C34: Permanent TeamCommandRefused (invalid_body) settles as REFUSED and releases the held record.
+    held_invalid_body = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_invalid_body",
+        running=running,
+        text="Rejected by contract schema",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_invalid_body",
+        session_key=session.session_key,
+        request_text="Rejected by contract schema",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_invalid_body,
+    )
+    w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
+    try:
+        invalid_body_reply = await gateway._thread_guidance.deliver("corr_steer_invalid_body")
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    assert "invalid_body" in invalid_body_reply.text
+    assert gateway._request_service.get_held_guidance("corr_steer_invalid_body") is None
+
+    # 3c) C34: Transient TeamCommandRefused (handler_failed) keeps the record held for retry.
+    held_handler_failed = gateway._thread_guidance.held_record(
+        correlation_id="corr_steer_handler_failed",
+        running=running,
+        text="Retry me after transient handler failure",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_handler_failed",
+        session_key=session.session_key,
+        request_text="Retry me after transient handler failure",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_handler_failed,
+    )
+    w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "handler_failed"))  # type: ignore[method-assign]
+    try:
+        handler_failed_reply = await gateway._thread_guidance.deliver("corr_steer_handler_failed")
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    assert "will be passed" in handler_failed_reply.text.lower()
+    assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is not None
+    # Once the transient error clears, retrying delivers and settles the held guidance.
+    retried_reply = await gateway._thread_guidance.deliver("corr_steer_handler_failed")
+    assert retried_reply.text == "👍"
+    assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
+
     # 4) Subsequent valid guidance in the same thread succeeds without being head-of-line blocked.
     held_valid = gateway._thread_guidance.held_record(
         correlation_id="corr_steer_valid_after_invalid",
@@ -710,3 +762,65 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     assert valid_reply.text == "👍"
     assert gateway._request_service.get_held_guidance("corr_steer_valid_after_invalid") is None
     assert w["adapter"].calls[-1][0] == "tasks.steer"
+
+
+@pytest.mark.asyncio
+async def test_c35_concurrent_restore_reports_already_restored_even_after_hold_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C35: concurrent restore after another request marks restored_at reports already restored (not still removed or expired)."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    dep_repo: PersonDepartureRepository = w["dep_repo"]
+    lifecycle = gateway._person_lifecycle
+    departure = gateway._person_lifecycle._records
+    admin_user = gateway.state_store.get_gateway_user(ADMIN_ID)
+    assert admin_user is not None
+    actor = ResolvedGatewayUser(
+        user=admin_user,
+        memberships=tuple(gateway.state_store.list_team_memberships(ADMIN_ID)),
+    )
+
+    removed_text = await lifecycle.remove(
+        actor=actor,
+        target=ALICE_ID,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+    assert "removed" in removed_text.lower()
+    hold_before = dep_repo.hold_of(TEAM, ALICE_ID)
+    assert hold_before is not None
+
+    # 1) Simulate a concurrent restore winning between GatewayPersonLifecycle.restore's pre-lock
+    #    held() check and GatewayPersonDeparture.restore() acquiring the lock.
+    orig_restore = departure.restore
+
+    def _race_restore_then_restore(person_id: str) -> Any:
+        dep_repo.mark_restored(TEAM, person_id, at=NOW + timedelta(seconds=1))
+        return orig_restore(person_id)
+
+    monkeypatch.setattr(departure, "restore", _race_restore_then_restore)
+    calls_before = len(w["adapter"].calls)
+    result_text = await lifecycle.restore(
+        actor=actor,
+        target=ALICE_ID,
+        channel_name="website",
+        chat_scope="web-chat",
+    )
+
+    assert "was already restored by another request" in result_text.lower()
+    assert "still removed" not in result_text.lower()
+    assert "expired" not in result_text.lower()
+    assert len(w["adapter"].calls) == calls_before
+
+    # 2) Even after now >= hold_until, a hold with restored_at set reports already_restored, not expired.
+    monkeypatch.setattr(departure, "restore", orig_restore)
+    past_expiry = hold_before.hold_until + timedelta(hours=1)
+    monkeypatch.setattr(departure._clock, "now_utc", lambda: past_expiry)
+    late_result = departure.restore(ALICE_ID)
+    assert late_result.already_restored is True
+    assert late_result.restored is True
+    assert late_result.problem is not None
+    assert "already restored" in late_result.problem.lower()
+    assert "expired" not in late_result.problem.lower()

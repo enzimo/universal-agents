@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,8 +22,6 @@ from assistant_gateway.application.person_lifecycle import (
 )
 from assistant_gateway.application.team_commands import GatewayTeamCommandService, TeamServicesUnavailable
 from assistant_gateway.person_departure import GatewayTeamData
-from custom_agents.agent_host import AgentProcessHost
-from custom_agents.agent_requests import AgentUnreachable
 from custom_agents.person_departure_runtime import DepartureDependencies, settle_person_with_deps
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.wire.frame import COMMAND_BINDING
@@ -536,7 +533,7 @@ async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp
     )
     assert member_refusal["outcome"] == "not_allowed"
 
-    # 3. Refused from worker_host.
+    # 3. Refused from worker_host and lead_host (team.delete_person_data is gateway-only).
     worker_refusal = await ops.handle_delete_person_data(
         _verified_frame(
             "team.delete_person_data",
@@ -546,9 +543,18 @@ async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp
         )
     )
     assert worker_refusal["outcome"] == "not_allowed"
+    lead_refusal = await ops.handle_delete_person_data(
+        _verified_frame(
+            "team.delete_person_data",
+            {"request_id": "del_3b", "person": ALICE_REF},
+            roles=("lead_host",),
+            runtime="lead",
+        )
+    )
+    assert lead_refusal["outcome"] == "not_allowed"
 
     # 4. Simulate NATS failure during first delete_person_data call -> owner rows removed & pending_delete queued,
-    #    reply is runtime_error; retry from lead_host finishes deletion cleanly!
+    #    reply is runtime_error; retry from gateway administrator finishes deletion cleanly!
     real_purge = js.purge_stream
     fail_once = {"fail": True}
 
@@ -572,13 +578,13 @@ async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp
     assert repo.has_owners(TEAM, sha_shared)
     assert repo.get_pending_delete(TEAM, sha_solo) is not None
 
-    # Retry from lead_host (no command token required): finishes pending delete for Alice!
+    # Retry from gateway administrator: finishes pending delete for Alice!
     second_try = await ops.handle_delete_person_data(
         _verified_frame(
             "team.delete_person_data",
             {"request_id": "del_5", "person": ALICE_REF},
-            roles=("lead_host",),
-            runtime="lead",
+            roles=("gateway",),
+            actor_person_ref=ADMIN_REF,
         )
     )
     assert second_try == {
@@ -815,56 +821,10 @@ async def test_gateway_person_lifecycle_deletes_blobs_on_disable_and_remove() ->
 
 
 @pytest.mark.asyncio
-async def test_c06_agent_host_delete_person_data_and_manager_settle_person(tmp_path: Path) -> None:
-    """C06 & A6: AgentProcessHost.delete_person_data sends team.delete_person_data via _on_host_loop,
-    and settle_person accepts both ok and retry_later without reporting problems."""
+async def test_c06_settle_person_with_deps_deletes_team_data(tmp_path: Path) -> None:
+    """C06 & A6: settle_person_with_deps resolves person_ref via PeopleDirectory
+    and runs delete_person_team_data cleanly for both command and startup sweep."""
 
-    # 1. AgentProcessHost readiness checks and request shape.
-    profile = SimpleNamespace(runtime="lead", teams=(TEAM,), roles=("lead_host", "worker_host"))
-    host = AgentProcessHost(layout=SimpleNamespace(), profile=profile, team=TEAM, logger=logging.getLogger("test"))  # type: ignore[arg-type]
-    with pytest.raises(AgentUnreachable) as not_running:
-        await host.delete_person_data(ALICE_REF)
-    assert not_running.value.clears is False
-
-    loop = asyncio.get_running_loop()
-    host.loop = loop
-    host._joined = asyncio.Event()
-    with pytest.raises(AgentUnreachable) as not_joined:
-        await host.delete_person_data(ALICE_REF)
-    assert not_joined.value.clears is True
-
-    requests: list[tuple[str, dict[str, Any], dict[str, str], str]] = []
-
-    async def fake_request(kind: str, body: dict[str, Any], audience: dict[str, str], *, team: str, timeout: Any = None) -> Any:
-        requests.append((kind, dict(body), dict(audience), team))
-        return SimpleNamespace(raw={"body": {
-            "outcome": "ok",
-            "owners_removed": 1,
-            "blobs_deleted": 1,
-            "blobs_kept": 0,
-            "dlq_copies_deleted": 2,
-            "dlq_copies_kept": 1,
-        }})
-
-    host._joined.set()
-    host.host = SimpleNamespace(
-        identity=SimpleNamespace(installation="install_test"),
-        installation_contract=None,
-        live=SimpleNamespace(request=fake_request),
-    )  # type: ignore[assignment]
-    reply = await host.delete_person_data(ALICE_REF, request_id="01950000-0000-7000-8000-000000000077")
-    assert reply["outcome"] == "ok"
-    assert requests == [
-        (
-            "team.delete_person_data",
-            {"request_id": "01950000-0000-7000-8000-000000000077", "person": ALICE_REF},
-            {"installation": "install_test", "team": TEAM, "target": "team_services", "id": TEAM},
-            TEAM,
-        )
-    ]
-
-    # 2. settle_person_with_deps resolves person_ref via PeopleDirectory
-    #    and treats both ok and retry_later as accepted.
     from custom_agents.heartbeat_store import HeartbeatStore
     from custom_agents.schedule_store import ScheduleStore
     from storage.person_departure_repository import PersonDepartureRepository

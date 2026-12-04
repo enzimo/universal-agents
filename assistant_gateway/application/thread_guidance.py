@@ -36,7 +36,7 @@ import logging
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import ValidationError
 
@@ -68,12 +68,18 @@ from assistant_gateway.domain.request_state import (
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS,
+    REPLIED_MESSAGE_MAX_CHARS,
+    RepliedMessage,
+    RepliedMessageAuthor,
+)
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
+from custom_messages.wire.models import TasksSteerBody
 
 GUIDANCE_MESSAGE_TYPE = TASK_STEERING_MESSAGE_TYPE
 
@@ -131,11 +137,15 @@ class _Attempt:
     status_value: str | None = None
 
 
-_MAX_GUIDANCE_TEXT_CHARS = 32768
-_MAX_GUIDANCE_ATTACHMENTS = 20
-_MAX_REPLIED_AUTHOR_NAME_CHARS = 128
-_MAX_REPLIED_TEXT_CHARS = 16000
-_REPLIED_AUTHORS = frozenset({"assistant", "requester", "other"})
+def _tasks_steer_limits() -> tuple[int, int]:
+    """Read protocol 1 ``tasks.steer`` text and attachment limits from the generated wire model."""
+
+    properties = TasksSteerBody.model_json_schema()["properties"]
+    return int(properties["text"]["maxLength"]), int(properties["attachments"]["maxItems"])
+
+
+_MAX_GUIDANCE_TEXT_CHARS, _MAX_GUIDANCE_ATTACHMENTS = _tasks_steer_limits()
+_REPLIED_AUTHORS = frozenset(get_args(RepliedMessageAuthor))
 _PERMANENT_STEER_REFUSAL_CODES = frozenset({"invalid_body", "not_allowed", "wrong_sender"})
 
 
@@ -184,21 +194,21 @@ def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[st
     replied = steering.replied_message
     if replied.author not in _REPLIED_AUTHORS:
         return "The replied message author is not supported, so this guidance was not sent.", None
-    if not replied.text or len(replied.text) > _MAX_REPLIED_TEXT_CHARS:
+    if not replied.text or len(replied.text) > REPLIED_MESSAGE_MAX_CHARS:
         return (
-            f"The replied message text exceeds the {_MAX_REPLIED_TEXT_CHARS}-character limit, "
+            f"The replied message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
             "so this guidance was not sent.",
             None,
         )
-    if replied.author_name and len(replied.author_name) > _MAX_REPLIED_AUTHOR_NAME_CHARS:
+    if replied.author_name and len(replied.author_name) > REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS:
         return (
-            f"The replied message author name exceeds {_MAX_REPLIED_AUTHOR_NAME_CHARS} characters, "
+            f"The replied message author name exceeds {REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS} characters, "
             "so this guidance was not sent.",
             None,
         )
-    if replied.quoted_text and len(replied.quoted_text) > _MAX_REPLIED_TEXT_CHARS:
+    if replied.quoted_text and len(replied.quoted_text) > REPLIED_MESSAGE_MAX_CHARS:
         return (
-            f"The quoted message text exceeds the {_MAX_REPLIED_TEXT_CHARS}-character limit, "
+            f"The quoted message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
             "so this guidance was not sent.",
             None,
         )

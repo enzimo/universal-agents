@@ -6171,12 +6171,9 @@
         "execution_slot": false,
         "priority": "high"
       },
-      "authority": "optional",
+      "authority": "required",
       "authority_binding": {
         "at": "/body/request_id",
-        "senders": [
-          "gateway"
-        ],
         "type": "command"
       },
       "body": "bodies/team.delete_person_data.schema.json",
@@ -6207,8 +6204,7 @@
       },
       "routing": "team",
       "senders": [
-        "gateway",
-        "lead_host"
+        "gateway"
       ],
       "topology_edge": "none",
       "wakes_model": "never"

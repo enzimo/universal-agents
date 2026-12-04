@@ -361,16 +361,20 @@ class GatewayPersonDeparture:
             if hold is None:
                 raise KeyError(person_id)
             now = self._clock.now_utc()
-            if not hold.restorable(now):
-                if hold.purged_at is not None or now >= hold.hold_until:
-                    problem = "Their held data expired and was already deleted."
-                else:
-                    problem = "Their held data was already restored."
+            if hold.restored_at is not None:
                 return HeldPersonData(
                     hold_until=hold.hold_until,
-                    restored=hold.restored_at is not None,
+                    restored=True,
                     purged=hold.purged_at is not None,
-                    problem=problem,
+                    already_restored=True,
+                    problem="Their held data was already restored by another request.",
+                )
+            if hold.purged_at is not None or now >= hold.hold_until:
+                return HeldPersonData(
+                    hold_until=hold.hold_until,
+                    restored=False,
+                    purged=hold.purged_at is not None,
+                    problem="Their held data expired and was already deleted.",
                 )
             try:
                 moved = restore_folder(self._layout, person_id)

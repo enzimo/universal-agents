@@ -2604,11 +2604,11 @@ kinds:
     reply:
       body: bodies/team.delete_person_data.reply.schema.json
       errors: [retry_later, not_allowed, runtime_error]
-    senders: [gateway, lead_host]
+    senders: [gateway]
     receivers: [team_services]
     expiry_seconds: 30
-    authority: optional
-    authority_binding: {type: command, at: /body/request_id, senders: [gateway]}
+    authority: required
+    authority_binding: {type: command, at: /body/request_id}
     idempotency: [/issuer/runtime, /body/request_id]
     admission: {execution_slot: false, accepted_while_paused: true, priority: high}
     routing: team

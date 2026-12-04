@@ -7,9 +7,10 @@ what follows, after that change is committed, and says plainly in the reply
 what stopped, what was deleted and what is held until when:
 
 - **Disable** (reversible): waiting access requests for their work or made by
-  them are withdrawn here; the manager cancels their running and queued
-  work, stops their objectives and deletes their schedules
-  (``PersonStandingCommandV1``, ``custom_agents.person_departure_runtime``).
+  them are withdrawn here; team services cancel their running and queued
+  work, stop their objectives and delete their schedules
+  (``people.set_standing``, ``team_services.person_standing``,
+  ``custom_agents.person_departure_runtime``).
   Their folder, memory, conversations, grants and linked accounts are kept.
 - **Remove**: the same, and here the gateway records the hold of their data
   and moves their folder to the holding area
@@ -19,8 +20,8 @@ what stopped, what was deleted and what is held until when:
   their requests, notices and starter-profile choice, and asks the broker to
   delete their stored credentials, their GitHub, Google and X sign-ins and
   their private credentials folder (``secure_tool_broker.departed_person_credentials``).
-  The manager deletes their task records,
-  objectives, memory-review jobs and sandbox, and holds their personal memory
+  Team services delete their task records,
+  objectives, memory-review jobs and sandbox, and hold their personal memory
   and conversations. The folder, memory, own knowledge pages and conversations are purged after
   ``gateway.users.removed_data_retention_days`` by a maintenance run.
 - **Added** (new, or added back): the administrator's choices are stored and
@@ -31,8 +32,8 @@ what stopped, what was deleted and what is held until when:
 - **Active again** (enabled, added, added back, restored): their per-person
   system schedules (memory review) are installed (``GatewayPersonSchedules``).
   A removed person who comes back while their data is still held gets it
-  back: their folder here, their memory, own knowledge pages and conversations
-  in the manager. Tasks, schedules, objectives, stored credentials and sign-ins
+  back: their folder here, and their memory, own knowledge pages and conversations
+  in team services. Tasks, schedules, objectives, stored credentials and sign-ins
   never come back: they sign in again with ``/link``.
 
 Repeating ``/user disable`` or ``/user remove`` for someone already in that
@@ -109,6 +110,7 @@ class HeldPersonData:
     restored: bool = False
     purged: bool = False
     folder_moved: bool = False  # this call moved or restored the folder
+    already_restored: bool = False  # another concurrent request restored the hold first
     problem: str | None = None
 
     def restorable(self, now: datetime) -> bool:
@@ -296,6 +298,8 @@ class GatewayPersonLifecycle:
                 person_id,
             )
             restored = HeldPersonData(hold_until=held.hold_until, problem="Their held folder could not be moved back.")
+        if restored.already_restored:
+            return f"{person.display_name} ({person_id}) was already restored by another request."
         if restored.problem:
             return f"{restored.problem} Nothing was restored; {person.display_name} is still removed."
         change = self._identity.restore_user(actor=actor, person=person)

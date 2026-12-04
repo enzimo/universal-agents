@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '3cb5b04cb15b5a9f3e180fb67f671869a7d9bb98d08edc9602d7cac7b8b1bf39'
+CONTRACT_SHA256 = '9252cf600dd13ee9f66e3174562ef7214591c82bf41f27a614d415fe0f58cc69'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -3710,13 +3710,13 @@ KINDS: dict[str, KindSpec] = {
         body_model=models.TeamDeletePersonDataBodyAdapter,
         reply_model=models.TeamDeletePersonDataReplyAdapter,
         reply_errors=('retry_later', 'not_allowed', 'runtime_error'),
-        senders=('gateway', 'lead_host'),
+        senders=('gateway',),
         senders_by_target={},
         receivers=('team_services',),
         expiry_seconds=30,
-        authority='optional',
+        authority='required',
         authority_by_target={},
-        authority_binding=(TokenBinding(type='command', at='/body/request_id', senders=('gateway',)),),
+        authority_binding=(TokenBinding(type='command', at='/body/request_id', senders=None),),
         body_rules=({'unique': '/body/delivery_refs'},),
         execution_slot=False,
         accepted_while_paused=True,
