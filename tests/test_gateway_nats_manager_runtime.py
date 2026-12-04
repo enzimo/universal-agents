@@ -81,12 +81,13 @@ def _config(tmp_path) -> GatewayInstanceConfig:
 
 
 def _envelope() -> MessageEnvelope:
-    """Envelope for a non-moved Step 9 kind still carried on NatsGatewayManagerRuntime."""
+    """Envelope for a non-moved Step 10 kind still carried on NatsGatewayManagerRuntime."""
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+
     return MessageEnvelope(
-        msg_content=AccessRequestResolvedV1(
-            message_id="msg_1",
-            team_id="team_test",
-            request_id="req_1",
+        msg_content=ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched_1", task_type=MessageMetaType.REQUEST, problem_statement="run"),
         ),
         msg_header=MessageHeader(
             from_agent_id="gateway",
@@ -256,7 +257,7 @@ async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -
         await runtime.publish_durable(envelope, routing_key="manager_1")
 
     [line] = [record.getMessage() for record in caplog.records if "event=gateway_durable_publish_duplicate" in record.getMessage()]
-    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=AccessRequestResolvedV1" in line
+    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=ScheduledMessage" in line
     assert [call["options"].idempotency_key for call in adapter.publish_calls] == ["idem_1", "idem_1"]
 
 
@@ -337,6 +338,11 @@ async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -
             steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
             target_task_id="task_1",
             message="Steer it",
+        ),
+        AccessRequestResolvedV1(
+            message_id="msg_1",
+            team_id="team_test",
+            request_id="req_1",
         ),
     ],
 )

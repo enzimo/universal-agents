@@ -154,9 +154,10 @@ _DLQ_NOTICE_OVERHEAD_BYTES: Final[int] = 4096
 # Stage 3 = step 7a (agent-to-agent credential/signup legacy work drain into UA1_DLQ_<team>).
 # Stage 4 = step 7b (WorkerTaskHandbackV1 wrapper drain/conversion + runtime_task_custody migration and drop).
 # Stage 5 = step 8 (moved operational/control wrapper drain: ManagerRuntimeWorkCommand, PersonStandingCommandV1, TaskProgressStatus, TaskStatus, TaskSteering).
-CURRENT_UPGRADE_STAGE: Final[int] = 5
+# Stage 6 = step 9 (moved access resolution notice drain: AccessRequestResolvedV1).
+CURRENT_UPGRADE_STAGE: Final[int] = 6
 
-# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, 7a, 7b, and 8.
+# Old wrapper content classes moved to protocol 1 or deleted in steps 6a, 6b, 7a, 7b, 8, and 9.
 _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
     {
         "UserNotification",
@@ -174,6 +175,7 @@ _MOVED_ALWAYS_CLASSES: Final[frozenset[str]] = frozenset(
         "TaskProgressStatus",
         "TaskStatus",
         "TaskSteering",
+        "AccessRequestResolvedV1",
     }
 )
 _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
@@ -194,6 +196,7 @@ _MOVED_GATEWAY_CLASSES: Final[frozenset[str]] = frozenset(
         "TaskProgressStatus",
         "TaskStatus",
         "TaskSteering",
+        "AccessRequestResolvedV1",
     }
 )
 _STAGE5_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
@@ -203,6 +206,22 @@ _STAGE5_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
         "TaskProgressStatus",
         "TaskStatus",
         "TaskSteering",
+    }
+)
+_STAGE6_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
+    {
+        "AccessRequestResolvedV1",
+    }
+)
+_OBSOLETE_DEFERRED_CLASSES: Final[frozenset[str]] = frozenset(
+    {
+        "UserNotification",
+        "DeliveryReceipt",
+        "AutomationMessage",
+        "SignupAutomationResult",
+        "WorkerTaskHandbackV1",
+        *_STAGE5_OBSOLETE_DEFERRED_CLASSES,
+        *_STAGE6_OBSOLETE_DEFERRED_CLASSES,
     }
 )
 
@@ -839,19 +858,8 @@ def _deferred_item_obsolete_class(item: Any) -> str | None:
     if not isinstance(content, Mapping):
         return None
     msg_cls = content.get("message_class")
-    if msg_cls in (
-        "UserNotification",
-        "DeliveryReceipt",
-        "AutomationMessage",
-        "SignupAutomationResult",
-        "WorkerTaskHandbackV1",
-        "ManagerRuntimeWorkCommand",
-        "PersonStandingCommandV1",
-        "TaskProgressStatus",
-        "TaskStatus",
-        "TaskSteering",
-    ):
-        return str(msg_cls)
+    if isinstance(msg_cls, str) and msg_cls in _OBSOLETE_DEFERRED_CLASSES:
+        return msg_cls
     if "notification_id" in content and "urgency" in content and "text" in content:
         return "UserNotification"
     if "delivered_at" in content and "delivery_via" in content and "task_id" in content and "conversation_id" in content:
@@ -875,20 +883,13 @@ def _convert_agent_deferred_messages(conn: Any, dialect: SqlDialect, ctx: _Upgra
     for row in rows:
         owner_agent_id, raw_messages = _row_values(row)
         if not raw_messages or not _raw_may_contain_legacy_data(raw_messages):
-            # Still inspect for obsolete deferred wrapper entries even without chat fields.
+            # Still inspect for obsolete deferred wrapper entries even without chat fields (C06).
             if not raw_messages or (
                 '"notification_id"' not in raw_messages
                 and '"delivery_via"' not in raw_messages
                 and '"automation_id"' not in raw_messages
-                and '"AutomationMessage"' not in raw_messages
                 and '"signup_request_id"' not in raw_messages
-                and '"SignupAutomationResult"' not in raw_messages
-                and '"WorkerTaskHandbackV1"' not in raw_messages
-                and '"ManagerRuntimeWorkCommand"' not in raw_messages
-                and '"PersonStandingCommandV1"' not in raw_messages
-                and '"TaskProgressStatus"' not in raw_messages
-                and '"TaskStatus"' not in raw_messages
-                and '"TaskSteering"' not in raw_messages
+                and not any(f'"{cls}"' in raw_messages for cls in _OBSOLETE_DEFERRED_CLASSES)
             ):
                 continue
         parsed = json.loads(raw_messages)
@@ -2357,16 +2358,18 @@ def _retire_legacy_runtime_custody_table(conn: Any, dialect: SqlDialect) -> None
     ensure_team_custody_schema(conn, dialect)
 
 
-def _remove_stage5_obsolete_deferred_messages(
+def _remove_obsolete_deferred_messages(
     manager_storage: StorageSettings | None,
     *,
     team_id: str,
     counts: GatewayWorkUpgradeCounts,
     persist_issues: Callable[[Sequence[GatewayWorkUpgradeIssue]], None],
+    obsolete_classes: frozenset[str],
+    stage_label: str,
 ) -> list[GatewayWorkUpgradeIssue]:
-    """For stage-1..4 -> stage-5 upgrades, prune retired Step 8 operational/control entries from ``agent_deferred_messages``."""
+    """Prune retired wrapper entries named in ``obsolete_classes`` from ``agent_deferred_messages``."""
 
-    if manager_storage is None:
+    if manager_storage is None or not obsolete_classes:
         return []
     connect = _open_connection_if_exists(manager_storage)
     if connect is None:
@@ -2389,7 +2392,7 @@ def _remove_stage5_obsolete_deferred_messages(
             for row in rows:
                 owner_agent_id, raw_messages = _row_values(row)
                 if not raw_messages or not any(
-                    f'"{cls}"' in raw_messages for cls in _STAGE5_OBSOLETE_DEFERRED_CLASSES
+                    f'"{cls}"' in raw_messages for cls in obsolete_classes
                 ):
                     continue
                 parsed = json.loads(raw_messages)
@@ -2399,7 +2402,7 @@ def _remove_stage5_obsolete_deferred_messages(
                 row_changed = False
                 for idx, item in enumerate(parsed):
                     obsolete_cls = _deferred_item_obsolete_class(item)
-                    if obsolete_cls in _STAGE5_OBSOLETE_DEFERRED_CLASSES:
+                    if obsolete_cls in obsolete_classes:
                         msg_id = str((item.get("msg_header") or {}).get("message_id") or f"idx:{idx}")
                         counts.deferred_messages_removed += 1
                         issues.append(
@@ -2412,9 +2415,10 @@ def _remove_stage5_obsolete_deferred_messages(
                             )
                         )
                         LOGGER.warning(
-                            "Removed retired %s deferred message during stage-5 upgrade. "
+                            "Removed retired %s deferred message during %s upgrade. "
                             "event=gateway_work_upgrade_deferred_removed owner_agent_id=%s message_id=%s class=%s",
                             obsolete_cls,
+                            stage_label,
                             owner_agent_id,
                             msg_id,
                             obsolete_cls,
@@ -2738,12 +2742,9 @@ def upgrade_gateway_work(
         counts.obsolete_consumers_deleted = deleted_consumers
 
     # 3. Database conversion:
-    #    - Stage 0 -> 4 (0.9 upgrade): run full stage-1..4 conversions (including handback conversion and
-    #      runtime_task_custody migration + drop).
-    #    - Stage 1 -> 4 (step-6a instance): run stage-2 deferred SignupAutomationResult cleanup plus stage-4
-    #      handback conversion, WorkerTaskHandbackV1 deferred cleanup, and runtime_task_custody migration + drop.
-    #    - Stage 2/3 -> 4 (step-6b/7a instance): run stage-4 handback conversion, WorkerTaskHandbackV1 deferred
-    #      cleanup, and runtime_task_custody migration + drop.
+    #    - Stage 0 -> 6 (0.9 upgrade): run full stage-1..6 conversions (including handback conversion,
+    #      runtime_task_custody migration + drop, and obsolete deferred wrapper pruning).
+    #    - Stage 1..5 -> 6: run the incremental deferred/handback/custody steps missing since prior_stage.
     ctx: _UpgradeContext | None = None
     stage_incremental_issues: list[GatewayWorkUpgradeIssue] = []
     if prior_stage < 1:
@@ -2792,11 +2793,24 @@ def upgrade_gateway_work(
             )
         if prior_stage < 5:
             stage_incremental_issues.extend(
-                _remove_stage5_obsolete_deferred_messages(
+                _remove_obsolete_deferred_messages(
                     manager_storage,
                     team_id=team_id,
                     counts=counts,
                     persist_issues=_persist_issues,
+                    obsolete_classes=_STAGE5_OBSOLETE_DEFERRED_CLASSES,
+                    stage_label="stage-5",
+                )
+            )
+        if prior_stage < 6:
+            stage_incremental_issues.extend(
+                _remove_obsolete_deferred_messages(
+                    manager_storage,
+                    team_id=team_id,
+                    counts=counts,
+                    persist_issues=_persist_issues,
+                    obsolete_classes=_STAGE6_OBSOLETE_DEFERRED_CLASSES,
+                    stage_label="stage-6",
                 )
             )
         if nats_issues and not stage_incremental_issues:

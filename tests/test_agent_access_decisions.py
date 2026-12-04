@@ -1159,3 +1159,88 @@ async def test_local_terminal_archived_and_unknown_task_handling(access_env, tmp
     )
     assert await access_request_runtime.handle_access_decision(worker2, decision=decision_gone) == "no_waiting_task"
 
+
+@pytest.mark.asyncio
+async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_failure(
+    access_env, tmp_path: Path
+) -> None:
+    """C10: a transient persistence failure rolls back blocker removal so redelivery never strands a WAITING task."""
+
+    worker = _make_agent(tmp_path, agent_id="agent-c10", task_id="task_c10")
+    request_id = await _pause_on_access_request(worker)
+    _people_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
+    # Simulate restart: live interrupted turn is gone; task waits on ACCESS_REQUEST_BLOCKER.
+    worker._interrupted_turn_sessions.clear()
+    worker.task_manager.task_state.task_queue.clear()
+
+    decision = DecodedAccessDecision(
+        request_id=request_id,
+        task_id="task_c10",
+        state="granted",
+        level="write",
+        lifetime="until_revoked",
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code=None,
+        refused_message=None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="ts-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
+    )
+
+    real_persist = worker.task_manager._persist_runtime_state
+    persist_calls = 0
+    fail_once = True
+
+    def _flaky_persist(*args: Any, **kwargs: Any) -> Any:
+        nonlocal persist_calls, fail_once
+        persist_calls += 1
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("transient sqlite busy")
+        return real_persist(*args, **kwargs)
+
+    worker.task_manager._persist_runtime_state = _flaky_persist  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="transient sqlite busy"):
+        await access_request_runtime.handle_access_decision(worker, decision=decision)
+
+    # Full rollback: blocker intact, state still WAITING, not queued, no directive left behind.
+    assert persist_calls == 1
+    blocker = worker.task_manager.task_state.human_interaction_blockers.get("task_c10")
+    assert blocker is not None and blocker.get("kind") == ACCESS_REQUEST_BLOCKER
+    assert worker.task_manager.get_task_info("task_c10").state == ProgressState.WAITING
+    assert "task_c10" not in worker.task_manager.task_state.task_queue
+    assert worker.task_manager.read_runtime_resume_directive("task_c10") is None
+
+    # JetStream redelivery succeeds in a single atomic _persist_runtime_state() call.
+    outcome = await access_request_runtime.handle_access_decision(worker, decision=decision)
+    assert outcome == "resumed_from_directive"
+    assert persist_calls == 2
+    assert "task_c10" not in worker.task_manager.task_state.human_interaction_blockers
+    assert worker.task_manager.get_task_info("task_c10").state == ProgressState.ACCEPTED
+    assert list(worker.task_manager.task_state.task_queue) == ["task_c10"]
+    assert request_id in (worker.task_manager.read_runtime_resume_directive("task_c10") or "")
+
+
+def test_legacy_access_request_resolved_removed_from_agent_and_deferred_exemption() -> None:
+    """A4: legacy AccessRequestResolvedV1 dispatch and deferred slot exemption are removed."""
+
+    from custom_agents.deferred_message_runtime import requires_execution_slot
+    from custom_agents.strands_agent import _is_legacy_moved_gateway_delivery
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+
+    assert not hasattr(access_request_runtime, "handle_access_request_resolved")
+    resolved = AccessRequestResolvedV1(message_id="m_legacy", team_id=TEAM, request_id="req_legacy")
+    envelope = MessageEnvelope(
+        msg_content=resolved,
+        msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="agent-1"),
+        msg_meta=MessageMeta(),
+    )
+    assert _is_legacy_moved_gateway_delivery(resolved, envelope.msg_meta, envelope.msg_header) is True
+    assert requires_execution_slot(envelope) is True

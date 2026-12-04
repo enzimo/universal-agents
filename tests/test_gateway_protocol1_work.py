@@ -2277,6 +2277,7 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     assert seen_envelopes == []
 
     from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
 
     step9_delivery = SimpleNamespace(
         envelope=MessageEnvelope(
@@ -2292,8 +2293,23 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     )
     asyncio.run(legacy_handler(step9_delivery))
     assert step9_delivery.ack.await_count == 1
+    assert seen_envelopes == []
+
+    step10_delivery = SimpleNamespace(
+        envelope=MessageEnvelope(
+            msg_content=ScheduledMessage(
+                schedule_id="sched_step10_1",
+                payload=Task(task_id="t_sched_10", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+            ),
+            msg_meta=MessageMeta(msg_correlation_id="corr_step10_1"),
+            msg_header=MessageHeader(from_agent_id="lead", to_routing_path="user_queue"),
+        ),
+        ack=AsyncMock(),
+    )
+    asyncio.run(legacy_handler(step10_delivery))
+    assert step10_delivery.ack.await_count == 1
     assert len(seen_envelopes) == 1
-    assert isinstance(seen_envelopes[0].msg_content, AccessRequestResolvedV1)
+    assert isinstance(seen_envelopes[0].msg_content, ScheduledMessage)
 
     # 4. PendingQueryRecord persists asking_agent_id and asking_agent_role across store reload,
     #    and answering a question from an ended non-lead worker closes it instead of routing to lead (C06).

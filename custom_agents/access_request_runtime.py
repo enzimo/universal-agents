@@ -52,11 +52,10 @@ from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     get_human_interaction_blocker,
 )
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1, AccessRequestStatus, AccessRequestV1
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_agents.task_state_transitions import resume_access_wait_from_directive
+from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
 from custom_messages.contracts.task_v1 import TaskSteering, access_interrupt_request_ids
 from custom_messages.enums import (
-    ProgressState,
     TaskHistoryImportance,
     TaskHistoryType,
     TaskSteeringStatus,
@@ -446,44 +445,6 @@ async def handle_access_decision(
     return await _resume_without_live_turn(agent, request)
 
 
-async def handle_access_request_resolved(
-    agent: Any, *, message: AccessRequestResolvedV1, msg_header: MessageHeader, msg_meta: MessageMeta
-) -> None:
-    """Temporary CP3 bridge for ``strands_agent.py``; removed in CP4 with legacy ``AccessRequestResolvedV1`` dispatch."""
-
-    del msg_header, msg_meta
-    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
-    from custom_agents.protocol1_control_work import DecodedAccessDecision
-
-    def _lookup() -> AccessRequestV1 | None:
-        try:
-            return runtime_requests(agent).service.store.get_request(message.request_id)
-        except AuthorizationOff:
-            return None
-
-    request = await agent.task_manager.operations_runtime.run(_lookup)
-    if request is None or not request.task_id:
-        return
-    synthetic = DecodedAccessDecision(
-        request_id=message.request_id,
-        task_id=str(request.task_id),
-        state=request.status.value if request.status is not AccessRequestStatus.WAITING else "waiting",
-        level=None,
-        lifetime=None,
-        expires_at=None,
-        note=None,
-        withdrawn_by=None,
-        refused_code=None,
-        refused_message=None,
-        decider=None,
-        sender_agent_id=None,
-        sender_runtime="legacy",
-        sender_is_team_services=True,
-        expires_at_frame=datetime.now(timezone.utc),
-    )
-    await handle_access_decision(agent, decision=synthetic)
-
-
 async def _resume_without_live_turn(
     agent: Any,
     request: AccessRequestV1,
@@ -492,8 +453,10 @@ async def _resume_without_live_turn(
 ) -> str:
     """After a restart the paused turn is gone; resume the task from a directive.
 
-    The work is queued for the retained drain, so a resumed turn never holds up
-    the decision's message handler or the scheduler loop.
+    Commits the directive append (when not already appended), ``ACCESS_REQUEST_BLOCKER``
+    removal, history entry, ``ProgressState.ACCEPTED`` transition, and front-of-queue
+    enqueue in a single atomic ``_persist_runtime_state()`` write (C10) so a crash or
+    transient DB error cannot strand a WAITING task across JetStream redelivery.
     """
 
     manager = agent.task_manager
@@ -514,24 +477,37 @@ async def _resume_without_live_turn(
         return "task_terminal"
     if await _batch_still_waiting(agent, request, waited):
         return "batch_waiting"
-    if not directive_already_appended:
-        directive = await _build_access_resume_directive(agent, request, waited)
-        # Recovery may already have saved a restart outcome the next turn must
-        # read. Resolving this access wait must not replace that information.
-        await run(manager.append_runtime_resume_directive, task_id, directive)
-    await run(partial(clear_human_interaction_blocker, manager), task_id)
-    await run(
-        manager.append_history_entry,
-        task_id,
-        "Access request decided; the task resumes.",
-        entry_type=TaskHistoryType.TASK_EVENT,
-        importance=TaskHistoryImportance.HIGH,
-        details={"event": "access_request_task_resume", "request_id": request.request_id, "status": request.status.value},
+    directive = (
+        None
+        if directive_already_appended
+        else await _build_access_resume_directive(agent, request, waited)
     )
-    await run(manager.update_main_task_state, task_id, ProgressState.ACCEPTED, datetime.now(timezone.utc).isoformat())
-    await run(manager.enqueue_task, task_id, front=True)
-    schedule_pending_work(agent)
-    return "resumed_from_directive"
+    outcome = await run(
+        partial(
+            resume_access_wait_from_directive,
+            manager,
+            task_id,
+            request_id=request.request_id,
+            directive=directive,
+            history="Access request decided; the task resumes.",
+            history_details={
+                "event": "access_request_task_resume",
+                "request_id": request.request_id,
+                "status": request.status.value,
+            },
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            front=True,
+        )
+    )
+    if outcome == "resumed_from_directive":
+        schedule_pending_work(agent)
+    elif outcome == "no_waiting_task":
+        logger.info(
+            "No task waits on this access decision. event=access_decision_no_waiting_task request_id=%s task_id=%s",
+            request.request_id,
+            task_id,
+        )
+    return str(outcome)
 
 
 # How often an agent looks for decided requests whose notice never arrived.
@@ -618,8 +594,8 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
         agent.id,
         ",".join(request_ids),
     )
-    await _resume_without_live_turn(agent, requests[-1])
-    return 1
+    outcome = await _resume_without_live_turn(agent, requests[-1])
+    return 1 if outcome == "resumed_from_directive" else 0
 
 
 def register_protocol1_access_decision_hook() -> None:
@@ -634,7 +610,6 @@ __all__ = [
     "ACCESS_DECISION_RESPONSE_KIND",
     "decision_response",
     "handle_access_decision",
-    "handle_access_request_resolved",
     "register_protocol1_access_decision_hook",
     "resume_decided_access_waits",
 ]

@@ -2219,8 +2219,10 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         Task(task_type=MessageMetaType.REQUEST, parent_task_id="root_1", problem_statement="subtask"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
-    # Step 8 refuses all TaskSteering (including on deleted .operational); Step 9 remains allowed.
+    # Step 8 refuses all TaskSteering (including on deleted .operational); Step 9 refuses
+    # AccessRequestResolvedV1; only Step 10 (ScheduledMessage) remains allowed.
     from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
 
@@ -2233,8 +2235,15 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         MessageMeta(requester_type=RequesterType.USER_REQUESTER),
         transport_subject=f"{TEAM}.operational",
     )
-    assert not _is_legacy_moved_gateway_delivery(
+    assert _is_legacy_moved_gateway_delivery(
         AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert not _is_legacy_moved_gateway_delivery(
+        ScheduledMessage(
+            schedule_id="sched_1",
+            payload=Task(task_id="t_sched", task_type=MessageMetaType.REQUEST, problem_statement="run"),
+        ),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
     )
 

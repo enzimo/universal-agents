@@ -38,8 +38,10 @@ from custom_transport.unexpected_close import UnexpectedCloseSignal
 
 
 def _sample_envelope(message_id: str = "msg-1") -> MessageEnvelope:
-    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
 
     return MessageEnvelope(
         msg_header=MessageHeader(
@@ -48,10 +50,9 @@ def _sample_envelope(message_id: str = "msg-1") -> MessageEnvelope:
             to_routing_path="agent_b",
         ),
         msg_meta=MessageMeta(),
-        msg_content=AccessRequestResolvedV1(
-            message_id=message_id,
-            team_id="team_1",
-            request_id=f"ping_{message_id}",
+        msg_content=ScheduledMessage(
+            schedule_id=f"sched_{message_id}",
+            payload=Task(task_id=f"task_{message_id}", task_type=MessageMetaType.REQUEST, problem_statement="ping"),
         ),
     )
 

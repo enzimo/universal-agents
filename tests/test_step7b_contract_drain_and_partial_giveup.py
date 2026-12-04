@@ -745,7 +745,7 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
     with pytest.raises(RuntimeError, match="moved to protocol 1"):
         await adapter.publish(envelope=stop_env, routing_key="lead_1")
 
-    # 4. Step 10 ScheduledMessage & Step 9 AccessRequestResolvedV1 remain allowed!
+    # 4. Step 9 AccessRequestResolvedV1 is now refused; only Step 10 ScheduledMessage remains allowed!
     sched_env = MessageEnvelope(
         msg_content=ScheduledMessage(
             schedule_id="sched_1",
@@ -758,14 +758,15 @@ async def test_a5_7b_legacy_wrapper_refusal_and_step8_step9_preservation() -> No
         msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
     )
     assert _is_legacy_moved_gateway_delivery(
+        access_env.msg_content, access_env.msg_meta, access_env.msg_header, transport_subject=f"{TEAM}.agent.lead_1.work"
+    ) is True
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=access_env, routing_key="lead_1")
+    assert _is_legacy_moved_gateway_delivery(
         sched_env.msg_content, sched_env.msg_meta, sched_env.msg_header, transport_subject=f"{TEAM}.agent.worker_1.work"
     ) is False
-    assert _is_legacy_moved_gateway_delivery(
-        access_env.msg_content, access_env.msg_meta, access_env.msg_header, transport_subject=f"{TEAM}.agent.lead_1.work"
-    ) is False
     await adapter.publish(envelope=sched_env, routing_key="worker_1")
-    await adapter.publish(envelope=access_env, routing_key="lead_1")
-    assert adapter.publish_subject.await_count == 2
+    assert adapter.publish_subject.await_count == 1
 
 
 @pytest.mark.asyncio

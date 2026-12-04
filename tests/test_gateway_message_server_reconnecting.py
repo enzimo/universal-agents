@@ -195,8 +195,10 @@ async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_c
         NatsGatewayManagerRuntime,
         NatsGatewayManagerRuntimeSettings,
     )
-    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
     from custom_transport.base import TransportClosedBeforeSendError
 
     # 1. Pre-send close on NatsGatewayManagerRuntime translates to GatewayMessageServerReconnecting,
@@ -208,10 +210,9 @@ async def test_pre_send_close_during_publish_wait_frees_thread_while_in_flight_c
         settings=NatsGatewayManagerRuntimeSettings.from_gateway_config(chat.config)
     )
     control_envelope = MessageEnvelope(
-        msg_content=AccessRequestResolvedV1(
-            message_id="msg_close_test",
-            team_id=chat.config.gateway.team_id,
-            request_id="req_close_test",
+        msg_content=ScheduledMessage(
+            schedule_id="sched_close_test",
+            payload=Task(task_id="t_close_test", task_type=MessageMetaType.REQUEST, problem_statement="run"),
         ),
         msg_header=MessageHeader(
             from_agent_id="gateway",
