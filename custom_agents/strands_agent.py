@@ -5007,6 +5007,7 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
+        from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
         from custom_agents.control_runtime import register_protocol1_stop_executor_hook
         from custom_agents.delegated_work_runtime import register_expired_delegation_hook
         from custom_agents.pool_intake import register_pool_ready_hook
@@ -5018,6 +5019,7 @@ class UniversalAgent(BaseModel):
         from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
         from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 
+        register_protocol1_access_decision_hook()
         register_protocol1_stop_executor_hook()
         register_protocol1_steering_hooks()
         register_protocol1_recovery_hooks()

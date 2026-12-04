@@ -4,12 +4,15 @@
 ``task_steering_runtime`` records an ``access_request`` blocker instead of
 asking the requester (``ACCESS_REQUEST_INTERRUPT_KIND``). This module:
 
-- **resumes** the task when the gateway reports a decision
-  (``AccessRequestResolvedV1``). The message carries only ids: the decision
-  is read from the access store and must belong to this agent and task. A
-  live interrupted turn gets its interrupt answered, so the paused
-  ``request_access`` call returns the decision; after a restart (no live
-  turn) the task resumes from a directive that states the decision;
+- **resumes** the task when ``team_services`` delivers a signed protocol 1
+  ``access.decision`` on ``work.control.<agent>`` (``handle_access_decision``).
+  The frame carries the recorded outcome (Decision 37), while trusted code
+  always re-reads ``AccessRequestV1`` from the access store and trusts only
+  what the access service recorded (so ``access.decision`` can never grant
+  anything unrecorded). A live interrupted turn persists its deterministic
+  recovery directive durably before JetStream ACK (matching Step 8 F6) and
+  stages its interrupt response; after a restart (no live turn) the task
+  resumes from the exact same directive text;
 - waits for **every** request of a batch: a workflow's batch of approvals
   pauses once for several requests (``ACCESS_REQUEST_IDS_KEY``), and the task
   resumes only after the last of them is decided (after a restart, its
@@ -18,13 +21,10 @@ asking the requester (``ACCESS_REQUEST_INTERRUPT_KIND``). This module:
 - **finds decisions whose notice never arrived** (``resume_decided_access_waits``,
   on the agent's scheduler pass): an agent's id is new after every restart, and
   a restarted agent of the same type takes over its predecessor's waiting tasks
-  (``runtime_recovery``). The gateway addresses the notice to the request's
-  ``requester_agent_id`` and does not resend it, so before 2026-10-04 such a
-  task waited forever while the reviewer believed it was approved. The check
-  points the task's requests at this agent (``AccessRepository.rebind_requests``)
-  so later notices arrive, and resumes the task when its requests are already
-  decided. A notice and the check may both see one decision; the second finds
-  no blocker and does nothing.
+  (``runtime_recovery``). The check points the task's requests at this agent
+  (``AccessRepository.rebind_requests``) so later notices arrive, and resumes
+  the task when its requests are already decided. A notice and the check may
+  both see one decision; the second finds no blocker and does nothing.
 
 A request belongs to an agent type and a task, not to one process: the
 notice is accepted when its request was made by this agent's type for a task
@@ -42,10 +42,11 @@ import json
 import logging
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from access_control.requests import refused_when_applied_text
 from custom_agents.pending_work_runtime import schedule_pending_work
+from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     clear_human_interaction_blocker,
@@ -62,17 +63,29 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 
+if TYPE_CHECKING:
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+
 logger = logging.getLogger(__name__)
 
 ACCESS_DECISION_RESPONSE_KIND = "access_request_decision"
 
+_EXPECTED_STATES_BY_STATUS: dict[AccessRequestStatus, frozenset[str]] = {
+    AccessRequestStatus.GRANTED: frozenset({"granted", "handed_down", "already_held"}),
+    AccessRequestStatus.DENIED: frozenset({"denied"}),
+    AccessRequestStatus.REFUSED: frozenset({"refused"}),
+    AccessRequestStatus.WITHDRAWN: frozenset({"withdrawn"}),
+}
+
 
 def decision_response(request: AccessRequestV1) -> dict[str, Any]:
-    """The interrupt answer: a wake-up signal; the tool re-reads the store.
+    """The interrupt answer: derived strictly from the stored ``AccessRequestV1`` (C04).
 
-    A request refused when applied also carries its reason, so a task resumed
-    from a directive after a restart (no tool call to re-read the store)
-    learns why nothing was granted.
+    Never includes wire-only fields absent on restart, so live recovery
+    directives and ``_resume_without_live_turn`` produce byte-identical strings
+    for exact-block deduplication in ``add_runtime_resume_directive``.
+    A request refused when applied carries its reason; a denied request with a
+    stored decision note carries that note.
     """
 
     response: dict[str, Any] = {
@@ -82,17 +95,56 @@ def decision_response(request: AccessRequestV1) -> dict[str, Any]:
     }
     if request.status is AccessRequestStatus.REFUSED:
         response["reason"] = refused_when_applied_text(request)
+    elif request.status is AccessRequestStatus.DENIED:
+        note = (request.decision_note or "").strip()
+        if note:
+            response["note"] = note
     return response
 
 
-def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None:
+def _matching_interrupt_session(agent: Any, task_id: str, request_id: str) -> tuple[Any | None, Any | None]:
     session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
     if session is None:
-        return None
-    return next(
+        return None, None
+    interrupt = next(
         (item for item in session.interrupts if request_id in access_interrupt_request_ids(item.reason)),
         None,
     )
+    if interrupt is None:
+        return None, None
+    return session, interrupt
+
+
+def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None:
+    _session, interrupt = _matching_interrupt_session(agent, task_id, request_id)
+    return interrupt
+
+
+def _processed_steering_ids(agent: Any) -> set[str]:
+    seen = getattr(agent, "_processed_task_steering_ids", None)
+    if not isinstance(seen, set):
+        seen = set()
+        agent._processed_task_steering_ids = seen
+    return seen
+
+
+def _pending_interrupt_responses(agent: Any) -> dict[str, TaskSteering]:
+    pending = getattr(agent, "_pending_interrupt_responses", None)
+    if not isinstance(pending, dict):
+        pending = {}
+        agent._pending_interrupt_responses = pending
+    return pending
+
+
+def _pending_takeover_from_holder(agent: Any, task_id: str) -> str | None:
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
+    if custody_coord is None or not callable(getattr(custody_coord, "pending_takeover_from_holder", None)):
+        return None
+    holder = custody_coord.pending_takeover_from_holder(task_id)
+    return str(holder) if holder else None
 
 
 def _still_waiting(agent: Any, request_ids: list[str]) -> list[str]:
@@ -154,13 +206,35 @@ async def _batch_still_waiting(agent: Any, request: AccessRequestV1, request_ids
     return bool(waiting)
 
 
-def _decided_request(agent: Any, message: AccessRequestResolvedV1) -> AccessRequestV1 | None:
-    """The decided request the message names, when it is this agent's; None otherwise (logged)."""
+async def _build_access_resume_directive(
+    agent: Any,
+    request: AccessRequestV1,
+    waited: list[str],
+) -> str:
+    """Build the deterministic resume directive shared by live recovery and restart resume (C04)."""
+
+    if len(waited) > 1:
+        decisions = await agent.task_manager.operations_runtime.run(partial(_batch_decisions, agent, waited))
+        return (
+            "The access requests this task paused for were decided while it was paused. Continue the task; "
+            "for each granted staged change call apply_change with its change_id (it finds its approved request). "
+            "Do not ask again for anything denied; ask again for a request refused when applied only with the "
+            "corrected target its reason names. Decisions: " + json.dumps(decisions, sort_keys=True)
+        )
+    return (
+        "Your access request was decided while this task was paused. Continue the task using this "
+        "decision; call the tool you needed again only if it was granted: "
+        + json.dumps(decision_response(request), sort_keys=True)
+    )
+
+
+def _decided_request_for_decision(agent: Any, decision: DecodedAccessDecision) -> AccessRequestV1 | None:
+    """Load and verify the stored ``AccessRequestV1`` named by ``decision`` (trusting only the store)."""
 
     from custom_agents.access_runtime import AuthorizationOff, runtime_requests
 
     try:
-        request = runtime_requests(agent).service.store.get_request(message.request_id)
+        request = runtime_requests(agent).service.store.get_request(decision.request_id)
     except AuthorizationOff:
         request = None
     problem = None
@@ -169,58 +243,253 @@ def _decided_request(agent: Any, message: AccessRequestResolvedV1) -> AccessRequ
     elif request.status is AccessRequestStatus.WAITING:
         problem = "still_waiting"
     elif request.requester_agent_type != getattr(agent, "named_agent_type", None) or not request.task_id:
-        # The task's own blocker or interrupt must also name the request
-        # (checked when resuming), so another agent of the type cannot resume it.
         problem = "not_this_agents_task"
+    elif str(request.task_id) != decision.task_id:
+        problem = "task_id_mismatch"
     if problem is not None:
         logger.warning(
-            "Ignored an access decision notice. event=access_decision_notice_ignored why=%s request_id=%s agent_id=%s",
+            "Ignored an access.decision notice. event=access_decision_notice_ignored "
+            "why=%s request_id=%s task_id=%s agent_id=%s",
             problem,
-            message.request_id,
+            decision.request_id,
+            decision.task_id,
             agent.id,
         )
         return None
+    assert request is not None
+    expected_states = _EXPECTED_STATES_BY_STATUS.get(request.status, frozenset())
+    if decision.state not in expected_states:
+        logger.warning(
+            "Wire access.decision state disagreed with stored AccessRequestV1 status; trusting the access store. "
+            "event=access_decision_state_mismatch request_id=%s task_id=%s wire_state=%s store_status=%s agent_id=%s",
+            request.request_id,
+            decision.task_id,
+            decision.state,
+            request.status.value,
+            agent.id,
+        )
     return request
+
+
+async def _clear_stale_access_blocker(agent: Any, task_id: str) -> None:
+    manager = agent.task_manager
+    run = manager.operations_runtime.run
+    blocker = await run(partial(get_human_interaction_blocker, manager), task_id)
+    if blocker and blocker.get("kind") == ACCESS_REQUEST_BLOCKER:
+        await run(partial(clear_human_interaction_blocker, manager), task_id)
+
+
+async def _resume_live_interrupt(
+    agent: Any,
+    request: AccessRequestV1,
+    *,
+    task_id: str,
+    session: Any,
+    interrupt: Any,
+) -> str:
+    """Durably persist the recovery directive, then stage the live interrupt answer (C04, Step 8 F6)."""
+
+    waited = access_interrupt_request_ids(interrupt.reason)
+    if await _batch_still_waiting(agent, request, waited):
+        return "batch_waiting"
+
+    dedupe_key = f"access_resume:{interrupt.interrupt_id}"
+    seen = _processed_steering_ids(agent)
+    if dedupe_key in seen or bool(getattr(session, "resuming", False)):
+        logger.info(
+            "Ignored duplicate access.decision for a live interrupt already resuming. "
+            "event=access_decision_duplicate_live_resume request_id=%s task_id=%s interrupt_id=%s resuming=%s",
+            request.request_id,
+            task_id,
+            interrupt.interrupt_id,
+            bool(getattr(session, "resuming", False)),
+        )
+        return "duplicate_live_resume"
+
+    manager = agent.task_manager
+    run = manager.operations_runtime.run
+    recovery_directive = await _build_access_resume_directive(agent, request, waited)
+    steering = TaskSteering(
+        steering_id=f"access_resume_{request.request_id}",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=task_id,
+        conversation_id=request.conversation_id,
+        target_agent_id=agent.id,
+        interrupt_responses=[{"interrupt_id": interrupt.interrupt_id, "response": decision_response(request)}],
+        status=TaskSteeringStatus.PENDING,
+        # One resume per pause: the last two decisions of a batch may both see the batch finished.
+        idempotency_key=dedupe_key,
+    )
+
+    # Persist the deterministic recovery directive and history entry BEFORE staging in-memory
+    # resume and BEFORE JetStream ACK (Step 8 F6), so a crash before _resume_interrupted_task_turn
+    # recovers the exact same directive on restart without stacking duplicates (C04).
+    await run(manager.append_runtime_resume_directive, task_id, recovery_directive)
+    await run(
+        manager.append_history_entry,
+        task_id,
+        "Access decision recorded for live resume.",
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={
+            "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
+            "steering_id": steering.steering_id,
+            "request_id": request.request_id,
+            "status": request.status.value,
+        },
+    )
+
+    current_session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    if current_session is None:
+        return await _resume_without_live_turn(agent, request, directive_already_appended=True)
+    if dedupe_key in seen or bool(getattr(current_session, "resuming", False)):
+        return "duplicate_live_resume"
+
+    current_session.pending_recovery_directive = recovery_directive
+    _pending_interrupt_responses(agent)[task_id] = steering
+    seen.add(dedupe_key)
+    schedule_pending_work(agent)
+    logger.info(
+        "Staged protocol 1 access.decision for live interrupt resume. "
+        "event=access_decision_live_resumed request_id=%s task_id=%s status=%s agent_id=%s",
+        request.request_id,
+        task_id,
+        request.status.value,
+        agent.id,
+    )
+    return "resumed_live"
+
+
+async def handle_access_decision(
+    agent: Any,
+    *,
+    decision: DecodedAccessDecision,
+    pending_takeover_from_holder: str | None = None,
+) -> str:
+    """Resume the task waiting on a verified protocol 1 ``access.decision`` (A3, C02, C04)."""
+
+    manager = agent.task_manager
+    run = manager.operations_runtime.run
+    request = await run(partial(_decided_request_for_decision, agent, decision))
+    if request is None:
+        return "ignored"
+
+    task_id = str(request.task_id)
+    task_info = await run(manager.get_task_info, task_id)
+    pending_holder = (
+        pending_takeover_from_holder
+        if pending_takeover_from_holder is not None
+        else _pending_takeover_from_holder(agent, task_id)
+    )
+    # C02: Check task_info and in-flight custody takeover BEFORE calling on_access_decided so a
+    # set_up_tools run is deferred while adoption restores task_info instead of being stopped.
+    if task_info is None and pending_holder is not None:
+        from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+        logger.info(
+            "Deferring access.decision while custody takeover adoption is in flight. "
+            "event=access_decision_deferred_pending_takeover request_id=%s task_id=%s from_holder=%s agent_id=%s",
+            request.request_id,
+            task_id,
+            pending_holder,
+            agent.id,
+        )
+        raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+
+    from custom_agents.tool_setup_run_runtime import on_access_decided
+
+    # A set_up_tools run waits for this request together with its setup pages.
+    if await on_access_decided(agent, request):
+        return "tool_setup_run_handled"
+
+    if task_info is None:
+        await _clear_stale_access_blocker(agent, task_id)
+        archived = await run(manager.get_task_from_db, task_id)
+        if archived is not None:
+            logger.info(
+                "Ignored access.decision for an archived task. "
+                "event=access_decision_task_terminal request_id=%s task_id=%s agent_id=%s",
+                request.request_id,
+                task_id,
+                agent.id,
+            )
+            return "task_terminal"
+        logger.info(
+            "No task waits on this access decision. event=access_decision_no_waiting_task request_id=%s task_id=%s",
+            request.request_id,
+            task_id,
+        )
+        return "no_waiting_task"
+
+    if await run(manager.is_terminal_state, task_info.state):
+        await _clear_stale_access_blocker(agent, task_id)
+        logger.info(
+            "Ignored access.decision for a terminal task. "
+            "event=access_decision_task_terminal request_id=%s task_id=%s state=%s agent_id=%s",
+            request.request_id,
+            task_id,
+            task_info.state.value,
+            agent.id,
+        )
+        return "task_terminal"
+
+    session, interrupt = _matching_interrupt_session(agent, task_id, request.request_id)
+    if session is not None and interrupt is not None:
+        return await _resume_live_interrupt(
+            agent,
+            request,
+            task_id=task_id,
+            session=session,
+            interrupt=interrupt,
+        )
+
+    return await _resume_without_live_turn(agent, request)
 
 
 async def handle_access_request_resolved(
     agent: Any, *, message: AccessRequestResolvedV1, msg_header: MessageHeader, msg_meta: MessageMeta
 ) -> None:
-    """Resume the task that waits on the decided request (see module docstring)."""
+    """Temporary CP3 bridge for ``strands_agent.py``; removed in CP4 with legacy ``AccessRequestResolvedV1`` dispatch."""
 
-    run = agent.task_manager.operations_runtime.run
-    request = await run(partial(_decided_request, agent, message))
-    if request is None:
+    del msg_header, msg_meta
+    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+
+    def _lookup() -> AccessRequestV1 | None:
+        try:
+            return runtime_requests(agent).service.store.get_request(message.request_id)
+        except AuthorizationOff:
+            return None
+
+    request = await agent.task_manager.operations_runtime.run(_lookup)
+    if request is None or not request.task_id:
         return
-    from custom_agents.tool_setup_run_runtime import on_access_decided
-
-    # A set_up_tools run waits for this request together with its setup pages.
-    if await on_access_decided(agent, request, msg_header, msg_meta):
-        return
-    task_id = str(request.task_id)
-    interrupt = _matching_interrupt(agent, task_id, request.request_id)
-    if interrupt is not None:
-        if await _batch_still_waiting(agent, request, access_interrupt_request_ids(interrupt.reason)):
-            return
-        from custom_agents.task_steering_runtime import handle_task_steering_message
-
-        steering = TaskSteering(
-            steering_id=f"access_resume_{request.request_id}",
-            steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-            target_task_id=task_id,
-            conversation_id=request.conversation_id,
-            target_agent_id=agent.id,
-            interrupt_responses=[{"interrupt_id": interrupt.interrupt_id, "response": decision_response(request)}],
-            status=TaskSteeringStatus.PENDING,
-            # One resume per pause: the last two decisions of a batch may both see the batch finished.
-            idempotency_key=f"access_resume:{interrupt.interrupt_id}",
-        )
-        await handle_task_steering_message(agent, steering=steering, msg_header=msg_header, msg_meta=msg_meta)
-        return
-    await _resume_without_live_turn(agent, request)
+    synthetic = DecodedAccessDecision(
+        request_id=message.request_id,
+        task_id=str(request.task_id),
+        state=request.status.value if request.status is not AccessRequestStatus.WAITING else "waiting",
+        level=None,
+        lifetime=None,
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code=None,
+        refused_message=None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="legacy",
+        sender_is_team_services=True,
+        expires_at_frame=datetime.now(timezone.utc),
+    )
+    await handle_access_decision(agent, decision=synthetic)
 
 
-async def _resume_without_live_turn(agent: Any, request: AccessRequestV1) -> None:
+async def _resume_without_live_turn(
+    agent: Any,
+    request: AccessRequestV1,
+    *,
+    directive_already_appended: bool = False,
+) -> str:
     """After a restart the paused turn is gone; resume the task from a directive.
 
     The work is queued for the retained drain, so a resumed turn never holds up
@@ -238,30 +507,18 @@ async def _resume_without_live_turn(agent: Any, request: AccessRequestV1) -> Non
             request.request_id,
             task_id,
         )
-        return
+        return "no_waiting_task"
     task_info = await run(manager.get_task_info, task_id)
     if task_info is None or await run(manager.is_terminal_state, task_info.state):
         await run(partial(clear_human_interaction_blocker, manager), task_id)
-        return
+        return "task_terminal"
     if await _batch_still_waiting(agent, request, waited):
-        return
-    if len(waited) > 1:
-        decisions = await run(partial(_batch_decisions, agent, waited))
-        directive = (
-            "The access requests this task paused for were decided while it was paused. Continue the task; "
-            "for each granted staged change call apply_change with its change_id (it finds its approved request). "
-            "Do not ask again for anything denied; ask again for a request refused when applied only with the "
-            "corrected target its reason names. Decisions: " + json.dumps(decisions, sort_keys=True)
-        )
-    else:
-        directive = (
-            "Your access request was decided while this task was paused. Continue the task using this "
-            "decision; call the tool you needed again only if it was granted: "
-            + json.dumps(decision_response(request), sort_keys=True)
-        )
-    # Recovery may already have saved a restart outcome the next turn must
-    # read. Resolving this access wait must not replace that information.
-    await run(manager.append_runtime_resume_directive, task_id, directive)
+        return "batch_waiting"
+    if not directive_already_appended:
+        directive = await _build_access_resume_directive(agent, request, waited)
+        # Recovery may already have saved a restart outcome the next turn must
+        # read. Resolving this access wait must not replace that information.
+        await run(manager.append_runtime_resume_directive, task_id, directive)
     await run(partial(clear_human_interaction_blocker, manager), task_id)
     await run(
         manager.append_history_entry,
@@ -274,6 +531,7 @@ async def _resume_without_live_turn(agent: Any, request: AccessRequestV1) -> Non
     await run(manager.update_main_task_state, task_id, ProgressState.ACCEPTED, datetime.now(timezone.utc).isoformat())
     await run(manager.enqueue_task, task_id, front=True)
     schedule_pending_work(agent)
+    return "resumed_from_directive"
 
 
 # How often an agent looks for decided requests whose notice never arrived.
@@ -364,8 +622,19 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
     return 1
 
 
+def register_protocol1_access_decision_hook() -> None:
+    """Register ``handle_access_decision`` for protocol 1 ``access.decision`` without a module cycle."""
+
+    from custom_agents.protocol1_control_work import register_access_decision_handler
+
+    register_access_decision_handler(handle_access_decision)
+
+
 __all__ = [
     "ACCESS_DECISION_RESPONSE_KIND",
     "decision_response",
+    "handle_access_decision",
     "handle_access_request_resolved",
+    "register_protocol1_access_decision_hook",
+    "resume_decided_access_waits",
 ]

@@ -644,7 +644,9 @@ def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) ->
         )
 
 
-async def on_access_decided(agent: Any, request: AccessRequestV1, header: Any, meta: Any) -> bool:
+async def on_access_decided(
+    agent: Any, request: AccessRequestV1, header: Any = None, meta: Any = None
+) -> bool:
     """Apply a decision on one of a run's access requests; False when no run waits for it."""
 
     if not request.task_id:

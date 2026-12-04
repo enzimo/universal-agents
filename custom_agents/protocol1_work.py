@@ -86,12 +86,14 @@ from custom_messages.wire.models import (
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
 from custom_messages.wire.values import parse_timestamp
 from custom_agents.protocol1_control_work import (
+    DecodedAccessDecision,
     DecodedTaskSteer,
     DecodedTaskStop,
     Protocol1ControlCoordinator,
     apply_protocol1_task_steer,
     build_task_steer_body,
     build_task_stop_body,
+    decode_access_decision,
     decode_task_steer,
     decode_task_stop,
     send_compensating_cancelled_result,
@@ -1556,6 +1558,10 @@ TaskSteerHandler = Callable[
     [DecodedTaskSteer, VerifiedFrame, ReplayAdmission],
     Awaitable[ReplayStatus],
 ]
+AccessDecisionHandler = Callable[
+    [DecodedAccessDecision, VerifiedFrame, ReplayAdmission, Optional[str]],
+    Awaitable[ReplayStatus],
+]
 TaskAnswerAuthorizer = Callable[[VerifiedFrame, DecodedProtocol1TaskAnswer], Any]
 ControlDeliveryHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 AgentLoopRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
@@ -1611,6 +1617,7 @@ class AgentProtocol1WorkBridge:
         on_custody_moved: Optional[CustodyMovedHandler] = None,
         on_task_stop: Optional[TaskStopHandler] = None,
         on_task_steer: Optional[TaskSteerHandler] = None,
+        on_access_decision: Optional[AccessDecisionHandler] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
         custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
@@ -1664,6 +1671,7 @@ class AgentProtocol1WorkBridge:
         self._on_custody_moved = on_custody_moved
         self._on_task_stop = on_task_stop
         self._on_task_steer = on_task_steer
+        self._on_access_decision = on_access_decision
         self._on_control_delivery = on_control_delivery
         self._custody_decide_sender = custody_decide_sender
         self._custody_row_lookup = custody_row_lookup
@@ -1945,6 +1953,19 @@ class AgentProtocol1WorkBridge:
                 steer_handler = self._on_task_steer
                 return await self._invoke_on_agent_loop(
                     lambda: steer_handler(decoded_steer, delivery.verified, delivery.admission)
+                )
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+        if kind == "access.decision":
+            decoded_decision = decode_access_decision(delivery.verified)
+            if self._on_access_decision is not None:
+                decision_handler = self._on_access_decision
+                return await self._invoke_on_agent_loop(
+                    lambda: decision_handler(
+                        decoded_decision,
+                        delivery.verified,
+                        delivery.admission,
+                        taken_over_from_agent_id,
+                    )
                 )
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "delivery.refused":
@@ -4918,6 +4939,7 @@ def create_agent_protocol1_work_bridge(
     on_custody_moved: Optional[CustodyMovedHandler] = None,
     on_task_stop: Optional[TaskStopHandler] = None,
     on_task_steer: Optional[TaskSteerHandler] = None,
+    on_access_decision: Optional[AccessDecisionHandler] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
     custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
@@ -4998,6 +5020,7 @@ def create_agent_protocol1_work_bridge(
         on_custody_moved=on_custody_moved,
         on_task_stop=on_task_stop,
         on_task_steer=on_task_steer,
+        on_access_decision=on_access_decision,
         on_control_delivery=on_control_delivery,
         custody_decide_sender=custody_decide_sender,
         custody_row_lookup=custody_row_lookup,
@@ -7231,6 +7254,22 @@ def build_agent_protocol1_work_bridge(
         )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
+    async def _handle_access_decision(
+        decoded: DecodedAccessDecision,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        await control_coordinator.handle_access_decision(
+            decoded,
+            verified,
+            agent=agent,
+            team_id=team_id,
+            team_custody_repo=team_custody_repo,
+            taken_over_from_agent_id=taken_over_from_agent_id,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
     async def _admit_credential_form_result(
         decoded: DecodedProtocol1CredentialFormResult,
         replay_admission: ReplayAdmission,
@@ -7374,6 +7413,7 @@ def build_agent_protocol1_work_bridge(
         on_task_account=_handle_task_account,
         on_task_stop=_handle_task_stop,
         on_task_steer=_handle_task_steer,
+        on_access_decision=_handle_access_decision,
         custody_decide_sender=_send_custody_decide_body,
         custody_row_lookup=_lookup_custody_row,
         adopt_approved_takeover=_adopt_approved_takeover,
@@ -7396,6 +7436,7 @@ def build_agent_protocol1_work_bridge(
 
 
 __all__ = [
+    "AccessDecisionHandler",
     "AgentLoopRunner",
     "AgentProtocol1WorkBridge",
     "AgentTaskQuestionHandler",

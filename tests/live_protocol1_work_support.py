@@ -909,9 +909,11 @@ async def start_live_agent_protocol1_work(
             schedule_pending_work(agent)
 
     if subscribe_control or enable_custody:
+        from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
         from custom_agents.control_runtime import register_protocol1_stop_executor_hook
         from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 
+        register_protocol1_access_decision_hook()
         register_protocol1_stop_executor_hook()
         register_protocol1_steering_hooks()
 
