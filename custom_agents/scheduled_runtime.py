@@ -48,7 +48,6 @@ from custom_agents.schedule_installation import prepare_install
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.stuck_tasks import report_stuck_tasks
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS, observe_liveness
-from custom_agents.dead_letter_watch import report_dead_letters
 from custom_agents.storage_usage_runtime import keep_storage_usage_measured
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.access_request_runtime import resume_decided_access_waits
@@ -2002,8 +2001,6 @@ async def _scheduler_pass(
     await report_failing_scheduled_runs(agent)
     observe_liveness(agent)
     await report_stuck_tasks(agent)
-    # Tell administrators about messages set aside since the last pass.
-    await report_dead_letters(agent)
     # The team lead measures people's stored data in a task of its own, at start
     # and daily, whatever the maintenance schedules are set to.
     keep_storage_usage_measured(agent)

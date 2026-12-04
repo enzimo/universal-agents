@@ -1995,8 +1995,6 @@ def test_launch_headless_main_wires_converter_hook_and_isolates_legacy_keys(
         monkeypatch.delenv(f"{removed}_FILE", raising=False)
     monkeypatch.setattr(_sys, "argv", ["launch_headless.py", "--config", str(config.config_path), "--env", str(env_file)])
     monkeypatch.setattr(launch_headless_module, "MessageServices", _FakeMessageServices)
-    monkeypatch.setattr(launch_headless_module, "run_nats_consumer_preflight", lambda **_: None)
-    monkeypatch.setattr(launch_headless_module, "prepare_message_streams_before_services", lambda *a, **kw: True)
     monkeypatch.setattr(launch_headless_module, "validate_memory_graph_embedding_preflight", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_managed_sealbox_service", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_openshell_gateway", lambda *a, **kw: None)

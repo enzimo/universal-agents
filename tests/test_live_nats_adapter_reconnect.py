@@ -270,9 +270,6 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
             consumer_role="worker_mailbox",
             fetch_policy=FetchPolicy.CONTINUOUS,
         )
-        # Populate the dead-letter subscription cache on the real server.
-        assert await adapter.fetch_dead_letters(consumer_route="dead_letter_watch", timeout_seconds=0.1) == []
-        assert len(adapter._dead_letter_subscriptions) == 1
 
         # Rotate credentials on the live server via SIGHUP.
         server.write_config(user="agent", password="secret-2")
@@ -286,7 +283,6 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
             "authorization violation" in str(unexpected_closes[0]).lower()
         )
         assert adapter.connected is False
-        assert adapter._dead_letter_subscriptions == {}
         runner_task = handle.raw_subscription.task
         assert runner_task is not None
         await asyncio.wait_for(runner_task, timeout=5.0)

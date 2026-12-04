@@ -869,7 +869,6 @@ NATS_CLIENT_MODULES = {
     "custom_transport/nats_adapter.py": "the transport adapter: publishing, delivery, object store",
     "custom_transport/jetstream_account.py": "the raw account information request, for what the streams set aside",
     "custom_transport/nats_pull.py": "pull consumers for queued work",
-    "custom_transport/nats_consumer_reconciler.py": "removes consumers the topology no longer names",
     "custom_transport/nats_topology.py": "creates and updates the streams",
     "custom_transport/protocol1/live.py": "protocol 1 requests, replies and served addresses",
     "custom_transport/protocol1/blobs.py": "protocol 1 UA1_BLOBS object store reads, writes, deletes and orphan sweeps via JetStream APIs without rollups or consumers",
@@ -1096,8 +1095,6 @@ _RETIRED_GATEWAY_COMMAND_NAMES = ("RetiredGatewayCommand", "RETIRED_GATEWAY_COMM
 _RETIRED_GATEWAY_COMMAND_READERS = {
     "custom_messages/contracts/control_v1.py",
     "custom_messages/contracts/envelope_v1.py",
-    "custom_agents/retired_gateway_commands.py",
-    "custom_agents/strands_agent.py",
 }
 
 

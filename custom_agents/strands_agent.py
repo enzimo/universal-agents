@@ -11,7 +11,6 @@ This module provides the UniversalAgent class, which:
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import divert_request_during_wind_down, is_winding_down
 from custom_agents.task_queue_notifications import QueuePressureNotifications
-from custom_agents.dead_letter_watch import DeadLetterWatchState
 from custom_agents.task_admission_runtime import handle_busy_delivery
 from custom_agents.task_context_runtime import sign_memory_review
 from custom_agents.delegated_work_runtime import send_rejection_claim
@@ -291,7 +290,6 @@ from custom_messages.contracts.control_v1 import (
     ControlInstruction,
     ManagerRuntimeWorkCommand,
     PersonStandingCommandV1,
-    RetiredGatewayCommand,
 )
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
@@ -1274,11 +1272,6 @@ class UniversalAgent(BaseModel):
     # Refusals before a start record, in a row per worker type; the controller
     # reports the type's start problem from the second on.
     _pool_refusals_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
-    # When the team lead removes gone workers' NATS consumers again (monotonic
-    # time), or None when no further sweep is needed (custom_agents.worker_consumer_cleanup).
-    _worker_consumer_sweep_at: Optional[float] = PrivateAttr(default=None)
-    # When the lead next reads its work stream's consumer count (same module).
-    _stream_capacity_check_at: Optional[float] = PrivateAttr(default=None)
     _worker_pool_snapshot: Dict[str, Any] = PrivateAttr(default_factory=dict)
     # While a model provider refuses calls, the worker holds its task, takes no
     # new work and retries after this monotonic time (custom_agents.provider_limits).
@@ -2632,7 +2625,6 @@ class UniversalAgent(BaseModel):
 
     _queue_pressure_notifications: QueuePressureNotifications = PrivateAttr(default_factory=QueuePressureNotifications)
 
-    _dead_letter_watch: DeadLetterWatchState = PrivateAttr(default_factory=DeadLetterWatchState)
 
     _agent_state_io: BlockingIOLane = PrivateAttr(default_factory=BlockingIOLane)
 
@@ -4109,17 +4101,6 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, AgentStatus):
             self._ignore_agent_status(msg_content, msg_header, msg_meta)
-        elif isinstance(msg_content, RetiredGatewayCommand):
-            # A 0.9 gateway's command queued before an in-place upgrade: the person is
-            # told it was not carried out (custom_agents.retired_gateway_commands).
-            from custom_agents.retired_gateway_commands import answer_retired_gateway_command
-
-            await answer_retired_gateway_command(
-                self,
-                command=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-            )
         elif isinstance(msg_content, TaskSteering):
             await handle_task_steering_message(
                 self,
@@ -4801,13 +4782,6 @@ class UniversalAgent(BaseModel):
                 storage_settings=self.task_manager.storage_settings,
             )
             self._scheduler_wake = asyncio.Event()
-            if self.is_team_lead and getattr(self, "_local_team_runtime", None) is not None:
-                # Before the lead's own consumers and before anything can start
-                # a worker: leftovers of gone workers can fill the work stream's
-                # consumer limit (custom_agents.worker_consumer_cleanup).
-                from custom_agents.worker_consumer_cleanup import sweep_worker_consumers_at_start
-
-                await sweep_worker_consumers_at_start(self)
             direct_durable = self._nats_mapper().durable_name(f"agent_{self.id}")
             await adapter.subscribe_route(
                 name=f"{self.id}:direct",

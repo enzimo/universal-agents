@@ -459,18 +459,12 @@ def test_gateway_only_call_sites_refuse_scheduler_tokens_even_for_admins_c04(mon
     )
 
     with use_process_verifier(verifier):
-        # 1. manager_control_runtime.verified_command_person
         dummy_logger = SimpleNamespace(warning=lambda *a, **k: None)
         agent = SimpleNamespace(id="lead_1", team_id=tv.TEAM, _logger=dummy_logger)
         meta_sched = MessageMeta(gateway_context=GatewayContext(task_context=sched_admin_token))
-        person, refusal = manager_control_runtime.verified_command_person(agent, meta_sched)
-        assert person is None and refusal == "sender_not_gateway"
-
         meta_gw = MessageMeta(gateway_context=GatewayContext(task_context=gw_admin_token))
-        person_ok, refusal_ok = manager_control_runtime.verified_command_person(agent, meta_gw)
-        assert refusal_ok is None and person_ok is not None and person_ok.canonical_user_id == "usr_admin"
 
-        # 2. working_requests.turn_request_id
+        # 1. working_requests.turn_request_id
         tasks = SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(meta=meta_sched if tid == "t_s" else meta_gw))
         wr_agent = SimpleNamespace(id="lead_1", task_manager=tasks, _running_turns={})
         monkeypatch.setattr(

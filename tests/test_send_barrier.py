@@ -142,31 +142,6 @@ async def test_withdrawals_and_set_aside_copies_wait_for_the_barrier(events):
 
 
 @pytest.mark.asyncio
-async def test_acknowledging_a_reported_set_aside_message_waits_for_the_barrier(events):
-    from custom_transport.dead_letters import HEADER_COPY_ID
-
-    adapter = _connected(events)
-    message = _Message(events)
-    message.headers = {HEADER_COPY_ID: "copy-1"}
-
-    async def fetch(batch, timeout=None):
-        return [message]
-
-    adapter._dead_letter_subscriptions[adapter.mapper.durable_name("dead_letter_watch")] = SimpleNamespace(
-        fetch=fetch
-    )
-
-    async def consumer_info(stream, durable):
-        return SimpleNamespace(num_pending=1, num_ack_pending=0)
-
-    adapter._js.consumer_info = consumer_info
-    [record] = await adapter.fetch_dead_letters(consumer_route="dead_letter_watch")
-    await record.ack()
-
-    assert events == ["barrier", "msg.ack"]
-
-
-@pytest.mark.asyncio
 async def test_without_a_barrier_the_process_sends_at_once(monkeypatch):
     monkeypatch.setattr(send_barrier, "_BEFORE_SEND", None)
     await send_barrier.before_send()  # the gateway, the broker: commits were flushed when made

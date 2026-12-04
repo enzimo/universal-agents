@@ -45,7 +45,6 @@ from custom_transport.dead_letters import (
     HEADER_RELEASE,
     HEADER_SET_ASIDE_AT,
     REASON_UNDECODABLE,
-    DeadLetterRecord,
     StoppedReceiver,
 )
 from custom_transport.jetstream_account import reported_bytes, request_account_info
@@ -61,8 +60,6 @@ from custom_transport.nats_pull import (
     ensure_pull_consumer,
     return_or_end,
 )
-from custom_transport.nats_consumer_reconciler import AgentConsumer, NatsConsumerReconciler
-from custom_transport.nats_consumer_state import StreamConsumerCapacity, server_version_of
 from custom_transport.nats_topology import NatsStreamTopology, NatsTopologyMismatch
 from custom_transport.send_barrier import before_send
 from custom_transport.subjects import NatsSubjectMapper
@@ -561,8 +558,6 @@ class NatsTransportAdapter:
         self._lifecycle = _ConnectionLifecycle()
         # Receive loops that ended without being asked to (custom_transport.nats_pull).
         self._stopped_receivers: dict[str, StoppedReceiver] = {}
-        # The team lead's binding to the dead-letter stream (fetch_dead_letters).
-        self._dead_letter_subscriptions: dict[str, Any] = {}
 
     def set_unexpected_close_handler(
         self, handler: Optional[UnexpectedCloseHandler]
@@ -691,23 +686,6 @@ class NatsTransportAdapter:
                 await self.close()
             raise
 
-    async def _drop_dead_letter_subscription(self, durable: str) -> None:
-        subscription = self._dead_letter_subscriptions.pop(durable, None)
-        if subscription is None:
-            return
-        unsubscribe = getattr(subscription, "unsubscribe", None)
-        if unsubscribe is None:
-            return
-        with contextlib.suppress(Exception):
-            result = unsubscribe()
-            if inspect.isawaitable(result):
-                await result
-
-    async def _clear_dead_letter_subscriptions(self) -> None:
-        durables = list(self._dead_letter_subscriptions)
-        for durable in durables:
-            await self._drop_dead_letter_subscription(durable)
-
     async def close(self) -> None:
         lifecycle = self._lifecycle
         lifecycle.deliberate_close = True
@@ -736,7 +714,6 @@ class NatsTransportAdapter:
         nc = self._nc
         if nc is None:
             self._subscriptions.clear()
-            await self._clear_dead_letter_subscriptions()
             self._js = None
             return
         self._closing = True
@@ -758,7 +735,6 @@ class NatsTransportAdapter:
             for callback in callbacks:
                 callback.cancel()
             await asyncio.gather(*callbacks, return_exceptions=True)
-            await self._clear_dead_letter_subscriptions()
             await self._delete_process_consumers(subscriptions)
             self._subscriptions.clear()
             with contextlib.suppress(Exception):
@@ -786,7 +762,6 @@ class NatsTransportAdapter:
                     await nc.close()
         finally:
             self._subscriptions.clear()
-            self._dead_letter_subscriptions.clear()
             self._nc = None
             self._js = None
             self._closing = False
@@ -1188,7 +1163,6 @@ class NatsTransportAdapter:
             lifecycle.reconnect_attempts,
             format_error_summary(last_error),
         )
-        self._dead_letter_subscriptions.clear()
         handler = self._on_unexpected_close
         if handler is None:
             return
@@ -1353,42 +1327,6 @@ class NatsTransportAdapter:
             return await js.publish(subject, body, headers=headers)
         await nc.publish(subject, body, headers=headers)
         return None
-
-    # -- agents' own consumers ----------------------------------------------
-
-    def _consumer_reconciler(self) -> NatsConsumerReconciler:
-        return NatsConsumerReconciler(
-            jetstream=self._js,
-            mapper=self.mapper,
-            logger=self._logger,
-            server_version=server_version_of(self._nc),
-        )
-
-    async def agent_consumers(self) -> tuple[AgentConsumer, ...]:
-        """Every agent's mailbox and control consumer of this team on the work stream.
-
-        Empty before the adapter connects. See
-        ``NatsConsumerReconciler.agent_consumers``; the team lead removes the
-        ones whose agent is gone (``custom_agents.worker_consumer_cleanup``).
-        """
-
-        if self._js is None:
-            return ()
-        return await self._consumer_reconciler().agent_consumers()
-
-    async def stream_consumer_capacity(self) -> StreamConsumerCapacity | None:
-        """The team work stream's consumer count and enforced limit (``NatsConsumerReconciler.stream_capacity``)."""
-
-        if self._js is None:
-            return None
-        return await self._consumer_reconciler().stream_capacity()
-
-    async def delete_agent_consumers(self, consumers: Iterable[AgentConsumer], *, reason: str) -> int:
-        """Delete these agent consumers (``NatsConsumerReconciler.delete_agent_consumers``)."""
-
-        if self._js is None:
-            return 0
-        return await self._consumer_reconciler().delete_agent_consumers(consumers, reason=reason)
 
     # -- worker queues ------------------------------------------------------
 
@@ -2118,76 +2056,6 @@ class NatsTransportAdapter:
         """Receive loops of this adapter that ended without being asked to."""
 
         return tuple(self._stopped_receivers.values())
-
-    async def fetch_dead_letters(
-        self, *, consumer_route: str, batch: int = 20, timeout_seconds: float = 0.5
-    ) -> list[DeadLetterRecord]:
-        """New set-aside messages for one durable reader (the team lead's watch).
-
-        The reader acknowledges each record after it told people, so a record
-        whose report failed comes back on the next call. Records carry
-        identifiers only (``DeadLetterRecord``). It never connects: the agent's
-        start does, and until then there is nothing to read.
-        """
-
-        if self._js is None:
-            return []
-        stream = self.mapper.dead_letter_stream_name()
-        durable = self.mapper.durable_name(consumer_route)
-        subscription = self._dead_letter_subscriptions.get(durable)
-        if subscription is None:
-            config = self._consumer_config(
-                durable_name=durable,
-                filter_subject=self.mapper.dead_letter_notice_subjects(),
-                consumer_scope=ConsumerScope.ROUTE,
-                consumer_role=consumer_route,
-                owner_agent_id=None,
-                ack_wait_seconds=float(self.config.pool_ack_wait_seconds),
-                # A report that keeps failing must still be retried.
-                max_deliver=-1,
-            )
-            await ensure_pull_consumer(self._js, stream_name=stream, config=config, logger=self._logger)
-            subscription = await self._js.pull_subscribe_bind(durable=durable, stream=stream)
-            self._dead_letter_subscriptions[durable] = subscription
-        try:
-            # The reader runs on every scheduler pass, and a fetch from an empty
-            # stream waits its whole timeout; one quick question avoids that.
-            info = await self._js.consumer_info(stream, durable)
-        except Exception:
-            # Bind again next time (the consumer may have been deleted).
-            await self._drop_dead_letter_subscription(durable)
-            raise
-        if not (info.num_pending or info.num_ack_pending):
-            return []
-        try:
-            messages = await subscription.fetch(batch, timeout=timeout_seconds)
-        except TimeoutError:
-            return []
-        except Exception:
-            await self._drop_dead_letter_subscription(durable)
-            raise
-        records = []
-        for message in messages:
-            try:
-                sequence = int(message.metadata.sequence.stream)
-                waiting_after = int(message.metadata.num_pending or 0)
-            except Exception:
-                sequence, waiting_after = 0, 0
-
-            async def ack_after_barrier(message: Any = message) -> None:
-                # The notice the reader stored about it is on the disk first.
-                await before_send()
-                await message.ack()
-
-            records.append(
-                DeadLetterRecord.from_headers(
-                    dict(getattr(message, "headers", None) or {}),
-                    stream_sequence=sequence,
-                    ack=ack_after_barrier,
-                    waiting_after=waiting_after,
-                )
-            )
-        return records
 
     def _delivery_from_msg(
         self,

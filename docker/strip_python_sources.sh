@@ -24,7 +24,6 @@ required_entrypoints=(
   "${app_root}/custom_tools/code_sandbox_exec.py"
   "${app_root}/docker/run_bundle.py"
   "${app_root}/docker/launch_headless.py"
-  "${app_root}/scripts/reconcile_nats_consumers.py"
 )
 missing_compiled=()
 for source_path in "${required_entrypoints[@]}"; do

@@ -2387,7 +2387,8 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     (1) notify_user(target='default') during an interactive Web Chat task routes to the owner's
         configured default target (Telegram), not the active interactive Web Chat thread;
     (2) notify_user with no active task delivers to the owner's default target without ValueError;
-    (3) dead_letter_watch emits person.notify with recipient={'type': 'administrators'};
+    (3) send_agent_outbound(..., for_administrators=True) emits person.notify with
+        recipient={'type': 'administrators'};
     (4) configured_owner_route fallback (stuck_tasks/stuck_schedules/task_queue_notifications)
         delivers via the owner's opaque default delivery_ref;
     (5) another person's task cannot deliver a person.notify to the owner's default target."""
@@ -2403,25 +2404,17 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_agents.dead_letter_watch import DeadLetterWatchState, report_dead_letters
     from custom_agents.instance_delivery_context import configured_owner_route
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
     from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.delivery_v1 import UserNotification
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.wire.frame import verify_frame
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
-    from custom_transport.dead_letters import (
-        HEADER_COPY_ID,
-        HEADER_MESSAGE_CLASS,
-        HEADER_REASON,
-        HEADER_RECEIVER,
-        REASON_UNDECODABLE,
-        DeadLetterRecord,
-    )
-    from custom_transport.subjects import NatsSubjectMapper
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
     from runtime_settings.instance_layout import InstanceLayout
@@ -2619,7 +2612,6 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         _runtime_loop=asyncio.get_running_loop(),
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _dead_letter_watch=DeadLetterWatchState(),
         _logger=logging.getLogger("test.c48.lead"),
     )
 
@@ -2670,34 +2662,22 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         "42",
     )
 
-    # 3. dead_letter_watch admin notice -> person.notify with recipient={'type': 'administrators'}.
-    acked: list[int] = []
-
-    async def _ack_copy() -> None:
-        acked.append(1)
-
-    dlq_record = DeadLetterRecord.from_headers(
-        {
-            HEADER_COPY_ID: "copy-c48-1",
-            HEADER_REASON: REASON_UNDECODABLE,
-            HEADER_MESSAGE_CLASS: "FutureMessageV9",
-            HEADER_RECEIVER: "mailbox",
-            "UA-Release": "0.10.0",
-            "UA-Dead-Lettered-At": "2026-11-29T00:00:00+00:00",
-            "message_id": "m-c48-1",
-        },
-        stream_sequence=1,
-        ack=_ack_copy,
-        waiting_after=0,
+    # 3. Administrator notice -> person.notify with recipient={'type': 'administrators'}.
+    admin_env = MessageEnvelope(
+        msg_content=UserNotification(
+            text="1 message was set aside.",
+            urgency="urgent",
+            reason="messages_set_aside",
+        ),
+        msg_header=MessageHeader(from_agent_id=lead.id, to_routing_path=config.manager.response_queue_name),
+        msg_meta=MessageMeta(msg_correlation_id="admin_c48_1"),
     )
-    dlq_adapter = SimpleNamespace(
-        connected=True,
-        fetch_dead_letters=AsyncMock(return_value=[dlq_record]),
-        mapper=NatsSubjectMapper(team_id=TEAM),
+    await send_agent_outbound(
+        lead,
+        message=admin_env,
+        routing_key=config.manager.response_queue_name,
+        for_administrators=True,
     )
-    lead._ensure_nats_transport_adapter = lambda: dlq_adapter
-    await report_dead_letters(lead)
-    assert acked == [1]
     body3 = await _pump_last_edge_frame()
     assert body3["recipient"] == {"type": "administrators"}
     assert body3["reason"] == {"source": "code", "code": "messages_set_aside"}
@@ -2776,7 +2756,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
       the SQLite CLI session row untouched with channel_name='cli', and subsequent task.result
       for that CLI task still delivers to cli.
     - C55: after the initial configured owner is demoted to non-admin while another administrator
-      is active, dead_letter_watch over protocol 1 still emits person.notify(recipient={'type':
+      is active, an administrator person.notify over protocol 1 still emits person.notify(recipient={'type':
       'administrators'}) and delivers to the active administrator (never to the demoted owner)."""
 
     from datetime import datetime, timezone
@@ -2789,25 +2769,17 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_agents.dead_letter_watch import DeadLetterWatchState, report_dead_letters
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from custom_messages.wire.frame import verify_frame
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
-    from custom_transport.dead_letters import (
-        HEADER_COPY_ID,
-        HEADER_MESSAGE_CLASS,
-        HEADER_REASON,
-        HEADER_RECEIVER,
-        REASON_UNDECODABLE,
-        DeadLetterRecord,
-    )
     from custom_transport.protocol1.authority_tokens import root_task_token
     from custom_transport.protocol1.delivery_refs import (
         DeliveryRefs,
@@ -3106,7 +3078,6 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         _runtime_loop=asyncio.get_running_loop(),
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _dead_letter_watch=DeadLetterWatchState(),
         _logger=logging.getLogger("test.c53_55.lead"),
         test_task_id="task_cli_1",
     )
@@ -3155,7 +3126,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     assert delivered_events[-1].channel_name == "cli"
     assert delivered_events[-1].session_key == "default"
 
-    # --- C55: dead_letter_watch emits admin notice on protocol 1 even after initial owner is demoted ---
+    # --- C55: administrator person.notify on protocol 1 delivers to active admin even after initial owner is demoted ---
     access_repo.record_person(
         TeamPersonV1(
             person_ref=owner_person_ref,
@@ -3172,33 +3143,22 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         chat_id="web_admin2_chat",
         canonical_user_id="usr_admin2",
     )
-    acked: list[int] = []
-
-    async def _ack_copy() -> None:
-        acked.append(1)
-
-    dlq_record = DeadLetterRecord.from_headers(
-        {
-            HEADER_COPY_ID: "copy-c55-1",
-            HEADER_REASON: REASON_UNDECODABLE,
-            HEADER_MESSAGE_CLASS: "FutureMessageV9",
-            HEADER_RECEIVER: "mailbox",
-            "UA-Release": "0.10.0",
-            "UA-Dead-Lettered-At": "2026-11-29T00:00:00+00:00",
-            "message_id": "m-c55-1",
-        },
-        stream_sequence=1,
-        ack=_ack_copy,
-        waiting_after=0,
-    )
-    lead._ensure_nats_transport_adapter = lambda: SimpleNamespace(
-        connected=True,
-        fetch_dead_letters=AsyncMock(return_value=[dlq_record]),
-        mapper=NatsSubjectMapper(team_id=TEAM),
-    )
     before_count = len(delivered_events)
-    await report_dead_letters(lead)
-    assert acked == [1]
+    admin_env = MessageEnvelope(
+        msg_content=UserNotification(
+            text="1 message was set aside.",
+            urgency="urgent",
+            reason="messages_set_aside",
+        ),
+        msg_header=MessageHeader(from_agent_id=lead.id, to_routing_path=config.manager.response_queue_name),
+        msg_meta=MessageMeta(msg_correlation_id="admin_c55_1"),
+    )
+    await send_agent_outbound(
+        lead,
+        message=admin_env,
+        routing_key=config.manager.response_queue_name,
+        for_administrators=True,
+    )
     body_admin = await _pump_last_edge_frame()
     assert body_admin["recipient"] == {"type": "administrators"}
     new_events = delivered_events[before_count:]

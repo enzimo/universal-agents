@@ -350,7 +350,6 @@ async def test_unexpected_close_calls_handler_once_and_clears_dlq_cache_while_de
         on_unexpected_close=handler,
     )
     await adapter.connect()
-    adapter._dead_letter_subscriptions["dlq_durable"] = SimpleNamespace(unsubscribe=lambda: None)
 
     fake_nc.last_error = AuthorizationError()
     await fake_nc.close()
@@ -359,7 +358,6 @@ async def test_unexpected_close_calls_handler_once_and_clears_dlq_cache_while_de
 
     assert len(seen) == 1
     assert isinstance(seen[0], AuthorizationError)
-    assert adapter._dead_letter_subscriptions == {}
 
     # Deliberate close on a fresh connection must NOT invoke the handler.
     deliberate_seen: list[Optional[BaseException]] = []
@@ -372,11 +370,9 @@ async def test_unexpected_close_calls_handler_once_and_clears_dlq_cache_while_de
         on_unexpected_close=lambda exc: deliberate_seen.append(exc),
     )
     await adapter2.connect()
-    adapter2._dead_letter_subscriptions["dlq_durable"] = SimpleNamespace()
     await adapter2.close()
 
     assert deliberate_seen == []
-    assert adapter2._dead_letter_subscriptions == {}
 
 
 @pytest.mark.asyncio
@@ -492,37 +488,6 @@ async def test_publish_wakes_immediately_with_closed_error_if_client_closes_duri
             timeout=1.0,
         )
     await closer
-
-
-@pytest.mark.asyncio
-async def test_fetch_dead_letters_clears_and_unsubscribes_cached_subscription_on_fetch_error() -> None:
-    unsubscribed = False
-
-    class _BadDeadLetterSub:
-        async def fetch(self, batch: int, timeout: float = 0.5) -> list[Any]:
-            raise ConnectionClosedError
-
-        async def unsubscribe(self) -> None:
-            nonlocal unsubscribed
-            unsubscribed = True
-
-    class _FakeDeadLetterJS:
-        async def consumer_info(self, stream: str, durable: str) -> SimpleNamespace:
-            return SimpleNamespace(num_pending=1, num_ack_pending=0)
-
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(jetstream_enabled=True),
-        mapper=NatsSubjectMapper(team_id="team_1"),
-    )
-    adapter._js = _FakeDeadLetterJS()
-    durable = adapter.mapper.durable_name("dead_letter_watch")
-    adapter._dead_letter_subscriptions[durable] = _BadDeadLetterSub()
-
-    with pytest.raises(ConnectionClosedError):
-        await adapter.fetch_dead_letters(consumer_route="dead_letter_watch")
-
-    assert durable not in adapter._dead_letter_subscriptions
-    assert unsubscribed is True
 
 
 @pytest.mark.asyncio
@@ -1342,30 +1307,3 @@ async def test_f18_polish_pull_runner_recover_closed_consumer_info_unsubscribe_a
     finally:
         nats_pull_module._ERROR_BACKOFF_SECONDS = orig_backoff
     assert isinstance(runner2._connection_closed_error, ConnectionClosedError)
-
-    # 3. fetch_dead_letters drops and unsubscribes cached subscription when consumer_info raises.
-    unsubscribed = False
-
-    class _CachedSub:
-        async def unsubscribe(self) -> None:
-            nonlocal unsubscribed
-            unsubscribed = True
-
-    class _FailingInfoJS:
-        async def consumer_info(self, stream: str, durable: str) -> Any:
-            del stream, durable
-            raise ConnectionClosedError
-
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(jetstream_enabled=True),
-        mapper=NatsSubjectMapper(team_id="team_1"),
-    )
-    adapter._js = _FailingInfoJS()
-    durable = adapter.mapper.durable_name("dead_letter_watch")
-    adapter._dead_letter_subscriptions[durable] = _CachedSub()
-
-    with pytest.raises(ConnectionClosedError):
-        await adapter.fetch_dead_letters(consumer_route="dead_letter_watch")
-
-    assert durable not in adapter._dead_letter_subscriptions
-    assert unsubscribed is True

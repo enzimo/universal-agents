@@ -6,10 +6,8 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
-from enum import StrEnum
 import functools
 import json
 import logging
@@ -81,9 +79,6 @@ from runtime_settings.security import (
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
-from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-from custom_transport.nats_topology import NatsTopologyMismatch
-from nats.errors import Error as NatsError
 from default_values import (
     EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
@@ -111,7 +106,6 @@ from env_secrets import (
     PROCESS_ACTIVITY_COLLECTOR,
     PROCESS_ADAPTER_HOST,
     PROCESS_AGENT,
-    PROCESS_CONSUMER_CHECK,
     PROCESS_EXECUTION_CONTROLLER,
     PROCESS_GATEWAY,
     PROCESS_INSTALLATION_AUTHORITY,
@@ -149,7 +143,7 @@ from storage.config import StorageSettings
 from storage.memory_graph_repository import create_memory_graph_repository
 from storage.sqlite_connection import prepare_sqlite_database
 from runtime_hosting.manifest_rendering import write_runtime_manifests
-from runtime_hosting.process_run import ProcessRunBusy, ProcessRunLock, acquire_process_run
+from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
 from custom_tools import openshell_sandboxes
 from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
@@ -543,53 +537,6 @@ def prepare_instance_databases(config: GatewayInstanceConfig) -> tuple[Path, ...
     return paths
 
 
-class MessageStreamConfigurationError(ValueError):
-    """The effective gateway configuration is invalid before connecting to NATS."""
-
-
-# What setting up the message streams can fail with: NATS client and JetStream
-# errors, connection errors, invalid effective configuration, and settings the
-# broker did not take. Other failures propagate after managed services stop.
-MESSAGE_STREAM_PREPARE_ERRORS = (NatsError, OSError, MessageStreamConfigurationError, NatsTopologyMismatch)
-
-
-def prepare_message_streams(config_path: Path, gateway_env: Mapping[str, str]) -> tuple[str, ...]:
-    """Create or update the team's message streams before any service starts.
-
-    The gateway owns the team's JetStream streams and creates or updates them
-    when it connects. The manager, the startup agents and every worker only
-    check, once, that the streams exist with the expected settings
-    (``custom_transport.nats_topology``), and the launcher starts them all
-    at the same moment. Whenever the streams were missing or out of date (a
-    new team, an upgrade that adds or changes a stream, and with
-    ``transport.storage: memory`` every start of the container's own NATS
-    server), a manager whose check came before the gateway's setup stopped
-    with "Stream ... is missing" and every service stopped with it; slow
-    storage delays the gateway enough to make that order likely. So the
-    launcher runs the gateway's own setup, with the gateway's configuration
-    and environment, before it starts any service; the gateway repeats it
-    when it connects and finds nothing to change. Nothing waits or polls.
-    Returns the stream names, or an empty tuple when JetStream is off.
-    """
-
-    try:
-        gateway_config = GatewayInstanceConfig.load_for_process(config_path, env=gateway_env)
-    except ValueError as exc:
-        raise MessageStreamConfigurationError(str(exc)) from exc
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(gateway_config)
-    started = time.monotonic()
-    names = asyncio.run(runtime.prepare_topology())
-    if not names:
-        return names
-    LOGGER.info(
-        "Set up the team's message streams before starting the services. "
-        "event=nats_streams_prepared streams=%s seconds=%.2f",
-        ",".join(names),
-        time.monotonic() - started,
-    )
-    return names
-
-
 def build_instance_env_defaults(
     config: GatewayInstanceConfig,
     *,
@@ -925,117 +872,6 @@ def with_website_base_url(env: Mapping[str, str], *, serves_docs: bool) -> dict[
     elif not serves_docs:
         result.pop("INTERNAL_WEBSITE_BASE_URL", None)
     return result
-
-
-CONSUMER_CHECK_TIMEOUT_SECONDS = 30
-
-
-class ConsumerCheckNotRunReason(StrEnum):
-    """Why the consumer check gave no result (``event=nats_consumer_preflight_not_run``)."""
-
-    PROGRAM_MISSING = "program_missing"
-    START_FAILED = "start_failed"
-    TIMED_OUT = "timed_out"
-    EXITED_WITH_ERROR = "exited_with_error"
-
-
-# Arguments that let the consumer check delete lasting agent leftovers; only
-# under a proven run lock (run_nats_consumer_preflight).
-REMOVE_LASTING_LEFTOVERS_ARGS = ("--remove-lasting-agent-leftovers", "--confirm-runtime-stopped")
-
-
-def run_nats_consumer_preflight(
-    *,
-    config_path: Path,
-    env: Mapping[str, str],
-    process_run: ProcessRunLock,
-) -> None:
-    """Run the consumer check before any agent creates a consumer.
-
-    The check (``scripts/reconcile_nats_consumers.py``) exits 0 whenever it
-    finishes its scan. What it finds, such as the work stream nearing its
-    consumer limit, it logs itself, and start-up continues. Any other result means the
-    check could not run: that is logged once at error level with its reason,
-    separately from the check's own findings. Start-up continues then too:
-    the check is not a gate.
-
-    It changes one thing (``--remove-lasting-agent-leftovers``): it deletes the
-    lasting mailbox and control consumers that releases before 2026-11-19 left
-    for every started worker, those of agents whose id is not configured, that
-    no process is asking and that are older than an hour. It takes the run lock
-    the launcher already holds (``process_run``) and has started no agent
-    process, so none of them can be in use; hence ``--confirm-runtime-stopped``.
-    Only a proven lock proves that: on a file system without locking
-    (``proven=False``) an earlier run may still be alive, so the check then only
-    reports and logs that once. The team lead's sweep removes the leftovers whose
-    owner it can judge as gone by the liveness rule; those of starts an earlier
-    run left active stay (their records are not cleared without a proven lock)
-    until the offline cleanup runs with the runtime stopped.
-    Doing it here, before the lead, the startup agents and the gateway start
-    together, means a stream those leftovers filled to NATS's consumer limit
-    cannot refuse a startup agent's first consumer (which would stop the whole
-    runtime) while the lead is still removing them. The lead removes younger
-    leftovers itself when it starts (``custom_agents.worker_consumer_cleanup``).
-    Everything else the check finds it only reports.
-
-    Images keep only compiled files, so the program is found through
-    ``resolve_python_entrypoint`` like every other program the launcher starts.
-    The check needs only the NATS and storage credentials
-    (docker/secret_env_vars.yaml, process ``consumer_check``).
-    """
-
-    if not process_run.proven:
-        LOGGER.warning(
-            "The run lock could not prove that no earlier run is alive, so the consumer check only reports; "
-            "the team lead removes the leftover consumers whose owner it can judge as gone, and the rest need "
-            "scripts/reconcile_nats_consumers.py run with the runtime stopped. "
-            "event=nats_consumer_preflight_report_only run_id=%s",
-            process_run.run_id,
-        )
-    try:
-        program = resolve_python_entrypoint(
-            REPO_ROOT / "scripts" / "reconcile_nats_consumers.py"
-        )
-    except FileNotFoundError as exc:
-        _log_consumer_check_not_run(ConsumerCheckNotRunReason.PROGRAM_MISSING, str(exc))
-        return
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(program),
-                "--config",
-                str(config_path),
-                *(REMOVE_LASTING_LEFTOVERS_ARGS if process_run.proven else ()),
-            ],
-            cwd=REPO_ROOT,
-            env=environment_for(PROCESS_CONSUMER_CHECK, env),
-            check=False,
-            timeout=CONSUMER_CHECK_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        _log_consumer_check_not_run(
-            ConsumerCheckNotRunReason.TIMED_OUT,
-            f"no result after {CONSUMER_CHECK_TIMEOUT_SECONDS} seconds",
-        )
-        return
-    except OSError as exc:
-        _log_consumer_check_not_run(ConsumerCheckNotRunReason.START_FAILED, str(exc))
-        return
-    if result.returncode != 0:
-        _log_consumer_check_not_run(
-            ConsumerCheckNotRunReason.EXITED_WITH_ERROR,
-            f"the check stopped with status {result.returncode}; its log above gives the cause",
-        )
-
-
-def _log_consumer_check_not_run(reason: ConsumerCheckNotRunReason, detail: str) -> None:
-    LOGGER.error(
-        "The JetStream consumer check could not run; agents start without it. "
-        "event=nats_consumer_preflight_not_run reason=%s detail=%s",
-        reason,
-        detail,
-    )
 
 
 BROKER_TOKEN_ENV = "SECURE_TOOL_BROKER_TOKEN"
@@ -3157,44 +2993,6 @@ def start_message_services_before_services(
             signal.signal(signum, handler)
 
 
-def prepare_message_streams_before_services(
-    config_path: Path,
-    gateway_env: Mapping[str, str],
-    *,
-    external_processes: tuple[tuple[str, subprocess.Popen[bytes]], ...],
-    before_external_shutdown: Callable[[], None] | None,
-) -> bool:
-    """Own managed services until stream preparation hands them to the supervisor.
-
-    Loading the gateway's effective settings can fail before it reaches NATS.
-    Every failure, including interruption, must stop the services already
-    started. Only expected configuration and NATS errors become a refusal;
-    unexpected failures keep their original traceback after cleanup.
-    """
-
-    try:
-        prepare_message_streams(config_path, gateway_env)
-    except BaseException as exc:
-        try:
-            stop_external_processes(external_processes, before_external_shutdown)
-        except BaseException:
-            LOGGER.exception(
-                "Managed service cleanup failed after message stream preparation stopped. "
-                "event=nats_streams_prepare_cleanup_failed preparation_error_type=%s",
-                type(exc).__name__,
-            )
-        if not isinstance(exc, MESSAGE_STREAM_PREPARE_ERRORS):
-            raise
-        LOGGER.error(
-            "Headless launch refused: the team's message streams could not be set up before the services start. "
-            "event=nats_streams_prepare_failed error_type=%s error=%s",
-            type(exc).__name__,
-            exc,
-        )
-        return False
-    return True
-
-
 def message_hosts_to_approve(
     config: GatewayInstanceConfig, startup_agent_commands: Iterable[tuple[str, list[str]]]
 ) -> dict[str, ExpectedHost]:
@@ -3348,7 +3146,6 @@ def main() -> int:
             LOCAL_NATS_ENABLED_ENV,
             inherited_env.get("NATS_SERVERS") or inherited_env.get("NATS_URL"),
         )
-    run_nats_consumer_preflight(config_path=config_path, env=inherited_env, process_run=process_run)
     managed_sealbox_service: ManagedSealboxService | None = None
     managed_openshell_gateway: ManagedOpenShellGateway | None = None
     managed_openshell_sandbox: ManagedOpenShellSandbox | None = None
@@ -3469,14 +3266,6 @@ def main() -> int:
     first_start_tasks = build_first_start_tasks(
         config, config_path, broker_env=inherited_env, gateway_env=gateway_env
     )
-    # Last step before any service starts, so every check finds the streams.
-    if not prepare_message_streams_before_services(
-        config_path,
-        gateway_env,
-        external_processes=external_processes,
-        before_external_shutdown=cleanup_managed_openshell,
-    ):
-        return 2
     def _after_authority_ready() -> None:
         if authority_tokens_after_authority is not None:
             authority_tokens_after_authority()

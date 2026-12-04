@@ -333,7 +333,6 @@ class _LoopAgent:
     ):
         import logging
 
-        from custom_agents.dead_letter_watch import DeadLetterWatchState
         from custom_agents.task_queue_notifications import QueuePressureNotifications
 
         self.id = "manager_id"
@@ -355,8 +354,6 @@ class _LoopAgent:
         # Mirrors UniversalAgent's private state; scheduler_loop runs the
         # lead's queue-pressure check on every pass before claiming work.
         self._queue_pressure_notifications = QueuePressureNotifications()
-        # ...and the lead's set-aside message report, here with no transport connected.
-        self._dead_letter_watch = DeadLetterWatchState()
         self.enqueued = []
 
     def _ensure_nats_transport_adapter(self):

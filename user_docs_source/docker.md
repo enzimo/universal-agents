@@ -775,7 +775,6 @@ The processes named in the tables:
 | `activity_collector` | The activity collector, which records and shows agent activity. |
 | `execution_controller` | The execution controller for managed jobs. |
 | `adapter_host` | The external adapter host for chat channels. |
-| `consumer_check` | The NATS consumer check run before agents start. |
 | `installation_authority` | The installation authority, which signs the message hosts' certificates. |
 | `team_services` | The team services, which place agents, sign their sessions and answer the team's operations. |
 | `openshell_gateway` | The managed openshell-gateway for sandboxes. |
@@ -793,9 +792,9 @@ ending in `*` covers every variable that starts with the text before it.
 
 | Variable | Processes that receive it | Secret file | What it is |
 | --- | --- | --- | --- |
-| `NATS_USER` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `consumer_check`, `installation_authority`, `team_services` | contents | User name for the NATS message broker; every process that sends or receives team messages. |
-| `NATS_PASSWORD` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `consumer_check`, `installation_authority`, `team_services` | contents | Password for the NATS message broker; every process that sends or receives team messages. |
-| `POSTGRES_DSN` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `consumer_check`, `team_services` | contents | PostgreSQL connection string, including its password; every process that stores team records. |
+| `NATS_USER` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `installation_authority`, `team_services` | contents | User name for the NATS message broker; every process that sends or receives team messages. |
+| `NATS_PASSWORD` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `installation_authority`, `team_services` | contents | Password for the NATS message broker; every process that sends or receives team messages. |
+| `POSTGRES_DSN` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `team_services` | contents | PostgreSQL connection string, including its password; every process that stores team records. |
 
 #### Model providers and embeddings
 
