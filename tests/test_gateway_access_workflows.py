@@ -30,9 +30,9 @@ from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.access_workflows_page import GatewayAccessWorkflowPage
 from assistant_gateway.application.access_workflows import WorkflowDecisionsV2
 from custom_agents.access_workflows import AccessWorkflowService, WorkflowRequester, WorkflowRequestWatcher
+from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
-    AccessRequestResolvedV1,
     ChangeProposalV1,
     TargetKind,
     TargetRefV1,
@@ -74,10 +74,24 @@ class Manager:
 
 
 @dataclass
+class FakeProtocol1Work:
+    dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
+
+    async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+        self.dispatches.append(dispatch)
+        return SimpleNamespace(published=True, status="published", reason=None)
+
+
+OWNER_REF = "p-Owner00000000000000001"
+MEMBER_REF = "p-Member0000000000000001"
+
+
+@dataclass
 class Harness:
     page: GatewayAccessWorkflowPage
     agents: AccessRequests
     manager: Manager
+    protocol1: FakeProtocol1Work
     workflow_id: str
     change_request: Any
     worker_request: Any
@@ -98,6 +112,7 @@ def change(change_id: str = "generated_agent_crawler") -> ChangeProposalV1:
 def harness(tmp_path: Path):
     storage = storage_settings(tmp_path)
     manager = Manager()
+    protocol1 = FakeProtocol1Work()
 
     async def emit(_event: Any) -> None:
         return None
@@ -119,6 +134,8 @@ def harness(tmp_path: Path):
         session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
         proactive_session=lambda: None,
         emit_delivery_event=emit,
+        protocol1_work=protocol1,
+        person_ref_resolver={"owner-1": OWNER_REF, "member-1": MEMBER_REF}.get,
     )
     workflows = AccessWorkflowService(AccessWorkflowRepository(storage))
     record = workflows.submit(
@@ -153,7 +170,7 @@ def harness(tmp_path: Path):
     ).request
     page = GatewayAccessWorkflowPage(service=AccessWorkflowService(AccessWorkflowRepository(storage)), access_inbox=inbox,
                                      team_id=TEAM)
-    yield Harness(page, agents, manager, record.workflow_id, change_request, worker_request)
+    yield Harness(page, agents, manager, protocol1, record.workflow_id, change_request, worker_request)
     inbox.close()
     service.cedar.close()
 
@@ -217,8 +234,8 @@ def test_decisions_go_through_the_access_inbox_and_a_denial_closes_its_step(harn
 
     assert result["all_saved"] is True
     assert {item["review"]["status"] for item in result["results"]} == {"granted", "denied"}
-    told = {envelope.msg_content.request_id for _route, envelope in harness.manager.published
-            if isinstance(envelope.msg_content, AccessRequestResolvedV1)}
+    assert harness.manager.published == []
+    told = {dispatch.request_id for dispatch in harness.protocol1.dispatches}
     assert told == {harness.change_request.request_id, harness.worker_request.request_id}
     payload = read(harness)
     assert step(payload, "research")["blocked_by_person"] is True
@@ -360,8 +377,8 @@ def test_an_approval_refused_when_applied_is_saved_with_its_reason_and_keeps_the
     [saved] = result["results"]
     assert saved["saved"] is True
     assert saved["review"]["status"] == "refused" and saved["review"]["apply_error"] == reason
-    told = [envelope.msg_content.request_id for _route, envelope in harness.manager.published
-            if isinstance(envelope.msg_content, AccessRequestResolvedV1)]
+    assert harness.manager.published == []
+    told = [dispatch.request_id for dispatch in harness.protocol1.dispatches]
     assert told == [harness.worker_request.request_id]
     research = step(read(harness), "research")
     assert research["blocked_by_person"] is False

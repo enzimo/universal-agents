@@ -4437,4 +4437,221 @@ def test_pre_enqueue_blob_upload_disconnect_translates_to_reconnecting_while_inl
     asyncio.run(_run())
 
 
+def test_build_access_resolved_body_and_deterministic_decision_id() -> None:
+    """Step 9 A1: access.resolved body builder enforces schema bounds and deterministic decision_id."""
+
+    from datetime import datetime, timezone
+
+    from assistant_gateway.protocol1_work import (
+        build_access_resolved_body,
+        deterministic_access_decision_id,
+    )
+
+    decided_at = datetime(2026, 12, 4, 10, 0, 0, 123456, tzinfo=timezone.utc)
+    dec1 = deterministic_access_decision_id(
+        "access_req_01", decided_at_utc=decided_at, choice="approve", decided_by_id="usr_owner"
+    )
+    dec2 = deterministic_access_decision_id(
+        "access_req_01", decided_at_utc=decided_at, choice="approve", decided_by_id="usr_owner"
+    )
+    dec_other = deterministic_access_decision_id(
+        "access_req_01", decided_at_utc=decided_at, choice="deny", decided_by_id="usr_owner"
+    )
+    assert dec1 == dec2
+    assert dec1.startswith("dec:") and len(dec1) == 36
+    assert dec1 != dec_other
+
+    body = build_access_resolved_body(
+        request_id="access_req_01",
+        decision_id=dec1,
+        choice="approve_read",
+        note="  Read only for now  ",
+        kept_item_ids=("item_1", "item_2", "item_1"),
+        keep_hours=12,
+        keep=True,
+        hand_on=False,
+    )
+    assert body == {
+        "request_id": "access_req_01",
+        "decision_id": dec1,
+        "choice": "approve_read",
+        "note": "Read only for now",
+        "kept_item_ids": ["item_1", "item_2"],
+        "keep_hours": 12,
+        "keep": True,
+        "hand_on": False,
+    }
+
+    # Whitespace-only note and empty kept_item_ids are omitted; long notes are bounded to 2000 chars.
+    minimal = build_access_resolved_body(
+        request_id="access_req_01",
+        decision_id=dec1,
+        choice="deny",
+        note="   ",
+        kept_item_ids=(),
+    )
+    assert minimal == {"request_id": "access_req_01", "decision_id": dec1, "choice": "deny"}
+    long_note = build_access_resolved_body(
+        request_id="access_req_01",
+        decision_id=dec1,
+        choice="deny",
+        note="x" * 2500,
+    )
+    assert len(long_note["note"]) == 2000
+
+    # Schema boundary checks: bad choice, bool/out-of-range keep_hours, >80 kept_item_ids, bad record_id.
+    with pytest.raises(ValueError, match="choice"):
+        build_access_resolved_body(request_id="access_req_01", decision_id=dec1, choice="maybe")
+    with pytest.raises(ValueError, match="keep_hours"):
+        build_access_resolved_body(request_id="access_req_01", decision_id=dec1, choice="approve", keep_hours=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="keep_hours"):
+        build_access_resolved_body(request_id="access_req_01", decision_id=dec1, choice="approve", keep_hours=0)
+    with pytest.raises(ValueError, match="keep_hours"):
+        build_access_resolved_body(request_id="access_req_01", decision_id=dec1, choice="approve", keep_hours=2161)
+    with pytest.raises(ValueError, match="kept_item_ids"):
+        build_access_resolved_body(
+            request_id="access_req_01",
+            decision_id=dec1,
+            choice="approve",
+            kept_item_ids=[f"item_{i}" for i in range(81)],
+        )
+    with pytest.raises(ValueError, match="kept_item_id"):
+        build_access_resolved_body(
+            request_id="access_req_01",
+            decision_id=dec1,
+            choice="approve",
+            kept_item_ids=["bad item id!"],
+        )
+
+
+def test_send_access_resolved_signs_verifies_and_respects_outbox_backoff_c07(tmp_path: Path) -> None:
+    """Step 9 A1 & C07: signed access.resolved verifies at team_services, never re-signs or bypasses backoff."""
+
+    from datetime import datetime, timezone
+
+    from nats.errors import TimeoutError as NatsTimeoutError
+
+    from assistant_gateway.domain.protocol1_ports import (
+        GatewayAccessResolvedDispatch,
+        deterministic_access_decision_id,
+    )
+
+    clock = _FakeClock()
+    stack = _setup_gateway_stack(tmp_path, clock)
+    bridge: GatewayProtocol1WorkBridge = stack["bridge"]
+    js = stack["js"]
+    trust = stack["trust"]
+    outbox_repo = stack["outbox_repo"]
+
+    # Track how many times the gateway signs a fresh identity/token.
+    real_identity_provider = bridge._identity_provider
+    identity_calls = 0
+
+    def _counting_identity():
+        nonlocal identity_calls
+        identity_calls += 1
+        return real_identity_provider()
+
+    bridge._identity_provider = _counting_identity  # noqa: SLF001
+
+    decided_at = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
+    decision_id = deterministic_access_decision_id(
+        "access_req_99", decided_at_utc=decided_at, choice="approve", decided_by_id="usr_owner"
+    )
+    dispatch = GatewayAccessResolvedDispatch(
+        request_id="access_req_99",
+        decision_id=decision_id,
+        choice="approve",
+        person_ref="p-AbCdEfGhIjKlMnOpQrStUv",
+        task_id="task_99",
+        note="Looks good",
+        kept_item_ids=("row_1",),
+        keep_hours=8,
+        keep=True,
+        hand_on=True,
+    )
+
+    async def _run() -> None:
+        # 1. Simulate NATS timeout on the initial publish attempt -> outbox schedules 1s backoff.
+        orig_publish = js.publish
+        fail_publish = True
+        publish_attempts = 0
+
+        async def _flaky_publish(subject: str, payload: bytes, **kwargs: Any) -> Any:
+            nonlocal publish_attempts
+            publish_attempts += 1
+            if fail_publish:
+                raise NatsTimeoutError("down")
+            return await orig_publish(subject, payload, **kwargs)
+
+        js.publish = _flaky_publish  # type: ignore[method-assign]
+
+        first = await bridge.send_access_resolved(dispatch)
+        assert first.published is False
+        assert first.status == "retry_scheduled"
+        assert identity_calls == 1
+        assert publish_attempts == 1
+        assert outbox_repo.count_pending(stack["outbox"].owner_scope) == 1
+
+        # 2. C07: Repeated retry while still inside backoff window (next_attempt_at_utc > now)
+        #    must NOT re-sign a fresh token or bypass exponential backoff by calling js.publish again.
+        clock.advance(0.4)
+        retry_during_backoff = await bridge.send_access_resolved(dispatch)
+        assert retry_during_backoff.published is False
+        assert retry_during_backoff.entry.message_id == first.entry.message_id
+        assert identity_calls == 1, "must not re-sign while an active unsent entry exists"
+        assert publish_attempts == 1, "must not bypass outbox backoff"
+        assert outbox_repo.count_pending(stack["outbox"].owner_scope) == 1
+
+        # 3. Once backoff elapses and NATS recovers, retry publishes the exact saved entry without re-signing.
+        fail_publish = False
+        clock.advance(1.0)
+        published = await bridge.send_access_resolved(dispatch)
+        assert published.published is True
+        assert published.entry.message_id == first.entry.message_id
+        assert identity_calls == 1, "must publish existing saved entry without re-signing"
+        assert publish_attempts == 2
+        assert len(js.published) == 1
+
+        # 4. Subsequent retry (e.g., crash before mark_resolution_sent) hits find_published_by_idempotency_key
+        #    and returns published=True without re-signing or republishing.
+        after_published = await bridge.send_access_resolved(dispatch)
+        assert after_published.published is True
+        assert after_published.entry.message_id == first.entry.message_id
+        assert identity_calls == 1
+        assert publish_attempts == 2
+        assert len(js.published) == 1
+
+        # 5. Verify the published frame with real verify_frame as team_services.
+        subject, raw_bytes, headers = js.published[0]
+        assert subject == f"ua.v1.{TEAM}.{real_identity_provider().runtime}.work.team"
+        assert headers[HEADER_KIND] == "access.resolved"
+        assert headers[HEADER_MSG_ID] == first.entry.primary_idempotency_key
+        verified = verify_frame(
+            raw_bytes,
+            arrived_on=subject,
+            trust=trust,
+            receiver=Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services"),
+            replay=lambda _key: None,
+            now=clock.now,
+            stored_at=clock.now,
+        )
+        assert verified.frame.kind == "access.resolved"
+        assert verified.authority is not None
+        assert verified.authority.token.person == "p-AbCdEfGhIjKlMnOpQrStUv"
+        assert verified.authority.token.bound_to.type == "access_request"
+        assert verified.authority.token.bound_to.id == "access_req_99"
+        assert verified.raw["body"] == {
+            "request_id": "access_req_99",
+            "decision_id": decision_id,
+            "choice": "approve",
+            "note": "Looks good",
+            "kept_item_ids": ["row_1"],
+            "keep_hours": 8,
+            "keep": True,
+            "hand_on": True,
+        }
+
+    asyncio.run(_run())
+
 

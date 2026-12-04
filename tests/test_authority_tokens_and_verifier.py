@@ -1167,3 +1167,76 @@ def test_authority_bindings_shared_constants_and_record_parity_c13() -> None:
     assert record_from_dict.model_dump(mode="json") == wire_model.model_dump(mode="json")
     assert record_from_wire.model_dump(mode="json") == wire_model.model_dump(mode="json")
     assert set(authority_bindings.AuthorityTokenRecord.model_fields) == set(AuthorityToken.model_fields)
+
+
+def test_access_request_token_gateway_only_and_verifies() -> None:
+    """Step 9 A1: access_request_token enforces gateway role, opaque person_ref, and verifies cleanly."""
+
+    from custom_messages.wire.frame import verify_authority_token
+    from custom_transport.protocol1.authority_tokens import ACCESS_REQUEST_BINDING, access_request_token
+
+    gateway = _identity_for("gateway-1", "test-gateway-key-1")
+    token = access_request_token(
+        gateway,
+        team=TEAM,
+        person_ref=ALICE_REF,
+        request_id="access_req_01",
+        issued=fixtures.NOW,
+    )
+    assert token["person"] == ALICE_REF
+    assert token["bound_to"] == {"type": ACCESS_REQUEST_BINDING, "id": "access_req_01"}
+    assert "schedule_id" not in token
+
+    model = AuthorityToken.model_validate(token)
+    verified = verify_authority_token(model, token, fixtures.trust_store(), valid_at=fixtures.NOW, now=fixtures.NOW)
+    assert verified.token.person == ALICE_REF
+    assert verified.token.bound_to.type == ACCESS_REQUEST_BINDING
+    assert verified.token.bound_to.id == "access_req_01"
+
+    # Lifetime is capped at AUTHORITY_TOKEN_MAX_SECONDS.
+    long_token = access_request_token(
+        gateway,
+        team=TEAM,
+        person_ref=ALICE_REF,
+        request_id="access_req_02",
+        issued=fixtures.NOW,
+        lifetime_seconds=AUTHORITY_TOKEN_MAX_SECONDS * 2,
+    )
+    assert long_token["expires_at"] == format_timestamp(fixtures.NOW + timedelta(seconds=AUTHORITY_TOKEN_MAX_SECONDS))
+
+    # Scheduler-only host cannot mint an access_request token.
+    scheduler = _identity_for("scheduler-1", "test-scheduler-key-1")
+    with pytest.raises(ValueError, match="gateway host certificate"):
+        access_request_token(
+            scheduler,
+            team=TEAM,
+            person_ref=ALICE_REF,
+            request_id="access_req_03",
+            issued=fixtures.NOW,
+        )
+
+    # Wrong team, non-opaque person ref, and blank request_id are refused before signing.
+    with pytest.raises(ValueError, match="does not serve team"):
+        access_request_token(
+            gateway,
+            team="team_other",
+            person_ref=ALICE_REF,
+            request_id="access_req_04",
+            issued=fixtures.NOW,
+        )
+    with pytest.raises(ValueError, match="opaque reference"):
+        access_request_token(
+            gateway,
+            team=TEAM,
+            person_ref="usr_alice",
+            request_id="access_req_05",
+            issued=fixtures.NOW,
+        )
+    with pytest.raises(ValueError, match="request_id"):
+        access_request_token(
+            gateway,
+            team=TEAM,
+            person_ref=ALICE_REF,
+            request_id="   ",
+            issued=fixtures.NOW,
+        )

@@ -64,6 +64,7 @@ from assistant_gateway.application.team_commands import (
 )
 from assistant_gateway.domain.protocol1_ports import (
     AdminNotifyNoTarget,
+    GatewayAccessResolvedDispatch,
     GatewayCredentialFormResultDispatch,
     GatewayDeliveryReceiptDispatch,
     GatewayDirectPublishResult,
@@ -71,6 +72,7 @@ from assistant_gateway.domain.protocol1_ports import (
     GatewayTaskRequestDispatch,
     GatewayToolSetupResultDispatch,
     TargetWorkerEndedError,
+    deterministic_access_decision_id,
 )
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
@@ -119,8 +121,9 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
 from custom_messages.wire.models import (
+    AccessResolvedBody,
     CredentialFieldKind,
     CredentialVisibleKind,
     DeliveryReceiptBody,
@@ -129,7 +132,7 @@ from custom_messages.wire.queues import edge_consumer
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.base import TransportMessageNotSentError
-from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.authority_tokens import access_request_token, root_task_token
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
     BlobDeleted,
@@ -202,6 +205,9 @@ PROTOCOL1_ANSWER_DECISIONS = frozenset(decision.value for decision in TaskQueryD
 PROTOCOL1_DELIVERY_RECEIPT_VIA: frozenset[str] = frozenset(
     str(via) for via in get_args(DeliveryReceiptBody.model_fields["via"].annotation)
 )
+PROTOCOL1_ACCESS_RESOLVED_CHOICES: frozenset[str] = frozenset(
+    str(choice) for choice in get_args(AccessResolvedBody.model_fields["choice"].annotation)
+)
 PROTOCOL1_CREDENTIAL_FIELD_KINDS: frozenset[str] = frozenset(
     str(kind) for kind in get_args(CredentialFieldKind)
 )
@@ -220,7 +226,11 @@ _BROKER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _DELIVERY_REF_RE = re.compile(r"^dr_[A-Za-z0-9_-]{16,124}$")
 _STEP_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 _REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _NOTE_TEXT_MAX = 2000
+_ACCESS_RESOLVED_KEPT_ITEMS_MAX = 80
+_ACCESS_RESOLVED_KEEP_HOURS_MIN = 1
+_ACCESS_RESOLVED_KEEP_HOURS_MAX = 2160
 _CREDENTIAL_VALUE_MAX = 1000
 _DELEGATED_SETUP_CORR_PREFIX = "p1_setup:"
 
@@ -1364,6 +1374,74 @@ def build_delivery_receipt_body(
     return body
 
 
+def build_access_resolved_body(
+    *,
+    request_id: str,
+    decision_id: str,
+    choice: str,
+    note: Optional[str] = None,
+    kept_item_ids: Sequence[str] = (),
+    keep_hours: Optional[int] = None,
+    keep: Optional[bool] = None,
+    hand_on: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``access.resolved`` body (no chat fields)."""
+
+    clean_request_id = str(request_id or "").strip()
+    clean_decision_id = str(decision_id or "").strip()
+    if not clean_request_id or not _RECORD_ID_RE.match(clean_request_id):
+        raise ValueError(f"Invalid access.resolved request_id {request_id!r}")
+    if not clean_decision_id or not _RECORD_ID_RE.match(clean_decision_id):
+        raise ValueError(f"Invalid access.resolved decision_id {decision_id!r}")
+    clean_choice = str(choice or "").strip()
+    if clean_choice not in PROTOCOL1_ACCESS_RESOLVED_CHOICES:
+        raise ValueError(f"Unsupported access.resolved choice {choice!r}")
+
+    body: dict[str, Any] = {
+        "request_id": clean_request_id,
+        "decision_id": clean_decision_id,
+        "choice": clean_choice,
+    }
+    if note is not None:
+        clean_note = str(note).strip()
+        if clean_note:
+            body["note"] = clean_note[:_NOTE_TEXT_MAX]
+
+    cleaned_items = list(dict.fromkeys(str(item).strip() for item in kept_item_ids if str(item).strip()))
+    if cleaned_items:
+        if len(cleaned_items) > _ACCESS_RESOLVED_KEPT_ITEMS_MAX:
+            raise ValueError(
+                f"access.resolved kept_item_ids has {len(cleaned_items)} items, "
+                f"exceeding limit of {_ACCESS_RESOLVED_KEPT_ITEMS_MAX}"
+            )
+        for item_id in cleaned_items:
+            if not _RECORD_ID_RE.match(item_id):
+                raise ValueError(f"Invalid access.resolved kept_item_id {item_id!r}")
+        body["kept_item_ids"] = cleaned_items
+
+    if keep_hours is not None:
+        if isinstance(keep_hours, bool) or not isinstance(keep_hours, int):
+            raise ValueError(f"access.resolved keep_hours must be an integer, got {keep_hours!r}")
+        if keep_hours < _ACCESS_RESOLVED_KEEP_HOURS_MIN or keep_hours > _ACCESS_RESOLVED_KEEP_HOURS_MAX:
+            raise ValueError(
+                f"access.resolved keep_hours must be between {_ACCESS_RESOLVED_KEEP_HOURS_MIN} "
+                f"and {_ACCESS_RESOLVED_KEEP_HOURS_MAX}, got {keep_hours}"
+            )
+        body["keep_hours"] = keep_hours
+
+    if keep is not None:
+        if not isinstance(keep, bool):
+            raise ValueError(f"access.resolved keep must be a boolean, got {keep!r}")
+        body["keep"] = keep
+
+    if hand_on is not None:
+        if not isinstance(hand_on, bool):
+            raise ValueError(f"access.resolved hand_on must be a boolean, got {hand_on!r}")
+        body["hand_on"] = hand_on
+
+    return body
+
+
 def _issuer_agent_id(verified: VerifiedFrame) -> Optional[str]:
     raw_agent = verified.frame.issuer.agent
     if isinstance(raw_agent, str) and raw_agent.strip():
@@ -1704,6 +1782,83 @@ class GatewayProtocol1WorkBridge:
                 "receipt_id": dispatch.receipt_id,
                 "task_id": dispatch.task_id,
                 "conversation_id": dispatch.conversation_id,
+            },
+        )
+
+    async def send_access_resolved(
+        self,
+        dispatch: GatewayAccessResolvedDispatch,
+    ) -> PublishAttemptResult:
+        """Sign and enqueue a protocol 1 ``access.resolved`` frame to ``work.team`` (Step 9 A1, C07)."""
+
+        body = build_access_resolved_body(
+            request_id=dispatch.request_id,
+            decision_id=dispatch.decision_id,
+            choice=dispatch.choice,
+            note=dispatch.note,
+            kept_item_ids=dispatch.kept_item_ids,
+            keep_hours=dispatch.keep_hours,
+            keep=dispatch.keep,
+            hand_on=dispatch.hand_on,
+        )
+        idem_key = idempotency_key("access.resolved", body["request_id"], body["decision_id"])
+        published = await asyncio.to_thread(
+            self._outbox.repository.find_published_by_idempotency_key,
+            self._outbox.owner_scope,
+            kind="access.resolved",
+            idempotency_key=idem_key,
+        )
+        if published is not None:
+            return PublishAttemptResult(
+                entry=published,
+                status=published.status,
+                published=True,
+                expired=False,
+            )
+        existing_active = await asyncio.to_thread(
+            self._outbox.repository.find_active_by_idempotency_key,
+            self._outbox.owner_scope,
+            kind="access.resolved",
+            idempotency_key=idem_key,
+        )
+        if existing_active is not None:
+            now = self._clock()
+            if existing_active.next_attempt_at_utc > now and existing_active.effective_expires_at_utc > now:
+                return PublishAttemptResult(
+                    entry=existing_active,
+                    status=existing_active.status,
+                    published=False,
+                    expired=False,
+                    reason=existing_active.last_logged_reason or existing_active.last_error_code or "retry_scheduled",
+                )
+            return await self._outbox.publish_entry(existing_active.message_id)
+
+        identity = self._identity_provider()
+        issued = self._clock()
+        authority = access_request_token(
+            identity,
+            team=self.team_id,
+            person_ref=dispatch.person_ref,
+            request_id=body["request_id"],
+            issued=issued,
+        )
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "team_services",
+            "id": self.team_id,
+        }
+        return await self._outbox.enqueue_and_publish(
+            kind="access.resolved",
+            team=self.team_id,
+            body=body,
+            audience=audience,
+            authority=authority,
+            deduplicate_unsent=True,
+            correlation={
+                "request_id": body["request_id"],
+                "decision_id": body["decision_id"],
+                "task_id": dispatch.task_id or "",
             },
         )
 
@@ -3556,6 +3711,7 @@ def create_gateway_protocol1_work_bridge(
 
 __all__ = [
     "AdminNotifyNoTarget",
+    "GatewayAccessResolvedDispatch",
     "GatewayCredentialFormResultDispatch",
     "GatewayDeliveryReceiptDispatch",
     "GatewayDirectPublishResult",
@@ -3563,6 +3719,7 @@ __all__ = [
     "GatewayTaskAnswerDispatch",
     "GatewayTaskRequestDispatch",
     "GatewayToolSetupResultDispatch",
+    "PROTOCOL1_ACCESS_RESOLVED_CHOICES",
     "PROTOCOL1_ANSWER_DECISIONS",
     "PROTOCOL1_CREDENTIAL_FIELD_KINDS",
     "PROTOCOL1_CREDENTIAL_VALUE_SOURCES",
@@ -3571,6 +3728,7 @@ __all__ = [
     "PROTOCOL1_DELIVERY_RECEIPT_VIA",
     "PROTOCOL1_GATEWAY_ORIGINS",
     "TargetWorkerEndedError",
+    "build_access_resolved_body",
     "build_credential_form_result_body",
     "build_delivery_receipt_body",
     "build_task_answer_body",
@@ -3583,6 +3741,7 @@ __all__ = [
     "decode_task_result_envelope",
     "decode_tool_setup_request_envelope",
     "default_origin_for_delivery_mode",
+    "deterministic_access_decision_id",
     "jetstream_provider_for_message_host",
     "publish_owner_default_delivery_ref",
     "render_task_result_outcome",

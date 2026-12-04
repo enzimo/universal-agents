@@ -30,18 +30,21 @@ from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_inbox_ports import NoticeQuery
+from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
     AccessNoticeV1,
-    AccessRequestResolvedV1,
     AccessRequestStatus,
+    AccessRequestV1,
     AccessReviewChoice,
     ChangeProposalV1,
     GrantLifetime,
     GrantStatus,
+    PersonStanding,
     TargetKind,
     TargetRefV1,
+    TeamPersonV1,
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -85,6 +88,25 @@ class Manager:
         self.published.append((routing_key, envelope))
 
 
+@dataclass
+class FakeProtocol1Work:
+    connected: bool = True
+    dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
+    error: BaseException | None = None
+
+    async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+        if self.error is not None:
+            raise self.error
+        if not self.connected:
+            return SimpleNamespace(published=False, status="retry_scheduled", reason="transport_error")
+        self.dispatches.append(dispatch)
+        return SimpleNamespace(published=True, status="published", reason=None)
+
+
+OWNER_REF = "p-Owner00000000000000001"
+MEMBER_REF = "p-Member0000000000000001"
+
+
 def session(owner: str, conversation_id: str, key: str) -> Any:
     return SimpleNamespace(
         session_key=key,
@@ -103,7 +125,9 @@ class Harness:
     inbox: GatewayAccessInbox
     agents: AccessRequests
     manager: Manager
+    protocol1: FakeProtocol1Work
     emitted: list[Any]
+    person_refs: dict[str, str]
 
 
 @pytest.fixture
@@ -112,6 +136,8 @@ def harness(tmp_path: Path):
     identity = Identity({"owner-1": "owner", "member-1": "member"})
     sessions = {"conv-1": session("owner-1", "conv-1", "s-owner"), "conv-2": session("member-1", "conv-2", "s-member")}
     manager = Manager()
+    protocol1 = FakeProtocol1Work()
+    person_refs = {"owner-1": OWNER_REF, "member-1": MEMBER_REF}
     emitted: list[Any] = []
 
     async def emit(event: Any) -> None:
@@ -134,6 +160,8 @@ def harness(tmp_path: Path):
         session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
         proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
         emit_delivery_event=emit,
+        protocol1_work=protocol1,
+        person_ref_resolver=person_refs.get,
     )
     # The agents' side: its own service on the same store, as in an agent process.
     service = AccessService(
@@ -144,7 +172,7 @@ def harness(tmp_path: Path):
         agent_role_of=agent_role_resolver(LEAD),
     )
     agents = AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD)
-    yield Harness(inbox, agents, manager, emitted)
+    yield Harness(inbox, agents, manager, protocol1, emitted, person_refs)
     inbox.close()
     service.cedar.close()
 
@@ -261,20 +289,30 @@ def test_a_members_request_for_access_they_lack_goes_to_the_owner_and_the_member
 def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: Harness) -> None:
     first, second = ask(harness), ask(harness)
 
-    decided = asyncio.run(harness.inbox.decide("owner-1", first.request_id, "approve_read", "Read is enough"))
+    decided = asyncio.run(
+        harness.inbox.decide("owner-1", first.request_id, "approve_read", "Read is enough", keep=True, keep_hours=12)
+    )
 
     assert decided["status"] == "granted"
-    [(route, envelope)] = harness.manager.published
-    assert route == WORKER.agent_id and isinstance(envelope.msg_content, AccessRequestResolvedV1)
-    assert envelope.msg_content.request_id == first.request_id
+    assert harness.manager.published == [], "no legacy AccessRequestResolvedV1 is published"
+    [sent] = harness.protocol1.dispatches
+    assert sent.request_id == first.request_id
+    assert sent.choice == "approve_read"
+    assert sent.person_ref == OWNER_REF
+    assert sent.note == "Read is enough"
+    assert sent.keep is True
+    assert sent.keep_hours == 12
 
-    harness.manager.connected = False
-    asyncio.run(harness.inbox.decide("owner-1", second.request_id, "deny"))
+    harness.protocol1.connected = False
+    asyncio.run(harness.inbox.decide("owner-1", second.request_id, "deny", "No thanks"))
     store = harness.inbox.requests().service.store
     assert [r.request_id for r in store.unsent_resolutions(TEAM)] == [second.request_id]
-    harness.manager.connected = True
+    harness.protocol1.connected = True
     asyncio.run(harness.inbox.run_once())
-    assert harness.manager.published[-1][1].msg_content.request_id == second.request_id
+    assert harness.protocol1.dispatches[-1].request_id == second.request_id
+    assert harness.protocol1.dispatches[-1].choice == "deny"
+    assert harness.protocol1.dispatches[-1].note == "No thanks"
+    assert harness.manager.published == []
     assert store.unsent_resolutions(TEAM) == []
     assert store.get_request(second.request_id).status is AccessRequestStatus.DENIED
 
@@ -285,25 +323,82 @@ def test_a_decision_wakes_the_agent_now_or_after_the_transport_returns(harness: 
 
 
 def test_a_decision_saved_while_the_message_server_reconnects_wakes_the_agent_later(harness: Harness) -> None:
-    """The client still says connected but the send is refused: the decision stands and maintenance sends it."""
+    """When the protocol 1 bridge reports reconnecting, the decision stands and maintenance sends it."""
 
     from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
     request = ask(harness)
 
-    async def refuse(envelope: Any, *, routing_key: str) -> None:
-        del envelope, routing_key
-        raise GatewayMessageServerReconnecting()
-
-    harness.manager.publish_durable = refuse  # type: ignore[method-assign]
+    harness.protocol1.error = GatewayMessageServerReconnecting()
     decided = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "deny"))
 
     assert decided["status"] == "denied"
     store = harness.inbox.requests().service.store
     assert [r.request_id for r in store.unsent_resolutions(TEAM)] == [request.request_id]
-    del harness.manager.publish_durable  # the message server is back: the class method again
+    harness.protocol1.error = None
     asyncio.run(harness.inbox.run_once())
-    assert harness.manager.published[-1][1].msg_content.request_id == request.request_id
+    assert harness.protocol1.dispatches[-1].request_id == request.request_id
+    assert harness.manager.published == []
+    assert store.unsent_resolutions(TEAM) == []
+
+
+def test_send_resolution_retries_preserve_keep_hours_and_departed_decider_person_ref(
+    harness: Harness, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C05: run_once retries preserve request.keep_hours, handle PersonCopyNotCurrent, and stay off the event loop."""
+
+    from assistant_gateway.application.team_commands import PersonCopyNotCurrent
+    from tests.loop_storage_support import record_loop_opens
+
+    request = ask(harness)
+    harness.protocol1.connected = False
+    asyncio.run(harness.inbox.decide("owner-1", request.request_id, "approve", keep=True, keep_hours=24))
+    store = harness.inbox.requests().service.store
+    stored = store.get_request(request.request_id)
+    assert stored is not None
+    # Simulate a stored CHANGE/proposal request with keep_hours persisted on the row.
+    with store._connect() as conn:  # noqa: SLF001 - test setup for stored keep_hours
+        updated = stored.model_copy(update={"keep_hours": 24})
+        conn.execute(
+            "UPDATE access_requests SET payload_json = ? WHERE request_id = ?",
+            (updated.model_dump_json(), request.request_id),
+        )
+        conn.commit()
+
+    # 1. PersonCopyNotCurrent defers cleanly without losing the unsent resolution.
+    harness.protocol1.connected = True
+
+    def _failing_resolver(_person_id: str) -> str | None:
+        raise PersonCopyNotCurrent()
+
+    harness.inbox._person_ref_resolver = _failing_resolver  # noqa: SLF001
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(harness.inbox.run_once())
+    assert harness.protocol1.dispatches == []
+    assert "reason=person_copy_not_current" in caplog.text
+    assert [r.request_id for r in store.unsent_resolutions(TEAM)] == [request.request_id]
+
+    # 2. If the decider's gateway membership row is gone (resolver returns None), fall back to stored TeamPersonV1
+    #    off the event loop.
+    store.record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id="owner-1",
+            person_ref=OWNER_REF,
+            display_name="Owner One",
+            roles=(),
+            standing=PersonStanding.REMOVED,
+            changed_at_utc=harness.agents.service.clock(),
+        )
+    )
+    harness.inbox._person_ref_resolver = lambda _pid: None  # noqa: SLF001
+    with record_loop_opens(monkeypatch) as loop_opens:
+        asyncio.run(harness.inbox.run_once())
+    assert not loop_opens.where, loop_opens.report()
+    [sent] = harness.protocol1.dispatches
+    assert sent.request_id == request.request_id
+    assert sent.person_ref == OWNER_REF
+    assert sent.keep_hours == 24
     assert store.unsent_resolutions(TEAM) == []
 
 
@@ -557,20 +652,24 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
     harness.inbox.tool_setups = Setups()
     monkeypatch.setattr(harness.inbox, "_open_account_links", open_links)
 
-    view = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "approve"))
+    view = asyncio.run(
+        harness.inbox.decide("owner-1", request.request_id, "approve", keep=True, keep_hours=6, hand_on=False)
+    )
     asyncio.run(harness.inbox.run_once())
 
     assert view["follow_up_links"][0]["label"] == "Choose the credential for Portainer"
     assert watched["request_id"] == request.request_id and len(watched["forms"]) == 1
-    resolved = [env for _route, env in harness.manager.published if isinstance(env.msg_content, AccessRequestResolvedV1)]
-    assert resolved == [], "the agent is not told while the approver's form is open"
+    assert harness.protocol1.dispatches == [], "the agent is not told while the approver's form is open"
+    assert harness.manager.published == []
 
     asyncio.run(watched["then"]())
 
-    [(route, envelope)] = [
-        (route, env) for route, env in harness.manager.published if isinstance(env.msg_content, AccessRequestResolvedV1)
-    ]
-    assert route == WORKER.agent_id and envelope.msg_content.request_id == request.request_id
+    [dispatch] = harness.protocol1.dispatches
+    assert dispatch.request_id == request.request_id
+    assert dispatch.keep is True
+    assert dispatch.keep_hours == 6
+    assert dispatch.hand_on is False
+    assert harness.manager.published == []
 
 
 def test_proposal_follow_up_links_persist_across_reads_and_dismiss_as_each_form_ends(
@@ -797,9 +896,9 @@ def test_proposal_with_no_waiting_task_sends_resolution_once_and_still_watches_f
     resolutions_sent: list[str] = []
     real_send = harness.inbox.send_resolution
 
-    async def counted_send(req: AccessRequestV1) -> bool:
+    async def counted_send(req: AccessRequestV1, **kwargs: Any) -> bool:
         resolutions_sent.append(req.request_id)
-        return await real_send(req)
+        return await real_send(req, **kwargs)
 
     class Setups:
         def after_proposal_links(
@@ -1118,6 +1217,7 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
     identity = Identity({"owner-1": "owner", "member-1": "member"})
     sessions = {"conv-1": session("owner-1", "conv-1", "s-owner")}
     manager = Manager()
+    protocol1 = FakeProtocol1Work()
     emitted: list[Any] = []
 
     async def emit(event: Any) -> None:
@@ -1140,6 +1240,8 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
         proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
         emit_delivery_event=emit,
+        protocol1_work=protocol1,
+        person_ref_resolver={"owner-1": OWNER_REF}.get,
     )
     try:
         requests = inbox.requests()
@@ -1242,9 +1344,8 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         assert store.get("g_tool").status is GrantStatus.REVOKED  # type: ignore[union-attr]
         assert store.get("b_op").status is GrantStatus.REVOKED  # type: ignore[union-attr]
         assert store.get_link("l_gate").status is AccountLinkStatus.REVOKED  # type: ignore[union-attr]
-        assert any(
-            getattr(envelope.msg_content, "request_id", None) == request_id for _key, envelope in manager.published
-        )
+        assert manager.published == []
+        assert any(dispatch.request_id == request_id for dispatch in protocol1.dispatches)
     finally:
         inbox.close()
 

@@ -308,6 +308,10 @@ def ensure_outbox_table(conn: Any, dialect: SqlDialect) -> None:
         """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_cleanup
         ON protocol1_durable_outbox(status, updated_at_utc)"""
     )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_idem
+        ON protocol1_durable_outbox(owner_scope, primary_idempotency_key, status)"""
+    )
 
 
 def insert_outbox_entry_in_tx(
@@ -526,6 +530,54 @@ class Protocol1DurableOutboxRepository:
             row = conn.execute(
                 f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
                 (message_id,),
+            ).fetchone()
+        return None if row is None else _row_to_entry(row)
+
+    def find_published_by_idempotency_key(
+        self,
+        owner_scope: str,
+        *,
+        kind: str,
+        idempotency_key: str,
+    ) -> Optional[DurableOutboxEntry]:
+        """Return a previously published entry matching ``(owner_scope, kind, idempotency_key)``, or ``None``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND primary_idempotency_key = {p}
+                      AND status = {p}
+                      AND kind = {p}
+                    ORDER BY created_at_utc DESC, message_id DESC
+                    LIMIT 1""",
+                (owner_scope, idempotency_key, STATUS_PUBLISHED, kind),
+            ).fetchone()
+        return None if row is None else _row_to_entry(row)
+
+    def find_active_by_idempotency_key(
+        self,
+        owner_scope: str,
+        *,
+        kind: str,
+        idempotency_key: str,
+    ) -> Optional[DurableOutboxEntry]:
+        """Return an unsent (``pending`` or ``retry_scheduled``) entry matching ``(owner_scope, kind, idempotency_key)``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND primary_idempotency_key = {p}
+                      AND status IN ({p}, {p})
+                      AND kind = {p}
+                    ORDER BY created_at_utc ASC, message_id ASC
+                    LIMIT 1""",
+                (owner_scope, idempotency_key, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], kind),
             ).fetchone()
         return None if row is None else _row_to_entry(row)
 

@@ -1032,6 +1032,83 @@ def test_f14_and_f17_on_expired_none_avoids_hot_loop_prunes_and_deduplicates_uns
     assert repo.prune_completed(older_than_utc=clock.now + timedelta(seconds=1)) == 1
 
 
+def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
+    """C06 / C07: idempotency index exists and lookup helpers distinguish active vs published entries."""
+
+    import sqlite3
+
+    db_path = tmp_path / "outbox_idem.db"
+    repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    )
+    with sqlite3.connect(db_path) as conn:
+        indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'protocol1_durable_outbox'"
+            ).fetchall()
+        }
+    assert "idx_protocol1_durable_outbox_idem" in indexes
+
+    clock = FakeClock()
+    js = FaultyJetStream()
+    gateway = _gateway_identity()
+    scope = f"gateway:{TEAM}:gateway-1"
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=scope,
+        identity_provider=lambda: gateway,
+        clock=clock,
+    )
+    body = _load_example_body("access.resolved", "full.json")
+    authority = sign_authority_token(
+        {
+            "token_id": "01928f3a-7b2c-7213-8000-000000000299",
+            "issuer": {
+                "installation": INSTALLATION,
+                "runtime": gateway.runtime,
+                "membership_epoch": gateway.certificate.membership_epoch,
+                "key_id": gateway.keys.key_id,
+            },
+            "audience": {"installation": INSTALLATION, "team": TEAM},
+            "person": "p-AbCdEfGhIjKlMnOpQrStUv",
+            "bound_to": {"type": "access_request", "id": body["request_id"]},
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(hours=1)),
+        },
+        gateway.keys.application_key,
+    )
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM}
+
+    # First publish fails -> retry_scheduled -> active lookup finds it, published lookup returns None.
+    js.script.append(("work.team", APIError(code=500, err_code=JS_ERR_STREAM_FULL, description="full"), False))
+    res1 = asyncio.run(
+        outbox.enqueue_and_publish(
+            kind="access.resolved",
+            team=TEAM,
+            body=body,
+            audience=audience,
+            authority=authority,
+            deduplicate_unsent=True,
+        )
+    )
+    assert res1.status == STATUS_RETRY_SCHEDULED
+    idem_key = res1.entry.primary_idempotency_key
+    active = repo.find_active_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key)
+    assert active is not None and active.message_id == res1.entry.message_id
+    assert repo.find_published_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key) is None
+    assert repo.find_active_by_idempotency_key(scope, kind="task.request", idempotency_key=idem_key) is None
+
+    # After drainer publishes it -> active lookup returns None, published lookup returns the entry.
+    clock.advance(1.0)
+    assert asyncio.run(outbox.drain_once()) == 1
+    assert repo.find_active_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key) is None
+    published = repo.find_published_by_idempotency_key(scope, kind="access.resolved", idempotency_key=idem_key)
+    assert published is not None and published.message_id == res1.entry.message_id
+    assert published.status == STATUS_PUBLISHED
+
+
 @pytest.mark.postgres
 def test_protocol1_durable_outbox_repository_postgres() -> None:
     """Verify Protocol1DurableOutboxRepository full lifecycle on a real PostgreSQL server."""

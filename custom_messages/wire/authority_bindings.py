@@ -23,6 +23,7 @@ from pydantic import MISSING, AfterValidator, BaseModel, ConfigDict, Field, Stri
 from custom_messages.wire.values import validate_timestamp
 
 ROOT_TASK_BINDING = "root_task"
+ACCESS_REQUEST_BINDING = "access_request"
 GATEWAY_ISSUER_ROLE = "gateway"
 SCHEDULER_ISSUER_ROLE = "scheduler"
 # Hosts whose certificates may sign authority tokens (README, "On behalf of a person").
@@ -278,6 +279,7 @@ def token_issuer_lookup_bytes(raw: Any, expected_installation: str) -> Optional[
 
 
 __all__ = [
+    "ACCESS_REQUEST_BINDING",
     "AUTHORITY_ISSUER_ROLES",
     "AUTHORITY_TOKEN_MAX_LIFETIME_SECONDS",
     "AuthorityTokenAudienceRecord",

@@ -7,8 +7,10 @@ modules.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 DELIVERY_MODE_INTERACTIVE = "interactive"
@@ -41,6 +43,58 @@ class GatewayDeliveryReceiptDispatch:
     conversation_id: str
     via: str
     schedule_id: Optional[str] = None
+
+
+def deterministic_access_decision_id(
+    request_id: str,
+    *,
+    decided_at_utc: Optional[datetime],
+    choice: str,
+    decided_by_id: Optional[str],
+) -> str:
+    """Deterministic, retry-stable ``decision_id`` for one stored access decision.
+
+    Matches the protocol 1 ``record_id`` format (``dec:`` plus 32 lowercase hex chars) and
+    stays identical across ``decide()``, proposal account-link release, and ``run_once()``
+    retries (including across gateway restarts) so ``access.resolved`` idempotency keys remain
+    stable across retries.
+    """
+
+    clean_request_id = str(request_id or "").strip()
+    clean_choice = str(choice or "").strip()
+    if not clean_request_id or not clean_choice:
+        raise ValueError("deterministic_access_decision_id requires non-empty request_id and choice")
+    if decided_at_utc is not None:
+        moment = (
+            decided_at_utc.astimezone(timezone.utc)
+            if decided_at_utc.tzinfo is not None
+            else decided_at_utc.replace(tzinfo=timezone.utc)
+        )
+        decided_iso = moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+    else:
+        decided_iso = ""
+    payload = json.dumps(
+        [clean_request_id, decided_iso, clean_choice, str(decided_by_id or "")],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return f"dec:{hashlib.sha256(payload).hexdigest()[:32]}"
+
+
+@dataclass(frozen=True)
+class GatewayAccessResolvedDispatch:
+    """Inputs for one protocol 1 ``access.resolved`` dispatch to ``work.team``."""
+
+    request_id: str
+    decision_id: str
+    choice: str
+    person_ref: str
+    task_id: Optional[str] = None
+    note: Optional[str] = None
+    kept_item_ids: Sequence[str] = ()
+    keep_hours: Optional[int] = None
+    keep: Optional[bool] = None
+    hand_on: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +191,8 @@ class GatewayProtocol1WorkPort(Protocol):
 
     async def send_delivery_receipt(self, dispatch: GatewayDeliveryReceiptDispatch) -> Any: ...
 
+    async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any: ...
+
     async def send_credential_form_result(
         self,
         dispatch: GatewayCredentialFormResultDispatch,
@@ -158,6 +214,7 @@ class GatewayProtocol1WorkPort(Protocol):
 
 __all__ = [
     "AdminNotifyNoTarget",
+    "GatewayAccessResolvedDispatch",
     "GatewayCredentialFormResultDispatch",
     "GatewayDeliveryReceiptDispatch",
     "GatewayDirectPublishResult",
@@ -166,4 +223,5 @@ __all__ = [
     "GatewayTaskRequestDispatch",
     "GatewayToolSetupResultDispatch",
     "TargetWorkerEndedError",
+    "deterministic_access_decision_id",
 ]

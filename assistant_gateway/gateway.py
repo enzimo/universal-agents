@@ -1547,6 +1547,8 @@ class UserGateway:
             session_repository=self.session_repository,
             proactive_sessions=self.proactive_delivery,
             event_output=self._event_output,
+            protocol1_work=self.protocol1_work_bridge,
+            person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
             logger=logger,
         )
         # Upload cleanup, people's storage notices, storage on the Status page
