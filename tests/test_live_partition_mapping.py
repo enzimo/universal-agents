@@ -24,25 +24,50 @@ import pytest
 from custom_messages.wire.kinds import PARTITIONED_ADDRESSES
 from custom_messages.wire.partitions import account_mappings, agent_partition, arrival_subject, mapping_line, mapping_source
 from custom_messages.wire.queues import agent_consumers, team_queue_streams
+from custom_transport.nats_adapter import NatsJwtCredentialSource
 from custom_transport.protocol1.contract_files import transport
 from custom_transport.protocol1.mapping_check import OTHER_COUNT, UNMAPPED, PartitionMappingError, check_partition_mapping
+from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
+from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
 from docker.nats_service import write_local_nats_server_config
+from runtime_settings.instance_layout import InstanceLayout
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 TEAM, AGENT, SENDER = "team_map", "researcher-7", "team-services-1"
-USER, PASSWORD = "ua-runtime", "mapping-test-password"
 
 
-def bundled_server_config(folder: Path, partitions: int) -> Path:
+def bundled_server_config(folder: Path, partitions: int) -> tuple[Path, NatsJwtCredentialSource]:
     """What the launcher writes for the bundled server, in ``folder``."""
 
-    return write_local_nats_server_config(folder, user=USER, password=PASSWORD, partitions=partitions)
+    operator_keys, account_signing_keys, _ = ensure_bundled_nats_operator_keys(
+        InstanceLayout.at(folder / "instance")
+    )
+    config_path = write_local_nats_server_config(
+        folder,
+        operator_keys=operator_keys,
+        account_signing_keys=account_signing_keys,
+        partitions=partitions,
+    )
+    user_key = NatsSigningKey.generate("user")
+    user_jwt = encode_user_jwt(
+        account_signing_keys.signing_key,
+        account_signing_keys.account_public_key,
+        user_key.public_key,
+        "mapping-test",
+        {"publish": [">"], "subscribe": [">"]},
+    )
+    return config_path, NatsJwtCredentialSource(user_jwt, user_key)
 
 
-async def connected(url: str):
-    return await nats.connect(url, user=USER, password=PASSWORD, allow_reconnect=False)
+async def connected(url: str, cred_source: NatsJwtCredentialSource):
+    return await nats.connect(
+        url,
+        user_jwt_cb=cred_source.user_jwt_cb,
+        signature_cb=cred_source.signature_cb,
+        allow_reconnect=False,
+    )
 
 
 def test_the_bundled_servers_configuration_puts_an_agents_queues_and_live_control_in_its_partition(tmp_path: Path) -> None:
@@ -52,8 +77,10 @@ def test_the_bundled_servers_configuration_puts_an_agents_queues_and_live_contro
     consumers = {consumer.name: consumer for consumer in agent_consumers(transport(), TEAM, AGENT, count)}
     assert stream.name == f"UA1_PART_{TEAM}~{partition}" and set(consumers) == {f"agent~{AGENT}", f"control~{AGENT}"}
 
+    config, cred_source = bundled_server_config(tmp_path, count)
+
     async def scenario(url: str) -> None:
-        nc = await connected(url)
+        nc = await connected(url, cred_source)
         try:
             js = nc.jetstream()
             # What the topology owner creates (checkpoint 5 creates every stream with its settings).
@@ -87,7 +114,6 @@ def test_the_bundled_servers_configuration_puts_an_agents_queues_and_live_contro
         finally:
             await nc.close()
 
-    config = bundled_server_config(tmp_path, count)
     with own_nats_server(nats_server(), tmp_path, "-c", str(config)) as url:
         asyncio.run(scenario(url))
 

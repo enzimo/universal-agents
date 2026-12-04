@@ -104,6 +104,12 @@ class NatsSigningKey:
     def sign(self, data: bytes) -> bytes:
         return self.private_key.sign(data)
 
+    def sign_nonce(self, nonce: str | bytes) -> bytes:
+        """Sign a NATS server CONNECT nonce and return base64url bytes for ``signature_cb``."""
+
+        nonce_bytes = nonce.encode("ascii") if isinstance(nonce, str) else bytes(nonce)
+        return b64url(self.sign(nonce_bytes)).encode("ascii")
+
     def login_options(self, jwt_token: str) -> dict[str, Callable[..., bytes]]:
         """``nats.connect`` options authenticating with this user key and its signed JWT."""
 
@@ -111,7 +117,7 @@ class NatsSigningKey:
             raise ValueError("only a user NKey can log in to NATS")
         return {
             "user_jwt_cb": lambda: jwt_token.encode("ascii"),
-            "signature_cb": lambda nonce: b64url(self.sign(nonce.encode("ascii"))).encode("ascii"),
+            "signature_cb": self.sign_nonce,
         }
 
 

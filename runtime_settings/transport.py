@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 import logging
-from typing import Any, Final, Optional
+import os
+from typing import Any, Final, Mapping, Optional
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from custom_messages.contracts.runtime_v1 import TRANSPORT_NATS
 from default_values import (
@@ -59,6 +60,98 @@ def refuse_retired_presence_setting(config: Any) -> None:
         raise ValueError(
             f"{'.'.join(RETIRED_PRESENCE_SETTING)} has been removed: the presence stream it sized is gone. "
             "Remove the setting from the file."
+        )
+
+
+# Shared NATS user/password login and static .creds files were deleted in 0.10 (owner
+# decisions 88 and 89): every installation runs in NATS operator mode with one short-lived
+# user JWT per process.
+REMOVED_NATS_AUTH_ENV_VARS: Final[tuple[str, ...]] = (
+    "NATS_USER",
+    "NATS_PASSWORD",
+    "NATS_CREDENTIALS_FILE",
+)
+RETIRED_NATS_AUTH_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
+    ("transport", "nats_user"),
+    ("transport", "nats_password"),
+    ("transport", "credentials_file"),
+)
+_REMOVED_NATS_AUTH_GUIDANCE: Final = (
+    "Shared NATS_USER/NATS_PASSWORD and static NATS_CREDENTIALS_FILE login were removed in 0.10: "
+    "every process now logs in with its own short-lived user JWT in NATS operator mode. For the "
+    "bundled NATS server, remove NATS_USER, NATS_PASSWORD, and NATS_CREDENTIALS_FILE (and their "
+    "_FILE forms or transport.nats_user/transport.nats_password/transport.credentials_file fields) "
+    "from team.env, Docker secrets, and config files—keys are managed automatically. For an external "
+    "NATS server, configure operator mode with `assistant_cli nats external-account-setup --config "
+    "<path> --account-public-key <A...>` (see the upgrading guide at /docs/upgrading/)."
+)
+
+
+def present_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return every removed NATS_USER/NATS_PASSWORD variable (or its _FILE form) set in ``env``."""
+
+    source = os.environ if env is None else env
+    present: list[str] = []
+    for base in REMOVED_NATS_AUTH_ENV_VARS:
+        for key in (base, f"{base}_FILE"):
+            if str(source.get(key) or "").strip():
+                present.append(key)
+    return present
+
+
+def reject_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> None:
+    """Refuse to start while legacy NATS_USER or NATS_PASSWORD variables (or _FILE forms) are set."""
+
+    present = present_removed_nats_auth_env_vars(env)
+    if present:
+        names = ", ".join(present)
+        raise ValueError(f"Removed shared NATS login variable(s) are set ({names}). {_REMOVED_NATS_AUTH_GUIDANCE}")
+
+
+def drop_retired_nats_auth_settings(config: dict[str, Any]) -> list[str]:
+    """Upgrade step: drop empty/null retired transport.nats_user/nats_password; refuse non-empty values.
+
+    Older 0.9 files commonly carried ``transport.nats_user: null`` from config templates, which
+    drops cleanly. Non-empty shared login credentials stop the upgrade with operator instructions
+    so an external NATS server is migrated intentionally to operator mode (decision 89).
+    """
+
+    transport = config.get("transport")
+    if not isinstance(transport, dict):
+        return []
+    present = [key for _section, key in RETIRED_NATS_AUTH_SETTINGS if key in transport]
+    if not present:
+        return []
+    non_empty = [
+        f"transport.{key}"
+        for key in present
+        if transport.get(key) is not None and str(transport.get(key)).strip() != ""
+    ]
+    if non_empty:
+        raise ValueError(
+            f"Removed shared NATS login setting(s) are configured ({', '.join(non_empty)}). "
+            f"{_REMOVED_NATS_AUTH_GUIDANCE}"
+        )
+    config["transport"] = {k: v for k, v in transport.items() if k not in present}
+    logger.info(
+        "Removed empty retired shared NATS login setting(s) during configuration upgrade. "
+        "event=config_retired_setting_removed settings=%s",
+        ",".join(f"transport.{key}" for key in present),
+    )
+    return [f"transport.{key}" for key in present]
+
+
+def refuse_retired_nats_auth_settings(config: Any) -> None:
+    """Refuse a current-version configuration that still names transport.nats_user or transport.nats_password."""
+
+    transport = config.get("transport") if isinstance(config, dict) else None
+    if not isinstance(transport, dict):
+        return
+    present = [f"transport.{key}" for _section, key in RETIRED_NATS_AUTH_SETTINGS if key in transport]
+    if present:
+        raise ValueError(
+            f"Removed shared NATS login setting(s) are present ({', '.join(present)}). "
+            f"{_REMOVED_NATS_AUTH_GUIDANCE}"
         )
 
 
@@ -314,9 +407,6 @@ class TransportSettings(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    nats_user: Optional[str] = TRANSPORT_DEFAULTS.nats_user.value
-    nats_password: Optional[str] = TRANSPORT_DEFAULTS.nats_password.value
-    credentials_file: Optional[str] = TRANSPORT_DEFAULTS.credentials_file.value
     nats: NatsAccountSettings = Field(default_factory=NatsAccountSettings)
     queues: QueueSettings = Field(default_factory=QueueSettings)
 

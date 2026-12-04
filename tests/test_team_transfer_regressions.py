@@ -86,10 +86,7 @@ def test_external_nats_and_configured_secret_names_move_and_paths_rebase(tmp_pat
     )
     assert not plan.by_outcome(RecordOutcome.REFUSED)
     actual = parse_env_file(imported.layout.team_env_path)
-    assert (
-        actual["NATS_USER"] == "operator-user"
-        and actual["NATS_PASSWORD"] == "synthetic-password"
-    )
+    assert "NATS_USER" not in actual and "NATS_PASSWORD" not in actual
     assert actual["CUSTOM_PHOTON_SECRET"] == "synthetic-secret"
     assert actual["SECURE_TOOL_BROKER_CREDENTIALS_DIR"] == str(
         imported.broker_credentials_path

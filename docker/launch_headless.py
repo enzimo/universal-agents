@@ -78,6 +78,7 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -101,6 +102,7 @@ from docker.message_hosts import (
     build_installation_authority_command,
     build_team_services_command,
     expected_host,
+    refresh_host_bootstrap_credentials,
 )
 from env_secrets import (
     PROCESS_ACTIVITY_COLLECTOR,
@@ -569,9 +571,6 @@ def build_instance_env_defaults(
         "NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS": str(
             config.transport.process_consumer_inactive_threshold_seconds
         ),
-        "NATS_USER": config.transport.nats_user or "",
-        "NATS_PASSWORD": config.transport.nats_password or "",
-        "NATS_CREDENTIALS_FILE": config.transport.credentials_file or "",
         "DEFAULT_TEAM_ID": config.manager.team_id,
         "DEFAULT_REQUEST_TIMEZONE": config.user.timezone,
         # Local time for every process (log times, local clocks). An ambient
@@ -828,6 +827,7 @@ def build_process_env(
     reject_removed_tool_credential_env_vars(runtime_env)
     reject_removed_secure_cli_env_var(runtime_env)
     reject_removed_web_service_env_vars(runtime_env)
+    reject_removed_nats_auth_env_vars(runtime_env)
     if not allow_legacy_signing_keys:
         reject_removed_signing_key_env_vars(runtime_env)
     materialize_secret_file_envs(runtime_env)
@@ -2650,10 +2650,40 @@ def run_supervised(
         items.extend(external_processes)
         return tuple((name, process) for name, process in items if process is not None)
 
+    def refresh_app_host_bootstrap_credentials() -> None:
+        """Re-mint bootstrap credentials for non-team-services hosts right before spawning them (C22).
+
+        After an unclean stop, ``start_team_services`` may wait out the dead instance's
+        ``UA1_LOCKS`` lease (~38s+) and ``first_start_tasks`` may run before manager,
+        startup agents, and gateway spawn. Refreshing here ensures short-lived (e.g. 60s)
+        bootstrap credentials are fresh when those processes start.
+        """
+        if message_services is None:
+            return
+        runtimes = tuple(
+            runtime
+            for runtime in message_services.started_host_runtimes
+            if runtime != TEAM_SERVICES_RUNTIME
+        )
+        if not runtimes:
+            return
+        refresh_host_bootstrap_credentials(
+            message_services.layout,
+            runtimes,
+            lifetime_seconds=message_services.started_credential_lifetime_seconds,
+        )
+
     def restart_manager() -> None:
         nonlocal manager
         if manager is not None:
             terminate_process(manager, "manager")
+        if message_services is not None:
+            refresh_host_bootstrap_credentials(
+                message_services.layout,
+                (LEAD_HOST_RUNTIME,),
+                lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+                force=True,
+            )
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
             " ".join(manager_command),
@@ -2669,6 +2699,13 @@ def run_supervised(
         nonlocal gateway
         if gateway is not None:
             terminate_process(gateway, "gateway")
+        if message_services is not None:
+            refresh_host_bootstrap_credentials(
+                message_services.layout,
+                (GATEWAY_RUNTIME,),
+                lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+                force=True,
+            )
         LOGGER.info(
             "Restarting gateway after runtime restart request: %s",
             " ".join(gateway_command),
@@ -2711,6 +2748,7 @@ def run_supervised(
             terminate_process(manager, "manager")
         if message_services is not None and not restart_message_services(message_services):
             return
+        refresh_app_host_bootstrap_credentials()
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
             " ".join(manager_command),
@@ -2801,6 +2839,7 @@ def run_supervised(
             return first_start_code
         if stop_requested:
             return 0
+        refresh_app_host_bootstrap_credentials()
         LOGGER.info("Starting manager: %s", " ".join(manager_command))
         manager = subprocess.Popen(
             manager_command, cwd=REPO_ROOT, env=dict(manager_env), pass_fds=agent_pass_fds
@@ -2943,9 +2982,11 @@ def start_message_services_before_services(
     interruption included, stops what already started: the message services
     (``MessageServices.stop``; a process that was still starting is stopped by
     ``docker.message_hosts``) and the managed services. Expected failures end the launch
-    with code 2; unexpected ones keep their traceback. Each process's environment is its
-    own: the NATS login and nothing else (``env_secrets.PROCESS_INSTALLATION_AUTHORITY``,
-    ``PROCESS_TEAM_SERVICES``, renamed secrets included).
+    with code 2; unexpected ones keep their traceback. Each process receives only the
+    environment variables listed for it (``env_secrets.PROCESS_INSTALLATION_AUTHORITY``
+    receives no listed environment secrets; ``PROCESS_TEAM_SERVICES`` receives only
+    ``POSTGRES_DSN`` when PostgreSQL is configured), while NATS authentication uses
+    operator-mode per-process JWTs under ``trust/``.
     """
 
     signals: list[int] = []
@@ -3024,12 +3065,57 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    # Validate removed NATS auth environment variables before mutating instance_config.yaml,
+    # protocol1-ids.json, or databases (F5-08/F-07).
+    try:
+        early_env: dict[str, str] = {}
+        early_env_path: Path | None = None
+        if args.env:
+            early_env_path = Path(args.env).expanduser().resolve()
+        else:
+            import yaml
+
+            raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            if isinstance(raw_saved, dict):
+                saved_root_raw = str(raw_saved.get("instance_root") or "").strip()
+                if saved_root_raw:
+                    root_candidate = Path(saved_root_raw).expanduser()
+                    if not root_candidate.is_absolute():
+                        root_candidate = config_path.parent / root_candidate
+                    saved_root = root_candidate.resolve()
+                else:
+                    saved_root = config_path.parent.resolve()
+                launch_raw = raw_saved.get("launch") if isinstance(raw_saved.get("launch"), dict) else {}
+                secrets_source = str(launch_raw.get("secrets_source") or "").strip().lower()
+                if secrets_source != "environment":
+                    saved_env_ref = str(launch_raw.get("env_file_path") or "").strip()
+                    if saved_env_ref:
+                        candidate = Path(saved_env_ref).expanduser()
+                        if not candidate.is_absolute():
+                            candidate = saved_root / candidate
+                        early_env_path = candidate.resolve()
+                    else:
+                        default_env = (saved_root / "team.env").resolve()
+                        if default_env.is_file():
+                            early_env_path = default_env
+        if early_env_path is not None and early_env_path.is_file():
+            early_env.update(load_env_file_values(early_env_path))
+        early_env.update(os.environ)
+        reject_removed_nats_auth_env_vars(early_env)
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
+
     # First, before the configuration file's upgrade or anything else changes.
     refusal = check_protocol1_ids(config_path, args.env)
     if refusal:
         LOGGER.error("Headless launch refused. %s", refusal)
         return 2
-    startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    try:
+        startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
     # A half-imported team must never run (team_transfer.service). Checked
@@ -3135,6 +3221,7 @@ def main() -> int:
         local_nats_process = start_local_nats(
             env=inherited_env, logger=LOGGER, cwd=REPO_ROOT,
             partitions=config.transport.queues.partitions,
+            layout=config.layout,
         )
     else:
         # A configured choice, not a fault: the bundle launcher (docker/run_bundle.py)

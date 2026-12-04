@@ -1494,31 +1494,85 @@ def _nats_server() -> str:
 
 
 @contextmanager
-def _own_server(tmp_path: Path, account_jetstream: str) -> Iterator[str]:
-    """A server whose TEAM account has ``account_jetstream`` (own_nats_server sets address, port and store)."""
-
-    config = tmp_path / "nats.conf"
-    config.write_text(
-        f'accounts {{ TEAM {{ jetstream: {account_jetstream}, users:  [ {{ user: "team", password: "team-pass" }} ] }} }}\n'
+def _own_server(
+    tmp_path: Path,
+    *,
+    disk_storage_limit: int | None = None,
+    max_file_store: int | None = None,
+    extra_args: tuple[str, ...] = (),
+) -> Iterator[tuple[str, object]]:
+    """An operator-mode NATS server whose account has ``disk_storage_limit`` (own_nats_server sets address, port and store)."""
+    from custom_transport.nats_adapter import NatsJwtCredentialSource
+    from custom_transport.protocol1.nats_jwt import (
+        SYSTEM_ACCOUNT_LIMITS,
+        UNLIMITED_ACCOUNT_LIMITS,
+        NatsSigningKey,
+        encode_account_jwt,
+        encode_operator_jwt,
+        encode_user_jwt,
     )
-    with own_nats_server(_nats_server(), tmp_path, "-c", str(config)) as url:
-        yield url
+
+    op = NatsSigningKey.generate("operator")
+    op_signing = NatsSigningKey.generate("operator")
+    sys_acc = NatsSigningKey.generate("account")
+    inst_acc = NatsSigningKey.generate("account")
+    inst_signing = NatsSigningKey.generate("account")
+    op_jwt_path = tmp_path / "operator.jwt"
+    op_jwt_path.write_text(
+        encode_operator_jwt(op, "op", system_account=sys_acc.public_key, signing_keys=[op_signing.public_key]),
+        encoding="utf-8",
+    )
+    sys_jwt = encode_account_jwt(op_signing, sys_acc.public_key, "SYS", limits=SYSTEM_ACCOUNT_LIMITS, issued_at=1)
+    acct_limits = (
+        {**UNLIMITED_ACCOUNT_LIMITS, "disk_storage": disk_storage_limit}
+        if disk_storage_limit is not None
+        else None
+    )
+    inst_jwt = encode_account_jwt(
+        op_signing,
+        inst_acc.public_key,
+        "TEAM",
+        signing_keys=[inst_signing.public_key],
+        limits=acct_limits,
+        issued_at=1,
+    )
+    conf: dict[str, object] = {
+        "operator": str(op_jwt_path),
+        "system_account": sys_acc.public_key,
+        "resolver": "MEMORY",
+        "resolver_preload": {sys_acc.public_key: sys_jwt, inst_acc.public_key: inst_jwt},
+    }
+    if max_file_store is not None:
+        conf["jetstream"] = {"max_file_store": max_file_store}
+    config = tmp_path / "nats.conf"
+    config.write_text(json.dumps(conf), encoding="utf-8")
+    user_key = NatsSigningKey.generate("user")
+    user_jwt = encode_user_jwt(
+        inst_signing,
+        inst_acc.public_key,
+        user_key.public_key,
+        "storage-test",
+        {"publish": [">"], "subscribe": [">"]},
+    )
+    source = NatsJwtCredentialSource(user_jwt, user_key)
+    with own_nats_server(_nats_server(), tmp_path, "-c", str(config), *extra_args) as url:
+        yield url, source
 
 
 @pytest.mark.integration
 @pytest.mark.live
 @pytest.mark.nats
 @pytest.mark.parametrize(
-    ("account_jetstream", "expected_limit"),
-    [("enabled", None), ("{ max_file: 1GB, max_mem: -1 }", 1024 * 1024 * 1024)],
+    ("disk_storage_limit", "expected_limit"),
+    [(None, None), (1024 * 1024 * 1024, 1024 * 1024 * 1024)],
     ids=["no-limit", "account-limit"],
 )
 def test_the_account_reports_its_stored_messages_what_its_streams_set_aside_and_its_limit_when_it_has_one(
-    tmp_path: Path, account_jetstream: str, expected_limit: int | None
+    tmp_path: Path, disk_storage_limit: int | None, expected_limit: int | None
 ) -> None:
-    async def read(url: str) -> tuple[JetStreamAccountUsage | None, JetStreamAccountUsage | None]:
+    async def read(url: str, source: object) -> tuple[JetStreamAccountUsage | None, JetStreamAccountUsage | None]:
         adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(servers=[url], user="team", password="team-pass", storage="file"),
+            config=NatsTransportConfig(servers=[url], credential_source=source, storage="file"),
             team_id="team_storage",
         )
         await adapter.connect()
@@ -1531,8 +1585,8 @@ def test_the_account_reports_its_stored_messages_what_its_streams_set_aside_and_
         finally:
             await adapter.close()
 
-    with _own_server(tmp_path, account_jetstream) as url:
-        before, usage = asyncio.run(read(url))
+    with _own_server(tmp_path, disk_storage_limit=disk_storage_limit) as (url, source):
+        before, usage = asyncio.run(read(url, source))
 
     assert usage is not None and usage.storage >= 4000
     assert usage.max_storage == expected_limit
@@ -1571,17 +1625,12 @@ async def test_a_real_server_running_with_no_more_room_than_its_streams_set_asid
     # The server's room is fixed here (max_file_store) instead of taken from the disk, so the streams can set
     # aside all of it, as on a bundled server that started while its disk was nearly full.
     room = 256 << 20
-    server_config = tmp_path / "nats.conf"
-    server_config.write_text(
-        f"jetstream {{ max_file_store: {room} }}\n"
-        'accounts { TEAM { jetstream: enabled, users: [ { user: "team", password: "team-pass" } ] } }\n'
-    )
     clock, notices = _Clock(), _Notices()
-    with own_nats_server(_nats_server(), tmp_path, "-c", str(server_config), "-m", "-1") as url:
+    with _own_server(tmp_path, max_file_store=room, extra_args=("-m", "-1")) as (url, source):
         monitoring = re.search(r"Starting http monitor on 127\.0\.0\.1:(\d+)", (tmp_path / "nats.log").read_text())
         assert monitoring is not None
         adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(servers=[url], user="team", password="team-pass", storage="file"),
+            config=NatsTransportConfig(servers=[url], credential_source=source, storage="file"),
             team_id="team_storage",
         )
         await adapter.connect()

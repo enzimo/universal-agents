@@ -61,25 +61,25 @@ def test_get_env_with_file_fallback_keeps_a_value_the_process_set(tmp_path: Path
 
 
 def test_materialize_secret_file_envs_lets_a_secret_file_beat_a_direct_value(tmp_path: Path) -> None:
-    user_secret_path = tmp_path / "nats.user"
-    password_secret_path = tmp_path / "nats.password"
+    broker_secret_path = tmp_path / "broker.token"
+    keyring_secret_path = tmp_path / "gog.password"
     web_chat_secret_path = tmp_path / "web_chat.token"
-    user_secret_path.write_text("user-from-file\n", encoding="utf-8")
-    password_secret_path.write_text("from-file\n", encoding="utf-8")
+    broker_secret_path.write_text("broker-from-file\n", encoding="utf-8")
+    keyring_secret_path.write_text("from-file\n", encoding="utf-8")
     web_chat_secret_path.write_text("web-chat-from-file\n", encoding="utf-8")
     env = {
-        "NATS_USER": "user-from-env",
-        "NATS_USER_FILE": str(user_secret_path),
-        "NATS_PASSWORD": "from-env",
-        "NATS_PASSWORD_FILE": str(password_secret_path),
+        "SECURE_TOOL_BROKER_TOKEN": "broker-from-env",
+        "SECURE_TOOL_BROKER_TOKEN_FILE": str(broker_secret_path),
+        "GOG_KEYRING_PASSWORD": "from-env",
+        "GOG_KEYRING_PASSWORD_FILE": str(keyring_secret_path),
         "WEB_CHAT_AUTH_TOKEN": "web-chat-from-team-env",
         "WEB_CHAT_AUTH_TOKEN_FILE": str(web_chat_secret_path),
     }
 
     resolved = materialize_secret_file_envs(env)
 
-    assert resolved["NATS_USER"] == env["NATS_USER"] == "user-from-file"
-    assert resolved["NATS_PASSWORD"] == env["NATS_PASSWORD"] == "from-file"
+    assert resolved["SECURE_TOOL_BROKER_TOKEN"] == env["SECURE_TOOL_BROKER_TOKEN"] == "broker-from-file"
+    assert resolved["GOG_KEYRING_PASSWORD"] == env["GOG_KEYRING_PASSWORD"] == "from-file"
     assert resolved["WEB_CHAT_AUTH_TOKEN"] == env["WEB_CHAT_AUTH_TOKEN"] == "web-chat-from-file"
 
 
@@ -275,7 +275,8 @@ def test_environment_for_refuses_an_unknown_process() -> None:
 
 def test_is_withheld_from_names_secrets_the_broker_does_not_receive() -> None:
     assert is_withheld_from("secure_broker", "XAI_API_KEY")
-    assert not is_withheld_from("secure_broker", "NATS_PASSWORD")
+    assert is_withheld_from("secure_broker", "NATS_PASSWORD")
+    assert not is_withheld_from("secure_broker", "SECURE_TOOL_BROKER_TOKEN")
     assert not is_withheld_from("secure_broker", "UNLISTED_NAME")
 
 
@@ -356,6 +357,21 @@ def test_environment_for_withholds_removed_signing_keys_from_every_process() -> 
 
     env = {"PATH": "/usr/bin"}
     for name in REMOVED_SIGNING_KEY_ENV_VARS:
+        env[name] = f"secret-{name}"
+        env[f"{name}_FILE"] = f"/run/secrets/{name.lower()}"
+
+    for process in sorted(PROCESS_NAMES):
+        scoped = environment_for(process, env)
+        assert scoped == {"PATH": "/usr/bin"}, f"{process} unexpectedly received {set(scoped) - {'PATH'}}"
+
+
+def test_environment_for_withholds_removed_nats_auth_vars_from_every_process() -> None:
+    """C09: removed shared NATS_USER/NATS_PASSWORD variables and their _FILE forms reach no process."""
+
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+
+    env = {"PATH": "/usr/bin"}
+    for name in REMOVED_NATS_AUTH_ENV_VARS:
         env[name] = f"secret-{name}"
         env[f"{name}_FILE"] = f"/run/secrets/{name.lower()}"
 

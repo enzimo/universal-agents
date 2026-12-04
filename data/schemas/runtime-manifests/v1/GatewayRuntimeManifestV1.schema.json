@@ -83,11 +83,6 @@
           "default": null,
           "title": "Client Name"
         },
-        "credentials_file_env_var": {
-          "default": "NATS_CREDENTIALS_FILE",
-          "title": "Credentials File Env Var",
-          "type": "string"
-        },
         "duplicate_window_seconds": {
           "exclusiveMinimum": 0,
           "title": "Duplicate Window Seconds",
@@ -101,9 +96,6 @@
           "minimum": 1,
           "title": "Max Deliver",
           "type": "integer"
-        },
-        "password": {
-          "$ref": "#/$defs/RuntimeSecretReferenceV1"
         },
         "process_consumer_inactive_threshold_seconds": {
           "exclusiveMinimum": 0,
@@ -131,9 +123,6 @@
           "title": "Subject Prefix",
           "type": "string"
         },
-        "user": {
-          "$ref": "#/$defs/RuntimeSecretReferenceV1"
-        },
         "work_max_age_seconds": {
           "anyOf": [
             {
@@ -157,9 +146,7 @@
         "ack_wait_seconds",
         "max_deliver",
         "duplicate_window_seconds",
-        "process_consumer_inactive_threshold_seconds",
-        "user",
-        "password"
+        "process_consumer_inactive_threshold_seconds"
       ],
       "title": "RuntimeNatsManifestV1",
       "type": "object"

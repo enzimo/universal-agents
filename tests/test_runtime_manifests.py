@@ -27,7 +27,6 @@ def _config(tmp_path) -> GatewayInstanceConfig:
 
 def test_runtime_manifests_are_deterministic_scoped_and_secret_free(tmp_path) -> None:
     config = _config(tmp_path)
-    config.transport.nats_password = "do-not-serialize"
     first = render_runtime_manifests(config)
     second = render_runtime_manifests(config)
 
@@ -36,8 +35,8 @@ def test_runtime_manifests_are_deterministic_scoped_and_secret_free(tmp_path) ->
     ]
     assert {item.service for item in first} == set(RUNTIME_MANIFEST_FILENAMES)
     rendered = json.dumps([item.model_dump(mode="json") for item in first])
-    assert "do-not-serialize" not in rendered
-    assert "NATS_PASSWORD" in rendered
+    assert "NATS_PASSWORD" not in rendered
+    assert "nats_password" not in rendered
     assert "llm" not in first[1].model_dump(mode="json")
     assert "interactive_apps" not in first[2].model_dump(mode="json")
     # Execution artifacts and runs come from the derived instance layout.

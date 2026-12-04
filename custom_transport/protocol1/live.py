@@ -33,6 +33,7 @@ its address receives it and answers nothing. Queued work is not sent here.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 from dataclasses import dataclass, field
@@ -81,6 +82,18 @@ from custom_transport.protocol1.trust_state import PersistentTrustStore
 from custom_transport.send_barrier import before_send
 
 _SUBJECT_ROOT = SUBJECT_PREFIX.split("{team}", 1)[0]
+_CURRENT_REPLY_SUBJECT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "protocol1_current_reply_subject",
+    default=None,
+)
+
+
+def current_reply_subject() -> Optional[str]:
+    """Return the NATS reply subject of the live request currently being handled, if any."""
+
+    return _CURRENT_REPLY_SUBJECT.get()
+
+
 @dataclass(frozen=True)
 class ReplyWithAfterFlush:
     """A handler reply paired with an async callback run after the reply is published and flushed.
@@ -475,7 +488,11 @@ class LiveHost:
         frame = verified.frame
         after_flush: Optional[Callable[[], Awaitable[None]]] = None
         try:
-            result = await served.handler(verified)
+            reply_token = _CURRENT_REPLY_SUBJECT.set(answer_to)
+            try:
+                result = await served.handler(verified)
+            finally:
+                _CURRENT_REPLY_SUBJECT.reset(reply_token)
             if isinstance(result, ReplyWithAfterFlush):
                 body, after_flush = result.body, result.after_flush
             else:

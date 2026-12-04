@@ -48,7 +48,7 @@ async def test_signed_topic_commands_and_retries(broker: str, tmp_path: Path) ->
                             requester_id="ada", root_task_id="task_ada", subject_preview="Taxes")
         host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
         topics = TopicOperations(store, PeopleDirectory(access, TEAM), host.clock, logging.getLogger("test"))
-        serving = asyncio.create_task(serve_team(host, TEAM, stop, [topics.family()]))
+        serving = asyncio.create_task(serve_team(host, TEAM, stop, [topics.family()], credentials_enforced=False))
         stack.push_async_callback(lambda: serving)
         stack.callback(stop.set)
         gateway = GatewayMessageHost(layout, TEAM)

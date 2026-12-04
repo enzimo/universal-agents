@@ -632,13 +632,14 @@ NATS_PASSWORD_VALUE = "external-nats-password-value"
 def _export_with_external_nats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The running team of ``_instance``, sending its messages through an external NATS server with a login."""
 
-    from assistant_gateway.instance_secrets import NATS_CREDENTIAL_ENV_NAMES, NATS_DECISION_ENV_NAMES
+    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
     import team_transfer.registry as registry
     from team_transfer.operator_secrets import OperatorSecretsSection
 
     config_path = _instance(tmp_path, monkeypatch)
     # The shell running the tests may set any of these (tests/test_team_transfer_operator_secrets.py).
-    for name in (*NATS_DECISION_ENV_NAMES, *NATS_CREDENTIAL_ENV_NAMES, "TEAM_LOCAL_NATS_ENABLED"):
+    for name in (*NATS_DECISION_ENV_NAMES, *REMOVED_NATS_AUTH_ENV_VARS, "TEAM_LOCAL_NATS_ENABLED"):
         for form in (name, f"{name}_FILE"):
             monkeypatch.delenv(form, raising=False)
     team_env = config_path.parent / "team.env"
@@ -702,7 +703,8 @@ async def test_upgrade_tells_the_owner_what_an_external_nats_server_needs(
 
     assert result.ok and (result.note == requested_export.REPORT_INCOMPLETE_NOTE) is report_incomplete
     *unused, notice = result.notices
-    assert notice.startswith("NATS: the server is external. Login carried: NATS_USER, NATS_PASSWORD.")
+    assert notice.startswith("NATS: the server is external (operator mode).")
+    assert "assistant_cli nats external-account-setup" in notice
     assert "do not travel: TEAM_LOCAL_NATS_ENABLED=false, NATS_URL." in notice
     if compose_address:
         # The line reads right where the owner sees it: the export ran in the instance's own environment.

@@ -69,9 +69,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # the 14-day default for agent.schedule_workers.retention_days, for
         # 21 taking defaults for the retention database row retention section,
         # for 22 taking the 5 GB default for gateway.storage_warnings.team_step_gb,
-        # and for 23 taking defaults for agent.memory.review.fact_summary_min_chars/max_chars.
+        # for 23 taking defaults for agent.memory.review.fact_summary_min_chars/max_chars,
+        # and for 24 dropping retired transport.nats_user/nats_password/credentials_file.
         if name == "settings":
-            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23))
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24))
         assert version in allowed, f"the conversion step from {name} version {version} has no supported export case"
         assert target == sections[name].schema_version
     for name, raw in fixtures.items():
@@ -239,7 +240,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 and 24.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 and 25.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),

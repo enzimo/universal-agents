@@ -367,13 +367,25 @@ def _operator_authority_verifier(context: OperatorContext) -> Any:
         from custom_transport.nats_adapter import NatsTransportAdapter
         from custom_transport.protocol1.trust_reader import (
             TrustReader,
+            build_ephemeral_trust_reader_credential_source,
             trust_reader_transport_config,
         )
 
         if context.instance_config is None:
             return None
+        cred_source = build_ephemeral_trust_reader_credential_source(
+            layout, reader_id="strands-operator"
+        )
+        if cred_source is None:
+            raise RuntimeError(
+                "NATS operator-mode account signing keys are missing; refusing unauthenticated trust snapshot."
+            )
         adapter = NatsTransportAdapter(
-            config=trust_reader_transport_config(context.instance_config, reader_id="strands-operator"),
+            config=trust_reader_transport_config(
+                context.instance_config,
+                reader_id="strands-operator",
+                credential_source=cred_source,
+            ),
             team_id=str(context.team_id or ""),
             logger=logger,
         )
@@ -1042,9 +1054,6 @@ def run_with_args(args: argparse.Namespace) -> None:
                 'process_consumer_inactive_threshold_seconds': agent_runtime_settings.get(
                     'nats_process_consumer_inactive_threshold_seconds'
                 ),
-                'nats_user': agent_runtime_settings.get('nats_user'),
-                'nats_password': agent_runtime_settings.get('nats_password'),
-                'credentials_file': agent_runtime_settings.get('nats_credentials_file'),
             },
             'llm': {
                 'provider': model_provider,

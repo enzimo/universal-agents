@@ -1909,6 +1909,7 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
+    from custom_transport.protocol1.nats_operator import has_host_nats_credentials
     from team_services.process import team_services_profile
 
     team_id = str(config.manager.team_id)
@@ -1921,15 +1922,16 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
             name=f"{config.instance_name}-authority-upgrade-{runtime_name}",
             subject_prefix=transport.subject_prefix,
             jetstream_enabled=False,
-            user=transport.nats_user,
-            password=transport.nats_password,
-            credentials_file=transport.credentials_file,
             reply_inbox_runtime=runtime_name,
         )
         adapter = NatsTransportAdapter(config=cfg, team_id=team_id, logger=LOGGER)
-        await adapter.connect()
+        if not has_host_nats_credentials(config.layout, runtime_name):
+            raise RuntimeError(
+                f"Operator-mode NATS credentials for host {runtime_name!r} are missing; "
+                "refusing unauthenticated authority-token upgrade connection."
+            )
         try:
-            host = MessageHost(config.layout, profile, adapter.nats_connection, logger=LOGGER)
+            host = MessageHost(config.layout, profile, None, adapter=adapter, logger=LOGGER)
             live = await host.start(report=False)
             return live.identity
         finally:

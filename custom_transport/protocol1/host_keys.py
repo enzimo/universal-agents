@@ -98,6 +98,13 @@ class HostKeys:
             _public_bytes(Ed25519PrivateKey.from_private_bytes(self.pending_nats_seed).public_key())
         )
 
+    def nats_signing_key(self) -> Any:
+        """The active NATS user ``NatsSigningKey`` derived from ``nats_seed``."""
+
+        from custom_transport.protocol1.nats_jwt import NatsSigningKey
+
+        return NatsSigningKey.from_private_key("user", Ed25519PrivateKey.from_private_bytes(self.nats_seed))
+
     def with_nats_seed(self, nats_seed: bytes, *, pending_nats_seed: Optional[bytes] = None) -> "HostKeys":
         """Copy of these keys with an updated NATS seed and optional pending seed."""
 

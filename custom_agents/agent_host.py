@@ -345,6 +345,7 @@ class AgentProcessHost:
     handlers: dict[str, AgentHandler] = field(default_factory=dict)
     logger: logging.Logger = _LOGGER
     host: Optional[MessageHost] = None
+    adapter: Optional[Any] = None
     loop: Optional[asyncio.AbstractEventLoop] = None
     agents: dict[str, _HostedAgent] = field(default_factory=dict)
     # The agent types the team's catalog has now (the team lead's process reads it again on
@@ -394,28 +395,61 @@ class AgentProcessHost:
 
     # -- the agent's side (called on the agent's own loop) --------------------------------
 
-    def ensure_started(self, nc: Any) -> None:
-        """Start the host on the first agent's connection if not started yet; returns at once."""
+    def has_operator_credentials(self) -> bool:
+        """Whether this host process has operator-mode bootstrap or persisted NATS credentials (C03)."""
 
+        from custom_transport.protocol1.nats_operator import has_host_nats_credentials
+
+        return has_host_nats_credentials(self.layout, self.profile.runtime)
+
+    async def wait_until_joined(self) -> bool:
+        """Wait on ``self.loop`` until the host has joined (and connected its adapter), or stopped/drained."""
+
+        if self._joined is None or self._stop is None:
+            return False
+        if self._joined.is_set():
+            return True
+        await _first_of(self._joined, self._stop, self._drain_started)
+        return self._joined.is_set()
+
+    def ensure_started(self, nc: Any = None, *, adapter: Optional[Any] = None) -> None:
+        """Start the host on the first agent's connection (or operator-mode adapter) if not started yet."""
+
+        if adapter is not None and self.adapter is None:
+            self.adapter = adapter
         if self.loop is None:
             self.loop = asyncio.get_running_loop()
             self._joined, self._stop = asyncio.Event(), asyncio.Event()
             self._partition_wake = asyncio.Event()
-            self.host = MessageHost(self.layout, self.profile, nc, logger=self.logger,
-                                    sessions_active=lambda: sum(1 for item in self.agents.values() if item.session),
-                                    components=self._components,
-                                    renewal_partitions=self._renewal_partitions,
-                                    renewal_paused=self._is_renewal_paused,
-                                    on_credential=self._on_credential_changed)
+            self.host = MessageHost(
+                self.layout,
+                self.profile,
+                nc=nc,
+                adapter=self.adapter,
+                logger=self.logger,
+                sessions_active=lambda: sum(1 for item in self.agents.values() if item.session),
+                components=self._components,
+                renewal_partitions=self._renewal_partitions,
+                renewal_paused=self._is_renewal_paused,
+                on_credential=self._on_credential_changed,
+            )
             self.host.on_other_contract(self._other_contract)
             self._task = self.loop.create_task(self._run(), name="agent_process_host")
 
-    def attach(self, agent: Any, *, agent_type: str, definition: str, nc: Any,
-               state: tuple[str, bool] = ("starting", True),
-               work_bridge: Optional[Any] = None) -> None:
+    def attach(
+        self,
+        agent: Any,
+        *,
+        agent_type: str,
+        definition: str,
+        nc: Any = None,
+        adapter: Optional[Any] = None,
+        state: tuple[str, bool] = ("starting", True),
+        work_bridge: Optional[Any] = None,
+    ) -> None:
         """Start the host on the first agent's connection, and open this agent's session; returns at once."""
 
-        self.ensure_started(nc)
+        self.ensure_started(nc, adapter=adapter)
         assert self.loop is not None
         with self._draws_lock:
             self._recent_draws.pop(str(agent.id), None)
@@ -2584,6 +2618,17 @@ def agent_definition_sha256(agent: Any) -> str:
     return definition_sha256(launch_definition_digest(definition))
 
 
+def _bind_adapter_connection(host: AgentProcessHost, adapter: Any) -> Any:
+    """Attach ``adapter`` to ``host`` if unset and return its live NATS connection, or ``None`` if not yet connected."""
+
+    if host.adapter is None:
+        host.adapter = adapter
+    try:
+        return adapter.nats_connection
+    except RuntimeError:
+        return None
+
+
 async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     """Before subscribing or attaching a lead/startup agent, draw its auto-generated ID inside an owned partition.
 
@@ -2596,7 +2641,11 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         return
     if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
         return
-    host.ensure_started(adapter.nats_connection)
+    nc = _bind_adapter_connection(host, adapter)
+    if nc is not None:
+        host.ensure_started(nc)
+    else:
+        host.ensure_started(None, adapter=adapter)
     usable = await host.wait_for_usable_partition()
     if not usable or host.partitions is None:
         return
@@ -2694,8 +2743,13 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                         agent, envelope=env, routing_key=route
                     )
                 )
-        host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
-                    nc=adapter.nats_connection, state=agent_record_state(agent), work_bridge=work_bridge)
+        nc = _bind_adapter_connection(host, adapter)
+        if nc is not None:
+            host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
+                        nc=nc, state=agent_record_state(agent), work_bridge=work_bridge)
+        else:
+            host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
+                        nc=None, adapter=adapter, state=agent_record_state(agent), work_bridge=work_bridge)
     except Exception:
         host.logger.exception("An agent could not join this process's protocol 1 host. event=agent_host_attach_failed "
                               "agent=%s", getattr(agent, "id", None))

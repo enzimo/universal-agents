@@ -31,25 +31,84 @@ from typing import Any, Iterator, Optional
 from custom_messages.wire.authority_bindings import extract_token_issuer
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore
-from custom_transport.nats_adapter import NatsTransportConfig
+from custom_transport.nats_adapter import NatsJwtCredentialSource, NatsTransportConfig
 from custom_transport.protocol1.bootstrap import read_bundle
 from custom_transport.protocol1.host_runtime import FORGET_INTERVAL, TRUST_REFRESH_INTERVAL
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import utc_now
+from custom_transport.protocol1.nats_jwt import NatsSigningKey
+from custom_transport.protocol1.nats_operator import (
+    account_signing_keys_path,
+    load_nats_account_signing_keys,
+    load_trust_reader_nats_credential,
+    load_trust_reader_nats_key,
+    reader_nats_credential_path,
+    reader_nats_key_path,
+    sign_trust_reader_jwt,
+)
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from runtime_settings.instance_layout import InstanceLayout
 
 _LOGGER = logging.getLogger(__name__)
 _WATCH_RETRY_SECONDS = 5.0
-_UPKEEP_CHECK_INTERVAL = timedelta(seconds=10)
+_UPKEEP_CHECK_INTERVAL = timedelta(seconds=5)
 
 
-def trust_reader_transport_config(config: Any, *, reader_id: str) -> NatsTransportConfig:
+def build_file_trust_reader_credential_source(
+    layout: InstanceLayout,
+    reader_id: str,
+) -> Optional[NatsJwtCredentialSource]:
+    """Build a dynamic file-backed ``NatsJwtCredentialSource`` for a long-running trust reader (e.g. broker).
+
+    Returns ``None`` when the launcher has not written operator-mode reader credentials.
+    """
+
+    if not (reader_nats_key_path(layout, reader_id).exists() and reader_nats_credential_path(layout, reader_id).exists()):
+        return None
+
+    def _refresh() -> tuple[str, NatsSigningKey]:
+        key = load_trust_reader_nats_key(layout, reader_id)
+        cred = load_trust_reader_nats_credential(layout, reader_id)
+        return cred.jwt, key
+
+    return NatsJwtCredentialSource(refresh_fn=_refresh)
+
+
+def build_ephemeral_trust_reader_credential_source(
+    layout: InstanceLayout,
+    *,
+    reader_id: str,
+    lifetime_seconds: int = 300,
+) -> Optional[NatsJwtCredentialSource]:
+    """Sign a short-lived read-only ``UA1_CERTS`` JWT for one-shot operator commands (e.g. ``strands_main.py``).
+
+    Returns ``None`` when operator-mode account signing keys are absent.
+    """
+
+    if not account_signing_keys_path(layout).exists():
+        return None
+    signing_keys = load_nats_account_signing_keys(layout)
+    user_key = NatsSigningKey.generate("user")
+    token, _exp = sign_trust_reader_jwt(
+        signing_keys,
+        reader_id=reader_id,
+        user_public_key=user_key.public_key,
+        lifetime_seconds=lifetime_seconds,
+    )
+    return NatsJwtCredentialSource(token, user_key)
+
+
+def trust_reader_transport_config(
+    config: Any,
+    *,
+    reader_id: str,
+    credential_source: Optional[NatsJwtCredentialSource] = None,
+) -> NatsTransportConfig:
     """Build a read-only NATS transport config identifying ``reader_id`` (not ``team-services``).
 
-    Uses a short connect timeout and single attempt so an unreachable NATS server fails fast
-    while ``TrustReader`` handles background retries and reconnects after connection close (C18).
+    Uses a short connect timeout and bounded reconnects so an unreachable NATS server fails fast
+    while ``TrustReader`` handles background retries, proactive JWT rotation, and reconnects (C18).
     """
 
     transport = config.transport
@@ -59,13 +118,11 @@ def trust_reader_transport_config(config: Any, *, reader_id: str) -> NatsTranspo
         name=f"{config.instance_name}-{reader_id}",
         subject_prefix=transport.subject_prefix,
         jetstream_enabled=False,
-        user=transport.nats_user,
-        password=transport.nats_password,
-        credentials_file=transport.credentials_file,
+        credential_source=credential_source,
         reply_inbox_runtime=reader_id,
         connect_timeout=2.0,
         initial_connect_max_reconnect_attempts=1,
-        max_reconnect_attempts=1,
+        max_reconnect_attempts=3,
         reconnect_time_wait_seconds=0.2,
     )
 
@@ -87,6 +144,8 @@ class TrustReader:
         connect: Optional[Callable[[], Awaitable[Any]]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
+        layout: Optional[InstanceLayout] = None,
+        adapter: Any = None,
     ) -> None:
         self.trust = trust
         self.records = records
@@ -95,6 +154,14 @@ class TrustReader:
         self._connect = connect
         self.clock = clock
         self.logger = logger
+        self._layout = layout
+        self._adapter = adapter
+        self._active_reader_jwt: Optional[str] = None
+        if layout is not None and reader_nats_credential_path(layout, reader_id).exists():
+            try:
+                self._active_reader_jwt = load_trust_reader_nats_credential(layout, reader_id).jwt
+            except Exception:  # noqa: BLE001 - handled on connect / refresh
+                self._active_reader_jwt = None
         self._last_refresh: Optional[datetime] = None
         self._last_forget: Optional[datetime] = None
 
@@ -108,6 +175,7 @@ class TrustReader:
         connect: Optional[Callable[[], Awaitable[Any]]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
+        adapter: Any = None,
     ) -> "TrustReader":
         """Open a reader from ``layout.trust_bootstrap_path`` without loading any private key.
 
@@ -119,7 +187,17 @@ class TrustReader:
         bundle = read_bundle(layout.trust_bootstrap_path)
         trust = PersistentTrustStore.open(bundle, layout.reader_trust_dir(reader_id), clock())
         records = StateRecords.on_connection(nc, _no_signing_identity, trust) if nc is not None else None
-        return cls(trust, records, reader_id=reader_id, nc=nc, connect=connect, clock=clock, logger=logger)
+        return cls(
+            trust,
+            records,
+            reader_id=reader_id,
+            nc=nc,
+            connect=connect,
+            clock=clock,
+            logger=logger,
+            layout=layout,
+            adapter=adapter,
+        )
 
     def attach_connection(self, nc: Any) -> StateRecords:
         """Bind a live NATS connection to this reader once connected."""
@@ -293,6 +371,31 @@ class TrustReader:
                 )
         return taken
 
+    def _sync_active_reader_jwt(self) -> None:
+        """Keep ``_active_reader_jwt`` aligned with what the live adapter actually presented (F-09/ARCH-02)."""
+
+        source = getattr(self._adapter, "_credential_source", None) if self._adapter is not None else None
+        presented = getattr(source, "last_presented_jwt", "") if source is not None else ""
+        if presented:
+            self._active_reader_jwt = str(presented)
+            return
+        if self._layout is not None and reader_nats_credential_path(self._layout, self.reader_id).exists():
+            try:
+                self._active_reader_jwt = load_trust_reader_nats_credential(self._layout, self.reader_id).jwt
+            except Exception:  # noqa: BLE001 - handled on next rotation check
+                pass
+
+    def _is_reconnect_stalled(self) -> bool:
+        """Detect a disconnected client whose background reconnect task exited without reconnecting (F-05)."""
+
+        nc = self._nc
+        if nc is None or bool(getattr(nc, "is_connected", True)):
+            return False
+        if bool(getattr(nc, "is_closed", False)):
+            return True
+        task = getattr(nc, "_reconnection_task", None)
+        return task is not None and bool(getattr(task, "done", lambda: False)())
+
     async def _ensure_connected(self, stop: asyncio.Event) -> bool:
         """Connect in the background when offline or after a closed connection; False if stopped."""
 
@@ -306,6 +409,7 @@ class TrustReader:
             try:
                 nc = await self._connect()
                 self.attach_connection(nc)
+                self._sync_active_reader_jwt()
                 await self.sync_once()
                 self.logger.info(
                     "Trust reader connected to NATS and synced UA1_CERTS. event=trust_reader_connected reader=%s",
@@ -414,19 +518,69 @@ class TrustReader:
             if await _stopped_within(stop, timedelta(seconds=_WATCH_RETRY_SECONDS)):
                 return
 
+    async def _maybe_rotate_reader_credential(self) -> None:
+        """Rotate the reader's live NATS connection when ``installation_authority`` refreshes its JWT on disk."""
+
+        if self._layout is None or self._adapter is None:
+            return
+        cred_path = reader_nats_credential_path(self._layout, self.reader_id)
+        if not cred_path.exists():
+            return
+        try:
+            cred = load_trust_reader_nats_credential(self._layout, self.reader_id)
+            if cred.jwt == self._active_reader_jwt:
+                return
+            source = getattr(self._adapter, "_credential_source", None)
+            if source is not None and getattr(source, "is_pull_backed", False) and hasattr(
+                self._adapter, "refresh_credentials"
+            ):
+                presented = await self._adapter.refresh_credentials()
+                self._active_reader_jwt = presented or cred.jwt
+            else:
+                key = load_trust_reader_nats_key(self._layout, self.reader_id)
+                await self._adapter.rotate_credentials(cred.jwt, key)
+                self._active_reader_jwt = cred.jwt
+            self.logger.debug(
+                "Rotated trust reader NATS credential after authority refresh. "
+                "event=trust_reader_credential_rotated reader=%s",
+                self.reader_id,
+            )
+        except Exception as error:  # noqa: BLE001 - retry on next upkeep tick or reconnect if closed
+            if self._looks_closed_error(error):
+                raise
+            self.logger.warning(
+                "Trust reader credential rotation failed; will retry. "
+                "event=trust_reader_credential_rotate_failed reader=%s error=%s: %s",
+                self.reader_id,
+                type(error).__name__,
+                error,
+            )
+
     async def _refresh_loop(self, stop: asyncio.Event, connection_lost: asyncio.Event) -> None:
         while not stop.is_set() and not connection_lost.is_set():
             if await _stopped_within(stop, _UPKEEP_CHECK_INTERVAL):
                 return
-            if self._is_connection_closed():
+            if self._is_connection_closed() or self._is_reconnect_stalled():
                 self.logger.warning(
-                    "Trust reader NATS connection closed; scheduling reconnect. "
+                    "Trust reader NATS connection closed or stalled; scheduling reconnect. "
                     "event=trust_reader_connection_closed reader=%s",
                     self.reader_id,
                 )
                 self.detach_connection()
                 connection_lost.set()
                 return
+            try:
+                await self._maybe_rotate_reader_credential()
+            except Exception as error:  # noqa: BLE001 - reconnect on closed connection
+                if self._looks_closed_error(error):
+                    self.detach_connection()
+                    connection_lost.set()
+                    return
+                self.logger.exception(
+                    "Trust reader credential rotation raised unexpectedly. "
+                    "event=trust_reader_credential_rotate_failed reader=%s",
+                    self.reader_id,
+                )
             now = self.clock()
             if self._last_refresh is None or now - self._last_refresh >= TRUST_REFRESH_INTERVAL:
                 try:
@@ -453,4 +607,9 @@ async def _stopped_within(stop: asyncio.Event, interval: timedelta) -> bool:
     return stop.is_set()
 
 
-__all__ = ["TrustReader", "trust_reader_transport_config"]
+__all__ = [
+    "TrustReader",
+    "build_ephemeral_trust_reader_credential_source",
+    "build_file_trust_reader_credential_source",
+    "trust_reader_transport_config",
+]

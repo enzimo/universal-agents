@@ -509,11 +509,6 @@ class UniversalAgent(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    nats_user: Optional[str] = Field(default=TRANSPORT_DEFAULTS.nats_user.value)
-    nats_password: Optional[str] = Field(default=TRANSPORT_DEFAULTS.nats_password.value)
-    nats_credentials_file: Optional[str] = Field(
-        default=TRANSPORT_DEFAULTS.credentials_file.value
-    )
 
     # Queue mappings
     named_agent_type_queue_map: Dict[str, str] = Field(
@@ -1421,9 +1416,6 @@ class UniversalAgent(BaseModel):
             nats_process_consumer_inactive_threshold_seconds=(
                 self.nats_process_consumer_inactive_threshold_seconds
             ),
-            nats_user=self.nats_user,
-            nats_password=self.nats_password,
-            nats_credentials_file=self.nats_credentials_file,
         )
 
         self._strands_model = self._configure_model()
@@ -4528,20 +4520,74 @@ class UniversalAgent(BaseModel):
         adapter.team_id = self.team_id or DEFAULT_TEAM_ID
         return adapter
 
+    async def _acquire_host_adapter(self) -> tuple[Optional[NatsTransportAdapter], bool]:
+        """Connect or reuse this process's NATS adapter under operator mode (C02/C03/SEC-01/ARCH-05).
+
+        Returns ``(adapter, shared_host_adapter)``; returns ``(None, False)`` if the agent exited
+        before the host completed its initial join.
+        """
+
+        from custom_agents.agent_host import AgentProcessHost
+
+        host = process_host()
+        if isinstance(host, AgentProcessHost):
+            if host.adapter is not None and host.loop is not None:
+                # C02: dynamically spawned workers inside the lead process reuse the host's
+                # single authenticated, rotated NatsTransportAdapter rather than opening
+                # separate per-worker connections.
+                adapter = host.adapter
+                self.team_comms.nats_adapter = adapter
+                return adapter, True
+            if host.has_operator_credentials():
+                # C03: connect the primary host adapter only after two-phase bootstrap join
+                # obtains the scoped host JWT (or reuses a valid persisted nats-credential.json).
+                adapter = self._ensure_nats_transport_adapter()
+                host.ensure_started(None, adapter=adapter)
+                join_task = asyncio.create_task(host.wait_until_joined())
+                exit_task = asyncio.create_task(self._should_exit.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {join_task, exit_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    joined = join_task in done and not join_task.cancelled() and bool(join_task.result())
+                except BaseException:
+                    join_task.cancel()
+                    exit_task.cancel()
+                    await asyncio.gather(join_task, exit_task, return_exceptions=True)
+                    raise
+                if not joined or self._should_exit.is_set():
+                    return None, False
+                return adapter, False
+            if host.layout is not None and host.layout.trust_bootstrap_path.exists():
+                raise RuntimeError(
+                    "Operator-mode NATS credentials (bootstrap-nats.json or nats-credential.json) "
+                    f"are missing for agent host {host.runtime!r}; refusing unauthenticated NATS connection."
+                )
+        adapter = self._ensure_nats_transport_adapter()
+        await adapter.connect()
+        return adapter, False
+
     async def _connect_nats(self) -> None:
         """Connect using NATS/JetStream and attach to this process's protocol 1 host."""
 
         self._runtime_loop = asyncio.get_running_loop()
         if self._activity_client:
             await self._activity_client.start()
-        adapter = self._ensure_nats_transport_adapter()
-        await adapter.connect()
-        # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
-        await assign_partition_agent_id(self, adapter)
-        # This process's protocol 1 host gives the agent a session; it never waits for it.
-        attach_agent(self, adapter)
-        self._bind_task_manager_authority_verifier()
+        adapter: Optional[NatsTransportAdapter] = None
+        shared_host_adapter = False
         try:
+            adapter, shared_host_adapter = await self._acquire_host_adapter()
+            if adapter is None:
+                return
+            # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
+            await assign_partition_agent_id(self, adapter)
+            # This process's protocol 1 host gives the agent a session; it never waits for it.
+            attach_agent(self, adapter)
+            self._bind_task_manager_authority_verifier()
             # Prepare shared schedule state first; start the scheduler only after
             # bootstrap below, and retain any store opened by earlier setup.
             self._ensure_schedule_store()
@@ -4624,7 +4670,12 @@ class UniversalAgent(BaseModel):
             )
             await self._should_exit.wait()
         finally:
-            await self._cleanup_nats_runtime_on_exit(adapter)
+            cleanup_adapter = adapter or self.team_comms.nats_adapter
+            if cleanup_adapter is not None:
+                await self._cleanup_nats_runtime_on_exit(
+                    cleanup_adapter,
+                    close_adapter=not shared_host_adapter,
+                )
             if self._activity_client:
                 await self._activity_client.close()
             self._runtime_loop = None
@@ -4639,7 +4690,10 @@ class UniversalAgent(BaseModel):
             self._scheduler_task.cancel()
 
     async def _cleanup_nats_runtime_on_exit(
-        self, adapter: NatsTransportAdapter
+        self,
+        adapter: NatsTransportAdapter,
+        *,
+        close_adapter: bool = True,
     ) -> None:
         self._cancel_scheduler_pass()
         await close_pending_work(self)
@@ -4672,7 +4726,8 @@ class UniversalAgent(BaseModel):
         # Protocol1DurableReceiver.stop() joins any in-flight delivery callback before
         # clearing replay state and returning, so adapter.close() closes a quiescent client.
         await detach_agent(self)
-        await adapter.close()
+        if close_adapter:
+            await adapter.close()
 
         # Every agent, the lead included, writes only its own status row as it
         # stops. Once the exit flag is set every refresh already marks the row

@@ -21,7 +21,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.instance_secrets import NATS_CREDENTIAL_ENV_NAMES, NATS_DECISION_ENV_NAMES
+from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
+from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from custom_agents.schedule_store import ScheduleStore
 from internal_credentials import parse_env_file
@@ -337,7 +338,7 @@ async def test_an_unreadable_nats_address_in_the_new_container_stops_the_import_
     from team_transfer.operator_secrets import OperatorSecretsSection
 
     caplog.set_level(logging.INFO)
-    for name in (*NATS_DECISION_ENV_NAMES, *NATS_CREDENTIAL_ENV_NAMES):
+    for name in (*NATS_DECISION_ENV_NAMES, *REMOVED_NATS_AUTH_ENV_VARS):
         monkeypatch.delenv(name, raising=False)
     exported = await _export(tmp_path, monkeypatch, sections=(*SECTIONS, OperatorSecretsSection()))
     root = tmp_path / "new"

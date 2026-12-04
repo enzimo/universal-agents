@@ -99,7 +99,9 @@ from runtime_settings.retired_concurrency import (
 from runtime_settings.transport import (
     PARTITION_COUNT_SETTING,
     TransportSettings,
+    drop_retired_nats_auth_settings,
     drop_retired_presence_setting,
+    refuse_retired_nats_auth_settings,
     refuse_retired_presence_setting,
     replicas_step,
     store_partition_count,
@@ -117,7 +119,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 16
+INSTANCE_CONFIG_SCHEMA_VERSION = 17
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -315,11 +317,6 @@ def _drop_incidental_config_nulls(data: Dict[str, Any]) -> Dict[str, Any]:
 def _strip_persisted_instance_config_secrets(data: Dict[str, Any]) -> Dict[str, Any]:
     """Remove secrets and secret-like runtime credentials before writing YAML."""
     sanitized = dict(data)
-
-    transport = dict(sanitized.get("transport") or {})
-    transport.pop("nats_password", None)
-    if transport:
-        sanitized["transport"] = transport
 
     gateway = dict(sanitized.get("gateway") or {})
     gateway_storage = dict(gateway.get("storage") or {})
@@ -1610,6 +1607,15 @@ def _migrate_instance_config_dict(
         )
         version = 16
 
+    if version == 16:
+        removed_keys = drop_retired_nats_auth_settings(migrated)
+        migrated["schema_version"] = 17
+        applied_steps.append(
+            "16 -> 17: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 17
+
     return migrated, tuple(applied_steps)
 
 
@@ -2099,9 +2105,10 @@ class GatewayInstanceConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _reject_retired_runtime_settings(cls, value: Any) -> Any:
-        # Configuration upgrades remove both keys from older files before validation.
+        # Configuration upgrades remove retired keys from older files before validation.
         refuse_retired_presence_setting(value)
         refuse_retired_concurrency_setting(value)
+        refuse_retired_nats_auth_settings(value)
         return value
 
     @model_validator(mode="before")

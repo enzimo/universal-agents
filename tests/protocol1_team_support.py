@@ -188,7 +188,7 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
                     with contextlib.suppress(Exception):
                         await auth_js.add_consumer(p_cons.stream, config=ConsumerConfig(**p_cons.config))
 
-        serving = asyncio.create_task(serve_team(services, team_id, stop, families=families))
+        serving = asyncio.create_task(serve_team(services, team_id, stop, families=families, credentials_enforced=False))
         gateway_host: MessageHost | None = None
         if enable_work and gateway_profile is not None:
             gateway_host = MessageHost(layout, gateway_profile, await _connect(stack, gateway_profile.runtime))

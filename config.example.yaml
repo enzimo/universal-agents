@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 14                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 15                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -96,7 +96,7 @@ transport:
   nats_servers: ["nats://127.0.0.1:4222"]       # NATS server URLs.
   nats_name: null                               # Optional NATS connection name.
   jetstream_enabled: true                       # Use JetStream for durable work and reply messages.
-  subject_prefix: ""                            # Team subject prefix. Empty uses team_id, e.g. team_303. Use per-team values for external NATS ACLs.
+  subject_prefix: ""                            # Legacy 0.9 subject prefix (empty defaults to team_id). Protocol 1 uses team_id directly under operator-mode per-process JWTs.
   storage: "file"                               # JetStream storage: "file" or "memory". "memory" loses queued work when the NATS server restarts or the machine loses power (a warning is logged); for tests only.
   replicas: 1                                   # JetStream stream replica count (1 to 5).
   ack_wait_seconds: 3600.0                      # Delivery ack wait for long-running agent work.
@@ -104,8 +104,6 @@ transport:
   duplicate_window_seconds: 600.0               # JetStream duplicate message-id window.
   work_max_age_seconds: 604800.0                # Durable work/reply retention age.
   process_consumer_inactive_threshold_seconds: 300.0  # Legacy 0.9 process-scoped consumer expiry (unused on authority-owned protocol 1 consumers).
-  nats_user: null                               # NATS username. For the managed local server, leave NATS_USER/NATS_PASSWORD unset to use generated credentials stored under the NATS service root; prefer NATS_USER or NATS_USER_FILE when setting your own.
-  credentials_file: null                        # Optional NATS user credentials file.
   nats:                                         # NATS operator-mode account and user credential settings.
     credential_lifetime_seconds: 900            # Lifetime in seconds of every issued NATS user JWT, including bootstrap users (60 to 86400). Hosts renew before expiry; on external servers without operator revocation, handovers and retired hosts wait out this lifetime plus clock skew.
   queues:                                       # Every team's protocol 1 work and dead-letter streams plus the installation-wide blob store stream. NATS sets each stream's whole byte limit aside when it creates the stream: a team reserves partitions x partition plus the other four team limits (2.125 GiB at these defaults), plus max_bytes.blobs (512 MiB) once for the installation.

@@ -166,7 +166,7 @@ use bundled or system CA mode with `NODE_EXTRA_CA_CERTS` for private roots.
 Every process reads the saved `instance_config.yaml` in the instance root, the
 same file the settings pages and TeamLead's settings changes write. The bundle
 adds its own services when processes load that file, without writing them
-anywhere: its NATS server (`NATS_URL`, `NATS_SERVERS`, credentials) and, when
+anywhere: its NATS server (`NATS_URL`, `NATS_SERVERS`) and, when
 the settings use PostgreSQL, its own database server
 (`TEAM_BUNDLED_POSTGRES_ADDRESS`, host and port only; the connection string
 itself stays in `POSTGRES_DSN` or its Docker secret). A setting saved while the
@@ -399,8 +399,13 @@ carry only an opaque delivery reference (`dr_...`) and delivery mode rather than
 chat or account identifiers, travel back to the gateway through its per-edge
 queue on `UA1_EDGE_WORK_<team>`, and store attachments, long text, and
 credential form template variants in `UA1_BLOBS` with SHA-256 verification.
-Processes still share one NATS login until per-process NATS users arrive in a
-later step, so keep the NATS login private to this instance.
+Every process authenticates in NATS operator mode with its own short-lived,
+least-privilege NATS user JWT issued by the installation authority (shared
+`NATS_USER`/`NATS_PASSWORD` login was removed in 0.10). Hosts connect first
+with a short-lived `joining_host` bootstrap JWT (or reuse an unexpired
+persisted `nats-credential.json`), cut over to their authority-issued scoped
+user JWT upon `host.join`, and rotate JWTs in place before expiry and during
+partition handovers.
 
 The authority creates the `UA1_*` key-value buckets in NATS on its first start and
 updates their settings on every later start. NATS lists each bucket as a stream
@@ -410,50 +415,69 @@ for each team's message streams (`UA1_PART_<team>~<n>` for each of the
 `UA1_TEAM_WORK_<team>` and `UA1_DLQ_<team>`) and their consumers, before any
 other process starts.
 
-Every process of the instance uses the same NATS login. With an external NATS
-server, give the instance a NATS account that no other application uses, and give
-the login every right in that account, as the included server's login has. That is
-the setup the runtime is tested with. Compared with 0.9, the login also needs:
+On the bundled server, operator mode is configured automatically with a `FULL`
+resolver and preloaded installation and system accounts, so the installation
+authority can revoke departed hosts' NATS keys immediately over `$SYS`. With an
+external NATS server (`TEAM_LOCAL_NATS_ENABLED=false`), configure the server in
+operator mode (NATS Server 2.15.1 or newer, `max_control_line: 69,632 bytes`,
+`jetstream { sync_interval: always }`), give the instance its own dedicated
+NATS account, and run:
 
-- To create the `KV_UA1_*` streams and to update them. A login that may create
-  them but not update them gets through the first start; every later start stops
-  with `event=message_services_start_failed`.
-- To read, write and watch the `UA1_*` buckets, and to send and receive on
-  subjects that start with `ua.v1.`. Without the right to write to the buckets
-  the authority cannot store its records, and without those subjects the other
-  processes cannot join; either way the start stops with
-  `event=message_services_start_failed`.
-- To create and update the teams' `UA1_*` message streams and their consumers,
-  with room for them: NATS sets each stream's whole size limit aside when it
-  creates the stream, about 2.1 GiB per team at the default
-  `transport.queues.max_bytes`, from the account's storage limit and the
-  server's JetStream storage. In a JetStream cluster each server that keeps one of
-  a stream's `transport.replicas` copies needs room for the stream's whole limit.
-  Without the right or the room the authority stops
-  before any other process starts (`event=installation_authority_start_refused`),
-  naming the stream and, for room, the setting to lower.
-- An account consumer limit of 4,096 or none. NATS refuses a stream whose own
-  consumer limit is above the account's, and the key-value buckets' streams take
-  up to 4,096 consumers each (the teams' partition streams 1,024). With a lower
-  limit the authority stops before it changes anything, naming the account's
-  limit.
+```bash
+python -m assistant_cli nats external-account-setup \
+  --config /path/to/instance_config.yaml \
+  --account-public-key <A...>
+```
 
-The login needs no right to the team's old presence stream: startup never looks
-at it. This list names what changed since 0.9. It is not a tested set of NATS
-permissions: apart from a login that may neither delete streams nor look up the old
-presence stream, the runtime's tests use only logins with every right in their
-account.
+This creates or imports `trust/authority/nats-account-signing.json` (mode
+`0600`, without placing any operator signing key on the instance) and prints
+the exact account settings to register in your external operator:
+
+- The account signing key (`signing_keys`) that the installation authority uses
+  to sign per-process user JWTs for every host, reader, CLI command, and
+  upgrade task.
+- The three partition mapping lines at `transport.queues.partitions` inside the
+  account JWT (`mappings`).
+- JetStream enabled with room for each team's `UA1_*` streams (about 2.1 GiB
+  per team at the default `transport.queues.max_bytes`; in a JetStream cluster
+  each server holding one of `transport.replicas` copies needs room for the
+  stream's whole limit). Without room, the authority stops before any other
+  process starts (`event=installation_authority_start_refused`), naming the
+  stream and the setting to lower.
+- An account consumer limit of 4,096 or unlimited (`max_consumers: -1` or
+  `>= 4096`). NATS refuses a stream whose own consumer limit is above the
+  account's, and the key-value buckets' streams take up to 4,096 consumers each
+  (the teams' partition streams 1,024). With a lower limit the authority stops
+  before it changes anything, naming the account's limit.
+
+Because an external server holds no operator signing key inside the instance,
+`installation_authority` cannot push `$SYS.REQ.CLAIMS.UPDATE` revocations;
+partition handovers safely wait `transport.nats.credential_lifetime_seconds`
+plus clock skew before reassigning released partitions.
 
 The trust records live in the instance's `trust/` folder, readable only by their
 owner:
 
-- `trust/authority/`: the authority's private key. It decides the installation's id.
-- `trust/hosts/<host>/`: each host's private keys and the records it keeps across
-  restarts. `trust/hosts/authority/issued.json` is the authority's record of what it
+- `trust/authority/`: the authority's Ed25519 private key (decides the
+  installation id), `nats-account-signing.json` (the NATS account signing key
+  used to mint per-process user JWTs), and on bundled servers
+  `nats-bundled-operator.json` (operator, account, and `$SYS` keys, all mode
+  `0600`).
+- `trust/hosts/<host>/`: each host's private keys (`keys.json`), short-lived
+  bootstrap join credential (`bootstrap-nats.json`, removed once the host joins
+  and connects on its main JWT), persisted scoped host JWT
+  (`nats-credential.json`), and trust state across restarts.
+  `trust/hosts/authority/issued.json` is the authority's record of what it
   issued.
+- `trust/readers/<reader>/`: read-only `KV_UA1_CERTS` NATS key and refreshed
+  JWT for local trust readers such as `secure-tool-broker`.
+- `trust/nats-revocations.json`: the authority-signed cross-process revocation
+  signal (`mode 0600`) that lets `team_services` complete bundled-server
+  partition handovers promptly once a host's old NATS key is confirmed revoked.
 - `trust/bootstrap.json`: the authority's public key, its certificate and the
   newest list of revoked hosts, which every host starts from.
-- `trust/expected-hosts.json`: the hosts the container starts, which the authority
+- `trust/expected-hosts.json`: the hosts the container starts (including each
+  host's bound `bootstrap_nats_public_key` and expiry), which the authority
   approves without asking anyone. Every gateway entry declares its explicit
   per-team `edges` list (the authority creates one `edge~<team>~<edge>` consumer
   on `UA1_EDGE_WORK_<team>` per declared route and refuses an empty or
@@ -669,8 +693,6 @@ ending in `*` covers every variable that starts with the text before it.
 
 | Variable | Processes that receive it | Secret file | What it is |
 | --- | --- | --- | --- |
-| `NATS_USER` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `installation_authority`, `team_services` | contents | User name for the NATS message broker; every process that sends or receives team messages. |
-| `NATS_PASSWORD` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `installation_authority`, `team_services` | contents | Password for the NATS message broker; every process that sends or receives team messages. |
 | `POSTGRES_DSN` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `team_services` | contents | PostgreSQL connection string, including its password; every process that stores team records. |
 
 #### Model providers and embeddings
@@ -865,14 +887,14 @@ The secrets a configuration needs are the activity collector tokens,
 tool broker always runs, and without the token the launcher refuses to start
 and names it), `POSTGRES_DSN` for PostgreSQL storage, the chosen model
 provider's API key (OpenAI, Anthropic or Google AI; OAuth providers keep their
-own token store), and the tokens of enabled chat channels. The local message
-broker makes and stores its own user and password when `NATS_USER` and
-`NATS_PASSWORD` are not set.
+own token store), and the tokens of enabled chat channels. The bundled message
+broker manages its own operator-mode NKeys under `trust/authority/` and needs
+no NATS environment secrets; external NATS servers use
+`assistant_cli nats external-account-setup`.
 
 Print new internal values without writing any file. The broker token and the
 Google keyring password are always included; add `--storage-backend postgres`
-or `--include-nats-credentials` to match your configuration (onboarding's list
-shows the exact command):
+to match your configuration (onboarding's list shows the exact command):
 
 ```bash
 docker run --rm --entrypoint python team-assistant \

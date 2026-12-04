@@ -1666,6 +1666,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum freed pages to reclaim per database in incremental mode (default: 500)",
     )
 
+    nats_parser = subparsers.add_parser(
+        "nats",
+        help="Configure NATS operator-mode credentials and external account settings",
+    )
+    nats_sub = nats_parser.add_subparsers(dest="nats_command", required=True)
+    nats_ext = nats_sub.add_parser(
+        "external-account-setup",
+        help=(
+            "Create or inspect the installation's NATS account signing key and print the "
+            "required account settings and partition mappings for an external operator-mode NATS server"
+        ),
+    )
+    nats_ext.add_argument(
+        "--config",
+        required=True,
+        help="Path to instance_config.yaml",
+    )
+    nats_ext.add_argument(
+        "--account-public-key",
+        default=None,
+        help=(
+            "External NATS account public key (starts with A). Required on first setup; "
+            "may be omitted to re-print settings for an already-configured external account."
+        ),
+    )
+    nats_ext.add_argument(
+        "--signing-seed-file",
+        default=None,
+        help=(
+            "Optional path to a file containing an existing account signing NKey seed (SA...). "
+            "When omitted, a new account signing key is generated under trust/authority/."
+        ),
+    )
+    nats_ext.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing bundled operator or external account signing keys.",
+    )
+
     return parser
 
 
@@ -4466,6 +4505,7 @@ async def _run_secure_tool_broker_service(
         from custom_transport.nats_adapter import NatsTransportAdapter
         from custom_transport.protocol1.trust_reader import (
             TrustReader,
+            build_file_trust_reader_credential_source,
             trust_reader_transport_config,
         )
         from runtime_settings.services import web_service_urls
@@ -4487,28 +4527,44 @@ async def _run_secure_tool_broker_service(
         trust_reader: TrustReader | None = None
         if config.layout.trust_bootstrap_path.exists():
             trust_logger = logging.getLogger("secure_tool_broker.trust_reader")
+            trust_cred_source = build_file_trust_reader_credential_source(
+                config.layout, "secure-tool-broker"
+            )
             trust_adapter = NatsTransportAdapter(
-                config=trust_reader_transport_config(config, reader_id="secure-tool-broker"),
+                config=trust_reader_transport_config(
+                    config,
+                    reader_id="secure-tool-broker",
+                    credential_source=trust_cred_source,
+                ),
                 team_id=config.manager.team_id,
                 logger=trust_logger,
             )
 
             async def _connect_trust_nats() -> Any:
                 assert trust_adapter is not None
-                if trust_adapter.connected:
-                    await trust_adapter.close()
+                await trust_adapter.close()
+                refreshed_source = build_file_trust_reader_credential_source(
+                    config.layout, "secure-tool-broker"
+                )
+                if refreshed_source is None:
+                    raise RuntimeError(
+                        "Operator-mode NATS credentials for trust reader 'secure-tool-broker' are missing; "
+                        "refusing unauthenticated NATS connection."
+                    )
+                trust_adapter.set_credential_source(refreshed_source)
                 await trust_adapter.connect()
                 return trust_adapter.nats_connection
 
             # Open offline so broker HTTP serving starts immediately even if NATS is down;
-            # run_secure_tool_broker starts TrustReader.watch_and_refresh to connect and sync
-            # UA1_CERTS in the background while trust checks fail closed until synced (C18).
+            # run_secure_tool_broker starts TrustReader.watch_and_refresh to connect, rotate
+            # credentials on authority refreshes, and sync UA1_CERTS in the background (C18).
             trust_reader = TrustReader.open(
                 config.layout,
                 "secure-tool-broker",
                 None,
                 connect=_connect_trust_nats,
                 logger=trust_logger,
+                adapter=trust_adapter,
             )
         try:
             access_gate = build_broker_access_gate(
@@ -5877,6 +5933,91 @@ def _storage_compact(args: argparse.Namespace) -> None:
         raise SystemExit(2)
 
 
+def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, int]:
+    """Read instance layout and partition count without mutating an unmigrated 0.9 instance_config.yaml (F5-02)."""
+
+    from default_values import TRANSPORT_DEFAULTS
+    from runtime_settings.instance_layout import InstanceLayout
+
+    config_path = Path(config_arg).expanduser().resolve()
+    if not config_path.exists():
+        raise SystemExit(f"Instance config not found: {config_path}")
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"Could not read instance config {config_path}: {exc}") from None
+    if not isinstance(raw, dict):
+        raise SystemExit(f"Instance config {config_path} must contain a YAML mapping.")
+    instance_root_raw = str(raw.get("instance_root") or "").strip()
+    if instance_root_raw:
+        root_candidate = Path(instance_root_raw).expanduser()
+        if not root_candidate.is_absolute():
+            root_candidate = config_path.parent / root_candidate
+        instance_root = root_candidate.resolve()
+    else:
+        instance_root = config_path.parent.resolve()
+    transport = raw.get("transport") if isinstance(raw.get("transport"), dict) else {}
+    queues = transport.get("queues") if isinstance(transport.get("queues"), dict) else {}
+    raw_partitions = queues.get("partitions")
+    partitions = (
+        int(raw_partitions)
+        if raw_partitions is not None
+        else int(TRANSPORT_DEFAULTS.queues_partitions.value)
+    )
+    return InstanceLayout.at(instance_root), partitions
+
+
+def _nats_external_account_setup(args: argparse.Namespace) -> None:
+    from custom_transport.protocol1.nats_operator import (
+        account_signing_keys_path,
+        ensure_external_account_signing_keys,
+        load_nats_account_signing_keys,
+        render_external_nats_account_settings,
+    )
+    from custom_transport.protocol1.private_files import NotAPrivateFile, read_private_file
+
+    layout, partitions = _read_external_setup_layout_and_partitions(args.config)
+    signing_seed: Optional[str] = None
+    if args.signing_seed_file:
+        seed_path = Path(args.signing_seed_file).expanduser()
+        try:
+            signing_seed = read_private_file(seed_path).decode("utf-8").strip()
+        except NotAPrivateFile as exc:
+            raise SystemExit(
+                f"Signing seed file {seed_path} must be a regular file readable only by its owner (mode 0600): {exc}"
+            ) from None
+        except OSError as exc:
+            raise SystemExit(f"Could not read signing seed file {seed_path}: {exc}") from None
+        if not signing_seed:
+            raise SystemExit(f"Signing seed file is empty: {args.signing_seed_file}")
+
+    if args.account_public_key:
+        keys, created = ensure_external_account_signing_keys(
+            layout,
+            account_public_key=args.account_public_key.strip(),
+            signing_seed=signing_seed,
+            overwrite=bool(args.overwrite),
+        )
+        action = "Wrote" if created else "Using existing"
+        print(
+            f"# {action} account signing key at {account_signing_keys_path(layout)} (mode 0600)",
+            file=sys.stderr,
+        )
+    else:
+        if signing_seed is not None or args.overwrite:
+            raise SystemExit("--account-public-key is required with --signing-seed-file or --overwrite.")
+        keys = load_nats_account_signing_keys(layout)
+
+    print(
+        render_external_nats_account_settings(
+            keys.account_public_key,
+            keys.signing_key.public_key,
+            partitions=partitions,
+        ),
+        end="",
+    )
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -5893,6 +6034,10 @@ def main() -> None:
     if args.command == "storage":
         if args.storage_command == "compact":
             _storage_compact(args)
+        return
+    if args.command == "nats":
+        if args.nats_command == "external-account-setup":
+            _nats_external_account_setup(args)
         return
     if args.command == "access":
         _access_command(args)

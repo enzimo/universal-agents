@@ -383,7 +383,7 @@ name a random part, such as a random team id. The fixture does not delete:
 A shared helper whose streams only the fixture deletes calls
 `require_stream_recorder`, so a test that uses it without the marker fails at
 once instead of leaving streams behind. The deletion logs in with the live
-settings, `credentials_file` included. When the server is down or does not
+settings. When the server is down or does not
 answer, it gives up within 30 seconds and reports an error at the test's
 teardown that names the server and the streams.
 

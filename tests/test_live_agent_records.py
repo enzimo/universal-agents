@@ -59,7 +59,7 @@ async def test_readers_see_an_agents_state_name_and_leaving_and_writes_are_space
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), gateway_profile(TEAM), profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, credentials_enforced=False))
         gateway = GatewayMessageHost(layout, TEAM)
         gateway.start(await connect(stack, broker, GATEWAY_RUNTIME))
         await gateway.ready(timeout=20)
@@ -169,7 +169,7 @@ async def test_the_team_leads_record_names_it_the_lead(
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), gateway_profile(TEAM), profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, credentials_enforced=False))
         gateway = GatewayMessageHost(layout, TEAM)
         gateway.start(await connect(stack, broker, GATEWAY_RUNTIME))
         await gateway.ready(timeout=20)
@@ -241,7 +241,7 @@ async def test_a_real_reader_reconnect_recovers_and_a_host_that_stops_publishing
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), gateway_profile(TEAM), profile)
         services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
         nc = await nats.connect(broker, inbox_prefix=f"_INBOX.{GATEWAY_RUNTIME}".encode(),
                                 disconnected_cb=on_disconnect, reconnect_time_wait=0.05)
         stack.push_async_callback(nc.close)
@@ -308,7 +308,7 @@ async def test_readers_keep_an_agent_whose_host_runs_another_contract_and_send_i
     async with AsyncExitStack() as stack:
         await installation(stack, broker, layout, team_services_profile(TEAM), gateway_profile(TEAM), profile)
         services_host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        serving = asyncio.create_task(serve_team(services_host, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services_host, TEAM, stop, credentials_enforced=False))
         gateway = GatewayMessageHost(layout, TEAM)
         gateway.start(await connect(stack, broker, GATEWAY_RUNTIME))
         await gateway.ready(timeout=20)

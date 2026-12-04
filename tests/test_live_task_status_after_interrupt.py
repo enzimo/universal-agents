@@ -138,6 +138,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
                     js=services_nc.jetstream(),
                     host=services_host,
                 ),
+                credentials_enforced=False,
             )
         )
         requester_host = AgentProcessHost(layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS))

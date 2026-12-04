@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from assistant_gateway.config import GatewayInstanceConfig
@@ -46,9 +49,7 @@ class NatsGatewayManagerRuntimeSettings:
     duplicate_window_seconds: float
     work_max_age_seconds: float | None
     process_consumer_inactive_threshold_seconds: float
-    user: str | None
-    password: str | None
-    credentials_file: str | None
+    layout_root: Path | None = None
 
     @classmethod
     def from_gateway_config(
@@ -77,9 +78,7 @@ class NatsGatewayManagerRuntimeSettings:
             process_consumer_inactive_threshold_seconds=(
                 transport.process_consumer_inactive_threshold_seconds
             ),
-            user=transport.nats_user,
-            password=transport.nats_password,
-            credentials_file=transport.credentials_file,
+            layout_root=config.instance_root_path,
         )
 
 
@@ -118,9 +117,6 @@ class NatsGatewayManagerRuntime:
                     process_consumer_inactive_threshold_seconds=(
                         settings.process_consumer_inactive_threshold_seconds
                     ),
-                    user=settings.user,
-                    password=settings.password,
-                    credentials_file=settings.credentials_file,
                     # The host's requests take their replies on its own inbox, which its
                     # credential may be limited to (custom_transport.protocol1.live).
                     reply_inbox_runtime=(
@@ -130,6 +126,13 @@ class NatsGatewayManagerRuntime:
                 team_id=settings.team_id,
                 on_unexpected_close=on_unexpected_close,
             )
+        # One-shot CLI UserGateway runs (adapter is None and message_host is None) connect
+        # lazily only when NATS inspection is actually used, authenticating with an ephemeral
+        # operator-mode CLI JWT on _INBOX.cli-<id>.> so local storage commands never require
+        # NATS and never collide with the running gateway service's _INBOX.gateway.> (C04).
+        self._lazy_cli_connect = adapter is None and message_host is None
+        self._cli_connect_lock: asyncio.Lock | None = None
+        self._cli_connect_lock_loop: asyncio.AbstractEventLoop | None = None
         # Lifecycle-started flag: True between connect() and close(). Kept distinct
         # from live connectivity so a transient reconnect does not re-run connect()
         # or make jetstream_usage()/team_streams() return None ("JetStream disabled").
@@ -184,9 +187,87 @@ class NatsGatewayManagerRuntime:
     def connected(self) -> bool:
         return bool(self._connected and self._adapter.connected)
 
+    def _get_cli_connect_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._cli_connect_lock is None or self._cli_connect_lock_loop is not loop:
+            self._cli_connect_lock = asyncio.Lock()
+            self._cli_connect_lock_loop = loop
+        return self._cli_connect_lock
+
+    async def _ensure_cli_adapter_connected(self) -> None:
+        """Lazily authenticate and connect a one-shot CLI adapter under an ephemeral inbox (C04)."""
+
+        if self._adapter.connected:
+            return
+        async with self._get_cli_connect_lock():
+            if self._adapter.connected:
+                return
+            if (
+                not self._adapter.has_credential_source
+                and self.settings.layout_root is not None
+            ):
+                # Lazy imports keep command-line gateway imports free of protocol 1 host/model code.
+                from custom_transport.nats_adapter import NatsJwtCredentialSource
+                from custom_transport.protocol1.nats_jwt import NatsSigningKey
+                from custom_transport.protocol1.nats_operator import (
+                    account_signing_keys_path,
+                    load_nats_account_signing_keys,
+                    sign_cli_inspector_jwt,
+                )
+                from runtime_settings.instance_layout import InstanceLayout
+
+                layout = InstanceLayout.at(self.settings.layout_root)
+                if account_signing_keys_path(layout).exists():
+                    cli_runtime = f"cli-{secrets.token_hex(4)}"
+                    signing_keys = load_nats_account_signing_keys(layout)
+                    user_key = NatsSigningKey.generate("user")
+                    token, _exp = sign_cli_inspector_jwt(
+                        signing_keys,
+                        cli_runtime=cli_runtime,
+                        user_public_key=user_key.public_key,
+                        lifetime_seconds=300,
+                    )
+                    self._adapter.config = replace(
+                        self._adapter.config,
+                        reply_inbox_runtime=cli_runtime,
+                    )
+                    self._adapter.set_credential_source(
+                        NatsJwtCredentialSource(token, user_key)
+                    )
+                elif layout.trust_bootstrap_path.exists():
+                    raise RuntimeError(
+                        "NATS operator-mode account signing keys are missing "
+                        f"({account_signing_keys_path(layout)}); refusing unauthenticated CLI connection."
+                    )
+            await self._adapter.connect()
+
     async def connect(self) -> None:
         if self._connected:
             return
+        if self._lazy_cli_connect:
+            self._connected = True
+            return
+        if self.message_host is not None:
+            if getattr(
+                self.message_host, "has_operator_credentials", lambda: False
+            )():
+                # C03: connect the main adapter only after obtaining a scoped host JWT via bootstrap
+                # join (or reusing a valid persisted nats-credential.json).
+                self.message_host.start(None, adapter=self._adapter)
+                if not await self.message_host.wait_until_connected(timeout=10.0):
+                    await self.message_host.close()
+                    raise RuntimeError(
+                        "Gateway message host could not authenticate and connect to NATS in time."
+                    )
+                self._connected = True
+                return
+            host_layout = getattr(self.message_host, "layout", None)
+            if host_layout is not None and host_layout.trust_bootstrap_path.exists():
+                raise RuntimeError(
+                    "Operator-mode NATS credentials (bootstrap-nats.json or nats-credential.json) "
+                    f"are missing for gateway host {self.message_host.runtime!r}; refusing "
+                    "unauthenticated NATS connection."
+                )
         await self._adapter.connect()
         self._connected = True
         if self.message_host is not None:
@@ -224,6 +305,8 @@ class NatsGatewayManagerRuntime:
 
         if not self._connected or not self.settings.jetstream_enabled:
             return None
+        if self._lazy_cli_connect and not self._adapter.connected:
+            await self._ensure_cli_adapter_connected()
         return await self._adapter.jetstream_account_usage()
 
     async def team_streams(self, team: str) -> JetStreamStreamList | None:
@@ -235,6 +318,8 @@ class NatsGatewayManagerRuntime:
 
         if not self._connected or not self.settings.jetstream_enabled:
             return None
+        if self._lazy_cli_connect and not self._adapter.connected:
+            await self._ensure_cli_adapter_connected()
         # Imported here: the protocol 1 subject root comes from the contract's generated code,
         # which command-line runs that import this module never need (about half a second).
         from custom_messages.wire.frame import SUBJECT_ROOT

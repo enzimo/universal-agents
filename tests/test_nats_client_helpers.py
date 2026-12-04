@@ -25,14 +25,12 @@ def test_live_transport_resolves_config_and_auth_once(tmp_path, monkeypatch, ins
     monkeypatch.delenv("TEAM_NATS_LIVE_ENV", raising=False)
     monkeypatch.delenv("NATS_SERVERS", raising=False)
     monkeypatch.delenv("NATS_USER", raising=False)
-    password_path = tmp_path / "password"
-    password_path.write_text("test-password")
+    monkeypatch.delenv("NATS_USER_FILE", raising=False)
     monkeypatch.delenv("NATS_PASSWORD", raising=False)
-    monkeypatch.setenv("NATS_PASSWORD_FILE", str(password_path))
+    monkeypatch.delenv("NATS_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("NATS_CREDENTIALS_FILE", raising=False)
+    monkeypatch.delenv("NATS_CREDENTIALS_FILE_FILE", raising=False)
     monkeypatch.setenv("NATS_URL", "nats://127.0.0.1:44222")
-    monkeypatch.setenv("NATS_USER_FILE", str(tmp_path / "user"))
-    (tmp_path / "user").write_text("test-user")
-    monkeypatch.setenv("NATS_CREDENTIALS_FILE", str(tmp_path / "test.creds"))
     if instance:
         raw = GatewayInstanceConfig.create(
             instance_name="transport-test", instance_root=str(tmp_path),
@@ -50,26 +48,19 @@ def test_live_transport_resolves_config_and_auth_once(tmp_path, monkeypatch, ins
 
     transport = live_nats_client.resolve_live_transport_settings()
     # The multi-agent boundary harness uses this same resolver for its agents
-    # and channel, including credentials and the team's subject prefix.
+    # and channel, including the team's subject prefix.
     from tests.test_live_multi_agent_state_boundaries import LiveNatsChannel
     boundary_channel = LiveNatsChannel(team_id="transport-test")
     # Already-resolved settings must not read changing environment values again.
     monkeypatch.setenv("NATS_URL", "nats://unused.example:4444")
-    monkeypatch.setenv("NATS_PASSWORD", "changed-password")
     client = live_nats_client.LiveNatsClient("transport-test", transport=transport)
     agent_config = _project_transport(transport_cfg=transport.model_dump())
 
     assert client.adapter.config.servers == agent_config["nats_servers"] == ["nats://127.0.0.1:44222"]
-    assert client.adapter.config.user == agent_config["nats_user"] == "test-user"
-    assert client.adapter.config.password == agent_config["nats_password"] == "test-password"
-    assert client.adapter.config.credentials_file == agent_config["nats_credentials_file"] == str(tmp_path / "test.creds")
     assert client.adapter.config.subject_prefix == agent_config["nats_subject_prefix"] == "transport-test"
     assert client.adapter.config.storage == agent_config["nats_storage"] == "memory"
     assert client.adapter.config.ack_wait_seconds == agent_config["nats_ack_wait_seconds"] == 25
     assert boundary_channel.adapter.config.servers == client.adapter.config.servers
-    assert boundary_channel.adapter.config.user == client.adapter.config.user
-    assert boundary_channel.adapter.config.password == client.adapter.config.password
-    assert boundary_channel.adapter.config.credentials_file == client.adapter.config.credentials_file
     assert boundary_channel.adapter.config.subject_prefix == client.adapter.config.subject_prefix
 
 

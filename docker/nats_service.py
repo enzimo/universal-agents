@@ -1,18 +1,20 @@
-"""Helpers for supervising the local Docker NATS/JetStream service.
+"""Helpers for supervising the local Docker NATS/JetStream service in NATS operator mode.
 
-The local server always requires a user and password. NATS carries structured
-agent, gateway, and control messages, so any process that can connect without
-credentials could impersonate a runtime component. Agent-run code executes in
-a sandbox that cannot read the runtime's environment or files outside the
-workspace; authentication makes that isolation extend to the message bus.
-
-When the operator configures no NATS_USER/NATS_PASSWORD, the first start
-generates credentials and stores them in ``<service_root>/auth`` (mode 0600),
-which later starts and maintenance commands reuse. The password reaches
-``nats-server`` through a private configuration file, never its command line,
-because every process can read another process's command line. For the same
-reason ``nats-server`` receives none of the runtime's secrets in its
-environment (``env_secrets.environment_for``, process ``nats``).
+The bundled server runs strictly in NATS operator mode (decisions 88, 100, 106):
+- Operator, operator-signing, installation-account, account-signing, system-account,
+  system-signing, and system-user NKeys live under ``InstanceLayout.trust_authority_dir``
+  (mode 0600, dir 0700).
+- ``nats-server.conf`` trusts the operator JWT, designates the system account, and uses
+  NATS's ``FULL`` account resolver (``<service_root>/jwt``) with ``resolver_preload``
+  carrying the installation account JWT (with the 96-partition mappings and fixed low
+  ``issued_at=1`` so restarts never overwrite newer confirmed revocations in ``jwt/``)
+  and the system account JWT. ``FULL`` resolver is required on nats-server 2.15.3 so
+  ``OperatorModeRevoker`` can push ``$SYS.REQ.CLAIMS.UPDATE`` and confirm revocations
+  via ``$SYS.REQ.SERVER.PING.ACCOUNTZ``.
+- Shared ``NATS_USER``/``NATS_PASSWORD`` login and ``<service_root>/auth/credentials.json``
+  have been deleted. ``nats-server`` receives none of the runtime's secrets in its
+  environment (``env_secrets.environment_for``, process ``nats``) and no secret on its
+  command line.
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import socket
 import subprocess
@@ -32,7 +33,19 @@ import time
 from typing import Mapping, MutableMapping, NamedTuple
 
 from custom_messages.wire.partitions import account_mappings, mapping_line
+from custom_transport.protocol1.nats_operator import (
+    CONNECT_LINE_ROOM_BYTES,
+    BundledNatsOperatorKeys,
+    NatsAccountSigningKeys,
+    ensure_bundled_nats_operator_keys,
+    sign_installation_account_jwt,
+    sign_operator_jwt,
+    sign_system_account_jwt,
+)
+from custom_transport.protocol1.private_files import write_private_file as _write_private_bytes
 from env_secrets import PROCESS_NATS, environment_for
+from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 
 
 INTERNAL_NATS_HOST = "127.0.0.1"
@@ -47,8 +60,6 @@ MONITOR_TIMEOUT_SECONDS = 2.0
 # a few kilobytes; a longer one is not that server answering, and is refused unread.
 MONITOR_REPLY_LIMIT_BYTES = 1 << 20
 LOCAL_NATS_ENABLED_ENV = "TEAM_LOCAL_NATS_ENABLED"
-NATS_USER_ENV = "NATS_USER"
-NATS_PASSWORD_ENV = "NATS_PASSWORD"
 NATS_URL_ENV = "NATS_URL"
 NATS_SERVERS_ENV = "NATS_SERVERS"
 # The bundled server's JetStream store folder (its ``-sd``), which ``start_local_nats``, and
@@ -65,18 +76,17 @@ NATS_SERVERS_ENV = "NATS_SERVERS"
 # one only beside the bundled server's address; its own start of the server replaces any value.
 # The ``_DIR`` ending keeps it clear of the secret-name check.
 BUNDLED_NATS_STORE_DIR_ENV = "TEAM_BUNDLED_NATS_STORE_DIR"
-GENERATED_NATS_USER = "ua-runtime"
 _AUTH_DIR_NAME = "auth"
+# FULL resolver JWT directory under the service root (persists operator-signed account updates).
+_JWT_DIR_NAME = "jwt"
 # The JetStream store directory under the service root, passed to nats-server as ``-sd``.
 _STORE_DIR_NAME = "data"
 # The message contract's server requirements (transport.yaml "server" and "limits"),
 # which the bundled server's generated configuration applies.
 CONTRACT_TRANSPORT_PATH = Path(__file__).resolve().parents[1] / "contracts" / "messages" / "v1" / "generated" / "transport.json"
-# NATS reads a client's credential in its CONNECT line; the rest of that line (name,
-# version, options) needs room beside the largest credential the contract allows.
-CONNECT_LINE_ROOM_BYTES = 4096
-_CREDENTIALS_FILE_NAME = "credentials.json"
+_OPERATOR_JWT_FILE_NAME = "operator.jwt"
 _SERVER_CONFIG_FILE_NAME = "nats-server.conf"
+_LEGACY_CREDENTIALS_FILE_NAME = "credentials.json"
 
 
 def local_nats_url(host: str = INTERNAL_NATS_HOST, port: int = INTERNAL_NATS_PORT) -> str:
@@ -415,74 +425,11 @@ def stop_local_nats(
 
 
 def _write_private_file(path: Path, content: str) -> None:
-    """Atomically write a file readable only by the service owner."""
+    """Atomically write a file readable only by the service owner using private_files (SEC-05)."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    temporary = path.with_name(f".{path.name}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    os.replace(temporary, path)
-
-
-def ensure_local_nats_credentials(
-    env: MutableMapping[str, str],
-    *,
-    service_root: Path | None = None,
-    logger: logging.Logger | None = None,
-    create: bool = True,
-) -> None:
-    """Make sure ``env`` carries credentials for the local NATS server.
-
-    Operator-provided NATS_USER and NATS_PASSWORD win. Otherwise the stored
-    generated pair is loaded, or created on first start. Clients of an already
-    running server pass ``create=False`` so they never invent credentials the
-    server does not know; ``env`` is left unchanged when none are stored.
-    """
-
-    log = logger or logging.getLogger(__name__)
-    user = str(env.get(NATS_USER_ENV) or "").strip()
-    password = str(env.get(NATS_PASSWORD_ENV) or "").strip()
-    if bool(user) != bool(password):
-        raise RuntimeError(
-            "Local NATS authentication requires both NATS_USER and NATS_PASSWORD. "
-            "Set both variables, or unset both to use generated credentials."
-        )
-    if user and password:
-        return
-    root = service_root or resolve_nats_service_root(env)
-    credentials_path = root / _AUTH_DIR_NAME / _CREDENTIALS_FILE_NAME
-    if credentials_path.is_file():
-        try:
-            stored = json.loads(credentials_path.read_text(encoding="utf-8"))
-            user = str(stored["user"]).strip()
-            password = str(stored["password"]).strip()
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise RuntimeError(
-                f"Stored local NATS credentials at {credentials_path} are unreadable. "
-                "Delete the file to generate new credentials while every runtime process is stopped."
-            ) from exc
-        if not user or not password:
-            raise RuntimeError(
-                f"Stored local NATS credentials at {credentials_path} are incomplete. "
-                "Delete the file to generate new credentials while every runtime process is stopped."
-            )
-    elif not create:
-        return
-    else:
-        user = GENERATED_NATS_USER
-        password = secrets.token_urlsafe(32)
-        _write_private_file(
-            credentials_path,
-            json.dumps({"user": user, "password": password}) + "\n",
-        )
-        log.info(
-            "Generated local NATS credentials. event=local_nats_credentials_generated path=%s",
-            credentials_path,
-        )
-    env[NATS_USER_ENV] = user
-    env[NATS_PASSWORD_ENV] = password
+    _write_private_bytes(path, content.encode("utf-8"))
 
 
 def contract_server_settings(path: Path = CONTRACT_TRANSPORT_PATH) -> tuple[dict[str, object], int, str]:
@@ -503,35 +450,85 @@ def contract_server_settings(path: Path = CONTRACT_TRANSPORT_PATH) -> tuple[dict
 def mappings_block(partitions: int) -> str:
     """The server configuration's top-level ``mappings`` block at ``partitions`` (contract README, "Partitions").
 
-    At the top level it belongs to the server's global account, the one the bundled server's
-    user logs in to; an external server's operator puts the same lines in the installation's
-    account. ``ValueError`` for a count no installation may choose.
+    Used by ``scripts/write_nats_mapping_config.py`` and external operator-mode setup helpers.
+    ``ValueError`` for a count no installation may choose.
     """
 
     lines = "".join(f"  {mapping_line(source, target)}\n" for source, target in sorted(account_mappings(partitions).items()))
     return "mappings {\n" + lines + "}\n"
 
 
-def write_local_nats_server_config(service_root: Path, *, user: str, password: str, partitions: int) -> Path:
-    """Write the private server configuration: the password, the contract's server settings and the partition mappings."""
+def write_local_nats_server_config(
+    service_root: Path,
+    *,
+    operator_keys: BundledNatsOperatorKeys,
+    account_signing_keys: NatsAccountSigningKeys,
+    partitions: int,
+) -> Path:
+    """Write the private operator-mode server configuration (FULL resolver + resolver_preload).
+
+    The preloaded installation account JWT carries the ``partitions`` subject mappings and is
+    signed with fixed ``issued_at=1`` so restarting ``nats-server`` preserves newer account JWTs
+    (carrying confirmed revocations) already stored in ``<service_root>/jwt`` (C01).
+    """
 
     jetstream, control_line, _minimum = contract_server_settings()
-    config_path = service_root / _AUTH_DIR_NAME / _SERVER_CONFIG_FILE_NAME
-    # JSON string escaping is valid NATS configuration string syntax. The store
-    # directory stays on the command line (-sd), which the server combines with
-    # this jetstream block.
-    _write_private_file(
-        config_path,
-        "authorization {\n"
-        f"  user: {json.dumps(user)}\n"
-        f"  password: {json.dumps(password)}\n"
-        "}\n"
-        f"max_control_line: {control_line}\n"
-        "jetstream {\n"
-        + "".join(f"  {key}: {json.dumps(value)}\n" for key, value in sorted(jetstream.items()))
-        + "}\n"
-        + mappings_block(partitions),
+    # Validate inputs and sign all JWTs before creating any directory or file on disk (C11).
+    operator_jwt = sign_operator_jwt(operator_keys)
+    system_jwt = sign_system_account_jwt(operator_keys)
+    installation_jwt = sign_installation_account_jwt(
+        operator_keys,
+        account_signing_keys,
+        partitions=partitions,
     )
+
+    auth_dir = service_root / _AUTH_DIR_NAME
+    jwt_dir = service_root / _JWT_DIR_NAME
+    jwt_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(jwt_dir, 0o700)
+
+    operator_jwt_path = auth_dir / _OPERATOR_JWT_FILE_NAME
+    _write_private_file(operator_jwt_path, operator_jwt + "\n")
+
+    config_payload = {
+        "operator": str(operator_jwt_path),
+        "system_account": operator_keys.system_account_key.public_key,
+        "resolver": {
+            "type": "full",
+            "dir": str(jwt_dir),
+            "allow_delete": False,
+            "interval": "2m",
+        },
+        "resolver_preload": {
+            operator_keys.system_account_key.public_key: system_jwt,
+            account_signing_keys.account_public_key: installation_jwt,
+        },
+        "max_control_line": control_line,
+        "jetstream": dict(sorted(jetstream.items())),
+    }
+    config_path = auth_dir / _SERVER_CONFIG_FILE_NAME
+    _write_private_file(config_path, json.dumps(config_payload, indent=2, sort_keys=True) + "\n")
+    # Remove any retired pre-0.10 plaintext shared-login credentials.json left over from an upgrade (F5-06/F-11).
+    legacy_credentials = auth_dir / _LEGACY_CREDENTIALS_FILE_NAME
+    try:
+        os.lstat(legacy_credentials)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            legacy_credentials.unlink()
+            logging.getLogger(__name__).info(
+                "Removed retired pre-0.10 bundled NATS credentials file after switching to operator mode. "
+                "event=local_nats_legacy_credentials_removed path=%s",
+                legacy_credentials,
+            )
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not remove retired pre-0.10 bundled NATS credentials file. "
+                "event=local_nats_legacy_credentials_remove_failed path=%s error=%s",
+                legacy_credentials,
+                exc,
+            )
     return config_path
 
 
@@ -564,15 +561,14 @@ def start_local_nats(
     logger: logging.Logger,
     cwd: Path,
     partitions: int,
+    layout: InstanceLayout,
     service_root: Path | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Start the local server with required authentication and the partition mappings.
+    """Start the bundled NATS server in operator mode with partition mappings and FULL resolver.
 
-    ``env`` gains NATS_USER/NATS_PASSWORD when they were unset, and the store folder
-    (``BUNDLED_NATS_STORE_DIR_ENV``) once the server is ready, so callers must pass the
-    same mapping they later give to runtime processes. ``partitions`` is the
-    saved ``transport.queues.partitions``; the installation authority checks the server
-    maps at its own count before it serves.
+    Refuses legacy ``NATS_USER``/``NATS_PASSWORD`` variables, ensures operator/account/system
+    NKeys in ``layout.trust_authority_dir`` (mode 0600), writes the operator-mode server config,
+    and records ``BUNDLED_NATS_STORE_DIR_ENV`` in ``env`` once the server is ready.
 
     A start that fails after launching the server (it timed out, its startup log
     could not be read, or it was interrupted) stops and reaps that server before
@@ -580,6 +576,7 @@ def start_local_nats(
     server runs in its own session, so nothing else would stop it: it would keep the
     ports, and the next start would be refused with "already in use".
     """
+    reject_removed_nats_auth_env_vars(env)
     if shutil.which("nats-server") is None:
         raise RuntimeError(
             "Local NATS is enabled, but nats-server is not installed. "
@@ -609,11 +606,16 @@ def start_local_nats(
         log("Bundled NATS server version: %s", version_output)
     report_server_below_contract(version_output, logger)
 
-    ensure_local_nats_credentials(env, service_root=root, logger=logger)
+    operator_keys, account_signing_keys, created_keys = ensure_bundled_nats_operator_keys(layout)
+    if created_keys:
+        logger.info(
+            "Created bundled NATS operator-mode keys. event=local_nats_operator_keys_created dir=%s",
+            layout.trust_authority_dir,
+        )
     server_config = write_local_nats_server_config(
         root,
-        user=str(env[NATS_USER_ENV]),
-        password=str(env[NATS_PASSWORD_ENV]),
+        operator_keys=operator_keys,
+        account_signing_keys=account_signing_keys,
         partitions=partitions,
     )
 
@@ -631,9 +633,8 @@ def start_local_nats(
         "-c",
         str(server_config),
     ]
-    log_command = list(command)
     startup_log_path = log_dir / "nats-server-startup.log"
-    logger.info("Starting local NATS/JetStream: %s", " ".join(log_command))
+    logger.info("Starting local NATS/JetStream: %s", " ".join(command))
     logger.info("Writing local NATS startup output to %s", startup_log_path)
     offset = startup_log_path.stat().st_size if startup_log_path.exists() else 0
     startup_log = startup_log_path.open("ab")

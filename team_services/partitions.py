@@ -29,12 +29,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from nats.js.errors import KeyWrongLastSequenceError
 
@@ -54,6 +54,7 @@ from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.contract_files import max_credential_bytes as contract_max_credential_bytes
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.nats_jwt import fits_credential_limit
+from custom_transport.protocol1.nats_revocations_signal import NatsRevocationsSignalReader
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from default_values import TRANSPORT_DEFAULTS
@@ -68,11 +69,10 @@ PARTITION_COMPONENT_PREFIX = "partition-"
 PARTITION_CREDENTIAL_TOO_LARGE_CODE = "partition_credential_too_large"
 RECONCILE_INTERVAL_SECONDS = 5.0
 WATCH_RETRY_SECONDS = 5.0
+NATS_REVOCATIONS_POLL_SECONDS = 0.25
 DEFAULT_CUT_OFF_GRACE_SECONDS = 30.0
 _PLACED_STEP = timedelta(milliseconds=1)
 _LOGGER = logging.getLogger(__name__)
-
-RevocationCheck = Callable[[str], Awaitable[bool] | bool]
 
 
 def default_handover_seconds() -> int:
@@ -183,8 +183,9 @@ class PartitionService:
         *,
         credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
         handover_seconds: Optional[int] = None,
-        credentials_enforced: bool = False,
-        is_nats_key_revoked: Optional[RevocationCheck] = None,
+        credentials_enforced: bool = True,
+        nats_revocations_path: Optional[Path] = None,
+        nats_revocations_state_path: Optional[Path] = None,
         cut_off_grace_seconds: float = DEFAULT_CUT_OFF_GRACE_SECONDS,
         reconcile_interval_seconds: float = RECONCILE_INTERVAL_SECONDS,
         max_credential_bytes: Optional[int] = None,
@@ -201,7 +202,21 @@ class PartitionService:
         self.credential_lifetime_seconds = int(credential_lifetime_seconds)
         self.handover_seconds = default_handover_seconds() if handover_seconds is None else int(handover_seconds)
         self.credentials_enforced = credentials_enforced
-        self._is_nats_key_revoked = is_nats_key_revoked
+        self._nats_revocations_path = nats_revocations_path
+        self._nats_revocations_reader: Optional[NatsRevocationsSignalReader] = (
+            NatsRevocationsSignalReader(
+                nats_revocations_path,
+                trust,
+                installation,
+                clock=clock,
+                state_path=nats_revocations_state_path,
+                logger=logger,
+            )
+            if nats_revocations_path is not None
+            else None
+        )
+        self._has_pending_releases = False
+        self._pending_releases_event = asyncio.Event()
         self.cut_off_grace_seconds = float(cut_off_grace_seconds)
         self.reconcile_interval_seconds = float(reconcile_interval_seconds)
         self._max_credential_bytes = (
@@ -209,8 +224,8 @@ class PartitionService:
         )
         self._seen_live: set[str] = set()
         self._first_missing_at: dict[str, datetime] = {}
-        # Last verified host liveness record and its expiry per runtime, so a forged/tampered
-        # or forged-deleted record written under the shared NATS login cannot immediately evict a live host (C29, F13).
+        # Last verified host liveness record and its expiry per runtime, so an unverified or
+        # missing record cannot immediately evict a live host (C29, F13).
         self._last_verified_hosts: dict[str, tuple[LivePartitionHost, datetime]] = {}
         self._planned_targets: dict[int, str] = {}
         # Maps (partition, host, assigned_at) -> highest host membership_epoch observed in UA1_CERTS
@@ -253,6 +268,8 @@ class PartitionService:
         ]
         if self.credentials_enforced:
             tasks.append(asyncio.create_task(self._watch_certificates(stop)))
+            if self._nats_revocations_reader is not None:
+                tasks.append(asyncio.create_task(self._watch_nats_revocations(stop)))
         try:
             await stop.wait()
         finally:
@@ -362,6 +379,45 @@ class PartitionService:
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 
+    async def _wait_for_event_or_stop(self, event: asyncio.Event, stop: asyncio.Event) -> bool:
+        """Wait until ``event`` or ``stop`` is set; return whether ``stop`` fired."""
+
+        wait_event = asyncio.create_task(event.wait())
+        wait_stop = asyncio.create_task(stop.wait())
+        try:
+            _done, pending = await asyncio.wait(
+                {wait_event, wait_stop},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            wait_event.cancel()
+            wait_stop.cancel()
+            await asyncio.gather(wait_event, wait_stop, return_exceptions=True)
+            raise
+        return stop.is_set()
+
+    async def _watch_nats_revocations(self, stop: asyncio.Event) -> None:
+        """Poll the authority-signed NATS revocations signal file while any partition is in ``RELEASED`` state."""
+
+        reader = self._nats_revocations_reader
+        if reader is None:
+            return
+        while not stop.is_set():
+            if not self._has_pending_releases:
+                if await self._wait_for_event_or_stop(self._pending_releases_event, stop):
+                    return
+                self._pending_releases_event.clear()
+                if reader.changed():
+                    self._woke.set()
+                continue
+            if await _stopped_within(stop, NATS_REVOCATIONS_POLL_SECONDS):
+                return
+            if reader.changed():
+                self._woke.set()
+
     async def _reconcile_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             woke_task = asyncio.create_task(self._woke.wait())
@@ -429,7 +485,7 @@ class PartitionService:
             live_hosts = await self._read_live_hosts(now)
             ownership, _raw_revisions = await self._read_ownership(now)
             placements = await self._read_placements(now)
-            return await self._start_connected_handover_locked(
+            started = await self._start_connected_handover_locked(
                 partition,
                 reason=reason,
                 target_host=target_host,
@@ -438,6 +494,8 @@ class PartitionService:
                 placements=placements,
                 now=now,
             )
+            self._set_pending_releases(ownership)
+            return started
 
     async def release_cut_off_host(self, runtime: str, *, reason: str = "host_lost") -> list[int]:
         """Release every owned partition of cut-off or retired ``runtime`` at once (and escalate non-``host_lost`` releases)."""
@@ -445,7 +503,9 @@ class PartitionService:
         async with self._lock:
             now = self.clock()
             ownership, _raw_revisions = await self._read_ownership(now)
-            return await self._release_host_all_locked(runtime, ownership, reason=reason, now=now)
+            released = await self._release_host_all_locked(runtime, ownership, reason=reason, now=now)
+            self._set_pending_releases(ownership)
+            return released
 
     async def maintain(self) -> None:
         """Re-sign ``partition_owner`` records written under an earlier team-services certificate epoch."""
@@ -496,6 +556,15 @@ class PartitionService:
         await self._release_draining_hosts_locked(live_hosts, ownership, placements, now)
         await self._assign_unowned_locked(live_hosts, ownership, raw_revisions, placements, now)
         await self._rebalance_empty_partitions_locked(live_hosts, ownership, placements, now)
+        self._set_pending_releases(ownership)
+
+    def _set_pending_releases(self, ownership: Mapping[int, PartitionRecord]) -> None:
+        has_pending = any(rec.state == RELEASED for rec in ownership.values())
+        self._has_pending_releases = has_pending
+        if has_pending:
+            self._pending_releases_event.set()
+        else:
+            self._pending_releases_event.clear()
 
     def _update_host_presence(
         self,
@@ -1154,18 +1223,15 @@ class PartitionService:
         return now >= wait_until
 
     async def _is_key_revoked(self, nats_key: str) -> bool:
-        if self._is_nats_key_revoked is None:
+        if self._nats_revocations_reader is None:
             return False
-        result = self._is_nats_key_revoked(nats_key)
-        if inspect.isawaitable(result):
-            result = await result
-        return bool(result)
+        return self._nats_revocations_reader.is_revoked(nats_key)
 
     async def _all_keys_revoked(self, nats_keys: Iterable[str]) -> bool:
-        if self._is_nats_key_revoked is None:
+        if self._nats_revocations_reader is None:
             return False
         for key in nats_keys:
-            if not await self._is_key_revoked(key):
+            if not self._nats_revocations_reader.is_revoked(key):
                 return False
         return True
 

@@ -16,10 +16,23 @@ from typing import Optional
 import pytest
 from nats.errors import AuthorizationError
 
+from custom_messages.wire.partitions import account_mappings
 from custom_transport.nats_adapter import (
+    NatsJwtCredentialSource,
     NatsTransportAdapter,
     NatsTransportConfig,
 )
+from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
+from custom_transport.protocol1.nats_operator import (
+    AUTHORITY_SYS_RUNTIME,
+    BundledNatsOperatorKeys,
+    NatsAccountSigningKeys,
+    ensure_bundled_nats_operator_keys,
+    sign_system_user_jwt,
+)
+from docker.nats_service import write_local_nats_server_config
+from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
+from runtime_settings.instance_layout import InstanceLayout
 from tests.owned_processes import stop_owned_process
 
 pytestmark = [
@@ -37,7 +50,7 @@ _READY = "Server is ready"
 class _RestartableNatsServer:
     """Own nats-server process that can be stopped, reconfigured, reloaded, and restarted on the same port."""
 
-    def __init__(self, folder: Path, *, user: Optional[str] = None, password: Optional[str] = None) -> None:
+    def __init__(self, folder: Path, *, operator_mode: bool = False) -> None:
         executable = shutil.which("nats-server")
         assert executable is not None
         self.executable = executable
@@ -47,15 +60,82 @@ class _RestartableNatsServer:
         self.port: Optional[int] = None
         self.process: Optional[subprocess.Popen[bytes]] = None
         self._start_index = 0
-        self.write_config(user=user, password=password)
+        self.operator_mode = operator_mode
+        self.operator_keys: Optional[BundledNatsOperatorKeys] = None
+        self.signing_keys: Optional[NatsAccountSigningKeys] = None
+        if operator_mode:
+            self._write_operator_config(fresh_keys=True)
+        else:
+            self.write_config()
 
-    def write_config(self, *, user: Optional[str] = None, password: Optional[str] = None) -> None:
+    def write_config(self) -> None:
         lines = [
             f'jetstream {{ store_dir: "{self.store_dir}" }}',
         ]
-        if user is not None and password is not None:
-            lines.append(f'authorization {{ user: "{user}", password: "{password}" }}')
         self.config_path.write_text("\n".join(lines) + "\n")
+
+    def _write_operator_config(self, *, fresh_keys: bool = False) -> None:
+        if fresh_keys or self.operator_keys is None or self.signing_keys is None:
+            inst_dir = self.folder / f"instance-{self._start_index}"
+            op_keys, sign_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(inst_dir))
+            self.operator_keys = op_keys
+            self.signing_keys = sign_keys
+        service_root = self.folder / f"nats-op-{self._start_index}"
+        self.config_path = write_local_nats_server_config(
+            service_root,
+            operator_keys=self.operator_keys,
+            account_signing_keys=self.signing_keys,
+            partitions=8,
+        )
+
+    def rotate_operator_keys(self) -> None:
+        """Replace operator/account keys before restart so previously issued JWTs fail auth."""
+        assert self.operator_mode
+        self._write_operator_config(fresh_keys=True)
+
+    def issue_user(self, name: str) -> tuple[NatsSigningKey, NatsJwtCredentialSource]:
+        assert self.signing_keys is not None
+        user_key = NatsSigningKey.generate("user")
+        token = encode_user_jwt(
+            self.signing_keys.signing_key,
+            self.signing_keys.account_public_key,
+            user_key.public_key,
+            name,
+            {"publish": [">"], "subscribe": [">"]},
+            issued_at=int(time.time()),
+            expires_at=int(time.time()) + 300,
+        )
+        return user_key, NatsJwtCredentialSource(token, user_key)
+
+    async def revoke_user(self, user_public_key: str) -> None:
+        assert self.operator_keys is not None and self.signing_keys is not None
+        sys_jwt, _ = sign_system_user_jwt(self.operator_keys, lifetime_seconds=120)
+        sys_source = NatsJwtCredentialSource(sys_jwt, self.operator_keys.system_user_key)
+        sys_adapter = NatsTransportAdapter(
+            config=NatsTransportConfig(
+                servers=[self.url],
+                name="live-test-sys",
+                jetstream_enabled=False,
+                credential_source=sys_source,
+                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
+            )
+        )
+        await sys_adapter.connect()
+        try:
+            assert sys_adapter.nats_connection is not None
+            revoker = OperatorModeRevoker(
+                self.operator_keys.operator_signing_key,
+                AccountBaseClaims(
+                    account_public_key=self.signing_keys.account_public_key,
+                    signing_keys=(self.signing_keys.signing_public_key,),
+                    mappings=account_mappings(8),
+                ),
+                sys_adapter.nats_connection,
+            )
+            outcome = await revoker.revoke(user_public_key, revoke_until=int(time.time()) + 300)
+            assert outcome.revoked is True
+        finally:
+            await sys_adapter.close()
 
     @property
     def url(self) -> str:
@@ -230,21 +310,22 @@ async def test_live_adapter_reconnects_after_outage_longer_than_old_window(
 async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_deliberate_close_does_not(
     tmp_path: Path,
 ) -> None:
-    """I2 + C07: live SIGHUP credential rotation closes the client once and invokes the handler once;
+    """I2 + C07: live operator-mode revocation closes the client once and invokes the handler once;
     deliberate close does not."""
-    server = _RestartableNatsServer(tmp_path, user="agent", password="secret-1")
+    server = _RestartableNatsServer(tmp_path, operator_mode=True)
     unexpected_closes: list[Optional[BaseException]] = []
     deliberate_closes: list[Optional[BaseException]] = []
     adapter: Optional[NatsTransportAdapter] = None
     adapter2: Optional[NatsTransportAdapter] = None
     try:
         url = server.start()
+        user_key_1, source_1 = server.issue_user("live-i2-1")
+        _user_key_2, source_2 = server.issue_user("live-i2-2")
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-i2",
-                user="agent",
-                password="secret-1",
+                credential_source=source_1,
                 jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
             ),
@@ -254,16 +335,16 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
         await adapter.connect()
         assert adapter.connected is True
 
-        # Rotate credentials on the live server via SIGHUP.
-        server.write_config(user="agent", password="secret-2")
-        server.reload()
+        # Revoke user_key_1 on the live operator-mode server via $SYS.REQ.CLAIMS.UPDATE.
+        await server.revoke_user(user_key_1.public_key)
 
         await _wait_until(lambda: len(unexpected_closes) == 1, timeout=8.0)
         await asyncio.sleep(0.2)
         assert len(unexpected_closes) == 1
         assert unexpected_closes[0] is not None
         assert isinstance(unexpected_closes[0], AuthorizationError) or (
-            "authorization violation" in str(unexpected_closes[0]).lower()
+            "authorization" in str(unexpected_closes[0]).lower()
+            or "revoked" in str(unexpected_closes[0]).lower()
         )
         assert adapter.connected is False
 
@@ -272,8 +353,7 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-i2-deliberate",
-                user="agent",
-                password="secret-2",
+                credential_source=source_2,
                 jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
             ),
@@ -295,19 +375,19 @@ async def test_live_unexpected_close_on_auth_reload_calls_handler_once_and_delib
 async def test_live_repeated_auth_refusal_during_reconnect_closes_and_calls_handler_once(
     tmp_path: Path,
 ) -> None:
-    """C02: when nats-server restarts after an outage with rotated credentials,
+    """C02: when nats-server restarts after an outage with rotated operator keys,
     repeated credential refusals during reconnect close the client and invoke the handler once."""
-    server = _RestartableNatsServer(tmp_path, user="agent", password="secret-1")
+    server = _RestartableNatsServer(tmp_path, operator_mode=True)
     unexpected_closes: list[Optional[BaseException]] = []
     adapter: Optional[NatsTransportAdapter] = None
     try:
         url = server.start()
+        _user_key, source_1 = server.issue_user("live-c02")
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-c02",
-                user="agent",
-                password="secret-1",
+                credential_source=source_1,
                 jetstream_enabled=False,
                 reconnect_time_wait_seconds=0.05,
             ),
@@ -317,10 +397,10 @@ async def test_live_repeated_auth_refusal_during_reconnect_closes_and_calls_hand
         await adapter.connect()
         assert adapter.connected is True
 
-        # Outage first, then server returns with a different password.
+        # Outage first, then server returns with a different operator/account keypair.
         server.stop()
         await _wait_until(lambda: not adapter.connected, timeout=5.0)
-        server.write_config(user="agent", password="secret-2")
+        server.rotate_operator_keys()
         server.start()
 
         await _wait_until(lambda: len(unexpected_closes) == 1, timeout=8.0)
@@ -341,17 +421,27 @@ async def test_live_initial_connect_aborts_after_two_credential_refusals(
     """C12: wrong credentials at initial connect fail fast after 2 refusals instead of retrying 60 times."""
     from nats.errors import Error as NatsError
 
-    server = _RestartableNatsServer(tmp_path, user="agent", password="correct-password")
+    server = _RestartableNatsServer(tmp_path, operator_mode=True)
     unexpected_closes: list[Optional[BaseException]] = []
     adapter: Optional[NatsTransportAdapter] = None
     try:
         url = server.start()
+        rogue_account = NatsSigningKey.generate("account")
+        rogue_user = NatsSigningKey.generate("user")
+        rogue_jwt = encode_user_jwt(
+            rogue_account,
+            rogue_account.public_key,
+            rogue_user.public_key,
+            "live-c12-bad-auth",
+            {"publish": [">"], "subscribe": [">"]},
+            issued_at=int(time.time()),
+            expires_at=int(time.time()) + 300,
+        )
         adapter = NatsTransportAdapter(
             config=NatsTransportConfig(
                 servers=[url],
                 name="live-c12-bad-auth",
-                user="agent",
-                password="wrong-password",
+                credential_source=NatsJwtCredentialSource(rogue_jwt, rogue_user),
                 jetstream_enabled=False,
                 initial_connect_max_reconnect_attempts=60,
                 reconnect_time_wait_seconds=0.05,

@@ -3356,8 +3356,11 @@ async def test_stage7_deletes_standalone_dead_letter_or_empty_work_without_joini
     monkeypatch.setattr(host_runtime, "MessageHost", _forbid_host_init)
 
     async def _run_live(fake_js: _FakeStreamJS) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
+        from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
+
         cfg = _make_config(tmp_path / f"live_{id(fake_js)}")
         cfg.transport.nats_servers = ["nats://127.0.0.1:4222"]
+        ensure_bundled_nats_operator_keys(cfg.layout)
 
         class _StubAdapter:
             def __init__(self, **_kwargs: Any) -> None:

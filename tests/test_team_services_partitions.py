@@ -24,9 +24,10 @@ from custom_messages.wire.partitions import OWNED, RELEASED, agent_partition, pa
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.bootstrap import BootstrapBundle
-from custom_transport.protocol1.host_keys import HostKeys
+from custom_transport.protocol1.host_keys import AuthorityKeys, HostKeys
 from custom_transport.protocol1.identity import HostIdentity
-from custom_transport.protocol1.state_records import StateRecords, StoredRecord, require_record_key
+from custom_transport.protocol1.nats_revocations_signal import write_nats_revocations_signal
+from custom_transport.protocol1.state_records import StateRecords, StoredRecord, require_record_key, rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from team_services.partitions import (
     PARTITION_CREDENTIAL_TOO_LARGE_CODE,
@@ -175,6 +176,10 @@ class _ClusterFixture:
         self.auth_priv = Ed25519PrivateKey.generate()
         self.auth_pub = b64url(self.auth_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
         self.auth_key_id = "auth-key-1"
+        self.authority_keys = AuthorityKeys(INSTALLATION, self.auth_key_id, self.auth_priv)
+        self.nats_revocations_path = tmp_path / "trust" / "nats-revocations.json"
+        self._nats_revocations_signal_seq = 0
+        self._confirmed_nats_revocations: dict[str, int] = {}
         bundle = BootstrapBundle(INSTALLATION, ((self.auth_key_id, self.auth_pub),), partitions=partitions)
         self.trust = PersistentTrustStore.open(bundle, tmp_path / "trust", self.now)
         self.host_keys: dict[str, HostKeys] = {}
@@ -201,6 +206,28 @@ class _ClusterFixture:
     def advance(self, seconds: float) -> datetime:
         self.now += timedelta(seconds=seconds)
         return self.now
+
+    def confirm_nats_revocation(
+        self,
+        *nats_keys: str,
+        supports_instant_revocation: bool = True,
+    ) -> None:
+        """Sign and write ``nats-revocations.json`` with ``nats_keys`` confirmed revoked."""
+
+        for key in nats_keys:
+            self._confirmed_nats_revocations[key] = max(
+                self._confirmed_nats_revocations.get(key, 0),
+                int(self.now.timestamp()) + 86400,
+            )
+        self._nats_revocations_signal_seq = rising_sequence(self._nats_revocations_signal_seq, self.now)
+        write_nats_revocations_signal(
+            self.nats_revocations_path,
+            self.authority_keys,
+            sequence=self._nats_revocations_signal_seq,
+            supports_instant_revocation=supports_instant_revocation,
+            confirmed_revocations=self._confirmed_nats_revocations,
+            now=self.now,
+        )
 
     def _publish_revocations(self, *, add_to_trust: bool = True) -> None:
         self.revocation_seq += 1
@@ -403,10 +430,14 @@ class _ClusterFixture:
         credentials_enforced: bool = False,
         credential_lifetime_seconds: int = 3600,
         handover_seconds: int = 600,
-        is_nats_key_revoked: Any = None,
+        instant_revocation: bool = False,
         cut_off_grace_seconds: float = 30.0,
         max_credential_bytes: Optional[int] = None,
     ) -> tuple[SessionService, PartitionService]:
+        if instant_revocation and not self.nats_revocations_path.exists():
+            self.confirm_nats_revocation(supports_instant_revocation=True)
+        elif not instant_revocation and credentials_enforced and not self.nats_revocations_path.exists():
+            self.confirm_nats_revocation(supports_instant_revocation=False)
         sessions = SessionService(self.records, self.trust, INSTALLATION, self.clock)  # type: ignore[arg-type]
         partitions = PartitionService(
             self.records,  # type: ignore[arg-type]
@@ -418,7 +449,7 @@ class _ClusterFixture:
             credentials_enforced=credentials_enforced,
             credential_lifetime_seconds=credential_lifetime_seconds,
             handover_seconds=handover_seconds,
-            is_nats_key_revoked=is_nats_key_revoked,
+            nats_revocations_path=self.nats_revocations_path if credentials_enforced else None,
             cut_off_grace_seconds=cut_off_grace_seconds,
             max_credential_bytes=max_credential_bytes,
         )
@@ -612,11 +643,10 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     cluster.write_liveness("lead-1")
     cluster.write_liveness("lead-2")
 
-    revoked_nats_keys: set[str] = set()
     sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=3600,
-        is_nats_key_revoked=lambda key: key in revoked_nats_keys,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     owners = await cluster.owners()
@@ -656,7 +686,7 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     assert (await cluster.owners())[p_move] == (RELEASED, "lead-1")
 
     # Authority confirms revocation of old_nats_key -> Step 4 proceeds immediately!
-    revoked_nats_keys.add(old_nats_key)
+    cluster.confirm_nats_revocation(old_nats_key)
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (OWNED, "lead-2")
 
@@ -692,7 +722,7 @@ async def test_external_server_lifetime_wait_fallback_waits_for_lifetime_plus_cl
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=lifetime,
-        is_nats_key_revoked=None,  # external server: no operator revocation
+        instant_revocation=False,  # external server: no operator revocation
     )
     await partitions.reconcile()
     p_move = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
@@ -770,10 +800,9 @@ async def test_cut_off_and_retired_hosts_release_all_partitions_while_intermitte
     cluster.write_liveness("worker-edge")
     cluster.write_liveness("worker-live")
 
-    revoked_nats: set[str] = set()
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     initial = await cluster.owners()
@@ -799,7 +828,7 @@ async def test_cut_off_and_retired_hosts_release_all_partitions_while_intermitte
 
     # Fast recovery: worker-conn's old key K1 is revoked AND worker-conn immediately rejoins with fresh K2
     # within 2 seconds (< CLOCK_SKEW_SECONDS). Step 4 must NOT stall waiting for K2!
-    revoked_nats.add(conn_k1)
+    cluster.confirm_nats_revocation(conn_k1)
     cluster.advance(2)
     cluster.issue_host("worker-conn", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
     cluster.write_liveness("worker-live")
@@ -982,7 +1011,7 @@ async def test_maintain_resigning_released_record_preserves_handover_and_lifetim
         credentials_enforced=True,
         credential_lifetime_seconds=lifetime,
         handover_seconds=600,
-        is_nats_key_revoked=None,
+        instant_revocation=False,
     )
     await partitions.reconcile()
     p_move = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
@@ -1019,11 +1048,10 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
 
-    revoked_nats: set[str] = set()
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=3600,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
@@ -1041,7 +1069,7 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
         issued_at_offset_seconds=3.0,
     )
     k2 = cluster.host_keys["worker-1"].nats_public_key
-    revoked_nats.add(k1)
+    cluster.confirm_nats_revocation(k1)
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
@@ -1068,7 +1096,7 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
     # Genuine step 3 renewal to epoch 3 (K3) + revoking K2 completes step 4 cleanly.
     cluster.advance(15)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    revoked_nats.add(k2)
+    cluster.confirm_nats_revocation(k2)
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
@@ -1177,11 +1205,10 @@ async def test_host_lost_escalation_does_not_reassign_back_to_unrecovered_stalle
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
 
-    revoked_nats: set[str] = set()
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         handover_seconds=60,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
@@ -1201,7 +1228,7 @@ async def test_host_lost_escalation_does_not_reassign_back_to_unrecovered_stalle
     # Authority revokes K1; worker-1 is still writing liveness at epoch 1 with owned_count=0.
     # Even with worker-2 offline (liveness expired past TTL + clock skew), worker-1 must NOT get
     # partitions back while still at epoch 1!
-    revoked_nats.add(k1)
+    cluster.confirm_nats_revocation(k1)
     cluster.remove_liveness("worker-2")
     cluster.advance(30 + CLOCK_SKEW_SECONDS + 2)
     cluster.write_liveness("worker-1")
@@ -1270,12 +1297,11 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
 
-    revoked_nats: set[str] = set()
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=3600,
         cut_off_grace_seconds=1.0,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
@@ -1293,7 +1319,7 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
         issued_at_offset_seconds=5.0,
     )
     k2 = cluster.host_keys["worker-1"].nats_public_key
-    revoked_nats.add(k1)
+    cluster.confirm_nats_revocation(k1)
     # Give worker-1 a short 1s liveness TTL so its liveness genuinely expires before K2's skewed issued_at (t0+5s).
     cluster.write_liveness("worker-1", ttl_seconds=1)
     cluster.write_liveness("worker-2")
@@ -1318,12 +1344,12 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
 
     # Team services RESTART (losing in-memory _release_pre_epochs) while K3 is STILL unrevoked!
-    revoked_nats.add(k2)
+    cluster.confirm_nats_revocation(k2)
     _sessions2, restarted = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=3600,
         cut_off_grace_seconds=1.0,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await restarted.reconcile()
     # Must NOT reassign p2 while K3 (issued at t0+13s <= released_at + skew) is still unrevoked!
@@ -1338,7 +1364,7 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
 
     # Once K3 IS revoked and worker-2 is back (with worker-1 still gone), step 4 completes cleanly.
     cluster.remove_liveness("worker-1")
-    revoked_nats.add(k3)
+    cluster.confirm_nats_revocation(k3)
     cluster.write_liveness("worker-2")
     await restarted.reconcile()
     assert (await cluster.owners())[p2] == (OWNED, "worker-2")
@@ -1564,11 +1590,10 @@ async def test_f2_single_host_recovers_after_drained_restart_and_host_lost_under
     assert all(v == (OWNED, "lead") for v in (await cluster.owners()).values())
 
     # 3. Enforced credentials + team-services restart + rejoin within 8s recovers once lifetime+skew passes.
-    revoked_nats: set[str] = set()
     _s2, enforced = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=120,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await enforced.reconcile()
     k1 = cluster.host_keys["lead"].nats_public_key
@@ -1576,7 +1601,7 @@ async def test_f2_single_host_recovers_after_drained_restart_and_host_lost_under
     cluster.advance(45)
     await enforced.reconcile()
     assert all(v == (RELEASED, "lead") for v in (await cluster.owners()).values())
-    revoked_nats.add(k1)
+    cluster.confirm_nats_revocation(k1)
     cluster.advance(2)
     cluster.issue_host("lead", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE,), new_nats_key=True)
     cluster.write_liveness("lead", state="accepting")
@@ -1584,7 +1609,7 @@ async def test_f2_single_host_recovers_after_drained_restart_and_host_lost_under
     _s3, restarted = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=120,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await restarted.reconcile()
     assert all(v == (RELEASED, "lead") for v in (await cluster.owners()).values())
@@ -1603,11 +1628,10 @@ async def test_f4_host_lost_waits_for_concurrent_pre_release_renewal_key(tmp_pat
     cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
-    revoked_nats: set[str] = set()
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=900,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     p0 = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
@@ -1618,13 +1642,13 @@ async def test_f4_host_lost_waits_for_concurrent_pre_release_renewal_key(tmp_pat
     await partitions.release_cut_off_host("worker-1", reason="host_lost")
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
     k2 = cluster.host_keys["worker-1"].nats_public_key
-    revoked_nats.add(k1)
+    cluster.confirm_nats_revocation(k1)
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p0] == (RELEASED, "worker-1")
 
     # Once K2 is confirmed revoked, step 4 completes immediately.
-    revoked_nats.add(k2)
+    cluster.confirm_nats_revocation(k2)
     await partitions.reconcile()
     assert (await cluster.owners())[p0] == (OWNED, "worker-2")
 
@@ -1639,11 +1663,10 @@ async def test_f6_cr4_enforced_routes_through_handover_stops_ping_pong_and_keeps
     cluster = _ClusterFixture(tmp_path, partitions=2)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
     cluster.write_liveness("worker-1")
-    revoked_nats: set[str] = set()
     _sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=900,
-        is_nats_key_revoked=lambda k: k in revoked_nats,
+        instant_revocation=True,
     )
     await partitions.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
@@ -1663,7 +1686,7 @@ async def test_f6_cr4_enforced_routes_through_handover_stops_ping_pong_and_keeps
     # worker-1 completes step 3 (rotates to K2) and K1 is revoked -> step 4 deletes partition-1 (no fitting peer).
     cluster.advance(1)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    revoked_nats.add(k1)
+    cluster.confirm_nats_revocation(k1)
     cluster.write_liveness("worker-1")  # refusal cleared after deletion (simulating HostPartitionTracker._prune_rejected)
     await partitions.reconcile()
     assert 1 not in await cluster.owners()
@@ -1766,12 +1789,11 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     cluster1.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
     cluster1.write_liveness("worker-1")
     cluster1.write_liveness("worker-2")
-    revoked1: set[str] = set()
     _s1, parts1 = cluster1.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=300,
         handover_seconds=60,
-        is_nats_key_revoked=lambda k: k in revoked1,
+        instant_revocation=True,
     )
     await parts1.reconcile()
     p0 = next(p for p, (_s, h) in (await cluster1.owners()).items() if h == "worker-1")
@@ -1799,12 +1821,12 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
 
     # Even after team_services restarts, epoch 2 is durable in rec.host_epoch so epoch 2 cannot pose as step 3.
     k2 = cluster1.host_keys["worker-1"].nats_public_key
-    revoked1.add(k1)
+    cluster1.confirm_nats_revocation(k1)
     _s1b, restarted1 = cluster1.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=300,
         handover_seconds=60,
-        is_nats_key_revoked=lambda k: k in revoked1,
+        instant_revocation=True,
     )
     cluster1.advance(10)
     cluster1.write_liveness("worker-1")
@@ -1814,7 +1836,7 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
 
     # Genuine step-3 renewal to epoch 3 (> released_at + skew) + K2 revoked completes immediately after restart.
     cluster1.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    revoked1.add(k2)
+    cluster1.confirm_nats_revocation(k2)
     cluster1.write_liveness("worker-1")
     cluster1.write_liveness("worker-2")
     await restarted1.reconcile()
@@ -1826,13 +1848,12 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     cluster2.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
     cluster2.write_liveness("worker-1")
     cluster2.write_liveness("worker-2")
-    revoked2: set[str] = set()
     lifetime = 300
     _s2, parts2 = cluster2.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=lifetime,
         handover_seconds=60,
-        is_nats_key_revoked=lambda k: k in revoked2,
+        instant_revocation=True,
     )
     await parts2.reconcile()
     w1_parts = sorted(p for p, (_s, h) in (await cluster2.owners()).items() if h == "worker-1")
@@ -1843,7 +1864,7 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     # Fast step-3 renewal within 1 second (<= CLOCK_SKEW_SECONDS) and old key revoked.
     cluster2.advance(1)
     cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    revoked2.add(k1_2)
+    cluster2.confirm_nats_revocation(k1_2)
 
     # Team services restarts 70s later (> handover_seconds=60s!) under OperatorModeRevoker.
     cluster2.advance(70)
@@ -1853,7 +1874,7 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
         credentials_enforced=True,
         credential_lifetime_seconds=lifetime,
         handover_seconds=60,
-        is_nats_key_revoked=lambda k: k in revoked2,
+        instant_revocation=True,
     )
     await restarted2.reconcile()
     # Must NOT take instant fast path (because recorded_epoch is None and issued_at <= released_at + skew),
@@ -1917,12 +1938,11 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     tight_limit = (one_part_bytes + two_part_bytes) // 2
     assert one_part_bytes <= tight_limit < two_part_bytes
 
-    revoked: set[str] = set()
     # Initially assign both partitions under a larger limit, then simulate tight limit & CR-4 refusal.
     _s1, parts = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=300,
-        is_nats_key_revoked=lambda k: k in revoked,
+        instant_revocation=True,
     )
     await parts.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
@@ -1939,14 +1959,14 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     # worker-1 clears refused_partitions on seeing RELEASED (_prune_rejected) and finishes step 3 past skew.
     cluster.advance(CLOCK_SKEW_SECONDS + 2)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    revoked.add(k1)
+    cluster.confirm_nats_revocation(k1)
     cluster.write_liveness("worker-1")  # No refused components!
 
     # Team services restarts before step 4 (losing _refused_release_partitions and _refused_capacity).
     _s2, restarted = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=300,
-        is_nats_key_revoked=lambda k: k in revoked,
+        instant_revocation=True,
         max_credential_bytes=tight_limit,
     )
     await restarted.reconcile()
@@ -1958,11 +1978,10 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     cluster2 = _ClusterFixture(tmp_path / "rebal-restart", partitions=2)
     cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
     cluster2.write_liveness("worker-1")
-    revoked2: set[str] = set()
     _s3, parts3 = cluster2.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=300,
-        is_nats_key_revoked=lambda k: k in revoked2,
+        instant_revocation=True,
     )
     await parts3.reconcile()
     k1_2 = cluster2.host_keys["worker-1"].nats_public_key
@@ -1976,12 +1995,12 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
 
     cluster2.advance(CLOCK_SKEW_SECONDS + 2)
     cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    revoked2.add(k1_2)
+    cluster2.confirm_nats_revocation(k1_2)
     cluster2.write_liveness("worker-1")
     _s4, restarted2 = cluster2.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=300,
-        is_nats_key_revoked=lambda k: k in revoked2,
+        instant_revocation=True,
     )
     await restarted2.reconcile()
     # Deleted RELEASED with raw_revisions[1] = 0 and immediately assigned cleanly in the same reconcile!

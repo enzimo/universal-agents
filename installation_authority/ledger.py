@@ -83,6 +83,8 @@ class IssueLedger:
         # Certificates written to UA1_CERTS then aborted by a post-write Dekker check (C35):
         # certificate_id -> expires_at (unix seconds), so _rotation_already_issued never hands them out.
         self._aborted_certificates: dict[str, int] = {}
+        # Highest monotonic sequence written to trust/nats-revocations.json across restarts (SEC-03).
+        self._nats_revocations_signal_sequence: int = 0
 
     @classmethod
     def open(cls, folder: Path, installation: str, *, logger: logging.Logger = _LOGGER) -> "IssueLedger":
@@ -132,12 +134,15 @@ class IssueLedger:
             ledger._nats_key_jwt_expires = {str(k): int(v) for k, v in raw_jwt_exp.items()}
             raw_aborted = document.get("aborted_certificates") or {}
             ledger._aborted_certificates = {str(k): int(v) for k, v in raw_aborted.items()}
+            raw_sig_seq = document.get("nats_revocations_signal_sequence") or 0
+            ledger._nats_revocations_signal_sequence = max(0, int(raw_sig_seq))
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             ledger._epochs, ledger._renewals, ledger._revocations = {}, {}, None
             ledger._revoked_nats_keys, ledger._confirmed_nats_revocations, ledger._bootstrap_nats_keys = {}, {}, set()
             ledger._certificate_partitions = {}
             ledger._nats_key_jwt_expires = {}
             ledger._aborted_certificates = {}
+            ledger._nats_revocations_signal_sequence = 0
             ledger._set_aside(error)
         return ledger
 
@@ -213,6 +218,12 @@ class IssueLedger:
         """All revoked NATS user keys mapped to their ``revoke_until`` unix timestamp (permanent ban)."""
 
         return dict(self._revoked_nats_keys)
+
+    @property
+    def confirmed_nats_revocations(self) -> dict[str, int]:
+        """NATS user keys whose server revocation has been confirmed, mapped to their confirmed ``revoke_until``."""
+
+        return dict(self._confirmed_nats_revocations)
 
     def is_nats_key_revoked(self, nats_public_key: str) -> bool:
         return nats_public_key in self._revoked_nats_keys
@@ -293,6 +304,13 @@ class IssueLedger:
     def is_aborted_certificate(self, certificate_id: str) -> bool:
         return str(certificate_id) in self._aborted_certificates
 
+    @property
+    def nats_revocations_signal_sequence(self) -> int:
+        return self._nats_revocations_signal_sequence
+
+    def record_nats_revocations_signal_sequence(self, sequence: int) -> None:
+        self._nats_revocations_signal_sequence = max(self._nats_revocations_signal_sequence, int(sequence))
+
     # -- saving -----------------------------------------------------------------------------------
 
     def save(self, now: datetime) -> None:
@@ -337,4 +355,6 @@ class IssueLedger:
             document["nats_key_jwt_expires"] = dict(sorted(self._nats_key_jwt_expires.items()))
         if self._aborted_certificates:
             document["aborted_certificates"] = dict(sorted(self._aborted_certificates.items()))
+        if self._nats_revocations_signal_sequence > 0:
+            document["nats_revocations_signal_sequence"] = self._nats_revocations_signal_sequence
         write_private_file(self.path, json.dumps(document, sort_keys=True).encode())

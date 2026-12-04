@@ -125,18 +125,25 @@ def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:
     servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
     return NatsTransportConfig(servers=servers, name=f"{config.instance_name}-team-services",
                                subject_prefix=transport.subject_prefix, jetstream_enabled=False,
-                               user=transport.nats_user, password=transport.nats_password,
-                               credentials_file=transport.credentials_file, reply_inbox_runtime=TEAM_SERVICES_RUNTIME)
+                               reply_inbox_runtime=TEAM_SERVICES_RUNTIME)
 
 
 async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
                      families: Sequence[OperationFamily] = (),
                      *,
-                     credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value) -> None:
+                     credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+                     credentials_enforced: bool = True) -> None:
     """Serve while holding the team's lock, then close family resources after requests finish."""
 
     try:
-        await _serve_team(host, team, stop, families, credential_lifetime_seconds=credential_lifetime_seconds)
+        await _serve_team(
+            host,
+            team,
+            stop,
+            families,
+            credential_lifetime_seconds=credential_lifetime_seconds,
+            credentials_enforced=credentials_enforced,
+        )
     finally:
         for family in families:
             if family.close is not None:
@@ -149,7 +156,8 @@ async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
 async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
                       families: Sequence[OperationFamily],
                       *,
-                      credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value) -> None:
+                      credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+                      credentials_enforced: bool = True) -> None:
     """Hold the lock, serve the team's address and keep the host and the lock up until ``stop``.
 
     ``families`` are the handlers of people's commands (``team_operations``).
@@ -158,9 +166,29 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
     # Every instance writes the same host record, so it is written only by the one that holds the
     # lock and serves (plan 13B.4): a standby never looks like the serving instance, and the
     # record appearing means the team services answer.
-    live = await host.start(report=False)
+    live = getattr(host, "live", None)
+    if live is None:
+        live = await host.start(report=False)
     lock = SingleInstanceLock.on_connection(host.nc, team, TEAM_SERVICES_RUNTIME, host.clock, host.logger)
-    if not await lock.acquire(stop):
+    # Keep standby team_services certificates and short-lived NATS JWTs renewed while waiting
+    # to acquire the lock, without publishing host liveness (CON-04/F-02).
+    standby_stop = asyncio.Event()
+    standby_upkeep: Optional[asyncio.Task[None]] = None
+    keep_trust_up = getattr(host, "keep_trust_up", None)
+    if callable(keep_trust_up):
+        standby_upkeep = asyncio.create_task(
+            keep_trust_up(standby_stop, sync_newest_certificate=True),
+            name="team-services-standby-upkeep",
+        )
+    try:
+        acquired = await lock.acquire(stop)
+    finally:
+        standby_stop.set()
+        if standby_upkeep is not None:
+            if not standby_upkeep.done():
+                standby_upkeep.cancel()
+            await asyncio.gather(standby_upkeep, return_exceptions=True)
+    if not acquired:
         return
     # The lease is kept from now on, through the preparation before serving: a slow catch-up must not let
     # it run out while a standby waits (module docstring).
@@ -175,6 +203,7 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
             stop,
             families,
             credential_lifetime_seconds=credential_lifetime_seconds,
+            credentials_enforced=credentials_enforced,
         )
     finally:
         if not keeper.done():
@@ -204,7 +233,8 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
                               keeper: asyncio.Task[None], team: str, stop: asyncio.Event,
                               families: Sequence[OperationFamily],
                               *,
-                              credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value) -> None:
+                              credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
+                              credentials_enforced: bool = True) -> None:
     preparing = asyncio.create_task(_prepare(host))
     await asyncio.wait({preparing, keeper}, return_when=asyncio.FIRST_COMPLETED)
     if keeper.done():
@@ -216,6 +246,15 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
     await preparing
     assert host.records is not None  # start() made them
     sessions = SessionService(host.records, live.trust, live.identity.installation, host.clock, host.logger)
+    host_layout = getattr(host, "layout", None)
+    nats_revocations_path = (
+        host_layout.trust_nats_revocations_path if host_layout is not None else None
+    )
+    nats_revocations_state_path = (
+        host_layout.host_trust_dir(TEAM_SERVICES_RUNTIME) / "nats-revocations-reader-state.json"
+        if host_layout is not None
+        else None
+    )
     partitions = PartitionService(
         host.records,
         live.trust,
@@ -225,6 +264,9 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         host.clock,
         host.logger,
         credential_lifetime_seconds=credential_lifetime_seconds,
+        credentials_enforced=credentials_enforced,
+        nats_revocations_path=nats_revocations_path,
+        nats_revocations_state_path=nats_revocations_state_path,
         held_partition_owners=getattr(sessions, "held_partition_owners", None),
     )
     sessions.ensure_partitions = partitions.ensure_unowned_assigned
@@ -734,12 +776,28 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
     adapter = NatsTransportAdapter(config=transport_config(config), team_id=team, logger=_LOGGER,
                                    on_unexpected_close=unexpected_close.make_handler(
                                        _LOGGER, event="team_services_nats_close", stop=stop.set))
+    from custom_transport.protocol1.nats_operator import has_host_nats_credentials
+
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
-    await adapter.connect()
+    if not has_host_nats_credentials(config.layout, TEAM_SERVICES_RUNTIME):
+        _LOGGER.error(
+            "Team services cannot start without operator-mode NATS credentials (bootstrap-nats.json "
+            "or nats-credential.json); refusing unauthenticated NATS connection. "
+            "event=team_services_start_refused reason=missing_nats_credentials runtime=%s",
+            TEAM_SERVICES_RUNTIME,
+        )
+        raise SystemExit(1)
     try:
-        host = MessageHost(config.layout, team_services_profile(team), adapter.nats_connection, logger=_LOGGER)
+        host = MessageHost(
+            config.layout,
+            team_services_profile(team),
+            nc=None,
+            adapter=adapter,
+            logger=_LOGGER,
+        )
+        await host.start(report=False)
         relays = Relays(host, team, config.manager.named_agent_type, _LOGGER)
         nc = getattr(host, "nc", None)
         js = blob_store_handle(nc) if nc is not None else None

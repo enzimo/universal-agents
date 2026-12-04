@@ -830,8 +830,10 @@ def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path
         }
     )
     cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+
     migrated = GatewayInstanceConfig.load(cfg_path)
-    assert migrated.schema_version == 16
+    assert migrated.schema_version == INSTANCE_CONFIG_SCHEMA_VERSION
     att_settings = migrated.interactive_apps.internal_website.attachments
     for retired in (
         "nats_object_bucket",
@@ -1010,3 +1012,34 @@ def test_version_23_export_upgrades_with_fact_summary_defaults_and_v24_carries_c
     assert imported_v24.agent.memory["review"]["fact_summary_min_chars"] == 1000
     assert imported_v24.agent.memory["review"]["fact_summary_max_chars"] == 300
     assert imported_v24.agent_types["TeamLead"].agent.memory["review"]["fact_summary_max_chars"] == 600
+
+
+def test_version_24_export_drops_retired_nats_auth_settings_in_v25(
+    tmp_path: Path,
+) -> None:
+    """Settings v25 drops retired transport.nats_user, transport.nats_password, and transport.credentials_file."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV24(SettingsSection):
+        schema_version = 24
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [
+                SettingV1(path=("heartbeat", "enabled"), value=False),
+                SettingV1(path=("transport", "nats_user"), value="legacy-user"),
+                SettingV1(path=("transport", "nats_password"), value="legacy-pass"),
+                SettingV1(path=("transport", "credentials_file"), value="/run/secrets/nats.creds"),
+            ]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    path, _config = _old_instance(tmp_path / "src-v24")
+    target = tmp_path / "from-v24"
+    plan = _import(_export(tmp_path / "src-v24", path, ExportedAsV24()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.heartbeat.enabled is False
+    saved_transport = yaml.safe_load((target / "instance_config.yaml").read_text())["transport"]
+    assert "nats_user" not in saved_transport
+    assert "nats_password" not in saved_transport
+    assert "credentials_file" not in saved_transport

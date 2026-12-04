@@ -1191,18 +1191,28 @@ The manager, gateway, and spawned agents communicate through NATS with
 JetStream-backed delivery where configured. Verify:
 
 - `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers.
-- `NATS_USER` and `NATS_PASSWORD`, or `NATS_CREDENTIALS_FILE`, match the server.
-- The managed local NATS server always requires a user and password. Values
-  you set in `NATS_USER`/`NATS_PASSWORD` (directly, in `team.env`, or through
-  `*_FILE` secrets) are used unchanged. When you
-  leave `NATS_USER` and `NATS_PASSWORD` unset, the first start generates them
-  and stores them in `<nats service root>/auth/credentials.json` (readable only
-  by the service owner; default `/data/services/nats/auth`). Later starts
-  reuse that file. The password reaches
-  `nats-server` through a private configuration file, not its command line.
-  Delete the file only while every runtime process is stopped.
-- The configured JetStream stream exists or the runtime is allowed to create
-  and reconcile it. Since 0.10 the NATS login needs more than that; see
+- Shared username/password NATS login (`NATS_USER`, `NATS_PASSWORD`, their
+  `*_FILE` forms, and `transport.nats_user`/`transport.nats_password`) was
+  removed in 0.10. Startup refuses any instance that still sets those variables
+  or fields. Every process now authenticates in **NATS operator mode** with its
+  own short-lived, least-privilege NATS user JWT issued by the installation
+  authority.
+- The bundled local NATS server runs strictly in operator mode. On first start,
+  the launcher creates and stores the operator, account, account-signing, and
+  system-account NKeys under `trust/authority/` (mode `0600`, directory `0700`)
+  and writes the server's operator-mode configuration (`operator.jwt`,
+  `FULL` resolver with preloaded installation and system account JWTs) into
+  `<nats service root>/auth/` (mode `0600`). No secrets appear on the
+  `nats-server` command line, and no shared `credentials.json` is generated.
+  Later starts reuse those keys. Delete `trust/authority/` only while every
+  runtime process is stopped (doing so creates a new installation identity).
+- For an external NATS server (`TEAM_LOCAL_NATS_ENABLED=false`), configure the
+  server in operator mode and run
+  `python -m assistant_cli nats external-account-setup --config <path> --account-public-key <A...>`
+  to create or import the installation's account signing key under
+  `trust/authority/nats-account-signing.json` (mode `0600`, with no operator
+  key on the instance) and print the exact account settings and partition
+  mappings to install in your external operator. See
   [Message host trust](docker.md#message-host-trust) in the Docker guide.
 - Bundle mode runs the bundled NATS service unless `TEAM_LOCAL_NATS_ENABLED=false`
   is set in `team.env` or the container's environment, for an external NATS
@@ -1210,28 +1220,24 @@ JetStream-backed delivery where configured. Verify:
   `NATS_SERVERS` with its own address.
 - The NATS account applies the partition mappings, which put every agent's
   inbox, control queue and live control address in one of its team's
-  partitions. The bundled server's configuration gets them at every start, at
-  the instance's partition count (`transport.queues.partitions`, 96 unless
-  chosen otherwise). An external server's operator adds them inside the account
-  the instance logs in to (in the server's configuration file, that account's
-  `mappings` block); the installation authority's refusal prints the three
-  lines at the instance's count. In a source checkout,
-  `python scripts/write_nats_mapping_config.py FILE --partitions N` writes
-  them as a top-level `mappings` block, which serves only a server whose logins
-  are in no named account. In a NATS cluster whose accounts are
-  kept in the servers' configuration files, every server needs the lines: a
-  server maps only what its own clients publish. Before it serves, the
-  installation authority checks each line at the instance's count on the server
-  its connection is on, and otherwise stops the start
+  partitions. The bundled server's installation account JWT carries them at
+  every start, at the instance's partition count (`transport.queues.partitions`,
+  96 unless chosen otherwise). An external server's operator adds them inside
+  the installation's account JWT (printed by
+  `assistant_cli nats external-account-setup`); the installation authority's
+  refusal also prints the three lines at the instance's count. Before it
+  serves, the installation authority checks each line at the instance's count
+  on the server its connection is on, and otherwise stops the start
   (`event=installation_authority_start_refused`) naming the lines that are
   missing or wrong.
-- When per-process NATS credentials are issued (operator mode),
-  `transport.nats.credential_lifetime_seconds` sets how long each issued user
-  credential lasts (default `900` seconds, or 15 minutes; valid range `60` to
-  `86400` seconds). Hosts renew before the credential expires. On the bundled
-  server, the installation authority also revokes a retiring or departing
-  host's NATS key immediately via operator-signed account claims; on an
-  external server without an operator key, partition handovers wait out this
+- `transport.nats.credential_lifetime_seconds` sets how long each issued user
+  JWT lasts (default `900` seconds, or 15 minutes; valid range `60` to `86400`
+  seconds), including bootstrap join credentials. Hosts renew and rotate their
+  JWT in place before expiry. On the bundled server, the installation authority
+  revokes a retiring or departing host's NATS key immediately via
+  operator-signed account claims (`$SYS.REQ.CLAIMS.UPDATE`) and notifies
+  `team_services` through the signed `trust/nats-revocations.json` signal; on
+  an external server without an operator key, partition handovers wait out this
   lifetime plus the clock tolerance before another host takes the partition.
   This setting belongs to the installation and is not carried by team transfer.
 

@@ -77,6 +77,7 @@ from nats.js.errors import BadRequestError, InvalidKeyError, KeyNotFoundError, K
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.bucket_reads import retry_kv_no_responders
 from custom_transport.protocol1.state_records import wrong_revision
 
 LOCKS_BUCKET = "UA1_LOCKS"
@@ -170,20 +171,43 @@ class SingleInstanceLock:
             return 0.0
         return (self.lease_ends_at - self.clock()).total_seconds()
 
+    async def _locks_bucket(self) -> Any:
+        return await retry_kv_no_responders(
+            lambda: self.js.key_value(LOCKS_BUCKET),
+            bucket=LOCKS_BUCKET,
+            action="key_value",
+            key=lock_key(self.team),
+            logger=self.logger,
+        )
+
     async def try_acquire(self) -> Optional[tuple[str, datetime]]:
         """Take the lock; ``None`` when taken, else who holds it and until when."""
 
-        bucket = await self.js.key_value(LOCKS_BUCKET)
+        bucket = await self._locks_bucket()
         key = lock_key(self.team)
         ends, value = self._lease()
         try:
-            self.revision = int(await bucket.create(key, value))
+            self.revision = int(
+                await retry_kv_no_responders(
+                    lambda: bucket.create(key, value),
+                    bucket=LOCKS_BUCKET,
+                    action="create",
+                    key=key,
+                    logger=self.logger,
+                )
+            )
             self.lease_ends_at = ends
             return None
         except KeyWrongLastSequenceError:
             pass
         try:
-            entry = await bucket.get(key)
+            entry = await retry_kv_no_responders(
+                lambda: bucket.get(key),
+                bucket=LOCKS_BUCKET,
+                action="get",
+                key=key,
+                logger=self.logger,
+            )
         except KeyNotFoundError:
             return await self.try_acquire()
         held = json.loads(entry.value) if entry.value else {}
@@ -194,7 +218,15 @@ class SingleInstanceLock:
                 return holder, ends
         ends, value = self._lease()
         try:
-            self.revision = int(await bucket.update(key, value, last=entry.revision))
+            self.revision = int(
+                await retry_kv_no_responders(
+                    lambda: bucket.update(key, value, last=entry.revision),
+                    bucket=LOCKS_BUCKET,
+                    action="update",
+                    key=key,
+                    logger=self.logger,
+                )
+            )
             self.lease_ends_at = ends
         except KeyWrongLastSequenceError:
             return await self.try_acquire()
@@ -249,16 +281,32 @@ class SingleInstanceLock:
         Any other failure (NATS not answering) is raised as it is, for ``keep`` to try again.
         """
 
-        bucket = await self.js.key_value(LOCKS_BUCKET)
+        bucket = await self._locks_bucket()
         key = lock_key(self.team)
         ends, value = self._lease()
         try:
-            self.revision = int(await bucket.update(key, value, last=self.revision))
+            self.revision = int(
+                await retry_kv_no_responders(
+                    lambda: bucket.update(key, value, last=self.revision),
+                    bucket=LOCKS_BUCKET,
+                    action="update",
+                    key=key,
+                    logger=self.logger,
+                )
+            )
         except KeyWrongLastSequenceError as error:
             revision = await self._own_revision(bucket, key, error)
             ends, value = self._lease()
             try:
-                self.revision = int(await bucket.update(key, value, last=revision))
+                self.revision = int(
+                    await retry_kv_no_responders(
+                        lambda: bucket.update(key, value, last=revision),
+                        bucket=LOCKS_BUCKET,
+                        action="update",
+                        key=key,
+                        logger=self.logger,
+                    )
+                )
             except KeyWrongLastSequenceError as again:
                 raise LockLost(f"another team services instance took the lock of team {self.team}") from again
         self.lease_ends_at = ends
@@ -267,7 +315,13 @@ class SingleInstanceLock:
         """The key's revision while it still names this instance (module docstring); else ``LockLost``."""
 
         try:
-            entry = await bucket.get(key)
+            entry = await retry_kv_no_responders(
+                lambda: bucket.get(key),
+                bucket=LOCKS_BUCKET,
+                action="get",
+                key=key,
+                logger=self.logger,
+            )
         except KeyNotFoundError as missing:
             raise LockLost(f"the lock of team {self.team} was removed") from missing
         held = json.loads(entry.value) if entry.value else {}
@@ -356,8 +410,15 @@ class SingleInstanceLock:
         if self._connection_closed():
             return
         try:
-            bucket = await self.js.key_value(LOCKS_BUCKET)
-            await bucket.delete(lock_key(self.team), last=self.revision)
+            bucket = await self._locks_bucket()
+            key = lock_key(self.team)
+            await retry_kv_no_responders(
+                lambda: bucket.delete(key, last=self.revision),
+                bucket=LOCKS_BUCKET,
+                action="delete",
+                key=key,
+                logger=self.logger,
+            )
         except (KeyNotFoundError, ConnectionClosedError, ConnectionDrainingError):
             pass
         except BadRequestError as error:

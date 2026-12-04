@@ -23,22 +23,49 @@ import pytest
 import docker.nats_service as nats_service
 from assistant_gateway.storage_capacity import StoreDisk, store_disk
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE
+from custom_transport.nats_adapter import NatsJwtCredentialSource
 from custom_transport.protocol1.mapping_check import check_partition_mapping
+from custom_transport.protocol1.nats_jwt import NatsSigningKey
+from custom_transport.protocol1.nats_operator import (
+    load_nats_account_signing_keys,
+    sign_authority_user_jwt,
+)
+from runtime_settings.instance_layout import InstanceLayout
 from tests.owned_processes import stopped_at_exit
 
 
 _LISTENING = re.compile(r"Listening for client connections on 127\.0\.0\.1:(\d+)")
 
 
-def _connect_reply(port: int, env: dict[str, str], *, padding: int) -> str:
-    """Send one CONNECT line carrying ``padding`` bytes (as a host's credential would) and PING."""
+def _connect_reply(
+    port: int,
+    *,
+    user_jwt: str,
+    user_key: NatsSigningKey,
+    padding: int,
+) -> str:
+    """Send one operator-mode CONNECT line carrying ``padding`` bytes (as a large credential would) and PING."""
 
-    line = json.dumps(
-        {"user": env["NATS_USER"], "pass": env["NATS_PASSWORD"], "verbose": False, "pedantic": False,
-         "name": "x" * padding}
-    )
     with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
-        conn.recv(4096)  # the server's INFO line
+        info_raw = b""
+        while b"\r\n" not in info_raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            info_raw += chunk
+        info_line = info_raw.split(b"\r\n", 1)[0].decode("utf-8")
+        assert info_line.startswith("INFO "), info_line
+        nonce = json.loads(info_line[5:])["nonce"]
+        sig = NatsJwtCredentialSource(user_jwt, user_key).signature_cb(nonce.encode("utf-8")).decode("ascii")
+        line = json.dumps(
+            {
+                "jwt": user_jwt,
+                "sig": sig,
+                "verbose": False,
+                "pedantic": False,
+                "name": "x" * padding,
+            }
+        )
         conn.sendall(f"CONNECT {line}\r\nPING\r\n".encode())
         reply = b""
         while b"\r\n" not in reply:
@@ -58,11 +85,13 @@ def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatc
     monkeypatch.setattr(nats_service, "INTERNAL_NATS_MONITOR_PORT", -1)
     # Like the launcher, pass a full environment without NATS credentials.
     env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
+    layout = InstanceLayout.at(tmp_path / "instance")
     process = nats_service.start_local_nats(
         env=env,
         logger=logging.getLogger("test_local_nats_auth_live"),
         cwd=tmp_path,
         partitions=7,
+        layout=layout,
         service_root=tmp_path / "nats",
     )
     jetstream, control_line, _minimum = nats_service.contract_server_settings()
@@ -70,8 +99,23 @@ def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatc
     with stopped_at_exit(process, name="nats-server of the managed start"):
         # The runtime's processes learn where the bundled server keeps its store (the Status page's room check).
         assert env[nats_service.BUNDLED_NATS_STORE_DIR_ENV] == str(store)
+        # Operator mode writes no shared login env vars or auth/credentials.json.
+        assert "NATS_USER" not in env
+        assert "NATS_PASSWORD" not in env
+        assert not (tmp_path / "nats" / "auth" / "credentials.json").exists()
         cmdline = Path(f"/proc/{process.pid}/cmdline").read_bytes().decode()
-        assert env["NATS_PASSWORD"] not in cmdline
+        assert "SA" not in cmdline and "SO" not in cmdline and "SU" not in cmdline
+
+        signing_keys = load_nats_account_signing_keys(layout)
+        user_key = NatsSigningKey.generate("user")
+        user_jwt, _ = sign_authority_user_jwt(
+            signing_keys,
+            user_public_key=user_key.public_key,
+            installation="test-inst",
+            teams=(),
+            lifetime_seconds=300,
+        )
+        cred_source = NatsJwtCredentialSource(user_jwt, user_key)
 
         startup_log = (tmp_path / "nats" / "log" / "nats-server-startup.log").read_text()
         listening = _LISTENING.search(startup_log)
@@ -88,8 +132,8 @@ def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatc
             assert "authorization" in str(denied.value).lower()
             client = await nats.connect(
                 url,
-                user=env["NATS_USER"],
-                password=env["NATS_PASSWORD"],
+                user_jwt_cb=cred_source.user_jwt_cb,
+                signature_cb=cred_source.signature_cb,
                 connect_timeout=2,
                 allow_reconnect=False,
             )
@@ -120,6 +164,11 @@ def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatc
         asyncio.run(probe())
         # A connection line as long as the largest credential the contract allows, plus the rest
         # of a CONNECT line, is accepted; a longer one is refused.
-        credential_bytes = control_line - nats_service.CONNECT_LINE_ROOM_BYTES
-        assert _connect_reply(port, env, padding=credential_bytes).startswith("PONG")
-        assert "maximum control line exceeded" in _connect_reply(port, env, padding=control_line).lower()
+        max_credential_bytes = control_line - nats_service.CONNECT_LINE_ROOM_BYTES
+        padding_within_limit = max(0, max_credential_bytes - len(user_jwt))
+        assert _connect_reply(
+            port, user_jwt=user_jwt, user_key=user_key, padding=padding_within_limit
+        ).startswith("PONG")
+        assert "maximum control line exceeded" in _connect_reply(
+            port, user_jwt=user_jwt, user_key=user_key, padding=control_line
+        ).lower()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import logging
@@ -363,12 +364,14 @@ def test_start_local_nats_captures_early_server_output(
     )
 
     from docker.nats_service import start_local_nats
+    from runtime_settings.instance_layout import InstanceLayout
 
     process = start_local_nats(
         env={},
         logger=types.SimpleNamespace(info=lambda *args: None),
         cwd=Path.cwd(),
         partitions=96,
+        layout=InstanceLayout.at(tmp_path / "instance"),
         service_root=tmp_path,
     )
 
@@ -381,12 +384,11 @@ def test_start_local_nats_captures_early_server_output(
     ) == "early nats failure\n"
 
 
-def test_start_local_nats_uses_configured_auth_without_logging_password(
+def test_start_local_nats_writes_operator_mode_config_with_private_permissions(
     tmp_path: Path, monkeypatch
 ) -> None:
     popen_command: list[str] = []
     popen_env: dict[str, str] = {}
-    log_messages: list[str] = []
 
     class FakeProcess:
         def poll(self):
@@ -396,13 +398,6 @@ def test_start_local_nats_uses_configured_auth_without_logging_password(
         popen_command.extend(command)
         popen_env.update(kwargs["env"])
         return FakeProcess()
-
-    class FakeLogger:
-        def info(self, message, *args):
-            log_messages.append(message % args if args else message)
-
-        def warning(self, message, *args):
-            log_messages.append(message % args if args else message)
 
     monkeypatch.setattr(
         "docker.nats_service.shutil.which", lambda name: "/usr/local/bin/nats-server"
@@ -419,33 +414,34 @@ def test_start_local_nats_uses_configured_auth_without_logging_password(
     )
 
     from docker.nats_service import start_local_nats
+    from runtime_settings.instance_layout import InstanceLayout
 
+    layout = InstanceLayout.at(tmp_path / "instance")
     process = start_local_nats(
-        env={"NATS_USER": "team", "NATS_PASSWORD": "super-secret", "WEB_CHAT_AUTH_TOKEN": "web", "PATH": "/usr/bin"},
-        logger=FakeLogger(),
+        env={"WEB_CHAT_AUTH_TOKEN": "web", "PATH": "/usr/bin"},
+        logger=logging.getLogger("test"),
         cwd=Path.cwd(),
         partitions=96,
-        service_root=tmp_path,
+        layout=layout,
+        service_root=tmp_path / "nats",
     )
 
     assert isinstance(process, FakeProcess)
-    # Any process can read another process's command line, so the password
-    # travels only through the private server configuration file.
-    assert "super-secret" not in popen_command
-    # nats-server reads the password from its file and gets no runtime secret.
+    # nats-server gets no runtime secrets.
     assert popen_env == {"PATH": "/usr/bin"}
     config_path = Path(popen_command[popen_command.index("-c") + 1])
-    assert config_path == tmp_path / "auth" / "nats-server.conf"
-    assert '"super-secret"' in config_path.read_text(encoding="utf-8")
+    assert config_path == tmp_path / "nats" / "auth" / "nats-server.conf"
+    conf = json.loads(config_path.read_text(encoding="utf-8"))
+    assert conf["resolver"]["type"] == "full"
+    assert "resolver_preload" in conf
     assert config_path.stat().st_mode & 0o777 == 0o600
-    assert (tmp_path / "auth").stat().st_mode & 0o777 == 0o700
-    rendered_logs = "\n".join(log_messages)
-    assert "super-secret" not in rendered_logs
+    assert (tmp_path / "nats" / "auth").stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / "nats" / "jwt").stat().st_mode & 0o777 == 0o700
+    assert (layout.trust_authority_dir / "nats-bundled-operator.json").stat().st_mode & 0o777 == 0o600
+    assert (layout.trust_authority_dir / "nats-account-signing.json").stat().st_mode & 0o777 == 0o600
 
 
-def test_start_local_nats_generates_and_reuses_credentials(tmp_path: Path, monkeypatch) -> None:
-    popen_commands: list[list[str]] = []
-
+def test_start_local_nats_reuses_operator_keys_across_restarts(tmp_path: Path, monkeypatch) -> None:
     class FakeProcess:
         def poll(self):
             return None
@@ -455,46 +451,61 @@ def test_start_local_nats_generates_and_reuses_credentials(tmp_path: Path, monke
     )
     monkeypatch.setattr(
         "docker.nats_service.subprocess.run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout="", stderr=""),
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout="nats-server: v2.15.3\n", stderr=""),
     )
-    monkeypatch.setattr(
-        "docker.nats_service.subprocess.Popen",
-        lambda command, **kwargs: popen_commands.append(list(command)) or FakeProcess(),
-    )
+    monkeypatch.setattr("docker.nats_service.subprocess.Popen", lambda command, **kwargs: FakeProcess())
     monkeypatch.setattr("docker.nats_service._wait_for_nats_ready", lambda *args, **kwargs: None)
 
-    from docker.nats_service import ensure_local_nats_credentials, start_local_nats
+    from custom_transport.protocol1.nats_operator import (
+        load_bundled_nats_operator_keys,
+        load_nats_account_signing_keys,
+    )
+    from docker.nats_service import start_local_nats
+    from runtime_settings.instance_layout import InstanceLayout
 
-    first_env = {"NATS_USER": "", "NATS_PASSWORD": ""}
-    start_local_nats(env=first_env, logger=logging.getLogger("test"), cwd=Path.cwd(), partitions=96,
-                     service_root=tmp_path)
-    assert first_env["NATS_USER"] == "ua-runtime"
-    assert len(first_env["NATS_PASSWORD"]) >= 32
-    credentials = tmp_path / "auth" / "credentials.json"
-    assert credentials.stat().st_mode & 0o777 == 0o600
-    assert first_env["NATS_PASSWORD"] not in popen_commands[0]
+    layout = InstanceLayout.at(tmp_path / "instance")
+    first_env: dict[str, str] = {}
+    start_local_nats(
+        env=first_env,
+        logger=logging.getLogger("test"),
+        cwd=Path.cwd(),
+        partitions=96,
+        layout=layout,
+        service_root=tmp_path / "nats",
+    )
+    first_op = load_bundled_nats_operator_keys(layout)
+    first_signing = load_nats_account_signing_keys(layout)
+    assert first_op is not None
 
     second_env: dict[str, str] = {}
-    start_local_nats(env=second_env, logger=logging.getLogger("test"), cwd=Path.cwd(), partitions=96,
-                     service_root=tmp_path)
-    # The store folder too, for the Status page's room check (docker.nats_service).
-    assert second_env == {
-        "NATS_USER": "ua-runtime",
-        "NATS_PASSWORD": first_env["NATS_PASSWORD"],
-        BUNDLED_NATS_STORE_DIR_ENV: str(tmp_path / "data"),
-    }
-
-    client_env: dict[str, str] = {}
-    ensure_local_nats_credentials(client_env, service_root=tmp_path, create=False)
-    assert client_env["NATS_PASSWORD"] == first_env["NATS_PASSWORD"]
-
-    missing_env: dict[str, str] = {}
-    ensure_local_nats_credentials(missing_env, service_root=tmp_path / "other", create=False)
-    assert missing_env == {}
-    assert not (tmp_path / "other").exists()
+    start_local_nats(
+        env=second_env,
+        logger=logging.getLogger("test"),
+        cwd=Path.cwd(),
+        partitions=96,
+        layout=layout,
+        service_root=tmp_path / "nats",
+    )
+    second_op = load_bundled_nats_operator_keys(layout)
+    second_signing = load_nats_account_signing_keys(layout)
+    assert second_op is not None
+    assert second_op.operator_key.public_key == first_op.operator_key.public_key
+    assert second_signing.signing_key.public_key == first_signing.signing_key.public_key
+    assert second_env == {BUNDLED_NATS_STORE_DIR_ENV: str(tmp_path / "nats" / "data")}
 
 
-def test_start_local_nats_rejects_partial_auth(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "legacy_env",
+    [
+        {"NATS_PASSWORD": "super-secret"},
+        {"NATS_USER": "team", "NATS_PASSWORD": "super-secret"},
+        {"NATS_PASSWORD_FILE": "/run/secrets/nats_password"},
+        {"NATS_USER_FILE": "/run/secrets/nats_user"},
+    ],
+)
+def test_start_local_nats_refuses_removed_shared_login_vars(
+    tmp_path: Path, monkeypatch, legacy_env: dict[str, str]
+) -> None:
     monkeypatch.setattr(
         "docker.nats_service.shutil.which", lambda name: "/usr/local/bin/nats-server"
     )
@@ -506,16 +517,18 @@ def test_start_local_nats_rejects_partial_auth(tmp_path: Path, monkeypatch) -> N
     )
 
     from docker.nats_service import start_local_nats
+    from runtime_settings.instance_layout import InstanceLayout
 
-    with pytest.raises(RuntimeError, match="requires both NATS_USER and NATS_PASSWORD"):
+    with pytest.raises(ValueError, match="removed in 0.10"):
         start_local_nats(
-            env={"NATS_PASSWORD": "super-secret"},
+            env=dict(legacy_env),
             logger=types.SimpleNamespace(
                 info=lambda *args: None, warning=lambda *args: None
             ),
             cwd=Path.cwd(),
             partitions=96,
-            service_root=tmp_path,
+            layout=InstanceLayout.at(tmp_path / "instance"),
+            service_root=tmp_path / "nats",
         )
 
 
@@ -875,8 +888,6 @@ def test_the_bundles_nats_start_hands_the_headless_launcher_its_store_folder(
         "TEAM_LOCAL_NATS_ENABLED": "false",
         "NATS_URL": local_nats_url(),
         "NATS_SERVERS": local_nats_url(),
-        "NATS_USER": "team",
-        "NATS_PASSWORD": "nats",
     }
     assert run_supervised_bundle(config=config, runtime_env=runtime_env, env_path=None, gateway_args=[]) == 0
 
@@ -1275,32 +1286,23 @@ def test_entrypoint_routes_bundle_run_via_instance_root_hint(tmp_path: Path) -> 
     assert captured_args[-1] == "--no-apps"
 
 
-@pytest.mark.parametrize("how", ["secret_files", "direct", "none"])
-def test_bundled_nats_server_and_runtime_processes_use_the_same_credentials(tmp_path: Path, how: str) -> None:
-    """Operator credentials (secret files or plain variables) reach both the bundled NATS server and
-    every process the headless launcher starts; without any, both use the generated pair."""
+@pytest.mark.parametrize("how", ["secret_files", "direct"])
+def test_bundle_process_env_refuses_removed_nats_shared_login(tmp_path: Path, how: str) -> None:
+    """Shared NATS_USER/NATS_PASSWORD (plain or _FILE) is refused by build_process_env."""
 
     from docker.launch_headless import build_process_env
-    from docker.nats_service import apply_local_nats_env, ensure_local_nats_credentials
 
     container_env: dict[str, str] = {}
     if how == "secret_files":
         (tmp_path / "user").write_text("operator-user\n", encoding="utf-8")
         (tmp_path / "pass").write_text("operator-pass\n", encoding="utf-8")
         container_env = {"NATS_USER_FILE": str(tmp_path / "user"), "NATS_PASSWORD_FILE": str(tmp_path / "pass")}
-    elif how == "direct":
+    else:
         container_env = {"NATS_USER": "operator-user", "NATS_PASSWORD": "operator-pass"}
     config = _make_config(tmp_path)
 
-    effective_env = build_process_env(config, env_path=None, base_env=container_env)
-    apply_local_nats_env(effective_env)
-    runtime_env = build_bundle_runtime_env(config, base_env=effective_env, ambient_env=container_env)
-    ensure_local_nats_credentials(runtime_env, service_root=tmp_path / "nats")  # what start_local_nats does
-    child_env = build_process_env(config, env_path=None, base_env=dict(runtime_env))
-
-    server = (runtime_env["NATS_USER"], runtime_env["NATS_PASSWORD"])
-    assert (child_env["NATS_USER"], child_env["NATS_PASSWORD"]) == server
-    assert server[0] == ("ua-runtime" if how == "none" else "operator-user")
+    with pytest.raises(ValueError, match="removed in 0.10"):
+        build_process_env(config, env_path=None, base_env=container_env)
 
 
 def test_bundled_postgres_address_is_not_replaced_by_a_secret_file(tmp_path: Path) -> None:

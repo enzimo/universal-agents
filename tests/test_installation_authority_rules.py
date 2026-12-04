@@ -500,9 +500,30 @@ def _config(tmp_path: Path) -> Any:
     return SimpleNamespace(layout=InstanceLayout.at(tmp_path), instance_name="test",
                            manager=SimpleNamespace(team_id="team_one"),
                            transport=SimpleNamespace(replicas=3, nats_servers=["nats://127.0.0.1:1"], nats_url=None,
-                                                     subject_prefix="team", nats_user=None, nats_password=None,
-                                                     credentials_file=None,
+                                                     subject_prefix="team",
                                                      queues=QueueSettings(partitions=7, max_bytes={"pool": 5 << 20})))
+
+
+def _seed_authority_operator_files(layout: InstanceLayout, *, partitions: int = 7) -> None:
+    from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
+    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
+    from custom_transport.protocol1.nats_jwt import NatsSigningKey
+    from custom_transport.protocol1.nats_operator import ensure_external_account_signing_keys
+
+    authority_keys, _ = ensure_authority_keys(layout, "inst-test")
+    ensure_host_keys(layout, authority_process.AUTHORITY_RUNTIME)
+    ensure_external_account_signing_keys(
+        layout,
+        account_public_key=NatsSigningKey.generate("account").public_key,
+    )
+    write_bundle(
+        layout.trust_bootstrap_path,
+        BootstrapBundle(
+            authority_keys.installation,
+            ((authority_keys.key_id, authority_keys.public_key_text),),
+            partitions=partitions,
+        ),
+    )
 
 
 def _run_with(monkeypatch, tmp_path: Path, authority: Any, made: dict[str, Any] | None = None) -> None:
@@ -510,11 +531,11 @@ def _run_with(monkeypatch, tmp_path: Path, authority: Any, made: dict[str, Any] 
         (made if made is not None else {}).update(kwargs)
         return authority
 
+    cfg = _config(tmp_path)
+    _seed_authority_operator_files(cfg.layout, partitions=cfg.transport.queues.partitions)
     monkeypatch.setattr(authority_process, "NatsTransportAdapter", _Adapter)
     monkeypatch.setattr(authority_process, "InstallationAuthority", make)
-    monkeypatch.setattr(authority_process, "load_authority_keys", lambda _layout: None)
-    monkeypatch.setattr(authority_process, "load_host_keys", lambda _layout, _runtime: None)
-    asyncio.run(authority_process.run_installation_authority(_config(tmp_path)))
+    asyncio.run(authority_process.run_installation_authority(cfg))
 
 
 def test_the_process_exits_with_a_reason_when_it_cannot_start_safely(tmp_path: Path, monkeypatch, caplog) -> None:
@@ -606,14 +627,14 @@ def test_the_process_exits_with_code_1_at_once_when_its_nats_connection_closes_f
         async def watch_delivery_advisories(self, stop: asyncio.Event) -> None:
             await stop.wait()
 
+    cfg = _config(tmp_path)
+    _seed_authority_operator_files(cfg.layout, partitions=cfg.transport.queues.partitions)
     monkeypatch.setattr(authority_process, "NatsTransportAdapter", ClosingAdapter)
     monkeypatch.setattr(authority_process, "InstallationAuthority", lambda *_args, **_kwargs: Following())
-    monkeypatch.setattr(authority_process, "load_authority_keys", lambda _layout: None)
-    monkeypatch.setattr(authority_process, "load_host_keys", lambda _layout, _runtime: None)
     # The forced-exit watchdog would call os._exit in the test process after the grace.
     monkeypatch.setattr(authority_process, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
     with pytest.raises(SystemExit) as exited:
-        asyncio.run(asyncio.wait_for(authority_process.run_installation_authority(_config(tmp_path)), timeout=5))
+        asyncio.run(asyncio.wait_for(authority_process.run_installation_authority(cfg), timeout=5))
     assert exited.value.code == 1
     assert adapters[0].closed
     assert "event=installation_authority_nats_close " in caplog.text
@@ -650,6 +671,7 @@ def test_c26_run_installation_authority_starts_on_postgres_without_postgres_dsn(
     # Prove this real config raises ValueError if anything touches manager_storage_settings without POSTGRES_DSN.
     with pytest.raises(ValueError, match="postgres\\.dsn is required"):
         _ = config.manager_storage_settings
+    _seed_authority_operator_files(config.layout, partitions=config.transport.queues.partitions)
 
     started: list[str] = []
 
@@ -681,11 +703,32 @@ def test_c26_run_installation_authority_starts_on_postgres_without_postgres_dsn(
 
     monkeypatch.setattr(authority_process, "NatsTransportAdapter", _Adapter)
     monkeypatch.setattr(authority_process, "InstallationAuthority", _Authority)
-    monkeypatch.setattr(authority_process, "load_authority_keys", lambda _layout: SimpleNamespace())
-    monkeypatch.setattr(authority_process, "load_host_keys", lambda _layout, _rt: SimpleNamespace())
 
     asyncio.run(authority_process.run_installation_authority(config))
     assert started == ["connected", "started:team_pg", "closed"]
+
+
+def test_c15_missing_or_damaged_bootstrap_bundle_exits_cleanly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C15: BootstrapError from missing or corrupt trust/bootstrap.json logs start_refused and exits 1."""
+
+    cfg = _config(tmp_path)
+    _seed_authority_operator_files(cfg.layout, partitions=cfg.transport.queues.partitions)
+    cfg.layout.trust_bootstrap_path.unlink()
+
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(SystemExit) as exited:
+        asyncio.run(authority_process.run_installation_authority(cfg))
+    assert exited.value.code == 1
+    assert "event=installation_authority_start_refused reason=BootstrapError" in caplog.text
+
+    caplog.clear()
+    cfg.layout.trust_bootstrap_path.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exited2:
+        asyncio.run(authority_process.run_installation_authority(cfg))
+    assert exited2.value.code == 1
+    assert "event=installation_authority_start_refused reason=BootstrapError" in caplog.text
 
 
 @pytest.mark.parametrize("changed", ["key_id", "public_key", "expired", "absent"])

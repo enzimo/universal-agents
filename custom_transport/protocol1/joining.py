@@ -130,7 +130,8 @@ class JoinRefused(RuntimeError):
 
 
 def join_body(keys: HostKeys, installation: str, profile: HostProfile, join_id: str,
-              contract_sha256: str = CONTRACT_SHA256) -> dict[str, Any]:
+              contract_sha256: str = CONTRACT_SHA256, *,
+              nats_public_key: Optional[str] = None) -> dict[str, Any]:
     body: dict[str, Any] = {
         "join_id": join_id,
         "installation": installation,
@@ -138,7 +139,7 @@ def join_body(keys: HostKeys, installation: str, profile: HostProfile, join_id: 
         "teams": sorted(profile.teams),
         "roles": sorted(profile.roles),
         "application_key": {"key_id": keys.key_id, "public_key": keys.public_key_text},
-        "nats_public_key": keys.nats_public_key,
+        "nats_public_key": nats_public_key or keys.nats_public_key,
         "agent_types": sorted(profile.agent_types),
         "session_limit": profile.session_limit,
         "connection_class": profile.connection_class,
@@ -153,16 +154,22 @@ def join_body(keys: HostKeys, installation: str, profile: HostProfile, join_id: 
 
 
 def sign_join(keys: HostKeys, installation: str, profile: HostProfile, *, join_id: str, issued: datetime,
-              contract_sha256: str = CONTRACT_SHA256) -> dict[str, Any]:
+              contract_sha256: str = CONTRACT_SHA256,
+              nats_public_key: Optional[str] = None) -> dict[str, Any]:
     """A join frame, signed with the key it presents: the issuer names epoch zero and no certificate."""
 
     issuer = {"installation": installation, "team": INSTALLATION_SCOPE, "runtime": profile.runtime,
               "membership_epoch": 0, "revocation_epoch": 0, "key_id": keys.key_id}
     audience = {"installation": installation, "team": INSTALLATION_SCOPE, "target": "installation_service",
                 "id": AUTHORITY_SERVICE_ID}
-    frame = build_frame("host.join", join_body(keys, installation, profile, join_id, contract_sha256), audience,
-                        issuer=issuer,
-                        issued=issued, subject=request_subject("host.join", audience, profile.runtime))
+    frame = build_frame(
+        "host.join",
+        join_body(keys, installation, profile, join_id, contract_sha256, nats_public_key=nats_public_key),
+        audience,
+        issuer=issuer,
+        issued=issued,
+        subject=request_subject("host.join", audience, profile.runtime),
+    )
     return sign_frame(frame, keys.application_key)
 
 
@@ -170,7 +177,8 @@ async def join(nc: Any, keys: HostKeys, trust: PersistentTrustStore, profile: Ho
                clock: Callable[[], datetime] = utc_now, deadline_seconds: float = 120.0,
                logger: logging.Logger = _LOGGER, sleep: Callable[[float], Any] = asyncio.sleep,
                fetch_trust: Optional[Callable[[bytes], Awaitable[bool]]] = None,
-               on_connection: Optional[Callable[[Mapping[str, Any]], None]] = None) -> HostCertificate:
+               on_connection: Optional[Callable[[Mapping[str, Any]], None]] = None,
+               nats_public_key: Optional[str] = None) -> HostCertificate:
     """Join the installation and return this host's certificate, kept in ``trust``.
 
     The join names the contract ``trust`` runs. Waits for an authority that is still
@@ -187,8 +195,15 @@ async def join(nc: Any, keys: HostKeys, trust: PersistentTrustStore, profile: Ho
     give_up = loop.time() + deadline_seconds
     pause = 0.5
     while True:
-        frame = sign_join(keys, installation, profile, join_id=join_id, issued=clock(),
-                          contract_sha256=trust.store.contract_sha256)
+        frame = sign_join(
+            keys,
+            installation,
+            profile,
+            join_id=join_id,
+            issued=clock(),
+            contract_sha256=trust.store.contract_sha256,
+            nats_public_key=nats_public_key,
+        )
         data, headers = encode(frame)
         await before_send()
         try:

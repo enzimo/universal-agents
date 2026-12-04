@@ -84,7 +84,7 @@ async def team_services(stack: AsyncExitStack, url: str, layout: InstanceLayout,
 async def team_services_host(stack: AsyncExitStack, url: str, layout: InstanceLayout,
                              stop: asyncio.Event) -> tuple[MessageHost, asyncio.Task]:
     host = MessageHost(layout, team_services_profile(TEAM), await connect(stack, url, TEAM_SERVICES_RUNTIME))
-    return host, asyncio.create_task(serve_team(host, TEAM, stop))
+    return host, asyncio.create_task(serve_team(host, TEAM, stop, credentials_enforced=False))
 
 
 async def until_team_services_serve(services: MessageHost, serving: asyncio.Task[None], *,
@@ -660,7 +660,7 @@ async def test_the_team_services_host_record_appears_only_once_they_serve(broker
             await published(state)
 
         services.publish_liveness = publish_liveness  # type: ignore[method-assign]
-        serving = asyncio.create_task(serve_team(services, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
         hosts = await worker.nc.jetstream().key_value("UA1_HOSTS")
         for _ in range(100):
             try:
@@ -743,7 +743,7 @@ async def test_a_stop_whose_last_steps_fail_still_releases_the_lock(broker: str,
                 return live
 
             services.start = start  # type: ignore[method-assign]
-        serving = asyncio.create_task(serve_team(services, TEAM, stop))
+        serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
         assert (await open_session(worker, "researcher-1"))["outcome"] == "ok"
         stop.set()
         with pytest.raises(RuntimeError, match="drained record|unsubscribing"):
@@ -1215,7 +1215,7 @@ async def test_the_team_services_keep_their_lease_while_they_prepare_to_serve(br
             await take_newest()
 
         first.take_newest_certificate = slow_catch_up  # type: ignore[method-assign]
-        first_task = asyncio.create_task(serve_team(first, TEAM, first_stop))
+        first_task = asyncio.create_task(serve_team(first, TEAM, first_stop, credentials_enforced=False))
         await asyncio.wait_for(preparing.wait(), timeout=30)
         second, second_task = await team_services_host(stack, broker, layout, second_stop)
         await asyncio.sleep(6)  # twice the lease and the tolerance
