@@ -896,6 +896,32 @@ def test_waiting_for_task_filters_and_orders_on_postgres(settings) -> None:
         for r in store.waiting_for_task(TEAM, "task_pg_wait", agent_id="agent_w2", agent_type="WebResearchAgent")
     ] == ["req_pg_b"]
 
+    store.create_request(
+        _req(
+            "req_pg_withdrawn_b",
+            agent_id="agent_w2",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.WITHDRAWN,
+            created_at=NOW + timedelta(seconds=10),
+        )
+    )
+    store.create_request(
+        _req(
+            "req_pg_withdrawn_a",
+            agent_id="agent_w1",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.WITHDRAWN,
+            created_at=NOW + timedelta(seconds=10),
+        )
+    )
+    assert [r.request_id for r in store.withdrawn_for_task(TEAM, "task_pg_wait", agent_type="WebResearchAgent")] == [
+        "req_pg_withdrawn_a",
+        "req_pg_withdrawn_b",
+    ]
+    assert [r.request_id for r in store.withdrawn_for_task(TEAM, "task_pg_wait", agent_id="agent_w1")] == [
+        "req_pg_withdrawn_a"
+    ]
+
 
 def _one_time_grant(grant_id: str, tool_id: str) -> GrantV1:
     return GrantV1(

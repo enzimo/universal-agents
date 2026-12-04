@@ -1115,3 +1115,556 @@ def test_clear_superseded_access_removes_superseded_withdrawn_without_mutating_s
     assert folder_key is not None
     watcher_done.clear_superseded(folder_key)
     assert unassigned_req.request_id not in workflow(lead_done, flow_done["workflow_id"]).unassigned_request_ids
+
+
+def test_superseded_withdrawal_skipped_when_watcher_link_fails_while_custody_move_still_blocks(
+    tmp_path: Path,
+) -> None:
+    """C05: a superseded withdrawal never blocks completion or evidence if linking fails; custody-move still blocks."""
+
+    from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
+    from custom_agents.access_workflows import review_label
+
+    lead = make_agent(tmp_path / "sup", task_id="task-lead-c05")
+    flow = publish(lead, key="c05-superseded")
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "research", "running")
+    ctx_id = _ctx_id(lead, "task-lead-c05")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+
+    r1 = _make_access_req(request_id="req-c05-1", status=AccessRequestStatus.WAITING)
+    store.create_request(r1)
+    service.link_request(r1, context_id=ctx_id)
+    # Withdraw R1 as superseded, store and grant R2 WITHOUT calling link_request(R2) (swallowed watcher failure).
+    store.finish_request(
+        r1.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON}
+        )
+    )
+    r2 = _make_access_req(request_id="req-c05-2", status=AccessRequestStatus.GRANTED).model_copy(
+        update={"person_lacks_access": True}
+    )
+    store.create_request(r2)
+
+    rec = workflow(lead, flow["workflow_id"])
+    assert rec.step("research").request_ids == (r1.request_id,)
+    ev = next(s for s in service.evidence(rec) if s["step_id"] == "research")
+    assert ev["reason_code"] != "request_not_approved"
+    assert ev["unsuccessful_request_ids"] == []
+    assert ev["requests"] == []
+    assert review_label(ev) is None
+
+    done = service.progress(rec, WorkflowProgressV2(step_id="research", state="complete", summary="Finished after R2"))
+    assert done.step("research").state.value == "complete"
+    assert done.step("research").request_ids == ()
+
+    # Unrelated custody-move withdrawal still shows in evidence and blocks completion.
+    lead_cust = make_agent(tmp_path / "cust", task_id="task-lead-c05-cust")
+    flow_cust = publish(lead_cust, key="c05-custody")
+    progress(lead_cust, flow_cust["workflow_id"], "account", "complete", "Linked")
+    progress(lead_cust, flow_cust["workflow_id"], "research", "running")
+    ctx_cust = _ctx_id(lead_cust, "task-lead-c05-cust")
+    svc_cust = workflow_service_for(lead_cust)
+    store_cust = svc_cust.access_store()
+
+    r_cust = _make_access_req(request_id="req-c05-custody", status=AccessRequestStatus.WAITING)
+    store_cust.create_request(r_cust)
+    svc_cust.link_request(r_cust, context_id=ctx_cust)
+    store_cust.finish_request(
+        r_cust.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": "The task moved to another agent, which asks again if it needs to.",
+            }
+        )
+    )
+    rec_cust = workflow(lead_cust, flow_cust["workflow_id"])
+    ev_cust = next(s for s in svc_cust.evidence(rec_cust) if s["step_id"] == "research")
+    assert ev_cust["reason_code"] == "request_not_approved"
+    assert ev_cust["unsuccessful_request_ids"] == [r_cust.request_id]
+    with pytest.raises(WorkflowConflict, match="withdrawn"):
+        svc_cust.progress(rec_cust, WorkflowProgressV2(step_id="research", state="complete", summary="Try complete"))
+
+
+def test_two_covering_open_steps_swaps_in_place_without_per_id_reads_and_clear_retries_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C06 & C07: two covering open steps swap onto the step holding R1 using one task query; clear retries conflict."""
+
+    from access_control.requests import (
+        SUPERSEDED_ALREADY_HELD_REASON,
+        SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+        SupersededAccessKey,
+    )
+
+    lead = make_agent(tmp_path, task_id="task-lead-two")
+    two_step_plan = proposal(
+        title="Two covering steps",
+        goal="Both open steps cover fn:schedules read",
+        steps=[
+            {
+                "step_id": "step_a",
+                "title": "First schedule step",
+                "kind": "work",
+                "reason": "Read schedules A",
+                "success_criterion": "Schedules A checked",
+                "tool_access": [{"tool_id": SCHEDULES, "level": "read"}],
+            },
+            {
+                "step_id": "step_b",
+                "title": "Second schedule step",
+                "kind": "work",
+                "reason": "Read schedules B",
+                "success_criterion": "Schedules B checked",
+                "tool_access": [{"tool_id": SCHEDULES, "level": "read"}],
+            },
+        ],
+    )
+    flow = publish(lead, plan=two_step_plan, key="two-covering")
+    progress(lead, flow["workflow_id"], "step_a", "running")
+    ctx_id = _ctx_id(lead, "task-lead-two")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+
+    r1 = _make_access_req(request_id="req-two-1", status=AccessRequestStatus.WAITING)
+    store.create_request(r1)
+    service.link_request(r1, context_id=ctx_id)
+    assert workflow(lead, flow["workflow_id"]).step("step_a").request_ids == (r1.request_id,)
+
+    # Now open step_b as well so two open steps cover fn:schedules.
+    progress(lead, flow["workflow_id"], "step_b", "running")
+    store.finish_request(
+        r1.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON}
+        )
+    )
+    r2 = _make_access_req(request_id="req-two-2", status=AccessRequestStatus.WAITING).model_copy(
+        update={"person_lacks_access": True}
+    )
+    store.create_request(r2)
+
+    get_calls = 0
+    orig_get = store.get_request
+
+    def _counting_get(request_id: str):
+        nonlocal get_calls
+        get_calls += 1
+        return orig_get(request_id)
+
+    monkeypatch.setattr(store, "get_request", _counting_get)
+    service.link_request(r2, context_id=ctx_id)
+    assert get_calls == 0
+
+    rec = workflow(lead, flow["workflow_id"])
+    assert rec.step("step_a").request_ids == (r2.request_id,)
+    assert rec.step("step_b").request_ids == ()
+    assert rec.unassigned_request_ids == ()
+
+    # Test WorkflowConflict retry in clear_superseded_access.
+    store.finish_request(
+        r2.model_copy(update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": SUPERSEDED_ALREADY_HELD_REASON})
+    )
+    key = SupersededAccessKey.from_request(r2)
+    assert key is not None
+    attempts = {"count": 0}
+    orig_clear_once = service._clear_superseded_once
+
+    def _flaky_clear_once(workflow_id: str, k: SupersededAccessKey, **kw) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise WorkflowConflict("concurrent edit")
+        orig_clear_once(workflow_id, k, **kw)
+
+    monkeypatch.setattr(service, "_clear_superseded_once", _flaky_clear_once)
+    service.clear_superseded_access(key, context_id=ctx_id)
+    assert attempts["count"] == 2
+    assert workflow(lead, flow["workflow_id"]).step("step_a").request_ids == ()
+
+
+def _setup_linked_workflow_env(tmp_path: Path, *, tool_id: str = "cli:x", level: str = "write", person=None):
+    """Build a real AccessService + AccessRequests wired to an AccessWorkflowService for end-to-end tests."""
+
+    from access_catalog.catalog import load_catalog
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import PersonPrincipal, agent_role_resolver
+    from custom_agents.access_workflows import WorkflowRequestWatcher
+    from storage.access_repository import AccessRepository
+    from tests.access_workflow_support import BINARY
+
+    member = person or PersonPrincipal("member-1", TEAM, ("member",))
+    ctx_id = "ctx-e2e-supersede"
+    storage = storage_settings(tmp_path)
+    workflows = AccessWorkflowService(AccessWorkflowRepository(storage))
+    plan = proposal()
+    for item in plan["steps"]:
+        if item["step_id"] == "research":
+            item["tool_access"] = [{"tool_id": tool_id, "level": level}]
+    record = workflows.submit(
+        WorkflowProposalV2.model_validate(plan),
+        requester=WorkflowRequester("agent-lead", "TeamArchitect", TEAM, member.person_id, context_id=ctx_id),
+        task_id="task-lead",
+        idempotency_key="e2e",
+        catalog=load_catalog(None),
+    )
+    for step_id, state in (("account", "complete"), ("research", "running")):
+        record = workflows.progress(record, WorkflowProgressV2(step_id=step_id, state=state, summary="ok"))
+    service = AccessService(
+        store=AccessRepository(storage),
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(BINARY)),
+        team_id=TEAM,
+        agent_role_of=agent_role_resolver("TeamArchitect"),
+    )
+    requests = AccessRequests(
+        service=service,
+        inbox=StoredAccessInbox(service.store),
+        lead_agent_type="TeamArchitect",
+        watcher=WorkflowRequestWatcher(lambda: workflows, lambda: ctx_id),
+    )
+    return workflows, record.workflow_id, service, requests, member, ctx_id
+
+
+def test_linked_workflow_supersede_false_to_true_replaces_and_completes(tmp_path: Path) -> None:
+    """A1: probe scenario (False->True after one-time grant spend) replaces R1 with R2 and step completes."""
+
+    from access_control.entities import AgentPrincipal
+    from custom_messages.contracts.access_v2 import (
+        GrantLifetime,
+        GrantV1,
+        OperationResolutionV1,
+        SubjectKind,
+        SubjectRefV1,
+    )
+
+    workflows, wf_id, service, requests, member, ctx_id = _setup_linked_workflow_env(tmp_path)
+    x_target = TargetRefV1(kind=TargetKind.TOOL, id="cli:x")
+    worker = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx_id)
+    service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=worker.type_subject(),
+            target=x_target,
+            level=AccessLevel.READ,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=service.clock(),
+        ),
+    )
+    person_grant = service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=ctx_id,
+            uses_remaining=1,
+            for_agent_type=worker.agent_type,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=service.clock(),
+        ),
+    )
+    first = requests.submit(
+        requester=worker,
+        person=member,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Post once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-worker",
+    )
+    assert first.waiting and first.request is not None and not first.request.person_lacks_access
+    assert workflows.repository.get(wf_id).step("research").request_ids == (first.request.request_id,)
+
+    # Spend the person's one-time grant so person_lacks_access flips False -> True on retry.
+    level = service.catalog.tools["cli:x"].operation("auth.status").level
+    res = OperationResolutionV1(tool_id="cli:x", operation="auth.status", level=level, source="trusted")
+    assert service.decide(agent=worker, person=member, resolution=res, task_id=ctx_id).allowed
+    assert service.store.get(person_grant.grant_id).uses_remaining == 0
+
+    restarted = AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx_id)
+    second = requests.submit(
+        requester=restarted,
+        person=member,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Post once",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-worker",
+    )
+    assert second.waiting and second.request is not None and second.request.person_lacks_access and not second.reused
+    assert service.store.get_request(first.request.request_id).status is AccessRequestStatus.WITHDRAWN
+
+    linked = workflows.repository.get(wf_id)
+    assert linked.step("research").request_ids == (second.request.request_id,)
+
+    requests.decide(second.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    ev = next(s for s in workflows.evidence(linked) if s["step_id"] == "research")
+    assert ev["unsuccessful_request_ids"] == []
+    done = workflows.progress(linked, WorkflowProgressV2(step_id="research", state="complete", summary="Done"))
+    assert done.step("research").state.value == "complete"
+
+
+def test_linked_workflow_supersede_true_to_false_lead_hand_down_and_person_card_complete(tmp_path: Path) -> None:
+    """A1 & A2: True->False supersedes admin card on step via lead hand-down or person card and step completes."""
+
+    from access_control.entities import AgentPrincipal
+    from custom_messages.contracts.access_v2 import DelegationMode, GrantV1, SubjectKind, SubjectRefV1
+
+    x_target = TargetRefV1(kind=TargetKind.TOOL, id="cli:x")
+
+    # Case 1: True -> False with automatic lead hand-down.
+    wf_hd, wf_hd_id, svc_hd, req_hd, member_hd, ctx_hd = _setup_linked_workflow_env(tmp_path / "handdown")
+    worker_hd = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx_hd)
+    first_hd = req_hd.submit(
+        requester=worker_hd, person=member_hd, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-hd"
+    )
+    assert first_hd.waiting and first_hd.request is not None and first_hd.request.person_lacks_access is True
+    assert wf_hd.repository.get(wf_hd_id).step("research").request_ids == (first_hd.request.request_id,)
+
+    # Member gains access and gives TeamArchitect automatic delegable access for them.
+    svc_hd.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member_hd.person_id),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=svc_hd.clock(),
+        ),
+    )
+    svc_hd.grant_by_person(
+        member_hd,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            for_person_id=member_hd.person_id,
+            delegation_depth=1,
+            delegation_mode=DelegationMode.AUTOMATIC,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=member_hd.person_id),
+            created_at_utc=svc_hd.clock(),
+        ),
+    )
+    retried_hd = req_hd.submit(
+        requester=AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx_hd),
+        person=member_hd,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Need X",
+        task_id="t-hd",
+    )
+    assert not retried_hd.waiting and retried_hd.request is not None
+    assert retried_hd.request.status is AccessRequestStatus.GRANTED
+    assert svc_hd.store.get_request(first_hd.request.request_id).status is AccessRequestStatus.WITHDRAWN
+    linked_hd = wf_hd.repository.get(wf_hd_id)
+    assert linked_hd.step("research").request_ids == (retried_hd.request.request_id,)
+    done_hd = wf_hd.progress(linked_hd, WorkflowProgressV2(step_id="research", state="complete", summary="Handed down"))
+    assert done_hd.step("research").state.value == "complete"
+
+    # Case 2: True -> False with person's own card (member approves).
+    wf_p, wf_p_id, svc_p, req_p, member_p, ctx_p = _setup_linked_workflow_env(tmp_path / "person")
+    worker_p = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx_p)
+    first_p = req_p.submit(
+        requester=worker_p, person=member_p, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-p"
+    )
+    assert first_p.waiting and first_p.request is not None and first_p.request.person_lacks_access is True
+    svc_p.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member_p.person_id),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=svc_p.clock(),
+        ),
+    )
+    retried_p = req_p.submit(
+        requester=AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx_p),
+        person=member_p,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Need X",
+        task_id="t-p",
+    )
+    assert retried_p.waiting and retried_p.request is not None and retried_p.request.person_lacks_access is False
+    assert svc_p.store.get_request(first_p.request.request_id).status is AccessRequestStatus.WITHDRAWN
+    linked_p = wf_p.repository.get(wf_p_id)
+    assert linked_p.step("research").request_ids == (retried_p.request.request_id,)
+    req_p.decide(retried_p.request.request_id, member_p, AccessReviewChoice.APPROVE)
+    done_p = wf_p.progress(linked_p, WorkflowProgressV2(step_id="research", state="complete", summary="Member approved"))
+    assert done_p.step("research").state.value == "complete"
+
+
+def test_linked_workflow_already_held_retry_withdraws_unlinks_and_self_heals_after_skipped_clear(
+    tmp_path: Path,
+) -> None:
+    """C02 & C08(a): already-held retry withdraws stale WAITING card, clears step, and self-heals skipped clear."""
+
+    from access_control.entities import AgentPrincipal
+    from access_control.requests import SUPERSEDED_ALREADY_HELD_REASON
+    from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1
+
+    x_target = TargetRefV1(kind=TargetKind.TOOL, id="cli:x")
+
+    # (1) Stale WAITING admin card while both person and agent gain access -> retry withdraws, clears, completes.
+    wf, wf_id, svc, reqs, member, ctx = _setup_linked_workflow_env(tmp_path / "held")
+    worker = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx)
+    first = reqs.submit(
+        requester=worker, person=member, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-held"
+    )
+    assert first.waiting and first.request is not None
+    assert wf.repository.get(wf_id).step("research").request_ids == (first.request.request_id,)
+
+    for subject in (
+        SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+        worker.type_subject(),
+    ):
+        svc.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=subject,
+                target=x_target,
+                level=AccessLevel.WRITE,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=svc.clock(),
+            ),
+        )
+    retried = reqs.submit(
+        requester=AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx),
+        person=member,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Need X",
+        task_id="t-held",
+    )
+    assert retried.already_held is True and retried.request is None
+    withdrawn = svc.store.get_request(first.request.request_id)
+    assert withdrawn is not None and withdrawn.status is AccessRequestStatus.WITHDRAWN
+    assert withdrawn.decision_note == SUPERSEDED_ALREADY_HELD_REASON
+    linked = wf.repository.get(wf_id)
+    assert linked.step("research").request_ids == ()
+    done = wf.progress(linked, WorkflowProgressV2(step_id="research", state="complete", summary="Already held"))
+    assert done.step("research").state.value == "complete"
+
+    # (2) C08(a): withdraw with SUPERSEDED_ALREADY_HELD_REASON, skip clear (simulating crash), then retry submit.
+    wf2, wf2_id, svc2, reqs2, member2, ctx2 = _setup_linked_workflow_env(tmp_path / "heal")
+    worker2 = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx2)
+    r1 = reqs2.submit(
+        requester=worker2, person=member2, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-heal"
+    )
+    assert r1.waiting and r1.request is not None
+    assert wf2.repository.get(wf2_id).step("research").request_ids == (r1.request.request_id,)
+    reqs2.withdraw(r1.request.request_id, why=SUPERSEDED_ALREADY_HELD_REASON)
+    # R1 is still on the step because clear_superseded was skipped.
+    assert wf2.repository.get(wf2_id).step("research").request_ids == (r1.request.request_id,)
+    for subject in (
+        SubjectRefV1(kind=SubjectKind.USER, id=member2.person_id),
+        worker2.type_subject(),
+    ):
+        svc2.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=subject,
+                target=x_target,
+                level=AccessLevel.WRITE,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=svc2.clock(),
+            ),
+        )
+    healed = reqs2.submit(
+        requester=AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx2),
+        person=member2,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Need X",
+        task_id="t-heal",
+    )
+    assert healed.already_held is True
+    linked2 = wf2.repository.get(wf2_id)
+    assert linked2.step("research").request_ids == ()
+    done2 = wf2.progress(linked2, WorkflowProgressV2(step_id="research", state="complete", summary="Healed"))
+    assert done2.step("research").state.value == "complete"
+
+
+def test_linked_workflow_create_request_failure_after_withdraw_self_heals_on_next_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C01: failure in create_request after withdrawal leaves R1 linked until the next retry swaps R2 in."""
+
+    from access_control.entities import AgentPrincipal
+    from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1
+
+    wf, wf_id, svc, reqs, member, ctx = _setup_linked_workflow_env(tmp_path)
+    x_target = TargetRefV1(kind=TargetKind.TOOL, id="cli:x")
+    worker = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx)
+    first = reqs.submit(
+        requester=worker, person=member, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-fail"
+    )
+    assert first.waiting and first.request is not None and first.request.person_lacks_access is True
+    svc.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=svc.clock(),
+        ),
+    )
+
+    failed_once = {"done": False}
+    orig_create = svc.store.create_request
+
+    def _fail_first_create(req):
+        if not failed_once["done"]:
+            failed_once["done"] = True
+            raise RuntimeError("transient store error")
+        return orig_create(req)
+
+    monkeypatch.setattr(svc.store, "create_request", _fail_first_create)
+    with pytest.raises(RuntimeError, match="transient store error"):
+        reqs.submit(
+            requester=AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx),
+            person=member,
+            target=x_target,
+            level=AccessLevel.WRITE,
+            reason="Need X",
+            task_id="t-fail",
+        )
+    # R1 was withdrawn, create_request failed, and R1 stays on the step (never emptied prematurely).
+    assert svc.store.get_request(first.request.request_id).status is AccessRequestStatus.WITHDRAWN
+    assert wf.repository.get(wf_id).step("research").request_ids == (first.request.request_id,)
+
+    # Next retry creates R2, swaps R1 out for R2, and approval lets the step complete.
+    retried = reqs.submit(
+        requester=AgentPrincipal("agent-w3", WORKER_TYPE, "worker", TEAM, work_id=ctx),
+        person=member,
+        target=x_target,
+        level=AccessLevel.WRITE,
+        reason="Need X",
+        task_id="t-fail",
+    )
+    assert retried.waiting and retried.request is not None and retried.request.person_lacks_access is False
+    linked = wf.repository.get(wf_id)
+    assert linked.step("research").request_ids == (retried.request.request_id,)
+    reqs.decide(retried.request.request_id, member, AccessReviewChoice.APPROVE)
+    done = wf.progress(linked, WorkflowProgressV2(step_id="research", state="complete", summary="Recovered"))
+    assert done.step("research").state.value == "complete"

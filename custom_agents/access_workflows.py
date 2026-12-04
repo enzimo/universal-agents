@@ -29,7 +29,10 @@ save based on durable access-store state so a crash or transient store failure
 between withdrawal and linking self-heals on retry. When a retry finds the
 access is already held and withdraws a stale waiting request without opening a
 replacement, ``clear_superseded_access`` removes that superseded withdrawn id
-from its open step.
+from its open step. Even if a watcher call fails once with no later retry,
+completion checks and step evidence skip owner-matched superseded withdrawals
+(and completion strips them in the same save), while unrelated withdrawals such
+as custody moves or ended tasks continue to block completion.
 
 Denials. When a person denies a request linked to a step, the step is closed
 ("blocked by the person") the next time trusted code sees the decision: a new
@@ -52,7 +55,12 @@ from access_catalog.catalog import ToolCatalog
 from access_control.account_sharing import TeamAccountSharing
 from access_control.decisions import HandDownRefused
 from access_control.ownership import private_access
-from access_control.requests import ACCESS_PROPOSAL_CHANGE, LEVEL_WORDS, SupersededAccessKey
+from access_control.requests import (
+    ACCESS_PROPOSAL_CHANGE,
+    LEVEL_WORDS,
+    SupersededAccessKey,
+    is_superseded_withdrawal,
+)
 from custom_agents.access_workflow_diagnostics import EVENT_EXPLANATIONS, archived_task_evidence
 from custom_agents.access_workflow_setups import (
     check_setup_expectations,
@@ -259,6 +267,42 @@ def _request_title(request: AccessRequestV1) -> str:
     if request.change is not None:
         return request.change.title
     return f"{LEVEL_WORDS[request.level]} access to {request.target.id}"
+
+
+def _is_owned_superseded_withdrawal(record: AccessWorkflowV2, request: AccessRequestV1 | None) -> bool:
+    """True when ``request`` is a superseded withdrawal belonging to ``record``'s team and owner."""
+
+    return (
+        request is not None
+        and request.team_id == record.team_id
+        and request.person_id == record.owner_person_id
+        and is_superseded_withdrawal(request)
+    )
+
+
+def _request_view_from(
+    record: AccessWorkflowV2, request_id: str, request: AccessRequestV1 | None
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"request_id": request_id, "outcome": OUTCOME_UNAVAILABLE}
+    if request is None or request.team_id != record.team_id or request.person_id != record.owner_person_id:
+        return item
+    item.update(
+        {
+            "outcome": _outcome(request),
+            "kind": request.kind.value,
+            "status": request.status.value,
+            "title": _request_title(request),
+            "agent_type": request.requester_agent_type,
+            "from_worker": request.task_id != record.source_task_id,
+            "target": request.target.id,
+            "level": request.level.value,
+            "change_id": request.change.change_id if request.change is not None else None,
+            "decision": request.decision.value if request.decision else None,
+            "created_at_utc": request.created_at_utc.isoformat(),
+            "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
+        }
+    )
+    return item
 
 
 def _outcome(request: AccessRequestV1) -> str:
@@ -541,8 +585,11 @@ class AccessWorkflowService:
         if step is None:
             raise ValueError("Unknown workflow step.")
         self._check_denials(record, step)
-        self._check_transition(record, step, update)
-        changed = step.model_copy(update={**update.model_dump(exclude={"step_id"}), "updated_at_utc": utc_now()})
+        kept_request_ids = self._check_transition(record, step, update)
+        updates = {**update.model_dump(exclude={"step_id"}), "updated_at_utc": utc_now()}
+        if kept_request_ids is not None:
+            updates["request_ids"] = kept_request_ids
+        changed = step.model_copy(update=updates)
         steps = tuple(changed if item.step_id == step.step_id else item for item in record.steps)
         phase = self._phase(steps)
         return self._save(
@@ -558,15 +605,18 @@ class AccessWorkflowService:
             ),
         )
 
-    def _check_transition(self, record: AccessWorkflowV2, step: WorkflowStepV2, update: WorkflowProgressV2) -> None:
+    def _check_transition(
+        self, record: AccessWorkflowV2, step: WorkflowStepV2, update: WorkflowProgressV2
+    ) -> tuple[str, ...] | None:
         """Dependencies first, no silent reopening, and completion only after the step's requests are done."""
 
         if step.state == WorkflowStepState.OMITTED:
             raise WorkflowConflict("A step that was left out cannot resume automatically. Agree a new goal with the person.")
         if update.state == WorkflowStepState.OMITTED and not step.optional:
             raise ValueError("A required step cannot be left out.")
+        kept_request_ids: tuple[str, ...] | None = None
         if update.state == WorkflowStepState.COMPLETE and step.request_ids:
-            self._require_requests_done(step)
+            kept_request_ids = self._require_requests_done(record, step)
         if update.state == WorkflowStepState.COMPLETE and not setups_done(step):
             raise WorkflowConflict(
                 "A setup page this step expects is not finished yet; the step completes when the person has "
@@ -577,11 +627,15 @@ class AccessWorkflowService:
             raise WorkflowConflict("Complete this step's prerequisites first.")
         if step.state == WorkflowStepState.OUTCOME_UNKNOWN and update.state == WorkflowStepState.RUNNING:
             raise WorkflowConflict("Check the previous result before trying this step again.")
+        return kept_request_ids
 
-    def _require_requests_done(self, step: WorkflowStepV2) -> None:
+    def _require_requests_done(self, record: AccessWorkflowV2, step: WorkflowStepV2) -> tuple[str, ...] | None:
         store = self.access_store()
+        kept: list[str] = []
         for request_id in step.request_ids:
             request = store.get_request(request_id)
+            if _is_owned_superseded_withdrawal(record, request):
+                continue
             outcome = _outcome(request) if request is not None else OUTCOME_UNAVAILABLE
             if outcome == OUTCOME_APPROVED and request is not None and request.kind is AccessRequestKind.CHANGE:
                 raise WorkflowConflict(
@@ -593,6 +647,8 @@ class AccessWorkflowService:
                     f"Request {request_id} is {outcome}. Every request of a step must be approved "
                     "(and every change applied) before the step is complete."
                 )
+            kept.append(request_id)
+        return tuple(kept) if len(kept) != len(step.request_ids) else None
 
     @staticmethod
     def _phase(steps: tuple[WorkflowStepV2, ...]) -> WorkflowPhase:
@@ -701,13 +757,25 @@ class AccessWorkflowService:
                 closed.append(step)
         return closed
 
+    def _superseded_request_ids(self, key: SupersededAccessKey | None) -> frozenset[str]:
+        if key is None:
+            return frozenset()
+        withdrawn = self.access_store().withdrawn_for_task(
+            key.team_id, key.task_id, agent_type=key.requester_agent_type
+        )
+        return frozenset(item.request_id for item in withdrawn if key.matches_withdrawn(item))
+
     def link_request(self, request: AccessRequestV1, *, context_id: str | None) -> None:
         """Show a stored request on its open step (see the module docstring)."""
 
-        for record in self.workflows_for_request(request, context_id=context_id):
+        workflows = self.workflows_for_request(request, context_id=context_id)
+        if not workflows:
+            return
+        superseded_ids = self._superseded_request_ids(SupersededAccessKey.from_request(request))
+        for record in workflows:
             for attempt in range(SAVE_ATTEMPTS):
                 try:
-                    self._link_once(record.workflow_id, request)
+                    self._link_once(record.workflow_id, request, superseded_ids=superseded_ids)
                     break
                 except WorkflowConflict:
                     if attempt == SAVE_ATTEMPTS - 1:
@@ -719,37 +787,38 @@ class AccessWorkflowService:
                         request.request_id,
                     )
 
+    @staticmethod
     def _strip_superseded(
-        self, request_ids: tuple[str, ...], key: SupersededAccessKey | None
+        request_ids: tuple[str, ...], superseded_ids: frozenset[str]
     ) -> tuple[str, ...] | None:
-        if key is None or not request_ids:
+        if not superseded_ids or not request_ids or not any(rid in superseded_ids for rid in request_ids):
             return None
-        store = self.access_store()
-        removed = {rid for rid in request_ids if key.matches_withdrawn(store.get_request(rid))}
-        if not removed:
-            return None
-        return tuple(rid for rid in request_ids if rid not in removed)
+        return tuple(rid for rid in request_ids if rid not in superseded_ids)
 
-    def _strip_superseded_step(self, step: WorkflowStepV2, key: SupersededAccessKey) -> WorkflowStepV2 | None:
+    @classmethod
+    def _strip_superseded_step(
+        cls, step: WorkflowStepV2, superseded_ids: frozenset[str]
+    ) -> WorkflowStepV2 | None:
         if step.state not in OPEN_STEP_STATES or step.blocked_by_person:
             return None
-        kept = self._strip_superseded(step.request_ids, key)
+        kept = cls._strip_superseded(step.request_ids, superseded_ids)
         if kept is None:
             return None
         return step.model_copy(update={"request_ids": kept, "updated_at_utc": utc_now()})
 
+    @classmethod
     def _target_step_for_link(
-        self, candidates: list[WorkflowStepV2], key: SupersededAccessKey | None
+        cls, candidates: list[WorkflowStepV2], superseded_ids: frozenset[str]
     ) -> tuple[WorkflowStepV2, tuple[str, ...], bool] | None:
         if len(candidates) == 1:
             step = candidates[0]
-            kept = self._strip_superseded(step.request_ids, key)
+            kept = cls._strip_superseded(step.request_ids, superseded_ids)
             return step, (kept if kept is not None else step.request_ids), kept is not None
-        if len(candidates) > 1 and key is not None:
+        if len(candidates) > 1 and superseded_ids:
             matched = [
                 (step, kept, True)
                 for step in candidates
-                if (kept := self._strip_superseded(step.request_ids, key)) is not None
+                if (kept := cls._strip_superseded(step.request_ids, superseded_ids)) is not None
             ]
             if len(matched) == 1:
                 return matched[0]
@@ -762,21 +831,31 @@ class AccessWorkflowService:
             return True
         return request.request_id in record.unassigned_request_ids
 
-    def _link_once(self, workflow_id: str, request: AccessRequestV1) -> None:
+    def _link_once(
+        self,
+        workflow_id: str,
+        request: AccessRequestV1,
+        *,
+        superseded_ids: frozenset[str] | None = None,
+    ) -> None:
         record = self.repository.get(workflow_id)
         if record is None or record.terminal or request.status is AccessRequestStatus.WITHDRAWN:
             return
         if self._already_recorded(record, request):
             return
-        key = SupersededAccessKey.from_request(request)
-        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, key)
+        resolved_superseded = (
+            self._superseded_request_ids(SupersededAccessKey.from_request(request))
+            if superseded_ids is None
+            else superseded_ids
+        )
+        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, resolved_superseded)
         candidates = [
             step
             for step in record.steps
             if step.state in OPEN_STEP_STATES and not step.blocked_by_person and step.covers(request)
         ]
         who = f"{request.requester_agent_type}'s request" if request.task_id != record.source_task_id else "A request"
-        selected = self._target_step_for_link(candidates, key)
+        selected = self._target_step_for_link(candidates, resolved_superseded)
         if selected is None or len(selected[1]) >= MAX_STEP_REQUESTS:
             self._keep_unassigned(
                 record, request, candidates=len(candidates), who=who, base_unassigned=kept_unassigned
@@ -793,12 +872,18 @@ class AccessWorkflowService:
     def clear_superseded_access(self, key: SupersededAccessKey, *, context_id: str | None) -> None:
         """Remove superseded withdrawn request links matching ``key`` when access is already held."""
 
-        for record in self._workflows_for(
+        workflows = self._workflows_for(
             team_id=key.team_id, task_id=key.task_id, person_id=key.person_id, context_id=context_id
-        ):
+        )
+        if not workflows:
+            return
+        superseded_ids = self._superseded_request_ids(key)
+        if not superseded_ids:
+            return
+        for record in workflows:
             for attempt in range(SAVE_ATTEMPTS):
                 try:
-                    self._clear_superseded_once(record.workflow_id, key)
+                    self._clear_superseded_once(record.workflow_id, key, superseded_ids=superseded_ids)
                     break
                 except WorkflowConflict:
                     if attempt == SAVE_ATTEMPTS - 1:
@@ -811,16 +896,23 @@ class AccessWorkflowService:
                         key.target.id,
                     )
 
-    def _clear_superseded_once(self, workflow_id: str, key: SupersededAccessKey) -> None:
+    def _clear_superseded_once(
+        self,
+        workflow_id: str,
+        key: SupersededAccessKey,
+        *,
+        superseded_ids: frozenset[str] | None = None,
+    ) -> None:
         record = self.repository.get(workflow_id)
         if record is None or record.terminal:
             return
+        resolved_superseded = self._superseded_request_ids(key) if superseded_ids is None else superseded_ids
         updated_by_id = {
             step.step_id: updated
             for step in record.steps
-            if (updated := self._strip_superseded_step(step, key)) is not None
+            if (updated := self._strip_superseded_step(step, resolved_superseded)) is not None
         }
-        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, key)
+        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, resolved_superseded)
         if not updated_by_id and kept_unassigned is None:
             return
         steps = tuple(updated_by_id.get(step.step_id, step) for step in record.steps)
@@ -946,27 +1038,19 @@ class AccessWorkflowService:
     def request_view(self, record: AccessWorkflowV2, request_id: str) -> dict[str, Any]:
         """One linked request's current status from the access store (owner-matched)."""
 
-        request = self.access_store().get_request(request_id)
-        item: dict[str, Any] = {"request_id": request_id, "outcome": OUTCOME_UNAVAILABLE}
-        if request is None or request.team_id != record.team_id or request.person_id != record.owner_person_id:
-            return item
-        item.update(
-            {
-                "outcome": _outcome(request),
-                "kind": request.kind.value,
-                "status": request.status.value,
-                "title": _request_title(request),
-                "agent_type": request.requester_agent_type,
-                "from_worker": request.task_id != record.source_task_id,
-                "target": request.target.id,
-                "level": request.level.value,
-                "change_id": request.change.change_id if request.change is not None else None,
-                "decision": request.decision.value if request.decision else None,
-                "created_at_utc": request.created_at_utc.isoformat(),
-                "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
-            }
-        )
-        return item
+        return _request_view_from(record, request_id, self.access_store().get_request(request_id))
+
+    def _active_request_views(
+        self, record: AccessWorkflowV2, request_ids: tuple[str, ...]
+    ) -> list[dict[str, Any]]:
+        store = self.access_store()
+        views: list[dict[str, Any]] = []
+        for request_id in request_ids:
+            request = store.get_request(request_id)
+            if _is_owned_superseded_withdrawal(record, request):
+                continue
+            views.append(_request_view_from(record, request_id, request))
+        return views
 
     def evidence(self, record: AccessWorkflowV2) -> list[dict[str, Any]]:
         """Each step with its requests' current statuses; explains, never authorizes."""
@@ -974,7 +1058,7 @@ class AccessWorkflowService:
         return [self._step_evidence(record, step) for step in record.steps]
 
     def _step_evidence(self, record: AccessWorkflowV2, step: WorkflowStepV2) -> dict[str, Any]:
-        requests = [self.request_view(record, request_id) for request_id in step.request_ids]
+        requests = self._active_request_views(record, step.request_ids)
         outcomes = [item["outcome"] for item in requests]
         dependencies = record.incomplete_dependencies(step)
         blocked = step.blocked_by_person or OUTCOME_DENIED in outcomes
@@ -993,7 +1077,7 @@ class AccessWorkflowService:
             "setups": [setup_view(link) for link in step.setups],
             "optional": step.optional,
             "blocked_by_person": blocked,
-            "request_ids": list(step.request_ids),
+            "request_ids": [item["request_id"] for item in requests],
             "requests": requests,
             "pending_request_ids": [i["request_id"] for i in requests if i["outcome"] == OUTCOME_PENDING],
             "unsuccessful_request_ids": [i["request_id"] for i in requests if i["outcome"] not in unsuccessful],
@@ -1003,7 +1087,7 @@ class AccessWorkflowService:
         }
 
     def unassigned_evidence(self, record: AccessWorkflowV2) -> list[dict[str, Any]]:
-        return [self.request_view(record, request_id) for request_id in record.unassigned_request_ids]
+        return self._active_request_views(record, record.unassigned_request_ids)
 
     def task_status(self, record: AccessWorkflowV2) -> dict[str, Any] | None:
         """Show an ended source task even when the agent omitted its final update."""
