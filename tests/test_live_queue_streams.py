@@ -263,12 +263,22 @@ def test_after_nats_restarts_with_less_storage_than_is_set_aside_the_same_settin
                               "10047, insufficient storage resources available.")
     assert "Lowering a limit cannot help then." in message
     assert (
-        "for 106,954,752 bytes set aside it needs about 142,606,336 bytes of free space plus stored "
+        "for 106,954,752 bytes set aside it needs more than 142,606,336 bytes of free space plus stored "
         "messages at every start" in message
     )
-    # start_authority already wrote KV_UA1_CERTS and KV_UA1_HOSTS records, so real NATS reports stored > 0.
-    assert "bytes already stored, about " in message
-    assert "bytes free on disk from files other than the message store" in message
+    # start_authority already wrote KV_UA1_CERTS and KV_UA1_HOSTS records, so real NATS reports stored > 0,
+    # and the add-back rule reduces free_needed by exactly stored bytes (stored + free_needed == 142,606,336).
+    import re
+
+    match = re.search(
+        r"with ([0-9,]+) bytes already stored, more than ([0-9,]+) bytes free on disk from files other than the message store",
+        message,
+    )
+    assert match is not None, f"Expected bundled add-back byte breakdown in refusal: {message}"
+    stored_bytes = int(match.group(1).replace(",", ""))
+    free_needed_bytes = int(match.group(2).replace(",", ""))
+    assert stored_bytes > 0
+    assert stored_bytes + free_needed_bytes == 142_606_336
     assert "Free disk space and restart the instance" in message
     authority_starts(300 * MIB, queues=queue_limits(partition=MIB // 4))  # disk space freed, NATS restarted
 

@@ -7444,7 +7444,7 @@ signed against records that chain to the installation's authority keys.
 
 **Where each kind of traffic runs (message contract phase 3 complete).** Phase 2 moved to
 protocol 1 what the team services answer from shared stores, what an agent answers about
-itself, and who is live; phase 3 steps 1–9 added partitions, blobs, dead letters, and
+itself, and who is live; phase 3 steps 1–7 added partitions, blobs, dead letters, and
 protocol 1 authority tokens, moved the scheduler role (`run_context.sign` on `svc.scheduler`
 and standing schedule permits) and `schedules.install` (`svc.team`) into `team-services`,
 removed the old `team.env` signing keys, moved gateway-to-lead requests, answers, results,
@@ -7481,15 +7481,8 @@ signed cross-process `trust/nats-revocations.json` signal, and added bounded Jet
 `NoRespondersError` retry during `$SYS.REQ.CLAIMS.UPDATE` account reloads. Step 12 aligned
 `installation_authority/queues.py` (`QueueTopology._bundled_room`) with NATS's start-time room
 add-back rule (`custom_transport.jetstream_account.bundled_free_and_stored_needed`, `#167 F13`)
-and added the full live operator-mode parity, wire-tap privacy, 0.9 upgrade fixture, 500,000-character
-Knowledge blob, and max-capacity JWT size verification suite (`tests/test_live_phase3_parity.py`),
-completing all 24 items of the message contract plan's Appendix A parity checklist across pull-only
-mailboxes and pools, ack timing, admission classes, record-before-publish withdrawal and targeted
-stops, `team_services` custody and redispatch checks, idempotency/replay suppression, dead letters,
-correlation/steering/cancellation, deleted reply-routing repair fallbacks, local gateway
-`delivery_ref` resolution, delivery receipts, digest-bound controls, signed host/agent records,
-exiting-agent probes, schedule installs/permits/run-context signing, credential forms, skill hints,
-person-standing sweeps, and unchanged adapter/broker boundaries.
+and added the live operator-mode parity, wire-tap privacy, 0.9 upgrade fixture, 500,000-character
+Knowledge blob, and max-capacity JWT size verification suite (`tests/test_live_phase3_parity.py`).
 Who a task or command works for is verified only from protocol 1 authority tokens
 (`access_control.authority_verifier`, `access_control.task_identity`). Task
 custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIEW_<team>`.
@@ -7510,6 +7503,35 @@ custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIE
 | The `skills.changed` team event |
 | Protocol 1 dead letters (`UA1_DLQ_<team>`, `dlq.notice`, `team.delete_person_data`, CRIT-1 sweep) |
 | Agent and host records: who is live, who leads, busy or idle |
+
+**Appendix A parity mapping (all 24 behaviors from the 0.9 baseline).** Every item from the message contract plan's Appendix A parity checklist maps to its protocol 1 implementation and primary verification suites:
+
+| # | 0.9 behavior | Protocol 1 home | Primary verification |
+| ---: | --- | --- | --- |
+| 1 | Pull-only mailboxes & worker pools | `custom_agents.protocol1_work` (`agent~`/`control~` + `pool~` `WHEN_READY` pull consumers) | `tests/test_live_delegation_custody.py`, `tests/test_live_phase3_parity.py` |
+| 2 | Ack timing & `+WPI` keepalive | `custom_transport.protocol1.durable_receiver` (`_dispatch_with_wpi`, post-admission/post-turn ack) | `tests/test_protocol1_durable_receiver.py`, `tests/test_live_step7b_stops_handbacks.py` |
+| 3 | Admission classes (slot-exempt, pause-exempt, ungated control) | Separate `control~<agent>` always-ready queue (Decision 54) and `svc.team`/`ctl.agent.*` request/reply | `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_phase3_parity.py` |
+| 4 | Record before publish; withdraw by sequence; stop claimed holder | `team_services.stream_withdrawal` (Decision 53) and `team_services.tasks.TeamTaskStopper` (`task.stop` to holder) | `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_step8_gateway_ops.py` |
+| 5 | Team custody & prior-holder redispatch guard | `team_services.custody` + `storage.team_custody_repository` (`custody.confirmed`, `body.reassignment` prior-holder check) | `tests/test_live_delegation_custody.py`, `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_phase3_parity.py` |
+| 6 | Duplicate suppression & deterministic ids | `Nats-Msg-Id` from idempotency key + `storage.protocol1_replay_ledger` (`Protocol1ReplayLedger`) | `tests/test_protocol1_durable_receiver.py`, `tests/test_live_gateway_work.py` |
+| 7 | Dead-letter layout, admin notice, receivers stay up | `UA1_DLQ_<team>`, `UA1_DLQ_ADVISORY_<team>`, `team_services.dead_letters` (`Protocol1AdminNoticeSender`), `nats_pull` | `tests/test_live_dead_letters.py`, `tests/test_live_phase3_parity.py` |
+| 8 | Correlation tree & targeted steering | `work.root_task_id`/`parent_task_id`, `tasks.steer` on `svc.team` -> `task.steer` to active holder | `tests/test_live_step8_gateway_ops.py`, `tests/test_live_phase3_parity.py` |
+| 9 | Reply-routing fallbacks with repair records | Retired: reply destination is signed in `body.reply_to` (no fallback repair records) | `tests/test_message_contract.py`, `tests/test_live_phase3_parity.py` |
+| 10 | Echoed gateway context, late replies, quiet hours | Local `DeliveryRefs` (`dr_...`) in `assistant_gateway.protocol1_work` + `GatewayDeliveryProjection` | `tests/test_live_gateway_work.py`, `tests/test_live_phase3_parity.py` |
+| 11 | Stale steering resubmits; timeouts keep questions | `tasks.steer` reply states in `team_services.tasks`; gateway question timeout retention unchanged | `tests/test_live_step8_gateway_ops.py`, `tests/test_gateway_task_steering.py` |
+| 12 | Delivery receipts gate later prompts | Signed `delivery.receipt` on `work.team` -> `TeamWorkInbox` -> `ConversationStore.apply_protocol1_delivery_receipt` | `tests/test_live_gateway_work.py`, `tests/test_live_phase3_parity.py` |
+| 13 | Digest-bound controls, rendered memory, editor labels | `team_services.memory`, `team_services.knowledge`, `team_services.schedules`, `team_services.topics` | `tests/test_live_team_memory.py`, `tests/test_live_knowledge_transport.py`, `tests/test_live_team_schedules.py`, `tests/test_live_team_topics.py` |
+| 14 | Last status replayed, heartbeat, exit notice | Signed `UA1_HOSTS`/`UA1_AGENTS` KV records (`StateRecords`, `TeamView`) | `tests/test_live_team_services.py`, `tests/test_live_gateway_team_view.py` |
+| 15 | Sender clock cap; newest wins; single writer per record | `TrustStore._checked` clock tolerance; each host writes only its own KV key; lead maintains derived table | `tests/test_live_team_services.py`, `tests/test_runtime_architecture_boundaries.py` |
+| 16 | Exiting agents never satisfy probes | `tasks.probe` / `task.probe` answered by holder; exiting agents marked in `UA1_AGENTS` | `tests/test_live_step8_gateway_ops.py`, `tests/test_live_agent_controls.py` |
+| 17 | Lead availability & synthetic unavailable | NATS no-responders + `UA1_AGENTS` lead record in `assistant_gateway.team_view` | `tests/test_live_gateway_team_view.py` |
+| 18 | Schedule install modes & system-schedule permits | `schedules.install` on `svc.team` (`team_services.schedules.SystemScheduleCheck`) | `tests/test_live_team_schedules.py`, `tests/test_team_schedules.py`, `tests/test_message_contract_schedules.py` |
+| 19 | Idempotent schedule firing, catch-up, coalescing | Unchanged in `custom_agents.scheduler_runtime` + `storage.schedule_occurrences` | `tests/test_local_schedule_runtime.py`, `tests/test_schedule_worker_transactions.py` |
+| 20 | Signed context life cycle & `run_context.sign` | Protocol 1 authority tokens + `svc.scheduler` `run_context.sign` (10 refusal codes) + standing permits | `tests/test_scheduled_run_contexts.py`, `tests/test_schedule_permits.py`, `tests/test_authority_token_upgrade.py`, `tests/test_live_phase3_parity.py` |
+| 21 | Credential form & tool setup flows | Signed `credential.form.*` (with `UA1_BLOBS` `template_variant`) and `tool.setup.*` | `tests/test_live_gateway_work.py`, `tests/test_live_phase3_parity.py` |
+| 22 | Skill catalog hint + heartbeat repair | Signed `skills.changed` team event + 20-second `_self_refresh_loop` | `tests/test_live_external_skills_refresh.py`, `tests/test_managed_skill_catalog_runtime.py` |
+| 23 | Person-standing sweep at start | `people.set_standing` on `svc.team` (`team_services.person_standing`) + startup/periodic sweeps | `tests/test_live_step8_gateway_ops.py`, `tests/test_person_departure.py` |
+| 24 | Adapter host & secure tool broker guarantees | Unchanged local HTTP/IPC boundary (`secure_tool_broker`, `access_control.caller_tokens`) | `tests/test_secure_tool_broker.py`, `tests/test_runtime_architecture_boundaries.py` |
 
 The presence stream, the heartbeat broadcast, the broadcast subject and the gateway's
 discovery of the lead are gone ("The end of presence and fan-out" below). Upgrading in
@@ -7690,11 +7712,11 @@ NATS with short-lived per-process user JWTs signed directly from
   messages that name the mapping line that is missing or maps with another count;
 - creates, or brings up to date at each start before it serves, what the contract's
   topology owner owns (plan decision 71, `installation_authority/queues.py`,
-  `QueueTopology`): every team's work and dead-letter streams from
-  `custom_messages.wire.queues` (a stream per partition,
-  the pool, edge, team-services and dead-letter streams; 100 streams at the default 96
-  partitions), the key-value buckets, and the two consumers each team has once (the team
-  services' inbox and dead-letter notices), with the instance's `transport.queues` byte
+  `QueueTopology`): every team's work, dead-letter, and delivery-advisory streams from
+  `custom_messages.wire.queues` (a stream per partition plus the pool, edge,
+  team-services, dead-letter, and delivery-advisory streams; 101 streams at the default 96
+  partitions), the key-value buckets, and the four fixed consumers each team has once (the
+  team services' inbox, dead-letter notices, and the two delivery-advisory consumers), with the instance's `transport.queues` byte
   limits and per-subject cap and `transport.replicas`. It first reads every stream it wants
   and refuses the start, changing nothing, when a team's partition streams were made with
   another partition count (each records its count, `PARTITION_COUNT_METADATA`), when a
@@ -7739,7 +7761,7 @@ NATS with short-lived per-process user JWTs signed directly from
   that ended while the authority was down. One lock serialises every consumer change, and
   each change acts on the placement key as it is then, so an answer read earlier never
   undoes a newer placement. Pools' (`pool~<team>~<type>` on `UA1_POOL_WORK_<team>`) and
-  edges' (`edge~<team>~<edge>` on `UA1_EDGE_<team>`) consumers are reconciled alongside
+  edges' (`edge~<team>~<edge>` on `UA1_EDGE_WORK_<team>`) consumers are reconciled alongside
   agent consumers, and all protocol 1 work, control, pool, edge, and dead-letter streams
   carry live traffic;
 - keeps its records current by the wall clock, checking every minute (`keep_current`), so
@@ -7900,9 +7922,9 @@ own liveness record, so no host can say another runs another contract
 this happens only when a process is restarted on its own after the code under it changed.
 
 **The team services** (`team_services`, `assistant_cli run-team-services`) run as host
-`team-services` with the `team_services` role (plan decision 44; scheduled runs are still
-signed in the team lead's process, so no `scheduler` role), started by the launcher right
-after the authority. They use a placement or session they
+`team-services` with the `team_services` and `scheduler` roles (plan decisions 44 and 66;
+signing scheduled run contexts on `svc.scheduler` and standing schedule permits), started
+by the launcher right after the authority. They use a placement or session they
 read from `UA1_PLACEMENT` or `UA1_CERTS` only when it verifies (signed by a team services
 host and stored under its own key) as defense in depth alongside per-process NATS permissions:
 one that does not counts as absent and is logged with its key and the
@@ -7953,7 +7975,7 @@ Every instance writes the same host record (`team-services` in `UA1_HOSTS`), so 
 one that holds the lock writes it, once it serves: a standby never looks like the serving
 instance, the record appearing means the team services answer, and an instance that lost
 the lock writes it no more.
-They serve the team's address (`svc.team`) and answer, so far:
+They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
 
 - `sessions.open`: the host's certificate must allow the agent's type and have room under
   its session limit, and the agent must not run on another host (agents stay on their
@@ -7990,10 +8012,11 @@ They serve the team's address (`svc.team`) and answer, so far:
   placement unless the agent is handed over, never a newer placement of the agent; a session
   that has already ended is not signed again (the answer is its recorded end), so a
   repeated or late close changes nothing, while a retry still finishes a close whose
-  removal failed. Handover to another host is coordinated with protocol 1 custody windows
-  (`custody.decide`, `custody.confirmed(reassigned)`, `custody.moved(adopted_elsewhere)`):
-  a placement a `handed_over` close kept names the prior host until custody moves or the
-  custody window expires. Every refusal is logged (`agent_session_refused`, with the
+  removal failed. A placement kept by a `handed_over` close continues to name the prior host
+  while `PartitionService`'s four-step partition handover completes and moves the placement
+  to the receiving host via compare-and-set; separately, task-level gone-holder takeovers
+  are coordinated by `CustodyOperations` using protocol 1 custody windows (`custody.decide`,
+  `custody.confirmed(reassigned)`, `custody.moved(adopted_elsewhere)`). Every refusal is logged (`agent_session_refused`, with the
   outcome, agent and host).
   A host whose record names another contract digest gets no new placement (`sessions.open`
   answers `not_allowed`, logged with both digests as `agent_session_refused_other_contract`);
@@ -8229,9 +8252,6 @@ and prune remaining obsolete deferred-inbox wrapper rows (including Stage-7 `Con
 `ScheduledMessage`, `RetiredGatewayCommand`, and the retired 0.9 command classes) with one
 administrator summary notice.
 
-Every other operation is answered `unsupported` at once; today's team operations still
-run in the team lead's process and move here one family at a time.
-
 - people's task lists and removals, `tasks.list`, `.list_finished`, `.remove` and `.purge`,
   and the team lead's context dump setting, `debug.dump` (`team_services.relays`): the agent
   itself answers these, so the team services find its host in its placement and pass the
@@ -8241,8 +8261,7 @@ run in the team lead's process and move here one family at a time.
   it verifies, as for sessions, so a forged or stale one never sends a command to another
   agent, and one unreadable placement never hides the lead's.
 
-Every other operation is answered `unsupported` at once; today's team operations still
-run in the team lead's process and move here one family at a time.
+Every unknown operation is answered `unsupported` at once.
 
 
 **Agent processes as hosts** (`custom_agents.agent_host`,
@@ -8261,8 +8280,8 @@ partition whose renewal hits `not_allowed` credential size while reporting
 process has its own NATS connection and event loop, so the host joins once, on the first
 agent's connection, and each agent opens its own session when it connects
 (`sessions.open`, with its definition digest) and closes it as it leaves. Attaching never
-waits: joining and opening sessions retry in the background, and the agent's work on today's
-queues does not depend on them. A request to an agent runs on that agent's own loop and is
+waits: joining and opening sessions retry in the background, and protocol 1 work queues
+begin pulling once the host joins and opens its agent session. A request to an agent runs on that agent's own loop and is
 answered signed as the agent (`custom_agents.relayed_task_controls`: the task controls run for
 the person the gateway's token names, read back from the people copy). Agent ids are new at
 every start, so a host first closes the sessions its earlier run left behind
@@ -8532,10 +8551,9 @@ several agents at once under one deadline and keeps each answer or error apart.
   services for pause and resume, and never from its own session: stopping the lead's agent
   would end the manager process without the approval a restart needs. Anything else is
   answered `not_allowed` and logged. The tool refuses to send them to the agent using it.
-  The old unsigned `ControlInstruction` exit, pause and resume are no longer obeyed: their
-  sender is whatever the message says, and any process with the team's NATS login can
-  publish one. An agent acts only on its `stop` for a task and drops any other, logged with
-  the sender it claims (`event=agent_control_instruction_dropped`). Nor can the lead start
+  The legacy unsigned `ControlInstruction` path was removed in phase 3 step 10; pause,
+  resume, exit, and task stops travel exclusively as signed protocol 1 frames verified under
+  operator-mode per-host credentials. Nor can the lead start
   another TeamArchitect (`manager_launch_forbidden`, for every kind of start): on the lead's
   host its session would carry the lead role, and it could pause or stop the real lead.
   The team services enforce this too: only one unended lead session per team, read from

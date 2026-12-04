@@ -484,10 +484,10 @@ class QueueTopology:
     async def _check_account(self, ordered: list[StreamChange]) -> None:
         """Refuse when the account's limits do not allow what this start makes: its tier, streams, consumers or storage.
 
-        An account without a storage limit of its own (``max_storage`` -1, the bundled server's
-        global account) leaves the storage to the server, whose 10047 refusal is the check there
-        (``_apply``). Asked only when something changes, so a restart with the same settings
-        sends no request.
+        An account without a storage limit of its own (``max_storage`` -1, as on the bundled
+        server's operator-mode installation account) leaves the storage to the server, whose
+        10047 refusal is the check there (``_apply``). Asked only when something changes, so a
+        restart with the same settings sends no request.
         """
 
         if not ordered:
@@ -941,28 +941,29 @@ class QueueTopology:
 
     @staticmethod
     def _bundled_room(room: AccountRoom, set_aside: int) -> str:
-        """What the bundled server needs on its disk for ``set_aside`` bytes; nothing for an account with a limit.
+        """What the bundled server needs on its disk for ``set_aside`` bytes; nothing for limited, clustered, or tiered accounts.
 
-        The bundled server's account has no storage limit of its own, so the server's storage,
-        measured from three quarters of the disk's free space plus three quarters of what its
-        streams already store when it starts (``finalizeDynamicMaxStore``,
-        ``bundled_free_and_stored_needed``), is what refuses. Matches
-        ``assistant_gateway.storage_capacity.MessageRoom``: when streams store more than
-        ``set_aside``, a start accepts new messages only once free space exceeds a third of what
-        is stored, which also provides room for ``set_aside``.
+        The bundled server is single-node (``replicas == 1``) with a flat account (``tier is None``)
+        and no account storage limit of its own, so the server's storage, measured from three
+        quarters of the disk's free space plus three quarters of what its streams already store
+        when it starts (``finalizeDynamicMaxStore``, ``bundled_free_and_stored_needed``), is what
+        refuses. Matches ``assistant_gateway.storage_capacity.MessageRoom``: when streams store
+        more than ``set_aside``, a start accepts new messages only once free space exceeds a third
+        of what is stored (``(stored // 3) + 2`` guarantees ``int(3/4 * (free + stored)) > stored``
+        for every ``stored``), which also provides room for ``set_aside``.
         """
 
-        if room.storage_limit >= 0:
+        if room.storage_limit >= 0 or room.replicas > 1 or room.tier is not None:
             return ""
         needed = bundled_free_and_stored_needed(set_aside)
         intro = (
             " On the bundled NATS server JetStream gets three quarters of the disk's free space plus "
             "three quarters of what its streams already store, measured each time NATS starts, so for "
-            f"{set_aside:,} bytes set aside it needs about {needed:,} bytes of free space plus stored "
+            f"{set_aside:,} bytes set aside it needs more than {needed:,} bytes of free space plus stored "
             "messages at every start"
         )
         if room.stored > set_aside:
-            min_free = (room.stored // 3) + 1
+            min_free = (room.stored // 3) + 2
             return (
                 f"{intro} (its streams already store {room.stored:,} bytes, more than what is set "
                 f"aside, so the next start needs more than a third of that — about {min_free:,} bytes "
@@ -972,12 +973,12 @@ class QueueTopology:
         if room.stored > 0:
             free_needed = max(0, needed - room.stored)
             return (
-                f"{intro} (with {room.stored:,} bytes already stored, about {free_needed:,} bytes "
+                f"{intro} (with {room.stored:,} bytes already stored, more than {free_needed:,} bytes "
                 "free on disk from files other than the message store; removing messages does not "
                 "add room because NATS counts stored messages back into its room at start)."
             )
         return (
-            f"{intro} (about {needed:,} bytes free when nothing is stored; removing messages does "
+            f"{intro} (more than {needed:,} bytes free when nothing is stored; removing messages does "
             "not add room because NATS counts stored messages back into its room at start)."
         )
 

@@ -8,7 +8,7 @@ installation authority's start checks (``installation_authority.queues``) both s
 ``$JS.API.INFO`` request with ``request_account_info`` and read its byte figures with
 ``reported_bytes``. This module opens no connection of its own and imports neither of them:
 the gateway does not load the authority through it, and the reader is kept apart from the
-adapter's code. Importing it still loads the protocol 0 adapter, because
+adapter's code. Importing it still loads the NATS transport adapter, because
 ``custom_transport/__init__.py`` imports ``nats_adapter`` for every module in the package;
 the authority's process loads the adapter anyway (``installation_authority.process``).
 

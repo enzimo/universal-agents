@@ -91,7 +91,7 @@ the line, ``MESSAGE_ROOM_LINE``), so a restart neither repeats a notice nor
 forgets one. Neither has a setting: the line is NATS's own rule, and a setting
 would need a change to the team transfer's settings section.
 
-Streams without a byte limit (the protocol 0 work stream) can store more than
+Streams without a byte limit (such as an operator-created stream) can store more than
 the room while what the streams set aside stays
 below it. That alone raises neither finding yet (a finding for stored messages
 against the room is a follow-up), but when one of them shows for another reason,
