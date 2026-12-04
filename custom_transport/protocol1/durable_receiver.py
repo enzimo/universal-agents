@@ -472,7 +472,7 @@ class Protocol1DurableReceiver:
         self._stop.set()
         self._runner.mark_stopping()
 
-    async def stop(self, *, drain_holds: bool = True, join_timeout_seconds: float = 5.0) -> None:
+    async def stop(self, *, drain_holds: bool = True, join_timeout_seconds: float = 3.0) -> None:
         """Stop pulling, join any in-flight handler, and optionally wait for DLQ holds to settle."""
 
         self.mark_stopping()
@@ -481,10 +481,12 @@ class Protocol1DurableReceiver:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._refresh_task
         self._refresh_task = None
-        await self._runner.unsubscribe(join_timeout_seconds=join_timeout_seconds)
-        if drain_holds:
-            await self._hold_tracker.drain()
-        self._verified_in_flight.clear()
+        try:
+            await self._runner.unsubscribe(join_timeout_seconds=join_timeout_seconds)
+            if drain_holds:
+                await self._hold_tracker.drain()
+        finally:
+            self._verified_in_flight.clear()
 
     async def run_until_empty(
         self,

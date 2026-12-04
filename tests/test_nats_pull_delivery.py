@@ -28,6 +28,7 @@ class _Subscription:
         self.batches = list(batches)
         self.fetches = 0
         self.pending_msgs = 0
+        self.unsubscribed = False
 
     async def fetch(self, batch, timeout):
         self.fetches += 1
@@ -37,7 +38,17 @@ class _Subscription:
         raise TimeoutError()
 
     async def unsubscribe(self):
+        self.unsubscribed = True
         return None
+
+
+class _BindJetStream:
+    def __init__(self, subscription):
+        self._subscription = subscription
+
+    async def pull_subscribe_bind(self, *, durable, stream):
+        del durable, stream
+        return self._subscription
 
 
 def _runner(subscription, *, ready, policy, handled):
@@ -411,3 +422,91 @@ async def test_pull_runner_start_resets_connection_closed_error_on_restart():
     assert handled == ["m1", "m2"]
     assert js.bound == 2
     assert len(stopped) == 1
+
+
+@pytest.mark.asyncio
+async def test_pull_runner_unsubscribe_cancels_pull_task_and_unsubscribes_when_externally_cancelled():
+    """C15: Outer cancellation while joining an in-flight handler still cancels the pull task and unsubscribes."""
+
+    in_handler = asyncio.Event()
+    handler_cancelled = asyncio.Event()
+
+    async def slow_callback(_message):
+        in_handler.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+
+    sub = _Subscription([[_Message("m1")]])
+    js = _BindJetStream(sub)
+    runner = PullRunner(
+        name="p1:cancel-join",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~worker"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=slow_callback,
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.cancel_join"),
+    )
+
+    await runner.start()
+    await asyncio.wait_for(in_handler.wait(), timeout=2.0)
+    assert runner._handling is True
+    pull_task = runner.task
+    assert pull_task is not None and not pull_task.done()
+
+    # Cancel unsubscribe() externally (as detach_agent's outer wait_for timeout would).
+    unsub_task = asyncio.create_task(runner.unsubscribe(join_timeout_seconds=10.0))
+    await asyncio.sleep(0.05)
+    assert not unsub_task.done()
+    unsub_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await unsub_task
+
+    assert pull_task.done()
+    assert handler_cancelled.is_set()
+    assert sub.unsubscribed is True
+
+
+@pytest.mark.asyncio
+async def test_pull_runner_unsubscribe_cancels_and_unsubscribes_after_join_timeout():
+    """C15: When an in-flight handler exceeds join_timeout_seconds, unsubscribe cancels it and finishes cleanly."""
+
+    in_handler = asyncio.Event()
+    handler_cancelled = asyncio.Event()
+
+    async def slow_callback(_message):
+        in_handler.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+
+    sub = _Subscription([[_Message("m1")]])
+    js = _BindJetStream(sub)
+    runner = PullRunner(
+        name="p1:timeout-join",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~worker"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=slow_callback,
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.timeout_join"),
+    )
+
+    await runner.start()
+    await asyncio.wait_for(in_handler.wait(), timeout=2.0)
+    pull_task = runner.task
+    assert pull_task is not None and not pull_task.done()
+
+    await asyncio.wait_for(runner.unsubscribe(join_timeout_seconds=0.05), timeout=2.0)
+    assert pull_task.done()
+    assert handler_cancelled.is_set()
+    assert sub.unsubscribed is True

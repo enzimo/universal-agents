@@ -580,34 +580,59 @@ class PullRunner:
 
         self._stopping = True
 
-    async def unsubscribe(self, *, join_timeout_seconds: float = 5.0) -> None:
+    async def _cancel_task(
+        self,
+        task: asyncio.Task[Any],
+        *,
+        wait_timeout: Optional[float] = None,
+    ) -> Optional[asyncio.CancelledError]:
+        if task.done():
+            return None
+        task.cancel()
+        try:
+            if wait_timeout is None:
+                await task
+            else:
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait_timeout)
+        except asyncio.CancelledError as exc:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                return exc
+        except (asyncio.TimeoutError, Exception):
+            pass
+        return None
+
+    async def unsubscribe(self, *, join_timeout_seconds: float = 3.0) -> None:
         """Stop asking for messages and join any in-flight delivery callback before unsubscribing.
 
         Because ``Protocol1DurableReceiver.stop()`` owns joining in-flight handlers before
         clearing replay state or closing the NATS connection, when ``_handling`` is True this
         waits up to ``join_timeout_seconds`` for the current callback to finish committing and
-        acknowledging before cancelling the task.
+        acknowledging before cancelling the task. Default ``3.0s`` stays inside
+        ``detach_agent()``'s ``5.0s`` shutdown budget; if externally cancelled while waiting,
+        the pull task is still cancelled and the subscription unsubscribed before re-raising.
         """
 
         self._stopping = True
         task = self._task
+        cancelled_exc: Optional[asyncio.CancelledError] = None
         if task is not None and not task.done():
             if self._handling and join_timeout_seconds > 0:
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout=join_timeout_seconds)
+                except asyncio.CancelledError as exc:
+                    cancelled_exc = exc
+                    await self._cancel_task(task, wait_timeout=0.25)
                 except (asyncio.TimeoutError, Exception):
-                    if not task.done():
-                        task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await task
+                    cancelled_exc = await self._cancel_task(task)
             else:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+                cancelled_exc = await self._cancel_task(task)
         subscription = self._subscription
         if subscription is not None:
             with contextlib.suppress(Exception):
                 await subscription.unsubscribe()
+        if cancelled_exc is not None:
+            raise cancelled_exc
 
     @property
     def task(self) -> Optional[asyncio.Task[Any]]:
