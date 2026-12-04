@@ -949,7 +949,7 @@ class UniversalAgent(BaseModel):
     )
     subtask_status_probe_timeout_seconds: float = Field(
         default=AGENT_DEFAULTS.subtask_status_probe_timeout_seconds.value,
-        description="Seconds to wait for an operational TaskStatus response before failing an overdue subtask.",
+        description="Seconds to wait for a protocol 1 task.probe response before failing an overdue subtask.",
     )
     restart_executing_task_grace_seconds: Optional[float] = Field(
         default=AGENT_DEFAULTS.restart_executing_task_grace_seconds.value,

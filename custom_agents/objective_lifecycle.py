@@ -3,8 +3,8 @@
 A lifecycle change sets an Objective's status and makes its future work follow:
 pausing or closing turns off its bounded work policy and the schedules and
 heartbeat items it manages (``managed_by_objective``); resuming turns back on
-only what an earlier control turned off. A person's Runtime controls
-(``custom_agents.manager_control_runtime``) and the team lead's
+only what an earlier control turned off. A person's runtime controls
+(``team_services.objectives``) and the team lead's
 ``objectives(action="update_status")`` tool both use ``apply_objective_lifecycle``,
 so the two behave the same.
 

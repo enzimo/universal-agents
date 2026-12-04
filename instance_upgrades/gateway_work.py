@@ -2411,6 +2411,14 @@ def _remove_stage5_obsolete_deferred_messages(
                                 detail=f"Removed retired {obsolete_cls} deferred wrapper entry.",
                             )
                         )
+                        LOGGER.warning(
+                            "Removed retired %s deferred message during stage-5 upgrade. "
+                            "event=gateway_work_upgrade_deferred_removed owner_agent_id=%s message_id=%s class=%s",
+                            obsolete_cls,
+                            owner_agent_id,
+                            msg_id,
+                            obsolete_cls,
+                        )
                         row_changed = True
                         continue
                     kept.append(item)
@@ -2422,7 +2430,7 @@ def _remove_stage5_obsolete_deferred_messages(
             if issues:
                 persist_issues(issues)
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
     return issues

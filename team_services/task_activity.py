@@ -49,6 +49,10 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, Sequenc
 
 from custom_agents.requester_waits import saved_task_waits_on_requester
 from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUESTS_BLOCKER,
+    PAUSE_BLOCKER_FALLBACK,
+    REQUIRED_INPUT_BLOCKER,
+    WAITING_BLOCKER,
     answer_held,
     blocker_request_ids,
     is_timed_wait_blocker,
@@ -70,16 +74,13 @@ from storage.team_custody_repository import (
     STATE_WITHDRAWN,
     TeamTaskCustodyRecord,
 )
+from team_services.wire_helpers import utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 
 # Saved status of a recoverable pause still waiting for the person (``RecoverablePauseRecord``).
 _PENDING_PAUSE = "pending"
 
-PAUSE_BLOCKER_FALLBACK = "Waiting for operator guidance."
-ACCESS_REQUESTS_BLOCKER = "Waiting for a person to decide access request(s) in the Inbox: {ids}."
-REQUIRED_INPUT_BLOCKER = "Waiting for required input."
-WAITING_BLOCKER = "Waiting for delegated work or required input."
 STOP_REQUESTED_ACTIVITY = "Stop requested; waiting for active holder to finish cancelling."
 STATE_ACTIVITY = "Task state is {state}."
 STATE_CHANGED_ACTIVITY = "Task state changed to {state}."
@@ -126,12 +127,6 @@ def custody_progress_state(record: TeamTaskCustodyRecord) -> str:
     if record.progress_state in VALID_PROGRESS_STATES:
         return record.progress_state
     return _FALLBACK_PROGRESS_STATE.get(record.state, "undefined")
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
 
 
 def _collapse(value: Any, max_len: int) -> Optional[str]:

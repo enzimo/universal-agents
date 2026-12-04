@@ -32,6 +32,7 @@ held copy:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from datetime import datetime, timezone
 from dataclasses import dataclass
@@ -79,7 +80,6 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-from custom_messages.wire.models import TasksSteerBody
 
 GUIDANCE_MESSAGE_TYPE = TASK_STEERING_MESSAGE_TYPE
 
@@ -120,12 +120,13 @@ _HELD_REPLIES = {
 }
 
 
+DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS = 5.0
+
+
 @dataclass(frozen=True)
 class GatewayThreadGuidanceSettings:
-    """Stable routing and timing for guidance delivery."""
+    """Stable timing for guidance delivery."""
 
-    response_route: str
-    status_timeout_seconds: float = 5.0
     retry_seconds: float = 15.0
 
 
@@ -137,14 +138,16 @@ class _Attempt:
     status_value: str | None = None
 
 
+@functools.lru_cache(maxsize=1)
 def _tasks_steer_limits() -> tuple[int, int]:
-    """Read protocol 1 ``tasks.steer`` text and attachment limits from the generated wire model."""
+    """Read protocol 1 ``tasks.steer`` text and attachment limits lazily so CLI gateway imports stay fast."""
+
+    from custom_messages.wire.models import TasksSteerBody
 
     properties = TasksSteerBody.model_json_schema()["properties"]
     return int(properties["text"]["maxLength"]), int(properties["attachments"]["maxItems"])
 
 
-_MAX_GUIDANCE_TEXT_CHARS, _MAX_GUIDANCE_ATTACHMENTS = _tasks_steer_limits()
 _REPLIED_AUTHORS = frozenset(get_args(RepliedMessageAuthor))
 _PERMANENT_STEER_REFUSAL_CODES = frozenset({"invalid_body", "not_allowed", "wrong_sender"})
 
@@ -174,18 +177,19 @@ def _encode_wire_replied_message(replied: RepliedMessage) -> dict[str, Any]:
 def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[str, Any] | None]:
     """Validate protocol 1 ``tasks.steer`` bounds before sending so invalid guidance settles as refused."""
 
+    max_text_chars, max_attachments = _tasks_steer_limits()
     text = str(steering.guidance_text or "")
     if not text:
         return "Mid-turn guidance cannot be empty, so this message was not sent.", None
-    if len(text) > _MAX_GUIDANCE_TEXT_CHARS:
+    if len(text) > max_text_chars:
         return (
             f"Mid-turn guidance is too long ({len(text)} characters; maximum is "
-            f"{_MAX_GUIDANCE_TEXT_CHARS}), so this message was not sent.",
+            f"{max_text_chars}), so this message was not sent.",
             None,
         )
-    if len(steering.attachments) > _MAX_GUIDANCE_ATTACHMENTS:
+    if len(steering.attachments) > max_attachments:
         return (
-            f"Mid-turn guidance cannot include more than {_MAX_GUIDANCE_ATTACHMENTS} "
+            f"Mid-turn guidance cannot include more than {max_attachments} "
             "attachments, so this message was not sent.",
             None,
         )
@@ -321,20 +325,22 @@ class GatewayThreadGuidance:
                 await self._send_and_settle(held, notify=True)
 
     async def _send_and_settle(self, held: HeldGuidanceRecord, *, notify: bool) -> _Attempt:
-        attempt = await self._attempt(held)
-        await self._settle(held, attempt, notify=notify)
-        return attempt
-
-    async def _attempt(self, held: HeldGuidanceRecord) -> _Attempt:
+        # CON-8: Hold _in_flight across BOTH _attempt and _settle so retry_held() cannot race
+        # release_guidance() and emit a duplicate refusal/finished notice.
         if held.correlation_id in self._in_flight:
             return _Attempt(GuidanceDelivery.UNCONFIRMED)
         self._in_flight.add(held.correlation_id)
         try:
-            if await self._earlier_held(held):
-                return _Attempt(GuidanceDelivery.UNCONFIRMED)
-            return await self._send_attempt(held)
+            attempt = await self._attempt(held)
+            await self._settle(held, attempt, notify=notify)
+            return attempt
         finally:
             self._in_flight.discard(held.correlation_id)
+
+    async def _attempt(self, held: HeldGuidanceRecord) -> _Attempt:
+        if await self._earlier_held(held):
+            return _Attempt(GuidanceDelivery.UNCONFIRMED)
+        return await self._send_attempt(held)
 
     async def _send_attempt(self, held: HeldGuidanceRecord) -> _Attempt:
         target = await asyncio.to_thread(self._requests.get, held.target_correlation_id)
@@ -565,14 +571,27 @@ class GatewayThreadGuidance:
             await self._notify(held, self._unused_notice(held, attempt))
 
     def _unused_notice(self, held: HeldGuidanceRecord, attempt: _Attempt) -> str:
-        quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
+        # COR-3: Guard malformed steering_json so settling corrupt rows still notifies cleanly
+        # without aborting deliver() or retry_held().
+        quoted: str | None = None
+        try:
+            quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
+        except (ValidationError, ValueError):
+            quoted = None
         if attempt.outcome == GuidanceDelivery.REQUEST_FINISHED:
+            if quoted:
+                return (
+                    f"Your request in this thread finished before your message “{quoted}” "
+                    "reached it, so the message was not used. Send it again to start a new request."
+                )
             return (
-                f"Your request in this thread finished before your message “{quoted}” "
-                "reached it, so the message was not used. Send it again to start a new request."
+                "Your request in this thread finished before your earlier message reached it, "
+                "so the message was not used. Send it again to start a new request."
             )
         reason = str(attempt.message or "").strip()
-        return f"Your message “{quoted}” was not passed to your request. {reason}".strip()
+        if quoted:
+            return f"Your message “{quoted}” was not passed to your request. {reason}".strip()
+        return f"Your earlier message was not passed to your request. {reason}".strip()
 
     async def _notify(self, held: HeldGuidanceRecord, text: str) -> None:
         session = await asyncio.to_thread(self._sessions.get_session, held.session_key)
@@ -722,6 +741,7 @@ def _excerpt(text: str | None, limit: int = 80) -> str:
 
 __all__ = [
     "ACCEPTED_TEXT",
+    "DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS",
     "GUIDANCE_MESSAGE_TYPE",
     "GatewayThreadGuidance",
     "GatewayThreadGuidanceSettings",

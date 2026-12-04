@@ -11,10 +11,11 @@ Already handled elsewhere: the schedule store deletes one-time schedules once
 their last run ends and schedules past their end date, and a disabled or
 removed person's schedules do not run (``task_context_runtime.inactive_owner``).
 
-First, ``check_schedules`` ends the work of everyone disabled or removed
-(``custom_agents.person_departure_runtime.settle_departed_people``): their
-own schedules and their per-person system schedules are deleted, and the
-runtime's team schedules they owned move to another active administrator.
+First, ``check_schedules`` reads ``team_services``'s latest recorded departure
+sweep summary (``custom_agents.person_departure_runtime.read_latest_departure_sweep_summary``)
+without mutating departed-person records — ``team_services`` owns settling
+disabled/removed people and purging expired holds at startup and on its periodic
+upkeep sweeps.
 Then the rules, using the gateway's copy of the team's people
 (``access_control.people_directory``) and ``agent.schedule_maintenance.
 stale_schedules`` settings:

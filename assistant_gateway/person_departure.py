@@ -346,6 +346,13 @@ class GatewayPersonDeparture:
         departures.delete_held_rows(hold.team_id, hold.person_id)
         departures.mark_purged(hold.team_id, hold.person_id, at=self._clock.now_utc())
 
+    def clear_purged_hold(self, person_id: str) -> None:
+        """Delete a stale ``purged_at`` hold row under ``person_departure_lock`` when re-adding a person (CON-1)."""
+
+        departures = self._departures()
+        with departures.person_departure_lock(self._team_id, person_id):
+            departures.clear_purged_hold(self._team_id, person_id)
+
     def held(self, person_id: str) -> HeldPersonData | None:
         hold = self._departures().hold_of(self._team_id, person_id)
         if hold is None:
@@ -354,7 +361,12 @@ class GatewayPersonDeparture:
             hold_until=hold.hold_until, restored=hold.restored_at is not None, purged=hold.purged_at is not None
         )
 
-    def restore(self, person_id: str) -> HeldPersonData:
+    def restore(
+        self,
+        person_id: str,
+        *,
+        on_folder_restored: Callable[[], None] | None = None,
+    ) -> HeldPersonData:
         departures = self._departures()
         with departures.person_departure_lock(self._team_id, person_id):
             hold = departures.hold_of(self._team_id, person_id)
@@ -390,6 +402,22 @@ class GatewayPersonDeparture:
                     hold_until=hold.hold_until,
                     problem=f"Their held folder could not be moved back ({exc}).",
                 )
+            if on_folder_restored is not None:
+                try:
+                    on_folder_restored()
+                except BaseException:
+                    # CON-9 / C37: roll back the restored folder before releasing person_departure_lock
+                    # and without marking restored_at so the person stays cleanly removed and restorable.
+                    if moved:
+                        try:
+                            hold_folder(self._layout, person_id)
+                        except Exception:
+                            logger.exception(
+                                "Could not roll back a restored person folder after identity restore failed. "
+                                "event=person_folder_restore_rollback_failed person_id=%s",
+                                person_id,
+                            )
+                    raise
             departures.mark_restored(self._team_id, person_id, at=now)
             return HeldPersonData(hold_until=hold.hold_until, restored=True, folder_moved=moved)
 

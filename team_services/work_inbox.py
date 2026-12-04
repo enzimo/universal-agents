@@ -375,11 +375,18 @@ class TeamWorkInbox:
             and isinstance(body, Mapping)
             and body.get("refused_kind") == "task.steer"
         ):
-            # Step 8 C03: a holder refused a person's accepted guidance; the person is told once
-            # (team_services.person_steering). A failure raises, so the refusal is delivered again.
+            # Step 8 C03 / SEC-4: a holder refused a person's accepted guidance; pass the
+            # verified frame issuer agent so forged refusals from other hosts/agents are ignored.
+            raw_sender = delivery.verified.frame.issuer.agent
+            sender_agent_id = (
+                raw_sender.strip()
+                if isinstance(raw_sender, str) and raw_sender.strip()
+                else None
+            )
             await self._person_steering.notify_refused(
                 refused_message_id=str(body.get("refused_message_id") or ""),
                 reason=str(body.get("reason") or ""),
+                sender_agent_id=sender_agent_id,
             )
         return self._replay_ledger.record_standalone(delivery.admission)
 

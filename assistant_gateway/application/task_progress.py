@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from assistant_gateway.application.local_responses import (
     GatewayLocalResponseFactory,
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import (
+    GatewayDeliveryRefLookup,
     GatewayIdGenerator,
     GatewayMessageServerReconnecting,
 )
@@ -44,23 +45,12 @@ TASK_STATUS_RECONNECTING_TEXT = (
 )
 
 
-class GatewayProgressDeliveryRefs(Protocol):
-    """Opaque delivery references for matching a conversation's chat session."""
-
-    def ref(self, session_key: str) -> str: ...
-
-
 @dataclass(frozen=True)
 class GatewayTaskProgressSettings:
     """Stable configuration required by progress-status requests."""
 
-    instance_name: str
-    response_route: str
-    manager_named_agent_type: str
-    request_timezone: str
     default_session_key: str
     default_owner_canonical_user_id: str
-    timeout_seconds: float
 
 
 @dataclass(frozen=True)
@@ -85,7 +75,7 @@ class GatewayTaskProgressService:
         id_generator: GatewayIdGenerator,
         local_responses: GatewayLocalResponseFactory,
         team_commands: GatewayTeamCommandService,
-        delivery_refs: GatewayProgressDeliveryRefs | None = None,
+        delivery_refs: GatewayDeliveryRefLookup | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings

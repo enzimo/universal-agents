@@ -21,9 +21,7 @@ message came in (``ArrivalRoute``):
   refused and the task is sent a failure. Credential forms fail closed.
   Replies, questions, notifications and statuses are delivered, and a late
   guidance answer settles its held copy.
-- the operational subject: dropped, as on arrival. Agents' messages to each
-  other carry the request's correlation too, and are never shown to a person.
-- on either route, an agent status message is ignored, as on arrival: who
+- an agent status message is ignored, as on arrival: who
   leads and who is live comes from the team's records (``team_view``).
 - the gateway's own notice (``queue_response`` with ``ArrivalRoute.GATEWAY``):
   not passed on. Had it come after the close, nothing would have queued it.
@@ -54,13 +52,11 @@ order rather than hold every person's replies. Later messages for the request
 then do not wait for that pass again: one has already gone ahead of it. Nor do
 they wait while a leftover is tried again after a failure (see "Failures"): it
 has lost its place, as a message that fails on arrival does. So one pass holds
-the route at most once, for at most the bound. Two cases are not ordered,
+the route at most once, for at most the bound. One case is not ordered,
 because nothing a person sees depends on it:
 
 - a message that a newly opened wait of the same request takes goes to that
-  wait at once (another consumer);
-- an operational message that no wait takes only updates the team lead's
-  status (ordered by its own timestamp) or is dropped.
+  wait at once (another consumer).
 
 Waiting on a pass never links the tasks (``asyncio.wait``): cancelling a held
 message leaves the pass running, and a cancelled or failed pass raises nothing

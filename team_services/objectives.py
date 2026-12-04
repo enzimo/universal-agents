@@ -81,7 +81,7 @@ from custom_messages.contracts.control_v1 import (
     OBJECTIVE_PART_SCHEDULE,
     OBJECTIVE_PART_TASK,
 )
-from custom_messages.enums import ObjectiveStatus, ProgressState
+from custom_messages.enums import ObjectiveStatus, ProgressState, SystemScheduleKind
 from custom_messages.records.objectives import (
     ObjectiveHeartbeatLink,
     ObjectiveRecord,
@@ -106,11 +106,12 @@ from custom_agents.schedule_management import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
+    is_system_managed_schedule,
 )
+from custom_agents.person_schedule_controls import schedule_owned_by
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
 from storage.objective_repository import ObjectiveRepository, ObjectiveView
 from storage.objective_work_repository import ObjectiveWorkRepository
-from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
 from storage.plan_repository import PlanRepository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.outcomes import CommandOnce
@@ -121,20 +122,23 @@ from team_services.people import (
 )
 from team_services.service import OperationFamily
 from team_services.tasks import TeamTaskStopper
+from team_services.wire_helpers import (
+    AGENT_TYPE_RE as _AGENT_TYPE_RE,
+    RECORD_ID_RE as _RECORD_ID_RE,
+    message_reply as _message_reply,
+    utc as _utc,
+)
 
 OBJECTIVE_CONTROL_ACTIONS = ("pause", "resume", "stop", "abandon", "delete")
 OBJECTIVE_KINDS = ("objectives.list", *(f"objectives.{action}" for action in OBJECTIVE_CONTROL_ACTIONS))
 SIDE_BY_SIDE_KINDS = frozenset(OBJECTIVE_KINDS)
 
 _LEAD_HOST_ROLE = "lead_host"
-_MAX_MESSAGE_CHARS = 500
 _MAX_TITLE_CHARS = 16384
 _MAX_INCOMPLETE = 50
 _MAX_RECEIPTS = 50
 _ITEM_OVERFLOW_RESERVE_BYTES = 2048
 
-_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-_AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 _TEAM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 
 _TERMINAL_STATUS_VALUES = frozenset(
@@ -185,27 +189,6 @@ def available_objective_actions(status: ObjectiveStatus) -> list[str]:
     }:
         return ["delete"]
     return ["pause", "stop", "abandon", "delete"]
-
-
-def _short_text(text: str, *, max_len: int = _MAX_MESSAGE_CHARS) -> str:
-    cleaned = " ".join(str(text or "").split()).strip()
-    if len(cleaned) <= max_len:
-        return cleaned
-    return cleaned[: max_len - 3] + "..."
-
-
-def _message_reply(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
-    reply: dict[str, Any] = {"outcome": outcome, **extra}
-    short = _short_text(message)
-    if short:
-        reply["message"] = short
-    return reply
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
 
 
 def _wire_timestamp(raw: Optional[str], *, fallback: Optional[datetime] = None) -> Optional[str]:
@@ -296,6 +279,7 @@ class _TeamPersonLinkSwitch:
     logger: logging.Logger
     authority_mode: ScheduleMutationAuthorityMode = ScheduleMutationAuthorityMode.AUTHENTICATED_GATEWAY_USER
     actor_principal_id: Optional[str] = None
+    may_change_system_schedule: Optional[Callable[[CommandPerson], bool]] = None
 
     def switch_schedule(
         self, objective_id: str, link: ObjectiveScheduleLink, enabled: bool
@@ -305,6 +289,40 @@ class _TeamPersonLinkSwitch:
         schedule = self.schedule_store.get_scheduled_message(link.schedule_id)
         if schedule is None:
             return LinkSwitchResult.MISSING
+        if not schedule_owned_by(schedule, person_id=self.person.person_id, action=PRIVATE_UPDATE):
+            self.logger.warning(
+                "Objective control refused to mutate a schedule not owned by the caller. "
+                "event=team_objective_schedule_ownership_refused "
+                "objective_id=%s schedule_id=%s person_id=%s",
+                objective_id,
+                link.schedule_id,
+                self.person.person_id,
+            )
+            return LinkSwitchResult.FAILED
+        is_own_objective_work_schedule = (
+            getattr(schedule, "system_schedule_kind", None) == SystemScheduleKind.OBJECTIVE_WORK_SESSION
+            and str(getattr(schedule, "objective_id", None) or "").strip() == objective_id
+        )
+        if (
+            is_system_managed_schedule(schedule)
+            and not is_own_objective_work_schedule
+            and self.authority_mode != ScheduleMutationAuthorityMode.TRUSTED_RUNTIME
+        ):
+            allowed = (
+                self.may_change_system_schedule(self.person)
+                if self.may_change_system_schedule is not None
+                else False
+            )
+            if not allowed:
+                self.logger.warning(
+                    "Objective control left a protected system schedule alone. "
+                    "event=team_objective_system_schedule_skipped "
+                    "objective_id=%s schedule_id=%s person_id=%s",
+                    objective_id,
+                    link.schedule_id,
+                    self.person.person_id,
+                )
+                return LinkSwitchResult.SKIPPED
         operation = (
             ScheduleMutationOperation.ENABLE if enabled else ScheduleMutationOperation.DISABLE
         )
@@ -621,6 +639,7 @@ class ObjectiveOperations:
         objective_work_repository: Optional[ObjectiveWorkRepository] = None,
         schedule_store: Optional[ScheduleStore] = None,
         heartbeat_store: Optional[HeartbeatStore] = None,
+        may_change_system_schedule: Optional[Callable[[CommandPerson], bool]] = None,
         blobs: Any = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: Optional[logging.Logger] = None,
@@ -636,6 +655,7 @@ class ObjectiveOperations:
         self._people = people
         self._schedule_store = schedule_store
         self._heartbeat_store = heartbeat_store
+        self._may_change_system_schedule = may_change_system_schedule
         self._blobs = blobs
         self._clock = clock
         self._logger = logger or logging.getLogger(__name__)
@@ -668,21 +688,38 @@ class ObjectiveOperations:
     # -- Caller resolution ------------------------------------------------------------
 
     def _list_person(self, verified: VerifiedFrame) -> _ListCaller:
-        """Resolve caller for ``objectives.list`` (gateway ``command`` or ``lead_host`` ``root_task``; C18)."""
+        """Resolve caller for ``objectives.list`` (gateway ``command`` or ``lead_host`` ``root_task``; C18, SEC-1, SEC-5)."""
 
         authority = verified.authority
         certificate = verified.certificate
+        session = verified.session
         if (
             authority is not None
             and certificate is not None
             and _LEAD_HOST_ROLE in certificate.roles
             and authority.token.bound_to.type == ROOT_TASK_BINDING
         ):
+            if session is None or session.agent_role != "lead":
+                return _ListCaller(
+                    from_lead_host=True,
+                    person=None,
+                    reason="Only the team lead agent may list Objectives with a root task token.",
+                    person_id=None,
+                )
             person_ref = authority.token.person
-            if person_ref is None or not str(person_ref).strip():
-                # System root tasks on lead_host carry person=None and see team Objectives only.
+            if not isinstance(person_ref, str) or not person_ref.strip():
+                # System root tasks on lead_host omit person (pydantic.MISSING / None) and
+                # carry schedule_id; they see team Objectives only.
+                schedule_id = authority.token.schedule_id
+                if not isinstance(schedule_id, str) or not schedule_id.strip():
+                    return _ListCaller(
+                        from_lead_host=True,
+                        person=None,
+                        reason="A system root task token must name its schedule.",
+                        person_id=None,
+                    )
                 return _ListCaller(from_lead_host=True, person=None, reason="", person_id=None)
-            now = self._people.person_by_ref(str(person_ref))
+            now = self._people.person_by_ref(person_ref.strip())
             if now is None:
                 return _ListCaller(
                     from_lead_host=True,
@@ -709,33 +746,6 @@ class ObjectiveOperations:
             person=check.person,
             reason=check.reason,
             person_id=check.person_id,
-        )
-
-    def _command_once(
-        self,
-        verified: VerifiedFrame,
-        person_id: str,
-        *,
-        key_taken: Callable[[OutcomeKeyTaken], dict[str, Any]],
-        not_stored: dict[str, Any],
-    ) -> CommandOnce:
-        outcome = CommandOutcome(
-            team_id=self._team_id,
-            retry_key=str(verified.raw["idempotency_key"]),
-            person_id=person_id,
-            kind=verified.frame.kind,
-            body_digest=str(verified.raw["body_digest"]),
-            now=self._clock(),
-            reply_for=lambda reply: reply,
-            logger=self._logger,
-        )
-        return CommandOnce(
-            self._custody_repository,
-            outcome,
-            reply_from_receipt=lambda reply: reply,
-            key_taken=key_taken,
-            not_stored=not_stored,
-            logger=self._logger,
         )
 
     # -- objectives.list --------------------------------------------------------------
@@ -800,21 +810,23 @@ class ObjectiveOperations:
         horizons: set[str],
         include_closed: bool,
     ) -> tuple[list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]], int]:
+        sorted_statuses = sorted(statuses) if statuses else None
+        sorted_horizons = sorted(horizons) if horizons else None
         if caller.from_lead_host:
             view = ObjectiveView(
                 person_id=caller.person.person_id if caller.person is not None else None
             )
-            listed = self._objective_repository.list_objectives(
-                limit=100,
+            listed, total = self._objective_repository.list_objectives_page(
+                limit=limit,
+                offset=offset,
                 owner_agent_id=self._manager.durable_manager_scope_id(),
-                statuses=sorted(statuses) if statuses else None,
-                horizons=sorted(horizons) if horizons else None,
+                statuses=sorted_statuses,
+                horizons=sorted_horizons,
                 include_closed=include_closed,
                 view=view,
             )
-            total = len(listed)
             page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
-            for entry in listed[offset : offset + limit]:
+            for entry in listed:
                 record = self._manager.get_objective(entry.objective_id)
                 if record is None:
                     continue
@@ -829,32 +841,26 @@ class ObjectiveOperations:
 
         assert caller.person is not None
         person = caller.person
-        discovered = self._manager.list_user_owned_objectives(
+        discovered, total = self._objective_repository.list_objectives_for_user_page(
             owner_canonical_user_id=person.person_id,
             team_id=self._team_id,
-            limit=500,
+            limit=limit,
+            offset=offset,
             include_closed=include_closed,
+            statuses=sorted_statuses,
+            horizons=sorted_horizons,
         )
-        filtered: list[ObjectiveRecord] = []
-        for item in discovered:
+        page = []
+        for candidate in discovered:
             decision = private_access(
                 person_id=person.person_id,
-                owner_id=item.owner_canonical_user_id,
+                owner_id=candidate.owner_canonical_user_id,
                 resource_type=RESOURCE_OBJECTIVE,
-                resource_id=item.objective_id,
+                resource_id=candidate.objective_id,
                 action=PRIVATE_READ,
             )
             if not decision.allowed:
                 continue
-            if statuses and item.status.value not in statuses:
-                continue
-            if horizons and item.horizon.value not in horizons:
-                continue
-            filtered.append(item)
-
-        total = len(filtered)
-        page = []
-        for candidate in filtered[offset : offset + limit]:
             adopted = self._manager.get_user_owned_objective(
                 candidate.objective_id,
                 owner_canonical_user_id=person.person_id,
@@ -1203,14 +1209,18 @@ class ObjectiveOperations:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
         once: Optional[CommandOnce] = None
         if check.person_id is not None:
-            once = self._command_once(
+            once = CommandOnce.for_frame(
+                self._custody_repository,
                 verified,
-                check.person_id,
+                team_id=self._team_id,
+                person_id=check.person_id,
+                clock=self._clock,
                 key_taken=lambda error: _message_reply("runtime_error", str(error)),
                 not_stored=_message_reply(
                     "runtime_error",
                     "The Objective change could not be recorded. Refresh Objectives before trying again.",
                 ),
+                logger=self._logger,
             )
             stored = await asyncio.to_thread(once.stored_reply)
             if stored is not None:
@@ -1253,20 +1263,43 @@ class ObjectiveOperations:
         if prepared.reply is not None:
             reply = prepared.reply
             body_model(f"{kind}.reply")[0].validate_python(reply)
-            return await asyncio.to_thread(self._store_control_reply, once, reply)
+            if once is None:
+                return reply
+            return await asyncio.to_thread(
+                once.store_applied,
+                reply,
+                log_event="team_objective_reply_not_stored",
+            )
 
         assert prepared.outcome is not None
         outcome = prepared.outcome
         receipts: list[dict[str, Any]] = []
         if action in _ACTIONS_THAT_STOP_WORK:
             _target_status, default_summary = _CONTROL_TARGETS[action]
-            receipts = await self._stopper.stop_by_objective(
-                objective_id,
-                person=check.person,
-                command_id=request_id,
-                reason=reason or default_summary,
-                linked_task_ids=_objective_linked_task_ids(outcome.objective),
-            )
+            try:
+                receipts = await self._stopper.stop_by_objective(
+                    objective_id,
+                    person=check.person,
+                    command_id=request_id,
+                    reason=reason or default_summary,
+                    linked_task_ids=_objective_linked_task_ids(outcome.objective),
+                )
+            except Exception:
+                self._logger.exception(
+                    "Objective control failed while stopping active tasks; caller may retry safely. "
+                    "event=team_objective_stop_tasks_failed team=%s person=%s action=%s objective_id=%s request_id=%s",
+                    self._team_id,
+                    check.person.person_id,
+                    action,
+                    objective_id,
+                    request_id,
+                )
+                reply = _message_reply(
+                    "runtime_error",
+                    f"Active work for Objective {objective_id} could not be stopped yet. Try again shortly.",
+                )
+                body_model(f"{kind}.reply")[0].validate_python(reply)
+                return reply
 
         incomplete = _parse_incomplete_items(outcome.incomplete)
         for receipt in receipts:
@@ -1299,7 +1332,13 @@ class ObjectiveOperations:
             "receipts": receipts[:_MAX_RECEIPTS],
         }
         body_model(f"{kind}.reply")[0].validate_python(reply)
-        return await asyncio.to_thread(self._store_control_reply, once, reply)
+        if once is None:
+            return reply
+        return await asyncio.to_thread(
+            once.store_applied,
+            reply,
+            log_event="team_objective_reply_not_stored",
+        )
 
     def _apply_control_locked(
         self,
@@ -1336,12 +1375,25 @@ class ObjectiveOperations:
                     reply=_message_reply("not_allowed", decision.reason or "You cannot change this Objective.")
                 )
             current_version = _whole_record_digest(objective)
+            target_status, default_summary = _CONTROL_TARGETS[action]
+            active_op = self._objective_repository.get_control_operation(self._team_id, objective_id)
+            same_control_retry = (
+                active_op is not None
+                and active_op.action == action
+                and active_op.request_id == request_id
+                and active_op.person_id == person.person_id
+                and active_op.seen_version == seen_version
+                and (
+                    objective.status == target_status
+                    or (action == "delete" and objective.status == ObjectiveStatus.DELETED)
+                )
+            )
             same_delete_retry = (
                 action == "delete"
                 and objective.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
                 and objective.deletion_operation_id == request_id
             )
-            if seen_version != current_version and not same_delete_retry:
+            if seen_version != current_version and not (same_control_retry or same_delete_retry):
                 return _PreparedControl(
                     reply=_message_reply(
                         "changed_since_read",
@@ -1373,7 +1425,6 @@ class ObjectiveOperations:
                     )
                 )
 
-            target_status, default_summary = _CONTROL_TARGETS[action]
             offered = action in available_objective_actions(objective.status)
             if not offered and target_status != objective.status:
                 self._logger.info(
@@ -1392,6 +1443,18 @@ class ObjectiveOperations:
                     )
                 )
 
+            # COR-1 / CON-2: record the active control operation inside the lifecycle lock before
+            # mutating status so timeout/crash retries under the same (action, request_id, seen_version)
+            # converge idempotently instead of caching changed_since_read.
+            self._objective_repository.record_control_operation(
+                self._team_id,
+                objective.objective_id,
+                action=action,
+                request_id=request_id,
+                person_id=person.person_id,
+                seen_version=seen_version,
+                updated_at=_utc(self._clock()).isoformat(),
+            )
             deleting = action == "delete"
             outcome = apply_objective_lifecycle(
                 self._manager,
@@ -1408,6 +1471,7 @@ class ObjectiveOperations:
                     schedule_store=self._schedule_store,
                     heartbeat_store=self._heartbeat_store,
                     logger=self._logger,
+                    may_change_system_schedule=self._may_change_system_schedule,
                 ),
             )
             if outcome is None:
@@ -1429,6 +1493,9 @@ class ObjectiveOperations:
                 waiting = f"Deletion is waiting for controls to finish: {parts}"
 
                 def note_waiting(objective: ObjectiveRecord) -> bool:
+                    # CON-2: never overwrite a completed DELETED tombstone's summary on a racing retry.
+                    if objective.status == ObjectiveStatus.DELETED:
+                        return False
                     if objective.deletion_summary == waiting:
                         return False
                     objective.deletion_summary = waiting
@@ -1449,29 +1516,6 @@ class ObjectiveOperations:
             if deleted is None:
                 raise ObjectiveSaveFailed(objective_id)
             return deleted
-
-    def _store_control_reply(self, once: Optional[CommandOnce], reply: dict[str, Any]) -> dict[str, Any]:
-        if once is None:
-            return reply
-        if reply["outcome"] != "ok":
-            return once.final(reply)
-        try:
-            stored = self._custody_repository.save_command_refusal(once.outcome, reply)
-        except Exception:
-            self._logger.exception(
-                "Could not store an Objective control reply; sending it anyway since the change applied. "
-                "event=team_objective_reply_not_stored team=%s kind=%s retry_key=%s",
-                self._team_id,
-                once.outcome.kind,
-                once.outcome.retry_key,
-            )
-            return reply
-        if stored is None:
-            return reply
-        try:
-            return once.outcome.answer_from(stored)
-        except OutcomeKeyTaken as taken:
-            return _message_reply("runtime_error", str(taken))
 
     # -- Person departure support (A5) ------------------------------------------------
 

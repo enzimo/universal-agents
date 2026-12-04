@@ -6371,13 +6371,31 @@ def build_agent_protocol1_work_bridge(
                     )
                     if admitted_info is not None:
                         for buffered_steer in early_steers:
-                            with contextlib.suppress(DeliveryRefused):
+                            try:
                                 await apply_protocol1_task_steer(
                                     agent,
                                     task_info=admitted_info,
                                     decoded=buffered_steer,
                                     blob_store=resolved_blob_store,
                                     logger=agent_logger,
+                                )
+                            except DeliveryRefused as exc:
+                                agent_logger.warning(
+                                    "Early buffered task.steer was refused on task admission. "
+                                    "event=protocol1_admit_early_steer_refused agent_id=%s task_id=%s steer_id=%s reason=%s",
+                                    agent.id,
+                                    task_request.task_id,
+                                    getattr(buffered_steer, "steer_id", "-"),
+                                    exc,
+                                )
+                            except DeferDelivery as exc:
+                                agent_logger.warning(
+                                    "Early buffered task.steer deferred during task admission; keeping task admitted. "
+                                    "event=protocol1_admit_early_steer_deferred agent_id=%s task_id=%s steer_id=%s reason=%s",
+                                    agent.id,
+                                    task_request.task_id,
+                                    getattr(buffered_steer, "steer_id", "-"),
+                                    exc,
                                 )
                 if not emit_claim_on_admit:
                     on_admitted()

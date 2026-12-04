@@ -209,13 +209,31 @@ class PersonSteeringService:
 
     # -- refusals -----------------------------------------------------------------------
 
-    async def notify_refused(self, *, refused_message_id: str, reason: str) -> bool:
+    async def notify_refused(
+        self,
+        *,
+        refused_message_id: str,
+        reason: str,
+        sender_agent_id: Optional[str] = None,
+    ) -> bool:
         """Tell the person a holder refused their accepted guidance; False when it was not one, or told already."""
 
         record = await asyncio.to_thread(
             self._repository.person_steer_for_message, self._team_id, refused_message_id
         )
         if record is None:
+            return False
+        if sender_agent_id != record.holder_agent_id:
+            self._logger.warning(
+                "Ignored a task.steer refusal from a sender other than the recorded holder. "
+                "event=team_person_steer_refusal_wrong_sender team=%s steer_id=%s task_id=%s "
+                "expected_holder=%s sender_agent_id=%s",
+                self._team_id,
+                record.steer_id,
+                record.task_id,
+                record.holder_agent_id,
+                sender_agent_id,
+            )
             return False
         self._logger.warning(
             "A holder refused a person's accepted guidance; telling the person. "

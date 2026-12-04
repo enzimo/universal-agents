@@ -48,6 +48,13 @@ class GatewaySecureBrokerRefusal(RuntimeError):
 
 
 @runtime_checkable
+class GatewayDeliveryRefLookup(Protocol):
+    """Opaque delivery references of the gateway's chat sessions."""
+
+    def ref(self, session_key: str) -> str: ...
+
+
+@runtime_checkable
 class GatewayClock(Protocol):
     """Provide timezone-aware current time to gateway use cases."""
 

@@ -36,7 +36,7 @@ from storage.operation_outcomes import (
     StoredOutcome,
     ensure_outcome_table,
     purge_expired,
-    save_refusal,
+    save_outcome,
     stored_outcome,
 )
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
@@ -1081,14 +1081,19 @@ class TeamCustodyRepository:
         with self._connect() as conn:
             return stored_outcome(conn, self.dialect, command_outcome.team_id, command_outcome.retry_key)
 
-    def save_command_refusal(
+    def save_command_outcome(
         self, command_outcome: CommandOutcome, reply: dict[str, Any]
     ) -> Optional[StoredOutcome]:
         with self._connect() as conn:
             conn.begin_write()
-            stored = save_refusal(conn, self.dialect, command_outcome, reply)
+            stored = save_outcome(conn, self.dialect, command_outcome, reply)
             conn.commit()
             return stored
+
+    def save_command_refusal(
+        self, command_outcome: CommandOutcome, reply: dict[str, Any]
+    ) -> Optional[StoredOutcome]:
+        return self.save_command_outcome(command_outcome, reply)
 
     def purge_command_outcomes(self, now: datetime) -> int:
         with self._connect() as conn:
@@ -3270,11 +3275,13 @@ class TeamCustodyRepository:
         with self._connect() as conn:
             conn.begin_write()
             try:
-                command_outcome.raise_if_stored(conn, self.dialect)
+                # Lock the custody row FIRST so concurrent PostgreSQL retries on the same
+                # task serialize before checking stored outcomes (CON-6).
                 row = self._select_one(conn, team_id, task_id, for_update=True)
+                command_outcome.raise_if_stored(conn, self.dialect)
                 if row is None:
                     raise PersonSteerRefused("not_started", None)
-                if row.is_terminal:
+                if row.is_terminal or row.stop_requested:
                     raise PersonSteerRefused("request_finished", row)
                 if (
                     row.state != STATE_CLAIMED

@@ -24,16 +24,22 @@ from storage.read_only import repositories_are_read_only
 from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 
 import contextlib
-import hashlib
 import logging
 import sqlite3
-import threading
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Protocol
 
-from id_generation import new_id
+from storage.db_locks import (
+    DEFAULT_LOCK_POLL_SECONDS,
+    acquire_pg_advisory_lease,
+    acquire_sqlite_lease,
+    ensure_sqlite_lease_table,
+    make_lock_key,
+    reentrant_lock_guard,
+    release_pg_advisory_lease,
+    release_sqlite_lease,
+)
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -98,24 +104,32 @@ class ObjectiveView:
     person_id: Optional[str]
 
 
+@dataclass(frozen=True)
+class ObjectiveControlOperation:
+    """In-flight or last-applied gateway Objective control operation for idempotent retries (COR-1, CON-2)."""
+
+    team_id: str
+    objective_id: str
+    action: str
+    request_id: str
+    person_id: str
+    seen_version: str
+    updated_at: str
+
+
 class ObjectiveLifecycleLockTimeout(TimeoutError):
     """Raised when a cross-process Objective lifecycle lock cannot be acquired in time."""
 
 
-_HELD_LIFECYCLE_LOCKS = threading.local()
-_LIFECYCLE_LOCK_POLL_SECONDS = 0.02
+_LIFECYCLE_LOCK_POLL_SECONDS = DEFAULT_LOCK_POLL_SECONDS
 _DEFAULT_LIFECYCLE_LOCK_TIMEOUT_SECONDS = 15.0
 _DEFAULT_LIFECYCLE_LOCK_LEASE_SECONDS = 30.0
+_LIFECYCLE_LOCK_TABLE = "objective_lifecycle_locks"
+_LIFECYCLE_LOCK_NAMESPACE = "objective_lifecycle"
 
 
 def _lifecycle_lock_token(team_id: str, objective_id: str) -> str:
-    team = str(team_id or "").strip() or "default"
-    return f"{team}::{objective_id}"
-
-
-def _pg_advisory_key(lock_key: str) -> int:
-    digest = hashlib.blake2b(f"ua:objective_lifecycle:{lock_key}".encode("utf-8"), digest_size=8).digest()
-    return int.from_bytes(digest, "big", signed=True)
+    return make_lock_key(team_id, objective_id)
 
 
 class ObjectiveRepository(Protocol):
@@ -160,7 +174,20 @@ class ObjectiveRepository(Protocol):
         horizons: Optional[List[str]] = None,
         include_closed: bool = False,
         view: Optional[ObjectiveView] = None,
+        offset: int = 0,
     ) -> List[ObjectiveListRecord]: ...
+
+    def list_objectives_page(
+        self,
+        *,
+        limit: int,
+        offset: int = 0,
+        owner_agent_id: str,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+        include_closed: bool = False,
+        view: Optional[ObjectiveView] = None,
+    ) -> tuple[List[ObjectiveListRecord], int]: ...
 
     def get_objective_for_user(
         self,
@@ -177,7 +204,22 @@ class ObjectiveRepository(Protocol):
         team_id: str,
         limit: int = 100,
         include_closed: bool = False,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+        offset: int = 0,
     ) -> List[ObjectiveRecord]: ...
+
+    def list_objectives_for_user_page(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        include_closed: bool = False,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+    ) -> tuple[List[ObjectiveRecord], int]: ...
 
     def list_team_objectives(
         self,
@@ -185,6 +227,24 @@ class ObjectiveRepository(Protocol):
         team_id: str,
         include_closed: bool = False,
     ) -> List[ObjectiveRecord]: ...
+
+    def get_control_operation(
+        self,
+        team_id: str,
+        objective_id: str,
+    ) -> Optional[ObjectiveControlOperation]: ...
+
+    def record_control_operation(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        action: str,
+        request_id: str,
+        person_id: str,
+        seen_version: str,
+        updated_at: str,
+    ) -> None: ...
 
     @contextlib.contextmanager
     def objective_lifecycle_lock(
@@ -308,13 +368,19 @@ class _RelationalObjectiveRepository:
             ON objectives(root_conversation_id)
             """
         )
+        if self._dialect is SQLITE:
+            ensure_sqlite_lease_table(conn, _LIFECYCLE_LOCK_TABLE)
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS objective_lifecycle_locks (
-                lock_key TEXT PRIMARY KEY,
-                owner_token TEXT NOT NULL,
-                acquired_at DOUBLE PRECISION NOT NULL,
-                expires_at DOUBLE PRECISION NOT NULL
+            CREATE TABLE IF NOT EXISTS objective_control_operations (
+                team_id TEXT NOT NULL,
+                objective_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                person_id TEXT NOT NULL,
+                seen_version TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, objective_id)
             )
             """
         )
@@ -538,6 +604,79 @@ class _RelationalObjectiveRepository:
             ).fetchone()
         return ObjectiveRecord.model_validate_json(row[0]) if row else None
 
+    def _objective_filter_clauses(
+        self,
+        *,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+        include_closed: bool = False,
+    ) -> tuple[list[str], list[object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if statuses:
+            placeholders = ",".join(f"{self._dialect.bind}" for _ in statuses)
+            clauses.append(f"AND status IN ({placeholders})")
+            params.extend(statuses)
+        elif not include_closed:
+            placeholders = ",".join(f"{self._dialect.bind}" for _ in self._TERMINAL_STATUSES)
+            clauses.append(f"AND status NOT IN ({placeholders})")
+            params.extend(sorted(self._TERMINAL_STATUSES))
+        if horizons:
+            placeholders = ",".join(f"{self._dialect.bind}" for _ in horizons)
+            clauses.append(f"AND horizon IN ({placeholders})")
+            params.extend(horizons)
+        return clauses, params
+
+    def list_objectives_for_user_page(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        include_closed: bool = False,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+    ) -> tuple[List[ObjectiveRecord], int]:
+        owner = self._require_canonical_owner(owner_canonical_user_id)
+        team = str(team_id or "").strip()
+        if not team:
+            raise ValueError("ObjectiveRepository user access requires team_id.")
+        where_parts = [
+            f"""
+            WHERE owner_canonical_user_id = {self._dialect.bind}
+              AND (team_id = {self._dialect.bind} OR team_id IS NULL OR team_id = '')
+            """
+        ]
+        params: list[object] = [owner, team]
+        filter_clauses, filter_params = self._objective_filter_clauses(
+            statuses=statuses,
+            horizons=horizons,
+            include_closed=include_closed,
+        )
+        where_parts.extend(filter_clauses)
+        params.extend(filter_params)
+        where_sql = " ".join(where_parts)
+        safe_limit = max(1, min(int(limit or 100), 500))
+        safe_offset = max(0, int(offset or 0))
+        with self._connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) FROM objectives {where_sql}",
+                tuple(params),
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+            rows = conn.execute(
+                f"""
+                SELECT objective_data
+                FROM objectives
+                {where_sql}
+                ORDER BY updated_at DESC, objective_id ASC
+                LIMIT {self._dialect.bind} OFFSET {self._dialect.bind}
+                """,
+                (*params, safe_limit, safe_offset),
+            ).fetchall()
+        return [ObjectiveRecord.model_validate_json(row[0]) for row in rows], total
+
     def list_objectives_for_user(
         self,
         *,
@@ -545,29 +684,20 @@ class _RelationalObjectiveRepository:
         team_id: str,
         limit: int = 100,
         include_closed: bool = False,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+        offset: int = 0,
     ) -> List[ObjectiveRecord]:
-        owner = self._require_canonical_owner(owner_canonical_user_id)
-        team = str(team_id or "").strip()
-        if not team:
-            raise ValueError("ObjectiveRepository user access requires team_id.")
-        query = [
-            f"""
-            SELECT objective_data
-            FROM objectives
-            WHERE owner_canonical_user_id = {self._dialect.bind}
-              AND (team_id = {self._dialect.bind} OR team_id IS NULL OR team_id = '')
-            """
-        ]
-        params: list[object] = [owner, team]
-        if not include_closed:
-            placeholders = ",".join(f"{self._dialect.bind}" for _ in self._TERMINAL_STATUSES)
-            query.append(f"AND status NOT IN ({placeholders})")
-            params.extend(sorted(self._TERMINAL_STATUSES))
-        query.append(f"ORDER BY updated_at DESC LIMIT {self._dialect.bind}")
-        params.append(max(1, min(int(limit or 100), 500)))
-        with self._connect() as conn:
-            rows = conn.execute(" ".join(query), tuple(params)).fetchall()
-        return [ObjectiveRecord.model_validate_json(row[0]) for row in rows]
+        items, _total = self.list_objectives_for_user_page(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            limit=limit,
+            offset=offset,
+            include_closed=include_closed,
+            statuses=statuses,
+            horizons=horizons,
+        )
+        return items
 
     def list_team_objectives(
         self,
@@ -668,53 +798,57 @@ class _RelationalObjectiveRepository:
             return f"AND {team_only}", []
         return f"AND ({team_only} OR owner_canonical_user_id = {self._dialect.bind})", [person]
 
-    def list_objectives(
+    def list_objectives_page(
         self,
         *,
         limit: int,
+        offset: int = 0,
         owner_agent_id: str,
         statuses: Optional[List[str]] = None,
         horizons: Optional[List[str]] = None,
         include_closed: bool = False,
         view: Optional[ObjectiveView] = None,
-    ) -> List[ObjectiveListRecord]:
+    ) -> tuple[List[ObjectiveListRecord], int]:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
         safe_limit = max(1, min(int(limit or 20), 100))
-        query_parts = [
-            f"""
-            SELECT objective_id, owner_agent_id, owner_agent_name, team_id,
-                   owner_named_agent_type, owner_canonical_user_id,
-                   title, status, horizon, priority,
-                   current_plan_id, root_conversation_id, created_by_task_id,
-                   promoted_from_task_id, created_at, updated_at, objective_data
-            FROM objectives
-            WHERE owner_agent_id = {self._dialect.bind}
-            """
-        ]
+        safe_offset = max(0, int(offset or 0))
+        where_parts = [f"WHERE owner_agent_id = {self._dialect.bind}"]
         params: List[object] = [owner_agent_id]
-        if statuses:
-            placeholders = ",".join(f"{self._dialect.bind}" for _ in statuses)
-            query_parts.append(f"AND status IN ({placeholders})")
-            params.extend(statuses)
-        elif not include_closed:
-            placeholders = ",".join(f"{self._dialect.bind}" for _ in self._TERMINAL_STATUSES)
-            query_parts.append(f"AND status NOT IN ({placeholders})")
-            params.extend(sorted(self._TERMINAL_STATUSES))
-        if horizons:
-            placeholders = ",".join(f"{self._dialect.bind}" for _ in horizons)
-            query_parts.append(f"AND horizon IN ({placeholders})")
-            params.extend(horizons)
+        filter_clauses, filter_params = self._objective_filter_clauses(
+            statuses=statuses,
+            horizons=horizons,
+            include_closed=include_closed,
+        )
+        where_parts.extend(filter_clauses)
+        params.extend(filter_params)
         if view is not None:
             clause, view_params = self._view_clause(view)
-            query_parts.append(clause)
+            where_parts.append(clause)
             params.extend(view_params)
-        query_parts.append(f"ORDER BY updated_at DESC LIMIT {self._dialect.bind}")
-        params.append(safe_limit)
+        where_sql = " ".join(where_parts)
 
         with self._connect() as conn:
-            rows = conn.execute(" ".join(query_parts), tuple(params)).fetchall()
+            total_row = conn.execute(
+                f"SELECT COUNT(*) FROM objectives {where_sql}",
+                tuple(params),
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+            rows = conn.execute(
+                f"""
+                SELECT objective_id, owner_agent_id, owner_agent_name, team_id,
+                       owner_named_agent_type, owner_canonical_user_id,
+                       title, status, horizon, priority,
+                       current_plan_id, root_conversation_id, created_by_task_id,
+                       promoted_from_task_id, created_at, updated_at, objective_data
+                FROM objectives
+                {where_sql}
+                ORDER BY updated_at DESC, objective_id ASC
+                LIMIT {self._dialect.bind} OFFSET {self._dialect.bind}
+                """,
+                (*params, safe_limit, safe_offset),
+            ).fetchall()
 
-        return [
+        records = [
             ObjectiveListRecord(
                 objective_id=row[0],
                 owner_agent_id=row[1],
@@ -736,32 +870,98 @@ class _RelationalObjectiveRepository:
             )
             for row in rows
         ]
+        return records, total
+
+    def list_objectives(
+        self,
+        *,
+        limit: int,
+        owner_agent_id: str,
+        statuses: Optional[List[str]] = None,
+        horizons: Optional[List[str]] = None,
+        include_closed: bool = False,
+        view: Optional[ObjectiveView] = None,
+        offset: int = 0,
+    ) -> List[ObjectiveListRecord]:
+        records, _total = self.list_objectives_page(
+            limit=limit,
+            offset=offset,
+            owner_agent_id=owner_agent_id,
+            statuses=statuses,
+            horizons=horizons,
+            include_closed=include_closed,
+            view=view,
+        )
+        return records
+
+    def get_control_operation(
+        self,
+        team_id: str,
+        objective_id: str,
+    ) -> Optional[ObjectiveControlOperation]:
+        team = str(team_id or "").strip() or "default"
+        p = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT team_id, objective_id, action, request_id, person_id, seen_version, updated_at
+                FROM objective_control_operations
+                WHERE team_id = {p} AND objective_id = {p}
+                """,
+                (team, objective_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return ObjectiveControlOperation(
+            team_id=str(row[0]),
+            objective_id=str(row[1]),
+            action=str(row[2]),
+            request_id=str(row[3]),
+            person_id=str(row[4]),
+            seen_version=str(row[5]),
+            updated_at=str(row[6]),
+        )
+
+    def record_control_operation(
+        self,
+        team_id: str,
+        objective_id: str,
+        *,
+        action: str,
+        request_id: str,
+        person_id: str,
+        seen_version: str,
+        updated_at: str,
+    ) -> None:
+        team = str(team_id or "").strip() or "default"
+        p = self._dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""
+                INSERT INTO objective_control_operations
+                    (team_id, objective_id, action, request_id, person_id, seen_version, updated_at)
+                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+                ON CONFLICT (team_id, objective_id) DO UPDATE SET
+                    action = excluded.action,
+                    request_id = excluded.request_id,
+                    person_id = excluded.person_id,
+                    seen_version = excluded.seen_version,
+                    updated_at = excluded.updated_at
+                """,
+                (team, objective_id, action, request_id, person_id, seen_version, updated_at),
+            )
+            conn.commit()
 
     def _lock_scope_id(self) -> str:
-        return f"{self._dialect.name}:{getattr(self, '_db_path', '') or getattr(self, '_dsn', '')}"
+        return f"objective_lifecycle:{self._dialect.name}:{getattr(self, '_db_path', '') or getattr(self, '_dsn', '')}"
 
     @contextlib.contextmanager
     def _reentrant_lock_guard(self, lock_key: str) -> Iterator[bool]:
         """Track per-thread re-entrancy so nested lock calls do not deadlock."""
 
-        held: dict[tuple[str, str], int] | None = getattr(_HELD_LIFECYCLE_LOCKS, "depths", None)
-        if held is None:
-            held = {}
-            _HELD_LIFECYCLE_LOCKS.depths = held
-        token = (self._lock_scope_id(), lock_key)
-        depth = held.get(token, 0)
-        if depth > 0:
-            held[token] = depth + 1
-            try:
-                yield False
-            finally:
-                held[token] = depth
-            return
-        held[token] = 1
-        try:
-            yield True
-        finally:
-            held.pop(token, None)
+        with reentrant_lock_guard(self._lock_scope_id(), lock_key) as (must_acquire, _slot):
+            yield must_acquire
 
     @contextlib.contextmanager
     def objective_lifecycle_lock(
@@ -805,54 +1005,28 @@ class SqliteObjectiveRepository(_RelationalObjectiveRepository):
             if not must_acquire:
                 yield
                 return
-            owner_token = new_id("objlock")
-            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-            acquired = False
-            while True:
-                now = time.time()
-                expires = now + max(1.0, float(lease_seconds))
-                with self._connect() as conn:
-                    conn.begin_write()
-                    conn.execute(
-                        "DELETE FROM objective_lifecycle_locks WHERE lock_key = ? AND expires_at <= ?",
-                        (lock_key, now),
-                    )
-                    cursor = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO objective_lifecycle_locks
-                            (lock_key, owner_token, acquired_at, expires_at)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (lock_key, owner_token, now, expires),
-                    )
-                    conn.commit()
-                    if cursor.rowcount == 1:
-                        acquired = True
-                        break
-                if time.monotonic() >= deadline:
-                    raise ObjectiveLifecycleLockTimeout(
-                        f"Timed out waiting for Objective lifecycle lock on {objective_id}."
-                    )
-                time.sleep(_LIFECYCLE_LOCK_POLL_SECONDS)
+            lease = acquire_sqlite_lease(
+                self._connect,
+                table_name=_LIFECYCLE_LOCK_TABLE,
+                lock_key=lock_key,
+                owner_prefix="objlock",
+                timeout_seconds=timeout_seconds,
+                lease_seconds=lease_seconds,
+                timeout_exc_cls=ObjectiveLifecycleLockTimeout,
+                timeout_message=f"Timed out waiting for Objective lifecycle lock on {objective_id}.",
+                poll_seconds=_LIFECYCLE_LOCK_POLL_SECONDS,
+            )
             try:
                 yield
             finally:
-                if acquired:
-                    try:
-                        with self._connect() as conn:
-                            conn.begin_write()
-                            conn.execute(
-                                "DELETE FROM objective_lifecycle_locks WHERE lock_key = ? AND owner_token = ?",
-                                (lock_key, owner_token),
-                            )
-                            conn.commit()
-                    except Exception:
-                        self._logger.warning(
-                            "Could not release SQLite Objective lifecycle lock; lease will expire. "
-                            "event=objective_lifecycle_lock_release_failed objective_id=%s",
-                            objective_id,
-                            exc_info=True,
-                        )
+                release_sqlite_lease(
+                    self._connect,
+                    table_name=_LIFECYCLE_LOCK_TABLE,
+                    lock_key=lease.lock_key,
+                    owner_token=lease.owner_token,
+                    logger=self._logger,
+                    event_name="objective_lifecycle_lock_release_failed",
+                )
 
 
 class PostgresObjectiveRepository(_RelationalObjectiveRepository):
@@ -885,35 +1059,24 @@ class PostgresObjectiveRepository(_RelationalObjectiveRepository):
             if not must_acquire:
                 yield
                 return
-            advisory_key = _pg_advisory_key(lock_key)
-            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-            with self._connect() as conn:
-                acquired = False
-                while True:
-                    row = conn.execute(
-                        "SELECT pg_try_advisory_lock(%s)",
-                        (advisory_key,),
-                    ).fetchone()
-                    if row and bool(row[0]):
-                        # C21: Commit immediately so the lock-holder connection never stays
-                        # idle-in-transaction during the yielded critical section; session-level
-                        # advisory locks persist across transaction boundaries until unlock/close.
-                        conn.commit()
-                        acquired = True
-                        break
-                    conn.rollback()
-                    if time.monotonic() >= deadline:
-                        raise ObjectiveLifecycleLockTimeout(
-                            f"Timed out waiting for PostgreSQL Objective lifecycle lock on {objective_id}."
-                        )
-                    time.sleep(_LIFECYCLE_LOCK_POLL_SECONDS)
-                try:
-                    yield
-                finally:
-                    if acquired:
-                        with contextlib.suppress(Exception):
-                            conn.execute("SELECT pg_advisory_unlock(%s)", (advisory_key,))
-                            conn.commit()
+            pg_lease = acquire_pg_advisory_lease(
+                self._connect,
+                namespace=_LIFECYCLE_LOCK_NAMESPACE,
+                lock_key=lock_key,
+                owner_prefix="objlock",
+                timeout_seconds=timeout_seconds,
+                timeout_exc_cls=ObjectiveLifecycleLockTimeout,
+                timeout_message=f"Timed out waiting for PostgreSQL Objective lifecycle lock on {objective_id}.",
+                poll_seconds=_LIFECYCLE_LOCK_POLL_SECONDS,
+            )
+            try:
+                yield
+            finally:
+                release_pg_advisory_lease(
+                    pg_lease,
+                    logger=self._logger,
+                    event_name="objective_lifecycle_lock_release_failed",
+                )
 
 
 def create_objective_repository(

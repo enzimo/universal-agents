@@ -420,11 +420,12 @@ def team_operations(
         HEARTBEAT_SOURCE_ID_PREFIX, config.instance_name
     )
     runtime_state_repo = create_runtime_state_repository(storage_settings=storage, logger=_LOGGER)
+    system_schedule_check = SystemScheduleCheck(config, people)
     schedules = ScheduleOperations(
         schedule_store,
         people,
         _delivery_refs(config),
-        SystemScheduleCheck(config, people),
+        system_schedule_check,
         clock,
         _LOGGER,
         blobs=blob_service,
@@ -612,6 +613,7 @@ def team_operations(
             people=people,
             schedule_store=schedule_store,
             heartbeat_store=heartbeat_store,
+            may_change_system_schedule=system_schedule_check,
             blobs=blob_service,
             clock=clock,
             logger=_LOGGER,

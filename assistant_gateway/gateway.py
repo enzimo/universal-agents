@@ -150,6 +150,7 @@ from assistant_gateway.application.task_progress import (
     GatewayTaskProgressSettings,
 )
 from assistant_gateway.application.thread_guidance import (
+    DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS,
     GatewayThreadGuidance,
     GatewayThreadGuidanceSettings,
 )
@@ -1505,9 +1506,7 @@ class UserGateway:
         )
         # A busy thread's later messages are guidance for its running request.
         self._thread_guidance = GatewayThreadGuidance(
-            settings=GatewayThreadGuidanceSettings(
-                response_route=config.manager.response_queue_name,
-            ),
+            settings=GatewayThreadGuidanceSettings(),
             requests=self._request_service,
             sessions=self.session_repository,
             manager=self._manager_client,
@@ -1519,7 +1518,7 @@ class UserGateway:
                 resolved_manager_runtime,
                 team_services,
                 references=ownership_bootstrap.people_directory,
-                timeout_seconds=GatewayThreadGuidanceSettings.status_timeout_seconds,
+                timeout_seconds=DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS,
             ),
             protocol1_work=self.protocol1_work_bridge,
             logger=logger,
@@ -1557,13 +1556,8 @@ class UserGateway:
         )
         self._task_progress_service = GatewayTaskProgressService(
             settings=GatewayTaskProgressSettings(
-                instance_name=config.instance_name,
-                response_route=config.manager.response_queue_name,
-                manager_named_agent_type=config.manager.named_agent_type,
-                request_timezone=config.user.timezone,
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
-                timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
             ),
             sessions=self._session_service,
             request_context=self._request_context_service,
@@ -1624,13 +1618,8 @@ class UserGateway:
         self.access_inbox.tool_setups = self._credential_workflow.tool_setups
         self._clarification_core = GatewayClarificationCore(
             settings=GatewayClarificationSettings(
-                instance_name=config.instance_name,
-                response_route=config.manager.response_queue_name,
-                manager_named_agent_type=config.manager.named_agent_type,
-                request_timezone=config.user.timezone,
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
-                parent_probe_timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
                 manager_unavailable_text=transition_settings.unavailable_notice(),
             ),
             requests=self._request_service,
@@ -1689,7 +1678,6 @@ class UserGateway:
         self._operational_controls = GatewayOperationalControlApplication(
             settings=GatewayOperationalControlSettings(
                 response_route=config.manager.response_queue_name,
-                manager_named_agent_type=config.manager.named_agent_type,
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
             ),
@@ -1697,7 +1685,6 @@ class UserGateway:
             request_context=self._request_context_service,
             requests=self._request_service,
             manager=self._manager_client,
-            responses=self._response_coordinator,
             id_generator=self._id_generator,
             team_commands=_team_commands(
                 resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory

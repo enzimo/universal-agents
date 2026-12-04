@@ -189,6 +189,9 @@ class StrandsInterruptedTurnSession:
     # the resumed turn. Keeps follow-up messages out of ``_pending_interrupt_responses``
     # while the session still holds ``strands`` for rotation tracking (C13).
     resuming: bool = False
+    # Durable recovery directive written when an interrupt answer is taken for live resume (CON-3),
+    # released via TurnStartNotes once the resumed turn runs.
+    pending_recovery_directive: Optional[str] = None
 
     @property
     def strands_agent(self) -> Any:
@@ -1270,13 +1273,42 @@ async def _take_interrupt_response(
         )
         return None
     steering = answer
-    agent._processed_task_steering_ids.add(dedupe_key)
     response_text = _format_interrupt_responses(steering)
+    # Distinct replies can contain the same paragraphs. Keep the event
+    # identity in the note so text deduplication cannot erase a correction.
+    recovery_directive = (
+        "Runtime mid-turn interrupt response received "
+        f"for steering event {dedupe_key} after the live Strands session was unavailable. "
+        "Continue the original task using this requester input as authoritative steering:\n"
+        f"{response_text}"
+    )
     # Read again: the live session may have ended while the files were recorded.
     session = agent._interrupted_turn_sessions.get(task_id)
     if session is not None:
+        if restart_allowed:
+            # CON-3: Durably persist the received interrupt answer BEFORE returning
+            # ANSWER_TAKEN_LIVE (and before JetStream ACK) so a crash before
+            # _resume_interrupted_task_turn executes recovers the answer on restart.
+            await agent.task_manager.operations_runtime.run(
+                agent.task_manager.append_runtime_resume_directive,
+                task_id,
+                recovery_directive,
+            )
+            await agent.task_manager.operations_runtime.run(
+                agent.task_manager.append_history_entry,
+                task_id,
+                "Mid-turn interrupt response recorded for live resume.",
+                entry_type=TaskHistoryType.TASK_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                details={
+                    "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
+                    "steering_id": steering.steering_id,
+                },
+            )
+            session.pending_recovery_directive = recovery_directive
         _note_replaced_setup_answer(agent, task_id, steering)
         agent._pending_interrupt_responses[task_id] = steering
+        agent._processed_task_steering_ids.add(dedupe_key)
         await channel.accepted(steering, "Interrupt response accepted for live Strands resume.")
         # The Core NATS subscription must remain free to answer status and
         # stop requests while the resumed SDK turn runs.
@@ -1294,14 +1326,6 @@ async def _take_interrupt_response(
         )
         return None
 
-    # Distinct replies can contain the same paragraphs. Keep the event
-    # identity in the note so text deduplication cannot erase a correction.
-    directive = (
-        "Runtime mid-turn interrupt response received "
-        f"for steering event {dedupe_key} after the live Strands session was unavailable. "
-        "Continue the original task using this requester input as authoritative steering:\n"
-        f"{response_text}"
-    )
     answered_ids = [
         str(item.get("interrupt_id") or item.get("interruptId"))
         for item in (steering.interrupt_responses or [])
@@ -1314,8 +1338,20 @@ async def _take_interrupt_response(
         answered_interrupt_ids=answered_ids,
     )
     await agent.task_manager.operations_runtime.run(
-        agent.task_manager.append_runtime_resume_directive, task_id, directive
+        agent.task_manager.append_runtime_resume_directive, task_id, recovery_directive
     )
+    await agent.task_manager.operations_runtime.run(
+        agent.task_manager.update_main_task_state,
+        task_id,
+        ProgressState.ACCEPTED,
+        datetime.now(timezone.utc).isoformat(),
+    )
+    await agent.task_manager.operations_runtime.run(
+        agent.task_manager.enqueue_task, task_id, front=True
+    )
+    # CON-3: Record the recovery history marker and dedupe_key only AFTER state transition
+    # and enqueue succeed so transient DB errors let JetStream redelivery finish recovery
+    # instead of treating the incomplete attempt as duplicate_answer.
     await agent.task_manager.operations_runtime.run(
         agent.task_manager.append_history_entry,
         task_id,
@@ -1327,15 +1363,7 @@ async def _take_interrupt_response(
             "steering_id": steering.steering_id,
         },
     )
-    await agent.task_manager.operations_runtime.run(
-        agent.task_manager.update_main_task_state,
-        task_id,
-        ProgressState.ACCEPTED,
-        datetime.now(timezone.utc).isoformat(),
-    )
-    await agent.task_manager.operations_runtime.run(
-        agent.task_manager.enqueue_task, task_id, front=True
-    )
+    agent._processed_task_steering_ids.add(dedupe_key)
     await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
     schedule_pending_work(agent)
     return ANSWER_TAKEN_RECOVERY
@@ -1535,6 +1563,12 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     if timed_wait_note:
         session.start_notes = TurnStartNotes.with_live_wait_directive(
             existing_start_notes, task_id, timed_wait_note
+        )
+    pending_recovery_directive = getattr(session, "pending_recovery_directive", None)
+    if pending_recovery_directive:
+        session.pending_recovery_directive = None
+        session.start_notes = TurnStartNotes.with_live_wait_directive(
+            session.start_notes, task_id, pending_recovery_directive
         )
     # A resumed turn is a new turn: it gets its own stop for its commands.
     tool_stop = agent._set_active_execution_context(task_id)
@@ -1812,6 +1846,24 @@ async def send_interrupt_request_for_result(
                 "No input request was delivered to Inbox. Start the repair from an "
                 "interactive conversation so any required review can reach you."
             )
+        # COR-2: On protocol 1 / NATS, legacy TaskSteering outbound publish is refused by
+        # NatsTransportAdapter._refuse_moved_legacy_publish. Fail cleanly BEFORE mutating
+        # _interrupted_turn_sessions, INTERRUPT_REQUEST_EVENT, or ProgressState.WAITING so
+        # the task is never stranded in WAITING. (Unit-test AsyncMock team_comms without a
+        # NATS adapter or protocol 1 bridge continues to work.)
+        team_comms = getattr(agent, "team_comms", None)
+        cannot_deliver_legacy_steering = (
+            getattr(agent, "_protocol1_work_bridge", None) is not None
+            or getattr(team_comms, "_protocol1_outbound_dispatcher", None) is not None
+            or getattr(team_comms, "nats_adapter", None) is not None
+            or callable(getattr(team_comms, "_ensure_nats_adapter", None))
+        )
+        if cannot_deliver_legacy_steering:
+            strands.replace_before_next_turn = True
+            raise UnroutableTaskInterruptError(
+                "Upstream Strands interrupt requests cannot be sent over protocol 1 NATS transport; "
+                "use task.question or a local wait instead."
+            )
     steering = TaskSteering(
         steering_type=TaskSteeringType.INTERRUPT_REQUEST,
         target_task_id=task.task_id,
@@ -1964,7 +2016,11 @@ async def send_interrupt_request_for_result(
             gateway_context=getattr(msg_meta, "gateway_context", None),
         ),
     )
-    await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+    try:
+        await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+    except BaseException:
+        agent._interrupted_turn_sessions.pop(task.task_id, None)
+        raise
     return steering
 
 

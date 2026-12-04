@@ -20,6 +20,10 @@ from custom_agents.control_runtime import stop_task_execution
 from custom_agents.execution_lanes import runs_in_parallel_lane
 from custom_agents.task_context_runtime import context_verifier
 from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUESTS_BLOCKER,
+    PAUSE_BLOCKER_FALLBACK,
+    REQUIRED_INPUT_BLOCKER,
+    WAITING_BLOCKER,
     answer_held,
     blocker_request_ids,
     get_human_interaction_blocker,
@@ -140,26 +144,22 @@ async def _runtime_work_root_summary(agent: Any, root: Any) -> RuntimeWorkSummar
     )
     blocker = None
     if pending_pause is not None:
-        blocker = pending_pause.friendly_reason or "Waiting for operator guidance."
+        blocker = pending_pause.friendly_reason or PAUSE_BLOCKER_FALLBACK
     elif pending_query is not None:
         blocker = pending_query.message
     elif human_blocker is not None:
         request_ids = blocker_request_ids(human_blocker)
         if request_ids:
-            blocker = (
-                "Waiting for a person to decide access request(s) in the Inbox: "
-                + ", ".join(request_ids)
-                + "."
-            )
+            blocker = ACCESS_REQUESTS_BLOCKER.format(ids=", ".join(request_ids))
         elif is_timed_wait_blocker(human_blocker):
             blocker = wait_status_summary(
                 human_blocker,
                 held=answer_held(human_blocker, getattr(agent, "id", None)),
             )
         else:
-            blocker = "Waiting for required input."
-    elif root.state == ProgressState.WAITING:
-        blocker = "Waiting for delegated work or required input."
+            blocker = REQUIRED_INPUT_BLOCKER
+    elif root.state in {ProgressState.WAITING, ProgressState.PAUSED}:
+        blocker = WAITING_BLOCKER
     graph = await task_manager.operations_runtime.run(
         task_manager.get_execution_graph_task_infos, root_task_id
     )

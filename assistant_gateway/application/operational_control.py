@@ -23,6 +23,7 @@ from assistant_gateway.application.objective_control_text import (
     objective_status_words,
 )
 from assistant_gateway.application.ports import (
+    GatewayDeliveryRefLookup,
     GatewayIdGenerator,
     GatewayMessageServerReconnecting,
     GatewayPrivateResourceAuthorizer,
@@ -42,7 +43,7 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_coordinator import (
-    GatewayResponseCoordinator,
+    MESSAGE_NOT_SENT_RECONNECTING_TEXT,
 )
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.application.session_service import (
@@ -61,7 +62,9 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import ObjectiveStatus
 
-_MAX_LIST_PAGES = 10
+_MAX_INVENTORY_LIST_PAGES = 200
+_MAX_OBJECTIVES_LIST_PAGES = 100
+_OBJECTIVES_DISCOVERY_LIMIT = 100
 _TASKS_INVENTORY_LIMIT = 100
 _TASKS_INVENTORY_CHILD_LIMIT = 200
 _OBJECTIVES_LIST_LIMIT = 100
@@ -80,18 +83,11 @@ _OBJECTIVE_CONTROL_ACTIONS: dict[str, Literal["pause", "resume", "stop", "abando
 }
 
 
-class GatewayDeliveryRefLookup(Protocol):
-    """Opaque delivery references of the gateway's sessions."""
-
-    def ref(self, session_key: str) -> str: ...
-
-
 @dataclass(frozen=True)
 class GatewayOperationalControlSettings:
     """Stable configuration required by operational controls."""
 
     response_route: str
-    manager_named_agent_type: str
     default_session_key: str
     default_owner_canonical_user_id: str
 
@@ -107,7 +103,6 @@ class GatewayStopControlRequest:
     target_task_id: str | None = None
     target_objective_id: str | None = None
     expected_objective_digest: str | None = None
-    inventory_digest: str | None = None
     command_text: str = "/stop"
     route: GatewayRequestRoute = GatewayRequestRoute()
     reason: str = "Stop requested by user."
@@ -233,8 +228,6 @@ class _ResolvedOperationalControl:
     correlation_id: str
     session_key: str
     conversation_id: str | None
-    requester_display_name: str
-    request_timezone: str
     route: GatewayRequestRoute
     session: SessionRecord
 
@@ -308,9 +301,12 @@ async def _decode_text_field(value: Any, blobs: Any) -> str | None:
             return str(value.get("text") or "")
         if value.get("type") == "blob" and isinstance(value.get("ref"), Mapping):
             if blobs is None:
-                raise RuntimeError("Blob storage is unavailable to read full Objective text.")
-            data = await blobs.get(value["ref"])
-            return bytes(data).decode("utf-8")
+                raise TeamServicesUnavailable("Blob storage is unavailable to read full Objective text.")
+            try:
+                data = await blobs.get(value["ref"])
+                return bytes(data).decode("utf-8")
+            except Exception as exc:
+                raise TeamServicesUnavailable("Could not read full Objective text from blob storage.") from exc
         if "text" in value and isinstance(value["text"], str):
             return value["text"]
     return str(value)
@@ -326,11 +322,16 @@ async def _hydrate_objective_item(
     details_file = item.get("details_file")
     if isinstance(details_file, Mapping):
         if blobs is None:
-            raise RuntimeError(
+            raise TeamServicesUnavailable(
                 f"Objective {item.get('objective_id')} requires blob storage (UA1_BLOBS) to read its details."
             )
-        raw_bytes = await blobs.get(details_file)
-        loaded = json.loads(bytes(raw_bytes).decode("utf-8"))
+        try:
+            raw_bytes = await blobs.get(details_file)
+            loaded = json.loads(bytes(raw_bytes).decode("utf-8"))
+        except Exception as exc:
+            raise TeamServicesUnavailable(
+                f"Could not read Objective {item.get('objective_id')} details from blob storage."
+            ) from exc
         if isinstance(loaded, Mapping):
             for field in (
                 "desired_outcome",
@@ -536,7 +537,6 @@ class GatewayOperationalControlApplication:
         request_context: GatewayRequestContextService,
         requests: GatewayRequestService,
         manager: GatewayManagerClient,
-        responses: GatewayResponseCoordinator,
         id_generator: GatewayIdGenerator,
         team_commands: GatewayTeamCommandService,
         local_responses: GatewayLocalResponseFactory,
@@ -550,7 +550,6 @@ class GatewayOperationalControlApplication:
         self._request_context = request_context
         self._requests = requests
         self._manager = manager
-        self._responses = responses
         self._id_generator = id_generator
         self._team_commands = team_commands
         self._local_responses = local_responses
@@ -756,8 +755,15 @@ class GatewayOperationalControlApplication:
                 resolved.session_key,
                 request.action,
             )
-            return await self._answer_locally(
-                resolved, self._responses.queue_not_sent_reconnecting
+            await asyncio.to_thread(
+                self._requests.update_status, resolved.correlation_id, "failed"
+            )
+            return self._local_responses.create(
+                text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+                message_type="system_status",
+                correlation_id=resolved.correlation_id,
+                conversation_id=resolved.conversation_id,
+                task_id=request.target_task_id,
             )
         except GatewayAuthorityTokenUnavailable:
             self._logger.warning(
@@ -825,7 +831,7 @@ class GatewayOperationalControlApplication:
         roots: list[Mapping[str, Any]] = []
         schedules: list[Mapping[str, Any]] = []
         offset = 0
-        for _ in range(_MAX_LIST_PAGES):
+        for _ in range(_MAX_INVENTORY_LIST_PAGES):
             reply = await self._team_commands.request(
                 "tasks.inventory",
                 {
@@ -840,10 +846,10 @@ class GatewayOperationalControlApplication:
                 detail = " ".join(str(reply.get("message") or "inventory failed").split())
                 return f"Control incomplete: {detail}"
             roots.extend(item for item in (reply.get("roots") or ()) if isinstance(item, Mapping))
-            if offset == 0:
-                schedules.extend(
-                    item for item in (reply.get("schedules") or ()) if isinstance(item, Mapping)
-                )
+            # DOC-1: combined-sequence pagination returns schedules after roots, potentially on later pages.
+            schedules.extend(
+                item for item in (reply.get("schedules") or ()) if isinstance(item, Mapping)
+            )
             next_offset = reply.get("next_offset")
             if next_offset is None or int(next_offset) <= offset:
                 break
@@ -916,21 +922,30 @@ class GatewayOperationalControlApplication:
     async def _fetch_objectives(self, person_id: str) -> list[GatewayObjectiveView]:
         items: list[GatewayObjectiveView] = []
         offset = 0
-        for _ in range(_MAX_LIST_PAGES):
+        for _ in range(_MAX_OBJECTIVES_LIST_PAGES):
+            remaining = _OBJECTIVES_DISCOVERY_LIMIT - len(items)
+            if remaining <= 0:
+                break
             reply = await self._team_commands.request(
                 "objectives.list",
                 {
                     "offset": offset,
-                    "limit": _OBJECTIVES_LIST_LIMIT,
+                    "limit": min(_OBJECTIVES_LIST_LIMIT, remaining),
                     "include_closed": True,
                 },
                 person_id=person_id,
             )
             if reply.get("outcome") != "ok":
-                raise RuntimeError(str(reply.get("message") or "Objective inventory failed."))
+                raise TeamServicesUnavailable(
+                    str(reply.get("message") or "Objective inventory failed.")
+                )
             for raw in reply.get("objectives") or ():
                 if isinstance(raw, Mapping):
                     items.append(await _hydrate_objective_item(raw, self._blobs))
+                    if len(items) >= _OBJECTIVES_DISCOVERY_LIMIT:
+                        break
+            if len(items) >= _OBJECTIVES_DISCOVERY_LIMIT:
+                break
             next_offset = reply.get("next_offset")
             if next_offset is None or int(next_offset) <= offset:
                 break
@@ -1099,37 +1114,6 @@ class GatewayOperationalControlApplication:
             correlation_id=self._id_generator.new_correlation_id(),
             session_key=session.session_key,
             conversation_id=conversation_id or session.conversation_id,
-            requester_display_name=presentation.display_name,
-            request_timezone=presentation.timezone,
             route=resolved_route,
             session=session,
-        )
-
-    async def _answer_locally(
-        self,
-        resolved: _ResolvedOperationalControl,
-        queue_answer: Any,
-    ) -> GatewayResponse:
-        """Answer a control that could not be sent with ``queue_answer``'s terminal reply."""
-
-        has_pending_response = getattr(
-            self._manager,
-            "has_pending_response",
-            lambda _correlation_id: False,
-        )
-        if not has_pending_response(resolved.correlation_id):
-            async with self._manager.response_channel(resolved.correlation_id):
-                await queue_answer(resolved.correlation_id)
-                return await self._await_response(resolved)
-        await queue_answer(resolved.correlation_id)
-        return await self._await_response(resolved)
-
-    async def _await_response(
-        self,
-        resolved: _ResolvedOperationalControl,
-    ) -> GatewayResponse:
-        return await self._responses.await_terminal_response(
-            correlation_id=resolved.correlation_id,
-            session_key=resolved.session_key,
-            query_handler=None,
         )

@@ -1521,6 +1521,13 @@ class Protocol1ControlCoordinator:
                     ):
                         return "duplicate_guidance"
                     raise DeliveryRefused("task_closed", task_id=decoded.task_id)
+                if decoded.guidance_source == PERSON_GUIDANCE_SOURCE and decoded.sender_is_team_services:
+                    # CON-7: keep person_as_is task.steer durable in JetStream rather than buffering/ACKing
+                    # early so refusal propagation (delivery.refused -> person.notify) and subtask-forwarding
+                    # DeferDelivery stay on the durable control receiver path.
+                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                    raise DeferDelivery(delay_seconds=0.5, reason="person_steer_task_not_admitted")
                 self._buffer_early_steer(decoded)
                 self._logger.info(
                     "Buffered early task.steer arriving before task.request admission. "

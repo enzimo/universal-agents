@@ -55,7 +55,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -74,7 +73,6 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
-from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
 from storage.plan_repository import PlanRepository
 from storage.runtime_state_repository import RuntimeStateRepository
 from storage.team_custody_repository import (
@@ -103,6 +101,16 @@ from team_services.task_activity import (
     TaskActivityReader,
     custody_progress_state,
 )
+from team_services.wire_helpers import (
+    DEFAULT_EMPTY_MESSAGE_FALLBACK,
+    DEFAULT_MESSAGE_MAX_CHARS as _MAX_MESSAGE_CHARS,
+    message_reply as _message_reply,
+    short_text,
+    utc as _utc,
+    valid_agent_id as _valid_agent_id,
+    valid_agent_type as _valid_agent_type,
+    valid_record_id as _valid_record_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -114,13 +122,7 @@ TASK_KINDS = (
     "tasks.steer",
 )
 
-_MAX_MESSAGE_CHARS = 500
-_MAX_SCHEDULE_ROWS = 100
 _MAX_CANCEL_RECEIPTS = 100
-
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
-_AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
-_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 # Custody states as ``tasks.progress`` shows a child's queue status.
 _QUEUE_STATUS: Mapping[str, str] = {
@@ -142,44 +144,8 @@ _PROGRESS_ACTIVITY_MAX = 240
 _PLAN_TEXT_MAX = 500
 
 
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
 def _short_text(value: str, *, max_len: int = _MAX_MESSAGE_CHARS) -> str:
-    collapsed = " ".join(str(value or "").split()).strip()
-    if not collapsed:
-        return "Request could not be completed."
-    if len(collapsed) <= max_len:
-        return collapsed
-    return collapsed[: max_len - 1] + "…"
-
-
-def _message_reply(outcome: str, message: str) -> dict[str, Any]:
-    return {"outcome": outcome, "message": _short_text(message)}
-
-
-def _valid_record_id(value: Optional[str]) -> Optional[str]:
-    if not value:
-        return None
-    text = str(value).strip()
-    return text if text and _RECORD_ID_RE.match(text) else None
-
-
-def _valid_agent_id(value: Optional[str]) -> Optional[str]:
-    if not value:
-        return None
-    text = str(value).strip()
-    return text if text and _AGENT_ID_RE.match(text) else None
-
-
-def _valid_agent_type(value: Optional[str]) -> Optional[str]:
-    if not value:
-        return None
-    text = str(value).strip()
-    return text if text and _AGENT_TYPE_RE.match(text) else None
+    return short_text(value, max_len=max_len, fallback=DEFAULT_EMPTY_MESSAGE_FALLBACK)
 
 
 def _format_optional_timestamp(raw: Optional[str]) -> Optional[str]:
@@ -531,6 +497,7 @@ class TeamTaskStopper:
         stop_signals_sent = 0
         unconfirmed_worker_count = 0
         any_failed = False
+        already_terminal_stopped_ids: list[str] = []
 
         for row in ordered_rows:
             is_root = row.task_id == root_task_id
@@ -563,6 +530,25 @@ class TeamTaskStopper:
             elif result.action == "forwarded_to_holder":
                 stop_signals_sent += 1
                 unconfirmed_worker_count += 1
+            elif (
+                result.action == "already_terminal"
+                and result.record is not None
+                and result.record.state in _STOPPED_STATES
+            ):
+                already_terminal_stopped_ids.append(row.task_id)
+
+        if already_terminal_stopped_ids and canonical_user_id:
+            # CON-5: concurrent same-command retries can see rows already withdrawn by the sibling
+            # attempt; count them if their restart barrier belongs to this command_id.
+            command_barriers = await asyncio.to_thread(
+                self._barriers_by_root,
+                command_id=command_id,
+                person_id=canonical_user_id,
+            )
+            owned_ids = set(command_barriers.get(root_task_id, ()))
+            cancelled_task_count += sum(
+                1 for task_id in already_terminal_stopped_ids if task_id in owned_ids
+            )
 
         if any_failed:
             state = "failed"
@@ -610,48 +596,20 @@ class TeamTaskStopper:
             )
         return receipts
 
-    async def stop_matching(
+    async def _stop_with_retry_merge(
         self,
-        *,
-        person: CommandPerson,
-        selector: Mapping[str, Any],
-        command_id: str,
-        reason: str,
-    ) -> list[dict[str, Any]]:
-        trees = await asyncio.to_thread(
-            self._discover_matching_open_trees,
-            person=person,
-            selector=selector,
-        )
-        if not trees:
-            return []
-        return await self._stop_trees(
-            trees,
-            canonical_user_id=person.person_id,
-            command_id=command_id,
-            reason=reason,
-        )
-
-    async def stop_by_objective(
-        self,
-        objective_id: str,
         *,
         person: CommandPerson,
         command_id: str,
         reason: str,
-        linked_task_ids: Sequence[str] = (),
+        discover: Callable[[], dict[str, list[TeamTaskCustodyRecord]]],
     ) -> list[dict[str, Any]]:
-        """Stop all open task trees for an Objective (including promoted tasks) and merge prior retry barriers (C16, C17, C19)."""
+        """Stop discovered open trees and merge already-stopped work from an earlier unstored retry (C10, C16, ARC-6)."""
 
         prior_by_root = await asyncio.to_thread(
             self._barriers_by_root, command_id=command_id, person_id=person.person_id
         )
-        trees = await asyncio.to_thread(
-            self._discover_objective_open_trees,
-            objective_id=objective_id,
-            person=person,
-            linked_task_ids=linked_task_ids,
-        )
+        trees = await asyncio.to_thread(discover)
         live = (
             await self._stop_trees(
                 trees,
@@ -670,6 +628,45 @@ class TeamTaskStopper:
             live,
             prior_by_root=prior_by_root,
             acted_by_root=acted_by_root,
+        )
+
+    async def stop_matching(
+        self,
+        *,
+        person: CommandPerson,
+        selector: Mapping[str, Any],
+        command_id: str,
+        reason: str,
+    ) -> list[dict[str, Any]]:
+        """Stop matching open trees and merge any already-withdrawn work from a prior unstored retry (C10, C16)."""
+
+        return await self._stop_with_retry_merge(
+            person=person,
+            command_id=command_id,
+            reason=reason,
+            discover=lambda: self._discover_matching_open_trees(person=person, selector=selector),
+        )
+
+    async def stop_by_objective(
+        self,
+        objective_id: str,
+        *,
+        person: CommandPerson,
+        command_id: str,
+        reason: str,
+        linked_task_ids: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Stop all open task trees for an Objective (including promoted tasks) and merge prior retry barriers (C16, C17, C19)."""
+
+        return await self._stop_with_retry_merge(
+            person=person,
+            command_id=command_id,
+            reason=reason,
+            discover=lambda: self._discover_objective_open_trees(
+                objective_id=objective_id,
+                person=person,
+                linked_task_ids=linked_task_ids,
+            ),
         )
 
     async def stop_for_person(
@@ -769,50 +766,8 @@ class TeamTaskStopper:
             existing["cancelled_task_count"] += sum(1 for row in rows if row.state in _STOPPED_STATES)
         return merged
 
-    async def stop_matching_with_retry_merge(
-        self,
-        *,
-        person: CommandPerson,
-        selector: Mapping[str, Any],
-        command_id: str,
-        reason: str,
-    ) -> list[dict[str, Any]]:
-        """Stop matching open trees and merge any already-withdrawn work from a prior unstored retry (C10, C16)."""
-
-        prior_by_root = await asyncio.to_thread(
-            self._barriers_by_root, command_id=command_id, person_id=person.person_id
-        )
-        trees = await asyncio.to_thread(
-            self._discover_matching_open_trees,
-            person=person,
-            selector=selector,
-        )
-        live = (
-            await self._stop_trees(
-                trees,
-                canonical_user_id=person.person_id,
-                command_id=command_id,
-                reason=reason,
-            )
-            if trees
-            else []
-        )
-        if not prior_by_root:
-            return live
-        acted_by_root = {root_id: {row.task_id for row in rows} for root_id, rows in trees.items()}
-        return await asyncio.to_thread(
-            self._merge_prior_barriers,
-            live,
-            prior_by_root=prior_by_root,
-            acted_by_root=acted_by_root,
-        )
-
 
 MidTurnSteeringFor = Callable[[Optional[str]], Mapping[str, Any]]
-
-
-def _steer_reply(outcome: str, message: str) -> dict[str, Any]:
-    return {"outcome": outcome, "message": _short_text(message)}
 
 
 # tasks.steer answers (Step 8 A3). The baseline lead answered TaskSteering with these statuses:
@@ -938,45 +893,61 @@ class TaskOperations:
         child_offset = max(0, int(body["child_offset"]))
         child_limit = max(1, min(200, int(body["child_limit"])))
 
+        # DOC-1: contract specifies a combined sequence [roots..., schedules...], each ordered
+        # ascending by id, with total counting both kinds and dynamic frame-budget packing.
         trees = self._owned_trees(person)
-        ordered_trees = sorted(
-            trees.items(),
-            key=lambda item: (
-                max((row.updated_at for row in item[1]), default=datetime.min.replace(tzinfo=timezone.utc)),
-                item[0],
-            ),
-            reverse=True,
-        )
+        ordered_trees = sorted(trees.items(), key=lambda item: item[0])
         schedules = self._wire_schedules(person)
-        total = len(ordered_trees)
-        page = [self._root_tree(root_id, rows) for root_id, rows in ordered_trees[offset : offset + limit]]
+        combined: list[tuple[str, Any]] = [
+            ("root", self._root_tree(root_id, rows)) for root_id, rows in ordered_trees
+        ]
+        combined.extend(("schedule", item) for item in schedules)
+        total = len(combined)
+
+        window = combined[offset : offset + limit]
+        window_roots = [payload for kind, payload in window if kind == "root"]
         # C09: one shared read of what each root on the page does and waits for.
-        activity = self._activity.read_roots(page)
+        activity = self._activity.read_roots(window_roots) if window_roots else {}
 
         shown_roots: list[dict[str, Any]] = []
+        shown_schedules: list[dict[str, Any]] = []
         size = encoded_size(
-            {"outcome": "ok", "roots": [], "schedules": schedules, "total": total, "next_offset": total}
+            {"outcome": "ok", "roots": [], "schedules": [], "total": total, "next_offset": total}
         )
-        for tree in page:
-            wire_root = self._wire_root(
-                tree, activity[tree.root_task_id], child_offset=child_offset, child_limit=child_limit
-            )
-            row_size = encoded_size(wire_root) + 1
-            if size + row_size > REPLY_BODY_MAX_BYTES:
-                if not shown_roots:
-                    raise ValueError("One task inventory root exceeds the reply size limit.")
-                break
-            size += row_size
-            shown_roots.append(wire_root)
+        emitted = 0
+        for entry_kind, payload in window:
+            if entry_kind == "root":
+                wire_root = self._wire_root(
+                    payload,
+                    activity[payload.root_task_id],
+                    child_offset=child_offset,
+                    child_limit=child_limit,
+                )
+                row_size = encoded_size(wire_root) + 1
+                if size + row_size > REPLY_BODY_MAX_BYTES:
+                    if emitted == 0:
+                        raise ValueError("One task inventory root exceeds the reply size limit.")
+                    break
+                size += row_size
+                shown_roots.append(wire_root)
+            else:
+                row_size = encoded_size(payload) + 1
+                if size + row_size > REPLY_BODY_MAX_BYTES:
+                    if emitted == 0:
+                        raise ValueError("One task inventory schedule exceeds the reply size limit.")
+                    break
+                size += row_size
+                shown_schedules.append(payload)
+            emitted += 1
 
         reply: dict[str, Any] = {
             "outcome": "ok",
             "roots": shown_roots,
-            "schedules": schedules,
+            "schedules": shown_schedules,
             "total": total,
         }
-        if shown_roots and offset + len(shown_roots) < total:
-            reply["next_offset"] = offset + len(shown_roots)
+        if emitted and offset + emitted < total:
+            reply["next_offset"] = offset + emitted
         body_model("tasks.inventory.reply")[0].validate_python(reply)
         return reply
 
@@ -1085,10 +1056,10 @@ class TaskOperations:
             for schedule in stored
             if schedule_owned_by(schedule, person_id=person.person_id, action=PRIVATE_READ)
         ]
-        owned.sort(key=lambda item: (item.next_fire_at or "", item.schedule_id))
+        owned.sort(key=lambda item: item.schedule_id)
 
         rows: list[dict[str, Any]] = []
-        for schedule in owned[:_MAX_SCHEDULE_ROWS]:
+        for schedule in owned:
             schedule_id = _valid_record_id(schedule.schedule_id)
             if schedule_id is None:
                 continue
@@ -1116,14 +1087,18 @@ class TaskOperations:
 
         once: Optional[CommandOnce] = None
         if check.person_id is not None:
-            once = self._command_once(
+            once = CommandOnce.for_frame(
+                self._custody_repository,
                 verified,
-                check.person_id,
+                team_id=self._team_id,
+                person_id=check.person_id,
+                clock=self._clock,
                 key_taken=lambda error: _message_reply("runtime_error", str(error)),
                 not_stored=_message_reply(
                     "runtime_error",
                     "The stop request could not be recorded. Check active work before sending it again.",
                 ),
+                logger=self._logger,
             )
             stored = await asyncio.to_thread(once.stored_reply)
             if stored is not None:
@@ -1137,7 +1112,7 @@ class TaskOperations:
         selector = body["selector"]
 
         try:
-            receipts = await self._stopper.stop_matching_with_retry_merge(
+            receipts = await self._stopper.stop_matching(
                 person=check.person,
                 selector=selector,
                 command_id=request_id,
@@ -1165,58 +1140,14 @@ class TaskOperations:
             }
 
         body_model("tasks.cancel.reply")[0].validate_python(reply)
-        if once is None:
+        # CON-5: never cache replies that contain a failed receipt so retries under the same
+        # request_id re-attempt the failed stops.
+        if once is None or any(item.get("state") == "failed" for item in receipts):
             return reply
-        return await asyncio.to_thread(self._store_cancel_reply, once, reply)
-
-    def _store_cancel_reply(self, once: CommandOnce, reply: dict[str, Any]) -> dict[str, Any]:
-        """Store the reply; a stop reply that cannot be stored is still sent (module docstring, C10)."""
-
-        if reply["outcome"] != "ok":
-            return once.final(reply)
-        try:
-            stored = self._custody_repository.save_command_refusal(once.outcome, reply)
-        except Exception:
-            self._logger.exception(
-                "Could not store a tasks.cancel reply; sending it anyway, a repeat rebuilds it. "
-                "event=team_tasks_cancel_reply_not_stored team=%s retry_key=%s",
-                self._team_id,
-                once.outcome.retry_key,
-            )
-            return reply
-        if stored is None:
-            return reply
-        try:
-            return once.outcome.answer_from(stored)
-        except OutcomeKeyTaken as taken:
-            return _message_reply("runtime_error", str(taken))
-
-    def _command_once(
-        self,
-        verified: VerifiedFrame,
-        person_id: str,
-        *,
-        key_taken: Callable[[OutcomeKeyTaken], dict[str, Any]],
-        not_stored: dict[str, Any],
-        reply_for: Callable[[Any], dict[str, Any]] = lambda reply: reply,
-    ) -> CommandOnce:
-        outcome = CommandOutcome(
-            team_id=self._team_id,
-            retry_key=str(verified.raw["idempotency_key"]),
-            person_id=person_id,
-            kind=verified.frame.kind,
-            body_digest=str(verified.raw["body_digest"]),
-            now=self._clock(),
-            reply_for=reply_for,
-            logger=self._logger,
-        )
-        return CommandOnce(
-            self._custody_repository,
-            outcome,
-            reply_from_receipt=lambda reply: reply,
-            key_taken=key_taken,
-            not_stored=not_stored,
-            logger=self._logger,
+        return await asyncio.to_thread(
+            once.store_applied,
+            reply,
+            log_event="team_tasks_cancel_reply_not_stored",
         )
 
     # -- tasks.progress ---------------------------------------------------------------
@@ -1362,27 +1293,31 @@ class TaskOperations:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
         body = verified.raw["body"]
         if check.person_id is None:
-            return _steer_reply("not_allowed", check.reason)
-        once = self._command_once(
+            return _message_reply("not_allowed", check.reason)
+        once = CommandOnce.for_frame(
+            self._custody_repository,
             verified,
-            check.person_id,
-            key_taken=lambda _error: _steer_reply("not_allowed", STEER_KEY_TAKEN),
-            not_stored=_steer_reply("not_started", STEER_NOT_RECORDED),
+            team_id=self._team_id,
+            person_id=check.person_id,
+            clock=self._clock,
+            key_taken=lambda _error: _message_reply("not_allowed", STEER_KEY_TAKEN),
+            not_stored=_message_reply("not_started", STEER_NOT_RECORDED),
+            logger=self._logger,
             reply_for=lambda _row: {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False},
         )
         stored = await asyncio.to_thread(once.stored_reply)
         if stored is not None:
             return {**stored, "duplicate": True} if stored.get("outcome") == "ok" else stored
         if check.person is None:
-            return await asyncio.to_thread(once.final, _steer_reply("not_allowed", check.reason))
+            return await asyncio.to_thread(once.final, _message_reply("not_allowed", check.reason))
 
         decision = await asyncio.to_thread(self._check_steer, check.person, body)
         if isinstance(decision, dict):
             return await asyncio.to_thread(once.final, decision)
         if not await self._attachments_owned(decision, body):
-            return await asyncio.to_thread(once.final, _steer_reply("not_allowed", STEER_FILE_REFUSED))
+            return await asyncio.to_thread(once.final, _message_reply("not_allowed", STEER_FILE_REFUSED))
         if self._steering is None:
-            return _steer_reply("not_started", STEER_NOT_RECORDED)
+            return _message_reply("not_started", STEER_NOT_RECORDED)
 
         sent: list[Any] = []
         steering = self._steering
@@ -1395,32 +1330,36 @@ class TaskOperations:
         reply = await asyncio.to_thread(once.run, _attempt, lambda error: self._steer_refusal(error, body))
         for entry in sent:
             await steering.publish(entry)
+        # COR-7 / DOC-8: when a concurrent retry loses to OutcomeAlreadyStored inside once.run,
+        # sent is empty and the stored ok reply still has duplicate=False; return duplicate=True.
+        if not sent and reply.get("outcome") == "ok":
+            return {**reply, "duplicate": True}
         return reply
 
     def _check_steer(self, person: CommandPerson, body: Mapping[str, Any]) -> TeamTaskCustodyRecord | dict[str, Any]:
         """The claimed custody row the guidance goes to, or the command's answer (module docstring)."""
 
         if not str(body.get("text") or "").strip():
-            return _steer_reply("not_allowed", STEER_EMPTY)
+            return _message_reply("not_allowed", STEER_EMPTY)
         task_id = str(body["task_id"])
         row = self._custody_repository.get(self._team_id, task_id)
         if row is None:
             # The request's task.request copy may not have reached work.team yet: the gateway retries.
-            return _steer_reply("not_started", STEER_NOT_STARTED)
+            return _message_reply("not_started", STEER_NOT_STARTED)
         if not _person_owns_row(person, row, self._people, action=PRIVATE_UPDATE):
-            return _steer_reply("not_allowed", STEER_NOT_YOURS)
+            return _message_reply("not_allowed", STEER_NOT_YOURS)
         if row.task_id != row.root_task_id:
             # A person's guidance goes to the request (its root task), as before Step 8: the
             # holder of the root passes it on, and a worker's question is its requester's to answer.
-            return _steer_reply("not_allowed", STEER_ROOT_ONLY)
+            return _message_reply("not_allowed", STEER_ROOT_ONLY)
         if row.is_terminal:
-            return _steer_reply("request_finished", STEER_REQUEST_FINISHED)
+            return _message_reply("request_finished", STEER_REQUEST_FINISHED)
         if row.stop_requested:
-            return _steer_reply("request_finished", STEER_STOPPING)
+            return _message_reply("request_finished", STEER_STOPPING)
         if row.state != STATE_CLAIMED or not row.holder_agent_id:
-            return _steer_reply("not_started", STEER_NOT_STARTED)
+            return _message_reply("not_started", STEER_NOT_STARTED)
         if not self._holder_takes_guidance(row):
-            return _steer_reply("feature_off", STEER_FEATURE_OFF)
+            return _message_reply("feature_off", STEER_FEATURE_OFF)
         return row
 
     def _holder_takes_guidance(self, row: TeamTaskCustodyRecord) -> bool:
@@ -1469,8 +1408,10 @@ class TaskOperations:
     def _steer_refusal(self, error: Exception, body: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(error, PersonSteerRefused):
             if error.code == "request_finished":
-                return _steer_reply("request_finished", STEER_REQUEST_FINISHED)
-            return _steer_reply("not_started", STEER_NOT_STARTED)
+                if error.row is not None and error.row.stop_requested:
+                    return _message_reply("request_finished", STEER_STOPPING)
+                return _message_reply("request_finished", STEER_REQUEST_FINISHED)
+            return _message_reply("not_started", STEER_NOT_STARTED)
         self._logger.error(
             "A person's guidance could not be stored; asking the gateway to send it again. "
             "event=team_tasks_steer_failed team=%s task_id=%s steer_id=%s",
@@ -1479,7 +1420,7 @@ class TaskOperations:
             body.get("steer_id"),
             exc_info=error,
         )
-        return _steer_reply("not_started", STEER_NOT_RECORDED)
+        return _message_reply("not_started", STEER_NOT_RECORDED)
 
 
 __all__ = [

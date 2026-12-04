@@ -79,13 +79,8 @@ WORKER_ENDED_TEXT = "That task is no longer running, so your answer could not be
 class GatewayClarificationSettings:
     """Stable configuration for question validity checks and answers."""
 
-    instance_name: str
-    response_route: str
-    manager_named_agent_type: str
-    request_timezone: str
     default_session_key: str
     default_owner_canonical_user_id: str
-    parent_probe_timeout_seconds: float
     manager_unavailable_text: str
 
 

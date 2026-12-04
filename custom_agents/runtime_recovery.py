@@ -805,7 +805,7 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
             info = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
             if info is not None:
                 from custom_agents.protocol1_control_work import apply_protocol1_task_steer
-                from custom_transport.protocol1.durable_receiver import DeliveryRefused
+                from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
 
                 blob_store = getattr(agent, "_protocol1_blob_store", None) or getattr(bridge, "blob_store", None)
                 for buffered_steer in early_steers:
@@ -817,8 +817,24 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
                             blob_store=blob_store,
                             logger=agent._logger,
                         )
-                    except DeliveryRefused:
-                        pass
+                    except DeliveryRefused as exc:
+                        agent._logger.warning(
+                            "Early buffered task.steer was refused during task adoption. "
+                            "event=protocol1_takeover_early_steer_refused agent_id=%s task_id=%s steer_id=%s reason=%s",
+                            agent.id,
+                            task_id,
+                            getattr(buffered_steer, "steer_id", "-"),
+                            exc,
+                        )
+                    except DeferDelivery as exc:
+                        agent._logger.warning(
+                            "Early buffered task.steer deferred during task adoption. "
+                            "event=protocol1_takeover_early_steer_deferred agent_id=%s task_id=%s steer_id=%s reason=%s",
+                            agent.id,
+                            task_id,
+                            getattr(buffered_steer, "steer_id", "-"),
+                            exc,
+                        )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - one bad steer replay must not abort adoption/settlement (C41)

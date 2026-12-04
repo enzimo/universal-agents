@@ -53,6 +53,7 @@ import hashlib
 import logging
 import os
 import shutil
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -89,12 +90,14 @@ from custom_tools.openshell_sandboxes import (
     OpenShellSandboxError,
     delete_person_sandbox,
 )
+from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
 from runtime_settings.instance_layout import InstanceLayout
 from storage.config import StorageSettings
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import (
     DepartureSweepRecord,
+    PersonDepartureLease,
     PersonDepartureLockTimeout,
     PersonDepartureRepository,
 )
@@ -180,9 +183,36 @@ async def settle_person_with_deps(
         )
         return outcome
 
+    renew_task: asyncio.Task[None] | None = None
+    if not getattr(lease, "is_advisory", False) and callable(
+        getattr(deps.departures, "renew_person_departure_lease", None)
+    ):
+        remaining = max(3.0, float(lease.expires_at) - time.time()) if lease.expires_at != float("inf") else 60.0
+        renew_interval = max(1.0, min(20.0, remaining / 3.0))
+
+        async def _renew_lease_periodically() -> None:
+            while True:
+                await asyncio.sleep(renew_interval)
+                ok = await asyncio.to_thread(deps.departures.renew_person_departure_lease, lease)
+                if not ok:
+                    logger.error(
+                        "Lost per-person departure lease during settlement. "
+                        "event=person_departure_lease_lost team=%s person_id=%s lock_key=%s",
+                        deps.team_id,
+                        person_id,
+                        lease.lock_key,
+                    )
+                    return
+
+        renew_task = asyncio.create_task(_renew_lease_periodically())
+
     try:
-        return await _settle_person_leased(deps, person_id, command_id=command_id)
+        return await _settle_person_leased(deps, person_id, command_id=command_id, lease=lease)
     finally:
+        if renew_task is not None:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
         await asyncio.to_thread(deps.departures.release_person_departure_lease, lease)
 
 
@@ -191,6 +221,7 @@ async def _settle_person_leased(
     person_id: str,
     *,
     command_id: str | None = None,
+    lease: PersonDepartureLease | None = None,
 ) -> PersonWorkOutcomeV1:
     person = await asyncio.to_thread(deps.people.person, person_id)
     outcome = PersonWorkOutcomeV1(standing=person.standing)
@@ -218,7 +249,7 @@ async def _settle_person_leased(
     outcome.problems.extend(data_problems)
 
     if person.standing is PersonStanding.REMOVED:
-        await asyncio.to_thread(_forget_records_with_deps, deps, person_id, outcome)
+        await asyncio.to_thread(_forget_records_with_deps, deps, person_id, outcome, person=person, lease=lease)
 
     logger.info(
         "Brought a departed person's work in line with their standing. event=person_departure_settled "
@@ -445,8 +476,24 @@ def _forget_records_with_deps(
     deps: DepartureDependencies,
     person_id: str,
     outcome: PersonWorkOutcomeV1,
+    *,
+    person: PersonNow | None = None,
+    lease: PersonDepartureLease | None = None,
 ) -> None:
     """Removal: delete task records, objectives, memory-review jobs and sandbox; hold memory, conversations, and folder."""
+
+    if lease is not None and callable(getattr(deps.departures, "is_person_departure_lease_held", None)):
+        if not deps.departures.is_person_departure_lease_held(lease):
+            logger.error(
+                "Aborted removed-person record cleanup because the departure lease is no longer held. "
+                "event=person_departure_lease_lost_before_forget team=%s person_id=%s",
+                deps.team_id,
+                person_id,
+            )
+            outcome.problems.append(
+                f"Could not finish removing {person_id}'s data because the departure lock expired; retry shortly."
+            )
+            return
 
     store = deps.departures
     objective_ids = sorted(store.list_objective_ids_for_person(person_id))
@@ -475,24 +522,52 @@ def _forget_records_with_deps(
         security_layer_mode=deps.security_layer_mode,
         env=deps.env,
     )
-    _hold_records_with_deps(deps, person_id, outcome)
+    if lease is not None and callable(getattr(deps.departures, "is_person_departure_lease_held", None)):
+        if not deps.departures.is_person_departure_lease_held(lease):
+            logger.error(
+                "Aborted removed-person hold step because the departure lease is no longer held. "
+                "event=person_departure_lease_lost_before_hold team=%s person_id=%s",
+                deps.team_id,
+                person_id,
+            )
+            outcome.problems.append(
+                f"Could not hold {person_id}'s personal data because the departure lock expired; retry shortly."
+            )
+            return
+    _hold_records_with_deps(deps, person_id, outcome, person=person)
+
+
+def _utc_aware(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
 
 
 def _hold_records_with_deps(
     deps: DepartureDependencies,
     person_id: str,
     outcome: PersonWorkOutcomeV1,
+    *,
+    person: PersonNow | None = None,
 ) -> None:
     """Hold the person's memory, conversations, and workspace folder under the gateway's hold record."""
 
     store = deps.departures
     team_id = deps.team_id
     hold = store.hold_of(team_id, person_id)
-    if hold is None or hold.restored_at is not None:
+    stale_purged_hold = (
+        hold is not None
+        and hold.purged_at is not None
+        and person is not None
+        and person.changed_at_utc is not None
+        and _utc_aware(person.changed_at_utc) > _utc_aware(hold.purged_at)
+    )
+    if hold is None or hold.restored_at is not None or stale_purged_hold:
         logger.warning(
-            "A removed person has no hold record, so their memory and conversations stay in place until "
-            "an administrator runs /user remove again. event=person_departure_hold_missing person_id=%s",
+            "A removed person has no current hold record, so their memory and conversations stay in place until "
+            "an administrator runs /user remove again. event=person_departure_hold_missing person_id=%s stale_purged=%s",
             person_id,
+            stale_purged_hold,
         )
         outcome.problems.append("Their memory and conversations were not held: the gateway's hold record is missing.")
         return
@@ -592,7 +667,9 @@ def _delete_sandbox_with_deps(
         )
         return
     try:
-        outcome.sandbox_deleted = delete_person_sandbox(openshell, person_id, active_env)
+        # SEC-3: strip team_services secrets (NATS_*, POSTGRES_DSN, etc.) before invoking openshell CLI.
+        cli_env = environment_for(PROCESS_OPENSHELL_CLI, active_env)
+        outcome.sandbox_deleted = delete_person_sandbox(openshell, person_id, cli_env)
     except (OpenShellSandboxError, OSError) as exc:
         logger.error(
             "Could not delete a removed person's OpenShell sandbox. event=person_departure_sandbox_delete_failed "

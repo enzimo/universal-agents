@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -49,7 +48,6 @@ from custom_messages.wire.refusals import FrameRefused
 from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.objective_repository import ObjectiveRepository
-from storage.operation_outcomes import CommandOutcome, OutcomeKeyTaken
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.dead_letters import TeamPersonDepartureService
@@ -58,6 +56,12 @@ from team_services.outcomes import CommandOnce
 from team_services.people import command_person
 from team_services.service import OperationFamily
 from team_services.tasks import TeamTaskStopper
+from team_services.wire_helpers import (
+    RECORD_ID_RE as _RECORD_ID_RE,
+    message_reply as _message_reply,
+    short_text as _short_text,
+    utc as _utc,
+)
 
 PEOPLE_SET_STANDING_KIND = "people.set_standing"
 PEOPLE_KINDS = (PEOPLE_SET_STANDING_KIND,)
@@ -68,29 +72,7 @@ _MAX_SHORT_TEXT = 500
 _MAX_PROBLEM_CHARS = 2000
 _MAX_PROBLEMS = 50
 _MAX_MOVED_SCHEDULES = 100
-_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _VALID_STANDINGS = frozenset({"active", "disabled", "removed"})
-
-
-def _short_text(value: str, *, max_len: int = _MAX_SHORT_TEXT) -> str:
-    collapsed = " ".join(str(value or "").split()).strip()
-    if len(collapsed) <= max_len:
-        return collapsed
-    return collapsed[: max_len - 3] + "..."
-
-
-def _message_reply(outcome: str, message: str) -> dict[str, Any]:
-    reply: dict[str, Any] = {"outcome": outcome}
-    short = _short_text(message)
-    if short:
-        reply["message"] = short
-    return reply
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
 
 
 class PersonStandingOperations:
@@ -317,33 +299,6 @@ class PersonStandingOperations:
 
     # -- people.set_standing command handler ------------------------------------------
 
-    def _command_once(
-        self,
-        verified: VerifiedFrame,
-        person_id: str,
-        *,
-        key_taken: Callable[[OutcomeKeyTaken], dict[str, Any]],
-        not_stored: dict[str, Any],
-    ) -> CommandOnce:
-        outcome = CommandOutcome(
-            team_id=self._team_id,
-            retry_key=str(verified.raw["idempotency_key"]),
-            person_id=person_id,
-            kind=verified.frame.kind,
-            body_digest=str(verified.raw["body_digest"]),
-            now=self._clock(),
-            reply_for=lambda reply: reply,
-            logger=self._logger,
-        )
-        return CommandOnce(
-            self._custody_repository,
-            outcome,
-            reply_from_receipt=lambda reply: reply,
-            key_taken=key_taken,
-            not_stored=not_stored,
-            logger=self._logger,
-        )
-
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
         if verified.frame.kind != PEOPLE_SET_STANDING_KIND:
             raise FrameRefused(
@@ -354,14 +309,18 @@ class PersonStandingOperations:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
         once: Optional[CommandOnce] = None
         if check.person_id is not None:
-            once = self._command_once(
+            once = CommandOnce.for_frame(
+                self._custody_repository,
                 verified,
-                check.person_id,
+                team_id=self._team_id,
+                person_id=check.person_id,
+                clock=self._clock,
                 key_taken=lambda error: _message_reply("runtime_error", str(error)),
                 not_stored=_message_reply(
                     "runtime_error",
                     "The person standing reply could not be recorded. Try again shortly.",
                 ),
+                logger=self._logger,
             )
             stored = await asyncio.to_thread(once.stored_reply)
             if stored is not None:
@@ -443,7 +402,13 @@ class PersonStandingOperations:
 
         reply = await asyncio.to_thread(self._build_reply, outcome)
         body_model("people.set_standing.reply")[0].validate_python(reply)
-        return await asyncio.to_thread(self._store_ok_reply, once, reply)
+        if once is None:
+            return reply
+        return await asyncio.to_thread(
+            once.store_applied,
+            reply,
+            log_event="person_standing_reply_not_stored",
+        )
 
     def _build_reply(self, outcome: PersonWorkOutcomeV1) -> dict[str, Any]:
         moved_items: list[dict[str, Any]] = []
@@ -490,26 +455,6 @@ class PersonStandingOperations:
         if outcome.standing is not None and outcome.standing.value in _VALID_STANDINGS:
             reply["standing"] = outcome.standing.value
         return reply
-
-    def _store_ok_reply(self, once: Optional[CommandOnce], reply: dict[str, Any]) -> dict[str, Any]:
-        if once is None:
-            return reply
-        try:
-            stored = self._custody_repository.save_command_refusal(once.outcome, reply)
-        except Exception:
-            self._logger.exception(
-                "Could not store a people.set_standing reply; sending it anyway since the settlement applied. "
-                "event=person_standing_reply_not_stored team=%s retry_key=%s",
-                self._team_id,
-                once.outcome.retry_key,
-            )
-            return reply
-        if stored is None:
-            return reply
-        try:
-            return once.outcome.answer_from(stored)
-        except OutcomeKeyTaken as taken:
-            return _message_reply("runtime_error", str(taken))
 
 
 __all__ = [
