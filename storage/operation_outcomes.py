@@ -192,8 +192,8 @@ def purge_expired(conn: Any, dialect: SqlDialect, now: datetime) -> int:
     return int(cursor.rowcount or 0)
 
 
-def save_refusal(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]:
-    """Store a refused command's final reply in its own transaction (the caller commits).
+def save_outcome(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]:
+    """Store a command's final reply in its own transaction (the caller commits).
 
     Returns what is stored under the key now: this reply, or the one a copy of the command
     that raced this one stored first, which then answers. None, storing nothing, for an
@@ -209,6 +209,12 @@ def save_refusal(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply:
         return None
     _insert(conn, dialect, outcome, reply)
     return stored_outcome(conn, dialect, outcome.team_id, outcome.retry_key)
+
+
+def save_refusal(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]:
+    """Store a refused command's final reply in its own transaction (the caller commits)."""
+
+    return save_outcome(conn, dialect, outcome, reply)
 
 
 def _insert(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply: dict[str, Any]) -> None:

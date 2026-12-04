@@ -398,6 +398,8 @@ def attach_gateway_protocol1_work(
     gateway._clarification_core._protocol1_work = bridge
     gateway._deferred_delivery_application._protocol1_work = bridge
     gateway._thread_guidance._protocol1_work = bridge
+    gateway._thread_guidance._blobs = blob_store
+    gateway._operational_controls._blobs = blob_store
     gateway._credential_workflow._publisher._protocol1_work = bridge
     if getattr(gateway._credential_handoffs, "_delivery_refs", None) is None:
         gateway._credential_handoffs._delivery_refs = delivery_refs

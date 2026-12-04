@@ -510,18 +510,11 @@ def _routed(kind: TaskSteeringType, route_kind: str):
 
 @pytest.mark.parametrize("route_kind", list(_ROUTES))
 @pytest.mark.parametrize("kind", list(TaskSteeringType))
-def test_only_guidance_passed_on_to_an_agent_goes_to_its_control_mailbox(kind, route_kind):
-    """The lead passes guidance on to the worker holding a subtask through that worker's control
-    mailbox, which it reads while it works. Every other TaskSteering, and guidance sent to a type
-    queue, the lead or the gateway, keeps the route it had before message contract step 7d: a
-    type queue's name used as an agent id would name a control mailbox nobody reads."""
+def test_task_steering_never_routes_to_legacy_agent_control_mailbox(kind, route_kind):
+    """Passed-on guidance moved to signed protocol 1 task.steer in Step 7b (F14/GEN-4),
+    so NatsSubjectMapper no longer routes TaskSteering to agent.<id>.control."""
 
-    expected = (
-        "team_303.agent.worker_7.control"
-        if kind == TaskSteeringType.PROACTIVE_GUIDANCE and route_kind == "agent id"
-        else _ROUTES[route_kind][2]
-    )
-    assert _routed(kind, route_kind) == expected
+    assert _routed(kind, route_kind) == _ROUTES[route_kind][2]
 
 
 def test_the_gateways_commands_to_the_lead_still_go_to_its_control_mailbox():

@@ -57,6 +57,7 @@ pins the same condition: its ``coordination`` cases fail without it.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,20 +68,21 @@ import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_control.ownership import steering_context_id
 from assistant_gateway.application.tool_setup import REASON_CHAT_NOT_WAITING
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.domain.message_types import TOOL_SETUP_MESSAGE_TYPE
 from assistant_gateway.domain.request_state import RUN_STATE_RUNNING, RequestRecord, ToolSetupRecord
 from custom_agents import task_message_runtime, task_steering_runtime
-from custom_agents.task_context_runtime import context_verifier
+from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+from custom_agents.task_steering_runtime import PERSON_GUIDANCE_SOURCE
 from custom_agents.tool_setup_run_runtime import send_setup_request
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringStatus, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from runtime_settings.instance_layout import InstanceLayout
 from tests.protocol1_work_support import (
     CapturedProtocol1Frame,
@@ -131,6 +133,29 @@ def _kept(manager: Any, store: Any, task_id: str) -> _Kept:
     )
 
 
+@dataclass(frozen=True)
+class _CapturedGuidance:
+    """One ``svc.team.tasks.steer`` command sent by the gateway and its team-services reply."""
+
+    body: dict[str, Any]
+    person_ref: str
+    request_id: str
+    attachments: tuple[Any, ...]
+    reply: dict[str, Any]
+
+    @property
+    def steer_id(self) -> str:
+        return str(self.body["steer_id"])
+
+    @property
+    def target_task_id(self) -> str:
+        return str(self.body["task_id"])
+
+    @property
+    def text(self) -> str:
+        return str(self.body.get("text") or "")
+
+
 @dataclass
 class _Scenario:
     """What each step produced (module docstring)."""
@@ -145,9 +170,8 @@ class _Scenario:
     rows: dict[str, RequestRecord]
     setup_results: list[ToolSetupResultV1]
     handoff_rejected: list[str]
-    guidance: list[MessageEnvelope]
-    guidance_statuses: list[TaskSteering]
-    forwarded: list[tuple[str, MessageEnvelope]]
+    guidance: list[_CapturedGuidance]
+    forwarded: list[tuple[str, CapturedProtocol1Frame]]
     kept: _Kept
     restarted_kept: _Kept
     refused: list[str]
@@ -163,7 +187,7 @@ class _Scenario:
     def guidance_file(self) -> str:
         """The file on the person's message (the first guidance)."""
 
-        [attachment] = self.guidance[0].msg_content.attachments
+        [attachment] = self.guidance[0].attachments
         return attachment.attachment_id
 
 
@@ -171,11 +195,11 @@ class _SetupPageTeam(_Team):
     """``_Team`` (request, delegation, escalation and its question), then the escalation's setup pages.
 
     The person's answer is handled by the lead, and the escalation's turn
-    sends a setup page while the chat waits for its reply. Guidance reaches
-    the lead as NATS delivers it, and the lead's own status goes back to the
-    gateway; the copy the lead passes on to the worker holding the delegated
-    task (found through task custody, sent to the worker's own mailbox) is
-    kept with its route. Setup results the gateway sends are kept for the test.
+    sends a setup page while the chat waits for its reply. Guidance travels
+    through ``svc.team.tasks.steer`` -> protocol 1 ``task.steer`` to the lead;
+    the copy the lead passes on to the worker holding the delegated task
+    (found through task custody, sent to the worker's own mailbox) is kept
+    with its route. Setup results the gateway sends are kept for the test.
     """
 
     def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
@@ -183,9 +207,8 @@ class _SetupPageTeam(_Team):
         self.pages: list[CapturedProtocol1Frame] = []
         self.page_response: Any = None
         self.setup_results: list[ToolSetupResultV1] = []
-        self.guidance: list[MessageEnvelope] = []
-        self.guidance_statuses: list[TaskSteering] = []
-        self.forwarded: list[tuple[str, MessageEnvelope]] = []
+        self.guidance: list[_CapturedGuidance] = []
+        self.forwarded: list[tuple[str, CapturedProtocol1Frame]] = []
 
     @property
     def escalation_id(self) -> str:
@@ -247,26 +270,63 @@ class _SetupPageTeam(_Team):
         assert msg_content.task_id == self.escalation_id, "only the escalation resumes after the answer"
         await self.open_page(PAGE)
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        if not isinstance(envelope.msg_content, TaskSteering):
-            await super().publish_operational(envelope, routing_key=routing_key)
-            return
-        delivered = decode_envelope(encode_envelope(envelope))
-        self.guidance.append(delivered)
-        sent_before = len(_sent(self.lead))
-        await task_steering_runtime.handle_task_steering_message(
-            self.lead, delivered.msg_content, delivered.msg_header, delivered.msg_meta
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        person_ref: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        if kind != "tasks.steer":
+            return await super().command(kind, body, person_ref=person_ref, request_id=request_id)
+        p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
+        blob_store = getattr(self.p1, "blob_store", None)
+        if blob_store is not None:
+            self.lead._blob_store = blob_store
+        task_id = str(body["task_id"])
+        steer_id = str(body["steer_id"])
+        raw_attachments = tuple(body.get("attachments") or ())
+        decoded_steer = DecodedTaskSteer(
+            task_id=task_id,
+            steer_id=steer_id,
+            person_steering_id=steer_id,
+            action_type="guidance",
+            guidance_source=PERSON_GUIDANCE_SOURCE,
+            guidance_text=str(body.get("text") or ""),
+            attachments=raw_attachments,
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team_services",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         )
-        steering = [(route, item) for route, item in _sent(self.lead)[sent_before:] if isinstance(item.msg_content, TaskSteering)]
-        # The lead's status answers the guidance's own task; a copy passed on to a
-        # delegated task names that task and goes to the worker holding it.
-        [status] = [item for _route, item in steering if item.msg_content.target_task_id == delivered.msg_content.target_task_id]
-        self.forwarded.extend(
-            (route, item) for route, item in steering if item.msg_content.target_task_id != delivered.msg_content.target_task_id
+        task_info = self.lead.task_manager.get_task_info(task_id)
+        assert task_info is not None, f"lead does not hold task {task_id!r}"
+        task_steering_runtime.register_protocol1_steering_hooks()
+        await apply_protocol1_task_steer(
+            self.lead,
+            task_info=task_info,
+            decoded=decoded_steer,
+            blob_store=blob_store,
         )
-        self.guidance_statuses.append(status.msg_content)
-        assert self.gateway is not None
-        await self.gateway._manager_client.handle_response(status)
+        if self.lead_p1 is not None:
+            for frame in self.lead_p1.js.published[p1_before:]:
+                if frame.kind == "task.steer" and not frame.is_team_copy:
+                    holder = str((frame.frame.get("audience") or {}).get("id") or "")
+                    self.forwarded.append((holder, frame))
+        reply = {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False}
+        self.guidance.append(
+            _CapturedGuidance(
+                body=dict(body),
+                person_ref=person_ref,
+                request_id=request_id,
+                attachments=tuple(decode_protocol1_attachments(raw_attachments)),
+                reply=reply,
+            )
+        )
+        return reply
 
 
 async def _settle(condition: Any) -> None:
@@ -338,12 +398,14 @@ async def scenario(
             assert (await asked).status == 200
             await _answer(lead, root_id, "It is vegan.")
             follow_up_lead = _lead(tmp_path, layout)
+            if team.p1 is not None:
+                follow_up_lead._blob_store = team.p1.blob_store
             team.lead = follow_up_lead
             follow_up = await _send(client, thread, "What was on page two?", request_id="follow_up")
             assert follow_up.status == 200
 
     escalation = lead.task_manager.get_task_info(team.escalation_id)
-    guidance_files = [item.attachment_id for envelope in team.guidance for item in envelope.msg_content.attachments]
+    guidance_files = [item.attachment_id for captured in team.guidance for item in captured.attachments]
     follow_up_listed, follow_up_opened = _follow_up(follow_up_lead, team.later, guidance_files)
     return _Scenario(
         request=team.request,
@@ -357,7 +419,6 @@ async def scenario(
         setup_results=team.setup_results,
         handoff_rejected=_messages(caplog, "gateway_credential_handoff_lineage_rejected"),
         guidance=team.guidance,
-        guidance_statuses=team.guidance_statuses,
         forwarded=team.forwarded,
         kept=kept,
         restarted_kept=restarted_kept,
@@ -391,10 +452,10 @@ async def test_the_scenario_reaches_each_step(scenario: _Scenario) -> None:
     assert f"request_id={LATE_PAGE} correlation_id={correlation_id}" in rejected
     [late] = scenario.setup_results
     assert (late.setup_request_id, late.status, late.reason_code) == (LATE_PAGE, "unavailable", REASON_CHAT_NOT_WAITING)
-    # The person's message became guidance carrying its file.
+    # The person's message became guidance carrying its file via svc.team.tasks.steer.
     [guidance] = scenario.guidance
-    assert guidance.msg_content.guidance_text == GUIDANCE_TEXT
-    assert len(guidance.msg_content.attachments) == 1
+    assert guidance.text == GUIDANCE_TEXT
+    assert len(guidance.attachments) == 1
 
 
 @pytest.mark.asyncio
@@ -407,30 +468,26 @@ async def test_a_delegated_tasks_setup_pages_leave_the_running_request_on_its_ow
 @pytest.mark.asyncio
 async def test_guidance_after_the_page_is_addressed_and_signed_to_the_request_and_accepted(scenario: _Scenario) -> None:
     guidance = scenario.guidance[0]
-    steering = guidance.msg_content
-    assert steering.target_task_id == scenario.root_id
-    assert steering.target_correlation_id == scenario.request.msg_meta.msg_correlation_id
-    signed = context_verifier().verify_root_task(
-        guidance.msg_meta.gateway_context.task_context,
-        team_id=scenario.request.msg_meta.gateway_context.task_context.audience.team,
-        require_issuer="gateway",
-    )
-    assert (signed.root_task_id, signed.request_id) == (scenario.root_id, steering_context_id(steering))
-    status = scenario.guidance_statuses[0]
-    assert (status.status, status.target_task_id) == (TaskSteeringStatus.ACCEPTED, scenario.root_id)
+    assert guidance.target_task_id == scenario.root_id
+    assert guidance.steer_id == guidance.request_id
+    assert guidance.person_ref
+    assert guidance.reply["outcome"] == "ok"
+    assert guidance.reply["state"] == "accepted"
 
 
 @pytest.mark.asyncio
 async def test_the_worker_holding_the_delegated_task_gets_the_guidance_without_its_file(scenario: _Scenario) -> None:
-    # Plan decision D3 (#138 F12): the copy names how many files came and that the
-    # team lead has them, and carries none; the lead keeps the file on the request.
-    [(route, copy)] = scenario.forwarded
-    assert route == WORKER_ID
-    assert copy.msg_content.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE
+    # Plan decision D3 (#138 F12) + Step 7b A2: the protocol 1 task.steer copy names how many
+    # files came and that the team lead has them, and carries none; the lead keeps the file on the request.
+    [(holder, frame)] = scenario.forwarded
+    assert holder == WORKER_ID
+    assert frame.kind == "task.steer"
     # The worker's delegated task, whose escalation asked the question.
-    assert copy.msg_content.target_task_id == scenario.escalation_parent_id
-    assert copy.msg_content.attachments == []
-    assert copy.msg_content.guidance_text.endswith("\n\n1 file(s) came with this guidance; the team lead has them.")
+    assert frame.body["task_id"] == scenario.escalation_parent_id
+    action = frame.body["action"]
+    assert action["type"] == "guidance"
+    assert action.get("attachments", []) == []
+    assert action["text"].endswith("\n\n1 file(s) came with this guidance; the team lead has them.")
 
 
 @pytest.mark.asyncio
@@ -441,7 +498,7 @@ async def test_the_guidance_file_stays_on_the_request_through_a_restart_and_a_fo
     expected = _Kept(
         turn_files=[request_file.attachment_id, guidance_file],
         own_files=[request_file.attachment_id, guidance_file],
-        files_entry_messages=[guidance.msg_content.steering_id],
+        files_entry_messages=[guidance.steer_id],
     )
     # On the request's turn, among its own files, recorded under the guidance; nothing refused.
     assert scenario.kept == expected

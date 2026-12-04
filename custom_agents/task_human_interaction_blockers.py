@@ -39,7 +39,7 @@ from a stuck one; it never grants anything.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Protocol
 
 from custom_agents.task_runtime_state import TaskRuntimeState
@@ -67,6 +67,13 @@ _WAIT_ID_KEYS: Mapping[str, str] = {
 # restart (``custom_agents.task_wait_reasons``).
 ANSWER_HELD_AT_KEY = "answer_held_at"
 ANSWER_HELD_BY_KEY = "answer_held_by"
+
+# Shared plain-language blocker prose used by team_services.task_activity and
+# custom_agents.manager_control_runtime (ARC-6).
+PAUSE_BLOCKER_FALLBACK = "Waiting for operator guidance."
+ACCESS_REQUESTS_BLOCKER = "Waiting for a person to decide access request(s) in the Inbox: {ids}."
+REQUIRED_INPUT_BLOCKER = "Waiting for required input."
+WAITING_BLOCKER = "Waiting for delegated work or required input."
 
 
 def wait_id_key(kind: str) -> str:
@@ -205,11 +212,20 @@ def remove_answer_mark(
     return dict(unmarked)
 
 
-def clear_answer_marks(host: TaskHumanInteractionBlockerHost) -> list[str]:
-    """Remove every mark (agent start: no paused turn survives a restart); the tasks whose mark was removed."""
+def clear_answer_marks(
+    host: TaskHumanInteractionBlockerHost,
+    *,
+    task_ids: Collection[str] | None = None,
+) -> list[str]:
+    """Remove held-answer marks (all at agent start, or only ``task_ids`` on incremental adoption)."""
 
     blockers = host.task_state.human_interaction_blockers
-    marked = [task_id for task_id, blocker in blockers.items() if answer_held(blocker)]
+    scope = set(task_ids) if task_ids is not None else None
+    marked = [
+        task_id
+        for task_id, blocker in blockers.items()
+        if answer_held(blocker) and (scope is None or task_id in scope)
+    ]
     for task_id in marked:
         blockers[task_id] = unmark_wait_record(blockers[task_id])
     if marked:

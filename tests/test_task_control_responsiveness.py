@@ -13,21 +13,18 @@ from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from storage.access_repository import AccessRepository
 from tests.team_services_support import relayed_frame
 
-from assistant_gateway.gateway import MANAGER_CONTROL_TIMEOUT_SECONDS
 from custom_agents.conversation_runtime import ensure_task_conversation_context
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.strands_agent import _subscribe_manager_control_route
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_queue_notifications import check_queue_pressure
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext, MessageHeader, MessageMeta,
 )
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_tools.comms_tools import TeamComms
-from test_live_nats_replacement_semantics import _adapter, _subscribe_queue, _team
+from test_live_nats_replacement_semantics import _adapter, _team
 from test_turn_action_outbox import _make_agent
 from tests.pending_work_support import idle_runtime_coordinator
 from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
@@ -106,7 +103,6 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
     # No runtime mailbox events: every lane's drain finds none.
     object.__setattr__(agent, "_runtime_coordinator", idle_runtime_coordinator)
     agent._nats_transport_adapter = adapter
-    reply = f"{team}_control_replies"
     delivery_ref = "dr_" + "C" * 43
     created_streams: list[str] = []
     agent_p1 = None
@@ -131,10 +127,6 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
             ),
         )
         await _subscribe_manager_control_route(agent, adapter)
-        responses = await _subscribe_queue(
-            adapter, name="responses", routing_key=reply,
-            durable_name=adapter.mapper.durable_name("responses"),
-        )
         agent.team_comms = TeamComms(team_id=team, nats_adapter=adapter)
         for task_id in ["held", *(f"queued_{index}" for index in range(49))]:
             task = Task(task_id=task_id, problem_statement=task_id, task_type=MessageMetaType.REQUEST)
@@ -204,31 +196,6 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
             await _drain_cancelled(timeout=1.0)
             return reply
 
-        async def exchange(action, **kwargs):
-            command = ManagerRuntimeWorkCommand(
-                action=action, scope="user", **kwargs,
-            )
-            await agent.team_comms.send_message(
-                message=MessageEnvelope(
-                    msg_content=command,
-                    msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=agent.id,
-                                             response_routing_key=reply),
-                    msg_meta=MessageMeta(gateway_context=GatewayContext(
-                        canonical_user_id="owner",
-                        delivery_ref=delivery_ref,
-                        task_context=signed_task_token("owner", team_id=team, roles=("member",)),
-                    )),
-                ), routing_key=agent.id,
-            )
-            received = await asyncio.wait_for(responses.get(), MANAGER_CONTROL_TIMEOUT_SECONDS)
-            await received.ack()
-            content = received.envelope.msg_content
-            assert not isinstance(content, Task)
-            assert content.command_id == command.command_id
-            if action in {"cancel", "remove_task", "purge_tasks"}:
-                await _drain_cancelled(timeout=1.0)
-            return content
-
         await relayed("list_tasks")
         # The queued work starts as it does after any delivery; the relayed list does not touch the mailbox.
         schedule_pending_work(agent)
@@ -279,11 +246,8 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
         assert sorted(cancelled) == sorted(f"queued_{index}" for index in range(49))
         assert (await relayed("list_tasks"))["total"] == 1
         assert not release.is_set()
-        if is_team_lead:
-            assert (await exchange("cancel")).success
-        else:
-            stopped = await relayed("remove_task", task_id="held", seen_queue_digest=purged["queue_digest"])
-            assert stopped["outcome"] == "ok" and stopped["all_confirmed"]
+        stopped = await relayed("remove_task", task_id="held", seen_queue_digest=purged["queue_digest"])
+        assert stopped["outcome"] == "ok" and stopped["all_confirmed"]
         assert cancelled == ["held"], "one final reply from the stop"
         if slow_cleanup:
             assert "event=active_turn_stop_timeout" in caplog.text

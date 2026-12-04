@@ -378,7 +378,7 @@ async def test_agent_host_handover_step2_and_step3_with_credentials_and_shared_l
     holding: set[str] = set()
     closed_requests: list[dict[str, Any]] = []
 
-    async def fake_drain(agent: Any, reason: str) -> None:
+    async def fake_drain(agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
         drained.append((str(agent.id), reason))
 
     async def fake_holds_work(agent: Any) -> bool:
@@ -576,7 +576,7 @@ async def test_handover_deadline_closes_still_holding_agent_and_runs_step3(tmp_p
 
     closed_requests: list[dict[str, Any]] = []
 
-    async def fake_drain(agent: Any, reason: str) -> None:
+    async def fake_drain(agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
         return None
 
     async def always_holding(agent: Any) -> bool:
@@ -1087,7 +1087,7 @@ async def test_execute_handover_recomputes_still_released_before_closing_and_mar
 
     reclaimed = False
 
-    async def fake_drain(agent: Any, reason: str) -> None:
+    async def fake_drain(agent: Any, reason: str, *, cause: str = "other_message_contract") -> None:
         return None
 
     async def holds_and_reclaim_p2(agent: Any) -> bool:

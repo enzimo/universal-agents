@@ -16,12 +16,11 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
+    WorkerHandbackRecord,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType
-from custom_transport.base import TransportPublishOptions
 from custom_transport.base import FetchPolicy
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
@@ -98,71 +97,98 @@ async def test_leaving_the_worker_queue_keeps_the_shared_consumer_for_other_work
         await leaving.close()
 
 
-async def test_a_resent_handback_reaches_the_lead_once():
-    mapper = NatsSubjectMapper(team_id=new_id("handback"))
-    lead_route = f"{mapper.team_id}_TeamArchitect"
-    config = nats_transport_config_from_env()
-    lead = NatsTransportAdapter(config=config, mapper=mapper)
-    worker = NatsTransportAdapter(config=config, mapper=mapper)
-    received: list[WorkerTaskHandbackV1] = []
+async def test_a_resent_handback_reaches_the_lead_once(tmp_path):
+    """Step 7b A3: resending protocol 1 task.handback with the same handback_id deduplicates cleanly."""
 
-    async def lead_handler(delivery):
-        received.append(delivery.envelope.msg_content)
-        await delivery.ack()
+    import json
+    import logging
+    from types import SimpleNamespace
 
-    handback_id = handback_identity(worker_agent_id="worker_a", launch_id="launch_a", task_id="t1")
-    handback = WorkerTaskHandbackV1(
-        handback_id=handback_id,
-        team_id=mapper.team_id,
-        worker_agent_id="worker_a",
-        worker_named_agent_type=WORKER_TYPE,
-        evidence=WorkerLeaseLossEvidenceV1(
-            launch_id="launch_a",
-            lease_lost_at_utc=datetime.now(timezone.utc),
-            reason="stale_launch_lease",
-        ),
-        handed_back=HandedBackTaskV1(
-            task_id="t1",
-            disposition="interrupted",
-            prior_state="in_progress",
-            task=Task(task_id="t1", task_type=MessageMetaType.REQUEST),
-            header=MessageHeader(),
-            meta=MessageMeta(),
-        ),
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_messages.wire.queues import agent_consumers
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_agent_protocol1_work,
     )
-    await lead.connect(reconcile_topology=True)
-    await worker.connect(reconcile_topology=True)
+
+    team_id = new_id("hb")
+    mapper = NatsSubjectMapper(team_id=team_id)
+    config = nats_transport_config_from_env()
+    adapter = NatsTransportAdapter(config=config, mapper=mapper)
+    worker_a = new_id("agent")
+    lead_id = new_id("lead")
+    launch_a = new_id("launch")
+    handback_id = handback_identity(worker_agent_id=worker_a, launch_id=launch_a, task_id="t1")
+
+    manager = TaskManager(db_path=str(tmp_path / "worker.db"))
+    manager.set_owner_identity(worker_a, "Worker", team_id, WORKER_TYPE)
+    worker = SimpleNamespace(
+        id=worker_a,
+        name="Worker",
+        named_agent_type=WORKER_TYPE,
+        team_id=team_id,
+        is_team_lead=False,
+        task_manager=manager,
+        _logger=logging.getLogger("live.handback.dedupe"),
+    )
+    await adapter.connect(reconcile_topology=True)
+    p1_streams: list[str] = []
+    worker_p1 = None
     try:
-        await lead.subscribe_route(
-            name="lead",
-            routing_key=lead_route,
-            handler=lead_handler,
-            durable_name=mapper.durable_name("type_TeamArchitect"),
+        assert adapter._js is not None
+        p1_streams = await ensure_live_protocol1_streams(
+            adapter._js, team_id, agent_ids=[lead_id, worker_a], pool_types=(WORKER_TYPE,)
+        )
+        worker_p1 = await start_live_agent_protocol1_work(
+            worker,
+            js=adapter._js,
+            tmp_path=tmp_path / "worker_p1",
+            default_edge="web",
+            subscribe_inbox=False,
+            subscribe_control=False,
         )
         for _attempt in range(2):
-            # Each retry builds a new envelope (new message id); only the
-            # handback id is stable, as in the wind-down publish loop.
-            envelope = MessageEnvelope(
-                msg_content=handback,
-                msg_header=MessageHeader(
-                    from_agent_id="worker_a",
-                    to_routing_path=lead_route,
-                    idempotency_key=handback_id,
-                ),
-                msg_meta=MessageMeta(),
+            await worker._protocol1_work_bridge.send_task_handback(
+                task_id="t1",
+                disposition="interrupted",
+                reason="stale_launch_lease",
+                reply_target="agent",
+                reply_id=lead_id,
+                launch_id=launch_a,
+                custody_token=1,
+                handback_id=handback_id,
+                interrupted_at=datetime.now(timezone.utc),
+                deduplicate_unsent=True,
             )
-            await worker.publish(
-                envelope=envelope,
-                routing_key=lead_route,
-                options=TransportPublishOptions(durable=True, idempotency_key=handback_id),
-            )
-        await _wait_until(lambda: len(received) == 1)
-        await asyncio.sleep(1.0)
-
-        assert [item.handback_id for item in received] == [handback_id]
+        tr = contract_transport()
+        control_cons = next(
+            c
+            for c in agent_consumers(tr, team_id, lead_id, DEFAULT_PARTITION_COUNT)
+            if "control" in str(c.config.get("filter_subject", ""))
+        )
+        sub = await adapter._js.pull_subscribe(
+            control_cons.config["filter_subject"],
+            durable=control_cons.config["durable_name"],
+            stream=control_cons.stream,
+        )
+        msgs = await sub.fetch(1, timeout=5.0)
+        assert len(msgs) == 1
+        frame = json.loads(msgs[0].data.decode("utf-8"))
+        await msgs[0].ack()
+        assert frame["kind"] == "task.handback"
+        assert frame["body"]["handback_id"] == handback_id
+        # Second publish with identical idempotency key was deduplicated by JetStream.
+        with pytest.raises(Exception):
+            await sub.fetch(1, timeout=0.6)
     finally:
-        await worker.close()
-        await lead.close()
+        if worker_p1 is not None:
+            await worker_p1.stop()
+        if adapter._js is not None and p1_streams:
+            await delete_live_protocol1_streams(adapter._js, p1_streams)
+        await adapter.close()
 
 
 async def test_returned_task_reaches_another_worker_with_its_notice(tmp_path, monkeypatch):
@@ -228,7 +254,7 @@ async def test_returned_task_reaches_another_worker_with_its_notice(tmp_path, mo
     note = DispatchedActionNoteV1(
         action_id="a1", action_type="notify_user", status="dispatched", summary="Sent draft"
     )
-    handback = WorkerTaskHandbackV1(
+    handback = WorkerHandbackRecord(
         handback_id=handback_identity(worker_agent_id=worker_a, launch_id=launch_a, task_id="t1"),
         team_id=mapper.team_id,
         worker_agent_id=worker_a,
@@ -273,19 +299,9 @@ async def test_returned_task_reaches_another_worker_with_its_notice(tmp_path, mo
             pool_cons.config["durable_name"], stream=pool_cons.stream
         )
 
-        assert await runtime.handle_worker_task_handback(
-            lead,
-            handback=handback,
-            msg_header=MessageHeader(from_agent_id=worker_a),
-            msg_meta=MessageMeta(),
-        )
+        assert await runtime.record_and_process_handback(lead, handback)
         # A redelivered handback must not send the task out a second time.
-        await runtime.handle_worker_task_handback(
-            lead,
-            handback=handback,
-            msg_header=MessageHeader(from_agent_id=worker_a),
-            msg_meta=MessageMeta(),
-        )
+        await runtime.record_and_process_handback(lead, handback)
 
         msgs = await sub.fetch(1, timeout=5.0)
         pool_receiver = Receiver(

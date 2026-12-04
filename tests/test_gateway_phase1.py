@@ -79,10 +79,8 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.task_v1 import (
     Task,
     TaskAnswer,
-    TaskProgressStatus,
     TaskQuery,
     TaskQueryChoiceOption,
-    TaskStatus,
 )
 from custom_messages.enums import (
     ControlType,
@@ -119,11 +117,9 @@ class _AsyncNullContext:
 
 
 class _CaptureGatewayManagerTransport:
-    def __init__(self, on_durable=None, on_operational=None) -> None:
+    def __init__(self, on_durable=None) -> None:
         self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
         self._on_durable = on_durable
-        self._on_operational = on_operational
 
     async def publish_durable(
         self,
@@ -134,16 +130,6 @@ class _CaptureGatewayManagerTransport:
         self.durable.append((envelope, routing_key))
         if self._on_durable is not None:
             await self._on_durable(envelope, routing_key)
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
-        if self._on_operational is not None:
-            await self._on_operational(envelope, routing_key)
 
 
 class _FixedGatewayIds:
@@ -190,7 +176,6 @@ class _FakeGatewayManagerRuntime:
     def __init__(self) -> None:
         self.connected = True
         self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
 
     async def connect(self, **_kwargs) -> None:
         self.connected = True
@@ -205,14 +190,6 @@ class _FakeGatewayManagerRuntime:
         routing_key: str,
     ) -> None:
         self.durable.append((envelope, routing_key))
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
 
     def stopped_receivers(self) -> tuple:
         return ()
@@ -1249,33 +1226,20 @@ async def test_gateway_clears_pending_query_when_manager_reports_parent_missing(
         manager_agent_id="manager_1234",
         manager_storage_sqlite_path=str(tmp_path / "manager.db"),
     )
-    gateway = UserGateway(config, output_sink=None, state_store=store)
-    gateway._manager_client.set_runtime(
-        _FakeGatewayManagerRuntime(),
-        use_for_outbound=False,
+    store.create_session(
+        session_key="session_1",
+        conversation_id="conv_1",
+        manager_agent_id="manager_1234",
+        owner_canonical_user_id=config.user.canonical_user_id,
     )
 
-    async def fake_publish(envelope: MessageEnvelope) -> None:
-        request = envelope.msg_content
-        assert isinstance(request, TaskStatus)
-        response = request.model_copy(
-            update={
-                "status_type": MessageMetaType.RESPONSE,
-                "is_known_task": False,
-                "responder_agent_id": "manager_1234",
-            }
-        )
-        await gateway._manager_client.get_control_channel(
-            envelope.msg_meta.msg_correlation_id
-        ).put(
-            MessageEnvelope(
-                msg_content=response,
-                msg_header=MessageHeader(from_agent_id="manager_1234"),
-                msg_meta=envelope.msg_meta,
-            )
-        )
+    class _ProbeMissing:
+        async def command(self, kind: str, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            assert kind == "tasks.probe"
+            assert body["task_id"] == "task_missing"
+            return {"outcome": "ok", "task_id": "task_missing", "known": False}
 
-    gateway._manager_client.publish_operational = fake_publish  # type: ignore[method-assign]
+    gateway = UserGateway(config, output_sink=None, state_store=store, team_services=_ProbeMissing())
 
     assert await gateway._clarification_core.resolve_waiting_question("session_1") is None
     assert store.list_open_pending_queries("session_1") == []
@@ -1302,33 +1266,20 @@ async def test_gateway_preserves_pending_query_when_manager_reports_parent_activ
         manager_agent_id="manager_1234",
         manager_storage_sqlite_path=str(tmp_path / "manager.db"),
     )
-    gateway = UserGateway(config, output_sink=None, state_store=store)
-    gateway._manager_client.set_runtime(
-        _FakeGatewayManagerRuntime(),
-        use_for_outbound=False,
+    store.create_session(
+        session_key="session_1",
+        conversation_id="conv_1",
+        manager_agent_id="manager_1234",
+        owner_canonical_user_id=config.user.canonical_user_id,
     )
 
-    async def fake_publish(envelope: MessageEnvelope) -> None:
-        request = envelope.msg_content
-        assert isinstance(request, TaskStatus)
-        response = request.model_copy(
-            update={
-                "status_type": MessageMetaType.RESPONSE,
-                "is_known_task": True,
-                "responder_agent_id": "manager_1234",
-            }
-        )
-        await gateway._manager_client.get_control_channel(
-            envelope.msg_meta.msg_correlation_id
-        ).put(
-            MessageEnvelope(
-                msg_content=response,
-                msg_header=MessageHeader(from_agent_id="manager_1234"),
-                msg_meta=envelope.msg_meta,
-            )
-        )
+    class _ProbeActive:
+        async def command(self, kind: str, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            assert kind == "tasks.probe"
+            assert body["task_id"] == "task_1"
+            return {"outcome": "ok", "task_id": "task_1", "known": True}
 
-    gateway._manager_client.publish_operational = fake_publish  # type: ignore[method-assign]
+    gateway = UserGateway(config, output_sink=None, state_store=store, team_services=_ProbeActive())
 
     pending_query = await gateway._clarification_core.resolve_waiting_question("session_1")
 
@@ -1348,37 +1299,21 @@ async def test_question_mark_uses_operational_progress_path_without_recording_ta
         manager_agent_id="manager_1234",
     )
     store = GatewayStateStore(str(tmp_path / "gateway_state.db"))
-    gateway = UserGateway(config, output_sink=None, state_store=store)
-    gateway._manager_client.set_runtime(
-        _FakeGatewayManagerRuntime(),
-        use_for_outbound=False,
-    )
 
-    async def fake_publish(envelope: MessageEnvelope) -> None:
-        request = envelope.msg_content
-        assert isinstance(request, TaskProgressStatus)
-        response = request.model_copy(
-            update={
-                "status_type": MessageMetaType.RESPONSE,
-                "status": "active",
+    class _ProgressActive:
+        async def command(self, kind: str, _body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            assert kind == "tasks.progress"
+            return {
+                "outcome": "ok",
+                "state": "active",
                 "root_task_id": "task_active",
-                "root_state": ProgressState.WAITING,
-                "plan_phase": "Collect vehicle specifications",
-                "last_activity": "ResearchComparisonAgent is comparing trims.",
-                "responder_agent_id": "manager_1234",
+                "root_state": "waiting",
+                "plan_phase": {"type": "inline", "text": "Collect vehicle specifications"},
+                "last_activity": {"type": "inline", "text": "ResearchComparisonAgent is comparing trims."},
+                "children": [],
             }
-        )
-        await gateway._manager_client.get_control_channel(
-            envelope.msg_meta.msg_correlation_id
-        ).put(
-            MessageEnvelope(
-                msg_content=response,
-                msg_header=MessageHeader(from_agent_id="manager_1234"),
-                msg_meta=envelope.msg_meta,
-            )
-        )
 
-    gateway._manager_client.publish_operational = fake_publish  # type: ignore[method-assign]
+    gateway = UserGateway(config, output_sink=None, state_store=store, team_services=_ProgressActive())
 
     response = await gateway.application.send_user_message("?")
 
@@ -4647,10 +4582,20 @@ async def test_gateway_send_stop_request_lists_live_work_without_history_targeti
 ):
     config = _build_test_config(tmp_path)
     bootstrap_instance(config)
+    recorded: list[tuple[str, dict[str, Any], str, str]] = []
+
+    class _FakeTeamServices:
+        async def command(
+            self, kind: str, body: dict[str, Any], *, person_ref: str, request_id: str
+        ) -> dict[str, Any]:
+            recorded.append((kind, dict(body), person_ref, request_id))
+            return {"outcome": "ok", "roots": [], "has_more": False}
+
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=_FakeTeamServices(),
     )
 
     session = gateway.application.start_new_session()
@@ -4664,31 +4609,6 @@ async def test_gateway_send_stop_request_lists_live_work_without_history_targeti
         status="timed_out",
     )
 
-    published: list[MessageEnvelope] = []
-
-    async def fake_publish(envelope: MessageEnvelope, *, routing_key: str) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
-        command = envelope.msg_content
-        assert isinstance(command, ManagerRuntimeWorkCommand)
-        await gateway._manager_client.get_control_channel(correlation_id).put(
-            MessageEnvelope(
-                msg_content=command,
-                msg_meta=MessageMeta(
-                    msg_correlation_id=correlation_id,
-                    conversation_id=session.conversation_id,
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id="manager_1234",
-                    to_routing_path="user_queue",
-                    agent_signature="",
-                ),
-            )
-        )
-        assert routing_key == "manager_1234"
-
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
-
     from tests.loop_storage_support import record_loop_opens
 
     with record_loop_opens(monkeypatch) as loop_opens:
@@ -4700,15 +4620,17 @@ async def test_gateway_send_stop_request_lists_live_work_without_history_targeti
     assert loop_opens.where == [], loop_opens.report()
     assert response.message_type == "runtime_work_control"
     assert response.text == "No active work is currently owned by this user."
-    assert len(published) == 1
-    stop_envelope = published[0]
-    assert isinstance(stop_envelope.msg_content, ManagerRuntimeWorkCommand)
-    assert stop_envelope.msg_content.action == "inventory"
-    assert stop_envelope.msg_content.scope == "user"
-    assert stop_envelope.msg_content.target_task_id is None
-    assert stop_envelope.msg_header.to_routing_path == "manager_1234"
-    assert stop_envelope.msg_meta.is_response_requested is True
-    assert stop_envelope.msg_meta.followup_to_task_id is None
+    assert len(recorded) == 1
+    kind, body, person_ref, req_id = recorded[0]
+    assert kind == "tasks.inventory"
+    assert person_ref
+    assert body["request_id"] == req_id
+    assert body["offset"] == 0
+    assert body["limit"] == 100
+    assert body["child_offset"] == 0
+    assert body["child_limit"] == 200
+    assert "conversation_id" not in body
+    assert "target_task_id" not in body
 
 
 @pytest.mark.asyncio
@@ -4717,10 +4639,20 @@ async def test_gateway_send_stop_request_accepts_authenticated_session_owner_wit
 ):
     config = _build_test_config(tmp_path)
     bootstrap_instance(config)
+    recorded: list[tuple[str, dict[str, Any], str, str]] = []
+
+    class _FakeTeamServices:
+        async def command(
+            self, kind: str, body: dict[str, Any], *, person_ref: str, request_id: str
+        ) -> dict[str, Any]:
+            recorded.append((kind, dict(body), person_ref, request_id))
+            return {"outcome": "ok", "roots": [], "has_more": False}
+
     gateway = UserGateway(
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=_FakeTeamServices(),
     )
     owner = gateway.state_store.create_gateway_user(
         display_name="Owner", timezone="UTC"
@@ -4749,31 +4681,6 @@ async def test_gateway_send_stop_request_accepts_authenticated_session_owner_wit
         status="submitted",
     )
 
-    published: list[MessageEnvelope] = []
-
-    async def fake_publish(envelope: MessageEnvelope, *, routing_key: str) -> None:
-        published.append(envelope)
-        correlation_id = envelope.msg_meta.msg_correlation_id
-        command = envelope.msg_content
-        assert isinstance(command, ManagerRuntimeWorkCommand)
-        await gateway._manager_client.get_control_channel(correlation_id).put(
-            MessageEnvelope(
-                msg_content=command,
-                msg_meta=MessageMeta(
-                    msg_correlation_id=correlation_id,
-                    conversation_id=session.conversation_id,
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id="manager_1234",
-                    to_routing_path="user_queue",
-                    agent_signature="",
-                ),
-            )
-        )
-        assert routing_key == "manager_1234"
-
-    gateway._manager_client.publish_durable = fake_publish  # type: ignore[method-assign]
-
     response = await gateway._operational_controls.stop(
         GatewayStopControlRequest(
             session_key=session.session_key,
@@ -4787,13 +4694,13 @@ async def test_gateway_send_stop_request_accepts_authenticated_session_owner_wit
     )
 
     assert response.text == "No active work is currently owned by this user."
-    assert len(published) == 1
-    assert published[0].msg_meta.from_agent_name.endswith("_gateway")
-    assert published[0].msg_meta.gateway_context is not None
-    assert (
-        published[0].msg_meta.gateway_context.canonical_user_id
-        == owner.canonical_user_id
+    assert len(recorded) == 1
+    kind, _body, person_ref, _req_id = recorded[0]
+    assert kind == "tasks.inventory"
+    expected_ref = gateway._identity_service._people_directory.person_ref(
+        owner.canonical_user_id
     )
+    assert person_ref == expected_ref
 
     other = gateway.state_store.create_gateway_user(
         display_name="Other", timezone="UTC"
@@ -6415,13 +6322,13 @@ async def test_gateway_connect_does_not_subscribe_to_the_old_authorization_strea
     )
     await gateway.connect(start_services=False)
 
-    # The operational subject only: presence is not followed any more (assistant_gateway.team_view).
-    assert fake_adapter.subscribe_subject.await_count == 1
+    # Neither the old authorization stream nor the removed .operational subject (Step 8 Decision 68) is subscribed.
+    assert fake_adapter.subscribe_subject.await_count == 0
     subjects = {
         call.kwargs["subject"]
         for call in fake_adapter.subscribe_subject.await_args_list
     }
-    assert not any(".authorization." in subject for subject in subjects)
+    assert not any(".authorization." in subject or ".operational" in subject for subject in subjects)
     await gateway.close()
 
 

@@ -85,9 +85,15 @@ def _connected(events: list[str]):
 
 
 def _envelope():
+    from custom_messages.contracts.access_v2 import AccessRequestResolvedV1
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 
-    return MessageEnvelope.model_validate(_valid_envelope_json())
+    return MessageEnvelope(
+        msg_header=MessageHeader(from_agent_id="sender", to_routing_path="agent_b"),
+        msg_meta=MessageMeta(),
+        msg_content=AccessRequestResolvedV1(message_id="msg_1", team_id="team_t", request_id="req_1"),
+    )
 
 
 @pytest.mark.asyncio
@@ -96,7 +102,6 @@ def _envelope():
     [
         (TransportPublishOptions(durable=True), "js.publish"),
         (TransportPublishOptions(durable=False), "core.publish"),
-        (TransportPublishOptions(operational=True), "core.publish"),
     ],
 )
 async def test_every_publish_waits_for_the_barrier(events, options, call):
@@ -125,10 +130,10 @@ async def test_withdrawals_and_set_aside_copies_wait_for_the_barrier(events):
 
     assert not hasattr(adapter, "put_object")
     assert not hasattr(adapter, "get_object")
-    await adapter.delete_work_message(5)
+    assert not hasattr(adapter, "delete_work_message")
     await adapter._publish_dead_letter("team_t.dead_letter.x", b"{}", headers=None)
 
-    assert events == ["barrier", "js.delete_msg", "barrier", "js.publish"]
+    assert events == ["barrier", "js.publish"]
 
 
 @pytest.mark.asyncio

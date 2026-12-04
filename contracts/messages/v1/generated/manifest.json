@@ -1,6 +1,6 @@
 {
   "files": {
-    "contracts/messages/v1/README.md": "613dc1c75eded375c9b987b422b99108521e5e532042a4ddaa67dfcdcbafc2a8",
+    "contracts/messages/v1/README.md": "da2f874f89d691dcd8aa7748b31706d2d7237037437f8a84c1d9603fab34b5c5",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-on-a-denial.json": "dc6d661b86a9e4c4d76d2ea8b71f48eafb6a2fffec7bcbb6730602ea55d32e1e",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-over-seven-days.json": "02a4594fdf7f45a7d7a136c0b1026db1564a191f461ba9d22b518d445bffebab",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-tool-twice.json": "9bdcc6353af021a8cd650ad7aae483282b79cdb2eac3e67346364038f4ce4734",
@@ -1695,7 +1695,6 @@
     "contracts/messages/v1/examples/valid/team.delete_person_data.reply/retry_later.json": "64b61dddea604717415d0209c83d650af1c9d79d296ca7824dce91f153fefd9f",
     "contracts/messages/v1/examples/valid/team.delete_person_data.reply/runtime_error.json": "3bc9e62e4633bfeaabc805387f9419c727b515d2712b497e76f9307de74a91ad",
     "contracts/messages/v1/examples/valid/team.delete_person_data/full.json": "9700420b94ed8f3e06262715baf6a0eb58d34d123052416c38296f8f97198747",
-    "contracts/messages/v1/examples/valid/team.delete_person_data/lead-host.json": "0d7f13319fe5bcf9aa643efe94b580e6bcd3189ab7fe233f6dfd0654fa6dad6f",
     "contracts/messages/v1/examples/valid/tool.setup.request/account-link.json": "082570eb2a08421d831c78573bad12d0ca934f0c19dfe1dfe2e6c22259098d1f",
     "contracts/messages/v1/examples/valid/tool.setup.request/full.json": "cc5ca8b0313f6d156121a4c0310e2ae064d767f46b22f14ba7b360e5b2dd293c",
     "contracts/messages/v1/examples/valid/tool.setup.request/sign-in.json": "61d07914ad5c173b71a9d81f94643bb046d6fe860bf390a38d399ffcba3a8940",
@@ -1722,8 +1721,8 @@
     "contracts/messages/v1/examples/valid/wait.ended/limit-reached.json": "f2caf04eed603c1d900de4fca77a14cafad5da66b618fabbdc0fc063ce3908cb",
     "contracts/messages/v1/examples/valid/wait.ended/record-removed.json": "7f039bbb58df8e24840d026a36b1dec0c73b1ada3fa33ff3a9e1c0f590293097",
     "contracts/messages/v1/examples/valid/wait.ended/request-ended.json": "cba05f66ef085d11e1c660b63d143848fa61edb4eeed44a93ec6885ed499bf86",
-    "contracts/messages/v1/generated/asyncapi.json": "47cacc148b84906848fe1a640e796337717049f51fe5b8b38646d4b6ef19ad2e",
-    "contracts/messages/v1/generated/compatibility.json": "3691bf853f17922cdbcc396da49fec65fe9ddb7f24800c07db0331a7322ada29",
+    "contracts/messages/v1/generated/asyncapi.json": "2cbee3c774e01082565c0e48ef94f7f5def5f3fa70ca63e34561474532584406",
+    "contracts/messages/v1/generated/compatibility.json": "a2b26f7bb1984b916ce922b54cac6f855e6088a007b7f0d69f60fecb0a243c1a",
     "contracts/messages/v1/generated/permissions/edge_adapter.json": "fa76539b1afd854b14c96be865828c3c9392a51239693be22fd8c6a471018019",
     "contracts/messages/v1/generated/permissions/gateway.json": "6917a7bd2b8428dc3da099331334a4c02c4f4458feddfdc9249c362408718c00",
     "contracts/messages/v1/generated/permissions/installation_authority.json": "98146727d8014f3c6c3d2e97c0ad92da5272ae36a6dff6555125d0990498c944",
@@ -1732,10 +1731,10 @@
     "contracts/messages/v1/generated/permissions/scheduler.json": "c56bbbf39fc8ca48a7574062c7f78789797b9327a9d04500fcc6730fba66902a",
     "contracts/messages/v1/generated/permissions/team_services.json": "9a0eb6e114acdc8de9cc5af6df23dd026986da419227df7a50e09521a0acaa9f",
     "contracts/messages/v1/generated/permissions/worker_host.json": "24084a34bdf1b8b1d13e6fe15a02d04370295c0af4b265e38cabd023d75ea527",
-    "contracts/messages/v1/generated/registry.json": "6a8be4d1cb185ecaf9084ebffa751e2a9d4b3602f02179398263019ab4699f1c",
+    "contracts/messages/v1/generated/registry.json": "19863f5a2c5f20ebb0e027bbdd69858d0a1fbc17ae16ad16b460d058e6e9c9fa",
     "contracts/messages/v1/generated/team-topologies.json": "df3587e3669a10075916a97005c73ba04389b3d275a7b6538afa4a4b688046f2",
     "contracts/messages/v1/generated/transport.json": "63c6a2822998b225c665c3aa4b6c656b32bec986c40387e2b1f92c159270a0ed",
-    "contracts/messages/v1/registry.yaml": "2891b3c67549b8bd90d436cb06ffc99e828eaa11eb73fbd93dea60198ffbcb79",
+    "contracts/messages/v1/registry.yaml": "fd396ac8f40e5cf78306f8e786d82d510cc66f897499d2a93986c388baf4bd5c",
     "contracts/messages/v1/schemas/bodies/access.decision.schema.json": "82f4006e6fe548a424220dc61c271d7c8e7b4ee476adbd88a079ee17aa98241e",
     "contracts/messages/v1/schemas/bodies/access.request.schema.json": "e8cd058a553924d0602e6de35b742e5efbc537aced7f357f74a64e96151e5928",
     "contracts/messages/v1/schemas/bodies/access.resolved.schema.json": "fe173cef48749d04e815874618b430333ea6dea510145ec9880351adc53164e9",
@@ -1879,7 +1878,7 @@
     "contracts/messages/v1/schemas/bodies/requests.resume.reply.schema.json": "e159595b53f08948465d73f8a276ff5133eb8d3cf35dd39321a6532fd97b95f3",
     "contracts/messages/v1/schemas/bodies/requests.resume.schema.json": "9bcb51c6b466bb559d1a26414f2301c387ec068919c1ea67d2737014f8bacd6a",
     "contracts/messages/v1/schemas/bodies/run_context.sign.reply.schema.json": "03c15d4f5710a75db272889dfc10f927dc079e1edf39595654889221e2d2838c",
-    "contracts/messages/v1/schemas/bodies/run_context.sign.schema.json": "3e028c01e04971de7a88ac1f68bdce02f74314609a838cd5e6f16941232fb459",
+    "contracts/messages/v1/schemas/bodies/run_context.sign.schema.json": "b6fcac7468e0e6384ebe191a0b95070e58a972abc79f09dc0a92cdacf424422b",
     "contracts/messages/v1/schemas/bodies/schedules.authorize_access.reply.schema.json": "ffdde3fda2aa18fe668e6a9cfd92806c95a801a0f7f559406d1c8830f4fea1ae",
     "contracts/messages/v1/schemas/bodies/schedules.authorize_access.schema.json": "078fc0dca343258f0226a53e425040a7b40e5c6be30d7d283b1e168827786fc1",
     "contracts/messages/v1/schemas/bodies/schedules.disable.reply.schema.json": "2f9a3874b3ba84dd246d82eca2f9270eb0e8025a70fc7dd7b8a86411c4579134",
@@ -1993,8 +1992,8 @@
     "contracts/messages/v1/signing-vectors/vectors.json": "246891a0db4b3bc6bcbb57c5e81518a68aae0110c324356c0d9e6d72e6335396",
     "contracts/messages/v1/team-topologies.yaml": "912a29719c2e75421a3b5172fa941f2d7d21122f603439de7f4465a196d174f1",
     "contracts/messages/v1/transport.yaml": "b4d8f6525f80c9baf61edef9603fd93e19ed3f58ad9e663bec90491c8ed649d2",
-    "custom_messages/wire/kinds.py": "c02fdb6c839d25a5c1e2b080630835bed992ce208df59e3a7112f70a1e785f3f",
-    "custom_messages/wire/models.py": "e63337d15ee0aaf029b7ded8f1b95ec2590b2ed7950428c7572ea02ff31eb8e7"
+    "custom_messages/wire/kinds.py": "4258b43ea9c7a3da7426885a9f3109818a0c34238c23f0061559dd190f989c25",
+    "custom_messages/wire/models.py": "fcd78a17a55e7966d2045916bd9db8419d5fc259c47d119d90af98b04d7218c4"
   },
   "protocol": "1.0-pre"
 }

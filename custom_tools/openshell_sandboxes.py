@@ -30,6 +30,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from runtime_settings.instance_layout import (
     AGENTS_DIRNAME,
     TEAM_DIRNAME,
@@ -109,7 +110,7 @@ def create_arguments(name: str, scope: WorkspaceScope, env: Mapping[str, str]) -
 def _run(openshell: str, arguments: list[str], env: Mapping[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [openshell, *arguments],
-        env=dict(env),
+        env=environment_for(PROCESS_OPENSHELL_CLI, env),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

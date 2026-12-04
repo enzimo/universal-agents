@@ -45,9 +45,8 @@ from storage.protocol1_durable_repository import Protocol1DurableOutboxRepositor
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_occurrences import ScheduleOccurrenceV1
-from storage.task_custody_repository import CUSTODY_TABLE as LEGACY_TABLE
-from storage.task_custody_repository import ensure_schema as ensure_legacy_custody_schema
 from storage.team_custody_repository import (
+    LEGACY_CUSTODY_TABLE as LEGACY_TABLE,
     LEGACY_MIGRATION_REQUESTER,
     STATE_CANCELLED,
     STATE_CLAIMED,
@@ -56,6 +55,7 @@ from storage.team_custody_repository import (
     STATE_FAILED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
+    STATE_WITHDRAWN,
     NewTaskCustodyRequest,
     TeamCustodyRepository,
 )
@@ -85,6 +85,24 @@ from tests.test_protocol1_durable_receiver import (
 )
 
 NOW = FIXTURE_NOW
+
+
+def _ensure_legacy_custody_schema(conn: Any) -> None:
+    """Create the pre-Step-7b retired ``runtime_task_custody`` table for migration tests."""
+
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS {LEGACY_TABLE} (
+            team_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            holder_agent_id TEXT NOT NULL,
+            holder_named_agent_type TEXT,
+            claimed_at TEXT NOT NULL,
+            PRIMARY KEY (team_id, task_id)
+        )"""
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{LEGACY_TABLE}_holder ON {LEGACY_TABLE}(holder_agent_id)"
+    )
 
 
 def _make_identities(tmp_path: Path, clock: _FakeClock) -> tuple[PersistentTrustStore, Any, Any, Any]:
@@ -467,6 +485,8 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
                 objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=61),
+                has_reassignment=True,
+                reassignment_prior_holder="worker_a",
             )
         )
         assert changed is True and requeued is not None and requeued.state == STATE_QUEUED
@@ -519,6 +539,8 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
                 objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=63, milliseconds=100),
+                has_reassignment=True,
+                reassignment_prior_holder="worker_a",
             )
         )
         assert changed3 is True and requeued3 is not None and requeued3.state == STATE_QUEUED
@@ -728,21 +750,23 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             )
         )
         departed = custody.depart_person_tasks(team_id=TEAM, person_ref="person_bo", now=NOW + timedelta(seconds=5))
-        assert [r.task_id for r in departed] == ["task_depart_1"]
-        assert departed[0].state == STATE_CANCELLED and departed[0].authority_token is None
+        assert [r.record.task_id for r in departed if r.record is not None] == ["task_depart_1"]
+        assert departed[0].action == "withdrawn"
+        assert departed[0].record is not None
+        assert departed[0].record.state == STATE_WITHDRAWN and departed[0].record.authority_token is None
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_legacy_runtime_custody_migration_and_get_task_custody_precedence(
     backend: str, tmp_path: Path
 ) -> None:
-    """SQLite + PostgreSQL: runtime_task_custody migrates idempotently and team_services_task_custody takes precedence (F28/EVA-5)."""
+    """SQLite + PostgreSQL: runtime_task_custody migrates idempotently and is dropped (Step 7b A4 / F28)."""
 
     with backend_storage(backend, tmp_path) as storage:
         runtime_repo = create_runtime_state_repository(storage_settings=storage)
         p = runtime_repo._dialect.bind  # type: ignore[attr-defined]
         with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
-            ensure_legacy_custody_schema(conn)
+            _ensure_legacy_custody_schema(conn)
             conn.execute(
                 f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
                 f"VALUES ({p}, {p}, {p}, {p}, {p})",
@@ -760,11 +784,26 @@ def test_legacy_runtime_custody_migration_and_get_task_custody_precedence(
         assert migrated.requester_id == LEGACY_MIGRATION_REQUESTER
         assert custody.holds_root_task(TEAM, "lead_old", "legacy_task_1") is True
 
-        # Re-opening is strictly idempotent and preserves protocol 1 rows.
+        # Step 7b (A4): legacy runtime_task_custody table is dropped after migration.
+        from storage.sql_dialect import POSTGRES
+
+        with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
+            if runtime_repo._dialect == POSTGRES:  # type: ignore[attr-defined]
+                assert conn.execute("SELECT to_regclass(%s)", (LEGACY_TABLE,)).fetchone()[0] is None
+            else:
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+                        (LEGACY_TABLE,),
+                    ).fetchone()
+                    is None
+                )
+
+        # Re-opening is strictly idempotent after the drop and preserves protocol 1 rows.
         custody2 = TeamCustodyRepository(storage)
         assert custody2.get(TEAM, "legacy_task_1") is not None
 
-        # RuntimeStateRepository.get_task_custody reads team_services_task_custody first, with legacy fallback.
+        # RuntimeStateRepository.get_task_custody reads exclusively from team_services_task_custody.
         custody.record_task_request_copy(
             NewTaskCustodyRequest(
                 team_id=TEAM,
@@ -799,18 +838,10 @@ def test_legacy_runtime_custody_migration_and_get_task_custody_precedence(
             custody_window={"renewed_by": "host_record", "seconds": 300},
             now=NOW,
         )
-        with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
-            conn.execute(
-                f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-                f"VALUES ({p}, {p}, {p}, {p}, {p})",
-                (TEAM, "legacy_only_after_init", "worker_legacy", "Researcher", format_timestamp(NOW)),
-            )
-            conn.commit()
 
-        holders = runtime_repo.get_task_custody(TEAM, ["p1_task_1", "legacy_task_1", "legacy_only_after_init"])
+        holders = runtime_repo.get_task_custody(TEAM, ["p1_task_1", "legacy_task_1"])
         assert holders["p1_task_1"].holder_agent_id == "lead_new"
         assert holders["legacy_task_1"].holder_agent_id == "lead_old"
-        assert holders["legacy_only_after_init"].holder_agent_id == "worker_legacy"
 
 
 def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: Path) -> None:
@@ -1186,7 +1217,7 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
         assert dep_reply.outcome == "ok"
         assert await records.read_report("team_view", team_view_task_key(TEAM, "task_dirty_1"), now=clock.now) is None
         departed_row = custody_repo.get(TEAM, "task_dirty_1")
-        assert departed_row is not None and departed_row.state == STATE_CANCELLED
+        assert departed_row is not None and departed_row.state == STATE_WITHDRAWN
 
     asyncio.run(scenario())
 
@@ -2136,6 +2167,22 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
             )
         )
         assert await service.depart_person("p-depart1111111111111111") == 1
+        row_stopping = repo.get(TEAM, "task_c13_depart")
+        assert row_stopping is not None
+        assert row_stopping.state == STATE_CLAIMED
+        assert row_stopping.stop_requested is True
+        assert row_stopping.holder_agent_id == "lead_1"
+        assert row_stopping.authority_token is None
+        # Once the unresponsive holder is closed by dead-holder stop sweep, KV entry is gone and late result is refused.
+        closed_dep, _ = repo.close_dead_holder_stop_requested(
+            team_id=TEAM,
+            task_id="task_c13_depart",
+            expected_custody_token=row_stopping.custody_token,
+            expected_custody_sequence=row_stopping.custody_sequence,
+            now=clock.now,
+        )
+        assert closed_dep is not None and closed_dep.state == STATE_CANCELLED
+        await service.sync_pending_team_view(now=clock.now)
         assert team_view_task_key(TEAM, "task_c13_depart") not in js.buckets[bucket_name].entries
 
         with pytest.raises(DeliveryRefused) as exc_dep_res:
@@ -2304,12 +2351,21 @@ def test_c15_concurrent_team_view_sync_never_clobbers_or_resurrects(tmp_path: Pa
         final_row = repo.get(TEAM, "task_c15_race")
         assert final_row is not None and not final_row.team_view_dirty
 
-        # 2. Stale sync_record(row_v2) racing against person departure delete never resurrects KV entry.
+        # 2. Stale sync_record(row_v2) racing against person departure stop + close delete never resurrects KV entry.
         t_depart = NOW + timedelta(seconds=5)
         affected = repo.depart_person_tasks(team_id=TEAM, person_ref="p-race111111111111111111", now=t_depart)
         assert len(affected) == 1
+        assert affected[0].action == "forwarded_to_holder" and affected[0].record is not None
+        closed_race, _ = repo.close_dead_holder_stop_requested(
+            team_id=TEAM,
+            task_id="task_c15_race",
+            expected_custody_token=affected[0].record.custody_token,
+            expected_custody_sequence=affected[0].record.custody_sequence,
+            now=t_depart,
+        )
+        assert closed_race is not None
         await asyncio.gather(
-            writer.sync_record(affected[0], now=t_depart),
+            writer.sync_record(closed_race, now=t_depart),
             writer.sync_record(row_v2, now=t_claim),
         )
         assert key not in pausing_bucket.entries
@@ -2333,7 +2389,7 @@ def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(
 
         # Seed legacy runtime_task_custody row before team_services_task_custody migration.
         with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
-            ensure_legacy_custody_schema(conn)
+            _ensure_legacy_custody_schema(conn)
             for tid, holder in (
                 ("task_c16_done", "worker_legacy"),
                 ("task_c16_hb", "worker_legacy"),
@@ -2346,12 +2402,12 @@ def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(
                 )
             conn.commit()
 
-        # Running TeamCustodyRepository schema setup migrates all three rows into team_services_task_custody.
+        # Running TeamCustodyRepository schema setup migrates all three rows and drops runtime_task_custody.
         custody_repo = TeamCustodyRepository(storage)
         assert "task_c16_done" in runtime_repo.get_task_custody(TEAM, ["task_c16_done"])
         assert "task_c16_hb" in runtime_repo.get_task_custody(TEAM, ["task_c16_hb"])
 
-        # Remove task_c16_legacy_only from team_services_task_custody to simulate a pure 7b legacy row.
+        # Remove task_c16_legacy_only from team_services_task_custody to simulate a locally-started scheduled run.
         with custody_repo._connect() as conn:
             conn.execute(
                 f"DELETE FROM team_services_task_custody WHERE team_id = {p} AND task_id = {p}",
@@ -2380,12 +2436,9 @@ def test_c16_migrated_closed_custody_not_resurrected_from_legacy_runtime_table(
         )
         assert hb_res.applied
 
-        # Neither closed/handed-back row is resurrected from runtime_task_custody, while pure legacy row stays visible.
+        # Closed/handed-back rows are never resurrected (runtime_task_custody is dropped).
         active = runtime_repo.get_task_custody(TEAM, ["task_c16_done", "task_c16_hb", "task_c16_legacy_only"])
-        assert "task_c16_done" not in active
-        assert "task_c16_hb" not in active
-        assert "task_c16_legacy_only" in active
-        assert active["task_c16_legacy_only"].holder_agent_id == "worker_only_legacy"
+        assert active == {}
 
         # Persist a matching RuntimeSnapshotV3 for worker_only_legacy's local scheduled run (C41).
         from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -2739,7 +2792,7 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
             )
         assert exc_bad_person.value.reason == "not_holder"
 
-        # F1(c): Authorized requester re-queue WITH matching authority token succeeds.
+        # F1(c): Authorized requester re-queue WITH matching authority token and reassignment succeeds.
         await service.handle_task_request_copy(
             _deliv(
                 identity=lead_id,
@@ -2755,6 +2808,12 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                         "topology": "hub_and_spoke",
                     },
                     "instructions": "legit requeue",
+                    "reassignment": {
+                        "prior_holder": "worker_1",
+                        "prior_disposition": "not_started",
+                        "interruption_count": 1,
+                        "actions": [],
+                    },
                 },
                 cert_roles=("lead_host",),
                 agent="lead_1",
@@ -3246,6 +3305,7 @@ def test_f6_migrated_legacy_custody_syncs_on_release_recovery_and_redispatch(
 
     with backend_storage(backend, tmp_path) as storage:
         runtime_repo = create_runtime_state_repository(storage_settings=storage)
+        p = runtime_repo._dialect.bind  # type: ignore[attr-defined]
         runtime_repo.save_task_runtime(
             owner_agent_id="worker_1",
             owner_agent_name="worker_1",
@@ -3254,22 +3314,34 @@ def test_f6_migrated_legacy_custody_syncs_on_release_recovery_and_redispatch(
             runtime_state_json=_snap(["task_f6_finish", "task_f6_recover", "task_f6_handback"]),
             expect_existing=False,
         )
+        # Seed pre-7b legacy runtime_task_custody rows, then migrate & drop them via TeamCustodyRepository (A4).
+        with runtime_repo._connect() as conn:  # type: ignore[attr-defined]
+            _ensure_legacy_custody_schema(conn)
+            for tid in ("task_f6_finish", "task_f6_recover", "task_f6_handback"):
+                conn.execute(
+                    f"INSERT INTO {LEGACY_TABLE} (team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
+                    f"VALUES ({p}, {p}, {p}, {p}, {p})",
+                    (TEAM, tid, "worker_1", "Researcher", format_timestamp(NOW)),
+                )
+            conn.commit()
         custody_repo = TeamCustodyRepository(storage)
         assert custody_repo.get(TEAM, "task_f6_finish").holder_agent_id == "worker_1"  # type: ignore[union-attr]
 
-        # Case 1: worker_1 releases task_f6_finish and task_f6_handback from its snapshot.
-        runtime_repo.save_task_runtime(
-            owner_agent_id="worker_1",
-            owner_agent_name="worker_1",
+        # Case 1: task_f6_finish completes through team_services (host snapshot writes no longer touch custody).
+        finish_res = custody_repo.record_task_result_copy(
             team_id=TEAM,
-            owner_named_agent_type="Researcher",
-            runtime_state_json=_snap(["task_f6_recover"]),
-            expect_existing=True,
+            task_id="task_f6_finish",
+            sender_agent_id="worker_1",
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=1,
+            now=NOW + timedelta(seconds=5),
         )
+        assert finish_res.applied is True
         assert runtime_repo.get_task_custody(TEAM, ["task_f6_finish"]) == {}
         assert custody_repo.holds_root_task(TEAM, "worker_1", "task_f6_finish") is False
 
-        # Case 2: worker_2 adopts task_f6_recover via commit_task_runtime_recovery.
+        # Case 2: worker_2 adopts task_f6_recover via commit_task_runtime_recovery and takes over custody via team_services.
         src_rows = runtime_repo.load_task_runtime_by_owner("worker_1")
         assert len(src_rows) == 1
         runtime_repo.commit_task_runtime_recovery(
@@ -3283,6 +3355,30 @@ def test_f6_migrated_legacy_custody_syncs_on_release_recovery_and_redispatch(
                 updated_at=NOW.isoformat(),
             ),
         )
+        from storage.operation_outcomes import CommandOutcome
+
+        takeover_res = custody_repo.decide_custody_reassign(
+            team_id=TEAM,
+            task_id="task_f6_recover",
+            seen_custody_token=1,
+            target_kind="agent",
+            target_id="worker_2",
+            new_holder_runtime_id="worker-host-2",
+            new_holder_agent_type="Researcher",
+            new_holder_session_id="sess-w2",
+            new_custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=8),
+            command_outcome=CommandOutcome(
+                team_id=TEAM,
+                retry_key="req_f6_takeover",
+                person_id="system",
+                kind="custody.decide",
+                body_digest="d",
+                now=NOW + timedelta(seconds=8),
+                reply_for=lambda _r: {"outcome": "ok"},
+            ),
+        )
+        assert takeover_res.record.custody_token == 2
         holders = runtime_repo.get_task_custody(TEAM, ["task_f6_recover"])
         assert holders["task_f6_recover"].holder_agent_id == "worker_2"
         res_w2 = custody_repo.record_task_result_copy(
@@ -3291,12 +3387,21 @@ def test_f6_migrated_legacy_custody_syncs_on_release_recovery_and_redispatch(
             sender_agent_id="worker_2",
             sender_is_team_services=False,
             outcome_state="completed",
-            outcome_custody_token=1,
+            outcome_custody_token=2,
             now=NOW + timedelta(seconds=10),
         )
         assert res_w2.applied is True and res_w2.refusal_code is None
 
-        # Case 3: task_f6_handback transitioned to STATE_HANDED_BACK; protocol 1 redispatch + worker_2 claim succeed.
+        # Case 3: task_f6_handback transitions to STATE_HANDED_BACK via task.handback; protocol 1 redispatch + worker_2 claim succeed.
+        hb_res = custody_repo.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="task_f6_handback",
+            sender_agent_id="worker_1",
+            disposition="interrupted",
+            handback_custody_token=1,
+            now=NOW + timedelta(seconds=9),
+        )
+        assert hb_res.applied is True
         _, req_row, changed = custody_repo.record_task_request_copy(
             NewTaskCustodyRequest(
                 team_id=TEAM,
@@ -3804,10 +3909,24 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
     )
     affected = repo.depart_person_tasks(team_id=TEAM, person_ref=departed_ref, now=clock.now)
     assert len(affected) == 1
-    assert affected[0].state == STATE_CANCELLED
-    assert affected[0].holder_agent_id is None
-    assert affected[0].prior_holder_agent_id == "lead_1"
-    assert affected[0].authority_token is None
+    assert affected[0].action == "forwarded_to_holder"
+    assert affected[0].record is not None
+    assert affected[0].record.state == STATE_CLAIMED
+    assert affected[0].record.stop_requested is True
+    assert affected[0].record.holder_agent_id == "lead_1"
+    assert affected[0].record.authority_token is None
+    closed_f27, _ = repo.close_dead_holder_stop_requested(
+        team_id=TEAM,
+        task_id="task_f27_active",
+        expected_custody_token=affected[0].record.custody_token,
+        expected_custody_sequence=affected[0].record.custody_sequence,
+        now=clock.now,
+    )
+    assert closed_f27 is not None
+    assert closed_f27.state == STATE_CANCELLED
+    assert closed_f27.holder_agent_id is None
+    assert closed_f27.prior_holder_agent_id == "lead_1"
+    assert closed_f27.authority_token is None
 
     async def _run() -> None:
         # Late task.request copy for departed person is refused with task_closed.
@@ -4080,7 +4199,16 @@ def test_c40_lead_host_dispatches_and_redispatches_edge_scheduled_pool_task(tmp_
             _deliv(
                 identity=lead_id,
                 kind="task.request",
-                body=req_body,
+                body={
+                    **req_body,
+                    "reassignment": {
+                        "handback_id": "hb_c40_1",
+                        "prior_holder": "worker_1",
+                        "prior_disposition": "not_started",
+                        "interruption_count": 1,
+                        "actions": [],
+                    },
+                },
                 cert_roles=("lead_host",),
                 agent="lead_1",
                 session_role="lead",

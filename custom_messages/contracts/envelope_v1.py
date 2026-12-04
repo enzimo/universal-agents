@@ -27,7 +27,6 @@ from custom_messages.contracts.task_v1 import TaskProgressStatus
 from custom_messages.contracts.task_v1 import TaskQuery
 from custom_messages.contracts.task_v1 import TaskStatus
 from custom_messages.contracts.task_v1 import TaskSteering
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
 from pydantic import BaseModel
 from pydantic import Field
 from typing import Annotated
@@ -64,7 +63,6 @@ ContentType = Annotated[
         TaskSteering,
         TaskStatus,
         UserNotification,
-        WorkerTaskHandbackV1,
         # TeamCreationRequest,
         # UserProvidedResponse,
         # UserInputRequest,

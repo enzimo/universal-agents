@@ -271,7 +271,7 @@ operator).
   objectives, sessions, grants, personal account links and credentials are
   deleted at once, and their folder, personal memory, own knowledge pages and conversations are
   held for `gateway.users.removed_data_retention_days` (7 by default) before
-  a maintenance run deletes them. `/user restore <usr_...>` brings a removed
+  `team_services`'s periodic upkeep sweep deletes them. `/user restore <usr_...>` brings a removed
   person back with the held data while it is held. The team's own schedules
   they owned move to another administrator in new conversations, and heartbeat
   checks get new conversations before their launcher changes owner. If that

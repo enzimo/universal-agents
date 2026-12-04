@@ -11,6 +11,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
+from custom_messages.contracts.worker_handback_v1 import (
+    WIND_DOWN_OTHER_CONTRACT,
+    WindDownCause,
+)
+
 
 @dataclass
 class ContractDrain:
@@ -21,6 +26,7 @@ class ContractDrain:
     holds_back_unstarted: bool = False
     left_queues: int = 0
     announced: bool = False
+    cause: WindDownCause = WIND_DOWN_OTHER_CONTRACT
     task: Optional[asyncio.Task[Any]] = field(default=None, repr=False)
 
 

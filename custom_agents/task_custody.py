@@ -1,42 +1,20 @@
-"""Whether an agent may take a delivered task that another agent may already hold.
+"""Admission-time custody check against authoritative ``team_services_task_custody``.
 
-Why (2026-10-17): JetStream delivers a task again when the acknowledgement
-of the first delivery does not arrive within the wait: the process that took
-it stopped after saving the task but before acknowledging it, or NATS was
-unreachable for longer than the wait. Each agent checked only its own records
-for duplicates, so another worker of the type ran the copy while the first
-holder, or the replacement that took over the first holder's saved work, ran
-it as well. Every task an agent executes now has one team-wide custody row
-(``storage.task_custody_repository``), claimed in the transaction that saves
-the task.
+Authoritative task custody lives in ``team_services`` (``team_services_task_custody``);
+there is no host-side custody table and admission never moves custody in SQL. Instead,
+before admitting a delivered task locally, this module reads ``team_services_task_custody``
+(via ``RuntimeStateStore.get_task_custody``) to avoid admitting an obvious duplicate copy:
 
-An agent receiving a task that someone else holds:
+- drops it (acknowledged, logged) while a live agent already holds custody;
+- admits it when no agent holds it, when this agent already holds it, when the lead
+  re-sent it after that holder handed it back (``redispatch_notice``), or when the
+  recorded holder is gone (``custom_agents.agent_liveness``).
 
-- drops it (acknowledged, logged) while the holder is alive: the holder runs it;
-- takes it over when the lead re-sent it because that holder handed it back
-  after losing its launch lease (``redispatch_notice``), even though the holder
-  is still finishing other work;
-- takes it over when the holder is gone: if the holder's saved work still has
-  the task, the replacement that takes that work over leaves it out
-  (``RuntimeSnapshotCoordinator._taken_by_other_agents``), so that replacement
-  does not run it too.
-
-The takeover is a compare-and-set on the judged-gone holder in the
-admission's save, so a racing recovery or a second copy cannot both win; the
-loser drops its copy. The same transaction reads the finished-task archive.
-A holder that released or finished the task meanwhile was alive after all: a
-copy the lead re-sent after that holder's handback is admitted as a free
-task; any other copy is dropped, and no fresh row is claimed for it
-(``task_message_runtime``). A holder wrongly judged gone that is still
-running finds the task taken at its next save and drops it
-(``custom_agents.custody_loss``).
-
-What this does not cover: work a holder judged gone did before it stopped,
-or, if it is still running, until its next save (the taker starts the task
-again); agents that do not share the team's database; and, with
-``agent.same_role_runtime_takeover_enabled`` off, a copy dropped while its
-holder looked alive when that holder stops later (nobody adopts the holder's
-saved work).
+Actual custody confirmation or reassignment happens through ``team_services``
+(``task.claimed`` -> ``custody.confirmed`` / ``custody.moved``, or ``custody.decide``
+for gone-holder recovery). The local snapshot save still checks the team's finished-task
+archive (``completed_tasks``) and raises ``TaskCustodyFinished`` if the task was
+archived before admission committed.
 """
 
 from __future__ import annotations
@@ -57,10 +35,7 @@ CUSTODY_MINE = "already_mine"
 CUSTODY_HANDED_BACK = "handed_back_by_holder"
 CUSTODY_HOLDER_GONE = "holder_gone"
 CUSTODY_HELD = "held_by_live_agent"
-CUSTODY_TAKEN_MEANWHILE = "taken_by_another_agent_meanwhile"
-# The holder a takeover named released the task before the takeover's save.
-CUSTODY_RELEASED_MEANWHILE = "released_by_holder_meanwhile"
-# The task was finished before the claim's own transaction (an archive row).
+# The task was finished before the admission's own transaction (an archive row).
 CUSTODY_FINISHED_MEANWHILE = "finished_meanwhile"
 
 
@@ -68,12 +43,12 @@ CUSTODY_FINISHED_MEANWHILE = "finished_meanwhile"
 class CustodyDecision:
     admit: bool
     reason: str
-    # The current holder: the one to replace when admitting, or the one keeping it.
+    # The current holder recorded in team_services_task_custody, if any.
     holder_agent_id: Optional[str] = None
 
     @property
     def takeover_from(self) -> Optional[str]:
-        """The holder admission replaces (compare-and-set), or None for a free task."""
+        """Prior holder when admitting a handed-back or gone-holder copy, else None."""
         return self.holder_agent_id if self.admit and self.reason in {CUSTODY_HANDED_BACK, CUSTODY_HOLDER_GONE} else None
 
 
@@ -90,7 +65,7 @@ def holder_gone(agent: Any, holder_agent_id: str, *, now: Optional[datetime] = N
 
 
 def decide_admission(agent: Any, task_id: str, prior_worker_agent_id: Optional[str]) -> CustodyDecision:
-    """Decide whether this agent may take ``task_id`` (storage reads; run on the task lane)."""
+    """Decide whether this agent may admit ``task_id`` (read-only custody lookup; run on the task lane)."""
 
     team_id = str(agent.team_id or "")
     if not team_id:
@@ -118,8 +93,9 @@ async def check_admission(agent: Any, task_id: str, msg_meta: Any) -> CustodyDec
     if not decision.admit:
         log_dropped_copy(agent, task_id, decision.reason, decision.holder_agent_id)
     elif decision.takeover_from:
-        agent._logger.warning(
-            "Taking over a task another agent held. event=task_custody_takeover "
+        agent._logger.info(
+            "Admitting a task whose prior holder handed it back or is gone; "
+            "custody confirmation follows through team_services. event=task_custody_admit_after_prior_holder "
             "agent_id=%s task_id=%s previous_holder_agent_id=%s reason=%s",
             agent.id,
             task_id,
@@ -147,8 +123,6 @@ __all__ = [
     "CUSTODY_HELD",
     "CUSTODY_HOLDER_GONE",
     "CUSTODY_MINE",
-    "CUSTODY_RELEASED_MEANWHILE",
-    "CUSTODY_TAKEN_MEANWHILE",
     "CustodyDecision",
     "check_admission",
     "decide_admission",

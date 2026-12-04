@@ -7,6 +7,7 @@ from custom_agents.task_runtime_state import RuntimeOwnerIdentity
 from custom_agents.task_runtime_state import PlanRuntimeState
 from custom_agents.task_runtime_state import TaskRuntimeState
 from collections.abc import Callable
+import contextlib
 import logging
 from storage.objective_repository import ObjectiveRepository
 from custom_agents.objective_work_config import ObjectiveWorkExecutionConfig
@@ -119,6 +120,13 @@ class ObjectiveWorkSessionCoordinator:
     @property
     def enabled(self) -> bool:
         return self.objective_work_config is not None and self.objective_work_repository is not None
+
+    def _lifecycle_lock(self, objective_id: str) -> contextlib.AbstractContextManager[None]:
+        lock_fn = getattr(self.objective_repository, "objective_lifecycle_lock", None)
+        if not callable(lock_fn):
+            return contextlib.nullcontext()
+        team_id = str(getattr(self.identity, "team_id", "") or "").strip() or "default"
+        return cast(contextlib.AbstractContextManager[None], lock_fn(team_id, objective_id))
 
     def _require_enabled(self) -> ObjectiveWorkExecutionConfig:
         if not self.enabled:
@@ -695,6 +703,32 @@ class ObjectiveWorkSessionCoordinator:
         installed_profile_id: Optional[str] = None,
         profile_proposal_id: Optional[str] = None,
     ) -> ObjectiveWorkPolicy:
+        with self._lifecycle_lock(objective_id):
+            return self._enable_policy_locked(
+                objective_id,
+                profile_name=profile_name,
+                acceptance_summary=acceptance_summary,
+                owner_canonical_user_id=owner_canonical_user_id,
+                accepted_by_task_id=accepted_by_task_id,
+                profile_override=profile_override,
+                profile_source=profile_source,
+                installed_profile_id=installed_profile_id,
+                profile_proposal_id=profile_proposal_id,
+            )
+
+    def _enable_policy_locked(
+        self,
+        objective_id: str,
+        *,
+        profile_name: Optional[str] = None,
+        acceptance_summary: str,
+        owner_canonical_user_id: Optional[str] = None,
+        accepted_by_task_id: Optional[str] = None,
+        profile_override: Optional[Any] = None,
+        profile_source: str = "built_in",
+        installed_profile_id: Optional[str] = None,
+        profile_proposal_id: Optional[str] = None,
+    ) -> ObjectiveWorkPolicy:
         config = self._require_enabled()
         owner = self._require_owner()
         objective = self.operations.get_objective(objective_id)
@@ -776,17 +810,32 @@ class ObjectiveWorkSessionCoordinator:
         return policy
 
     def set_schedule(self, objective_id: str, *, schedule_id: str, next_run_at: Optional[str] = None) -> ObjectiveWorkPolicy:
-        owner = self._require_owner()
-        policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
-        if policy is None:
-            raise ValueError(f"No bounded execution policy exists for Objective {objective_id!r}.")
-        policy.schedule_id = schedule_id
-        policy.next_run_at = next_run_at
-        policy.updated_at = datetime.now(timezone.utc).isoformat()
-        self.objective_work_repository.save_policy(policy)
-        return cast(ObjectiveWorkPolicy, policy)
+        with self._lifecycle_lock(objective_id):
+            owner = self._require_owner()
+            policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
+            if policy is None:
+                raise ValueError(f"No bounded execution policy exists for Objective {objective_id!r}.")
+            policy.schedule_id = schedule_id
+            policy.next_run_at = next_run_at
+            policy.updated_at = datetime.now(timezone.utc).isoformat()
+            self.objective_work_repository.save_policy(policy)
+            return cast(ObjectiveWorkPolicy, policy)
 
     def disable_policy(
+        self,
+        objective_id: str,
+        *,
+        owner_canonical_user_id: Optional[str] = None,
+        by_objective_control: bool = False,
+    ) -> ObjectiveWorkPolicy:
+        with self._lifecycle_lock(objective_id):
+            return self._disable_policy_locked(
+                objective_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+                by_objective_control=by_objective_control,
+            )
+
+    def _disable_policy_locked(
         self,
         objective_id: str,
         *,
@@ -826,6 +875,18 @@ class ObjectiveWorkSessionCoordinator:
     ) -> ObjectiveWorkPolicy:
         """Resume only a policy disabled by an Objective lifecycle control."""
 
+        with self._lifecycle_lock(objective_id):
+            return self._enable_policy_after_objective_control_locked(
+                objective_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
+
+    def _enable_policy_after_objective_control_locked(
+        self,
+        objective_id: str,
+        *,
+        owner_canonical_user_id: Optional[str] = None,
+    ) -> ObjectiveWorkPolicy:
         owner = self._require_owner()
         policy = self.objective_work_repository.get_policy(
             objective_id,
@@ -865,6 +926,20 @@ class ObjectiveWorkSessionCoordinator:
         owner_canonical_user_id: Optional[str] = None,
     ) -> ObjectiveWorkSession:
         self._require_enabled()
+        with self._lifecycle_lock(objective_id):
+            return self._start_session_locked(
+                objective_id,
+                task_id=task_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
+
+    def _start_session_locked(
+        self,
+        objective_id: str,
+        *,
+        task_id: str,
+        owner_canonical_user_id: Optional[str] = None,
+    ) -> ObjectiveWorkSession:
         owner = self._require_owner()
         policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
         if policy is None or policy.status != ObjectiveWorkPolicyStatus.ACTIVE:

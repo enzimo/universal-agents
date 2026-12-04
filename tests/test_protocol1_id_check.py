@@ -118,9 +118,11 @@ def _real_stores(storage: StorageSettings, bind: str, *agent_ids: str) -> None:
     """The stores' own schemas (the repositories create them), with a row per id in each column checked."""
 
     from storage.runtime_state_repository import create_runtime_state_repository
+    from storage.team_custody_repository import TeamCustodyRepository
     from storage.worker_handback_repository import WorkerHandbackRepository
 
     create_runtime_state_repository(storage)
+    TeamCustodyRepository(storage)
     WorkerHandbackRepository(storage)
     now = "2026-11-18T12:00:00+00:00"
     p = bind
@@ -131,8 +133,14 @@ def _real_stores(storage: StorageSettings, bind: str, *agent_ids: str) -> None:
             conn.execute(f"INSERT INTO active_task_runtime_records VALUES ({p},'tasks','t1','{{}}','d')", (agent_id,))
             conn.execute(f"INSERT INTO agent_deferred_messages (owner_agent_id, team_id, messages_json) "
                          f"VALUES ({p},{p},'[]')", (agent_id, TEAM))
-            conn.execute(f"INSERT INTO runtime_task_custody (team_id, task_id, holder_agent_id, claimed_at) "
-                         f"VALUES ({p},{p},{p},{p})", (TEAM, "task-" + agent_id, agent_id, now))
+            conn.execute(
+                f"INSERT INTO team_services_task_custody ("
+                f"team_id, task_id, root_task_id, request_id, origin, requester_id, requester_target, "
+                f"target_kind, target_id, dispatch_message_id, state, holder_agent_id, custody_token, "
+                f"custody_sequence, created_at, updated_at, team_view_dirty"
+                f") VALUES ({p},{p},{p},{p},'person_request','web','edge','agent',{p},'msg-1','claimed',{p},1,1,{p},{p},0)",
+                (TEAM, "task-" + agent_id, "task-" + agent_id, "req-" + agent_id, agent_id, agent_id, now, now),
+            )
             conn.execute(f"INSERT INTO worker_task_handbacks VALUES ({p},{p},{p},{p},'interrupted','received',{p},{p},"
                          "'{}')", ("hb-" + agent_id, TEAM, "task-" + agent_id, agent_id, now, now))
         conn.commit()

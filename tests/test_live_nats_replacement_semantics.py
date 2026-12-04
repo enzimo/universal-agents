@@ -246,7 +246,6 @@ async def _publish(
     envelope: MessageEnvelope,
     *,
     durable: bool = True,
-    operational: bool = False,
     idempotency_key: str | None = None,
 ) -> None:
     await adapter.publish(
@@ -254,7 +253,6 @@ async def _publish(
         routing_key=routing_key,
         options=TransportPublishOptions(
             durable=durable,
-            operational=operational,
             idempotency_key=idempotency_key,
         ),
     )
@@ -579,58 +577,6 @@ async def test_live_worker_pool_single_delivery() -> None:
     finally:
         for adapter in adapters:
             await adapter.close()
-
-
-@pytest.mark.parametrize(
-    ("steering_type", "guidance"),
-    [
-        (TaskSteeringType.PROACTIVE_GUIDANCE, "apply this new constraint"),
-        (TaskSteeringType.INTERRUPT_RESPONSE, "approved"),
-    ],
-)
-async def test_live_task_steering_routes_to_active_agent(
-    steering_type: TaskSteeringType, guidance: str
-) -> None:
-    team_id = _team("nats_steering")
-    route = new_id("manager")
-    adapter = _adapter(team_id)
-    try:
-        await adapter.connect(reconcile_topology=True)
-        if steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-            # A lead's guidance passed on to an agent goes to its control mailbox, which it reads
-            # while it works (plan decision 59).
-            queue = await _subscribe_queue(
-                adapter,
-                name="steering-target",
-                subject=adapter.mapper.agent_control_subject(route),
-                durable_name=adapter.mapper.durable_name(f"agent_{route}_control"),
-            )
-        else:
-            # Every other steering message sent to an agent keeps its work mailbox.
-            queue = await _subscribe_queue(
-                adapter,
-                name="steering-target",
-                routing_key=route,
-                durable_name=adapter.mapper.durable_name(f"agent_{route}"),
-            )
-        await _publish(
-            adapter,
-            route,
-            _steering(route, steering_type, text=guidance),
-            idempotency_key=f"steering_{steering_type.value}_{uuid.uuid4().hex}",
-        )
-        delivered = await asyncio.wait_for(queue.get(), timeout=5)
-        await delivered.ack()
-        assert isinstance(delivered.envelope.msg_content, TaskSteering)
-        assert delivered.envelope.msg_content.steering_type == steering_type
-        assert delivered.envelope.msg_content.guidance_text == guidance
-        if steering_type == TaskSteeringType.INTERRUPT_RESPONSE:
-            assert (
-                delivered.envelope.msg_content.interrupt_responses[0]["response"]
-                == guidance
-            )
-    finally:
-        await adapter.close()
 
 
 async def test_live_multi_team_subjects_are_isolated_on_same_nats_server() -> None:

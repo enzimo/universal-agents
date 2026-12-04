@@ -603,6 +603,7 @@ class DecodedTaskHandback:
     actions: tuple[DispatchedActionNoteV1, ...]
     sender_agent_id: str
     sender_runtime_id: str
+    sender_agent_type: Optional[str] = None
 
 
 def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
@@ -644,6 +645,7 @@ def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
                     summary=str(item.get("summary") or "").strip()[:SHORT_TEXT_MAX],
                 )
             )
+    sender_agent_type = verified.session.agent_type if verified.session is not None else None
     return DecodedTaskHandback(
         handback_id=str(body["handback_id"]),
         task_id=str(body["task_id"]),
@@ -656,6 +658,7 @@ def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
         actions=tuple(actions),
         sender_agent_id=issuer_agent.strip(),
         sender_runtime_id=verified.frame.issuer.runtime,
+        sender_agent_type=sender_agent_type,
     )
 
 

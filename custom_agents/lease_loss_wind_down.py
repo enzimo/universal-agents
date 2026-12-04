@@ -43,6 +43,7 @@ limit (``custom_agents.worker_interruption_escalation``).
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -77,12 +78,12 @@ from custom_messages.contracts.worker_handback_v1 import (
     MAX_HANDBACK_ACTION_NOTES,
     MAX_HANDBACK_ERROR_ENTRIES,
     MAX_HANDBACK_TEXT,
-    HandedBackTaskV1,
     WIND_DOWN_LEASE_LOST,
     WIND_DOWN_OTHER_CONTRACT,
+    WIND_DOWN_PARTITION_HANDOVER,
     WindDownCause,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    encode_handback_wire_reason,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -101,13 +102,14 @@ _SENT_ACTION_STATUSES = frozenset({"dispatching", "dispatched", "completed"})
 _FINAL_ANSWER_SENT_STATUSES = frozenset({"dispatched", "completed"})
 _FINAL_ANSWER_SENT_PHASE = "post_publish_finalize"
 _FINAL_ANSWER_ACTION = TaskResponseAction.model_fields["action_type"].default
-# Fields a worker adds while running a task; a returned request omits them.
-_REQUEST_FIELDS = {"message_class", "task_id", "parent_task_id", "task_type", "problem_statement", "attachments"}
 # What happened to the worker, by why it winds down (module docstring), for log lines and the texts people see.
 _WHAT_HAPPENED: dict[str, str] = {
     WIND_DOWN_LEASE_LOST: "lost its launch lease",
     WIND_DOWN_OTHER_CONTRACT: (
         "stopped taking work because its process runs another message contract than its installation"
+    ),
+    WIND_DOWN_PARTITION_HANDOVER: (
+        "stopped taking work because its partition is being handed over to another host"
     ),
 }
 
@@ -123,7 +125,31 @@ class LeaseLossWindDown:
     # Tasks whose running turn this wind-down cancels; handle_interrupted_turn
     # treats their cancellation as a handback, not a stop.
     interrupting_task_ids: set[str] = field(default_factory=set)
+    exit_on_complete: bool = True
+    last_remaining_ids: frozenset[str] = field(default_factory=frozenset)
+    last_remaining_deferred_ids: frozenset[str] = field(default_factory=frozenset)
+    finished_at_monotonic: Optional[float] = None
+    retry_attempt: int = 0
     task: Optional[asyncio.Task[Any]] = None
+
+
+def deferred_item_id(item: Any) -> str:
+    """Stable identifier for one entry in ``deferred_inbox.messages``."""
+
+    header = getattr(item, "msg_header", None)
+    msg_id = getattr(header, "message_id", None)
+    if isinstance(msg_id, str) and msg_id:
+        return msg_id
+    return f"obj:{id(item)}"
+
+
+def is_deferred_task_request(item: Any) -> bool:
+    """Whether a ``deferred_inbox`` entry is a new ``Task`` request that wind-down can hand back."""
+
+    if not hasattr(item, "msg_content"):
+        return True
+    content = item.msg_content
+    return isinstance(content, Task) and content.task_type == MessageMetaType.REQUEST
 
 
 @dataclass
@@ -143,6 +169,8 @@ def start_lease_loss_wind_down(
     reason: str,
     cause: WindDownCause = WIND_DOWN_LEASE_LOST,
     recent_scheduler_errors: Sequence[str] = (),
+    exit_on_complete: bool = True,
+    retry_attempt: int = 0,
 ) -> Optional[LeaseLossWindDown]:
     """Begin winding down once; the returned state owns the background task.
 
@@ -152,7 +180,10 @@ def start_lease_loss_wind_down(
 
     existing: Optional[LeaseLossWindDown] = getattr(agent, "_lease_loss_wind_down", None)
     if existing is not None:
-        return existing
+        # Allow a startup worker (exit_on_complete=False) whose earlier wind-down pass finished
+        # to start a fresh pass if any late-admitted task is still held (CON-3 / FA-5).
+        if existing.exit_on_complete or existing.task is None or not existing.task.done():
+            return existing
     launch = getattr(agent, "_worker_launch", None)
     now = datetime.now(timezone.utc)
     limits = _worker_limits(agent)
@@ -169,6 +200,8 @@ def start_lease_loss_wind_down(
     state = LeaseLossWindDown(
         evidence=evidence,
         deadline=now + timedelta(seconds=limits.lease_loss_wait_timeout_seconds),
+        exit_on_complete=exit_on_complete,
+        retry_attempt=max(0, int(retry_attempt)),
     )
     agent._lease_loss_wind_down = state
     # Its record says at once that it takes no more work (UniversalAgent._report_record_state,
@@ -275,18 +308,56 @@ async def divert_request_during_wind_down(agent: Any, delivery: Any) -> bool:
 async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
     try:
         await _leave_shared_queue(agent)
-        # Operation arguments are deep-copied by the task lane; bind the owned
-        # manager with partial so the classification reads live state.
-        custody = await agent.task_manager.operations_runtime.run(
-            partial(_classify_custody, agent.task_manager)
-        )
-        state.resumable_task_ids.update(info.task.task_id for info in custody.resumable)
-        for task_info in custody.running:
-            await _finish_or_hand_back_running_task(agent, state, task_info)
-        for task_info in custody.not_started:
-            await _hand_back_unstarted_task(agent, state, task_info)
-        await _hand_back_deferred_requests(agent, state)
-        await _wait_for_resumable_tasks(agent, state)
+        # CON-3 / FA-5: For startup workers (exit_on_complete=False), loop to re-check for any
+        # late-admitted tasks that finished committing after the first custody snapshot.
+        max_passes = 1 if state.exit_on_complete else 5
+        for _pass_idx in range(max_passes):
+            # Operation arguments are deep-copied by the task lane; bind the owned
+            # manager with partial so the classification reads live state.
+            custody = await agent.task_manager.operations_runtime.run(
+                partial(_classify_custody, agent.task_manager)
+            )
+            inbox = getattr(agent, "deferred_inbox", None)
+            prev_deferred_req_ids = frozenset(
+                deferred_item_id(item)
+                for item in (list(inbox.messages) if inbox is not None else ())
+                if is_deferred_task_request(item)
+            )
+            state.resumable_task_ids.update(info.task.task_id for info in custody.resumable)
+            for task_info in custody.running:
+                await _finish_or_hand_back_running_task(agent, state, task_info)
+            for task_info in custody.not_started:
+                await _hand_back_unstarted_task(agent, state, task_info)
+            await _hand_back_deferred_requests(agent, state)
+            await _wait_for_resumable_tasks(agent, state)
+            await _drop_stale_deferred_non_requests(agent, state)
+            if state.exit_on_complete or agent._should_exit.is_set():
+                break
+            recheck = await agent.task_manager.operations_runtime.run(
+                partial(_classify_custody, agent.task_manager)
+            )
+            recheck_ids = [
+                info.task.task_id
+                for group in (recheck.running, recheck.not_started, recheck.resumable)
+                for info in group
+            ]
+            inbox = getattr(agent, "deferred_inbox", None)
+            recheck_deferred_req_ids = [
+                deferred_item_id(item)
+                for item in (list(inbox.messages) if inbox is not None else ())
+                if is_deferred_task_request(item)
+            ]
+            if not recheck_ids and not recheck_deferred_req_ids:
+                break
+            prev_ids = [
+                info.task.task_id
+                for group in (custody.running, custody.not_started, custody.resumable)
+                for info in group
+            ]
+            if recheck_ids == prev_ids and frozenset(recheck_deferred_req_ids) <= prev_deferred_req_ids:
+                # No progress on these tasks/deferred requests in this pass; stop spinning.
+                break
+            state.last_remaining_deferred_ids = frozenset(recheck_deferred_req_ids)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -298,13 +369,49 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             state.evidence.launch_id,
         )
     finally:
-        agent._logger.info(
-            "Worker finished winding down and is exiting. "
-            "event=worker_wind_down_exit agent_id=%s launch_id=%s",
-            agent.id,
-            state.evidence.launch_id,
-        )
-        await agent.exit_agent()
+        if state.exit_on_complete:
+            agent._logger.info(
+                "Worker finished winding down and is exiting. "
+                "event=worker_wind_down_exit agent_id=%s launch_id=%s",
+                agent.id,
+                state.evidence.launch_id,
+            )
+            await agent.exit_agent()
+        else:
+            remaining_custody = await agent.task_manager.operations_runtime.run(
+                partial(_classify_custody, agent.task_manager)
+            )
+            remaining_ids = [
+                info.task.task_id
+                for group in (remaining_custody.running, remaining_custody.not_started, remaining_custody.resumable)
+                for info in group
+            ]
+            state.last_remaining_ids = frozenset(remaining_ids)
+            inbox = getattr(agent, "deferred_inbox", None)
+            remaining_deferred_req_ids = [
+                deferred_item_id(item)
+                for item in (list(inbox.messages) if inbox is not None else ())
+                if is_deferred_task_request(item)
+            ]
+            state.last_remaining_deferred_ids = frozenset(remaining_deferred_req_ids)
+            state.finished_at_monotonic = time.monotonic()
+            if remaining_ids or remaining_deferred_req_ids:
+                agent._logger.warning(
+                    "Startup worker wind-down ended while tasks or deferred requests are still held locally (C50/C60). "
+                    "event=worker_wind_down_incomplete agent_id=%s cause=%s remaining_task_ids=%s "
+                    "remaining_deferred_request_ids=%s",
+                    agent.id,
+                    state.evidence.cause,
+                    remaining_ids,
+                    remaining_deferred_req_ids,
+                )
+            else:
+                agent._logger.info(
+                    "Startup worker finished contract-drain handbacks; awaiting host session close and finish_drain. "
+                    "event=worker_wind_down_drained agent_id=%s cause=%s",
+                    agent.id,
+                    state.evidence.cause,
+                )
 
 
 async def _leave_shared_queue(agent: Any) -> None:
@@ -507,6 +614,63 @@ async def _hand_back_deferred_requests(agent: Any, state: LeaseLossWindDown) -> 
         await inbox.remove_messages(handed_back_ids)
 
 
+def _active_local_task_and_subtask_ids(task_manager: Any) -> set[str]:
+    """Return active local task IDs plus delegated subtask IDs whose local parent is still active (C60)."""
+
+    custody = _classify_custody(task_manager)
+    active = {
+        info.task.task_id
+        for group in (custody.running, custody.not_started, custody.resumable)
+        for info in group
+    }
+    subtask_map = getattr(getattr(task_manager, "task_state", None), "subtask_to_parent_map", None) or {}
+    for subtask_id, parent_id in subtask_map.items():
+        if parent_id in active:
+            active.add(subtask_id)
+    return active
+
+
+async def _drop_stale_deferred_non_requests(agent: Any, state: LeaseLossWindDown) -> None:
+    """Discard non-REQUEST deferred messages (results, steering) once no local task needs them (C55/C60)."""
+
+    inbox = getattr(agent, "deferred_inbox", None)
+    if inbox is None:
+        return
+    remove_messages = getattr(inbox, "remove_messages", None)
+    if not callable(remove_messages):
+        return
+    messages = list(inbox.messages)
+    if not messages:
+        return
+    active_task_ids = await agent.task_manager.operations_runtime.run(
+        partial(_active_local_task_and_subtask_ids, agent.task_manager)
+    )
+    to_drop: set[str] = set()
+    for envelope in messages:
+        if is_deferred_task_request(envelope):
+            continue
+        content = getattr(envelope, "msg_content", None)
+        referenced_ids = (
+            getattr(content, "parent_task_id", None),
+            getattr(content, "task_id", None),
+        )
+        if any(tid and str(tid) in active_task_ids for tid in referenced_ids):
+            continue
+        msg_id = getattr(getattr(envelope, "msg_header", None), "message_id", None)
+        if isinstance(msg_id, str) and msg_id:
+            to_drop.add(msg_id)
+    if to_drop:
+        await remove_messages(to_drop)
+        agent._logger.warning(
+            "Dropped deferred non-request message(s) during wind-down because no local task remains to receive them. "
+            "event=worker_wind_down_dropped_deferred_non_request agent_id=%s cause=%s count=%d message_ids=%s",
+            agent.id,
+            state.evidence.cause,
+            len(to_drop),
+            sorted(to_drop),
+        )
+
+
 def _early_timed_wait_wind_down_message(blocker: Mapping[str, Any]) -> str:
     """Accurate requester message when a timed wait outlasts the worker's shutdown deadline."""
 
@@ -533,11 +697,26 @@ def _deadline_timed_wait_wind_down_message(cause: WindDownCause, waited_minutes:
 
 
 async def _send_wind_down_error_response(
-    agent: Any, state: LeaseLossWindDown, task_info: TaskInfo, message: str
+    agent: Any,
+    state: LeaseLossWindDown,
+    task_info: TaskInfo,
+    message: str,
+    *,
+    custody_token: int | None = None,
 ) -> None:
+    raw_token = (
+        custody_token
+        if isinstance(custody_token, int) and not isinstance(custody_token, bool) and custody_token >= 1
+        else getattr(task_info, "custody_token", None)
+    )
+    resolved_token = (
+        raw_token
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token >= 1
+        else None
+    )
     try:
         await agent._send_task_error_response(
-            task_info.task, task_info.header, task_info.meta, message
+            task_info.task, task_info.header, task_info.meta, message, custody_token=resolved_token
         )
     except Exception:
         agent._logger.warning(
@@ -603,7 +782,13 @@ async def _fail_hopeless_timed_waits(
             state.deadline.isoformat(),
         )
         await _stop_subtasks(agent, task_id, outcome.pending_subtasks, reason=outcome.message)
-        await _send_wind_down_error_response(agent, state, outcome.task_info, outcome.message)
+        await _send_wind_down_error_response(
+            agent,
+            state,
+            outcome.task_info,
+            outcome.message,
+            custody_token=getattr(outcome.task_info, "custody_token", None),
+        )
     return handled
 
 
@@ -701,6 +886,7 @@ async def _fail_waiting_task(
             f"when its worker {_WHAT_HAPPENED[state.evidence.cause]}. No reply arrived within "
             f"{waited_minutes} minutes, so the task ended without a result."
         )
+    captured_token = getattr(task_info, "custody_token", None)
     await _stop_pending_subtasks(agent, task_id, reason=message)
     # Failing the task runs the task-ended callbacks, which withdraw any
     # access request it waited on and end its task-bound grants
@@ -734,7 +920,9 @@ async def _fail_waiting_task(
         failed,
     )
     if failed:
-        await _send_wind_down_error_response(agent, state, task_info, message)
+        await _send_wind_down_error_response(
+            agent, state, task_info, message, custody_token=captured_token
+        )
 
 
 async def _stop_pending_subtasks(agent: Any, task_id: str, *, reason: str) -> None:
@@ -795,6 +983,20 @@ def _action_summary(payload: dict[str, Any]) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _PendingHandback:
+    """Minimal wire fields needed to publish a signed protocol 1 ``task.handback`` (C24)."""
+
+    task_id: str
+    parent_task_id: Optional[str]
+    disposition: str
+    prior_state: str
+    schedule_id: Optional[str]
+    dispatched_actions: tuple[DispatchedActionNoteV1, ...]
+    response_routing_key: Optional[str]
+    from_agent_id: Optional[str]
+
+
 def _handed_back(
     task: Task,
     header: MessageHeader,
@@ -803,7 +1005,7 @@ def _handed_back(
     disposition: str,
     prior_state: str,
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = (),
-) -> HandedBackTaskV1:
+) -> _PendingHandback:
     gateway_context = getattr(meta, "gateway_context", None)
     raw_schedule_id = getattr(gateway_context, "scheduled_job_id", None)
     schedule_id = (
@@ -816,51 +1018,85 @@ def _handed_back(
         raw_token_sched = getattr(task_context, "schedule_id", None)
         if isinstance(raw_token_sched, str) and raw_token_sched.strip():
             schedule_id = raw_token_sched.strip()
-    return HandedBackTaskV1(
+    return _PendingHandback(
         task_id=task.task_id,
+        parent_task_id=getattr(task, "parent_task_id", None),
         disposition=disposition,
         prior_state=prior_state,
-        task=Task.model_validate(task.model_dump(include=_REQUEST_FIELDS)),
-        header=header,
-        meta=meta,
         schedule_id=schedule_id,
         dispatched_actions=dispatched_actions,
+        response_routing_key=getattr(header, "response_routing_key", None),
+        from_agent_id=getattr(header, "from_agent_id", None),
     )
+
+
+def _resolve_handback_target(agent: Any, handed_back: _PendingHandback) -> Optional[tuple[str, str]]:
+    """Resolve ``(reply_target, reply_id)`` for a signed protocol 1 ``task.handback`` (A3, C22).
+
+    Returns ``None`` when neither a requester nor the TeamLead can be identified so the caller
+    treats delivery as failed rather than stranding the task on ``work.team`` alone.
+    """
+
+    from custom_agents.protocol1_work import _is_pool_queue_route, _resolve_team_lead_agent_id
+
+    self_id = str(getattr(agent, "id", "") or "").strip()
+    if handed_back.parent_task_id and not handed_back.schedule_id:
+        for candidate in (
+            handed_back.response_routing_key,
+            handed_back.from_agent_id,
+        ):
+            cleaned = str(candidate or "").strip()
+            if (
+                cleaned
+                and cleaned != self_id
+                and not cleaned.startswith("edge:")
+                and _is_pool_queue_route(agent, cleaned) is None
+            ):
+                return "agent", cleaned
+    try:
+        from types import SimpleNamespace
+
+        fallback_info = SimpleNamespace(
+            header=SimpleNamespace(
+                response_routing_key=handed_back.response_routing_key,
+                from_agent_id=handed_back.from_agent_id,
+            )
+        )
+        lead_id = _resolve_team_lead_agent_id(
+            agent,
+            routing_key=_lead_routing_key(agent),
+            fallback_task_info=fallback_info,
+        )
+        if lead_id and lead_id != self_id:
+            return "agent", lead_id
+    except RuntimeError:
+        pass
+    return None
+
+
+def _lookup_handback_custody_token_from_repo(agent: Any, task_id: str) -> Optional[int]:
+    """Return the worker's positive custody token from cached team custody."""
+
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    repo = get_team_custody_repository(agent)
+    if repo is not None:
+        row = repo.get(str(agent.team_id), task_id)
+        if (
+            row is not None
+            and row.holder_agent_id == str(getattr(agent, "id", ""))
+            and isinstance(row.custody_token, int)
+            and row.custody_token >= 1
+        ):
+            return int(row.custody_token)
+    return None
 
 
 async def _publish_handback(
-    agent: Any, state: LeaseLossWindDown, handed_back: HandedBackTaskV1
+    agent: Any, state: LeaseLossWindDown, handed_back: _PendingHandback
 ) -> bool:
-    """Publish until NATS stores the handback or the wait deadline passes."""
+    """Publish signed protocol 1 ``task.handback`` until NATS stores it or the wait deadline passes (A3)."""
 
-    handback = WorkerTaskHandbackV1(
-        handback_id=handback_identity(
-            worker_agent_id=agent.id,
-            launch_id=state.evidence.launch_id,
-            task_id=handed_back.task_id,
-        ),
-        team_id=agent.team_id,
-        worker_agent_id=agent.id,
-        worker_named_agent_type=agent.named_agent_type,
-        evidence=state.evidence,
-        handed_back=handed_back,
-    )
-    routing_key = _lead_routing_key(agent)
-    envelope = MessageEnvelope(
-        msg_content=handback,
-        msg_meta=MessageMeta(
-            from_agent_name=agent.name,
-            to_named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
-            is_response_requested=False,
-        ),
-        msg_header=MessageHeader(
-            from_agent_id=agent.id,
-            to_routing_path=routing_key,
-            response_routing_key=agent.id,
-            idempotency_key=handback.handback_id,
-            agent_signature="",
-        ),
-    )
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     send_p1_handback = getattr(bridge, "send_task_handback", None)
     ops_runtime = getattr(agent.task_manager, "operations_runtime", None)
@@ -868,66 +1104,129 @@ async def _publish_handback(
         task_info = await ops_runtime.run(agent.task_manager.get_task_info, handed_back.task_id)
     else:
         task_info = agent.task_manager.get_task_info(handed_back.task_id)
-    is_p1_custody = task_info is not None and bool(getattr(task_info, "protocol1_custody", False))
-    raw_token = getattr(task_info, "custody_token", None) if is_p1_custody else None
-    custody_token = (
-        int(raw_token)
-        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token > 0
-        else None
+
+    custody_token: Optional[int] = None
+    if task_info is not None:
+        raw_token = getattr(task_info, "custody_token", None)
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token >= 1:
+            custody_token = raw_token
+    if custody_token is None:
+        if ops_runtime is not None:
+            custody_token = await ops_runtime.run(
+                partial(_lookup_handback_custody_token_from_repo, agent), handed_back.task_id
+            )
+        else:
+            custody_token = _lookup_handback_custody_token_from_repo(agent, handed_back.task_id)
+
+    # C50.2: A startup worker has launch_id=None, so include a per-session/per-attempt token
+    # (session_id + custody_token + wind-down start timestamp) so a second handback of the same
+    # task (e.g. across two partition handovers) gets a fresh handback_id while retries within
+    # the same handback attempt remain deterministic and deduplicated.
+    attempt_token: Optional[str] = None
+    if not state.evidence.launch_id:
+        session_id = str(getattr(bridge, "session_id", "") or getattr(agent, "_session_id", "") or "")
+        tok_part = str(custody_token) if custody_token is not None else ""
+        attempt_token = f"{session_id}:{tok_part}:{state.evidence.lease_lost_at_utc}"
+    hb_id = handback_identity(
+        worker_agent_id=agent.id,
+        launch_id=state.evidence.launch_id,
+        task_id=handed_back.task_id,
+        attempt_token=attempt_token,
     )
-    need_p1_handback = is_p1_custody and callable(send_p1_handback)
-    if need_p1_handback and handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
-        agent._logger.error(
-            "Protocol 1 task handback skipped because interrupted task has no custody token; "
-            "delivering TeamLead handback only. event=worker_p1_handback_missing_custody_token "
-            "agent_id=%s task_id=%s handback_id=%s",
-            agent.id,
-            handed_back.task_id,
-            handback.handback_id,
-        )
-        need_p1_handback = False
-    p1_handback_sent = not need_p1_handback
+
+    if handed_back.disposition == HANDBACK_INTERRUPTED and custody_token is None:
+        # C21 (Choice A): Locally-started scheduled worker runs have no team_services custody row
+        # and no custody_token on TaskInfo; send custody_token=1 matching the C02 seed's first holding.
+        if handed_back.schedule_id and not handed_back.parent_task_id:
+            custody_token = 1
+        else:
+            agent._logger.error(
+                "Protocol 1 task.handback aborted because interrupted task has no custody token; "
+                "the task stays in saved state for same-role recovery. "
+                "event=worker_p1_handback_missing_custody_token agent_id=%s task_id=%s handback_id=%s",
+                agent.id,
+                handed_back.task_id,
+                hb_id,
+            )
+            return False
+
+    wire_reason = encode_handback_wire_reason(state.evidence.cause, state.evidence.reason)
+    past_deadline_warned = False
     while True:
         try:
-            if not p1_handback_sent and callable(send_p1_handback):
-                # Release authoritative team_services custody BEFORE TeamLead redispatches to the pool
-                # so the replacement worker's task.claim is not refused as claimed_elsewhere.
-                p1_result = await send_p1_handback(
-                    task_id=handed_back.task_id,
-                    disposition=handed_back.disposition,
-                    reason=state.evidence.reason or "lease_lost",
-                    reply_target="team_services",
-                    reply_id=str(agent.team_id),
-                    launch_id=state.evidence.launch_id,
-                    custody_token=custody_token,
-                    handback_id=handback.handback_id,
-                    interrupted_at=state.evidence.lease_lost_at_utc,
-                    actions=handed_back.dispatched_actions,
-                    deduplicate_unsent=True,
+            if not callable(send_p1_handback):
+                raise RuntimeError(
+                    f"Cannot send protocol 1 task.handback for agent {agent.id} "
+                    "without an attached protocol 1 work bridge."
                 )
-                if hasattr(p1_result, "published") and not bool(p1_result.published):
-                    raise RuntimeError(
-                        "Protocol 1 task.handback was not published to work.team "
-                        f"(status={getattr(p1_result, 'status', None)!r}, "
-                        f"reason={getattr(p1_result, 'reason', None)!r})"
-                    )
-                p1_handback_sent = True
-            await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+            resolved_target = _resolve_handback_target(agent, handed_back)
+            if resolved_target is None:
+                raise RuntimeError(
+                    f"Cannot deliver protocol 1 task.handback for task {handed_back.task_id}: "
+                    "no requester or team lead agent id is known."
+                )
+            reply_target, reply_id = resolved_target
+            p1_result = await send_p1_handback(
+                task_id=handed_back.task_id,
+                disposition=handed_back.disposition,
+                reason=wire_reason,
+                reply_target=reply_target,
+                reply_id=reply_id,
+                launch_id=state.evidence.launch_id,
+                custody_token=custody_token,
+                handback_id=hb_id,
+                interrupted_at=state.evidence.lease_lost_at_utc,
+                actions=handed_back.dispatched_actions,
+                scheduler_errors=state.evidence.recent_scheduler_errors,
+                deduplicate_unsent=True,
+            )
+            if hasattr(p1_result, "published") and not bool(p1_result.published):
+                raise RuntimeError(
+                    "Protocol 1 task.handback was not published "
+                    f"(status={getattr(p1_result, 'status', None)!r}, "
+                    f"reason={getattr(p1_result, 'reason', None)!r})"
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
             if datetime.now(timezone.utc) >= state.deadline:
-                agent._logger.error(
-                    "Task handback could not be delivered to the TeamLead; the "
-                    "task stays in this worker's saved state for same-role "
-                    "recovery. event=worker_task_handback_undelivered agent_id=%s "
-                    "task_id=%s handback_id=%s",
-                    agent.id,
-                    handed_back.task_id,
-                    handback.handback_id,
-                    exc_info=True,
-                )
-                return False
+                if state.exit_on_complete:
+                    agent._logger.error(
+                        "Task handback could not be delivered via protocol 1; the "
+                        "task stays in this worker's saved state for same-role "
+                        "recovery. event=worker_task_handback_undelivered agent_id=%s "
+                        "task_id=%s handback_id=%s",
+                        agent.id,
+                        handed_back.task_id,
+                        hb_id,
+                        exc_info=True,
+                    )
+                    return False
+                # C50.1 (Probe X2): A non-exiting startup worker stays alive while it holds the
+                # task, so giving up at deadline would strand the task silently while holds_work=True.
+                # Keep retrying until publish succeeds, the task leaves local custody, or shutdown begins.
+                should_exit = getattr(agent, "_should_exit", None)
+                if should_exit is not None and should_exit.is_set():
+                    return False
+                if ops_runtime is not None:
+                    still_held = await ops_runtime.run(agent.task_manager.get_task_info, handed_back.task_id)
+                else:
+                    still_held = agent.task_manager.get_task_info(handed_back.task_id)
+                if still_held is None or agent.task_manager.is_terminal_state(still_held.state):
+                    return False
+                if not past_deadline_warned:
+                    past_deadline_warned = True
+                    agent._logger.warning(
+                        "Startup worker handback publish still failing past wind-down deadline; "
+                        "continuing to retry while task remains held locally (C50). "
+                        "event=worker_task_handback_retry_past_deadline agent_id=%s task_id=%s handback_id=%s",
+                        agent.id,
+                        handed_back.task_id,
+                        hb_id,
+                        exc_info=True,
+                    )
+                await asyncio.sleep(HANDBACK_PUBLISH_RETRY_SECONDS)
+                continue
             agent._logger.warning(
                 "Task handback publish failed; retrying. "
                 "event=worker_task_handback_retry agent_id=%s task_id=%s",
@@ -938,12 +1237,14 @@ async def _publish_handback(
             await asyncio.sleep(HANDBACK_PUBLISH_RETRY_SECONDS)
             continue
         agent._logger.info(
-            "Task handed back to the TeamLead. event=worker_task_handed_back "
-            "agent_id=%s task_id=%s disposition=%s handback_id=%s",
+            "Task handed back via protocol 1 task.handback. event=worker_task_handed_back "
+            "agent_id=%s task_id=%s disposition=%s handback_id=%s reply_target=%s reply_id=%s",
             agent.id,
             handed_back.task_id,
             handed_back.disposition,
-            handback.handback_id,
+            hb_id,
+            reply_target,
+            reply_id,
         )
         return True
 
@@ -959,7 +1260,7 @@ async def _release_task(agent: Any, task_id: str) -> None:
         partial(agent.task_manager.remove_task, task_id)
     )
     bridge = getattr(agent, "_protocol1_work_bridge", None)
-    coordinator = getattr(bridge, "_custody_coordinator", None)
+    coordinator = getattr(bridge, "custody_coordinator", None) or getattr(bridge, "_custody_coordinator", None)
     if coordinator is not None:
         coordinator.record_task_closed(task_id)
 

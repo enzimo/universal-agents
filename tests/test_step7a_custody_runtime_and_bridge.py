@@ -852,6 +852,8 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=10),
             now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
         ),
     )
     custody_repo.process_claim(
@@ -1305,19 +1307,19 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     await rx._dispatch_with_wpi(delivery)
     assert held == [("invalid_body", TEAM, "/body/custody_window")]
 
-    # _task_custody_version_for prefers confirmed protocol 1 custody_token over legacy custody_version.
+    # _task_custody_version_for reads confirmed protocol 1 custody_token and defaults to 1 (no legacy custody_version fallback).
     fake_agent = SimpleNamespace(
         task_manager=SimpleNamespace(
-            get_task_info=lambda _tid: SimpleNamespace(custody_token=3, custody_version=1)
+            get_task_info=lambda _tid: SimpleNamespace(custody_token=3)
         )
     )
     assert _task_custody_version_for(fake_agent, "t_dlq") == 3
-    legacy_agent = SimpleNamespace(
+    unconfirmed_agent = SimpleNamespace(
         task_manager=SimpleNamespace(
-            get_task_info=lambda _tid: SimpleNamespace(custody_token=None, custody_version=2)
+            get_task_info=lambda _tid: SimpleNamespace(custody_token=None)
         )
     )
-    assert _task_custody_version_for(legacy_agent, "t_legacy") == 2
+    assert _task_custody_version_for(unconfirmed_agent, "t_unconfirmed") == 1
 
 
 @pytest.mark.asyncio
@@ -1966,6 +1968,9 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=10),
             now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_worker_1_None",
         )
     )
 
@@ -2056,6 +2061,8 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=10),
             now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_2",
         )
     )
     custody_repo.process_claim(
@@ -2587,9 +2594,9 @@ async def test_f7_custody_coordinator_routes_task_manager_mutations_through_oper
     inside_flags: list[bool] = []
     orig_persist = manager._persist_runtime_state
 
-    def _spy_persist() -> None:
+    def _spy_persist(*args: Any, **kwargs: Any) -> None:
         inside_flags.append(manager.operations_runtime.inside_operation())
-        orig_persist()
+        orig_persist(*args, **kwargs)
 
     manager._persist_runtime_state = _spy_persist  # type: ignore[method-assign]
 
@@ -2987,6 +2994,9 @@ async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compe
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=20),
             now=clock.now + timedelta(seconds=62),
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_f12_1",
         )
     )
     dup_h1 = DecodedTaskHandback(
@@ -3490,9 +3500,18 @@ def test_f26_sec4_sec5_recipient_role_and_cancelled_custody_refusal(tmp_path: Pa
         == "researcher_2"
     )
 
-    # SEC-5 item 2: After departure cancels the row, even TeamLead refuses reports & results from former holder.
-    custody_repo.depart_person_tasks(
+    # SEC-5 item 2: After departure stops and closes the row, even TeamLead refuses reports & results from former holder.
+    depart_results = custody_repo.depart_person_tasks(
         team_id=TEAM, person_ref="p-victim111111111111111", now=clock.now + timedelta(seconds=5)
+    )
+    assert len(depart_results) == 1 and depart_results[0].action == "forwarded_to_holder"
+    assert depart_results[0].record is not None and depart_results[0].record.stop_requested is True
+    custody_repo.close_dead_holder_stop_requested(
+        team_id=TEAM,
+        task_id="sub_f26",
+        expected_custody_token=depart_results[0].record.custody_token,
+        expected_custody_sequence=depart_results[0].record.custody_sequence,
+        now=clock.now + timedelta(seconds=6),
     )
     with pytest.raises(DeliveryRefused) as exc_dep_rep:
         verify_report_or_question_holder(
@@ -3643,6 +3662,9 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
             objective_id=None,
             copy_expires_at=clock.now + timedelta(minutes=20),
             now=clock.now + timedelta(seconds=65),
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_c43_1",
         )
     )
     manager.add_task(

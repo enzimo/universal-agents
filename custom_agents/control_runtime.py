@@ -173,6 +173,8 @@ async def send_task_cancel_response(
     msg_header: MessageHeader,
     msg_meta: MessageMeta,
     cancel_reason: str,
+    *,
+    custody_token: Optional[int] = None,
 ) -> None:
     cancelled_at = datetime.now(timezone.utc).isoformat()
     error_list = list(task_request.errors or [])
@@ -233,6 +235,7 @@ async def send_task_cancel_response(
             msg_header=header,
         ),
         routing_key=routing_key,
+        custody_token=custody_token,
     )
 
 
@@ -281,11 +284,17 @@ async def _execution_graph_for_task(
     return root_task_id, graph or [task_info]
 
 
-async def _pending_graph_subtasks(agent: Any, graph: list[TaskInfo]) -> list[TaskInfo]:
+async def _pending_graph_subtasks(
+    agent: Any,
+    graph: list[TaskInfo],
+    *,
+    root_task_id: Optional[str] = None,
+) -> list[TaskInfo]:
     return [
         item
         for item in graph
-        if await agent.task_manager.operations_runtime.run(
+        if item.task.task_id != root_task_id
+        and await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_parent_task_id, item.task.task_id
         )
         and not await agent.task_manager.operations_runtime.run(
@@ -372,6 +381,13 @@ async def _terminalize_cancelled_graph(
     return cancelled
 
 
+def _captured_custody_token(task_info: Any) -> Optional[int]:
+    raw = getattr(task_info, "custody_token", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return None
+
+
 async def cancel_task_tree_locally(
     agent: Any,
     *,
@@ -385,7 +401,8 @@ async def cancel_task_tree_locally(
 ) -> Dict[str, Any]:
     task_id, cancel_tree = await _execution_graph_for_task(agent, task_info)
     root = next((item for item in cancel_tree if item.task.task_id == task_id), task_info)
-    pending_subtasks = await _pending_graph_subtasks(agent, cancel_tree)
+    captured_token = _captured_custody_token(root)
+    pending_subtasks = await _pending_graph_subtasks(agent, cancel_tree, root_task_id=task_id)
     if durable_cancellation_recorded is None:
         durable_cancellation_recorded = await _record_execution_graph_cancellation(
             agent, root_task_id=task_id, task_ids=[item.task.task_id for item in cancel_tree],
@@ -418,7 +435,14 @@ async def cancel_task_tree_locally(
         unconfirmed_worker_count=len(pending_subtasks),
     )
     if send_response:
-        await send_task_cancel_response(agent, root.task, root.header, root.meta, reason)
+        await send_task_cancel_response(
+            agent,
+            root.task,
+            root.header,
+            root.meta,
+            reason,
+            custody_token=captured_token,
+        )
     return result
 
 
@@ -652,7 +676,12 @@ async def stop_task_execution(
         if current_task_info is None:
             if send_response:
                 await send_task_cancel_response(
-                    agent, root_task_info.task, root_task_info.header, root_task_info.meta, reason,
+                    agent,
+                    root_task_info.task,
+                    root_task_info.header,
+                    root_task_info.meta,
+                    reason,
+                    custody_token=_captured_custody_token(root_task_info),
                 )
             return {
                 "task_id": task_id,
@@ -689,3 +718,11 @@ async def stop_task_execution(
     )
     result["active_execution_cancelled"] = False
     return result
+
+
+def register_protocol1_stop_executor_hook() -> None:
+    """Register ``stop_task_execution`` for protocol 1 ``task.stop`` handling without a module cycle (C36, C45)."""
+
+    from custom_agents.protocol1_control_work import register_task_stop_executor
+
+    register_task_stop_executor(stop_task_execution)

@@ -714,12 +714,20 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
                 )
             assert await get_blob(js, LIVE_TEAM, carol_only_sha) == b"carol exclusive live bytes"
 
-            # 5. Tokenless lead_host MessageHost CAN call team.delete_person_data over real NATS and deletes Carol's blob!
-            lead_del = await lead_host.live.request(
-                "team.delete_person_data", {"request_id": "del_lead_ok", "person": carol_ref},
-                team_services_audience(lead_host), team=LIVE_TEAM,
+            # 5. Tokenless lead_host MessageHost is refused (wrong_sender) and leaves Carol's blob intact;
+            #    only a gateway host with an administrator command_token may call team.delete_person_data!
+            with pytest.raises(RequestRefused) as lead_exc:
+                await lead_host.live.request(
+                    "team.delete_person_data", {"request_id": "del_lead_nope", "person": carol_ref},
+                    team_services_audience(lead_host), team=LIVE_TEAM,
+                )
+            assert lead_exc.value.code == "wrong_sender"
+            assert await get_blob(js, LIVE_TEAM, carol_only_sha) == b"carol exclusive live bytes"
+
+            gw_del = await gateway._command_operations._team_commands.request(
+                "team.delete_person_data", {"person": carol_ref}, person_id=owner_id,
             )
-            assert lead_del.raw["body"] == {
+            assert gw_del == {
                 "outcome": "ok",
                 "owners_removed": 1,
                 "blobs_deleted": 1,

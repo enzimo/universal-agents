@@ -478,6 +478,54 @@ async def sign_owner_escalation_for_protocol1(
     return signed_meta
 
 
+async def sign_handback_redispatch_for_protocol1(
+    agent: Any,
+    meta: Any,
+    *,
+    schedule_id: str,
+    root_task_id: str,
+    owner: PersonNow | None,
+    scheduled_job_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Obtain a per-run ``root_task`` token for a lead handback redispatch via ``svc.scheduler`` (C21 Choice A).
+
+    Returns ``(True, None)`` after attaching the verified token to ``meta.gateway_context.task_context``,
+    or ``(False, reason)`` with a warning logged naming the exact cause.
+    """
+
+    gateway_context = getattr(meta, "gateway_context", None)
+    if gateway_context is None:
+        gateway_context = GatewayContext()
+        meta.gateway_context = gateway_context
+    resolved_job_id = scheduled_job_id or schedule_id
+    person_id = owner.person_id if owner is not None else None
+    signed = await _ask_scheduler_for_run(
+        agent,
+        schedule_id=schedule_id,
+        claim_token=None,
+        scheduled_job_id=resolved_job_id,
+        conversation_id=getattr(meta, "conversation_id", None),
+        expected_person_id=person_id,
+        root_task_id=root_task_id,
+        claim_purpose="lead_handback_redispatch",
+    )
+    if isinstance(signed, str):
+        logger.warning(
+            "Scheduled handback redispatch could not obtain a scheduler-signed authority token; "
+            "keeping the handback pending for retry. event=scheduled_handback_redispatch_unsigned "
+            "schedule_id=%s scheduled_job_id=%s root_task_id=%s agent_id=%s reason=%s",
+            schedule_id,
+            resolved_job_id,
+            root_task_id,
+            getattr(agent, "id", None),
+            signed,
+        )
+        return False, signed
+    gateway_context.schedule_run = None
+    gateway_context.task_context = signed
+    return True, None
+
+
 __all__ = [
     "NOT_STARTED_NO_ANSWER",
     "NOT_STARTED_NO_CLAIM",
@@ -487,6 +535,7 @@ __all__ = [
     "OUTCOME_SCHEDULE_STOPPED",
     "REPLY_TIMEOUT_SECONDS",
     "ScheduledRun",
+    "sign_handback_redispatch_for_protocol1",
     "sign_memory_review_for_protocol1",
     "sign_owner_escalation_for_protocol1",
     "sign_scheduled_run",

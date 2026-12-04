@@ -35,7 +35,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskStatus
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
@@ -139,26 +139,25 @@ class _RecordingLead:
             if self.on_answer is not None:
                 await self.on_answer(envelope)
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        request = envelope.msg_content
-        if not isinstance(request, TaskStatus) or self.gateway is None:
-            return
-        manager_id = self.gateway.config.manager.manager_agent_id
-        await self.gateway._manager_client.get_control_channel(
-            envelope.msg_meta.msg_correlation_id
-        ).put(
-            MessageEnvelope(
-                msg_content=request.model_copy(
-                    update={
-                        "status_type": MessageMetaType.RESPONSE,
-                        "is_known_task": request.task_id not in self.unknown_tasks,
-                        "responder_agent_id": manager_id,
-                    }
-                ),
-                msg_header=MessageHeader(from_agent_id=manager_id),
-                msg_meta=envelope.msg_meta,
-            )
-        )
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        person_ref: str,
+        request_id: str,
+        timeout: object = None,
+        attempts: int | None = None,
+    ) -> dict[str, object]:
+        del person_ref, request_id, timeout, attempts
+        if kind == "tasks.probe":
+            task_id = str(body.get("task_id") or "")
+            return {
+                "outcome": "ok",
+                "task_id": task_id,
+                "known": task_id not in self.unknown_tasks,
+            }
+        return {"outcome": "ok"}
 
     def answers(self) -> list[TaskQuery]:
         return [
@@ -211,6 +210,7 @@ class _Chat:
             state_store=GatewayStateStore(str(self.tmp_path / "state.db")),
             event_sink=self.shown.append,
             manager_transport=self.lead,
+            team_services=self.lead,
         )
         bind_gateway_test_signer(gateway)
         gateway.state_store.replace_channel_binding(

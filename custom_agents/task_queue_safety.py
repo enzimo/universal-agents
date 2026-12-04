@@ -88,7 +88,8 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
         (
             index
             for index, task_id in enumerate(queue)
-            if lane_for_task(manager, task_id) == lane and not is_awaiting_custody(manager, task_id)
+            if lane_for_task(manager, task_id) == lane
+            and not is_awaiting_custody(manager, task_id)
         ),
         None,
     )

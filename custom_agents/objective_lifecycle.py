@@ -3,8 +3,8 @@
 A lifecycle change sets an Objective's status and makes its future work follow:
 pausing or closing turns off its bounded work policy and the schedules and
 heartbeat items it manages (``managed_by_objective``); resuming turns back on
-only what an earlier control turned off. A person's Runtime controls
-(``custom_agents.manager_control_runtime``) and the team lead's
+only what an earlier control turned off. A person's runtime controls
+(``team_services.objectives``) and the team lead's
 ``objectives(action="update_status")`` tool both use ``apply_objective_lifecycle``,
 so the two behave the same.
 
@@ -29,10 +29,11 @@ leaves system-managed schedules alone). This module only applies.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Optional, Protocol
+from typing import Any, Optional, Protocol, cast
 
 from custom_agents.task_manager_objectives import ObjectiveSaveFailed
 from custom_messages.contracts.control_v1 import (
@@ -131,13 +132,28 @@ class ObjectiveLifecycleOutcome:
     links_switched: bool = False
 
 
+def _objective_lifecycle_lock(task_manager: Any, objective_id: str) -> contextlib.AbstractContextManager[None]:
+    """Acquire the repository's cross-process Objective lifecycle lock when available (Step 8 C04)."""
+
+    repo = getattr(task_manager, "objective_repository", None)
+    if repo is None:
+        coordinator = getattr(task_manager, "objective_coordinator", None)
+        repo = getattr(coordinator, "objective_repository", None)
+    lock_fn = getattr(repo, "objective_lifecycle_lock", None)
+    if not callable(lock_fn):
+        return contextlib.nullcontext()
+    identity = getattr(task_manager, "identity", None)
+    team_id = str(getattr(identity, "team_id", "") or "").strip() or "default"
+    return cast(contextlib.AbstractContextManager[None], lock_fn(team_id, objective_id))
+
+
 def apply_objective_lifecycle(
     task_manager: Any,
     objective_id: str,
     change: ObjectiveStatusChange,
     links: ObjectiveLinkSwitch,
 ) -> Optional[ObjectiveLifecycleOutcome]:
-    """Set the status, then the work policy, then the links; run inside one task operation.
+    """Set the status, then the work policy, then the links; serialized across processes (C04).
 
     Returns None when the Objective does not exist. The status is saved
     first: when that save fails, ``ObjectiveSaveFailed`` is raised, and when
@@ -146,6 +162,16 @@ def apply_objective_lifecycle(
     instead.
     """
 
+    with _objective_lifecycle_lock(task_manager, objective_id):
+        return _apply_objective_lifecycle_locked(task_manager, objective_id, change, links)
+
+
+def _apply_objective_lifecycle_locked(
+    task_manager: Any,
+    objective_id: str,
+    change: ObjectiveStatusChange,
+    links: ObjectiveLinkSwitch,
+) -> Optional[ObjectiveLifecycleOutcome]:
     updated = task_manager.update_objective_status(
         objective_id,
         change.status,

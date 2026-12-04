@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,9 +22,7 @@ from assistant_gateway.application.person_lifecycle import (
 )
 from assistant_gateway.application.team_commands import GatewayTeamCommandService, TeamServicesUnavailable
 from assistant_gateway.person_departure import GatewayTeamData
-from custom_agents.agent_host import AgentProcessHost
-from custom_agents.agent_requests import AgentUnreachable, configure_process_host
-from custom_agents.person_departure_runtime import settle_person
+from custom_agents.person_departure_runtime import DepartureDependencies, settle_person_with_deps
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.wire.frame import COMMAND_BINDING
 from custom_transport.protocol1.blobs import (
@@ -536,7 +533,7 @@ async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp
     )
     assert member_refusal["outcome"] == "not_allowed"
 
-    # 3. Refused from worker_host.
+    # 3. Refused from worker_host and lead_host (team.delete_person_data is gateway-only).
     worker_refusal = await ops.handle_delete_person_data(
         _verified_frame(
             "team.delete_person_data",
@@ -546,9 +543,18 @@ async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp
         )
     )
     assert worker_refusal["outcome"] == "not_allowed"
+    lead_refusal = await ops.handle_delete_person_data(
+        _verified_frame(
+            "team.delete_person_data",
+            {"request_id": "del_3b", "person": ALICE_REF},
+            roles=("lead_host",),
+            runtime="lead",
+        )
+    )
+    assert lead_refusal["outcome"] == "not_allowed"
 
     # 4. Simulate NATS failure during first delete_person_data call -> owner rows removed & pending_delete queued,
-    #    reply is runtime_error; retry from lead_host finishes deletion cleanly!
+    #    reply is runtime_error; retry from gateway administrator finishes deletion cleanly!
     real_purge = js.purge_stream
     fail_once = {"fail": True}
 
@@ -572,13 +578,13 @@ async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp
     assert repo.has_owners(TEAM, sha_shared)
     assert repo.get_pending_delete(TEAM, sha_solo) is not None
 
-    # Retry from lead_host (no command token required): finishes pending delete for Alice!
+    # Retry from gateway administrator: finishes pending delete for Alice!
     second_try = await ops.handle_delete_person_data(
         _verified_frame(
             "team.delete_person_data",
             {"request_id": "del_5", "person": ALICE_REF},
-            roles=("lead_host",),
-            runtime="lead",
+            roles=("gateway",),
+            actor_person_ref=ADMIN_REF,
         )
     )
     assert second_try == {
@@ -743,19 +749,20 @@ async def test_gateway_person_lifecycle_deletes_blobs_on_disable_and_remove() ->
             raise AssertionError("not used")
 
     class _Work:
-        async def request_person_standing(self, command: Any, *, actor_person_id: str) -> Any:
-            return SimpleNamespace(success=True, message="settled", outcome=SimpleNamespace(
-                tasks_stopped=0,
-                objectives_stopped=0,
-                schedules_deleted=0,
-                task_records_deleted=0,
-                objectives_deleted=0,
-                memory_review_jobs_deleted=0,
-                sandbox_deleted=False,
-                held_record_count=0,
-                team_schedules_moved=[],
-                problems=[],
-            ))
+        async def set_standing(
+            self,
+            person_id: str,
+            *,
+            expected_standing: PersonStanding,
+            actor_person_id: str,
+        ) -> Any:
+            del person_id, actor_person_id
+            from assistant_gateway.application.person_lifecycle import PersonStandingResult
+            from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
+
+            return PersonStandingResult(
+                outcome=PersonWorkOutcomeV1(standing=expected_standing),
+            )
 
     lifecycle = GatewayPersonLifecycle(
         settings=GatewayPersonLifecycleSettings(team_id=TEAM, removed_data_retention_days=7),
@@ -814,123 +821,59 @@ async def test_gateway_person_lifecycle_deletes_blobs_on_disable_and_remove() ->
 
 
 @pytest.mark.asyncio
-async def test_c06_agent_host_delete_person_data_and_manager_settle_person(tmp_path: Path) -> None:
-    """C06 & A6: AgentProcessHost.delete_person_data sends team.delete_person_data via _on_host_loop,
-    and settle_person accepts both ok and retry_later without reporting problems."""
+async def test_c06_settle_person_with_deps_deletes_team_data(tmp_path: Path) -> None:
+    """C06 & A6: settle_person_with_deps resolves person_ref via PeopleDirectory
+    and runs delete_person_team_data cleanly for both command and startup sweep."""
 
-    # 1. AgentProcessHost readiness checks and request shape.
-    profile = SimpleNamespace(runtime="lead", teams=(TEAM,), roles=("lead_host", "worker_host"))
-    host = AgentProcessHost(layout=SimpleNamespace(), profile=profile, team=TEAM, logger=logging.getLogger("test"))  # type: ignore[arg-type]
-    with pytest.raises(AgentUnreachable) as not_running:
-        await host.delete_person_data(ALICE_REF)
-    assert not_running.value.clears is False
+    from custom_agents.heartbeat_store import HeartbeatStore
+    from custom_agents.schedule_store import ScheduleStore
+    from storage.person_departure_repository import PersonDepartureRepository
 
-    loop = asyncio.get_running_loop()
-    host.loop = loop
-    host._joined = asyncio.Event()
-    with pytest.raises(AgentUnreachable) as not_joined:
-        await host.delete_person_data(ALICE_REF)
-    assert not_joined.value.clears is True
-
-    requests: list[tuple[str, dict[str, Any], dict[str, str], str]] = []
-
-    async def fake_request(kind: str, body: dict[str, Any], audience: dict[str, str], *, team: str, timeout: Any = None) -> Any:
-        requests.append((kind, dict(body), dict(audience), team))
-        return SimpleNamespace(raw={"body": {
-            "outcome": "ok",
-            "owners_removed": 1,
-            "blobs_deleted": 1,
-            "blobs_kept": 0,
-            "dlq_copies_deleted": 2,
-            "dlq_copies_kept": 1,
-        }})
-
-    host._joined.set()
-    host.host = SimpleNamespace(
-        identity=SimpleNamespace(installation="install_test"),
-        installation_contract=None,
-        live=SimpleNamespace(request=fake_request),
-    )  # type: ignore[assignment]
-    reply = await host.delete_person_data(ALICE_REF, request_id="01950000-0000-7000-8000-000000000077")
-    assert reply["outcome"] == "ok"
-    assert requests == [
-        (
-            "team.delete_person_data",
-            {"request_id": "01950000-0000-7000-8000-000000000077", "person": ALICE_REF},
-            {"installation": "install_test", "team": TEAM, "target": "team_services", "id": TEAM},
-            TEAM,
-        )
-    ]
-
-    # 2. settle_person resolves person_ref via people_directory(agent).person_ref(person_id)
-    #    and treats both ok and retry_later as accepted.
     storage = _storage(tmp_path, "manager_departure.db")
     access = AccessRepository(storage)
     access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-
-    class _FakeOpsRuntime:
-        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
-
-    class _FakeScheduleStore:
-        def all_rows(self) -> list[dict[str, Any]]:
-            return []
-
-    agent = SimpleNamespace(
-        id="lead-1",
-        team_id=TEAM,
-        is_team_lead=True,
-        task_manager=SimpleNamespace(
-            storage_settings=storage,
-            operations_runtime=_FakeOpsRuntime(),
-            list_user_owned_objectives=lambda **_kwargs: [],
-            list_task_infos=lambda **_kwargs: [],
-            list_active_tasks=lambda: [],
-            list_queued_tasks=lambda: [],
-            list_tasks=lambda **_kwargs: [],
-            list_delegated_tasks=lambda **_kwargs: [],
-        ),
-        _ensure_schedule_store=lambda: _FakeScheduleStore(),
-    )
+    people_dir = PeopleDirectory(access, TEAM)
+    departures = PersonDepartureRepository(storage)
+    schedules = ScheduleStore(storage_settings=storage)
+    heartbeats = HeartbeatStore(db_path=str(storage.sqlite_path), storage_settings=storage)
 
     called_refs: list[str] = []
 
-    class _FakeHost:
-        team = TEAM
-
-        async def delete_person_data(self, person_ref: str) -> dict[str, Any]:
+    async def _delete_team_data(person_id: str, command_id: Optional[str]) -> list[str]:
+        del command_id
+        person_ref = people_dir.person_ref(person_id)
+        if person_ref:
             called_refs.append(person_ref)
-            return {
-                "outcome": "retry_later",
-                "owners_removed": 1,
-                "blobs_deleted": 1,
-                "blobs_kept": 0,
-                "dlq_copies_deleted": 2,
-                "dlq_copies_kept": 3,
-            }
+        return []
 
-    configure_process_host(_FakeHost())
-    try:
-        outcome = await settle_person(agent, ALICE_ID, command_id="cmd_1")
-    finally:
-        configure_process_host(None)
+    async def _stop_tasks(_person_id: str, _reason: str, _command_id: str) -> tuple[int, list[str]]:
+        return (0, [])
+
+    async def _stop_objectives(_person_id: str, _reason: str, _command_id: str) -> tuple[int, list[str]]:
+        return (0, [])
+
+    deps = DepartureDependencies(
+        team_id=TEAM,
+        actor_principal_id="team_services",
+        people=people_dir,
+        departures=departures,
+        schedule_store=schedules,
+        heartbeat_store=heartbeats,
+        layout=None,
+        security_layer_mode="broker",
+        stop_person_tasks=_stop_tasks,
+        stop_person_objectives=_stop_objectives,
+        delete_person_team_data=_delete_team_data,
+        send_notice_once=lambda *_args, **_kwargs: None,
+    )
+    outcome = await settle_person_with_deps(deps, ALICE_ID, command_id="cmd_1")
 
     assert outcome.standing is PersonStanding.DISABLED
     assert outcome.problems == []
     assert called_refs == [ALICE_REF]
 
-    # 3. Startup sweep (command_id=None) defers quietly when host has not joined yet (clears=True).
-    class _UnjoinedHost:
-        team = TEAM
-
-        async def delete_person_data(self, _person_ref: str) -> dict[str, Any]:
-            raise AgentUnreachable("not joined yet", clears=True)
-
-    configure_process_host(_UnjoinedHost())
-    try:
-        startup_outcome = await settle_person(agent, ALICE_ID, command_id=None)
-    finally:
-        configure_process_host(None)
+    # 3. Startup sweep (command_id=None) defers quietly when team data returns no problems.
+    startup_outcome = await settle_person_with_deps(deps, ALICE_ID, command_id=None)
     assert startup_outcome.problems == []
 
 

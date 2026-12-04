@@ -5,22 +5,35 @@ from types import SimpleNamespace
 
 import pytest
 
+from assistant_gateway.application.local_responses import (
+    GatewayLocalResponseFactory,
+    GatewayLocalResponseSettings,
+)
+from assistant_gateway.application.objective_control_text import objective_control_text
 from assistant_gateway.application.operational_control import (
+    GatewayCancellationReceiptView,
+    GatewayObjectiveControlResult,
     GatewayOperationalControlApplication,
     GatewayOperationalControlSettings,
     GatewayStopControlRequest,
+    _append_cancellation_receipts,
+    _render_inventory_text,
+    _render_objective_control_chat_text,
 )
 from assistant_gateway.application.request_context import (
     GatewayCommandPerson,
     GatewayRequesterPresentation,
     GatewayRequestRoute,
 )
-from assistant_gateway.application.objective_control_text import objective_control_text
+from assistant_gateway.application.team_commands import (
+    TeamServicesNoAnswer,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.domain.sessions import SessionRecord
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand, RuntimeWorkCancellationReceipt, RuntimeWorkSummary, SystemStatusMessage
+from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.enums import ObjectiveStatus, ProgressState
+from custom_messages.enums import ObjectiveStatus
 
 
 class _FixedIds:
@@ -128,9 +141,6 @@ class _FakeManager:
         finally:
             self.open_channels.remove(correlation_id)
 
-    async def publish_operational(self, envelope: MessageEnvelope) -> None:
-        self.published.append(envelope)
-
 
 class _FakeResponses:
     def __init__(self) -> None:
@@ -164,30 +174,38 @@ class _FakeResponses:
         )
 
 
-class _FakeManagerCommands:
+class _FakeTeamCommands:
     def __init__(self) -> None:
-        self.requests: list[object] = []
+        self.requests: list[tuple[str, dict[str, object], str]] = []
 
-    async def request(self, request):
-        self.requests.append(request)
-        command = request.command
-        return command.model_copy(
-            update={
+    async def request(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        person_id: str,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        self.requests.append((kind, dict(body), person_id))
+        if kind == "tasks.inventory":
+            return {
+                "outcome": "ok",
                 "roots": [
-                    RuntimeWorkSummary(
-                        root_task_id="task_active",
-                        state=ProgressState.IN_PROGRESS,
-                        session_key="session_control",
-                        conversation_id="conv_control",
-                    )
-                ]
+                    {
+                        "root_task_id": "task_active",
+                        "state": "in_progress",
+                        "conversation_id": "conv_control",
+                        "children": [],
+                    }
+                ],
+                "schedules": [],
             }
-        )
+        return {"outcome": "ok"}
 
 
-class _UnavailableManagerCommands:
-    async def request(self, _request):
-        raise RuntimeError("manager command route unavailable")
+class _UnavailableTeamCommands:
+    async def request(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+        raise TeamServicesUnavailable("team services unavailable")
 
 
 def _application(
@@ -204,11 +222,10 @@ def _application(
     requests = _FakeRequests()
     manager = _FakeManager(manager_id)
     responses = _FakeResponses()
-    manager_commands = _FakeManagerCommands()
+    team_commands = _FakeTeamCommands()
     application = GatewayOperationalControlApplication(
         settings=GatewayOperationalControlSettings(
             response_route="gateway_response",
-            manager_named_agent_type="TeamArchitect",
             default_session_key="default",
             default_owner_canonical_user_id="usr_default",
         ),
@@ -216,12 +233,15 @@ def _application(
         request_context=_FakeRequestContext(),  # type: ignore[arg-type]
         requests=requests,  # type: ignore[arg-type]
         manager=manager,  # type: ignore[arg-type]
-        manager_commands=manager_commands,  # type: ignore[arg-type]
-        responses=responses,  # type: ignore[arg-type]
         id_generator=_FixedIds(),  # type: ignore[arg-type]
-        # The context dump setting goes to the team services (tests/test_gateway_phase1.py).
-        team_commands=None,  # type: ignore[arg-type]
-        local_responses=None,  # type: ignore[arg-type]
+        team_commands=team_commands,  # type: ignore[arg-type]
+        local_responses=GatewayLocalResponseFactory(
+            settings=GatewayLocalResponseSettings(
+                instance_name="test",
+                response_route="gateway_response",
+            ),
+            id_generator=_FixedIds(),  # type: ignore[arg-type]
+        ),
     )
     return application, sessions, requests, manager, responses
 
@@ -259,37 +279,27 @@ async def test_stop_control_owns_targeting_persistence_and_operational_exchange(
         }
     ]
     assert manager.published == []
-    manager_commands = application._manager_commands
-    assert len(manager_commands.requests) == 1
-    command = manager_commands.requests[0].command
-    assert isinstance(command, ManagerRuntimeWorkCommand)
-    assert command.action == "inventory"
-    assert command.scope == "user"
-    # The command names nobody; the request carries the signed-in person for
-    # the gateway's own checks and the signed context.
-    assert manager_commands.requests[0].person.canonical_user_id == "usr_owner"
-    assert "principal" not in ManagerRuntimeWorkCommand.model_fields
+    team_commands = application._team_commands
+    assert len(team_commands.requests) == 1
+    kind, body, person_id = team_commands.requests[0]
+    assert kind == "tasks.inventory"
+    assert body["offset"] == 0
+    assert body["limit"] == 100
+    assert person_id == "usr_owner"
 
 
 @pytest.mark.asyncio
-async def test_operational_control_opens_fallback_response_channel_when_command_fails() -> None:
-    application, _sessions, _requests, manager, responses = _application()
-    application._manager_commands = _UnavailableManagerCommands()  # type: ignore[assignment]
+async def test_operational_control_reports_team_services_unavailable_cleanly() -> None:
+    application, _sessions, requests, manager, _responses = _application()
+    application._team_commands = _UnavailableTeamCommands()  # type: ignore[assignment]
 
     response = await application.stop(
         GatewayStopControlRequest(session_key="session_control")
     )
 
-    assert response.text == "control applied"
+    assert "team services unavailable" in response.text.lower()
     assert manager.open_channels == set()
-    assert responses.unavailable == ["corr_control"]
-    assert responses.awaited == [
-        {
-            "correlation_id": "corr_control",
-            "session_key": "session_control",
-            "query_handler": None,
-        }
-    ]
+    assert requests.statuses == [("corr_control", "failed")]
 
 
 @pytest.mark.asyncio
@@ -297,7 +307,9 @@ async def test_control_timeout_reports_unconfirmed_outcome_without_claiming_disc
     from unittest.mock import AsyncMock
 
     application, _sessions, requests, manager, responses = _application()
-    application._manager_commands = SimpleNamespace(request=AsyncMock(side_effect=TimeoutError()))
+    application._team_commands = SimpleNamespace(
+        request=AsyncMock(side_effect=TeamServicesNoAnswer("timed out"))
+    )
     result = await application.stop(GatewayStopControlRequest(
         session_key="session_control", action="cancel", scope="user"))
     assert "not confirmed" in result.text
@@ -308,31 +320,30 @@ async def test_control_timeout_reports_unconfirmed_outcome_without_claiming_disc
     assert requests.statuses == [("corr_control", "timed_out")]
 
 
-def test_cancellation_render_exposes_missing_restart_barrier() -> None:
-    response = ManagerRuntimeWorkCommand(
-        action="cancel",
-        scope="task",
-        success=False,
-        cancellation_receipts=[
-            RuntimeWorkCancellationReceipt(
+def test_cancellation_render_exposes_missing_restart_barrier_and_c11_counts() -> None:
+    lines: list[str] = []
+    _append_cancellation_receipts(
+        lines,
+        (
+            GatewayCancellationReceiptView(
                 root_task_id="task_degraded",
                 confirmed=False,
                 cancelled_task_count=1,
+                stop_signals_sent=2,
+                unconfirmed_worker_count=2,
+                state="unconfirmed",
                 message=(
                     "Execution graph cancelled locally, but its restart barrier "
                     "could not be persisted."
                 ),
-            )
-        ],
+            ),
+        ),
     )
-
-    rendered = GatewayOperationalControlApplication._render_runtime_work_response(
-        response
-    )
+    rendered = "\n".join(lines)
 
     assert "task_degraded: not confirmed" in rendered
+    assert "1 task(s) withdrawn, 2 active task(s) awaiting stop confirmation" in rendered
     assert "restart barrier could not be persisted" in rendered
-    assert "Control incomplete:" in rendered
 
 
 @pytest.mark.parametrize(
@@ -342,24 +353,16 @@ def test_cancellation_render_exposes_missing_restart_barrier() -> None:
     ],
 )
 def test_scheduled_work_summary_is_compact(item_count, objective_ids, expected) -> None:
-    from custom_messages.contracts.control_v1 import RuntimeWorkScheduleSummary
+    schedules = [
+        {
+            "schedule_id": f"schedule_{index}",
+            "schedule_name": "A job name that belongs in the dashboard",
+            "objective_id": objective_id,
+        }
+        for index, objective_id in enumerate([None] * item_count + objective_ids)
+    ]
 
-    response = ManagerRuntimeWorkCommand(
-        action="cancel",
-        scope="user",
-        schedules=[
-            RuntimeWorkScheduleSummary(
-                schedule_id=f"schedule_{index}",
-                schedule_name="A job name that belongs in the dashboard",
-                objective_id=objective_id,
-            )
-            for index, objective_id in enumerate([None] * item_count + objective_ids)
-        ],
-    )
-
-    rendered = GatewayOperationalControlApplication._render_runtime_work_response(
-        response, review_url="/webchat?view=objectives"
-    )
+    rendered = _render_inventory_text([], schedules, review_url="/webchat?view=objectives")
 
     assert f"Scheduled work: {expected}." in rendered
     assert "Future scheduled work is separate and was not stopped." in rendered
@@ -367,107 +370,127 @@ def test_scheduled_work_summary_is_compact(item_count, objective_ids, expected) 
     assert "A job name" not in rendered
     assert "schedule_" not in rendered
     assert len(rendered.splitlines()) <= 5
-    channel_text = GatewayOperationalControlApplication._render_runtime_work_response(response)
+    channel_text = _render_inventory_text([], schedules)
     assert "/schedules" in channel_text
     assert "/webchat" not in channel_text
 
 
 def test_a_refused_objective_control_is_explained_and_not_reported_as_done() -> None:
     """A refusal changed nothing: no "is now" line, and the reason in plain words."""
-    response = ManagerRuntimeWorkCommand(
-        action="resume_objective",
-        scope="objective",
-        target_objective_id="objective_1",
+    reply = {
+        "outcome": "action_unavailable",
+        "current_status": "satisfied",
+        "message": "Objective is satisfied.",
+    }
+    result = GatewayObjectiveControlResult(
+        objective_id="objective_1",
+        action="resume",
+        status="unknown",
         success=False,
-        message="objective_action_unavailable:satisfied",
+        message="Objective is satisfied.",
     )
 
-    rendered = GatewayOperationalControlApplication._render_runtime_work_response(response)
+    rendered = _render_objective_control_chat_text(result, reply)
 
     assert rendered.splitlines()[0] == (
         "Objective objective_1 is satisfied, so it can't be resumed. Nothing was changed."
     )
     assert "is now" not in rendered
-    assert "objective_action_unavailable" not in rendered
+    assert "action_unavailable" not in rendered
 
 
 @pytest.mark.parametrize(
-    ("action", "message", "status", "expected"),
+    ("action", "reply", "status", "expected"),
     [
         (
-            "pause_objective",
-            "objective_control_incomplete:schedule:sched_1,policy:policy_1",
-            ObjectiveStatus.PAUSED,
+            "pause",
+            {
+                "outcome": "ok",
+                "status": "paused",
+                "incomplete": [
+                    {"part": "schedule", "id": "sched_1"},
+                    {"part": "policy", "id": "policy_1"},
+                ],
+            },
+            ObjectiveStatus.PAUSED.value,
             "Not every part finished: schedule sched_1, work-session setting policy_1. "
             "Send /pause objective objective_1 again to retry.",
         ),
         (
-            "delete_objective",
-            "objective_deletion_incomplete:task:task_1,objective:objective_1",
-            ObjectiveStatus.DELETING,
+            "delete",
+            {
+                "outcome": "ok",
+                "status": "deleting",
+                "incomplete": [
+                    {"part": "task", "id": "task_1"},
+                    {"part": "objective", "id": "objective_1"},
+                ],
+            },
+            ObjectiveStatus.DELETING.value,
             "Objective objective_1 is still being deleted; these did not finish: task task_1 (its "
             "stop was not confirmed), recording which links it changed. Send /delete objective "
             "objective_1 again to retry.",
         ),
         (
-            "pause_objective",
-            "objective_changed",
-            None,
+            "pause",
+            {
+                "outcome": "changed_since_read",
+            },
+            "unknown",
             "Objective objective_1 has changed since the version this request was based on, so "
             "nothing was done. Check /objectives and try again.",
         ),
     ],
 )
-def test_objective_control_outcomes_are_worded_for_people(action, message, status, expected) -> None:
-    response = ManagerRuntimeWorkCommand(
+def test_objective_control_outcomes_are_worded_for_people(action, reply, status, expected) -> None:
+    result = GatewayObjectiveControlResult(
+        objective_id="objective_1",
         action=action,
-        scope="objective",
-        target_objective_id="objective_1",
+        status=status,
         success=False,
-        message=message,
-        objective_status=status,
+        message="",
     )
 
-    rendered = GatewayOperationalControlApplication._render_runtime_work_response(response)
+    rendered = _render_objective_control_chat_text(result, reply)
 
     assert expected in rendered.splitlines()
     assert "Control incomplete:" not in rendered
 
 
 def test_the_web_page_shows_a_finished_objective_control_in_words() -> None:
-    response = ManagerRuntimeWorkCommand(
-        action="pause_objective",
-        scope="objective",
-        target_objective_id="objective_1",
-        success=True,
-        message="objective_paused",
-        objective_status=ObjectiveStatus.PAUSED,
-    )
-
-    assert objective_control_text(response) == "Objective objective_1 is now paused."
+    reply = {"outcome": "ok", "status": "paused"}
+    assert objective_control_text("pause", "objective_1", reply) == "Objective objective_1 is now paused."
 
 
 def test_the_status_line_matches_what_the_control_did() -> None:
     """An unfinished deletion reads "being deleted"; an unfinished pause promises nothing."""
-    deleting = ManagerRuntimeWorkCommand(
-        action="delete_objective",
-        scope="objective",
-        target_objective_id="objective_1",
+    deleting_reply = {
+        "outcome": "ok",
+        "status": "deleting",
+        "incomplete": [{"part": "schedule", "id": "sched_1"}],
+    }
+    deleting = GatewayObjectiveControlResult(
+        objective_id="objective_1",
+        action="delete",
+        status=ObjectiveStatus.DELETING.value,
         success=False,
-        message="objective_deletion_incomplete:schedule:sched_1",
-        objective_status=ObjectiveStatus.DELETING,
+        message="",
     )
-    unfinished_pause = ManagerRuntimeWorkCommand(
-        action="pause_objective",
-        scope="objective",
-        target_objective_id="objective_1",
+    pause_reply = {
+        "outcome": "ok",
+        "status": "paused",
+        "incomplete": [{"part": "schedule", "id": "sched_1"}],
+    }
+    unfinished_pause = GatewayObjectiveControlResult(
+        objective_id="objective_1",
+        action="pause",
+        status=ObjectiveStatus.PAUSED.value,
         success=False,
-        message="objective_control_incomplete:schedule:sched_1",
-        objective_status=ObjectiveStatus.PAUSED,
+        message="",
     )
 
-    deleting_text = GatewayOperationalControlApplication._render_runtime_work_response(deleting)
-    pause_text = GatewayOperationalControlApplication._render_runtime_work_response(unfinished_pause)
+    deleting_text = _render_objective_control_chat_text(deleting, deleting_reply)
+    pause_text = _render_objective_control_chat_text(unfinished_pause, pause_reply)
 
     assert deleting_text.splitlines()[0] == "Objective objective_1 is now being deleted."
     assert "deleting" not in deleting_text
@@ -476,56 +499,76 @@ def test_the_status_line_matches_what_the_control_did() -> None:
 
 
 def test_a_pause_sent_for_a_deleted_objective_reports_only_the_deletion() -> None:
-    response = ManagerRuntimeWorkCommand(
-        action="pause_objective",
-        scope="objective",
-        target_objective_id="objective_1",
+    reply = {"outcome": "action_unavailable", "current_status": "deleted"}
+    result = GatewayObjectiveControlResult(
+        objective_id="objective_1",
+        action="pause",
+        status="deleted",
         success=False,
-        message="objective_already_deleted",
+        message="",
     )
 
-    rendered = GatewayOperationalControlApplication._render_runtime_work_response(response)
+    rendered = _render_objective_control_chat_text(result, reply)
 
     assert rendered.splitlines()[0] == "Objective objective_1 was already deleted."
     assert "is now" not in rendered
     assert "Future managed runs are paused" not in rendered
 
 
+def test_c32_refused_control_with_current_status_omits_status_change_and_delete_says_was_deleted() -> None:
+    """C32: action_unavailable with current_status never prints 'is now', and completed delete says 'was deleted.'."""
+    refused_reply = {"outcome": "action_unavailable", "current_status": "satisfied"}
+    refused_result = GatewayObjectiveControlResult(
+        objective_id="obj-1",
+        action="pause",
+        status="satisfied",
+        success=False,
+        message="Objective obj-1 is satisfied, so it can't be paused. Nothing was changed.",
+    )
+    refused_rendered = _render_objective_control_chat_text(refused_result, refused_reply)
+    assert refused_rendered == "Objective obj-1 is satisfied, so it can't be paused. Nothing was changed."
+    assert "is now" not in refused_rendered
+
+    deleted_reply = {"outcome": "ok", "status": "deleted"}
+    deleted_result = GatewayObjectiveControlResult(
+        objective_id="obj-1",
+        action="delete",
+        status="deleted",
+        success=True,
+        message="Objective obj-1 was deleted.",
+    )
+    deleted_rendered = _render_objective_control_chat_text(deleted_result, deleted_reply)
+    assert deleted_rendered == "Objective obj-1 was deleted."
+    assert "is now" not in deleted_rendered
+
+
 @pytest.mark.parametrize(
-    ("action", "message", "expected"),
+    ("action", "reply", "expected"),
     [
         (
-            "pause_objective",
-            "objective_control_incomplete:schedule:sched_1",
+            "pause",
+            {"outcome": "ok", "incomplete": [{"part": "schedule", "id": "sched_1"}]},
             "Not every part finished: schedule sched_1. In chat, send /pause objective objective_1 to retry.",
         ),
         (
-            "abandon_objective",
-            "objective_control_incomplete:heartbeat:hb_1",
+            "abandon",
+            {"outcome": "ok", "incomplete": [{"part": "heartbeat", "id": "hb_1"}]},
             "Not every part finished: heartbeat item hb_1. In chat, send /abandon objective objective_1 to retry.",
         ),
         (
-            "delete_objective",
-            "objective_deletion_incomplete:schedule:sched_1",
+            "delete",
+            {"outcome": "ok", "incomplete": [{"part": "schedule", "id": "sched_1"}]},
             "Objective objective_1 is still being deleted; these did not finish: schedule sched_1. "
             "Choose Delete again to retry.",
         ),
         (
-            "pause_objective",
-            "objective_changed",
+            "pause",
+            {"outcome": "changed_since_read"},
             "Objective objective_1 has changed since the version this request was based on, so "
             "nothing was done. Refresh the page and try again.",
         ),
     ],
 )
-def test_the_web_page_words_the_next_step_for_the_page(action, message, expected) -> None:
+def test_the_web_page_words_the_next_step_for_the_page(action, reply, expected) -> None:
     """The page has no Pause or Abandon button for those Objectives, so their retry goes through chat."""
-    response = ManagerRuntimeWorkCommand(
-        action=action,
-        scope="objective",
-        target_objective_id="objective_1",
-        success=False,
-        message=message,
-    )
-
-    assert objective_control_text(response, for_web=True) == expected
+    assert objective_control_text(action, "objective_1", reply, for_web=True) == expected

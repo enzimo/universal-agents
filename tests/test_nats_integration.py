@@ -23,7 +23,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_transport.base import SubscriptionDelivery
+from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
 from live_nats_client import (
@@ -143,36 +143,12 @@ async def test_access_decision_wakes_the_requester_durably() -> None:
         assert delivered.msg_header.to_routing_path == requester
 
 
-async def test_core_operational_fanout_is_not_replayed() -> None:
+async def test_operational_subject_and_flag_are_removed() -> None:
+    """Step 8 deletes the legacy .operational subject and TransportPublishOptions.operational."""
     team_id = new_id("nats_ops")
     mapper = NatsSubjectMapper(team_id=team_id)
-    async with LiveNatsClient(team_id) as client:
-        envelope = MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="live only"),
-            msg_meta=MessageMeta(from_agent_name="TestAgent"),
-            msg_header=MessageHeader(
-                from_agent_id="test_agent_001",
-                to_routing_path="__all_agents__",
-                agent_signature="",
-            ),
-        )
-        await client.publish("__all_agents__", envelope, operational=True, durable=False)
-
-        received = asyncio.Queue()
-
-        async def handler(delivery) -> None:
-            await received.put(delivery.envelope)
-            await delivery.ack()
-
-        await client.adapter.subscribe_subject(
-            name="late-operational-subscriber",
-            subject=mapper.operational_subject(),
-            handler=handler,
-            delivery=SubscriptionDelivery.CORE,
-        )
-
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(received.get(), timeout=0.5)
+    assert not hasattr(mapper, "operational_subject")
+    assert not hasattr(TransportPublishOptions(), "operational")
 
 
 async def test_named_type_work_is_buffered_until_worker_subscription() -> None:
@@ -244,7 +220,7 @@ async def test_universal_agent_receives_nats_task_and_replies(tmp_path) -> None:
                 agent_task = asyncio.create_task(agent.connect())
                 deadline = asyncio.get_running_loop().time() + 10
                 while asyncio.get_running_loop().time() < deadline:
-                    if getattr(agent, "_operational_exchange_name", None):
+                    if getattr(agent, "_worker_ready", False):
                         break
                     await asyncio.sleep(0.05)
                 else:
@@ -380,7 +356,7 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
             try:
                 agent_task = asyncio.create_task(agent.connect())
                 deadline = asyncio.get_running_loop().time() + 10
-                while not getattr(agent, "_operational_exchange_name", None):
+                while not getattr(agent, "_worker_ready", False):
                     if asyncio.get_running_loop().time() > deadline:
                         raise AssertionError("Agent did not finish NATS setup.")
                     await asyncio.sleep(0.05)

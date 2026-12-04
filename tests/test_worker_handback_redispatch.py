@@ -21,7 +21,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -89,8 +89,8 @@ def _handback(
     route="worker_1",
     launch_id="launch_1",
     actions=(),
-) -> WorkerTaskHandbackV1:
-    return WorkerTaskHandbackV1(
+) -> WorkerHandbackRecord:
+    return WorkerHandbackRecord(
         handback_id=handback_identity(
             worker_agent_id="worker_1", launch_id=launch_id, task_id=task_id
         ),
@@ -128,12 +128,7 @@ def _handback(
 
 
 async def _receive(lead, handback):
-    return await runtime.handle_worker_task_handback(
-        lead,
-        handback=handback,
-        msg_header=MessageHeader(from_agent_id="worker_1"),
-        msg_meta=MessageMeta(),
-    )
+    return await runtime.record_and_process_handback(lead, handback)
 
 
 def _status(lead, handback):

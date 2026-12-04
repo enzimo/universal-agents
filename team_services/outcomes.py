@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable, Optional, Protocol
 
+from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.kinds import RETRY_OUTCOMES
 from storage.operation_outcomes import (
     CommandOutcome,
@@ -60,6 +62,10 @@ class OutcomeStore(Protocol):
     def save_command_refusal(self, command_outcome: CommandOutcome, reply: Reply) -> Optional[StoredOutcome]: ...
 
 
+class AppliedOutcomeStore(OutcomeStore, Protocol):
+    def save_command_outcome(self, command_outcome: CommandOutcome, reply: Reply) -> Optional[StoredOutcome]: ...
+
+
 @dataclass(frozen=True)
 class CommandOnce:
     """One change command's stored outcome: looked up, answered and stored (module docstring).
@@ -76,6 +82,42 @@ class CommandOnce:
     key_taken: Callable[[OutcomeKeyTaken], Reply]
     not_stored: Reply
     logger: logging.Logger
+
+    @classmethod
+    def for_frame(
+        cls,
+        store: OutcomeStore,
+        verified: VerifiedFrame,
+        *,
+        team_id: str,
+        person_id: str,
+        clock: Callable[[], datetime],
+        key_taken: Callable[[OutcomeKeyTaken], Reply],
+        not_stored: Reply,
+        logger: logging.Logger,
+        reply_for: Callable[[Any], Reply] = lambda reply: reply,
+        reply_from_receipt: Callable[[Reply], Reply] = lambda reply: reply,
+    ) -> "CommandOnce":
+        """Construct ``CommandOnce`` for a verified protocol 1 command frame."""
+
+        outcome = CommandOutcome(
+            team_id=team_id,
+            retry_key=str(verified.raw["idempotency_key"]),
+            person_id=person_id,
+            kind=verified.frame.kind,
+            body_digest=str(verified.raw["body_digest"]),
+            now=clock(),
+            reply_for=reply_for,
+            logger=logger,
+        )
+        return cls(
+            store,
+            outcome,
+            reply_from_receipt=reply_from_receipt,
+            key_taken=key_taken,
+            not_stored=not_stored,
+            logger=logger,
+        )
 
     def stored_reply(self) -> Optional[Reply]:
         """A repeat's answer from its stored outcome, before the command runs again; None when nothing is stored."""
@@ -132,6 +174,35 @@ class CommandOnce:
             return self.not_stored
         return reply if stored is None else self._answer(stored)
 
+    def store_applied(
+        self,
+        reply: Reply,
+        *,
+        log_event: str = "team_command_outcome_not_stored",
+    ) -> Reply:
+        """Store an already-applied command's reply without hiding applied effects on storage failure (ARC-2).
+
+        Non-``"ok"`` replies route through ``final``; ``"ok"`` replies persist via
+        ``save_command_outcome`` and are still returned to the caller if storing fails.
+        """
+
+        if reply.get("outcome") != "ok":
+            return self.final(reply)
+        save_fn = getattr(self.store, "save_command_outcome", self.store.save_command_refusal)
+        try:
+            stored = save_fn(self.outcome, reply)
+        except Exception:  # noqa: BLE001 - side effects already committed; return the computed reply
+            self.logger.exception(
+                "Could not store an applied command reply; returning it because the change applied. "
+                "event=%s team=%s kind=%s retry_key=%s",
+                log_event,
+                self.outcome.team_id,
+                self.outcome.kind,
+                self.outcome.retry_key,
+            )
+            return reply
+        return reply if stored is None else self._answer(stored)
+
     def _answer(self, stored: StoredOutcome) -> Reply:
         try:
             reply = self.outcome.answer_from(stored)
@@ -147,4 +218,4 @@ class CommandOnce:
         return self.reply_from_receipt(reply)
 
 
-__all__ = ["AnswerUnknown", "CommandOnce"]
+__all__ = ["AnswerUnknown", "AppliedOutcomeStore", "CommandOnce", "OutcomeStore"]

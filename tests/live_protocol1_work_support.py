@@ -322,6 +322,7 @@ class LiveGatewayBridgeHandle:
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _task: Optional[asyncio.Task[Any]] = None
     _sub: Any = None
+    _cmd_nc: Any = None
 
     async def stop(self) -> None:
         self._stop.set()
@@ -334,6 +335,10 @@ class LiveGatewayBridgeHandle:
             with contextlib.suppress(Exception):
                 await self._sub.unsubscribe()
             self._sub = None
+        if self._cmd_nc is not None:
+            with contextlib.suppress(Exception):
+                await self._cmd_nc.close()
+            self._cmd_nc = None
 
 
 @dataclass
@@ -374,17 +379,23 @@ class LiveAgentBridgeHandle:
 
 @dataclass
 class LiveTeamServicesCustodyHandle:
-    """Running live-JetStream ``TeamWorkInbox`` + ``TeamCustodyService`` for Step 7a integration tests."""
+    """Running live-JetStream ``TeamWorkInbox`` + ``TeamCustodyService`` + ``svc.team`` ops for live tests."""
 
     team_id: str
     custody_service: Any
     work_inbox: Any
     outbox: Any
+    custody_repository: Any = None
+    _svc_sub: Any = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _task: Optional[asyncio.Task[Any]] = None
 
     async def stop(self) -> None:
         self._stop.set()
+        if self._svc_sub is not None:
+            with contextlib.suppress(Exception):
+                await self._svc_sub.unsubscribe()
+            self._svc_sub = None
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -401,13 +412,22 @@ async def start_live_team_services_custody(
     storage_settings: StorageSettings,
     nc: Any = None,
     partitions: int = DEFAULT_PARTITION_COUNT,
+    serve_task_ops: bool = True,
+    extra_families: Sequence[Any] = (),
 ) -> LiveTeamServicesCustodyHandle:
-    """Start a real ``TeamWorkInbox`` + ``TeamCustodyService`` + ``TeamViewTaskWriter`` on ``UA1_TEAM_WORK_<team>``."""
+    """Start a real ``TeamWorkInbox`` + ``TeamCustodyService`` + ``TaskOperations`` on ``svc.team``."""
 
+    from access_control.people_directory import PeopleDirectory
     from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from custom_transport.protocol1.live import Unsupported
     from custom_transport.protocol1.state_records import StateRecords
+    from storage.runtime_state_repository import create_runtime_state_repository
     from storage.team_custody_repository import TeamCustodyRepository
     from team_services.custody import TeamCustodyService
+    from team_services.person_steering import PersonSteeringService
+    from team_services.stream_withdrawal import StreamWithdrawalService
+    from team_services.task_activity import TaskActivityReader
+    from team_services.tasks import TaskOperations, TeamTaskStopper
     from team_services.team_view import TeamViewTaskWriter
     from team_services.work_inbox import TeamWorkInbox
 
@@ -439,15 +459,98 @@ async def start_live_team_services_custody(
         if records is not None
         else None
     )
+    people = PeopleDirectory(broker_people_store(), team_id=team_id)
+    stream_withdrawal = (
+        StreamWithdrawalService(
+            team_id=team_id,
+            nc_fn=lambda: resolved_nc,
+            partition_count_fn=lambda: partitions,
+            logger=LOGGER,
+        )
+        if resolved_nc is not None
+        else None
+    )
     custody_service = TeamCustodyService(
         team_id=team_id,
         repository=custody_repo,
         team_view=team_view_writer,
         outbox_fn=lambda: outbox,
         installation_fn=lambda: identity.installation,
+        people=people,
+        stream_withdrawal=stream_withdrawal,
         clock=utc_now,
         logger=LOGGER,
     )
+    person_steering = PersonSteeringService(
+        team_id=team_id,
+        repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: identity.installation,
+        clock=utc_now,
+        logger=LOGGER,
+    )
+    runtime_state_repo = create_runtime_state_repository(storage_settings=storage_settings)
+    task_stopper = TeamTaskStopper(
+        team_id=team_id,
+        custody_repository=custody_repo,
+        custody_service=custody_service,
+        people=people,
+        runtime_state_repository=runtime_state_repo,
+        clock=utc_now,
+        logger=LOGGER,
+    )
+    task_ops = TaskOperations(
+        team_id=team_id,
+        custody_repository=custody_repo,
+        custody_service=custody_service,
+        stopper=task_stopper,
+        people=people,
+        schedule_store=None,
+        plan_repository=None,
+        activity=TaskActivityReader(
+            team_id=team_id,
+            held_records=runtime_state_repo,
+            access_requests=broker_people_store(),
+            clock=utc_now,
+            logger=LOGGER,
+        ),
+        steering=person_steering,
+        mid_turn_steering_for=lambda _t: {"enabled": True},
+        lead_agent_type="TeamArchitect",
+        clock=utc_now,
+        logger=LOGGER,
+    )
+    svc_sub = None
+    if serve_task_ops and resolved_nc is not None:
+        family = task_ops.family()
+        handlers: dict[str, Any] = dict(family.handlers)
+        side_by_side: set[str] = set(family.side_by_side)
+        for extra in extra_families:
+            for k, h in extra.handlers.items():
+                handlers.setdefault(k, h)
+            side_by_side.update(extra.side_by_side)
+
+        async def _dispatch_svc(verified: Any) -> dict[str, Any]:
+            handler = handlers.get(verified.frame.kind)
+            if handler is None:
+                raise Unsupported(verified.frame.kind)
+            return await handler(verified)
+
+        svc_receiver = Receiver(
+            installation=TEST_INSTALLATION,
+            team=team_id,
+            target="team_services",
+            id=team_id,
+            runtime=identity.runtime,
+        )
+        svc_sub = await live_host.serve(
+            "svc.team",
+            svc_receiver,
+            _dispatch_svc,
+            side_by_side_kinds=frozenset(side_by_side),
+        )
+        await resolved_nc.flush()
+
     work_inbox = TeamWorkInbox(
         team_id=team_id,
         live_fn=lambda: live_host,
@@ -456,6 +559,7 @@ async def start_live_team_services_custody(
         replay_ledger=replay_ledger,
         blobs=None,
         custody=custody_service,
+        person_steering=person_steering,
         outbox=outbox,
         owner_scope=outbox_scope,
         clock=utc_now,
@@ -466,6 +570,8 @@ async def start_live_team_services_custody(
         custody_service=custody_service,
         work_inbox=work_inbox,
         outbox=outbox,
+        custody_repository=custody_repo,
+        _svc_sub=svc_sub,
     )
     handle._task = asyncio.create_task(
         work_inbox.run(handle._stop),
@@ -580,6 +686,86 @@ async def start_live_gateway_protocol1_work(
     gateway._clarification_core._protocol1_work = bridge
     gateway._deferred_delivery_application._protocol1_work = bridge
     gateway._thread_guidance._protocol1_work = bridge
+
+    # Wire real live-NATS GatewayTeamCommandService so Step 8 commands (tasks.steer/probe/cancel/progress/inventory)
+    # talk directly to svc.team over the live broker using a dedicated connection with this gateway's reply inbox.
+    resolved_gw_nc = getattr(js, "_nc", None)
+    cmd_nc = None
+    if resolved_gw_nc is not None:
+        import nats as _nats
+
+        from assistant_gateway.application.team_commands import (
+            GatewayTeamCommandService,
+            TeamCommandRefused,
+            TeamServicesNoAnswer,
+            TeamServicesUnavailable,
+        )
+        from custom_transport.protocol1.authority_tokens import command_binding_id, command_token
+        from custom_transport.protocol1.ids import new_message_id
+        from custom_transport.protocol1.live import NO_ANSWER_IN_TIME, RequestRefused, ServiceUnavailable
+
+        connected_url = getattr(resolved_gw_nc, "connected_url", None)
+        servers = [connected_url.geturl()] if connected_url is not None else list(config.transport.servers)
+        cmd_nc = await _nats.connect(
+            servers=servers,
+            inbox_prefix=f"_INBOX.{identity.runtime}".encode(),
+            allow_reconnect=False,
+        )
+        gw_live = LiveHost(cmd_nc, identity, SimpleNamespace(store=trust_store), clock=utc_now)
+
+        class _LiveTeamServicesClient:
+            async def command(
+                self,
+                kind: str,
+                body: dict[str, Any],
+                *,
+                person_ref: str,
+                request_id: str,
+            ) -> dict[str, Any]:
+                _ = request_id
+                command_id = command_binding_id(kind, body)
+                token = command_token(
+                    identity,
+                    team=team_id,
+                    person_ref=person_ref,
+                    command_id=command_id,
+                    issued=utc_now(),
+                )
+                try:
+                    verified = await gw_live.request(
+                        kind,
+                        body,
+                        {"installation": TEST_INSTALLATION, "team": team_id, "target": "team_services", "id": team_id},
+                        team=team_id,
+                        authority=token,
+                        timeout=10.0,
+                    )
+                except RequestRefused as exc:
+                    raise TeamCommandRefused(kind, exc.code) from exc
+                except ServiceUnavailable as exc:
+                    if exc.reason == NO_ANSWER_IN_TIME:
+                        raise TeamServicesNoAnswer("The team services did not answer in time.") from exc
+                    raise TeamServicesUnavailable(str(exc)) from exc
+                return dict(verified.raw["body"])
+
+        class _LivePersonRefs:
+            def person_ref(self, person_id: str) -> str | None:
+                store = broker_people_store()
+                row = store.team_person(team_id, person_id)
+                if row is not None:
+                    return row.person_ref
+                return store.register(team_id, person_id, roles=("member",)).person_ref
+
+        live_team_commands = GatewayTeamCommandService(
+            team_services=_LiveTeamServicesClient(),
+            references=_LivePersonRefs(),
+            request_ids=new_message_id,
+        )
+        gateway._team_commands = live_team_commands
+        gateway._operational_controls._team_commands = live_team_commands
+        gateway._thread_guidance._team_commands = live_team_commands
+        gateway._task_progress_service._team_commands = live_team_commands
+        gateway._clarification_core._team_commands = live_team_commands
     credential_workflow = getattr(gateway, "_credential_workflow", None)
     if credential_workflow is not None:
         publisher = getattr(credential_workflow, "_publisher", None)
@@ -612,6 +798,7 @@ async def start_live_gateway_protocol1_work(
         blob_store=resolved_blobs,
         edge_id=edge_id,
         _sub=sub,
+        _cmd_nc=cmd_nc,
     )
     receiver = Receiver(
         installation=TEST_INSTALLATION,
@@ -721,6 +908,13 @@ async def start_live_agent_protocol1_work(
         with contextlib.suppress(Exception):
             schedule_pending_work(agent)
 
+    if subscribe_control or enable_custody:
+        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+
+        register_protocol1_stop_executor_hook()
+        register_protocol1_steering_hooks()
+
     if enable_custody:
         from custom_agents.delegated_work_runtime import register_expired_delegation_hook
         from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
@@ -822,6 +1016,29 @@ async def start_live_agent_protocol1_work(
                 _wake_agent()
             return status
 
+        on_steer_cb = None
+        if subscribe_control:
+            from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
+
+            ctrl_coord = Protocol1ControlCoordinator(agent_id=agent_id)
+
+            async def _admit_steer(
+                decoded: Any,
+                verified: Any,
+                replay_admission: ReplayAdmission,
+            ) -> ReplayStatus:
+                await ctrl_coord.handle_task_steer(
+                    decoded,
+                    verified,
+                    agent=agent,
+                    team_custody_repo=None,
+                    team_id=team_id,
+                    blob_store=resolved_blobs,
+                )
+                return replay_ledger.record_standalone(replay_admission)
+
+            on_steer_cb = _admit_steer
+
         bridge = create_agent_protocol1_work_bridge(
             team_id=team_id,
             agent_id=agent_id,
@@ -833,6 +1050,7 @@ async def start_live_agent_protocol1_work(
             on_task_request=_admit_request,
             on_task_answer=_admit_deferred,
             on_task_question=_admit_question,
+            on_task_steer=on_steer_cb,
             on_credential_form_result=_admit_deferred,
             on_tool_setup_result=_admit_deferred,
             person_resolver=_person_resolver,
@@ -1231,3 +1449,38 @@ async def publish_live_protocol1_task_question(
     )
     await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
 
+
+async def publish_live_protocol1_task_steer(
+    *,
+    js: Any,
+    team_id: str,
+    target_agent_id: str,
+    task_id: str,
+    steer_id: str,
+    text: str,
+) -> None:
+    """Publish a real signed protocol 1 ``task.steer`` from ``team_services`` onto ``work.control.<agent>``."""
+
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+
+    ts_identity = broker_scheduler_identity(team_id)
+    body: dict[str, Any] = {
+        "steer_id": steer_id,
+        "task_id": task_id,
+        "action": {
+            "type": "guidance",
+            "source": "person_as_is",
+            "text": text,
+        },
+    }
+    signed = sign_durable_frame(
+        identity=ts_identity,
+        kind="task.steer",
+        body=body,
+        audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "agent", "id": target_agent_id},
+        team=team_id,
+        agent=None,
+        authority=None,
+        issued_at=utc_now(),
+    )
+    await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)

@@ -374,6 +374,64 @@ async def test_a_delegated_task_keeps_no_files_from_guidance(
     assert f"reason=delegated_task attachment_id={page_two.attachment_id} task_id=task_child" in refused
 
 
+def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: str, worker_id: str) -> list[dict[str, Any]]:
+    """Seed ``team_services_task_custody`` for ``worker_id`` and record outbound protocol 1 ``task.steer`` (Step 7b A2/A4)."""
+    from datetime import datetime, timedelta, timezone
+
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    now = datetime.now(timezone.utc)
+    repo = TeamCustodyRepository(StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path)))
+    if repo.get(TEAM, task_id) is None:
+        repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=task_id,
+                root_task_id=TASK,
+                parent_task_id=TASK,
+                request_id=f"req_{task_id}",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="RecipeParser",
+                dispatch_message_id=f"msg_{task_id}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead",
+                sender_session_role="lead",
+            )
+        )
+    repo.process_claim(
+        team_id=TEAM,
+        task_id=task_id,
+        claimant_agent_id=worker_id,
+        claimant_runtime_id=f"rt_{worker_id}",
+        claimant_agent_type="RecipeParser",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"RecipeParser"}),
+        claimant_session_role="worker",
+        claimant_session_id=f"sess_{worker_id}",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    sent_steers: list[dict[str, Any]] = []
+
+    async def _send_task_steer(**kwargs: Any) -> SimpleNamespace:
+        sent_steers.append(dict(kwargs))
+        return SimpleNamespace(published=True, entry_id=f"steer_{len(sent_steers)}")
+
+    lead._protocol1_work_bridge = SimpleNamespace(send_task_steer=_send_task_steer)
+    return sent_steers
+
+
 @pytest.mark.asyncio
 async def test_the_lead_sends_guidance_on_to_its_workers_without_files(lead, layout: InstanceLayout, tmp_path: Path) -> None:
     # The lead delegated a subtask and worker_1 admitted it, so team-wide task custody
@@ -384,7 +442,8 @@ async def test_the_lead_sends_guidance_on_to_its_workers_without_files(lead, lay
         MessageHeader(from_agent_id="lead", to_routing_path=f"{TEAM}_RecipeParser"),
         MessageMeta(msg_correlation_id="corr_child", to_named_agent_type="RecipeParser"),
     )
-    worker = TaskManager(db_path=str(tmp_path / "tasks.db"))
+    db_path = str(tmp_path / "tasks.db")
+    worker = TaskManager(db_path=db_path)
     worker.set_owner_identity("worker_1", "worker_1", TEAM, "RecipeParser")
     assert worker.add_task(
         Task(task_id="task_child", parent_task_id=TASK, task_type=MessageMetaType.REQUEST),
@@ -392,25 +451,20 @@ async def test_the_lead_sends_guidance_on_to_its_workers_without_files(lead, lay
         MessageMeta(),
         owner_person_id=None,
     )
+    forwarded = _seed_worker_custody_and_steer_bridge(lead, db_path, task_id="task_child", worker_id="worker_1")
     page_two = _upload(layout, "page two.png")
 
     await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two], "guide_on", "Use page two too."))
     await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [], "guide_plain", "And keep it short."))
 
-    # Each copy goes durably to the holder's own mailbox; the status replies go to the gateway.
-    forwarded = [
-        call.kwargs
-        for call in lead.team_comms.send_message.await_args_list
-        if isinstance(call.kwargs["message"].msg_content, TaskSteering)
-        and call.kwargs["message"].msg_content.target_task_id == "task_child"
-    ]
-    assert [sent["routing_key"] for sent in forwarded] == ["worker_1", "worker_1"]
-    with_file, without = (sent["message"].msg_content for sent in forwarded)
-    assert with_file.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE
+    # Each copy goes durably via protocol 1 task.steer to the holder; status replies go to the gateway.
+    assert [sent["holder_agent_id"] for sent in forwarded] == ["worker_1", "worker_1"]
+    with_file, without = forwarded
+    assert with_file["action_type"] == "guidance"
     # The worker learns a file came with it and who has it (review GEN-5), but gets none.
-    assert with_file.guidance_text == "Use page two too.\n\n1 file(s) came with this guidance; the team lead has them."
-    assert with_file.attachments == []
-    assert without.guidance_text == "And keep it short."
+    assert with_file["guidance_text"] == "Use page two too.\n\n1 file(s) came with this guidance; the team lead has them."
+    assert list(with_file["attachments"]) == []
+    assert without["guidance_text"] == "And keep it short."
     # The lead itself keeps the file; it can name it in a new delegation.
     assert page_two.attachment_id in _own(lead.task_manager, lead._conversation_store)
 
@@ -432,7 +486,8 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
         MessageHeader(from_agent_id="lead", to_routing_path=f"{TEAM}_RecipeParser"),
         MessageMeta(msg_correlation_id="corr_child", to_named_agent_type="RecipeParser"),
     )
-    worker = TaskManager(db_path=str(tmp_path / "tasks.db"))
+    db_path = str(tmp_path / "tasks.db")
+    worker = TaskManager(db_path=db_path)
     worker.set_owner_identity("worker_1", "worker_1", TEAM, "RecipeParser")
     assert worker.add_task(
         Task(task_id="task_child", parent_task_id=TASK, task_type=MessageMetaType.REQUEST),
@@ -440,6 +495,7 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
         MessageMeta(),
         owner_person_id=None,
     )
+    copies = _seed_worker_custody_and_steer_bridge(lead, db_path, task_id="task_child", worker_id="worker_1")
     page_two = _upload(layout, "page two.png")
     guidance = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two, _outside(layout)], "guide_twice", "Use it.")
 
@@ -448,16 +504,10 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
         lead._processed_task_steering_ids.clear()
     await _send(lead, guidance)
 
-    copies = [
-        call.kwargs["message"].msg_content
-        for call in lead.team_comms.send_message.await_args_list
-        if isinstance(call.kwargs["message"].msg_content, TaskSteering)
-        and call.kwargs["message"].msg_content.target_task_id == "task_child"
-    ]
-    assert [copy.guidance_text for copy in copies] == [
+    assert [copy["guidance_text"] for copy in copies] == [
         "Use it.\n\n1 file(s) came with this guidance; the team lead has them."
     ] * 2
-    assert [copy.attachments for copy in copies] == [[], []]
+    assert [list(copy["attachments"]) for copy in copies] == [[], []]
 
 
 # --- Answers -----------------------------------------------------------------------------------

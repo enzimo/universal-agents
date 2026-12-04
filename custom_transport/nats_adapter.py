@@ -105,15 +105,16 @@ _CREDENTIAL_REFUSAL_MARKERS = (
 )
 # Consumer roles. A worker queue is shared by every worker of one type.
 NAMED_WORKER_CONSUMER_ROLE = "named_worker"
-# Legacy message classes moved to protocol 1 in steps 6a, 6b, and 7a: refused on
-# every non-operational legacy NATS subject (gateway, agent, or pool). Step 7b
-# (TaskSteering, WorkerTaskHandbackV1, ControlInstruction stops), Step 8
-# (.operational, ScheduledMessage), and Step 9 (AccessRequestResolvedV1) remain.
+# Legacy message classes moved to protocol 1 in steps 6a, 6b, 7a, 7b, and 8: refused on
+# every legacy NATS subject (gateway, agent, pool, or deleted .operational). Step 9
+# (AccessRequestResolvedV1) and Step 10 (ScheduledMessage) remain allowed.
 _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "Task",
     "TaskQuery",
     "AfterActionReport",
     "DelegatedTaskClaimedV1",
+    "WorkerTaskHandbackV1",
+    "ControlInstruction",
     "UserNotification",
     "SecureCredentialCollectionRequest",
     "SecureCredentialCollectionResult",
@@ -121,6 +122,11 @@ _PROTOCOL1_MOVED_ALWAYS_MESSAGE_CLASSES = frozenset({
     "SignupAutomationResult",
     "ToolSetupRequestV1",
     "ToolSetupResultV1",
+    "ManagerRuntimeWorkCommand",
+    "PersonStandingCommandV1",
+    "TaskProgressStatus",
+    "TaskStatus",
+    "TaskSteering",
 })
 # What happened to an unreadable Core NATS message: nothing can give it back.
 _DROPPED = "dropped"
@@ -1294,18 +1300,21 @@ class NatsTransportAdapter:
             if self._is_lifecycle_stopped():
                 raise TransportClosedBeforeSendError()
             await self.connect()
-        if opts.operational:
-            subject = self.mapper.operational_subject()
-        else:
-            subject = self.mapper.route_subject(routing_key, envelope=envelope)
-        if not opts.operational:
-            self._refuse_moved_legacy_publish(subject, envelope)
+        subject = self.mapper.route_subject(routing_key, envelope=envelope)
+        self._refuse_moved_legacy_publish(subject, envelope)
         return await self.publish_subject(
             subject=subject, envelope=envelope, options=opts
         )
 
     @staticmethod
-    def _refuse_moved_legacy_publish(subject: str, envelope: MessageEnvelope) -> None:
+    def _refuse_moved_legacy_publish(
+        subject: str,
+        envelope: MessageEnvelope,
+    ) -> None:
+        if str(subject or "").endswith(".operational"):
+            raise RuntimeError(
+                f"The legacy operational subject {subject!r} was deleted in step 8 (decision 68)."
+            )
         msg_class = getattr(envelope.msg_content, "message_class", None)
         if not msg_class:
             return
@@ -1323,6 +1332,7 @@ class NatsTransportAdapter:
         options: Optional[TransportPublishOptions] = None,
     ) -> Any:
         opts = options or TransportPublishOptions()
+        self._refuse_moved_legacy_publish(subject, envelope)
         body = encode_envelope(envelope)
         headers = self._headers_for(envelope, opts)
         # What the agent recorded before this message is on the disk first.
@@ -1338,7 +1348,6 @@ class NatsTransportAdapter:
             self.config.jetstream_enabled
             and js is not None
             and opts.durable
-            and not opts.operational
         ):
             return await js.publish(subject, body, headers=headers)
         await nc.publish(subject, body, headers=headers)
@@ -1546,30 +1555,6 @@ class NatsTransportAdapter:
         if isinstance(published, datetime):
             return published if published.tzinfo else published.replace(tzinfo=timezone.utc)
         return None
-
-    async def delete_work_message(self, sequence: int) -> bool:
-        """Remove one message from the work stream; False if it was already gone.
-
-        Used to withdraw a delegated task that no worker has taken yet.
-        """
-
-        if self._nc is None:
-            await self.connect()
-        if self._js is None:
-            return False
-        from nats.js.errors import NotFoundError
-
-        await before_send()
-        try:
-            return bool(
-                await self._js.delete_msg(self.mapper.work_stream_name(), int(sequence))
-            )
-        except NotFoundError:
-            return False
-        except Exception as exc:
-            if "no message found" in str(exc).lower() or "not found" in str(exc).lower():
-                return False
-            raise
 
     def _headers_for(
         self, envelope: MessageEnvelope, options: TransportPublishOptions

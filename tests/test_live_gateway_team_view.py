@@ -108,6 +108,16 @@ async def test_the_gateway_follows_the_lead_and_the_members_from_the_records(
         worker_host.ensure_started(worker_nc)
         await lead_host.wait_for_usable_partition(timeout=15)
         await worker_host.wait_for_usable_partition(timeout=15)
+        # Wait for initial 2-host partition balancing to settle so background rebalance does not
+        # hand over the partition drawn for lead_id before its session opens.
+        assert lead_host.partitions is not None
+        half_partitions = lead_host.partitions.partition_count_snapshot // 2
+        await _until(
+            lambda: len(lead_host.usable_partitions()) == half_partitions
+            and len(worker_host.usable_partitions()) == half_partitions
+            and lead_host.usable_partitions().isdisjoint(worker_host.usable_partitions()),
+            timeout=20,
+        )
         lead_id = lead_host.draw_agent_id(prefix="lead")
         worker_id = worker_host.draw_agent_id(prefix="worker")
         lead = stand_in(lead_id, "TeamLead", "TeamArchitect", is_lead=True)
@@ -243,7 +253,7 @@ async def test_a_lead_whose_host_runs_another_contract_is_unavailable_and_shown_
         page = StatusPage(config=_config(tmp_path), model_key_status=no_keys, send_notice_once=_Notices(),
                           team_findings=view.team_findings)
 
-        async def keeps(agent, reason):
+        async def keeps(agent, reason, *, cause: str = "other_message_contract"):
             return None
 
         async def holds(agent):

@@ -101,7 +101,7 @@ from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.live import LiveHost, answer_headers, utc_now
 from storage.access_repository import AccessRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from team_services.blobs import LEAD_HOST_ROLE, BlobService
+from team_services.blobs import BlobService
 from team_services.people import GATEWAY_ROLE, command_person
 from team_services.service import OperationFamily
 
@@ -2888,42 +2888,28 @@ class TeamPersonDataOperations:
         if certificate is None:
             return {"outcome": "not_allowed", "message": "Sender certificate is missing."}
 
-        roles = set(certificate.roles)
-        is_gateway = GATEWAY_ROLE in roles
-        if is_gateway:
-            check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
-            if check.person is None:
-                return {"outcome": "not_allowed", "message": _short_message(check.reason)}
-            if not is_administrator(check.person.roles):
-                self._logger.warning(
-                    "Refused team.delete_person_data from a non-administrator. "
-                    "event=team_delete_person_data_admin_required team=%s person_id=%s",
-                    self._departure.team_id,
-                    check.person.person_id,
-                )
-                return {
-                    "outcome": "not_allowed",
-                    "message": "Only an administrator may delete a departed person's team data.",
-                }
-        elif LEAD_HOST_ROLE not in roles:
+        if GATEWAY_ROLE not in set(certificate.roles):
             return {
                 "outcome": "not_allowed",
-                "message": "Only the gateway or the team's lead host may delete a departed person's team data.",
+                "message": "Only the gateway may delete a departed person's team data.",
+            }
+        check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
+        if check.person is None:
+            return {"outcome": "not_allowed", "message": _short_message(check.reason)}
+        if not is_administrator(check.person.roles):
+            self._logger.warning(
+                "Refused team.delete_person_data from a non-administrator. "
+                "event=team_delete_person_data_admin_required team=%s person_id=%s",
+                self._departure.team_id,
+                check.person.person_id,
+            )
+            return {
+                "outcome": "not_allowed",
+                "message": "Only an administrator may delete a departed person's team data.",
             }
 
         body = verified.raw["body"]
         raw_delivery_refs = body.get("delivery_refs")
-        if raw_delivery_refs is not None and not is_gateway:
-            self._logger.warning(
-                "Refused team.delete_person_data carrying delivery_refs from a non-gateway sender. "
-                "event=team_delete_person_data_delivery_refs_gateway_only team=%s runtime=%s",
-                self._departure.team_id,
-                certificate.runtime,
-            )
-            return {
-                "outcome": "not_allowed",
-                "message": "Only an administrator through the gateway may supply delivery references.",
-            }
         delivery_refs = (
             tuple(str(ref) for ref in raw_delivery_refs if isinstance(ref, str) and ref)
             if isinstance(raw_delivery_refs, list)

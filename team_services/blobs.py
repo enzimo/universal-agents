@@ -277,6 +277,26 @@ class BlobService:
             max_bytes=max_bytes,
         )
 
+    async def attachment_owned_by(self, ref: Mapping[str, Any], *, person_ref: str) -> bool:
+        """Whether ``ref`` names a stored blob of its size that ``person_ref`` registered.
+
+        ``tasks.steer`` checks a person's guidance attachments with it before accepting the
+        guidance (``team_services.tasks``): the gateway uploads and registers them for the
+        person (``upload_guidance_attachments``), so a reference to another person's blob,
+        or to one that is gone, is refused there rather than by the holder later.
+        """
+
+        try:
+            sha256 = validate_sha256(str(ref["sha256"]))
+            size = int(ref["size"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        owners = await asyncio.to_thread(self._repository.list_owners, self._team_id, sha256)
+        if not any(owner.person_ref == person_ref and owner.size_bytes == size for owner in owners):
+            return False
+        meta = await self._safe_stat(sha256)
+        return meta is not None and not meta.deleted and meta.size == size
+
     # -- immediate person-departure deletion -------------------------------------------------
 
     async def delete_person(self, person_ref: str) -> PersonDeleteResult:

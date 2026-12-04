@@ -99,9 +99,9 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsSubjectMapper, NatsTransportAdapter, NatsTransportConfig
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_transport.protocol1.durable_outbox import sign_durable_frame
 from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.access_repository import AccessRepository
@@ -124,6 +124,7 @@ register_expired_delegation_hook()
 register_pool_ready_hook()
 register_pool_root_finalizer_hook()
 register_confirmation_timeout_handback_hook()
+register_protocol1_recovery_hooks()
 
 NOW = datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc)
 
@@ -195,7 +196,7 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
         send_agent_task_question=AsyncMock(),
         send_task_answer=AsyncMock(),
         send_task_claimed=AsyncMock(),
-        _custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
     )
     storage = _sqlite(tmp_path, "outbound_4c.db")
     manager = TaskManager(storage_settings=storage)
@@ -1081,12 +1082,26 @@ async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while
             await adapter.publish(envelope=env, routing_key="worker_1")
     assert adapter.publish_subject.await_count == 0
 
-    # Step 7b (TaskSteering, ControlInstruction stop), Step 8 (ScheduledMessage, operational), Step 9 (AccessRequestResolvedV1) remain allowed.
+    # Step 7b moved non-operational ControlInstruction and non-operational agent-to-agent TaskSteering to protocol 1.
     from custom_messages.contracts.control_v1 import Instruction
 
-    preserved_contents = [
-        TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="r1"),
+    moved_7b_contents = [
+        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="r1"),
         ControlInstruction(type=ControlType.CONTROL_MSG, instruction=Instruction(instruction="stop")),
+    ]
+    for content in moved_7b_contents:
+        env = MessageEnvelope(
+            msg_content=content,
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        )
+        assert _is_legacy_moved_gateway_delivery(content, env.msg_meta, env.msg_header, is_team_lead=False) is True
+        with pytest.raises(RuntimeError, match="moved to protocol 1"):
+            await adapter.publish(envelope=env, routing_key="worker_1")
+    assert adapter.publish_subject.await_count == 0
+
+    # Step 9 (AccessRequestResolvedV1) remains allowed.
+    preserved_contents = [
         AccessRequestResolvedV1(message_id="m_1", request_id="ar_1", team_id=TEAM),
     ]
     for content in preserved_contents:
@@ -1099,14 +1114,23 @@ async def test_legacy_nats_publish_and_inbound_refuse_all_moved_7a_classes_while
         await adapter.publish(envelope=env, routing_key="worker_1")
     assert adapter.publish_subject.await_count == len(preserved_contents)
 
-    # Operational publishes remain allowed (Step 8).
+    # Step 8 moved TaskSteering and deleted .operational (Decision 68): both are now refused!
+    gw_reply_env = MessageEnvelope(
+        msg_content=TaskSteering(steering_type=TaskSteeringType.STATUS, target_task_id="r1"),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_gateway_response"),
+        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    with pytest.raises(RuntimeError, match="moved to protocol 1"):
+        await adapter.publish(envelope=gw_reply_env, routing_key=f"{TEAM}_gateway_response")
     op_env = MessageEnvelope(
         msg_content=TaskSteering(steering_type=TaskSteeringType.INTERRUPT_REQUEST, target_task_id="r1"),
         msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead_1"),
         msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
     )
-    await adapter.publish(envelope=op_env, routing_key="lead_1", options=TransportPublishOptions(operational=True))
-    assert adapter.publish_subject.await_count == len(preserved_contents) + 1
+    assert _is_legacy_moved_gateway_delivery(
+        op_env.msg_content, op_env.msg_meta, op_env.msg_header, transport_subject=f"{TEAM}.operational"
+    ) is True
+    assert adapter.publish_subject.await_count == len(preserved_contents)
 
 
 @pytest.mark.asyncio
@@ -1506,10 +1530,12 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
 
     conn = sqlite3.connect(str(tmp_path / "c31.db"))
     try:
-        rows = conn.execute("SELECT task_id FROM runtime_task_custody").fetchall()
+        legacy_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
+        ).fetchone()
     finally:
         conn.close()
-    assert rows == [], f"runtime_task_custody must remain empty for protocol 1 turns, found {rows}"
+    assert legacy_table is None, f"runtime_task_custody must be retired in Step 7b, found {legacy_table}"
 
     for tid in ("esc_c31_q1", "rep_c31_1"):
         info = lead_tm.get_task_info(tid)
@@ -1642,12 +1668,11 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         owner_person_id="usr_alice",
         protocol1_custody=True,
     )
-    lead_tm.add_task(
+    lead_tm.add_subtask(
+        "root_c32",
         Task(task_id="sub_c32", parent_task_id="root_c32", task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
         MessageHeader(from_agent_id=lead_agent_id, to_routing_path="worker_1"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
-        owner_person_id="usr_alice",
-        protocol1_custody=True,
     )
     lead_inbox_msgs: list[MessageEnvelope] = []
 
@@ -2423,8 +2448,8 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="WebResearchAgent")
 
     # (a) & (b) protocol1_custody=True task with custody_token=3:
-    # attempt 1 returns PublishAttemptResult(published=False) -> retried before notifying TeamLead;
-    # attempt 2 publishes task.handback with custody_token=3 -> then WorkerTaskHandbackV1 is sent.
+    # attempt 1 returns PublishAttemptResult(published=False) -> retried;
+    # attempt 2 publishes signed task.handback with custody_token=3 exclusively (zero legacy team_comms sends).
     p1_task = Task(task_id="hb_task_1", task_type=MessageMetaType.REQUEST, problem_statement="Run report")
     tm.add_task(p1_task, header, meta, owner_person_id="usr_alice", protocol1_custody=True)
     p1_info = tm.get_task_info("hb_task_1")
@@ -2459,9 +2484,11 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     assert events_order == [
         f"p1_fail:ua.v1.{TEAM}.{w1_id.runtime}.work.team",
         "p1_ok:task.handback:hb_task_1:interrupted",
-        f"lead:{TEAM}_TeamArchitect:hb_task_1",
+        "p1_ok:task.handback:hb_task_1:interrupted",
     ]
-    assert len(published_frames) == 1
+    worker_stub.team_comms.send_message.assert_not_awaited()
+    assert len(published_frames) == 2
+    assert published_frames[0][0].endswith(".work.team")
     assert published_frames[0][1]["body"]["custody_token"] == 3
     assert published_frames[0][1]["body"]["disposition"] == "interrupted"
 
@@ -2469,31 +2496,8 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     assert tm.get_task_info("hb_task_1") is None
     assert closed_tasks == ["hb_task_1"]
 
-    # (c1) Legacy interrupted task (protocol1_custody=False, custody_token=None):
-    # skips send_task_handback (no ValueError spin) and delivers WorkerTaskHandbackV1.
-    events_order.clear()
-    legacy_task = Task(task_id="hb_legacy_1", task_type=MessageMetaType.REQUEST, problem_statement="Legacy job")
-    tm.add_task(legacy_task, header, meta, owner_person_id="usr_alice", protocol1_custody=False)
-    handed_legacy = _handed_back(
-        legacy_task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
-    )
-    assert await _publish_handback(worker_stub, state, handed_legacy) is True
-    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_legacy_1"]
-    assert len(published_frames) == 1
-
-    # (c2) Unheld task (task_info=None, e.g. hand_back_new_request / deferred inbox):
-    # skips send_task_handback (no spurious work.team frame) and delivers WorkerTaskHandbackV1.
-    events_order.clear()
-    unheld_task = Task(task_id="hb_unheld_1", task_type=MessageMetaType.REQUEST, problem_statement="Unheld job")
-    handed_unheld = _handed_back(
-        unheld_task, header, meta, disposition=HANDBACK_NOT_STARTED, prior_state=ProgressState.ACCEPTED.value
-    )
-    assert await _publish_handback(worker_stub, state, handed_unheld) is True
-    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_unheld_1"]
-    assert len(published_frames) == 1
-
-    # (c3) Anomalous protocol1_custody=True interrupted task with missing custody_token:
-    # logs error and skips send_task_handback rather than spinning until deadline on ValueError.
+    # (c) Interrupted task with missing custody_token: logs error and returns False (keeps task in saved state)
+    # without emitting an invalid interrupted frame or spinning on ValueError.
     events_order.clear()
     caplog.clear()
     missing_tok_task = Task(
@@ -2508,12 +2512,11 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         prior_state=ProgressState.IN_PROGRESS.value,
     )
     with caplog.at_level(logging.ERROR, logger="test.reg.wind_down"):
-        assert await _publish_handback(worker_stub, state, handed_missing_tok) is True
-    assert events_order == [f"lead:{TEAM}_TeamArchitect:hb_p1_missing_tok"]
+        assert await _publish_handback(worker_stub, state, handed_missing_tok) is False
+    assert events_order == []
     assert "worker_p1_handback_missing_custody_token" in caplog.text
-    assert len(published_frames) == 1
 
-    # (c4) protocol1_custody=True not_started task without custody_token still sends task.handback.
+    # (d) not_started task without custody_token still sends signed task.handback (copy-first + primary).
     events_order.clear()
     p1_unstarted = Task(
         task_id="hb_p1_unstarted", task_type=MessageMetaType.REQUEST, problem_statement="Unstarted p1"
@@ -2525,7 +2528,7 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     assert await _publish_handback(worker_stub, state, handed_unstarted) is True
     assert events_order == [
         "p1_ok:task.handback:hb_p1_unstarted:not_started",
-        f"lead:{TEAM}_TeamArchitect:hb_p1_unstarted",
+        "p1_ok:task.handback:hb_p1_unstarted:not_started",
     ]
     assert "custody_token" not in published_frames[-1][1]["body"]
 

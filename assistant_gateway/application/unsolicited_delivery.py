@@ -445,17 +445,13 @@ class GatewayInboundMessageApplication:
         *,
         delivery: GatewayUnsolicitedDeliveryApplication,
         unmatched_credential_handler: Callable[[MessageEnvelope], Awaitable[bool]],
-        late_guidance_status_handler: Callable[[MessageEnvelope], Awaitable[bool]],
     ) -> None:
         self._delivery = delivery
         self._unmatched_credential_handler = unmatched_credential_handler
-        self._late_guidance_status_handler = late_guidance_status_handler
 
     async def handle(self, envelope: MessageEnvelope) -> None:
-        """Settle late guidance answers and unmatched credential results, otherwise deliver."""
+        """Settle unmatched credential results, otherwise deliver."""
 
-        if await self._late_guidance_status_handler(envelope):
-            return
         if await self._unmatched_credential_handler(envelope):
             return
         await self._delivery.deliver(self._delivery.prepare(envelope))

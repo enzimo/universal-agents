@@ -11,7 +11,6 @@ from typing import Literal, Protocol, cast
 
 from typing_extensions import TypeIs
 
-from assistant_gateway.application.objective_control_text import objective_control_text
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
     GatewayDeliveryEvent,
@@ -26,7 +25,6 @@ from assistant_gateway.application.identity_service import GatewayIdentityServic
 from assistant_gateway.application.operational_control import (
     GatewayContextDebugControlRequest,
     GatewayOperationalControlApplication,
-    GatewayStopControlRequest,
 )
 from assistant_gateway.application.ports import (
     GatewayClock,
@@ -130,7 +128,7 @@ from assistant_gateway.domain.transcript import (
 from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
-from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, ManagerRuntimeWorkCommand, PinnedMemoryCommandPayload, PinnedMemoryFactPayload
+from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, PinnedMemoryCommandPayload, PinnedMemoryFactPayload
 from custom_messages.enums import ScheduleManagementClass
 from assistant_gateway.application.website_application import (
     WebTaskListRequestV1, WebTaskListV1, WebTaskControlRequestV1, WebTaskControlResultV1,
@@ -1447,35 +1445,6 @@ class WebsiteOperationsApplication:
             canonical_user_id=context.canonical_user_id,
         )
 
-    async def _runtime_work_command(
-        self,
-        *,
-        context: GatewayRouteContextV1,
-        action: str,
-        objective_id: str | None = None,
-        expected_digest: str | None = None,
-    ) -> ManagerRuntimeWorkCommand:
-        response = await self._operational_controls.stop(
-            GatewayStopControlRequest(
-                session_key=context.session_key,
-                action=action,
-                scope="objective",
-                target_objective_id=objective_id,
-                expected_objective_digest=expected_digest,
-                command_text=(
-                    "/objectives"
-                    if action == "list_objectives"
-                    else f"/{action} objective {objective_id or ''}".strip()
-                ),
-                route=self._route(context),
-                reason="Authenticated Web Runtime Controls request.",
-            )
-        )
-        content = getattr(response.raw_envelope, "msg_content", None)
-        if not isinstance(content, ManagerRuntimeWorkCommand):
-            raise RuntimeError("Manager did not return Objective control state.")
-        return content
-
     def _require_task_agent(self, agent_id: str) -> None:
         # Browser input selects only an observed member of this gateway's team.
         if not any(member.agent_id == agent_id for member in
@@ -1494,16 +1463,56 @@ class WebsiteOperationsApplication:
         self,
         context: GatewayRouteContextV1,
     ) -> WebObjectiveListV1:
-        response = await self._runtime_work_command(
-            context=context,
-            action="list_objectives",
+        objectives = await self._operational_controls.list_objectives(
+            session_key=context.session_key,
+            route=self._route(context),
         )
-        if not response.success:
-            raise RuntimeError(response.message or "Objective inventory failed.")
         return WebObjectiveListV1(
             objectives=tuple(
-                WebObjectiveV1.model_validate(item.model_dump(mode="json"))
-                for item in response.objectives
+                WebObjectiveV1.model_validate(
+                    {
+                        "objective_id": item.objective_id,
+                        "record_digest": item.record_digest,
+                        "title": item.title,
+                        "desired_outcome": item.desired_outcome,
+                        "status": item.status,
+                        "horizon": item.horizon,
+                        "priority": item.priority,
+                        "progress_summary": item.progress_summary,
+                        "current_focus": item.current_focus,
+                        "current_plan_id": item.current_plan_id,
+                        "plan_summary": item.plan_summary,
+                        "subgoals": [
+                            {
+                                "step_id": sg.step_id,
+                                "title": sg.title,
+                                "status": sg.status,
+                                "status_detail": sg.status_detail,
+                                "result_summary": sg.result_summary,
+                            }
+                            for sg in item.subgoals
+                        ],
+                        "success_criteria": [
+                            {
+                                "criterion_id": crit.criterion_id,
+                                "description": crit.description,
+                                "status": crit.status,
+                                "evidence_summary": crit.evidence_summary,
+                                "updated_at": crit.updated_at,
+                            }
+                            for crit in item.success_criteria
+                        ],
+                        "schedule_ids": list(item.schedule_ids),
+                        "heartbeat_item_ids": list(item.heartbeat_item_ids),
+                        "work_policy_status": item.work_policy_status,
+                        "updated_at": item.updated_at,
+                        "deletion_requested_at": item.deletion_requested_at,
+                        "deleted_at": item.deleted_at,
+                        "deletion_summary": item.deletion_summary,
+                        "available_actions": list(item.available_actions),
+                    }
+                )
+                for item in objectives
             )
         )
 
@@ -1511,31 +1520,23 @@ class WebsiteOperationsApplication:
         self,
         request: WebObjectiveControlRequestV1,
     ) -> WebObjectiveControlResultV1:
-        action = {
-            "pause": "pause_objective",
-            "resume": "resume_objective",
-            "stop": "stop_objective",
-            "abandon": "abandon_objective",
-            "delete": "delete_objective",
-        }[request.action]
-        response = await self._runtime_work_command(
-            context=request.context,
-            action=action,
+        result = await self._operational_controls.control_objective(
+            action=request.action,
             objective_id=request.objective_id,
             expected_digest=request.expected_record_digest,
+            session_key=request.context.session_key,
+            route=self._route(request.context),
+            reason="Authenticated Web Runtime Controls request.",
+            for_web=True,
         )
         return WebObjectiveControlResultV1(
-            objective_id=request.objective_id,
-            action=request.action,
-            status=(
-                response.objective_status.value
-                if response.objective_status is not None
-                else "unknown"
-            ),
-            success=bool(response.success),
-            message=objective_control_text(response, for_web=True) or response.message,
+            objective_id=result.objective_id,
+            action=result.action,
+            status=result.status,
+            success=result.success,
+            message=result.message,
             cancellation_receipts=tuple(
-                item.model_dump(mode="json") for item in response.cancellation_receipts
+                item.as_dict() for item in result.cancellation_receipts
             ),
         )
 

@@ -35,15 +35,31 @@ this database. Identifiers come only from the constants below.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import re
 import sqlite3
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from id_generation import new_id
+from storage.db_locks import (
+    DEFAULT_LOCK_POLL_SECONDS,
+    PostgresAdvisoryLease,
+    acquire_pg_advisory_lease,
+    acquire_sqlite_lease,
+    ensure_sqlite_lease_table,
+    is_pg_advisory_lease_held,
+    is_sqlite_lease_held,
+    make_lock_key,
+    reentrant_lock_guard,
+    release_pg_advisory_lease,
+    release_sqlite_lease,
+    renew_sqlite_lease,
+)
 from storage.knowledge_repository import (
     KNOWLEDGE_EVENTS_PERSON_COLUMN,
     KNOWLEDGE_EVENTS_TABLE,
@@ -72,6 +88,45 @@ logger = logging.getLogger(__name__)
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
 _BYTES_KEY = "$bytes"
+_DEPARTURE_LOCK_POLL_SECONDS = DEFAULT_LOCK_POLL_SECONDS
+_DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS = 15.0
+_DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS = 60.0
+_DEPARTURE_LOCK_TABLE = "person_departure_locks"
+_DEPARTURE_LOCK_NAMESPACE = "person_departure"
+
+
+class PersonDepartureLockTimeout(TimeoutError):
+    """Raised when a cross-process per-person departure lease cannot be acquired in time."""
+
+
+@dataclass(frozen=True)
+class PersonDepartureLease:
+    """One active cross-process per-person departure lease held in the shared database."""
+
+    lock_key: str
+    owner_token: str
+    expires_at: float
+    _pg_lease: PostgresAdvisoryLease | None = None
+
+    @property
+    def is_advisory(self) -> bool:
+        return self._pg_lease is not None
+
+
+@dataclass(frozen=True)
+class DepartureSweepRecord:
+    """Latest departure sweep summary recorded by ``team_services`` for read-only consumers (C05)."""
+
+    team_id: str
+    last_swept_at: datetime
+    people_count: int
+    purged_count: int
+    problems: tuple[str, ...] = ()
+    skipped_reason: str | None = None
+
+
+def _departure_lock_key(team_id: str, person_id: str) -> str:
+    return make_lock_key(team_id, person_id)
 
 
 @dataclass(frozen=True)
@@ -152,6 +207,16 @@ class PersonDepartureRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_person_held_rows_person ON person_held_rows(team_id, person_id, position)"
             )
+            if self.dialect is SQLITE:
+                ensure_sqlite_lease_table(conn, _DEPARTURE_LOCK_TABLE)
+            conn.execute("""CREATE TABLE IF NOT EXISTS person_departure_sweeps (
+                team_id TEXT PRIMARY KEY,
+                last_swept_at TEXT NOT NULL,
+                people_count INTEGER NOT NULL,
+                purged_count INTEGER NOT NULL,
+                problems_json TEXT NOT NULL,
+                skipped_reason TEXT
+            )""")
             conn.commit()
 
     def _connect(self) -> Any:
@@ -175,6 +240,19 @@ class PersonDepartureRepository:
             )
             conn.commit()
         return PersonHold(team_id, person_id, at, hold_until)
+
+    def clear_purged_hold(self, team_id: str, person_id: str) -> bool:
+        """Delete a stale ``purged_at`` departure row when a previously removed person is re-added (CON-1)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"DELETE FROM person_departures WHERE team_id={p} AND person_id={p} AND purged_at IS NOT NULL",
+                (team_id, person_id),
+            )
+            conn.commit()
+            return bool(cursor.rowcount)
 
     def hold_of(self, team_id: str, person_id: str) -> PersonHold | None:
         p = self.dialect.bind
@@ -271,10 +349,20 @@ class PersonDepartureRepository:
         sets.append(_RecordSet("conversation_threads", "owner_canonical_user_id", person))
         return sets
 
-    def _deleted_record_sets(self, conn: Any, person_id: str) -> list[_RecordSet]:
-        """Task records and objectives: deleted at once on removal."""
+    def _deleted_record_sets(
+        self,
+        conn: Any,
+        person_id: str,
+        *,
+        include_objectives: bool = True,
+    ) -> list[_RecordSet]:
+        """Task records and (optionally) objectives: deleted at once on removal."""
 
-        objectives = self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id)
+        objectives = (
+            self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id)
+            if include_objectives
+            else ()
+        )
         person = (person_id,)
         sets = [
             _RecordSet("completed_tasks", "owner_canonical_user_id", person),
@@ -299,14 +387,16 @@ class PersonDepartureRepository:
             # retries, and they can quote the person's memory, so they are not held.
             _RecordSet(OUTCOMES_TABLE, OUTCOME_PERSON_COLUMN, person),
         ]
-        if objectives:
-            sets += [
-                _RecordSet("objective_work_checkpoints", "objective_id", objectives),
-                _RecordSet("objective_work_sessions", "objective_id", objectives),
-                _RecordSet("objective_work_policies", "objective_id", objectives),
-                _RecordSet("plans", "objective_id", objectives),
-            ]
-        sets.append(_RecordSet("objectives", "owner_canonical_user_id", person))
+        if include_objectives:
+            if objectives:
+                sets += [
+                    _RecordSet("objective_work_checkpoints", "objective_id", objectives),
+                    _RecordSet("objective_work_sessions", "objective_id", objectives),
+                    _RecordSet("objective_work_policies", "objective_id", objectives),
+                    _RecordSet("objective_control_operations", "objective_id", objectives),
+                    _RecordSet("plans", "objective_id", objectives),
+                ]
+            sets.append(_RecordSet("objectives", "owner_canonical_user_id", person))
         return sets
 
     def _delete(self, conn: Any, record_set: _RecordSet) -> int:
@@ -328,13 +418,53 @@ class PersonDepartureRepository:
 
     # -- deleting, holding, restoring ------------------------------------------------------
 
-    def delete_person_records(self, person_id: str) -> dict[str, int]:
-        """Delete the person's task records and objectives in one transaction; rows deleted by table."""
+    def delete_objective_records(
+        self,
+        objective_id: str,
+        *,
+        owner_canonical_user_id: str | None = None,
+    ) -> dict[str, int]:
+        """Delete one Objective and its dependent work/plan rows in a single transaction (C23, SEC-2).
+
+        Checks and deletes the ``objectives`` row (scoped by ``owner_canonical_user_id`` when given)
+        FIRST inside the write transaction so dependent work/plan rows of another owner's Objective
+        are never touched if ownership does not match.
+        """
+
+        obj_ids = (objective_id,)
+        extra = (("owner_canonical_user_id", owner_canonical_user_id),) if owner_canonical_user_id else ()
+        objective_set = _RecordSet("objectives", "objective_id", obj_ids, extra)
+        dependent_sets = (
+            _RecordSet("objective_work_checkpoints", "objective_id", obj_ids),
+            _RecordSet("objective_work_sessions", "objective_id", obj_ids),
+            _RecordSet("objective_work_policies", "objective_id", obj_ids),
+            _RecordSet("objective_control_operations", "objective_id", obj_ids),
+            _RecordSet("plans", "objective_id", obj_ids),
+        )
+        deleted: dict[str, int] = {}
+        with self._connect() as conn:
+            conn.begin_write()
+            if not self._table_exists(conn, objective_set.table):
+                conn.commit()
+                return {}
+            obj_deleted = self._delete(conn, objective_set)
+            if obj_deleted <= 0:
+                conn.commit()
+                return {}
+            deleted[objective_set.table] = obj_deleted
+            for record_set in dependent_sets:
+                if self._table_exists(conn, record_set.table):
+                    deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            conn.commit()
+        return deleted
+
+    def delete_person_records(self, person_id: str, *, include_objectives: bool = True) -> dict[str, int]:
+        """Delete the person's task records and (optionally) objectives in one transaction; rows deleted by table."""
 
         deleted: dict[str, int] = {}
         with self._connect() as conn:
             conn.begin_write()
-            for record_set in self._deleted_record_sets(conn, person_id):
+            for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
             conn.commit()
@@ -487,6 +617,213 @@ class PersonDepartureRepository:
             ).fetchall()
         return [str(path) for row in rows if (path := json.loads(row[0]).get("storage_path"))]
 
+    def list_objective_ids_for_person(self, person_id: str) -> list[str]:
+        """Sorted Objective IDs currently owned by ``person_id`` (for locking before removal deletion)."""
+
+        with self._connect() as conn:
+            return list(self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id))
+
+    # -- per-person lease & sweep status (C05) ------------------------------------------
+
+    def _lock_scope_id(self) -> str:
+        target = self.settings.postgres_dsn or str(self.settings.sqlite_path or "")
+        return f"person_departure:{self.dialect.name}:{target}"
+
+    def acquire_person_departure_lease(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS,
+    ) -> PersonDepartureLease:
+        """Acquire a cross-process DB lock/lease for ``(team_id, person_id)`` so commands and sweeps never race."""
+
+        lock_key = _departure_lock_key(team_id, person_id)
+        if self.dialect is POSTGRES:
+            pg_lease = acquire_pg_advisory_lease(
+                self._connect,
+                namespace=_DEPARTURE_LOCK_NAMESPACE,
+                lock_key=lock_key,
+                owner_prefix="deplock",
+                timeout_seconds=timeout_seconds,
+                timeout_exc_cls=PersonDepartureLockTimeout,
+                timeout_message=f"Timed out waiting for PostgreSQL person departure lock on {person_id}.",
+                poll_seconds=_DEPARTURE_LOCK_POLL_SECONDS,
+            )
+            return PersonDepartureLease(
+                lock_key=lock_key,
+                owner_token=pg_lease.owner_token,
+                expires_at=float("inf"),
+                _pg_lease=pg_lease,
+            )
+        sqlite_lease = acquire_sqlite_lease(
+            self._connect,
+            table_name=_DEPARTURE_LOCK_TABLE,
+            lock_key=lock_key,
+            owner_prefix="deplock",
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+            timeout_exc_cls=PersonDepartureLockTimeout,
+            timeout_message=f"Timed out waiting for person departure lease on {person_id}.",
+            poll_seconds=_DEPARTURE_LOCK_POLL_SECONDS,
+        )
+        return PersonDepartureLease(
+            lock_key=sqlite_lease.lock_key,
+            owner_token=sqlite_lease.owner_token,
+            expires_at=sqlite_lease.expires_at,
+        )
+
+    def renew_person_departure_lease(
+        self,
+        lease: PersonDepartureLease,
+        *,
+        lease_seconds: float = _DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS,
+    ) -> bool:
+        """Extend an active per-person departure lease; returns False if the lease is no longer held."""
+
+        if lease._pg_lease is not None:
+            return is_pg_advisory_lease_held(lease._pg_lease)
+        return (
+            renew_sqlite_lease(
+                self._connect,
+                table_name=_DEPARTURE_LOCK_TABLE,
+                lock_key=lease.lock_key,
+                owner_token=lease.owner_token,
+                lease_seconds=lease_seconds,
+            )
+            is not None
+        )
+
+    def is_person_departure_lease_held(self, lease: PersonDepartureLease) -> bool:
+        """Return True iff ``lease`` is still owned and unexpired."""
+
+        if lease._pg_lease is not None:
+            return is_pg_advisory_lease_held(lease._pg_lease)
+        return is_sqlite_lease_held(
+            self._connect,
+            table_name=_DEPARTURE_LOCK_TABLE,
+            lock_key=lease.lock_key,
+            owner_token=lease.owner_token,
+        )
+
+    def release_person_departure_lease(self, lease: PersonDepartureLease) -> None:
+        """Release a previously acquired per-person departure lock/lease."""
+
+        if lease._pg_lease is not None:
+            release_pg_advisory_lease(
+                lease._pg_lease,
+                logger=logger,
+                event_name="person_departure_lease_release_failed",
+            )
+            return
+        release_sqlite_lease(
+            self._connect,
+            table_name=_DEPARTURE_LOCK_TABLE,
+            lock_key=lease.lock_key,
+            owner_token=lease.owner_token,
+            logger=logger,
+            event_name="person_departure_lease_release_failed",
+        )
+
+    @contextlib.contextmanager
+    def person_departure_lock(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        timeout_seconds: float = _DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS,
+        lease_seconds: float = _DEFAULT_DEPARTURE_LOCK_LEASE_SECONDS,
+    ) -> Iterator[PersonDepartureLease]:
+        """Acquire and release the cross-process DB lock/lease for ``(team_id, person_id)`` (re-entrant per thread)."""
+
+        lock_key = _departure_lock_key(team_id, person_id)
+        with reentrant_lock_guard(self._lock_scope_id(), lock_key) as (must_acquire, slot):
+            if not must_acquire:
+                yield slot.value
+                return
+            lease = self.acquire_person_departure_lease(
+                team_id,
+                person_id,
+                timeout_seconds=timeout_seconds,
+                lease_seconds=lease_seconds,
+            )
+            slot.value = lease
+            try:
+                yield lease
+            finally:
+                self.release_person_departure_lease(lease)
+
+    def record_sweep(
+        self,
+        team_id: str,
+        *,
+        at: datetime,
+        people_count: int,
+        purged_count: int,
+        problems: Sequence[str] = (),
+        skipped_reason: str | None = None,
+    ) -> DepartureSweepRecord:
+        """Store the latest team departure sweep summary (single-owner ``team_services`` sweep, C05)."""
+
+        p = self.dialect.bind
+        cleaned_problems = tuple(str(item) for item in problems if str(item))
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "INSERT INTO person_departure_sweeps "
+                "(team_id, last_swept_at, people_count, purged_count, problems_json, skipped_reason) "
+                f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}) "
+                "ON CONFLICT (team_id) DO UPDATE SET "
+                "last_swept_at = EXCLUDED.last_swept_at, "
+                "people_count = EXCLUDED.people_count, "
+                "purged_count = EXCLUDED.purged_count, "
+                "problems_json = EXCLUDED.problems_json, "
+                "skipped_reason = EXCLUDED.skipped_reason",
+                (
+                    team_id,
+                    _utc(at),
+                    int(people_count),
+                    int(purged_count),
+                    json.dumps(list(cleaned_problems)),
+                    skipped_reason,
+                ),
+            )
+            conn.commit()
+        return DepartureSweepRecord(
+            team_id=team_id,
+            last_swept_at=at.astimezone(timezone.utc),
+            people_count=int(people_count),
+            purged_count=int(purged_count),
+            problems=cleaned_problems,
+            skipped_reason=skipped_reason,
+        )
+
+    def latest_sweep(self, team_id: str) -> DepartureSweepRecord | None:
+        """Read the latest recorded departure sweep summary for ``team_id`` (read-only)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT team_id, last_swept_at, people_count, purged_count, problems_json, skipped_reason "
+                f"FROM person_departure_sweeps WHERE team_id={p}",
+                (team_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            raw_problems = json.loads(row["problems_json"] or "[]")
+        except (TypeError, ValueError):
+            raw_problems = []
+        return DepartureSweepRecord(
+            team_id=str(row["team_id"]),
+            last_swept_at=_parse(row["last_swept_at"]) or datetime.now(timezone.utc),
+            people_count=int(row["people_count"] or 0),
+            purged_count=int(row["purged_count"] or 0),
+            problems=tuple(str(item) for item in raw_problems if str(item)),
+            skipped_reason=str(row["skipped_reason"]) if row["skipped_reason"] else None,
+        )
+
 
 def _payload_person(payload: Any) -> str | None:
     try:
@@ -497,4 +834,10 @@ def _payload_person(payload: Any) -> str | None:
     return str(person) if person else None
 
 
-__all__ = ["PersonDepartureRepository", "PersonHold"]
+__all__ = [
+    "DepartureSweepRecord",
+    "PersonDepartureLease",
+    "PersonDepartureLockTimeout",
+    "PersonDepartureRepository",
+    "PersonHold",
+]

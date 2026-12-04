@@ -13,7 +13,8 @@ Owns the single lock-holding ``team_services`` receiver for ``work.team``:
   ``BlobService.mark_request_ended_for_task`` so the request's blobs expire after
   ``ended_at + blob_retention_days`` (A5), and records the replay entry.
 - **``delivery.refused``:** logs structured diagnostics with identifiers and records the
-  replay entry.
+  replay entry; a refused person guidance (``task.steer`` that ``tasks.steer`` accepted)
+  is turned into one notice for the person first (``team_services.person_steering``).
 - **Shared outbox drainer:** drains ``team_services``'s persistent protocol 1 durable outbox
   (administrator ``person.notify`` alerts and ``delivery.refused`` replies) concurrently
   while holding the team lock.
@@ -53,6 +54,7 @@ from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1Du
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from team_services.blobs import BlobService
 from team_services.custody import TeamCustodyService
+from team_services.person_steering import PersonSteeringService
 from team_services.service import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,6 +114,7 @@ class TeamWorkInbox:
         replay_ledger: Protocol1ReplayLedger,
         blobs: Optional[BlobService] = None,
         custody: Optional[TeamCustodyService] = None,
+        person_steering: Optional[PersonSteeringService] = None,
         outbox: Optional[Protocol1DurableOutbox] = None,
         on_expired: Optional[ExpiredCallback] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
@@ -128,6 +131,7 @@ class TeamWorkInbox:
         self._replay_ledger = replay_ledger
         self._blobs = blobs
         self._custody = custody
+        self._person_steering = person_steering
         self._outbox = outbox
         self._on_expired = on_expired
         self._refresh_trust_fn = refresh_trust_fn
@@ -149,16 +153,40 @@ class TeamWorkInbox:
             await self._custody.prepare()
 
     async def maintain(self, *, outbox_retention: timedelta = timedelta(days=1)) -> None:
-        """Prune completed outbox entries, expire unsent task copies, and flush dirty team-view rows."""
+        """Prune completed outbox entries, expire unsent task copies, and flush dirty team-view rows (C56)."""
 
         now = self._clock()
         if self._custody is not None:
-            await self._custody.maintain()
-        await asyncio.to_thread(
-            self._outbox_repository.prune_completed,
-            older_than_utc=now - outbox_retention,
-        )
-        await asyncio.to_thread(self._replay_ledger.prune, now_utc=now)
+            try:
+                await self._custody.maintain()
+            except Exception:
+                self._logger.warning(
+                    "Team custody upkeep failed inside work inbox maintain; continuing pruning. "
+                    "event=team_work_inbox_maintain_step_failed team_id=%s step=custody_maintain",
+                    self.team_id,
+                    exc_info=True,
+                )
+        try:
+            await asyncio.to_thread(
+                self._outbox_repository.prune_completed,
+                older_than_utc=now - outbox_retention,
+            )
+        except Exception:
+            self._logger.warning(
+                "Outbox pruning failed inside work inbox maintain; continuing replay-ledger pruning. "
+                "event=team_work_inbox_maintain_step_failed team_id=%s step=outbox_prune",
+                self.team_id,
+                exc_info=True,
+            )
+        try:
+            await asyncio.to_thread(self._replay_ledger.prune, now_utc=now)
+        except Exception:
+            self._logger.warning(
+                "Replay-ledger pruning failed inside work inbox maintain. "
+                "event=team_work_inbox_maintain_step_failed team_id=%s step=replay_ledger_prune",
+                self.team_id,
+                exc_info=True,
+            )
 
     def _log_outbox_expired(self, entry: DurableOutboxEntry) -> None:
         self._logger.error(
@@ -202,6 +230,10 @@ class TeamWorkInbox:
         if kind == "task.account":
             if self._custody is not None:
                 return await self._custody.handle_task_account_copy(delivery)
+            raise DeliveryRefused("task_unknown")
+        if kind == "task.stop":
+            if self._custody is not None:
+                return await self._custody.handle_task_stop_copy(delivery)
             raise DeliveryRefused("task_unknown")
         if kind == "delivery.refused":
             return await self._handle_delivery_refused(delivery)
@@ -338,6 +370,24 @@ class TeamWorkInbox:
             body.get("reason") if isinstance(body, Mapping) else "-",
             body.get("task_id") if isinstance(body, Mapping) else "-",
         )
+        if (
+            self._person_steering is not None
+            and isinstance(body, Mapping)
+            and body.get("refused_kind") == "task.steer"
+        ):
+            # Step 8 C03 / SEC-4: a holder refused a person's accepted guidance; pass the
+            # verified frame issuer agent so forged refusals from other hosts/agents are ignored.
+            raw_sender = delivery.verified.frame.issuer.agent
+            sender_agent_id = (
+                raw_sender.strip()
+                if isinstance(raw_sender, str) and raw_sender.strip()
+                else None
+            )
+            await self._person_steering.notify_refused(
+                refused_message_id=str(body.get("refused_message_id") or ""),
+                reason=str(body.get("reason") or ""),
+                sender_agent_id=sender_agent_id,
+            )
         return self._replay_ledger.record_standalone(delivery.admission)
 
     def build_receiver(

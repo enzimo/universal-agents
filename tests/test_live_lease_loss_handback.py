@@ -172,9 +172,9 @@ async def test_lost_lease_hands_the_running_task_to_another_worker(monkeypatch, 
     admissions = []
     real_apply = task_message_runtime.apply_redispatch_notice
 
-    async def record_admission(agent, task_id, meta):
+    async def record_admission(agent, task_id, meta, **kwargs):
         admissions.append((agent.id, task_id, getattr(meta, "redispatch_notice", None)))
-        return await real_apply(agent, task_id, meta)
+        return await real_apply(agent, task_id, meta, **kwargs)
 
     monkeypatch.setattr(task_message_runtime, "apply_redispatch_notice", record_admission)
     alive_at_handback: list[bool] = []

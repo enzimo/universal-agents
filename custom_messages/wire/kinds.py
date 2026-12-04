@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = 'e92e3f089e8d9f7386c5de2f7d94c96d6299f0454c672777a3c513d4afe7585f'
+CONTRACT_SHA256 = 'a642a6d6d23c5760f6cab2dacd105677124301dbb437bd5ebb1659f895c42744'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -433,13 +433,13 @@ KINDS: dict[str, KindSpec] = {
         body_model=models.CustodyDecideBodyAdapter,
         reply_model=models.CustodyDecideReplyAdapter,
         reply_errors=('not_found', 'stale_custody', 'custody_window_open', 'late_work_not_found', 'request_closed', 'not_own_request', 'not_allowed'),
-        senders=('lead_host', 'gateway'),
+        senders=('lead_host', 'worker_host', 'gateway'),
         senders_by_target={},
         receivers=('team_services',),
         expiry_seconds=30,
-        authority='required',
+        authority='optional',
         authority_by_target={},
-        authority_binding=(TokenBinding(type='root_task', at=None, senders=('lead_host',)), TokenBinding(type='command', at='/body/request_id', senders=('gateway',))),
+        authority_binding=(TokenBinding(type='root_task', at=None, senders=('lead_host', 'worker_host')), TokenBinding(type='command', at='/body/request_id', senders=('gateway',))),
         body_rules=(),
         execution_slot=False,
         accepted_while_paused=True,
@@ -2325,7 +2325,7 @@ KINDS: dict[str, KindSpec] = {
         authority='none',
         authority_by_target={},
         authority_binding=(),
-        body_rules=({'any_of': ['/body/claim_token', '/body/claim_purpose']}, {'requires': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'claim'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_memory_review'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_owner_escalation'}]}),
+        body_rules=({'any_of': ['/body/claim_token', '/body/claim_purpose']}, {'requires': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'claim'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_memory_review'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_owner_escalation'}]}, {'forbids': '/body/claim_token', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_handback_redispatch'}]}, {'requires': '/body/root_task_id', 'when': [{'at': '/body/claim_purpose', 'is': 'lead_handback_redispatch'}]}),
         execution_slot=False,
         accepted_while_paused=True,
         priority='normal',
@@ -3414,8 +3414,8 @@ KINDS: dict[str, KindSpec] = {
     'task.stop': KindSpec(
         name='task.stop',
         delivery_class='durable',
-        addresses={'agent': 'work.control.{agent}', 'edge': 'work.edge.{edge}'},
-        copies=(),
+        addresses={'agent': 'work.control.{agent}', 'edge': 'work.edge.{edge}', 'team_services': 'work.team'},
+        copies=('team_services',),
         idempotency=('/body/task_id', '/body/stop_id'),
         body_model=models.TaskStopBodyAdapter,
         reply_model=None,
@@ -3710,13 +3710,13 @@ KINDS: dict[str, KindSpec] = {
         body_model=models.TeamDeletePersonDataBodyAdapter,
         reply_model=models.TeamDeletePersonDataReplyAdapter,
         reply_errors=('retry_later', 'not_allowed', 'runtime_error'),
-        senders=('gateway', 'lead_host'),
+        senders=('gateway',),
         senders_by_target={},
         receivers=('team_services',),
         expiry_seconds=30,
-        authority='optional',
+        authority='required',
         authority_by_target={},
-        authority_binding=(TokenBinding(type='command', at='/body/request_id', senders=('gateway',)),),
+        authority_binding=(TokenBinding(type='command', at='/body/request_id', senders=None),),
         body_rules=({'unique': '/body/delivery_refs'},),
         execution_slot=False,
         accepted_while_paused=True,

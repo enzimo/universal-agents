@@ -707,7 +707,7 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
     # Disable Alice.
     access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
 
-    # 2. Refused for non-admin member via gateway and for worker_host.
+    # 2. Refused for non-admin member via gateway, worker_host, and lead_host.
     res_member = await ops.handle_delete_person_data(
         _verified_command("team.delete_person_data", {"request_id": "r2", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=BOB_REF)
     )
@@ -716,6 +716,10 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
         _verified_command("team.delete_person_data", {"request_id": "r3", "person": ALICE_REF}, roles=("worker_host",))
     )
     assert res_worker["outcome"] == "not_allowed"
+    res_lead = await ops.handle_delete_person_data(
+        _verified_command("team.delete_person_data", {"request_id": "r3b", "person": ALICE_REF}, roles=("lead_host",))
+    )
+    assert res_lead["outcome"] == "not_allowed"
 
     # 3. Populate UA1_DLQ_<team> with Alice's protocol 1 copy, Alice's legacy copy, and Bob's copy.
     dlq_stream = dlq_stream_name(TEAM)
@@ -770,7 +774,7 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
     bounded_ops = TeamPersonDataOperations(dead_letters=dlq_service, departure=bounded, people=people)
 
     first = await bounded_ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r5", "person": ALICE_REF}, roles=("lead_host",))
+        _verified_command("team.delete_person_data", {"request_id": "r5", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
     )
     assert first["outcome"] == "retry_later"
     assert first["owners_removed"] == 2
@@ -781,7 +785,7 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
 
     # Repeat call while continuation is running joins it: does NOT re-run blob deletion or start a second scan!
     repeat = await bounded_ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r6", "person": ALICE_REF}, roles=("lead_host",))
+        _verified_command("team.delete_person_data", {"request_id": "r6", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
     )
     assert repeat["outcome"] == "retry_later"
     assert len(blob_calls) == 1
@@ -799,7 +803,7 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
 
     # A new departure call after the continuation finishes starts fresh (re-runs blob deletion and DLQ scan).
     fresh_after_finish = await bounded_ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r7", "person": ALICE_REF}, roles=("lead_host",))
+        _verified_command("team.delete_person_data", {"request_id": "r7", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
     )
     assert len(blob_calls) == 2
     assert fresh_after_finish["outcome"] in {"ok", "retry_later"}
@@ -2131,11 +2135,10 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
 
 
 @pytest.mark.asyncio
-async def test_c07_lead_host_delete_person_data_with_delivery_refs_refused(
+async def test_c07_c33_lead_host_delete_person_data_refused(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C07: lead_host cannot supply delivery_refs on team.delete_person_data; nothing is stored or deleted."""
+    """C07 & C33: lead_host cannot call team.delete_person_data (with or without delivery_refs); nothing is stored or deleted."""
 
     access = AccessRepository(_storage(tmp_path, "c07_dlq.db"))
     access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
@@ -2178,10 +2181,8 @@ async def test_c07_lead_host_delete_person_data_with_delivery_refs_refused(
         roles=("lead_host",),
         actor_person_ref=None,
     )
-    with caplog.at_level(logging.WARNING):
-        reply = await ops.handle_delete_person_data(malicious_frame)
+    reply = await ops.handle_delete_person_data(malicious_frame)
     assert reply["outcome"] == "not_allowed"
-    assert "event=team_delete_person_data_delivery_refs_gateway_only" in caplog.text
     assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
     assert seq_bob in nc.messages[dlq_stream]
     assert seq_alice in nc.messages[dlq_stream]
@@ -2192,15 +2193,15 @@ async def test_c07_lead_host_delete_person_data_with_delivery_refs_refused(
     assert seq_bob in nc.messages[dlq_stream]
     assert seq_alice not in nc.messages[dlq_stream]
 
-    # A normal lead_host safety-net call (person only, no delivery_refs) still succeeds.
-    normal_frame = _verified_command(
+    # C33: team.delete_person_data is gateway-only; even a person-only lead_host frame is refused.
+    lead_only_frame = _verified_command(
         "team.delete_person_data",
-        {"request_id": "req_c07_ok", "person": ALICE_REF},
+        {"request_id": "req_c33_lead", "person": ALICE_REF},
         roles=("lead_host",),
         actor_person_ref=None,
     )
-    ok_reply = await ops.handle_delete_person_data(normal_frame)
-    assert ok_reply["outcome"] == "ok"
+    lead_reply = await ops.handle_delete_person_data(lead_only_frame)
+    assert lead_reply["outcome"] == "not_allowed"
     assert seq_bob in nc.messages[dlq_stream]
 
 

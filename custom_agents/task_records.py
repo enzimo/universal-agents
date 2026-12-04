@@ -55,6 +55,8 @@ class TaskInfo:
         custody_token: Optional[int] = None,
         custody_sequence: int = 0,
         custody_window: Optional[Mapping[str, Any]] = None,
+        takeover_from_agent_id: Optional[str] = None,
+        fail_stale_on_custody_confirmed: bool = False,
     ):
         self.task = task
         self.header = header
@@ -74,6 +76,11 @@ class TaskInfo:
         self.custody_token: Optional[int] = int(custody_token) if custody_token is not None else None
         self.custody_sequence: int = max(0, int(custody_sequence))
         self.custody_window: Optional[dict[str, Any]] = dict(custody_window) if custody_window is not None else None
+        self.takeover_from_agent_id: Optional[str] = (
+            str(takeover_from_agent_id).strip() or None if takeover_from_agent_id is not None else None
+        )
+        self.fail_stale_on_custody_confirmed: bool = bool(fail_stale_on_custody_confirmed)
+        self.needs_takeover_transition: bool = False
         if not self.task.task_state:
             self.task.task_state = []
         self.task.task_state.append((self.state, datetime.now(timezone.utc).isoformat()))
@@ -99,6 +106,8 @@ class TaskInfo:
         custody_token: Optional[int] = None,
         custody_sequence: int = 0,
         custody_window: Optional[Mapping[str, Any]] = None,
+        takeover_from_agent_id: Optional[str] = None,
+        fail_stale_on_custody_confirmed: bool = False,
     ) -> "TaskInfo":
         """Rebuild TaskInfo without mutating the restored task history/state.
 
@@ -124,6 +133,11 @@ class TaskInfo:
         instance.custody_token = int(custody_token) if custody_token is not None else None
         instance.custody_sequence = max(0, int(custody_sequence))
         instance.custody_window = dict(custody_window) if custody_window is not None else None
+        instance.takeover_from_agent_id = (
+            str(takeover_from_agent_id).strip() or None if takeover_from_agent_id is not None else None
+        )
+        instance.fail_stale_on_custody_confirmed = bool(fail_stale_on_custody_confirmed)
+        instance.needs_takeover_transition = False
         if not instance.task.task_state:
             instance.task.task_state = []
         if not instance.task.execution_history:
