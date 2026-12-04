@@ -1267,3 +1267,81 @@ def test_f11_openshell_sandbox_deletion_strips_team_services_secrets(
         assert passed.get("OPENSHELL_SANDBOX_NAME") == "ua-f11"
         for secret_key in ("NATS_USER", "NATS_PASSWORD", "NATS_PASSWORD_FILE", "POSTGRES_DSN", "POSTGRES_DSN_FILE"):
             assert secret_key not in passed, f"{secret_key} leaked into openshell CLI env!"
+
+
+def test_c38_lease_renewal_transient_sqlite_error_retries_and_does_not_fail_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C38: a transient SQLite error during lease renewal logs a warning, retries on the next tick,
+    and does not crash settle_person_with_deps or escape its finally cleanup."""
+
+    import sqlite3
+
+    from access_control.people_directory import PeopleDirectory
+    from custom_agents import person_departure_runtime as pdr
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        access = AccessRepository(storage)
+        _set_person_standing(access, person_id="usr_c38", standing=PersonStanding.DISABLED, roles=())
+        people_dir = PeopleDirectory(access, TEAM)
+        dep_repo = PersonDepartureRepository(storage)
+        schedules = ScheduleStore(storage_settings=storage)
+        heartbeats = HeartbeatStore(db_path=str(storage.sqlite_path), storage_settings=storage)
+
+        real_sleep = asyncio.sleep
+
+        async def _fast_sleep(_seconds: float) -> None:
+            await real_sleep(0)
+
+        monkeypatch.setattr("custom_agents.person_departure_runtime.asyncio.sleep", _fast_sleep)
+
+        real_renew = dep_repo.renew_person_departure_lease
+        renew_attempts = 0
+        retried_event = asyncio.Event()
+
+        def _flaky_renew(lease: Any, *, lease_seconds: float = 60.0) -> bool:
+            nonlocal renew_attempts
+            renew_attempts += 1
+            if renew_attempts == 1:
+                raise sqlite3.OperationalError("database is locked")
+            ok = real_renew(lease, lease_seconds=lease_seconds)
+            retried_event.set()
+            return ok
+
+        monkeypatch.setattr(dep_repo, "renew_person_departure_lease", _flaky_renew)
+
+        async def _stop_tasks(_person_id: str, _reason: str, _command_id: str) -> tuple[int, list[str]]:
+            await asyncio.wait_for(retried_event.wait(), timeout=2.0)
+            return (0, [])
+
+        async def _stop_objectives(_person_id: str, _reason: str, _command_id: str) -> tuple[int, list[str]]:
+            return (0, [])
+
+        async def _delete_team_data(_person_id: str, _command_id: Optional[str]) -> list[str]:
+            return []
+
+        deps = pdr.DepartureDependencies(
+            team_id=TEAM,
+            actor_principal_id="team_services",
+            people=people_dir,
+            departures=dep_repo,
+            schedule_store=schedules,
+            heartbeat_store=heartbeats,
+            layout=None,
+            security_layer_mode="broker",
+            stop_person_tasks=_stop_tasks,
+            stop_person_objectives=_stop_objectives,
+            delete_person_team_data=_delete_team_data,
+            send_notice_once=lambda *_args, **_kwargs: None,
+        )
+
+        with caplog.at_level(logging.WARNING, logger="custom_agents.person_departure_runtime"):
+            outcome = asyncio.run(pdr.settle_person_with_deps(deps, "usr_c38", command_id="cmd_c38"))
+
+        assert outcome.standing is PersonStanding.DISABLED
+        assert outcome.problems == []
+        assert renew_attempts >= 2
+        assert any("event=person_departure_lease_renew_error" in rec.message for rec in caplog.records)
+        # Lease was released cleanly in finally.
+        with dep_repo.person_departure_lock(TEAM, "usr_c38", timeout_seconds=0.1, lease_seconds=5.0) as fresh:
+            assert dep_repo.is_person_departure_lease_held(fresh) is True

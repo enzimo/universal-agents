@@ -193,7 +193,18 @@ async def settle_person_with_deps(
         async def _renew_lease_periodically() -> None:
             while True:
                 await asyncio.sleep(renew_interval)
-                ok = await asyncio.to_thread(deps.departures.renew_person_departure_lease, lease)
+                try:
+                    ok = await asyncio.to_thread(deps.departures.renew_person_departure_lease, lease)
+                except Exception as exc:  # noqa: BLE001 - transient DB error must not abort renewal or settlement
+                    logger.warning(
+                        "Failed to renew per-person departure lease; will retry on next interval. "
+                        "event=person_departure_lease_renew_error team=%s person_id=%s lock_key=%s error=%s",
+                        deps.team_id,
+                        person_id,
+                        lease.lock_key,
+                        exc,
+                    )
+                    continue
                 if not ok:
                     logger.error(
                         "Lost per-person departure lease during settlement. "

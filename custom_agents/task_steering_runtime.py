@@ -1567,8 +1567,8 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     pending_recovery_directive = getattr(session, "pending_recovery_directive", None)
     if pending_recovery_directive:
         session.pending_recovery_directive = None
-        session.start_notes = TurnStartNotes.with_live_wait_directive(
-            session.start_notes, task_id, pending_recovery_directive
+        session.start_notes = TurnStartNotes.append_trailing_directive(
+            getattr(session, "start_notes", None), task_id, pending_recovery_directive
         )
     # A resumed turn is a new turn: it gets its own stop for its commands.
     tool_stop = agent._set_active_execution_context(task_id)

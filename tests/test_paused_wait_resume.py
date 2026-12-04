@@ -775,3 +775,87 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     assert get_human_interaction_blocker(manager, TASK) is None
     stored_note = manager.read_runtime_resume_directive(TASK) or ""
     assert stored_note.count("c15 retry") == 1
+
+
+@pytest.mark.asyncio
+async def test_c39_pending_recovery_directive_appends_without_overwriting_earlier_directives(
+    manager: TaskManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C39: pending_recovery_directive appends to trailing_resume_directives without duplicates,
+    preserving both a timed_wait_note on the same resume and earlier clarifying-question directives."""
+    from unittest.mock import AsyncMock
+
+    from custom_agents import task_steering_runtime
+    from custom_agents.task_runtime_state import TurnStartNotes
+    from custom_tools.tool_stop import ToolStop
+
+    # 1. Direct helper checks: None existing, append, deduplicate, and blank no-op.
+    notes = TurnStartNotes.append_trailing_directive(None, TASK, "  first note  ")
+    assert notes is not None and notes.trailing_resume_directives == ("first note",)
+    notes = TurnStartNotes.append_trailing_directive(notes, TASK, "first note")
+    assert notes is not None and notes.trailing_resume_directives == ("first note",)
+    notes = TurnStartNotes.append_trailing_directive(notes, TASK, "   ")
+    assert notes is not None and notes.trailing_resume_directives == ("first note",)
+    notes = TurnStartNotes.append_trailing_directive(notes, TASK, "second note")
+    assert notes is not None and notes.trailing_resume_directives == ("first note", "second note")
+
+    async def fake_run(
+        _agent: object,
+        session: SimpleNamespace,
+        _steering: object,
+        _task_info: object,
+        _blocks: object,
+        _stop: object,
+    ) -> TurnStartNotes | None:
+        start_notes = session.start_notes
+        assert start_notes is None or isinstance(start_notes, TurnStartNotes)
+        return start_notes
+
+    monkeypatch.setattr(task_steering_runtime, "_run_resumed_turn", fake_run)
+
+    # 2. Combined timed_wait_note + pending_recovery_directive on the same live resume.
+    recovery_a = "Runtime mid-turn interrupt response received for steering event steer-a: answer A"
+    manager.append_runtime_resume_directive(TASK, "Initial start note.")
+    manager.append_runtime_resume_directive(TASK, recovery_a)
+    record_human_interaction_blocker(manager, TASK, _timed_record("i-c39-wait", held_by=AGENT_ID))
+
+    agent = _fake_agent(manager, interrupt_id="i-c39-wait")
+    agent._interrupted_turn_sessions[TASK].start_notes = TurnStartNotes.read(TASK, "Initial start note.", None)
+    agent._interrupted_turn_sessions[TASK].pending_recovery_directive = recovery_a
+    agent._pending_interrupt_responses[TASK] = _timed_steering("i-c39-wait")
+    agent._set_active_execution_context = lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid)
+    agent._clear_active_execution_context = lambda: None
+    agent._refresh_self_agent_state = AsyncMock()
+    agent._logger = logging.getLogger("test.c39")
+
+    resumed_notes = await task_steering_runtime.resume_interrupted_task_turn(agent, TASK)
+    assert resumed_notes is not None
+    assert len(resumed_notes.trailing_resume_directives) == 2
+    assert "10-minute wait (wait for redeploy) ended" in resumed_notes.trailing_resume_directives[0]
+    assert resumed_notes.trailing_resume_directives[1] == recovery_a
+    assert agent._interrupted_turn_sessions[TASK].pending_recovery_directive is None
+
+    # 3. Subsequent clarifying-question pause in the same turn (no human_interaction_blocker):
+    #    both earlier directives stay tracked alongside the new clarifying-question directive.
+    recovery_b = "Runtime mid-turn interrupt response received for steering event steer-b: answer B"
+    manager.append_runtime_resume_directive(TASK, recovery_b)
+    agent._interrupted_turn_sessions[TASK].interrupts = [SimpleNamespace(interrupt_id="i-c39-clarify-2")]
+    agent._interrupted_turn_sessions[TASK].pending_recovery_directive = recovery_b
+    agent._pending_interrupt_responses[TASK] = TaskSteering(
+        steering_id="steer-b",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=TASK,
+        target_agent_id=AGENT_ID,
+        interrupt_responses=[{"interrupt_id": "i-c39-clarify-2", "response": "answer B"}],
+        status=TaskSteeringStatus.PENDING,
+    )
+
+    resumed_notes_2 = await task_steering_runtime.resume_interrupted_task_turn(agent, TASK)
+    assert resumed_notes_2 is not None
+    assert len(resumed_notes_2.trailing_resume_directives) == 3
+    assert resumed_notes_2.trailing_resume_directives[1:] == (recovery_a, recovery_b)
+
+    # Unrelated mid-turn note added after resumes stays intact when all three trailing directives release.
+    manager.append_runtime_resume_directive(TASK, "Unrelated later note.")
+    manager.release_turn_start_notes(resumed_notes_2)
+    assert manager.read_runtime_resume_directive(TASK) == "Unrelated later note."
