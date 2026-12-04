@@ -145,6 +145,25 @@ SAVED_BEFORE_WORK_IDS = (
     "This request was made before an upgrade, for a task that has ended, so it can only be denied. "
     "The agent asks again if it still needs the access."
 )
+# Withdrawal reasons written only by AccessRequests when a crash-retry supersedes
+# a stale WAITING request. Workflow linking/clearing matches only these reasons
+# so unrelated withdrawals (ended tasks, custody moves, tool setup runs) are untouched.
+SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON = (
+    "The person no longer holds this access; superseded by an administrator review."
+)
+SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON = (
+    "The person now holds this access; superseded by a fresh access request."
+)
+SUPERSEDED_ALREADY_HELD_REASON = (
+    "The agent and person already hold this access; superseded on retry."
+)
+SUPERSEDED_ACCESS_REQUEST_REASONS = frozenset(
+    {
+        SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+        SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON,
+        SUPERSEDED_ALREADY_HELD_REASON,
+    }
+)
 
 
 def before_work_ids(request: AccessRequestV1) -> bool:
@@ -226,6 +245,50 @@ class ChangeApplier(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class SupersededAccessKey:
+    """Identity of a superseded ACCESS request, shared by durable swap and already-held unlink."""
+
+    team_id: str
+    task_id: str
+    person_id: str | None
+    requester_agent_type: str
+    target: TargetRefV1
+    level: AccessLevel
+    hand_on: bool
+
+    @classmethod
+    def from_request(cls, request: AccessRequestV1) -> SupersededAccessKey | None:
+        if request.kind is not AccessRequestKind.ACCESS or not request.task_id or not request.requester_agent_type:
+            return None
+        return cls(
+            team_id=request.team_id,
+            task_id=request.task_id,
+            person_id=request.person_id,
+            requester_agent_type=request.requester_agent_type,
+            target=request.target,
+            level=request.level,
+            hand_on=request.hand_on,
+        )
+
+    def matches_withdrawn(self, candidate: AccessRequestV1 | None) -> bool:
+        """True when ``candidate`` is a superseded WITHDRAWN access request with this exact identity."""
+
+        return (
+            candidate is not None
+            and candidate.status is AccessRequestStatus.WITHDRAWN
+            and candidate.decision_note in SUPERSEDED_ACCESS_REQUEST_REASONS
+            and candidate.kind is AccessRequestKind.ACCESS
+            and candidate.team_id == self.team_id
+            and candidate.task_id == self.task_id
+            and candidate.person_id == self.person_id
+            and candidate.requester_agent_type == self.requester_agent_type
+            and candidate.target == self.target
+            and candidate.level is self.level
+            and candidate.hand_on == self.hand_on
+        )
+
+
 class RequestWatcher(Protocol):
     """Trusted code told about each request an agent makes (see the module docstring).
 
@@ -239,6 +302,9 @@ class RequestWatcher(Protocol):
 
     def stored(self, request: AccessRequestV1) -> None:
         """The request was stored (waiting, or granted at once by a hand-down)."""
+
+    def clear_superseded(self, key: SupersededAccessKey) -> None:
+        """Remove superseded withdrawn requests matching ``key`` when access is already held."""
 
 
 @dataclass(frozen=True)
@@ -1971,4 +2037,9 @@ __all__ = [
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "SUPERSEDED_ACCESS_REQUEST_REASONS",
+    "SUPERSEDED_ALREADY_HELD_REASON",
+    "SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON",
+    "SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON",
+    "SupersededAccessKey",
 ]

@@ -8,6 +8,7 @@ EVENT_EXPLANATIONS = {
     "plan_submitted": "The workflow was saved. Its steps have not necessarily run.",
     "request_waiting": "An access or change request was linked to this step and waits for a person.",
     "request_granted_at_once": "A request was linked to this step and granted at once from access the team lead may hand on.",
+    "request_superseded": "A withdrawn access request on this step was replaced or removed after a retry.",
     "request_not_on_step": "A request from this task matched no single running step. It is still decided in the Inbox; the page lists it separately.",
     "step_expectations_corrected": "The publishing task corrected what an unfinished step without requests needs. Results and requests were kept; no access changed.",
     "agent_reported_running": "The agent reported that work on this step started.",

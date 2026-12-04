@@ -753,3 +753,365 @@ def test_c22_decision_during_retry_rebind_closes_denied_step_and_records_person_
     codes_ok = [ev.code for ev in events_ok if ev.step_id == "research"]
     assert "decision_recorded" in codes_ok
     assert "request_granted_at_once" not in codes_ok
+
+
+def _ctx_id(agent, task_id: str) -> str:
+    return agent.task_manager.get_task_info(task_id).meta.gateway_context.task_context.context.context_id
+
+
+def _make_access_req(
+    *,
+    request_id: str,
+    task_id: str = "task-worker",
+    person_id: str = OWNER.person_id,
+    agent_type: str = WORKER_TYPE,
+    target: TargetRefV1 | None = None,
+    level: AccessLevel = AccessLevel.READ,
+    hand_on: bool = False,
+    status: AccessRequestStatus = AccessRequestStatus.WAITING,
+    decision_note: str = "",
+):
+    from datetime import datetime, timezone
+
+    from custom_messages.contracts.access_v2 import AccessRequestV1, SubjectKind, SubjectRefV1
+
+    return AccessRequestV1(
+        request_id=request_id,
+        team_id=TEAM,
+        requester_agent_id=f"agent-{agent_type}",
+        requester_agent_type=agent_type,
+        person_id=person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type),
+        target=target or TargetRefV1(kind=TargetKind.TOOL, id=SCHEDULES),
+        level=level,
+        reason="Need access",
+        task_id=task_id,
+        work_id="ctx-work",
+        hand_on=hand_on,
+        status=status,
+        decision_note=decision_note,
+        created_at_utc=datetime(2026, 12, 4, tzinfo=timezone.utc),
+    )
+
+
+def test_link_request_replaces_superseded_withdrawn_in_place_for_waiting_granted_and_denied(
+    tmp_path: Path,
+) -> None:
+    """Durable swap in _link_once handles WAITING, GRANTED (state preserved), and DENIED replacements."""
+
+    from access_control.requests import (
+        SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+        SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON,
+    )
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+
+    for case, reason, repl_status, expected_state, expected_code in (
+        (
+            "waiting",
+            SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+            AccessRequestStatus.WAITING,
+            WorkflowStepState.WAITING,
+            "request_superseded",
+        ),
+        (
+            "granted",
+            SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON,
+            AccessRequestStatus.GRANTED,
+            WorkflowStepState.WAITING,
+            "request_superseded",
+        ),
+        (
+            "denied",
+            SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+            AccessRequestStatus.DENIED,
+            WorkflowStepState.FAILED,
+            "step_denied",
+        ),
+    ):
+        lead = make_agent(tmp_path / case, task_id=f"task-lead-{case}")
+        flow = publish(lead, key=f"swap-{case}")
+        progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+        progress(lead, flow["workflow_id"], "research", "running")
+        ctx_id = _ctx_id(lead, f"task-lead-{case}")
+        service = workflow_service_for(lead)
+        store = service.access_store()
+
+        old_req = _make_access_req(request_id=f"req-old-{case}", status=AccessRequestStatus.WAITING)
+        store.create_request(old_req)
+        service.link_request(old_req, context_id=ctx_id)
+        assert workflow(lead, flow["workflow_id"]).step("research").state is WorkflowStepState.WAITING
+
+        withdrawn = old_req.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": reason}
+        )
+        store.finish_request(withdrawn)
+
+        repl = _make_access_req(request_id=f"req-new-{case}", status=repl_status)
+        store.create_request(repl)
+        service.link_request(repl, context_id=ctx_id)
+
+        rec = workflow(lead, flow["workflow_id"])
+        step = rec.step("research")
+        assert step.request_ids == (repl.request_id,)
+        assert step.state is expected_state
+        assert step.blocked_by_person is (repl_status is AccessRequestStatus.DENIED)
+
+        diag = service.diagnostics(rec)
+        codes = [ev["code"] for ev in diag["events"] if ev["step_id"] == "research"]
+        assert expected_code in codes
+        if expected_code == "request_superseded":
+            sup_ev = next(ev for ev in diag["events"] if ev["code"] == "request_superseded")
+            assert "replaced or removed" in sup_ev["explanation"]
+
+        if repl_status is AccessRequestStatus.GRANTED:
+            done = progress(lead, flow["workflow_id"], "research", "complete", "Done")
+            assert "workflow_id" in done, done
+        elif repl_status is AccessRequestStatus.WAITING:
+            store.finish_request(repl.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+            done = progress(lead, flow["workflow_id"], "research", "complete", "Done")
+            assert "workflow_id" in done, done
+
+
+def test_link_request_does_not_replace_custody_move_or_mismatched_withdrawn_requests(tmp_path: Path) -> None:
+    """Custody-move withdrawals, WAITING cards, and mismatched identities are never replaced by _link_once."""
+
+    from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
+
+    lead = make_agent(tmp_path, task_id="task-lead-guard")
+    flow = publish(lead, key="guard")
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "research", "running")
+    ctx_id = _ctx_id(lead, "task-lead-guard")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+
+    # 1. Custody-move withdrawn request must stay untouched (out of scope per lead decision).
+    custody = _make_access_req(request_id="req-custody", status=AccessRequestStatus.WAITING)
+    # 2. Still-WAITING request must never be replaced.
+    still_waiting = _make_access_req(request_id="req-waiting", status=AccessRequestStatus.WAITING)
+    # 3. Superseded withdrawn request with a different hand_on flag must not be replaced (C04).
+    diff_hand_on = _make_access_req(
+        request_id="req-hand-on", status=AccessRequestStatus.WAITING, hand_on=True
+    )
+    # 4. Superseded withdrawn request with a different task_id must not be replaced (C04).
+    diff_task = _make_access_req(
+        request_id="req-other-task", task_id="task-worker-other", status=AccessRequestStatus.WAITING
+    )
+    for req in (custody, still_waiting, diff_hand_on, diff_task):
+        store.create_request(req)
+        service.link_request(req, context_id=ctx_id)
+
+    store.finish_request(
+        custody.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": "The task moved to another agent, which asks again if it needs to.",
+            }
+        )
+    )
+    store.finish_request(
+        diff_hand_on.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+            }
+        )
+    )
+    store.finish_request(
+        diff_task.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+            }
+        )
+    )
+
+    repl = _make_access_req(request_id="req-repl", status=AccessRequestStatus.WAITING)
+    store.create_request(repl)
+    service.link_request(repl, context_id=ctx_id)
+
+    step = workflow(lead, flow["workflow_id"]).step("research")
+    assert step.request_ids == (
+        custody.request_id,
+        still_waiting.request_id,
+        diff_hand_on.request_id,
+        diff_task.request_id,
+        repl.request_id,
+    )
+
+
+def test_link_request_replaces_superseded_at_max_step_requests_and_cleans_unassigned(tmp_path: Path) -> None:
+    """Replacing a superseded id succeeds at MAX_STEP_REQUESTS and also cleans unassigned_request_ids."""
+
+    from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
+    from custom_messages.contracts.access_workflow_v2 import MAX_STEP_REQUESTS
+
+    lead = make_agent(tmp_path, task_id="task-lead-max")
+    flow = publish(lead, key="max-cap")
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "research", "running")
+    ctx_id = _ctx_id(lead, "task-lead-max")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+
+    # Fill the step to MAX_STEP_REQUESTS; mark the first one superseded.
+    first = _make_access_req(request_id="req-cap-0", status=AccessRequestStatus.WAITING)
+    store.create_request(first)
+    service.link_request(first, context_id=ctx_id)
+    for idx in range(1, MAX_STEP_REQUESTS):
+        filler = _make_access_req(
+            request_id=f"req-cap-{idx}", task_id=f"task-other-{idx}", status=AccessRequestStatus.WAITING
+        )
+        store.create_request(filler)
+        service.link_request(filler, context_id=ctx_id)
+    assert len(workflow(lead, flow["workflow_id"]).step("research").request_ids) == MAX_STEP_REQUESTS
+
+    store.finish_request(
+        first.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+            }
+        )
+    )
+    replacement = _make_access_req(request_id="req-cap-repl", status=AccessRequestStatus.WAITING)
+    store.create_request(replacement)
+    service.link_request(replacement, context_id=ctx_id)
+
+    rec = workflow(lead, flow["workflow_id"])
+    assert first.request_id not in rec.step("research").request_ids
+    assert replacement.request_id in rec.step("research").request_ids
+    assert len(rec.step("research").request_ids) == MAX_STEP_REQUESTS
+
+    # Also test unassigned_request_ids (folder request never sits on a step).
+    folder_target = TargetRefV1(kind=TargetKind.FOLDER, id="team/docs")
+    old_folder = _make_access_req(request_id="req-folder-old", target=folder_target, status=AccessRequestStatus.WAITING)
+    store.create_request(old_folder)
+    service.link_request(old_folder, context_id=ctx_id)
+    assert old_folder.request_id in workflow(lead, flow["workflow_id"]).unassigned_request_ids
+
+    store.finish_request(
+        old_folder.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+            }
+        )
+    )
+    new_folder = _make_access_req(request_id="req-folder-new", target=folder_target, status=AccessRequestStatus.WAITING)
+    store.create_request(new_folder)
+    service.link_request(new_folder, context_id=ctx_id)
+
+    rec_after = workflow(lead, flow["workflow_id"])
+    assert old_folder.request_id not in rec_after.unassigned_request_ids
+    assert new_folder.request_id in rec_after.unassigned_request_ids
+
+
+def test_clear_superseded_access_removes_superseded_withdrawn_without_mutating_state_or_unrelated(
+    tmp_path: Path,
+) -> None:
+    """clear_superseded removes matching superseded withdrawn ids on open steps, preserves state, and is idempotent."""
+
+    from access_control.requests import SUPERSEDED_ALREADY_HELD_REASON, SupersededAccessKey
+    from custom_agents.access_workflows import WorkflowRequestWatcher
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+
+    lead = make_agent(tmp_path, task_id="task-lead-clear")
+    flow = publish(lead, key="clear")
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "research", "running")
+    ctx_id = _ctx_id(lead, "task-lead-clear")
+    service = workflow_service_for(lead)
+    watcher = WorkflowRequestWatcher(lambda: service, lambda: ctx_id)
+    store = service.access_store()
+
+    req = _make_access_req(request_id="req-held-1", status=AccessRequestStatus.WAITING)
+    store.create_request(req)
+    watcher.stored(req)
+    key = SupersededAccessKey.from_request(req)
+    assert key is not None
+
+    # Calling clear_superseded while WAITING is a no-op (never unlinks a live request).
+    watcher.clear_superseded(key)
+    assert workflow(lead, flow["workflow_id"]).step("research").request_ids == (req.request_id,)
+
+    # Custody-move withdrawal is also untouched.
+    custody = _make_access_req(request_id="req-custody-2", task_id="task-worker", status=AccessRequestStatus.WAITING)
+    store.create_request(custody)
+    watcher.stored(custody)
+    store.finish_request(
+        custody.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": "The task moved to another agent, which asks again if it needs to.",
+            }
+        )
+    )
+    # Mark req as superseded on already_held.
+    store.finish_request(
+        req.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_ALREADY_HELD_REASON,
+            }
+        )
+    )
+    watcher.clear_superseded(key)
+
+    rec = workflow(lead, flow["workflow_id"])
+    step = rec.step("research")
+    assert step.request_ids == (custody.request_id,)
+    assert step.state is WorkflowStepState.WAITING
+    version_after = rec.version
+
+    # Idempotent repeat call makes no extra write.
+    watcher.clear_superseded(key)
+    assert workflow(lead, flow["workflow_id"]).version == version_after
+
+    # Clean case with only the superseded request -> step can complete cleanly.
+    lead_done = make_agent(tmp_path / "done", task_id="task-lead-done")
+    flow_done = publish(lead_done, key="clear-done")
+    progress(lead_done, flow_done["workflow_id"], "account", "complete", "Linked")
+    progress(lead_done, flow_done["workflow_id"], "research", "running")
+    ctx_done = _ctx_id(lead_done, "task-lead-done")
+    svc_done = workflow_service_for(lead_done)
+    watcher_done = WorkflowRequestWatcher(lambda: svc_done, lambda: ctx_done)
+    req_done = _make_access_req(request_id="req-held-done", status=AccessRequestStatus.WAITING)
+    svc_done.access_store().create_request(req_done)
+    watcher_done.stored(req_done)
+    svc_done.access_store().finish_request(
+        req_done.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_ALREADY_HELD_REASON,
+            }
+        )
+    )
+    key_done = SupersededAccessKey.from_request(req_done)
+    assert key_done is not None
+    watcher_done.clear_superseded(key_done)
+    step_done = workflow(lead_done, flow_done["workflow_id"]).step("research")
+    assert step_done.request_ids == ()
+    assert step_done.state is WorkflowStepState.WAITING
+    assert "workflow_id" in progress(lead_done, flow_done["workflow_id"], "research", "complete", "Already held")
+
+    # Unassigned superseded folder request is removed too; closed/terminal workflows are untouched.
+    folder_target = TargetRefV1(kind=TargetKind.FOLDER, id="team/docs")
+    unassigned_req = _make_access_req(
+        request_id="req-held-folder", target=folder_target, status=AccessRequestStatus.WAITING
+    )
+    svc_done.access_store().create_request(unassigned_req)
+    watcher_done.stored(unassigned_req)
+    assert unassigned_req.request_id in workflow(lead_done, flow_done["workflow_id"]).unassigned_request_ids
+    svc_done.access_store().finish_request(
+        unassigned_req.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": SUPERSEDED_ALREADY_HELD_REASON,
+            }
+        )
+    )
+    folder_key = SupersededAccessKey.from_request(unassigned_req)
+    assert folder_key is not None
+    watcher_done.clear_superseded(folder_key)
+    assert unassigned_req.request_id not in workflow(lead_done, flow_done["workflow_id"]).unassigned_request_ids
