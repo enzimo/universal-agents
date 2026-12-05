@@ -1,0 +1,615 @@
+"""Deterministic tests for Phase 4 Step 1: stable agent IDs, restart recovery, and B7 retry continuity."""
+# ruff: noqa: F811 -- imported pytest fixture is injected by name
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+
+import pytest
+
+from custom_agents.agent_host import LEAD_HOST_RUNTIME, agent_host_runtime
+from custom_agents.orphaned_work_takeover import take_over_orphaned_work
+from custom_agents.runtime_recovery import _restore_saved_tasks
+from custom_agents.runtime_state_store import RuntimeStateStore
+from custom_agents.schedule_store import ScheduleStore, schedule_claim_scope_for_agent
+from custom_agents.stable_agent_identity import (
+    ROLE_LEAD,
+    ROLE_WORKER,
+    lead_identity_slot,
+    lookup_persisted_stable_agent_id,
+    resolve_stable_agent_id,
+    retire_removed_configured_slots,
+    stable_identity_slot,
+    worker_identity_slot,
+)
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    RuntimeSnapshotV3,
+    TaskSnapshotRecord,
+)
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    ScheduleManagementClass,
+)
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.wire.partitions import OWNED, RELEASED, agent_partition
+from custom_transport.protocol1.host_partitions import OwnedPartition, draw_agent_id
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.runtime_state_repository import (
+    STABLE_IDENTITY_ACTIVE,
+    STABLE_IDENTITY_RETIRED,
+)
+from tests.change_approval_support import use_signed_contexts
+from tests.test_orphaned_work_takeover import held_work
+from tests.test_schedule_worker_service import lead  # noqa: F401
+
+TEAM = "team_phase4"
+NOW = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _owned_part(
+    partition: int,
+    host: str,
+    *,
+    state: str = OWNED,
+    reason: str = "initial",
+    sequence: int = 1,
+) -> OwnedPartition:
+    return OwnedPartition(
+        partition=partition,
+        host=host,
+        host_epoch=1,
+        state=state,
+        assigned_at=NOW,
+        reason=reason,
+        sequence=sequence,
+        issued_at=NOW,
+        digest=f"digest-{partition}-{sequence}",
+    )
+
+
+class _FakePartitionTracker:
+    """Minimal deterministic stand-in for HostPartitionTracker supporting C01 state transitions."""
+
+    def __init__(
+        self,
+        team: str,
+        runtime: str,
+        *,
+        usable: set[int],
+        records: Optional[dict[int, OwnedPartition]] = None,
+        partition_count: int = 8,
+    ) -> None:
+        self.team = team
+        self.runtime = runtime
+        self._usable = set(usable)
+        self._records: dict[int, OwnedPartition] = dict(records or {})
+        for p in usable:
+            self._records.setdefault(p, _owned_part(p, runtime))
+        self.partition_count_snapshot = partition_count
+
+    @property
+    def usable_partitions(self) -> frozenset[int]:
+        return frozenset(self._usable)
+
+    def partition_record(self, partition: int) -> Optional[OwnedPartition]:
+        return self._records.get(int(partition))
+
+    def set_usable(self, partitions: set[int]) -> None:
+        self._usable = set(partitions)
+
+    def set_record(self, partition: int, record: Optional[OwnedPartition]) -> None:
+        if record is None:
+            self._records.pop(partition, None)
+        else:
+            self._records[partition] = record
+
+    def draw_agent_id(
+        self,
+        *,
+        prefix: str = "agent",
+        exclude_ids: set[str] | tuple[str, ...] = (),
+    ) -> str:
+        return draw_agent_id(
+            self.team,
+            self._usable,
+            self.partition_count_snapshot,
+            prefix=prefix,
+            exclude_ids=exclude_ids,
+        )
+
+
+class _FakeHost:
+    def __init__(
+        self,
+        team: str,
+        runtime: str,
+        tracker: _FakePartitionTracker,
+        *,
+        partition_wait_seconds: float = 0.2,
+    ) -> None:
+        self.team = team
+        self.profile = SimpleNamespace(runtime=runtime)
+        self.partitions = tracker
+        self.partition_wait_seconds = partition_wait_seconds
+        self.logger = logging.getLogger("test.stable_agent_ids")
+
+    def draw_agent_id(self, *, prefix: str = "agent") -> str:
+        return self.partitions.draw_agent_id(prefix=prefix)
+
+
+def _make_agent(
+    store: RuntimeStateStore,
+    *,
+    team_id: str = TEAM,
+    agent_type: str = "TeamLead",
+    is_team_lead: bool = True,
+    initial_id: str = "agent_init_0001",
+    explicit_id: bool = False,
+    worker_launch: Any = None,
+) -> Any:
+    fields_set = {"id"} if explicit_id else set()
+    tm = SimpleNamespace(runtime_state_store=store)
+    return SimpleNamespace(
+        id=initial_id,
+        team_id=team_id,
+        named_agent_type=agent_type,
+        is_team_lead=is_team_lead,
+        model_fields_set=fields_set,
+        _worker_launch=worker_launch,
+        _recovered_previous_agent_ids=(),
+        task_manager=tm,
+    )
+
+
+def _storage_settings(tmp_path: Path, name: str = "stable_ids.db") -> StorageSettings:
+    return StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(tmp_path / name)),
+    )
+
+
+def _save_snapshot(
+    store: RuntimeStateStore,
+    *,
+    owner_agent_id: str,
+    agent_type: str,
+    task_id: str,
+    team_id: str = TEAM,
+) -> None:
+    now_iso = NOW.isoformat()
+    task = Task(
+        task_id=task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Work in progress",
+        task_state=[(ProgressState.IN_PROGRESS, now_iso)],
+    )
+    snap = RuntimeSnapshotV3(
+        schema_version=3,
+        tasks=[
+            TaskSnapshotRecord(
+                task_id=task_id,
+                task=task,
+                header=MessageHeader(from_agent_id="gateway", to_agent_id=owner_agent_id),
+                meta=MessageMeta(msg_type=MessageMetaType.REQUEST),
+                state=ProgressState.IN_PROGRESS,
+                owner_person_id=None,
+            )
+        ],
+    )
+    store.save_task_runtime(
+        owner_agent_id=owner_agent_id,
+        owner_agent_name=f"{agent_type}-{owner_agent_id[-4:]}",
+        team_id=team_id,
+        owner_named_agent_type=agent_type,
+        runtime_state_json=snap.model_dump_json(),
+        expect_existing=False,
+    )
+
+
+def test_stable_agent_id_persists_across_restarts_for_lead_and_configured_workers(tmp_path: Path) -> None:
+    """A1: First run assigns one partition-valid ID; restarts reuse exact same ID; siblings stay distinct."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path))
+
+    lead_tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0, 1, 2, 3})
+    lead_host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, lead_tracker)
+
+    # First start: no persisted ID yet -> one-time assignment inside owned partition.
+    lead_1 = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_random_1")
+    res_1 = asyncio.run(resolve_stable_agent_id(lead_1, lead_host))
+    assert res_1 is not None
+    assert res_1.action == "assigned"
+    assert res_1.role == ROLE_LEAD
+    assert agent_partition(TEAM, res_1.agent_id, 8) in lead_tracker.usable_partitions
+
+    # Second start (restart): exact same persisted ID is reused.
+    lead_2 = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_random_2")
+    res_2 = asyncio.run(resolve_stable_agent_id(lead_2, lead_host))
+    assert res_2 is not None
+    assert res_2.action == "reused"
+    assert res_2.agent_id == res_1.agent_id
+
+    # Two configured sibling workers of the same type get distinct stable IDs and keep them on restart.
+    w1_runtime = agent_host_runtime("Researcher#1")
+    w2_runtime = agent_host_runtime("Researcher#2")
+    w1_host = _FakeHost(TEAM, w1_runtime, _FakePartitionTracker(TEAM, w1_runtime, usable={4, 5}))
+    w2_host = _FakeHost(TEAM, w2_runtime, _FakePartitionTracker(TEAM, w2_runtime, usable={6, 7}))
+
+    worker1_a = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="agent_w1a")
+    worker2_a = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="agent_w2a")
+    r_w1a = asyncio.run(resolve_stable_agent_id(worker1_a, w1_host))
+    r_w2a = asyncio.run(resolve_stable_agent_id(worker2_a, w2_host))
+    assert r_w1a is not None and r_w2a is not None
+    assert r_w1a.role == ROLE_WORKER and r_w2a.role == ROLE_WORKER
+    assert r_w1a.agent_id != r_w2a.agent_id
+    assert agent_partition(TEAM, r_w1a.agent_id, 8) in {4, 5}
+    assert agent_partition(TEAM, r_w2a.agent_id, 8) in {6, 7}
+
+    # Restart both workers -> each keeps its own exact persisted ID.
+    worker1_b = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="agent_w1b")
+    worker2_b = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="agent_w2b")
+    r_w1b = asyncio.run(resolve_stable_agent_id(worker1_b, w1_host))
+    r_w2b = asyncio.run(resolve_stable_agent_id(worker2_b, w2_host))
+    assert r_w1b is not None and r_w1b.agent_id == r_w1a.agent_id and r_w1b.action == "reused"
+    assert r_w2b is not None and r_w2b.agent_id == r_w2a.agent_id and r_w2b.action == "reused"
+
+    # Synchronous lookup matches persisted ID.
+    assert (
+        lookup_persisted_stable_agent_id(
+            store=store,
+            team_id=TEAM,
+            host_runtime=LEAD_HOST_RUNTIME,
+            named_agent_type="TeamLead",
+            is_team_lead=True,
+            usable_partitions={0, 1, 2, 3},
+            partition_count=8,
+        )
+        == res_1.agent_id
+    )
+
+    # Explicit operator-pinned IDs and ephemeral worker launches bypass configured-slot persistence.
+    pinned = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="lead_pinned", explicit_id=True)
+    ephemeral = _make_agent(store, agent_type="Researcher", is_team_lead=False, worker_launch=object())
+    assert stable_identity_slot(pinned, host_runtime=LEAD_HOST_RUNTIME) is None
+    assert stable_identity_slot(ephemeral, host_runtime=w1_runtime) is None
+
+
+def test_one_time_upgrade_seeds_valid_prior_id_or_assigns_once(tmp_path: Path) -> None:
+    """A1 + C10: Existing instance with valid prior ID in an owned partition seeds it once and reuses it."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path))
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0, 1, 2, 3})
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker)
+
+    prior_id = draw_agent_id(TEAM, {0, 1, 2, 3}, 8, prefix="lead")
+    _save_snapshot(store, owner_agent_id=prior_id, agent_type="TeamLead", task_id="task_legacy_1")
+
+    lead_upgrade = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_fresh")
+    res = asyncio.run(resolve_stable_agent_id(lead_upgrade, host))
+    assert res is not None
+    assert res.agent_id == prior_id
+    assert res.action == "assigned"
+
+    # Subsequent restart reuses the exact seeded ID.
+    lead_next = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_other")
+    res_next = asyncio.run(resolve_stable_agent_id(lead_next, host))
+    assert res_next is not None
+    assert res_next.agent_id == prior_id
+    assert res_next.action == "reused"
+
+
+def test_delayed_partition_usability_keeps_stable_id(tmp_path: Path) -> None:
+    """C01: Partition owned by this host (not yet usable) or unowned/released waits and keeps the ID."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path))
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={2, 3})
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker, partition_wait_seconds=0.5)
+
+    # First run persists an ID in partition 2.
+    persisted_id = draw_agent_id(TEAM, {2}, 8, prefix="lead")
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=lead_identity_slot(LEAD_HOST_RUNTIME),
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+
+    # Simulate restart where partition 3 is usable right away, while partition 2 is owned by us
+    # but awaiting NATS credential renewal (becomes usable after 60ms).
+    tracker.set_usable({3})
+    tracker.set_record(2, _owned_part(2, LEAD_HOST_RUNTIME, state=OWNED, sequence=2))
+
+    async def _run() -> Any:
+        async def _grant_later() -> None:
+            await asyncio.sleep(0.06)
+            tracker.set_usable({2, 3})
+
+        grant_task = asyncio.create_task(_grant_later())
+        try:
+            lead = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_tmp")
+            return await resolve_stable_agent_id(lead, host, wait_timeout=0.5, poll_interval=0.01)
+        finally:
+            await grant_task
+
+    res = asyncio.run(_run())
+    assert res is not None
+    assert res.agent_id == persisted_id
+    assert res.action == "reused"
+
+    # Also verify that if partition 2 stays released/unowned past the bounded wait (never owned by another host),
+    # the host STILL keeps the persisted ID so sessions.open retries rather than minting a new ID.
+    tracker.set_usable({3})
+    tracker.set_record(2, _owned_part(2, LEAD_HOST_RUNTIME, state=RELEASED, reason="rebalanced", sequence=3))
+    lead_pending = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_tmp2")
+    res_pending = asyncio.run(
+        resolve_stable_agent_id(lead_pending, host, wait_timeout=0.04, poll_interval=0.01)
+    )
+    assert res_pending is not None
+    assert res_pending.agent_id == persisted_id
+    assert res_pending.action == "kept_pending_partition"
+
+
+def test_partition_owned_by_another_live_host_reassigns_retires_and_tracks_old_id(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C01: When another live host owns the persisted partition, atomically retire old ID, draw new ID, and record previous ID."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path))
+    persisted_id = draw_agent_id(TEAM, {1}, 8, prefix="lead")
+    slot = lead_identity_slot(LEAD_HOST_RUNTIME)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+    _save_snapshot(store, owner_agent_id=persisted_id, agent_type="TeamLead", task_id="task_moved_part")
+
+    # Partition 1 is now owned by another live host; this host owns partition 4.
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={4})
+    tracker.set_record(1, _owned_part(1, "worker-host-2", state=OWNED, reason="rebalanced", sequence=5))
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker)
+    lead_agent = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot")
+
+    with caplog.at_level(logging.WARNING):
+        res = asyncio.run(resolve_stable_agent_id(lead_agent, host, wait_timeout=0.05))
+
+    assert res is not None
+    assert res.action == "reassigned"
+    assert res.previous_agent_id == persisted_id
+    assert res.agent_id != persisted_id
+    assert agent_partition(TEAM, res.agent_id, 8) == 4
+    assert persisted_id in lead_agent._recovered_previous_agent_ids
+    assert "event=stable_agent_id_reassigned" in caplog.text
+
+    old_row = store.get_stable_agent_identity_by_agent_id(team_id=TEAM, agent_id=persisted_id)
+    new_row = store.get_stable_agent_identity(team_id=TEAM, identity_slot=slot)
+    assert old_row is not None and old_row.status == STABLE_IDENTITY_RETIRED and old_row.retired_at is not None
+    assert new_row is not None and new_row.status == STABLE_IDENTITY_ACTIVE and new_row.agent_id == res.agent_id
+
+
+def test_restore_saved_tasks_restores_own_work_first_without_adopting_gone_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C08 Option (a): Restarted worker restores its own snapshot first and leaves gone sibling's work untouched."""
+
+    calls: list[str] = []
+
+    class _OpsRuntime:
+        async def run(self, fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+    def _restore_own() -> dict[str, Any]:
+        calls.append("restore_own")
+        return {"task_count": 1, "top_level_task_ids": ["task_own"], "source_owner_agent_ids": ["worker_stable_1"]}
+
+    async def _unexpected_takeover(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("takeover")
+        raise AssertionError("Gone sibling takeover must not run when own saved work was restored.")
+
+    monkeypatch.setattr("custom_agents.runtime_recovery._take_over_saved_tasks", _unexpected_takeover)
+    agent = SimpleNamespace(
+        id="worker_stable_1",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _logger=logging.getLogger("test.restore"),
+        task_manager=SimpleNamespace(
+            operations_runtime=_OpsRuntime(),
+            restore_runtime_state=_restore_own,
+        ),
+    )
+
+    restored = asyncio.run(_restore_saved_tasks(agent, same_role_takeover_enabled=True))
+    assert restored is not None
+    assert restored["top_level_task_ids"] == ["task_own"]
+    assert calls == ["restore_own"]
+
+    # When an agent has NO own saved work (e.g. replacement worker or reassignment), takeover runs.
+    takeover_called = False
+
+    async def _takeover(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal takeover_called
+        takeover_called = True
+        return {"task_count": 1, "top_level_task_ids": ["task_sibling"]}
+
+    monkeypatch.setattr("custom_agents.runtime_recovery._take_over_saved_tasks", _takeover)
+    agent.task_manager.restore_runtime_state = lambda: None
+    restored_sibling = asyncio.run(_restore_saved_tasks(agent, same_role_takeover_enabled=True))
+    assert takeover_called is True
+    assert restored_sibling is not None and restored_sibling["top_level_task_ids"] == ["task_sibling"]
+
+
+def test_orphaned_work_takeover_defers_active_stable_agent_and_takes_over_retired(
+    lead: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A1 + C10: Active restarting configured worker is deferred; retired worker slot is taken over immediately."""
+
+    use_signed_contexts(monkeypatch)
+    lead.is_team_lead = True
+    lead.schedule_maintenance = {}
+    store = lead.task_manager.runtime_state_store
+    w_runtime = agent_host_runtime("Worker")
+    slot = worker_identity_slot(w_runtime, "Worker")
+    stable_worker_id = "worker_stable_res_1"
+
+    save_now = datetime.now(timezone.utc)
+    store.claim_or_get_stable_agent_identity(
+        team_id=lead.team_id,
+        identity_slot=slot,
+        host_runtime=w_runtime,
+        named_agent_type="Worker",
+        role=ROLE_WORKER,
+        candidate_agent_id=stable_worker_id,
+        now=save_now.isoformat(),
+    )
+    # Save unfinished work owned by the active configured stable worker (freshly updated, within grace).
+    held_work(lead, owner=stable_worker_id, signed=True, task_id="task_in_restart")
+
+    with caplog.at_level(logging.INFO):
+        started = asyncio.run(take_over_orphaned_work(lead, now=save_now + timedelta(seconds=30), clock=1.0))
+    assert started == 0
+    assert "event=orphaned_work_takeover_deferred_stable_agent" in caplog.text
+
+    # Retiring the removed configured slot immediately makes it eligible for orphaned_work_takeover.
+    retired = retire_removed_configured_slots(
+        lead,
+        active_slots=[],
+        now=(save_now + timedelta(seconds=35)).isoformat(),
+    )
+    assert len(retired) == 1
+    assert retired[0].agent_id == stable_worker_id
+    assert retired[0].status == STABLE_IDENTITY_RETIRED
+
+    started_after_retire = asyncio.run(
+        take_over_orphaned_work(lead, now=save_now + timedelta(seconds=40), clock=100.0)
+    )
+    assert started_after_retire == 1
+
+
+def test_b7_restarted_worker_with_stable_id_claims_own_retry_while_sibling_cannot(tmp_path: Path) -> None:
+    """A1 + B7: Restarted configured worker keeps stable agent_id and claims its own provider-overload retry; sibling cannot."""
+
+    settings = _storage_settings(tmp_path, "b7_retry.db")
+    runtime_store = RuntimeStateStore(storage_settings=settings)
+    schedule_store = ScheduleStore(
+        db_path=str(tmp_path / "b7_retry.db"),
+        storage_settings=settings,
+    )
+
+    w1_runtime = agent_host_runtime("Researcher#1")
+    w2_runtime = agent_host_runtime("Researcher#2")
+    w1_host = _FakeHost(TEAM, w1_runtime, _FakePartitionTracker(TEAM, w1_runtime, usable={0, 1}))
+    w2_host = _FakeHost(TEAM, w2_runtime, _FakePartitionTracker(TEAM, w2_runtime, usable={2, 3}))
+
+    worker1 = _make_agent(runtime_store, agent_type="Researcher", is_team_lead=False, initial_id="w1_init")
+    worker2 = _make_agent(runtime_store, agent_type="Researcher", is_team_lead=False, initial_id="w2_init")
+    res1 = asyncio.run(resolve_stable_agent_id(worker1, w1_host))
+    res2 = asyncio.run(resolve_stable_agent_id(worker2, w2_host))
+    assert res1 is not None and res2 is not None
+    worker1.id = res1.agent_id
+    worker2.id = res2.agent_id
+    assert worker1.id != worker2.id
+
+    # Worker 1 schedules a task_local provider-overload retry bound to claim_agent_id=worker1.id.
+    scope = schedule_claim_scope_for_agent(worker1, task_local=True)
+    assert scope["claim_agent_id"] == worker1.id
+    due_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    retry_msg = ScheduledMessage(
+        schedule_id="retry_overload_task_1",
+        payload=Task(
+            task_id="task_retry_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Retry after provider overload",
+        ),
+        payload_header=MessageHeader(from_agent_id=worker1.id, to_agent_id=worker1.id),
+        payload_meta=MessageMeta(msg_type=MessageMetaType.REQUEST),
+        repeat_count=1,
+        next_fire_at=due_at.isoformat(),
+        management_class=ScheduleManagementClass.SYSTEM,
+        claim_team_id=scope["claim_team_id"],
+        claim_named_agent_type=scope["claim_named_agent_type"],
+        claim_agent_id=scope["claim_agent_id"],
+    )
+    schedule_store.add(
+        retry_msg,
+        claim_team_id=scope["claim_team_id"],
+        claim_named_agent_type=scope["claim_named_agent_type"],
+        claim_agent_id=scope["claim_agent_id"],
+    )
+
+    # Sibling worker 2 (same named_agent_type, different stable agent_id) MUST NOT claim worker 1's retry.
+    sibling_claim = schedule_store.claim_next_due(
+        claimer_agent_id=worker2.id,
+        claimer_named_agent_type="Researcher",
+        claimer_team_id=TEAM,
+    )
+    assert sibling_claim is None
+
+    # Worker 1 restarts on its host -> keeps the exact same stable agent_id -> claims its own retry!
+    worker1_restarted = _make_agent(
+        runtime_store,
+        agent_type="Researcher",
+        is_team_lead=False,
+        initial_id="w1_restarted_tmp",
+    )
+    res1_restarted = asyncio.run(resolve_stable_agent_id(worker1_restarted, w1_host))
+    assert res1_restarted is not None
+    assert res1_restarted.agent_id == worker1.id
+    worker1_restarted.id = res1_restarted.agent_id
+
+    restarted_claim = schedule_store.claim_next_due(
+        claimer_agent_id=worker1_restarted.id,
+        claimer_named_agent_type="Researcher",
+        claimer_team_id=TEAM,
+    )
+    assert restarted_claim is not None
+    assert restarted_claim["schedule_id"] == "retry_overload_task_1"
+    assert restarted_claim["claim_agent_id"] == worker1.id
+
+
+def test_restart_with_same_stable_agent_id_mints_fresh_session_id(tmp_path: Path) -> None:
+    """A1: Reopening sessions.open across restarts keeps agent_id identical and mints a fresh session_id."""
+
+    from tests.test_team_services_sessions import _Records, _open, _service
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "sessions.db"))
+    tracker = _FakePartitionTracker(TEAM, "lead-host", usable={0, 1, 2, 3})
+    host = _FakeHost(TEAM, "lead-host", tracker)
+
+    worker_run1 = _make_agent(store, agent_type="researcher", is_team_lead=False, initial_id="w_run1")
+    r1 = asyncio.run(resolve_stable_agent_id(worker_run1, host))
+    assert r1 is not None
+
+    records = _Records([], default_owner="lead-host")
+    sessions = _service(records)
+    open1 = asyncio.run(sessions.open(_open(r1.agent_id, "researcher", team=TEAM)))
+    assert open1["outcome"] == "ok"
+    session1 = open1["session"]["body"]["session"]
+
+    # Restart worker -> keeps exact same agent_id, receives fresh session_id.
+    worker_run2 = _make_agent(store, agent_type="researcher", is_team_lead=False, initial_id="w_run2")
+    r2 = asyncio.run(resolve_stable_agent_id(worker_run2, host))
+    assert r2 is not None
+    assert r2.agent_id == r1.agent_id
+
+    open2 = asyncio.run(sessions.open(_open(r2.agent_id, "researcher", team=TEAM)))
+    assert open2["outcome"] == "ok"
+    session2 = open2["session"]["body"]["session"]
+    assert session2 != session1
+    assert open2["session"]["body"]["agent"] == r1.agent_id

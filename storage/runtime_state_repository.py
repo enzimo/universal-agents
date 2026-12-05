@@ -91,6 +91,26 @@ class RuntimeTaskCancellationRow:
     cancelled_at: str
 
 
+STABLE_IDENTITY_ACTIVE = "active"
+STABLE_IDENTITY_RETIRED = "retired"
+
+
+@dataclass(frozen=True)
+class StableAgentIdentityRow:
+    """Persisted stable ``agent_id`` bound to one configured agent slot (11A.6)."""
+
+    team_id: str
+    agent_id: str
+    identity_slot: str
+    host_runtime: str
+    named_agent_type: str
+    role: str
+    status: str
+    created_at: str
+    updated_at: str
+    retired_at: Optional[str] = None
+
+
 @dataclass(frozen=True)
 class HeldTaskRecords:
     """One holder's saved records of one task, read without assembling its whole snapshot.
@@ -259,6 +279,68 @@ class RuntimeStateRepository(Protocol):
         team_id: str,
         task_id: str,
     ) -> Optional[RuntimeTaskCancellationRow]: ...
+
+    def get_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+    ) -> Optional[StableAgentIdentityRow]: ...
+
+    def get_stable_agent_identity_by_agent_id(
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+    ) -> Optional[StableAgentIdentityRow]: ...
+
+    def list_stable_agent_identities(
+        self,
+        *,
+        team_id: str,
+        status: Optional[str] = None,
+    ) -> List[StableAgentIdentityRow]: ...
+
+    def claim_or_get_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        host_runtime: str,
+        named_agent_type: str,
+        role: str,
+        candidate_agent_id: str,
+        now: Optional[str] = None,
+    ) -> StableAgentIdentityRow: ...
+
+    def reassign_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        host_runtime: str,
+        named_agent_type: str,
+        role: str,
+        new_agent_id: str,
+        now: Optional[str] = None,
+    ) -> tuple[Optional[StableAgentIdentityRow], StableAgentIdentityRow]: ...
+
+    def retire_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        now: Optional[str] = None,
+    ) -> Optional[StableAgentIdentityRow]: ...
+
+    def retire_unconfigured_stable_agent_identities(
+        self,
+        *,
+        team_id: str,
+        active_slots: Sequence[str],
+        role: str = "worker",
+        now: Optional[str] = None,
+    ) -> List[StableAgentIdentityRow]: ...
 
 
 class _RelationalRuntimeStateRepository:
@@ -736,6 +818,36 @@ class _RelationalRuntimeStateRepository:
                     """
                     CREATE INDEX IF NOT EXISTS idx_runtime_task_cancellations_command
                     ON runtime_task_cancellations(team_id, command_id)
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS agent_stable_identities (
+                        team_id TEXT NOT NULL,
+                        agent_id TEXT NOT NULL,
+                        identity_slot TEXT NOT NULL,
+                        host_runtime TEXT NOT NULL,
+                        named_agent_type TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        retired_at TEXT,
+                        PRIMARY KEY (team_id, agent_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_stable_identities_active_slot
+                    ON agent_stable_identities(team_id, identity_slot)
+                    WHERE status = 'active'
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_agent_stable_identities_team_status
+                    ON agent_stable_identities(team_id, status, identity_slot)
                     """
                 )
                 conn.commit()
@@ -1915,6 +2027,347 @@ class _RelationalRuntimeStateRepository:
             unique_owner_ids,
         )
 
+    def _connect_durable(self) -> Any:
+        return self._connect()
+
+    @staticmethod
+    def _row_to_stable_identity(row: Sequence[Any]) -> StableAgentIdentityRow:
+        return StableAgentIdentityRow(
+            team_id=str(row[0]),
+            agent_id=str(row[1]),
+            identity_slot=str(row[2]),
+            host_runtime=str(row[3]),
+            named_agent_type=str(row[4]),
+            role=str(row[5]),
+            status=str(row[6]),
+            created_at=str(row[7]),
+            updated_at=str(row[8]),
+            retired_at=str(row[9]) if row[9] is not None else None,
+        )
+
+    def get_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+    ) -> Optional[StableAgentIdentityRow]:
+        b = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND identity_slot = {b} AND status = {b}
+                """,
+                (team_id, identity_slot, STABLE_IDENTITY_ACTIVE),
+            ).fetchone()
+        return None if row is None else self._row_to_stable_identity(row)
+
+    def get_stable_agent_identity_by_agent_id(
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+    ) -> Optional[StableAgentIdentityRow]:
+        b = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND agent_id = {b}
+                """,
+                (team_id, agent_id),
+            ).fetchone()
+        return None if row is None else self._row_to_stable_identity(row)
+
+    def list_stable_agent_identities(
+        self,
+        *,
+        team_id: str,
+        status: Optional[str] = None,
+    ) -> List[StableAgentIdentityRow]:
+        b = self._dialect.bind
+        query = (
+            "SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type, "
+            "role, status, created_at, updated_at, retired_at "
+            f"FROM agent_stable_identities WHERE team_id = {b}"
+        )
+        params: list[Any] = [team_id]
+        if status is not None:
+            query += f" AND status = {b}"
+            params.append(status)
+        query += " ORDER BY identity_slot ASC, created_at ASC"
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        return [self._row_to_stable_identity(r) for r in rows]
+
+    def claim_or_get_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        host_runtime: str,
+        named_agent_type: str,
+        role: str,
+        candidate_agent_id: str,
+        now: Optional[str] = None,
+    ) -> StableAgentIdentityRow:
+        """Atomically persist ``candidate_agent_id`` once for ``identity_slot`` or return the existing active row."""
+
+        ts = now or datetime.now(timezone.utc).isoformat()
+        b = self._dialect.bind
+        with self._connect_durable() as conn:
+            self._begin_recovery(conn)
+            existing = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND identity_slot = {b} AND status = {b}
+                {self._recovery_lock_clause}
+                """,
+                (team_id, identity_slot, STABLE_IDENTITY_ACTIVE),
+            ).fetchone()
+            if existing is not None:
+                conn.commit()
+                return self._row_to_stable_identity(existing)
+            conn.execute(
+                f"""
+                INSERT INTO agent_stable_identities (
+                    team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                    role, status, created_at, updated_at, retired_at
+                )
+                VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, NULL)
+                """,
+                (
+                    team_id,
+                    candidate_agent_id,
+                    identity_slot,
+                    host_runtime,
+                    named_agent_type,
+                    role,
+                    STABLE_IDENTITY_ACTIVE,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.commit()
+        return StableAgentIdentityRow(
+            team_id=team_id,
+            agent_id=candidate_agent_id,
+            identity_slot=identity_slot,
+            host_runtime=host_runtime,
+            named_agent_type=named_agent_type,
+            role=role,
+            status=STABLE_IDENTITY_ACTIVE,
+            created_at=ts,
+            updated_at=ts,
+            retired_at=None,
+        )
+
+    def reassign_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        host_runtime: str,
+        named_agent_type: str,
+        role: str,
+        new_agent_id: str,
+        now: Optional[str] = None,
+    ) -> tuple[Optional[StableAgentIdentityRow], StableAgentIdentityRow]:
+        """Atomically retire the active row for ``identity_slot`` and store ``new_agent_id`` (C01)."""
+
+        ts = now or datetime.now(timezone.utc).isoformat()
+        b = self._dialect.bind
+        with self._connect_durable() as conn:
+            self._begin_recovery(conn)
+            existing = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND identity_slot = {b} AND status = {b}
+                {self._recovery_lock_clause}
+                """,
+                (team_id, identity_slot, STABLE_IDENTITY_ACTIVE),
+            ).fetchone()
+            retired_row: Optional[StableAgentIdentityRow] = None
+            if existing is not None:
+                prev = self._row_to_stable_identity(existing)
+                if prev.agent_id == new_agent_id:
+                    conn.commit()
+                    return None, prev
+                conn.execute(
+                    f"""
+                    UPDATE agent_stable_identities
+                    SET status = {b}, updated_at = {b}, retired_at = {b}
+                    WHERE team_id = {b} AND agent_id = {b} AND status = {b}
+                    """,
+                    (
+                        STABLE_IDENTITY_RETIRED,
+                        ts,
+                        ts,
+                        team_id,
+                        prev.agent_id,
+                        STABLE_IDENTITY_ACTIVE,
+                    ),
+                )
+                retired_row = StableAgentIdentityRow(
+                    team_id=prev.team_id,
+                    agent_id=prev.agent_id,
+                    identity_slot=prev.identity_slot,
+                    host_runtime=prev.host_runtime,
+                    named_agent_type=prev.named_agent_type,
+                    role=prev.role,
+                    status=STABLE_IDENTITY_RETIRED,
+                    created_at=prev.created_at,
+                    updated_at=ts,
+                    retired_at=ts,
+                )
+            conn.execute(
+                f"""
+                INSERT INTO agent_stable_identities (
+                    team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                    role, status, created_at, updated_at, retired_at
+                )
+                VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, NULL)
+                """,
+                (
+                    team_id,
+                    new_agent_id,
+                    identity_slot,
+                    host_runtime,
+                    named_agent_type,
+                    role,
+                    STABLE_IDENTITY_ACTIVE,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.commit()
+        new_row = StableAgentIdentityRow(
+            team_id=team_id,
+            agent_id=new_agent_id,
+            identity_slot=identity_slot,
+            host_runtime=host_runtime,
+            named_agent_type=named_agent_type,
+            role=role,
+            status=STABLE_IDENTITY_ACTIVE,
+            created_at=ts,
+            updated_at=ts,
+            retired_at=None,
+        )
+        return retired_row, new_row
+
+    def retire_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        now: Optional[str] = None,
+    ) -> Optional[StableAgentIdentityRow]:
+        """Mark the active stable identity for ``identity_slot`` retired."""
+
+        ts = now or datetime.now(timezone.utc).isoformat()
+        b = self._dialect.bind
+        with self._connect_durable() as conn:
+            self._begin_recovery(conn)
+            existing = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND identity_slot = {b} AND status = {b}
+                {self._recovery_lock_clause}
+                """,
+                (team_id, identity_slot, STABLE_IDENTITY_ACTIVE),
+            ).fetchone()
+            if existing is None:
+                conn.commit()
+                return None
+            prev = self._row_to_stable_identity(existing)
+            conn.execute(
+                f"""
+                UPDATE agent_stable_identities
+                SET status = {b}, updated_at = {b}, retired_at = {b}
+                WHERE team_id = {b} AND agent_id = {b} AND status = {b}
+                """,
+                (STABLE_IDENTITY_RETIRED, ts, ts, team_id, prev.agent_id, STABLE_IDENTITY_ACTIVE),
+            )
+            conn.commit()
+        return StableAgentIdentityRow(
+            team_id=prev.team_id,
+            agent_id=prev.agent_id,
+            identity_slot=prev.identity_slot,
+            host_runtime=prev.host_runtime,
+            named_agent_type=prev.named_agent_type,
+            role=prev.role,
+            status=STABLE_IDENTITY_RETIRED,
+            created_at=prev.created_at,
+            updated_at=ts,
+            retired_at=ts,
+        )
+
+    def retire_unconfigured_stable_agent_identities(
+        self,
+        *,
+        team_id: str,
+        active_slots: Sequence[str],
+        role: str = "worker",
+        now: Optional[str] = None,
+    ) -> List[StableAgentIdentityRow]:
+        """Retire active stable identities of ``role`` whose slots are no longer configured (C10)."""
+
+        ts = now or datetime.now(timezone.utc).isoformat()
+        keep = set(active_slots)
+        b = self._dialect.bind
+        retired: List[StableAgentIdentityRow] = []
+        with self._connect_durable() as conn:
+            self._begin_recovery(conn)
+            rows = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND role = {b} AND status = {b}
+                ORDER BY identity_slot ASC
+                {self._recovery_lock_clause}
+                """,
+                (team_id, role, STABLE_IDENTITY_ACTIVE),
+            ).fetchall()
+            for raw in rows:
+                prev = self._row_to_stable_identity(raw)
+                if prev.identity_slot in keep:
+                    continue
+                conn.execute(
+                    f"""
+                    UPDATE agent_stable_identities
+                    SET status = {b}, updated_at = {b}, retired_at = {b}
+                    WHERE team_id = {b} AND agent_id = {b} AND status = {b}
+                    """,
+                    (STABLE_IDENTITY_RETIRED, ts, ts, team_id, prev.agent_id, STABLE_IDENTITY_ACTIVE),
+                )
+                retired.append(
+                    StableAgentIdentityRow(
+                        team_id=prev.team_id,
+                        agent_id=prev.agent_id,
+                        identity_slot=prev.identity_slot,
+                        host_runtime=prev.host_runtime,
+                        named_agent_type=prev.named_agent_type,
+                        role=prev.role,
+                        status=STABLE_IDENTITY_RETIRED,
+                        created_at=prev.created_at,
+                        updated_at=ts,
+                        retired_at=ts,
+                    )
+                )
+            conn.commit()
+        return retired
+
 
 class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):
     """SQLite lifecycle and database-specific operations."""
@@ -1940,6 +2393,11 @@ class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):
         # its commits are flushed before each send (storage.sqlite_connection,
         # "Flushing before sending").
         return connect_sqlite(self._db_path, logger=self._logger, defer_flush=True)
+
+    def _connect_durable(self) -> sqlite3.Connection:
+        # Stable agent identities are rare writes that must be durable on disk
+        # immediately (synchronous=FULL) before any session or recovery runs.
+        return connect_sqlite(self._db_path, logger=self._logger, defer_flush=False)
 
 
     def _begin_recovery(self, conn: sqlite3.Connection | PostgresConnection) -> None:

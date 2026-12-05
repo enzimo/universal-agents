@@ -1,4 +1,13 @@
-"""Restart and role-takeover recovery helpers for UniversalAgent."""
+"""Restart and role-takeover recovery helpers for UniversalAgent.
+
+With stable agent IDs (11A.6, ``custom_agents.stable_agent_identity``), a restarting
+configured agent keeps its persisted ``agent_id`` and restores its own saved work first
+(``_restore_saved_tasks``, C08 Option a). Same-role takeover, gone-lead discovery, and
+gone-lead inbox drains remain strictly for:
+- one-time upgrade from legacy pre-Phase-4 random per-launch IDs;
+- partition-loss reassignment when another live host owns the persisted ID's partition;
+- ephemeral pool/scheduled workers and permanently retired/gone agents (C10).
+"""
 
 from __future__ import annotations
 
@@ -1369,33 +1378,39 @@ class RuntimeRecoveryStartFailed(RuntimeError):
 async def _restore_saved_tasks(
     agent: Any, same_role_takeover_enabled: bool, *, last_attempt: bool = False
 ) -> Optional[Dict[str, Any]]:
-    """Adopt the saved work of gone agents of this type, else restore this agent's own.
+    """Restore this agent's own saved work first; if none, adopt gone agents' work (C08 Option a).
+
+    With stable agent IDs, a restarted configured agent keeps its own ``agent_id`` and
+    restores its own snapshot directly inside its custody transaction, leaving unrelated
+    gone siblings' work to ``orphaned_work_takeover``'s replacement series. When this agent
+    has no saved work of its own (e.g. a freshly spawned replacement, one-time upgrade, or
+    partition-loss reassignment), ``_take_over_saved_tasks`` adopts gone owners' work.
 
     On the last attempt a conflict is final: a contested takeover is skipped
     (``event=role_takeover_lost_race``) and a conflict on the agent's own work
     stops the start (``RuntimeRecoveryStartFailed``).
     """
-    restored_runtime = None
+    try:
+        restored_own: Optional[Dict[str, Any]] = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.restore_runtime_state,
+        )
+    except RuntimeRecoveryConflict as conflict:
+        if not last_attempt:
+            raise
+        agent._logger.error(
+            "This agent's own saved work changed again while it was restored; the agent does not start. "
+            "event=runtime_recovery_conflict_start_failed agent_id=%s team_id=%s named_agent_type=%s error=%s",
+            agent.id,
+            agent.team_id,
+            agent.named_agent_type,
+            conflict,
+        )
+        raise RuntimeRecoveryStartFailed(agent.id, agent.team_id, agent.named_agent_type) from conflict
+    if restored_own:
+        return restored_own
     if same_role_takeover_enabled:
-        restored_runtime = await _take_over_saved_tasks(agent, last_attempt=last_attempt)
-    if not restored_runtime:
-        try:
-            restored_runtime = await agent.task_manager.operations_runtime.run(
-                agent.task_manager.restore_runtime_state,
-            )
-        except RuntimeRecoveryConflict as conflict:
-            if not last_attempt:
-                raise
-            agent._logger.error(
-                "This agent's own saved work changed again while it was restored; the agent does not start. "
-                "event=runtime_recovery_conflict_start_failed agent_id=%s team_id=%s named_agent_type=%s error=%s",
-                agent.id,
-                agent.team_id,
-                agent.named_agent_type,
-                conflict,
-            )
-            raise RuntimeRecoveryStartFailed(agent.id, agent.team_id, agent.named_agent_type) from conflict
-    return restored_runtime
+        return await _take_over_saved_tasks(agent, last_attempt=last_attempt)
+    return None
 
 
 async def _restore_with_one_retry(agent: Any, same_role_takeover_enabled: bool) -> Optional[Dict[str, Any]]:

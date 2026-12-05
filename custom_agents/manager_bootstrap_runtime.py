@@ -291,6 +291,17 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
 
     note_trusted_cleanups_at_start(agent)
     ensure_internal_improvement_schedule_for_manager(agent)
+    try:
+        from custom_agents.stable_agent_identity import retire_removed_configured_slots
+
+        retire_removed_configured_slots(agent)
+    except Exception:
+        agent._logger.warning(
+            "[%s] Could not reconcile configured startup worker stable identities at bootstrap. "
+            "event=stable_agent_id_bootstrap_retire_failed",
+            agent.id,
+            exc_info=True,
+        )
     config = dict(getattr(agent, "bootstrap_config", {}) or {})
     if not config:
         return ManagerBootstrapResult(None, ())

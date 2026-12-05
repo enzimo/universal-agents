@@ -1,4 +1,13 @@
-"""Hand a dead agent's unfinished work to a new agent of the same type.
+"""Hand a permanently retired or gone agent's unfinished work to a new agent of the same type.
+
+With stable agent IDs (11A.6, ``custom_agents.stable_agent_identity``), configured startup
+agents keep their ``agent_id`` across restarts and reclaim their own saved work directly.
+Orphaned-work takeover stays strictly for permanently retired/gone agents and ephemeral
+workers: an active (non-retired) configured stable identity whose latest proof of life is
+within ``owner_gone_after_seconds`` is deferred so a brief restart is never stolen by an
+ephemeral replacement. Configured slots removed from configuration are retired at startup
+(``stable_agent_identity.retire_removed_configured_slots``) so their work is taken over
+without waiting.
 
 Why: an agent's saved work (``active_task_runtime``) is adopted only by an agent
 of the same team and type when that agent starts (``runtime_recovery``). On-demand
@@ -83,11 +92,13 @@ from custom_messages.contracts.schedule_worker_v1 import AgentLaunchV1
 from custom_agents.agent_liveness import (
     LivenessPurpose,
     latest_launch,
+    owner_gone_after,
     owner_liveness,
     parse_utc,
     retain_decisions,
 )
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, AgentLaunchRepository
+from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE
 from custom_agents.contract_drain_state import is_contract_draining
 
 logger = logging.getLogger(__name__)
@@ -218,6 +229,10 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
         )
         if not liveness.gone:
             continue
+        alive_at = _latest(parse_utc(row.updated_at), liveness.last_seen)
+        if _is_restarting_active_stable_agent(agent, row.owner_agent_id, alive_at, now):
+            _log_deferred_stable_agent(agent, row.owner_agent_id, agent_type, [r.task_id for r in unfinished])
+            continue
         person = _person_for(agent, row.owner_agent_id, unfinished, launches)
         found.append(
             {
@@ -227,7 +242,7 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
                 "tasks": len(unfinished),
                 "task_ids": [record.task_id for record in unfinished],
                 # Its latest proof of life: last save or last heartbeat (what a give-up covers).
-                "alive_at": _latest(parse_utc(row.updated_at), liveness.last_seen),
+                "alive_at": alive_at,
                 "attempts": _attempt_records(agent, row.owner_agent_id, person, by_id),
             }
         )
@@ -248,6 +263,47 @@ def _launch_takeover(agent: Any, owner: dict[str, Any], attempt: int) -> Any:
         source="delegation",
         idle_ttl_seconds=service.default_idle_ttl(owner["agent_type"]),
         join_pending=True,
+    )
+
+
+def _is_restarting_active_stable_agent(
+    agent: Any,
+    owner_agent_id: str,
+    alive_at: datetime | None,
+    now: datetime,
+) -> bool:
+    """Whether ``owner_agent_id`` is an active configured stable agent within its restart window."""
+
+    lookup = getattr(agent.task_manager.runtime_state_store, "get_stable_agent_identity_by_agent_id", None)
+    if not callable(lookup) or not getattr(agent, "team_id", None):
+        return False
+    identity = lookup(team_id=agent.team_id, agent_id=owner_agent_id)
+    if identity is None or identity.status != STABLE_IDENTITY_ACTIVE:
+        return False
+    if alive_at is None:
+        return False
+    return (now - alive_at) < owner_gone_after(agent)
+
+
+def _log_deferred_stable_agent(
+    agent: Any,
+    owner_agent_id: str,
+    agent_type: str,
+    task_ids: Sequence[str],
+) -> None:
+    memory: dict[str, _OwnerMemory] | None = getattr(agent, "_orphaned_work_takeovers", None)
+    if memory is None:
+        memory = {}
+        agent._orphaned_work_takeovers = memory
+    _log_once(
+        memory.setdefault(owner_agent_id, _OwnerMemory()),
+        "deferred:stable_agent",
+        agent._logger.info,
+        "Deferred orphaned-work takeover for an active configured stable agent within its restart grace. "
+        "event=orphaned_work_takeover_deferred_stable_agent owner_agent_id=%s agent_type=%s task_ids=%s",
+        owner_agent_id,
+        agent_type,
+        list(task_ids),
     )
 
 
