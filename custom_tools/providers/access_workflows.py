@@ -366,15 +366,19 @@ def _submit_changes(batch: _Batch, reason: str) -> tuple[list[dict[str, Any]], l
     created_waiting: list[str] = []
     for proposal in batch.proposals:
         existing = made[proposal.change_id]
-        request = existing or batch.requests.submit_change(
-            requester=batch.acting.agent,
-            person=batch.acting.person,
-            proposal=proposal,
-            reason=str(reason).strip(),
-            task_id=batch.acting.task_id,
-            conversation_id=getattr(meta, "conversation_id", None),
-            tool_use_id=batch.tool_use_id,
-        ).request
+        if existing is not None:
+            batch.requests.notify_stored(existing)
+            request = existing
+        else:
+            request = batch.requests.submit_change(
+                requester=batch.acting.agent,
+                person=batch.acting.person,
+                proposal=proposal,
+                reason=str(reason).strip(),
+                task_id=batch.acting.task_id,
+                conversation_id=getattr(meta, "conversation_id", None),
+                tool_use_id=batch.tool_use_id,
+            ).request
         if existing is None and request is not None and request.status is AccessRequestStatus.WAITING:
             created_waiting.append(request.request_id)
         entries.append(

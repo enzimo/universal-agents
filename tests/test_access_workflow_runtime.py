@@ -452,3 +452,68 @@ def test_custody_move_request_access_workflow_approvals_reverse_race_rebinds_and
     )
     still_waiting = store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING)
     assert {item.request_id for item in still_waiting} == r1_ids
+
+
+@pytest.mark.parametrize("via", ["batch", "apply_change"])
+def test_f5_change_reuse_after_transient_link_failure_relinks_and_blocks_on_deny(
+    lead, changes, monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    """F5: reusing an existing CHANGE request in request_access_workflow_approvals or apply_change calls
+    notify_stored, self-healing a transient link failure so a later denial closes the step and blocks completion."""
+
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
+    from storage.access_workflow_repository import WorkflowConflict
+
+    workflow_id, ids, _call1, _wait1 = start_batch(lead, changes)
+    wf_svc = workflow_service_for(lead)
+    r1_by_change = {item.change.change_id: item.request_id for item in store(lead).list_requests(TEAM)}
+    r1_id = r1_by_change[ids[0]]
+    assert wf_svc.repository.get(workflow_id).step("specialist").request_ids == (r1_id,)
+
+    # Custody move withdraws R1a/R1b.
+    old_id = lead.id
+    access_runtime.withdraw_waiting_requests(lead, task_id="task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    lead.id = f"{old_id}-new-holder"
+
+    # First submission of the replacement hits a transient link_request error (swallowed by AccessRequests._stored).
+    orig_link = wf_svc.link_request
+    fail_once = {"done": False}
+
+    def _flaky_link(req, *, context_id):
+        if req.change is not None and req.change.change_id == ids[0] and not fail_once["done"]:
+            fail_once["done"] = True
+            raise RuntimeError("transient workflow store error")
+        return orig_link(req, context_id=context_id)
+
+    monkeypatch.setattr(wf_svc, "link_request", _flaky_link)
+    if via == "batch":
+        first_try = batch(lead, workflow_id, [ids[0]], ToolCall("tooluse-f5-first"))
+        assert first_try["status"] == "waiting"
+    else:
+        first_try = apply(lead, ids[0], "tooluse-f5-first")
+        assert first_try["status"] == "waiting"
+
+    [r2] = store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert r2.request_id != r1_id
+    # Transient error left R1 on the step and R2 unlinked.
+    assert wf_svc.repository.get(workflow_id).step("specialist").request_ids == (r1_id,)
+
+    # Retry reuses R2 and calls notify_stored -> R2 swaps R1 out of the step.
+    if via == "batch":
+        retry = batch(lead, workflow_id, [ids[0]], ToolCall("tooluse-f5-retry"))
+        assert retry["status"] == "waiting"
+    else:
+        retry = apply(lead, ids[0], "tooluse-f5-retry")
+        assert retry["status"] == "waiting"
+    assert wf_svc.repository.get(workflow_id).step("specialist").request_ids == (r2.request_id,)
+
+    # Denying R2 now blocks the step and refuses completion.
+    people_side(lead).decide(r2.request_id, OWNER, AccessReviewChoice.DENY)
+    wf_now = wf_svc.repository.get(workflow_id)
+    assert wf_now is not None
+    with pytest.raises(WorkflowConflict):
+        wf_svc.progress(wf_now, WorkflowProgressV2(step_id="specialist", state="complete", summary="Done"))
+    wf_blocked = wf_svc.repository.get(workflow_id)
+    assert wf_blocked is not None
+    assert wf_blocked.step("specialist").blocked_by_person is True
+    assert wf_blocked.step("specialist").state is WorkflowStepState.FAILED

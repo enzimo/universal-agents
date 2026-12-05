@@ -679,11 +679,16 @@ async def _waiting_on_request(storage, tmp_path):
 
 
 def _restarted(worker):
-    """The same worker type after a restart: a new agent id holding the same tasks."""
+    """The same worker type after a restart: a new agent id taking over the saved tasks and custody."""
     import asyncio
 
+    restarted_id = "agent-WebResearchAgent-after-restart"
+    manager = TaskManager(storage_settings=worker.task_manager.storage_settings)
+    manager.set_owner_identity(restarted_id, worker.named_agent_type, worker.team_id, worker.named_agent_type)
+    assert manager.restore_runtime_state_for_owner_ids([worker.id]) is not None
     restarted = SimpleNamespace(**vars(worker))
-    restarted.id = "agent-WebResearchAgent-after-restart"
+    restarted.id = restarted_id
+    restarted.task_manager = manager
     restarted._should_exit = asyncio.Event()
     restarted._pending_work_task = None
     restarted._continue_pending_work = AsyncMock()
@@ -703,13 +708,13 @@ async def test_a_decision_made_while_the_agent_restarted_still_resumes_its_task(
     # Still undecided: the request is pointed at the new agent, the task keeps waiting.
     assert await access_request_runtime.resume_decided_access_waits(restarted, now=1.0) == 0
     assert store.get_request(request_id).requester_agent_id == restarted.id
-    assert worker.task_manager.get_task_info(task_id).state == ProgressState.WAITING
+    assert restarted.task_manager.get_task_info(task_id).state == ProgressState.WAITING
     assert await access_request_runtime.resume_decided_access_waits(restarted, now=30.0) == 0  # paced
 
     access_runtime.runtime_requests(restarted).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     assert await access_request_runtime.resume_decided_access_waits(restarted, now=100.0) == 1
-    assert get_human_interaction_blocker(worker.task_manager, task_id) is None
-    assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(restarted.task_manager, task_id) is None
+    assert restarted.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     await asyncio.sleep(0)
     restarted._continue_pending_work.assert_awaited()  # queued, not run inside the scheduler pass
     assert await access_request_runtime.resume_decided_access_waits(restarted, now=200.0) == 0
@@ -722,9 +727,9 @@ async def test_a_notice_reaches_the_restarted_agent_of_the_same_type(storage, tm
     access_runtime.runtime_requests(restarted).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     message = AccessRequestResolvedV1(message_id="m2", team_id=TEAM, request_id=request_id)
     await access_request_runtime.handle_access_request_resolved(restarted, message=message)
-    assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    assert restarted.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
 
-    other_type = _restarted(worker)
+    other_type = SimpleNamespace(**vars(restarted))
     other_type.named_agent_type = "PersonalAdminAgent"
     assert access_request_runtime._decided_request(other_type, message) is None
 

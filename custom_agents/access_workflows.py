@@ -24,7 +24,8 @@ when it is linked (such as a retry that rebinds it or setup-run recovery)
 closes its step if it was denied, and is recorded as a person's approval if a
 person granted it; withdrawn requests are not linked. When a retry or task
 custody move replaces a superseded or custody-moved withdrawn access or change
-request with a new one, linking the replacement swaps the withdrawn id out of
+request with a new one (matching change plans by ``plan_digest``), linking the
+replacement swaps the withdrawn id out of
 its open step (or unassigned list) in the same save based on durable
 access-store state so a crash or transient store failure between withdrawal and
 linking self-heals when the new holder asks again. When a retry or new holder
@@ -367,7 +368,7 @@ def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependenci
         return (
             "task_moved_to_another_agent",
             "The task moved to another agent, so the earlier request was withdrawn. "
-            "The new agent will ask again if it still needs this access.",
+            "The new agent will ask again if it still needs it.",
         )
     return (
         "agent_work_remaining",

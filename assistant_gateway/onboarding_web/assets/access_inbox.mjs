@@ -281,7 +281,7 @@ export function reviewCardModel(review, formatTime = localTime) {
 }
 
 const TASK_MOVED_WITHDRAWAL_EXPLANATION =
-  "The task moved to another agent, which asks again if it still needs this access. No access was given.";
+  "The task moved to another agent, which asks again if it still needs this. Nothing was approved.";
 
 function withdrawnExplanation(review, fallback) {
   return text(review && review.withdrawal_reason) === "task_moved"

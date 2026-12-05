@@ -186,20 +186,21 @@ omitted with `setup_superseded` so the final work step is not blocked by steps
 the replacement run no longer asks for. If the retried call matches the waiting
 setup run, it reuses that run and its open cards directly.
 
-When a task moves to another agent while waiting on an access or change
-request, the previous holder withdraws its waiting card with a custody-move
-reason so only one live card stays in the Inbox (guarded so a late release
-cannot withdraw a request already taken over by the new holder). When the new
-holder asks again for the same access or the same kind of staged change,
-trusted code swaps the replacement request onto the open workflow step (or
+When a task moves to another agent while waiting on an access or staged-change
+request, the previous agent withdraws its waiting request, noting that the task
+moved, so only one live card stays in the Inbox (guarded so a late release
+cannot withdraw a request already taken over by the new agent). When the new
+agent asks again for the same access or the same staged change plan, the
+replacement request takes the old one's place on the open workflow step (or
 clears the stale card if the access is already held), including re-attaching
-open steps in `set_up_tools` when an earlier setup run stopped solely from
-that custody move. The step completes when the replacement is approved (and
-applied, for a change) and closes when it is denied. If the new holder never
-asks again, the open step shows **Withdrawn: the task moved to another agent**
-(and any earlier chat card says the task moved to another agent) without
-blocking completion. Unrelated withdrawals—an ended task, a request withdrawn
-by a person, or a denied request—keep blocking the step as before.
+open steps in `set_up_tools` and closing unneeded leftover steps when an
+earlier setup run stopped from that move. The step completes when the
+replacement is approved (and applied, for a change) and closes when it is
+denied. If the new agent never asks again, the open step shows **Withdrawn: the
+task moved to another agent** (and any earlier chat card says the task moved to
+another agent) without blocking completion. Unrelated withdrawals—such as an
+ended task or a request withdrawn by a person—keep blocking the step as before.
+A denied request closes the step.
 
 A task cannot finish while its plan has unfinished steps. Its
 first answer for each saved state of the plan is held back, and the task runs

@@ -1852,14 +1852,16 @@ class AccessRepository:
     def rebind_requests(
         self, team_id: str, request_ids: list[str], *, agent_type: str, to_agent_id: str
     ) -> list[str]:
-        """Point requests at the agent that now holds their task; the ids changed.
+        """Point waiting requests at the agent that now holds their task; the ids changed.
 
         An agent's id is new after every restart, and a restarted agent of the
         same type takes over its predecessor's tasks (``runtime_recovery``).
-        Decision notices are addressed to ``requester_agent_id``, so requests
-        follow the task. Only requests made by the same agent type move, and
-        each row is compare-and-set on its stored payload so a concurrent
-        decision is not overwritten. Returns the ids that moved.
+        Decision notices are addressed to ``requester_agent_id``, so waiting
+        requests follow the task. Only ``WAITING`` requests made by the same
+        agent type move (withdrawn and already-decided rows keep their original
+        requester attribution), and each row is compare-and-set on its stored
+        status and payload so a concurrent decision or withdrawal is never
+        overwritten. Returns the ids that moved.
         """
 
         p = self.dialect.bind
@@ -1868,14 +1870,15 @@ class AccessRepository:
             conn.begin_write()
             for request_id in request_ids:
                 row = conn.execute(
-                    f"SELECT payload_json FROM access_requests WHERE request_id={p} AND team_id={p}",
+                    f"SELECT status, payload_json FROM access_requests WHERE request_id={p} AND team_id={p}",
                     (request_id, team_id),
                 ).fetchone()
-                if row is None:
+                if row is None or row[0] != AccessRequestStatus.WAITING.value:
                     continue
-                request = AccessRequestV1.model_validate_json(row[0])
+                request = AccessRequestV1.model_validate_json(row[1])
                 if (
-                    request.requester_agent_type != agent_type
+                    request.status is not AccessRequestStatus.WAITING
+                    or request.requester_agent_type != agent_type
                     or not request.requester_agent_id
                     or request.requester_agent_id == to_agent_id
                 ):
@@ -1883,8 +1886,8 @@ class AccessRepository:
                 updated = request.model_copy(update={"requester_agent_id": to_agent_id})
                 cursor = conn.execute(
                     f"UPDATE access_requests SET payload_json={p} "
-                    f"WHERE request_id={p} AND payload_json={p}",
-                    (updated.model_dump_json(), request_id, row[0]),
+                    f"WHERE request_id={p} AND status={p} AND payload_json={p}",
+                    (updated.model_dump_json(), request_id, AccessRequestStatus.WAITING.value, row[1]),
                 )
                 if cursor.rowcount == 1:
                     moved.append(request_id)

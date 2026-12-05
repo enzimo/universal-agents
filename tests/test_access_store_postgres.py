@@ -1041,8 +1041,9 @@ def test_conditional_finish_request_guards_against_rebind_on_postgres(settings: 
     )
     assert isinstance(rev_outcomes[0], AccessRequestV1), rev_outcomes
     assert rev_outcomes[0].status is AccessRequestStatus.WITHDRAWN
-    assert rev_outcomes[1] == ["access_req_pg_rebind_rev"], rev_outcomes
+    assert rev_outcomes[1] == [], rev_outcomes
     rev_stored = rev_first.get_request("access_req_pg_rebind_rev")
     assert rev_stored is not None
     assert rev_stored.status is AccessRequestStatus.WITHDRAWN
+    assert rev_stored.requester_agent_id == "agent_old"
     assert rev_stored.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON

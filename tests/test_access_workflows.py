@@ -1827,12 +1827,13 @@ def test_custody_move_replaces_access_request_completes_on_approve_closes_on_den
     assert rec4.step("research").request_ids == (r1_den.request.request_id,)
 
 
-def test_custody_move_replaces_change_requests_by_kind_and_clears_when_already_held(tmp_path: Path) -> None:
-    """C04 & A1: re-staged CHANGE replaces all custody-moved changes of same kind; already-held clear removes stale card."""
+def test_custody_move_replaces_change_requests_by_plan_digest_and_clears_when_already_held(tmp_path: Path) -> None:
+    """F8 & A1: re-staged CHANGE replaces only the matching plan_digest; other same-kind withdrawn plans stay task_moved."""
 
     from datetime import datetime, timezone
 
     from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, SupersededAccessKey
+    from custom_agents.access_workflows import OUTCOME_PENDING, OUTCOME_TASK_MOVED
     from custom_messages.contracts.access_v2 import (
         AccessRequestKind,
         AccessRequestV1,
@@ -1896,16 +1897,21 @@ def test_custody_move_replaces_change_requests_by_kind_and_clears_when_already_h
             )
         )
 
-    # New holder re-stages only one plan of the same kind -> replaces BOTH custody-withdrawn changes on the step.
-    new_c = _chg_req("req-chg-c", agent_id="lead-new", change_id="chg-c", digest_char="c")
-    store.create_request(new_c)
-    service.link_request(new_c, context_id=ctx_id)
+    # New holder re-stages plan A (new change_id, same plan_digest) -> replaces ONLY old_a, keeping old_b visible as task_moved.
+    new_a = _chg_req("req-chg-a-new", agent_id="lead-new", change_id="chg-a-restaged", digest_char="a")
+    store.create_request(new_a)
+    service.link_request(new_a, context_id=ctx_id)
     rec = workflow(lead, flow["workflow_id"])
-    assert rec.step("specialist").request_ids == (new_c.request_id,)
+    assert rec.step("specialist").request_ids == (old_b.request_id, new_a.request_id)
+    ev = next(item for item in service.evidence(rec) if item["step_id"] == "specialist")
+    assert [(r["request_id"], r["outcome"]) for r in ev["requests"]] == [
+        (old_b.request_id, OUTCOME_TASK_MOVED),
+        (new_a.request_id, OUTCOME_PENDING),
+    ]
 
-    # Approve and apply new_c -> step completes cleanly.
+    # Approve and apply new_a -> step completes cleanly (stripping unreplaced task_moved old_b).
     store.finish_request(
-        new_c.model_copy(
+        new_a.model_copy(
             update={
                 "status": AccessRequestStatus.GRANTED,
                 "applied_at_utc": datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc),
@@ -1914,6 +1920,8 @@ def test_custody_move_replaces_change_requests_by_kind_and_clears_when_already_h
     )
     done = progress(lead, flow["workflow_id"], "specialist", "complete", "Specialist created")
     assert "workflow_id" in done, done
+    rec_done = workflow(lead, flow["workflow_id"])
+    assert rec_done.step("specialist").request_ids == (new_a.request_id,)
 
     # Clear_superseded_access on a custody-moved CHANGE key removes the stale id and formats the event cleanly.
     lead_clr = make_agent(tmp_path / "clr", task_id="task-lead-chg-clr")
@@ -2092,3 +2100,86 @@ def test_c10_review_label_hides_task_moved_line_on_failed_unknown_and_omitted_st
             "requests": task_moved_and_approved,
         }
         assert review_label(with_approved) == "All requests approved; the agent still has to finish and check the work"
+
+
+def test_f7_link_request_does_not_swap_withdrawn_card_for_different_tool_on_same_step(tmp_path: Path) -> None:
+    """F7: on a step covering two tools, a new request for tool B never swaps out a custody-withdrawn card for tool A."""
+
+    from datetime import datetime, timezone
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_messages.contracts.access_v2 import AccessRequestKind, AccessRequestV1, SubjectKind, SubjectRefV1
+
+    lead = make_agent(tmp_path, task_id="task-lead-f7")
+    two_tool_proposal = {
+        "title": "Use GitHub and X",
+        "goal": "Read from two tools in one step",
+        "target_agent_type": "TeamArchitect",
+        "steps": [
+            {
+                "step_id": "gather",
+                "title": "Gather posts and issues",
+                "reason": "Needs both tools",
+                "kind": "work",
+                "tool_access": [
+                    {"tool_id": "cli:x", "level": "read"},
+                    {"tool_id": "cli:github", "level": "read"},
+                ],
+                "success_criterion": "Both tools read.",
+            },
+            {
+                "step_id": "report",
+                "title": "Write the summary",
+                "reason": "Deliver the findings",
+                "kind": "work",
+                "depends_on": ["gather"],
+                "success_criterion": "Summary written.",
+            },
+        ],
+    }
+    flow = run_tool(lead, tools.submit_access_workflow, two_tool_proposal, "f7-two-tools")
+    assert "workflow_id" in flow, flow
+    progress(lead, flow["workflow_id"], "gather", "running")
+
+    ctx_id = _ctx_id(lead, "task-lead-f7")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+    r1_x = AccessRequestV1(
+        request_id="req-f7-x",
+        team_id=TEAM,
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="lead-old",
+        requester_agent_type="TeamArchitect",
+        person_id=OWNER.person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:x"),
+        level=AccessLevel.READ,
+        reason="Read X",
+        task_id="task-lead-f7",
+        work_id="ctx-f7",
+        status=AccessRequestStatus.WAITING,
+        created_at_utc=datetime(2026, 12, 5, tzinfo=timezone.utc),
+    )
+    store.create_request(r1_x)
+    service.link_request(r1_x, context_id=ctx_id)
+    store.finish_request(
+        r1_x.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
+        )
+    )
+
+    r2_gh = r1_x.model_copy(
+        update={
+            "request_id": "req-f7-gh",
+            "requester_agent_id": "lead-new",
+            "target": TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+            "reason": "Read GitHub",
+            "status": AccessRequestStatus.WAITING,
+            "decision_note": "",
+        }
+    )
+    store.create_request(r2_gh)
+    service.link_request(r2_gh, context_id=ctx_id)
+
+    rec = workflow(lead, flow["workflow_id"])
+    assert rec.step("gather").request_ids == (r1_x.request_id, r2_gh.request_id)

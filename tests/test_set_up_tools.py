@@ -2081,10 +2081,21 @@ async def test_custody_move_set_up_tools_from_stopped_run_reattaches_and_handles
     await pause_turn(lead_a, wait2)
     await decide(lead_a, r2.request_id, AccessReviewChoice.APPROVE)
     assert resumed_outcome(lead_a)["status"] == "ready"
-    wf_a = workflow_service_for(lead_a).repository.get(run1.workflow_id)
+    wf_a_svc = workflow_service_for(lead_a)
+    wf_a = wf_a_svc.repository.get(run1.workflow_id)
     assert wf_a is not None
     assert wf_a.step("access_github").state is WorkflowStepState.COMPLETE
     assert wf_a.step("access_github").request_ids == (r2.request_id,)
+    # F3: leftover sign_in_github step from the stopped prior run is omitted as superseded so do_the_work can start.
+    assert wf_a.step("sign_in_github").state is WorkflowStepState.OMITTED
+    assert wf_a.step("sign_in_github").superseded is True
+    assert wf_a.incomplete_dependencies(wf_a.step(WORK_STEP_ID)) == []
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2
+
+    started_work = wf_a_svc.progress(
+        wf_a, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Starting work")
+    )
+    assert started_work.step(WORK_STEP_ID).state is WorkflowStepState.RUNNING
 
     # Case B: run1 already RUN_STOPPED (custody move); access is ALREADY HELD when new holder calls set_up_tools.
     lead_b = lead_agent(tmp_path / "stopped_held")
@@ -2536,3 +2547,446 @@ async def test_c05_set_up_tools_unreplaced_custody_move_shows_task_moved_explana
     combined_ev = {step["step_id"]: step for step in wf_svc.evidence(combined_record)}["access_github"]
     assert combined_ev["reason_code"] == "waiting_for_setup"
     assert combined_ev["requests"][0]["outcome"] == OUTCOME_TASK_MOVED
+
+
+@pytest.mark.asyncio
+async def test_f1_stale_holder_periodic_wait_recovery_skips_custody_moved_task(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F1: after another agent takes over (or releases) task custody, the old holder's periodic wait recovery
+    skips rebinding so its delayed custody release cannot withdraw the new holder's live card."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import access_request_runtime, tool_setup_run_runtime
+    from custom_agents.task_human_interaction_blockers import (
+        ACCESS_REQUEST_BLOCKER,
+        record_human_interaction_blocker,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.access_v2 import AccessLevel, TargetKind, TargetRefV1
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_tools.runtime_context import task_work
+
+    def _take_over_custody(old_agent, new_id: str, task_id: str) -> TaskManager:
+        mgr_b = TaskManager(storage_settings=old_agent.task_manager.storage_settings)
+        mgr_b.set_owner_identity(new_id, old_agent.named_agent_type, TEAM, old_agent.named_agent_type)
+        info = old_agent.task_manager.get_task_info(task_id)
+        assert mgr_b.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST),
+            MessageHeader(from_agent_id="gateway-route"),
+            info.meta if info is not None else MessageMeta(),
+            owner_person_id=None,
+            custody_takeover_from=old_agent.id,
+        )
+        return mgr_b
+
+    # Part 1: plain access request via resume_decided_access_waits (probe 1).
+    lead_a = lead_agent(tmp_path / "f1_access")
+    lead_a.task_manager.get_next_task_to_process()
+    lead_a.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    requests = access_runtime.runtime_requests(lead_a)
+    with task_work("task-lead"):
+        principal_a, person, task_id = access_runtime.task_access(lead_a, access_runtime.runtime_access(lead_a))
+    r1 = requests.submit(
+        requester=principal_a,
+        person=person,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=GITHUB),
+        level=AccessLevel.READ,
+        reason="Need GitHub read",
+        task_id=task_id,
+    ).request
+    assert r1 is not None and r1.requester_agent_id == lead_a.id
+    record_human_interaction_blocker(
+        lead_a.task_manager,
+        task_id,
+        {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": r1.request_id, "access_request_ids": [r1.request_id]},
+    )
+    lead_a.task_manager.update_main_task_state(task_id, ProgressState.WAITING, datetime.now().isoformat())
+
+    new_id = f"{lead_a.id}-new-holder"
+    mgr_b = _take_over_custody(lead_a, new_id, task_id)
+    principal_b = principal_a.__class__(
+        agent_id=new_id,
+        agent_type=principal_a.agent_type,
+        role=principal_a.role,
+        team_id=principal_a.team_id,
+        work_id=principal_a.work_id,
+    )
+    outcome2 = requests.submit(
+        requester=principal_b,
+        person=person,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=GITHUB),
+        level=AccessLevel.READ,
+        reason="Need GitHub read",
+        task_id=task_id,
+    )
+    assert outcome2.reused is True and outcome2.request is not None
+    assert requests.service.store.get_request(r1.request_id).requester_agent_id == new_id
+
+    assert await access_request_runtime.resume_decided_access_waits(lead_a, now=10_000.0) == 0
+    assert requests.service.store.get_request(r1.request_id).requester_agent_id == new_id
+    access_runtime.withdraw_waiting_requests(lead_a, task_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    after_late_release = requests.service.store.get_request(r1.request_id)
+    assert after_late_release is not None
+    assert after_late_release.status is AccessRequestStatus.WAITING
+    assert after_late_release.requester_agent_id == new_id
+
+    # Absent custody row (B took over and later released) also prevents A from rebinding.
+    mgr_b.runtime_state_store.clear_task_runtime(new_id)
+    assert mgr_b.runtime_state_store.get_task_custody(TEAM, [task_id]) == {}
+    assert await access_request_runtime.resume_decided_access_waits(lead_a, now=20_000.0) == 0
+    assert requests.service.store.get_request(r1.request_id).requester_agent_id == new_id
+
+    # Part 2: set_up_tools via resume_ended_setup_runs -> _reconcile_recovered_run (probe 1b).
+    lead_s = lead_agent(tmp_path / "f1_setup")
+    lead_s.task_manager.get_next_task_to_process()
+    lead_s.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "me@example.test"}, "team_sign_in_app": "configured"},
+        },
+    )
+    _tc1, wait1 = start(lead_s, [GITHUB, "cli:google"], purpose="check both")
+    await pause_turn(lead_s, wait1)
+    reqs = store(lead_s).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert len(reqs) == 2
+    new_s_id = f"{lead_s.id}-new-holder"
+    _take_over_custody(lead_s, new_s_id, "task-lead")
+    store(lead_s).rebind_requests(
+        TEAM, [r.request_id for r in reqs], agent_type=lead_s.named_agent_type, to_agent_id=new_s_id
+    )
+    assert all(store(lead_s).get_request(r.request_id).requester_agent_id == new_s_id for r in reqs)
+
+    assert await tool_setup_run_runtime.resume_ended_setup_runs(lead_s, now=10_000.0, at_start=True) == 0
+    assert all(store(lead_s).get_request(r.request_id).requester_agent_id == new_s_id for r in reqs)
+    access_runtime.withdraw_waiting_requests(lead_s, "task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    assert all(
+        store(lead_s).get_request(r.request_id).status is AccessRequestStatus.WAITING
+        and store(lead_s).get_request(r.request_id).requester_agent_id == new_s_id
+        for r in reqs
+    )
+
+
+@pytest.mark.asyncio
+async def test_f2_set_up_tools_crash_before_attach_or_supersede_recovers_on_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F2: crashing before stopped-prior step attach (or single-piece orphan supersede) persists workflow_id
+    and reconciles step attachment on retry via _reuse_run so approval completes steps and unblocks do_the_work."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import tool_setup_run_runtime
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, RUN_WAITING, WORK_STEP_ID
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
+    from custom_tools.providers import tool_setup as tool_setup_mod
+
+    # Case A (probe 2a): prior run stopped by custody move; crash on first _attach_stopped_workflow_steps, then retry.
+    lead_a = lead_agent(tmp_path / "f2a")
+    lead_a.task_manager.get_next_task_to_process()
+    lead_a.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "me@example.test"}, "team_sign_in_app": "configured"},
+        },
+    )
+    _tc1, wait1 = start(lead_a, [GITHUB, "cli:google"], purpose="check both")
+    await pause_turn(lead_a, wait1)
+    run1 = the_run(lead_a)
+    assert run1.workflow_id is not None
+
+    old_id = lead_a.id
+    access_runtime.withdraw_waiting_requests(lead_a, "task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    reconciled, _ = tool_setup_run_runtime.reconcile_setup_run(lead_a, run1, update_agent_id=False)
+    stopped_run1 = run_repository(lead_a).save(tool_setup_run_runtime.settle(reconciled))
+    assert stopped_run1.status == RUN_STOPPED
+
+    clear_human_interaction_blocker(lead_a.task_manager, "task-lead")
+    lead_a.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    lead_a.id = f"{old_id}-new-holder"
+
+    real_attach = tool_setup_mod._Start._attach_stopped_workflow_steps
+    attach_calls = {"n": 0}
+
+    def _crash_attach_once(self, *args, **kwargs):
+        attach_calls["n"] += 1
+        if attach_calls["n"] == 1:
+            raise RuntimeError("simulated crash before attach")
+        return real_attach(self, *args, **kwargs)
+
+    monkeypatch.setattr(tool_setup_mod._Start, "_attach_stopped_workflow_steps", _crash_attach_once)
+    crashed = call(lead_a, [GITHUB, "cli:google"], ToolCall("tu-f2a-crash", "set_up_tools"), purpose="check both")
+    assert crashed["status"] == "refused"
+
+    # Retry reuses run2 and attaches both workflow steps.
+    _tc2, wait2 = start(lead_a, [GITHUB, "cli:google"], purpose="check both")
+    assert attach_calls["n"] == 2
+    runs_a = run_repository(lead_a).for_task(team_id=TEAM, task_id="task-lead")
+    run2 = next(r for r in runs_a if r.run_id != run1.run_id)
+    assert run2.status == RUN_WAITING and run2.workflow_id == run1.workflow_id
+    assert {p.workflow_step_id for p in run2.pieces if p.kind == PIECE_ACCESS} == {"access_github", "access_google"}
+
+    await pause_turn(lead_a, wait2)
+    waiting_a = store(lead_a).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert len(waiting_a) == 2
+    for req in waiting_a:
+        await decide(lead_a, req.request_id, AccessReviewChoice.APPROVE)
+    assert resumed_outcome(lead_a)["status"] == "ready"
+    wf_a_svc = workflow_service_for(lead_a)
+    wf_a = wf_a_svc.repository.get(run1.workflow_id)
+    assert wf_a is not None
+    assert wf_a.step("access_github").state is WorkflowStepState.COMPLETE
+    assert wf_a.step("access_google").state is WorkflowStepState.COMPLETE
+    started_a = wf_a_svc.progress(wf_a, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Go"))
+    assert started_a.step(WORK_STEP_ID).state is WorkflowStepState.RUNNING
+
+    # Case B (probe 2b): single-piece replacement run (needs_workflow=False) crashes before _supersede_orphaned_runs.
+    lead_b = lead_agent(tmp_path / "f2b")
+    lead_b.task_manager.get_next_task_to_process()
+    lead_b.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    _tc3, wait3 = start(lead_b, [GITHUB], purpose="check GitHub")
+    await pause_turn(lead_b, wait3)
+    run_b1 = the_run(lead_b)
+    assert run_b1.workflow_id is not None
+
+    old_b_id = lead_b.id
+    access_runtime.withdraw_waiting_requests(lead_b, "task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    broker_states(
+        monkeypatch,
+        {GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"}},
+    )
+    clear_human_interaction_blocker(lead_b.task_manager, "task-lead")
+    lead_b.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    lead_b.id = f"{old_b_id}-new-holder"
+
+    real_supersede = tool_setup_mod._Start._supersede_orphaned_runs
+    supersede_calls = {"n": 0}
+
+    def _crash_supersede_once(self, *args, **kwargs):
+        supersede_calls["n"] += 1
+        if supersede_calls["n"] == 1:
+            raise RuntimeError("simulated crash before supersede")
+        return real_supersede(self, *args, **kwargs)
+
+    monkeypatch.setattr(tool_setup_mod._Start, "_supersede_orphaned_runs", _crash_supersede_once)
+    crashed_b = call(lead_b, [GITHUB], ToolCall("tu-f2b-crash", "set_up_tools"), purpose="check GitHub")
+    assert crashed_b["status"] == "refused"
+
+    # Retry reuses run_b2 with persisted workflow_id, keeps access_github live, and omits sign_in_github.
+    _tc4, wait4 = start(lead_b, [GITHUB], purpose="check GitHub")
+    runs_b = run_repository(lead_b).for_task(team_id=TEAM, task_id="task-lead")
+    run_b2 = next(r for r in runs_b if r.run_id != run_b1.run_id)
+    assert run_b2.workflow_id == run_b1.workflow_id
+    assert next(p for p in run_b2.pieces if p.kind == PIECE_ACCESS).workflow_step_id == "access_github"
+
+    [r2_b] = store(lead_b).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    wf_b_svc = workflow_service_for(lead_b)
+    wf_b_mid = wf_b_svc.repository.get(run_b1.workflow_id)
+    assert wf_b_mid is not None
+    assert wf_b_mid.step("access_github").state is WorkflowStepState.WAITING
+    assert wf_b_mid.step("access_github").request_ids == (r2_b.request_id,)
+    assert wf_b_mid.step("sign_in_github").state is WorkflowStepState.OMITTED
+
+    await pause_turn(lead_b, wait4)
+    await decide(lead_b, r2_b.request_id, AccessReviewChoice.APPROVE)
+    wf_b_done = wf_b_svc.repository.get(run_b1.workflow_id)
+    assert wf_b_done is not None and wf_b_done.step("access_github").state is WorkflowStepState.COMPLETE
+    started_b = wf_b_svc.progress(wf_b_done, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Go"))
+    assert started_b.step(WORK_STEP_ID).state is WorkflowStepState.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_f3_stopped_prior_out_of_band_ready_steps_close_so_do_the_work_starts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F3: when tools become ready out-of-band after a custody-move-stopped setup run (partially or completely),
+    leftover open steps on the workflow close as omitted so do_the_work is never blocked."""
+
+    from access_control.entities import agent_type_id
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import tool_setup_run_runtime
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import RUN_STOPPED, WORK_STEP_ID
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
+    from tests.tool_setup_run_support import OWNER as SETUP_OWNER
+
+    def _grant_read(agent, grant_id: str, tool_id: str) -> None:
+        svc = access_runtime.runtime_access(agent).service
+        svc.grant_by_person(
+            SETUP_OWNER,
+            GrantV1(
+                grant_id=grant_id,
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEAM, agent.named_agent_type)),
+                target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+                level=AccessLevel.READ,
+                for_person_id=SETUP_OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=SETUP_OWNER.person_id),
+                created_at_utc=svc.clock(),
+            ),
+        )
+
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "me@example.test"}, "team_sign_in_app": "configured"},
+        },
+    )
+
+    # Part 1 (probe 3): one of two tools granted out-of-band before B calls set_up_tools.
+    lead_1 = lead_agent(tmp_path / "f3_partial")
+    lead_1.task_manager.get_next_task_to_process()
+    lead_1.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    _tc1, wait1 = start(lead_1, [GITHUB, "cli:google"], purpose="check both")
+    await pause_turn(lead_1, wait1)
+    run1 = the_run(lead_1)
+    old_id = lead_1.id
+    access_runtime.withdraw_waiting_requests(lead_1, "task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    reconciled, _ = tool_setup_run_runtime.reconcile_setup_run(lead_1, run1, update_agent_id=False)
+    assert run_repository(lead_1).save(tool_setup_run_runtime.settle(reconciled)).status == RUN_STOPPED
+
+    _grant_read(lead_1, "grant-f3-google", "cli:google")
+    clear_human_interaction_blocker(lead_1.task_manager, "task-lead")
+    lead_1.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    lead_1.id = f"{old_id}-new-holder"
+
+    _tc2, wait2 = start(lead_1, [GITHUB, "cli:google"], purpose="check both")
+    await pause_turn(lead_1, wait2)
+    [r3] = store(lead_1).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert r3.target.id == GITHUB
+    await decide(lead_1, r3.request_id, AccessReviewChoice.APPROVE)
+    assert resumed_outcome(lead_1)["status"] == "ready"
+
+    wf1_svc = workflow_service_for(lead_1)
+    wf1 = wf1_svc.repository.get(run1.workflow_id)
+    assert wf1 is not None
+    assert wf1.step("access_github").state is WorkflowStepState.COMPLETE
+    assert wf1.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf1.step("access_google").superseded is True
+    assert wf1.incomplete_dependencies(wf1.step(WORK_STEP_ID)) == []
+    assert wf1_svc.progress(wf1, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Go")).step(
+        WORK_STEP_ID
+    ).state is WorkflowStepState.RUNNING
+
+    # Part 2: BOTH tools granted out-of-band before B calls set_up_tools (not plan.pieces).
+    lead_2 = lead_agent(tmp_path / "f3_all_ready")
+    lead_2.task_manager.get_next_task_to_process()
+    lead_2.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    _tc3, wait3 = start(lead_2, [GITHUB, "cli:google"], purpose="check both")
+    await pause_turn(lead_2, wait3)
+    run2 = the_run(lead_2)
+    old_id2 = lead_2.id
+    access_runtime.withdraw_waiting_requests(lead_2, "task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    reconciled2, _ = tool_setup_run_runtime.reconcile_setup_run(lead_2, run2, update_agent_id=False)
+    assert run_repository(lead_2).save(tool_setup_run_runtime.settle(reconciled2)).status == RUN_STOPPED
+
+    _grant_read(lead_2, "grant-f3-all-gh", GITHUB)
+    _grant_read(lead_2, "grant-f3-all-google", "cli:google")
+    clear_human_interaction_blocker(lead_2.task_manager, "task-lead")
+    lead_2.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    lead_2.id = f"{old_id2}-new-holder"
+
+    ready = call(lead_2, [GITHUB, "cli:google"], ToolCall("tu-f3-ready", "set_up_tools"), purpose="check both")
+    assert ready["status"] == "ready"
+    wf2_svc = workflow_service_for(lead_2)
+    wf2 = wf2_svc.repository.get(run2.workflow_id)
+    assert wf2 is not None
+    assert wf2.step("access_github").state is WorkflowStepState.OMITTED
+    assert wf2.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf2.incomplete_dependencies(wf2.step(WORK_STEP_ID)) == []
+    assert wf2_svc.progress(wf2, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Go")).step(
+        WORK_STEP_ID
+    ).state is WorkflowStepState.RUNNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_stopped", [False, True])
+async def test_f4_set_up_tools_transient_link_failure_transfers_and_relinks_step_on_custody_move(
+    tmp_path: Path, monkeypatch, prior_stopped: bool
+) -> None:
+    """F4 (probe 5): one transient link_request failure during _ask_for_access after a custody move still
+    transfers the step (waiting or stopped prior) and relinks R3 instead of omitting the live access step."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import tool_setup_run_runtime
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, WORK_STEP_ID
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
+
+    lead = lead_agent(tmp_path / f"f4_{prior_stopped}")
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {
+            GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"},
+            "cli:google": {"sign_in": {"state": "signed_in", "account": "me@example.test"}, "team_sign_in_app": "configured"},
+        },
+    )
+    _tc1, wait1 = start(lead, [GITHUB, "cli:google"], purpose="check both")
+    await pause_turn(lead, wait1)
+    run1 = the_run(lead)
+    assert run1.workflow_id is not None
+
+    old_id = lead.id
+    access_runtime.withdraw_waiting_requests(lead, "task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+    if prior_stopped:
+        reconciled, _ = tool_setup_run_runtime.reconcile_setup_run(lead, run1, update_agent_id=False)
+        assert run_repository(lead).save(tool_setup_run_runtime.settle(reconciled)).status == RUN_STOPPED
+    clear_human_interaction_blocker(lead.task_manager, "task-lead")
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    lead.id = f"{old_id}-new-holder"
+
+    wf_svc = workflow_service_for(lead)
+    orig_link = wf_svc.link_request
+    failed_once = {"done": False}
+
+    def _flaky_link(req, *, context_id):
+        if req.target.id == GITHUB and not failed_once["done"]:
+            failed_once["done"] = True
+            raise RuntimeError("transient link failure")
+        return orig_link(req, context_id=context_id)
+
+    monkeypatch.setattr(wf_svc, "link_request", _flaky_link)
+    _tc2, wait2 = start(lead, [GITHUB, "cli:google"], purpose="check both")
+    assert failed_once["done"] is True
+
+    runs = run_repository(lead).for_task(team_id=TEAM, task_id="task-lead")
+    run2 = next(r for r in runs if r.run_id != run1.run_id)
+    gh_piece = next(p for p in run2.pieces if p.tool_id == GITHUB and p.kind == PIECE_ACCESS)
+    assert gh_piece.workflow_step_id == "access_github"
+    assert gh_piece.request_id is not None
+
+    wf_mid = wf_svc.repository.get(run1.workflow_id)
+    assert wf_mid is not None
+    assert wf_mid.step("access_github").state is WorkflowStepState.WAITING
+    assert wf_mid.step("access_github").superseded is False
+    assert wf_mid.step("access_github").request_ids == (gh_piece.request_id,)
+
+    await pause_turn(lead, wait2)
+    for req in store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING):
+        await decide(lead, req.request_id, AccessReviewChoice.APPROVE)
+    assert resumed_outcome(lead)["status"] == "ready"
+    wf_done = wf_svc.repository.get(run1.workflow_id)
+    assert wf_done is not None
+    assert wf_done.step("access_github").state is WorkflowStepState.COMPLETE
+    assert wf_done.step("access_google").state is WorkflowStepState.COMPLETE
+    assert wf_svc.progress(wf_done, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Go")).step(
+        WORK_STEP_ID
+    ).state is WorkflowStepState.RUNNING

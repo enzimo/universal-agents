@@ -74,7 +74,7 @@ CLOSED_TEXT = {
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
     CUSTODY_MOVE_WITHDRAWAL_CODE: (
         "This request is no longer waiting: the task moved to another agent, "
-        "which asks again if it still needs this access."
+        "which asks again if it still needs this."
     ),
 }
 NOT_LINKED_TEXT = (

@@ -161,6 +161,8 @@ def _existing_request_for_call(
     found = _request_for_change(
         requests, principal.agent_id, task_id, proposal, agent_type=principal.agent_type
     )
+    if found is not None:
+        requests.notify_stored(found)
     return principal, person, task_id, tool_use_id, found
 
 
