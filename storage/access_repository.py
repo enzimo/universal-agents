@@ -126,6 +126,8 @@ ONE_ACTIVE_LINK_INDEX = "access_account_links_one_active_purpose"
 _LEGACY_ONE_ACTIVE_LINK_INDEX = "access_account_links_one_active"
 # The index that finds the grants one decision stored (``GrantV1.approval_id``).
 APPROVAL_ID_INDEX = "access_grants_approval"
+# Refusal text when a conditional custody-move withdrawal finds the request already rebound.
+REQUEST_MOVED_REFUSAL = "Access request {request_id} moved to another agent and was not withdrawn."
 # The open write transaction that the owning thread's other store operations
 # join (see ``_joining``). A context variable travels with copied contexts
 # (``asyncio.to_thread``), so the owner's thread id is part of the record.
@@ -2411,9 +2413,7 @@ class AccessRepository:
         else:
             waiting = self._waiting_in(conn, updated.request_id, message="Access request {request_id} was already decided.")
         if expected_requester_agent_id is not None and waiting.requester_agent_id != expected_requester_agent_id:
-            raise AccessStoreConflict(
-                f"Access request {updated.request_id} moved to another agent and was not withdrawn."
-            )
+            raise AccessStoreConflict(REQUEST_MOVED_REFUSAL.format(request_id=updated.request_id))
         # A withdrawn request's task ended; no agent waits for a message.
         done = updated.status is AccessRequestStatus.WITHDRAWN
         result = conn.execute(
@@ -2854,4 +2854,5 @@ __all__ = [
     "AccessRepository",
     "AccessStoreConflict",
     "ChangeClaimConflict",
+    "REQUEST_MOVED_REFUSAL",
 ]

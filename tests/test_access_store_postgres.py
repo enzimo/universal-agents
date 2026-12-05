@@ -985,7 +985,9 @@ def test_consume_and_claim_change_at_once_claims_and_consumes_once(settings: Sto
 
 
 def test_conditional_finish_request_guards_against_rebind_on_postgres(settings: StorageSettings) -> None:
-    """C02: finish_request(expected_requester_agent_id=...) refuses on PostgreSQL once rebind_requests moves the row."""
+    """C02 & C07: conditional finish_request refuses on PostgreSQL after rebind, and wins when it runs first."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
 
     first, second = AccessRepository(settings), AccessRepository(settings)
     req = _request("access_req_pg_rebind").model_copy(
@@ -995,11 +997,12 @@ def test_conditional_finish_request_guards_against_rebind_on_postgres(settings: 
     withdrawn = req.model_copy(
         update={
             "status": AccessRequestStatus.WITHDRAWN,
-            "decision_note": "The task moved to another agent, which asks again if it needs to.",
+            "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON,
             "decided_at_utc": NOW,
         }
     )
 
+    # 1. Rebind acquires the write lock first and commits agent_new -> finish_request must refuse.
     outcomes = _race(
         first,
         "FROM access_requests WHERE request_id=",
@@ -1008,13 +1011,38 @@ def test_conditional_finish_request_guards_against_rebind_on_postgres(settings: 
         ),
         lambda: second.finish_request(withdrawn, expected_requester_agent_id="agent_old"),
     )
-
+    assert outcomes[0] == ["access_req_pg_rebind"], outcomes
+    assert isinstance(outcomes[1], AccessStoreConflict), outcomes
     stored = first.get_request("access_req_pg_rebind")
     assert stored is not None
-    if isinstance(outcomes[1], AccessStoreConflict):
-        assert outcomes[0] == ["access_req_pg_rebind"]
-        assert stored.status is AccessRequestStatus.WAITING
-        assert stored.requester_agent_id == "agent_new"
-    else:
-        assert isinstance(outcomes[1], AccessRequestV1)
-        assert stored.status is AccessRequestStatus.WITHDRAWN
+    assert stored.status is AccessRequestStatus.WAITING
+    assert stored.requester_agent_id == "agent_new"
+
+    # 2. Reverse order: finish_request acquires the write lock first -> commits WITHDRAWN; rebind never revives it.
+    rev_first, rev_second = AccessRepository(settings), AccessRepository(settings)
+    rev_req = _request("access_req_pg_rebind_rev").model_copy(
+        update={"requester_agent_id": "agent_old", "requester_agent_type": "WebResearchAgent"}
+    )
+    rev_first.create_request(rev_req)
+    rev_withdrawn = rev_req.model_copy(
+        update={
+            "status": AccessRequestStatus.WITHDRAWN,
+            "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON,
+            "decided_at_utc": NOW,
+        }
+    )
+    rev_outcomes = _race(
+        rev_first,
+        "SELECT status, payload_json FROM access_requests WHERE request_id=",
+        lambda: rev_first.finish_request(rev_withdrawn, expected_requester_agent_id="agent_old"),
+        lambda: rev_second.rebind_requests(
+            TEAM, ["access_req_pg_rebind_rev"], agent_type="WebResearchAgent", to_agent_id="agent_new"
+        ),
+    )
+    assert isinstance(rev_outcomes[0], AccessRequestV1), rev_outcomes
+    assert rev_outcomes[0].status is AccessRequestStatus.WITHDRAWN
+    assert rev_outcomes[1] == ["access_req_pg_rebind_rev"], rev_outcomes
+    rev_stored = rev_first.get_request("access_req_pg_rebind_rev")
+    assert rev_stored is not None
+    assert rev_stored.status is AccessRequestStatus.WITHDRAWN
+    assert rev_stored.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON

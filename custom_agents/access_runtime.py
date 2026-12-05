@@ -788,7 +788,14 @@ def withdraw_waiting_requests(
                 requests.withdraw(request.request_id, why=why, expected_requester_agent_id=agent.id)
             else:
                 requests.withdraw(request.request_id, why=why)
-        except HandDownRefused:
+        except HandDownRefused as exc:
+            logger.info(
+                "Skipped withdrawing access request. event=access_request_withdraw_skipped "
+                "request_id=%s task_id=%s reason=%s",
+                request.request_id,
+                task_id,
+                exc,
+            )
             continue  # decided or rebound to another agent meanwhile
         except Exception:  # noqa: BLE001 - see above
             logger.exception(

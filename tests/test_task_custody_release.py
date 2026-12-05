@@ -293,3 +293,38 @@ def test_cleanup_clears_tool_call_memory_on_early_return(monkeypatch, early_retu
         assert auth_off_calls == (1 if early_return == "auth_off" else 0)
     finally:
         rc.forget_task_tool_calls(task_id)
+
+
+def test_withdraw_waiting_requests_logs_skipped_rebound_request(monkeypatch, caplog):
+    """C08: a HandDownRefused during late custody-move release emits a structured info log."""
+    from access_control.decisions import HandDownRefused
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import access_runtime
+    from storage.access_repository import REQUEST_MOVED_REFUSAL
+
+    def _refuse(request_id, *, why, expected_requester_agent_id=None):
+        raise HandDownRefused(REQUEST_MOVED_REFUSAL.format(request_id=request_id))
+
+    requests = SimpleNamespace(
+        service=SimpleNamespace(
+            store=SimpleNamespace(
+                waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: [
+                    SimpleNamespace(request_id="req_rebound_1")
+                ]
+            )
+        ),
+        withdraw=_refuse,
+    )
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+    agent = SimpleNamespace(id="worker_old", team_id="team")
+
+    with caplog.at_level(logging.INFO, logger=access_runtime.__name__):
+        access_runtime.withdraw_waiting_requests(agent, "task-rebound", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+
+    assert any(
+        "event=access_request_withdraw_skipped" in rec.message
+        and "request_id=req_rebound_1" in rec.message
+        and "task_id=task-rebound" in rec.message
+        and "moved to another agent and was not withdrawn" in rec.message
+        for rec in caplog.records
+    ), [rec.message for rec in caplog.records]

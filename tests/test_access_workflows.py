@@ -872,8 +872,8 @@ def test_link_request_replaces_superseded_withdrawn_in_place_for_waiting_granted
             assert "workflow_id" in done, done
 
 
-def test_link_request_does_not_replace_custody_move_or_mismatched_withdrawn_requests(tmp_path: Path) -> None:
-    """Custody-move withdrawals, WAITING cards, and mismatched identities are never replaced by _link_once."""
+def test_link_request_does_not_replace_unrelated_or_mismatched_withdrawn_requests(tmp_path: Path) -> None:
+    """Unrelated withdrawals (task ended, person withdrew), WAITING cards, and mismatched identities are never replaced."""
 
     from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
 
@@ -885,27 +885,37 @@ def test_link_request_does_not_replace_custody_move_or_mismatched_withdrawn_requ
     service = workflow_service_for(lead)
     store = service.access_store()
 
-    # 1. Custody-move withdrawn request must stay untouched (out of scope per lead decision).
-    custody = _make_access_req(request_id="req-custody", status=AccessRequestStatus.WAITING)
-    # 2. Still-WAITING request must never be replaced.
+    # 1. Ended-task withdrawal must stay untouched.
+    ended = _make_access_req(request_id="req-ended", status=AccessRequestStatus.WAITING)
+    # 2. Person-withdrawn request must stay untouched.
+    person_withdrawn = _make_access_req(request_id="req-person-withdrawn", status=AccessRequestStatus.WAITING)
+    # 3. Still-WAITING request must never be replaced.
     still_waiting = _make_access_req(request_id="req-waiting", status=AccessRequestStatus.WAITING)
-    # 3. Superseded withdrawn request with a different hand_on flag must not be replaced (C04).
+    # 4. Superseded withdrawn request with a different hand_on flag must not be replaced (C04).
     diff_hand_on = _make_access_req(
         request_id="req-hand-on", status=AccessRequestStatus.WAITING, hand_on=True
     )
-    # 4. Superseded withdrawn request with a different task_id must not be replaced (C04).
+    # 5. Superseded withdrawn request with a different task_id must not be replaced (C04).
     diff_task = _make_access_req(
         request_id="req-other-task", task_id="task-worker-other", status=AccessRequestStatus.WAITING
     )
-    for req in (custody, still_waiting, diff_hand_on, diff_task):
+    for req in (ended, person_withdrawn, still_waiting, diff_hand_on, diff_task):
         store.create_request(req)
         service.link_request(req, context_id=ctx_id)
 
     store.finish_request(
-        custody.model_copy(
+        ended.model_copy(
             update={
                 "status": AccessRequestStatus.WITHDRAWN,
-                "decision_note": "The task moved to another agent, which asks again if it needs to.",
+                "decision_note": "The task ended (failed) first.",
+            }
+        )
+    )
+    store.finish_request(
+        person_withdrawn.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": "Withdrawn by the person.",
             }
         )
     )
@@ -932,7 +942,8 @@ def test_link_request_does_not_replace_custody_move_or_mismatched_withdrawn_requ
 
     step = workflow(lead, flow["workflow_id"]).step("research")
     assert step.request_ids == (
-        custody.request_id,
+        ended.request_id,
+        person_withdrawn.request_id,
         still_waiting.request_id,
         diff_hand_on.request_id,
         diff_task.request_id,
@@ -1035,15 +1046,15 @@ def test_clear_superseded_access_removes_superseded_withdrawn_without_mutating_s
     watcher.clear_superseded(key)
     assert workflow(lead, flow["workflow_id"]).step("research").request_ids == (req.request_id,)
 
-    # Custody-move withdrawal is also untouched.
-    custody = _make_access_req(request_id="req-custody-2", task_id="task-worker", status=AccessRequestStatus.WAITING)
-    store.create_request(custody)
-    watcher.stored(custody)
+    # Unrelated ended-task withdrawal is untouched.
+    ended = _make_access_req(request_id="req-ended-2", task_id="task-worker", status=AccessRequestStatus.WAITING)
+    store.create_request(ended)
+    watcher.stored(ended)
     store.finish_request(
-        custody.model_copy(
+        ended.model_copy(
             update={
                 "status": AccessRequestStatus.WITHDRAWN,
-                "decision_note": "The task moved to another agent, which asks again if it needs to.",
+                "decision_note": "The task ended (cancelled) first.",
             }
         )
     )
@@ -1060,7 +1071,7 @@ def test_clear_superseded_access_removes_superseded_withdrawn_without_mutating_s
 
     rec = workflow(lead, flow["workflow_id"])
     step = rec.step("research")
-    assert step.request_ids == (custody.request_id,)
+    assert step.request_ids == (ended.request_id,)
     assert step.state is WorkflowStepState.WAITING
     version_after = rec.version
 
@@ -1117,10 +1128,10 @@ def test_clear_superseded_access_removes_superseded_withdrawn_without_mutating_s
     assert unassigned_req.request_id not in workflow(lead_done, flow_done["workflow_id"]).unassigned_request_ids
 
 
-def test_superseded_withdrawal_skipped_when_watcher_link_fails_while_custody_move_still_blocks(
+def test_superseded_withdrawal_skipped_when_watcher_link_fails_while_unrelated_withdrawal_still_blocks(
     tmp_path: Path,
 ) -> None:
-    """C05: a superseded withdrawal never blocks completion or evidence if linking fails; custody-move still blocks."""
+    """C05: a superseded withdrawal never blocks completion or evidence if linking fails; ended-task still blocks."""
 
     from access_control.requests import SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
     from custom_agents.access_workflows import review_label
@@ -1159,32 +1170,32 @@ def test_superseded_withdrawal_skipped_when_watcher_link_fails_while_custody_mov
     assert done.step("research").state.value == "complete"
     assert done.step("research").request_ids == ()
 
-    # Unrelated custody-move withdrawal still shows in evidence and blocks completion.
-    lead_cust = make_agent(tmp_path / "cust", task_id="task-lead-c05-cust")
-    flow_cust = publish(lead_cust, key="c05-custody")
-    progress(lead_cust, flow_cust["workflow_id"], "account", "complete", "Linked")
-    progress(lead_cust, flow_cust["workflow_id"], "research", "running")
-    ctx_cust = _ctx_id(lead_cust, "task-lead-c05-cust")
-    svc_cust = workflow_service_for(lead_cust)
-    store_cust = svc_cust.access_store()
+    # Unrelated ended-task withdrawal still shows in evidence and blocks completion.
+    lead_ended = make_agent(tmp_path / "ended", task_id="task-lead-c05-ended")
+    flow_ended = publish(lead_ended, key="c05-ended")
+    progress(lead_ended, flow_ended["workflow_id"], "account", "complete", "Linked")
+    progress(lead_ended, flow_ended["workflow_id"], "research", "running")
+    ctx_ended = _ctx_id(lead_ended, "task-lead-c05-ended")
+    svc_ended = workflow_service_for(lead_ended)
+    store_ended = svc_ended.access_store()
 
-    r_cust = _make_access_req(request_id="req-c05-custody", status=AccessRequestStatus.WAITING)
-    store_cust.create_request(r_cust)
-    svc_cust.link_request(r_cust, context_id=ctx_cust)
-    store_cust.finish_request(
-        r_cust.model_copy(
+    r_ended = _make_access_req(request_id="req-c05-ended", status=AccessRequestStatus.WAITING)
+    store_ended.create_request(r_ended)
+    svc_ended.link_request(r_ended, context_id=ctx_ended)
+    store_ended.finish_request(
+        r_ended.model_copy(
             update={
                 "status": AccessRequestStatus.WITHDRAWN,
-                "decision_note": "The task moved to another agent, which asks again if it needs to.",
+                "decision_note": "The task ended (failed) first.",
             }
         )
     )
-    rec_cust = workflow(lead_cust, flow_cust["workflow_id"])
-    ev_cust = next(s for s in svc_cust.evidence(rec_cust) if s["step_id"] == "research")
-    assert ev_cust["reason_code"] == "request_not_approved"
-    assert ev_cust["unsuccessful_request_ids"] == [r_cust.request_id]
+    rec_ended = workflow(lead_ended, flow_ended["workflow_id"])
+    ev_ended = next(s for s in svc_ended.evidence(rec_ended) if s["step_id"] == "research")
+    assert ev_ended["reason_code"] == "request_not_approved"
+    assert ev_ended["unsuccessful_request_ids"] == [r_ended.request_id]
     with pytest.raises(WorkflowConflict, match="withdrawn"):
-        svc_cust.progress(rec_cust, WorkflowProgressV2(step_id="research", state="complete", summary="Try complete"))
+        svc_ended.progress(rec_ended, WorkflowProgressV2(step_id="research", state="complete", summary="Try complete"))
 
 
 def test_two_covering_open_steps_swaps_in_place_without_per_id_reads_and_clear_retries_conflict(
@@ -1668,3 +1679,369 @@ def test_linked_workflow_create_request_failure_after_withdraw_self_heals_on_nex
     reqs.decide(retried.request.request_id, member, AccessReviewChoice.APPROVE)
     done = wf.progress(linked, WorkflowProgressV2(step_id="research", state="complete", summary="Recovered"))
     assert done.step("research").state.value == "complete"
+
+
+def test_custody_move_replaces_access_request_completes_on_approve_closes_on_deny_and_handles_hand_down_and_denied_r1(
+    tmp_path: Path,
+) -> None:
+    """A1 & C05: custody-move swaps R1->R2 on step (approve completes, deny closes, hand-down swaps, denied R1 stays blocked)."""
+
+    from access_control.decisions import HandDownRefused
+    from access_control.entities import AgentPrincipal
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_messages.contracts.access_v2 import DelegationMode, GrantV1, SubjectKind, SubjectRefV1
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+
+    x_target = TargetRefV1(kind=TargetKind.TOOL, id="cli:x")
+
+    # Case 1: custody move -> R2 approved -> step lists only R2 and completes.
+    wf1, wf1_id, svc1, reqs1, member1, ctx1 = _setup_linked_workflow_env(tmp_path / "approve")
+    w1_old = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx1)
+    r1 = reqs1.submit(
+        requester=w1_old, person=member1, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-1"
+    )
+    assert r1.waiting and r1.request is not None
+    assert wf1.repository.get(wf1_id).step("research").request_ids == (r1.request.request_id,)
+
+    reqs1.withdraw(
+        r1.request.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON, expected_requester_agent_id=w1_old.agent_id
+    )
+    w1_new = AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx1)
+    r2 = reqs1.submit(
+        requester=w1_new, person=member1, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-1"
+    )
+    assert r2.waiting and r2.request is not None and r2.request.request_id != r1.request.request_id
+    linked1 = wf1.repository.get(wf1_id)
+    assert linked1.step("research").request_ids == (r2.request.request_id,)
+    assert [req.request_id for req in svc1.store.list_requests(TEAM, status=AccessRequestStatus.WAITING)] == [
+        r2.request.request_id
+    ]
+    diag1 = wf1.diagnostics(linked1)
+    sup_ev = next(ev for ev in diag1["events"] if ev["code"] == "request_superseded")
+    assert "custody move" in sup_ev["explanation"]
+
+    reqs1.decide(r2.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    done1 = wf1.progress(linked1, WorkflowProgressV2(step_id="research", state="complete", summary="Approved R2"))
+    assert done1.step("research").state is WorkflowStepState.COMPLETE
+
+    # Case 2: custody move -> R2 denied -> step closes and refuses new requests.
+    wf2, wf2_id, svc2, reqs2, member2, ctx2 = _setup_linked_workflow_env(tmp_path / "deny")
+    w2_old = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx2)
+    r1_d = reqs2.submit(
+        requester=w2_old, person=member2, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-2"
+    )
+    assert r1_d.waiting and r1_d.request is not None
+    reqs2.withdraw(
+        r1_d.request.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON, expected_requester_agent_id=w2_old.agent_id
+    )
+    w2_new = AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx2)
+    r2_d = reqs2.submit(
+        requester=w2_new, person=member2, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-2"
+    )
+    assert r2_d.waiting and r2_d.request is not None
+    assert wf2.repository.get(wf2_id).step("research").request_ids == (r2_d.request.request_id,)
+    reqs2.decide(r2_d.request.request_id, OWNER, AccessReviewChoice.DENY)
+    wf2.record_denial(wf2_id, r2_d.request.request_id)
+    closed2 = wf2.repository.get(wf2_id)
+    assert closed2.step("research").blocked_by_person is True
+    assert closed2.step("research").state is WorkflowStepState.FAILED
+    with pytest.raises(HandDownRefused, match="denied a request"):
+        reqs2.submit(
+            requester=w2_new,
+            person=member2,
+            target=x_target,
+            level=AccessLevel.READ,
+            reason="Retry after deny",
+            task_id="t-move-2",
+        )
+
+    # Case 3 (C05): worker hand-down replacement grants R2 at once; step shows only R2 as approved and completes.
+    wf3, wf3_id, svc3, reqs3, member3, ctx3 = _setup_linked_workflow_env(tmp_path / "handdown")
+    w3_old = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx3)
+    r1_hd = reqs3.submit(
+        requester=w3_old, person=member3, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-3"
+    )
+    assert r1_hd.waiting and r1_hd.request is not None
+    reqs3.withdraw(
+        r1_hd.request.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON, expected_requester_agent_id=w3_old.agent_id
+    )
+    svc3.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member3.person_id),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=svc3.clock(),
+        ),
+    )
+    svc3.grant_by_person(
+        member3,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+            target=x_target,
+            level=AccessLevel.WRITE,
+            for_person_id=member3.person_id,
+            delegation_depth=1,
+            delegation_mode=DelegationMode.AUTOMATIC,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=member3.person_id),
+            created_at_utc=svc3.clock(),
+        ),
+    )
+    w3_new = AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx3)
+    r2_hd = reqs3.submit(
+        requester=w3_new, person=member3, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-3"
+    )
+    assert not r2_hd.waiting and r2_hd.request is not None and r2_hd.request.status is AccessRequestStatus.GRANTED
+    linked3 = wf3.repository.get(wf3_id)
+    assert linked3.step("research").request_ids == (r2_hd.request.request_id,)
+    ev3 = next(s for s in wf3.evidence(linked3) if s["step_id"] == "research")
+    assert [(r["request_id"], r["outcome"]) for r in ev3["requests"]] == [(r2_hd.request.request_id, "approved")]
+    done3 = wf3.progress(linked3, WorkflowProgressV2(step_id="research", state="complete", summary="Handed down"))
+    assert done3.step("research").state is WorkflowStepState.COMPLETE
+
+    # Case 4 (C05): a DENIED R1 is never replaced by a matching R2 attempt and stays blocked_by_person.
+    wf4, wf4_id, svc4, reqs4, member4, ctx4 = _setup_linked_workflow_env(tmp_path / "denied-r1")
+    w4_old = AgentPrincipal("agent-w1", WORKER_TYPE, "worker", TEAM, work_id=ctx4)
+    r1_den = reqs4.submit(
+        requester=w4_old, person=member4, target=x_target, level=AccessLevel.WRITE, reason="Need X", task_id="t-move-4"
+    )
+    assert r1_den.waiting and r1_den.request is not None
+    reqs4.decide(r1_den.request.request_id, OWNER, AccessReviewChoice.DENY)
+    w4_new = AgentPrincipal("agent-w2", WORKER_TYPE, "worker", TEAM, work_id=ctx4)
+    with pytest.raises(HandDownRefused, match="denied a request"):
+        reqs4.submit(
+            requester=w4_new,
+            person=member4,
+            target=x_target,
+            level=AccessLevel.WRITE,
+            reason="Ask after deny",
+            task_id="t-move-4",
+        )
+    rec4 = wf4.repository.get(wf4_id)
+    assert rec4.step("research").blocked_by_person is True
+    assert rec4.step("research").request_ids == (r1_den.request.request_id,)
+
+
+def test_custody_move_replaces_change_requests_by_kind_and_clears_when_already_held(tmp_path: Path) -> None:
+    """C04 & A1: re-staged CHANGE replaces all custody-moved changes of same kind; already-held clear removes stale card."""
+
+    from datetime import datetime, timezone
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, SupersededAccessKey
+    from custom_messages.contracts.access_v2 import (
+        AccessRequestKind,
+        AccessRequestV1,
+        ChangeProposalV1,
+        SubjectKind,
+        SubjectRefV1,
+    )
+
+    lead = make_agent(tmp_path, task_id="task-lead-chg")
+    flow = publish(lead, key="custody-chg")
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "specialist", "running")
+    ctx_id = _ctx_id(lead, "task-lead-chg")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+
+    def _chg_req(
+        request_id: str,
+        *,
+        agent_id: str,
+        change_id: str,
+        digest_char: str,
+        kind: str = "agent_definition",
+        target_id: str = "fn:agents#create",
+        status: AccessRequestStatus = AccessRequestStatus.WAITING,
+    ) -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id=request_id,
+            team_id=TEAM,
+            kind=AccessRequestKind.CHANGE,
+            requester_agent_id=agent_id,
+            requester_agent_type="TeamArchitect",
+            person_id=OWNER.person_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.OPERATION, id=target_id),
+            level=AccessLevel.FULL,
+            reason="Stage change",
+            task_id="task-lead-chg",
+            work_id="ctx-work",
+            status=status,
+            change=ChangeProposalV1(
+                kind=kind,
+                change_id=change_id,
+                plan_digest=digest_char * 64,
+                title=f"Change {change_id}",
+                summary="Summary",
+                effect=("Effect",),
+            ),
+            created_at_utc=datetime(2026, 12, 4, tzinfo=timezone.utc),
+        )
+
+    # Two custody-withdrawn changes of the same kind (different change_id and plan_digest) sit on the step.
+    old_a = _chg_req("req-chg-a", agent_id="lead-old", change_id="chg-a", digest_char="a")
+    old_b = _chg_req("req-chg-b", agent_id="lead-old", change_id="chg-b", digest_char="b")
+    for req in (old_a, old_b):
+        store.create_request(req)
+        service.link_request(req, context_id=ctx_id)
+        store.finish_request(
+            req.model_copy(
+                update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
+            )
+        )
+
+    # New holder re-stages only one plan of the same kind -> replaces BOTH custody-withdrawn changes on the step.
+    new_c = _chg_req("req-chg-c", agent_id="lead-new", change_id="chg-c", digest_char="c")
+    store.create_request(new_c)
+    service.link_request(new_c, context_id=ctx_id)
+    rec = workflow(lead, flow["workflow_id"])
+    assert rec.step("specialist").request_ids == (new_c.request_id,)
+
+    # Approve and apply new_c -> step completes cleanly.
+    store.finish_request(
+        new_c.model_copy(
+            update={
+                "status": AccessRequestStatus.GRANTED,
+                "applied_at_utc": datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc),
+            }
+        )
+    )
+    done = progress(lead, flow["workflow_id"], "specialist", "complete", "Specialist created")
+    assert "workflow_id" in done, done
+
+    # Clear_superseded_access on a custody-moved CHANGE key removes the stale id and formats the event cleanly.
+    lead_clr = make_agent(tmp_path / "clr", task_id="task-lead-chg-clr")
+    flow_clr = publish(lead_clr, key="custody-chg-clr")
+    progress(lead_clr, flow_clr["workflow_id"], "account", "complete", "Linked")
+    progress(lead_clr, flow_clr["workflow_id"], "specialist", "running")
+    ctx_clr = _ctx_id(lead_clr, "task-lead-chg-clr")
+    svc_clr = workflow_service_for(lead_clr)
+    store_clr = svc_clr.access_store()
+
+    stale_chg = _chg_req("req-chg-stale", agent_id="lead-old", change_id="chg-stale", digest_char="d").model_copy(
+        update={"task_id": "task-lead-chg-clr"}
+    )
+    store_clr.create_request(stale_chg)
+    svc_clr.link_request(stale_chg, context_id=ctx_clr)
+    store_clr.finish_request(
+        stale_chg.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
+        )
+    )
+    key = SupersededAccessKey.from_request(stale_chg)
+    assert key is not None
+    svc_clr.clear_superseded_access(key, context_id=ctx_clr)
+    rec_clr = workflow(lead_clr, flow_clr["workflow_id"])
+    assert rec_clr.step("specialist").request_ids == ()
+    events = svc_clr.repository.events(flow_clr["workflow_id"], newest_first=True)
+    assert any("agent_definition change (fn:agents#create)" in ev.message for ev in events)
+
+
+def test_unreplaced_custody_move_shows_task_moved_hides_beside_live_match_and_allows_completion(
+    tmp_path: Path,
+) -> None:
+    """Feature 3 (LEAD option 1): unreplaced custody-move shows task_moved, never distorts live counts, and allows completion."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents.access_workflows import OUTCOME_TASK_MOVED, review_label
+
+    lead = make_agent(tmp_path, task_id="task-lead-unrep")
+    flow = publish(lead, key="unreplaced")
+    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead, flow["workflow_id"], "research", "running")
+    ctx_id = _ctx_id(lead, "task-lead-unrep")
+    service = workflow_service_for(lead)
+    store = service.access_store()
+
+    r1 = _make_access_req(request_id="req-unrep-1", status=AccessRequestStatus.WAITING)
+    store.create_request(r1)
+    service.link_request(r1, context_id=ctx_id)
+    store.finish_request(
+        r1.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
+        )
+    )
+
+    rec = workflow(lead, flow["workflow_id"])
+    ev = next(s for s in service.evidence(rec) if s["step_id"] == "research")
+    assert [(r["request_id"], r["outcome"]) for r in ev["requests"]] == [(r1.request_id, OUTCOME_TASK_MOVED)]
+    assert ev["pending_request_ids"] == []
+    assert ev["unsuccessful_request_ids"] == []
+    assert ev["reason_code"] == "task_moved_to_another_agent"
+    assert "moved to another agent" in ev["explanation"]
+    assert review_label(ev) == "Task moved to another agent; the new agent will ask again if needed"
+
+    # Companion pending request from another task sits beside R1 without distorting "0 of 1 approved".
+    r_other = _make_access_req(
+        request_id="req-other-live", task_id="task-worker-other", status=AccessRequestStatus.WAITING
+    )
+    store.create_request(r_other)
+    service.link_request(r_other, context_id=ctx_id)
+    rec_mixed = workflow(lead, flow["workflow_id"])
+    ev_mixed = next(s for s in service.evidence(rec_mixed) if s["step_id"] == "research")
+    assert len(ev_mixed["requests"]) == 2
+    assert ev_mixed["reason_code"] == "waiting_for_person"
+    assert review_label(ev_mixed) == "Waiting for 1 decision(s); 0 of 1 approved"
+
+    # Reverse-order read: when a matching live R2 shares the same step alongside R1 (without link-time swap),
+    # _active_request_views hides R1 on read so only live requests appear.
+    r2_same = _make_access_req(request_id="req-unrep-2", status=AccessRequestStatus.WAITING)
+    store.create_request(r2_same)
+    step_with_both = rec.step("research").model_copy(update={"request_ids": (r1.request_id, r2_same.request_id)})
+    rec_race = rec.model_copy(
+        update={"steps": tuple(step_with_both if s.step_id == "research" else s for s in rec.steps)}
+    )
+    ev_race = next(s for s in service.evidence(rec_race) if s["step_id"] == "research")
+    assert [(r["request_id"], r["outcome"]) for r in ev_race["requests"]] == [(r2_same.request_id, "pending")]
+
+    # Mismatched hand_on custody-move is NOT swapped by link_request, stays task_moved, and does not block completion.
+    lead_done = make_agent(tmp_path / "done", task_id="task-lead-unrep-done")
+    flow_done = publish(lead_done, key="unrep-done")
+    progress(lead_done, flow_done["workflow_id"], "account", "complete", "Linked")
+    progress(lead_done, flow_done["workflow_id"], "research", "running")
+    ctx_done = _ctx_id(lead_done, "task-lead-unrep-done")
+    svc_done = workflow_service_for(lead_done)
+    store_done = svc_done.access_store()
+    r_ho = _make_access_req(request_id="req-ho-1", hand_on=True, status=AccessRequestStatus.WAITING)
+    store_done.create_request(r_ho)
+    svc_done.link_request(r_ho, context_id=ctx_done)
+    store_done.finish_request(
+        r_ho.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
+        )
+    )
+    done = svc_done.progress(
+        workflow(lead_done, flow_done["workflow_id"]),
+        WorkflowProgressV2(step_id="research", state="complete", summary="Completed without needing access"),
+    )
+    assert done.step("research").state.value == "complete"
+    assert done.step("research").request_ids == ()
+
+    # Cross-owner custody-move withdrawal is NEVER skipped or stripped (stays unavailable and blocks completion).
+    r_foreign = _make_access_req(
+        request_id="req-foreign-custody", person_id="someone-else", status=AccessRequestStatus.WAITING
+    )
+    lead_for = make_agent(tmp_path / "foreign", task_id="task-lead-foreign")
+    flow_for = publish(lead_for, key="foreign-custody")
+    progress(lead_for, flow_for["workflow_id"], "account", "complete", "Linked")
+    progress(lead_for, flow_for["workflow_id"], "research", "running")
+    svc_for = workflow_service_for(lead_for)
+    svc_for.access_store().create_request(r_foreign)
+    svc_for.access_store().finish_request(
+        r_foreign.model_copy(
+            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
+        )
+    )
+    rec_for = workflow(lead_for, flow_for["workflow_id"])
+    bad_step = rec_for.step("research").model_copy(update={"request_ids": (r_foreign.request_id,)})
+    rec_for_linked = rec_for.model_copy(
+        update={"steps": tuple(bad_step if s.step_id == "research" else s for s in rec_for.steps)}
+    )
+    with pytest.raises(WorkflowConflict):
+        svc_for._require_requests_done(rec_for_linked, bad_step)

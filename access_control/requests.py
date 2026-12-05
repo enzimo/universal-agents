@@ -96,7 +96,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from storage.access_repository import (
-    AccessStoreConflict, DecisionClaim, DecisionInProgress, DecisionRecovery, store_unavailable,
+    REQUEST_MOVED_REFUSAL, AccessStoreConflict, DecisionClaim, DecisionInProgress, DecisionRecovery, store_unavailable,
 )
 
 logger = logging.getLogger(__name__)
@@ -1903,9 +1903,7 @@ class AccessRequests:
 
         request = self.waiting_request(request_id)
         if expected_requester_agent_id is not None and request.requester_agent_id != expected_requester_agent_id:
-            raise HandDownRefused(
-                f"Access request {request_id} moved to another agent and was not withdrawn."
-            )
+            raise HandDownRefused(REQUEST_MOVED_REFUSAL.format(request_id=request_id))
         withdrawn = request.model_copy(
             update={
                 "status": AccessRequestStatus.WITHDRAWN,
