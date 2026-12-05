@@ -225,6 +225,7 @@ def issue_scheduled_context(
     conversation_id: str | None,
     owner: PersonNow | None,
     system_managed: bool,
+    root_task_id: str | None = None,
 ) -> SignedTaskContextV1:
     """A scheduler-signed context for one run of a schedule, for its owner (module docstring).
 
@@ -244,13 +245,20 @@ def issue_scheduled_context(
         team_id=team_id,
         person_id=owner.person_id if owner is not None else None,
         person_roles=roles,
+        root_task_id=root_task_id,
         conversation_id=conversation_id,
         schedule_id=schedule_id,
     )
 
 
 def sign_scheduled_context(
-    meta: Any, *, team_id: str, schedule_id: str, owner: PersonNow | None, system_managed: bool
+    meta: Any,
+    *,
+    team_id: str,
+    schedule_id: str,
+    owner: PersonNow | None,
+    system_managed: bool,
+    root_task_id: str | None = None,
 ) -> None:
     """Replace ``meta.gateway_context.task_context`` with a scheduler-signed one for the owner (module docstring).
 
@@ -274,13 +282,20 @@ def sign_scheduled_context(
             conversation_id=getattr(meta, "conversation_id", None),
             owner=owner,
             system_managed=system_managed,
+            root_task_id=root_task_id,
         )
         if signer is not None
         else None
     )
 
 
-def sign_system_context(meta: Any, *, team_id: str, schedule_id: str) -> None:
+def sign_system_context(
+    meta: Any,
+    *,
+    team_id: str,
+    schedule_id: str,
+    root_task_id: str | None = None,
+) -> None:
     """Sign a run of a runtime-owned maintenance schedule as system work (no person).
 
     Used only where trusted code hands a maintenance run to a built-in system
@@ -301,10 +316,13 @@ def sign_system_context(meta: Any, *, team_id: str, schedule_id: str) -> None:
     for name in PERSON_GATEWAY_FIELDS:
         setattr(gateway_context, name, None)
     signer = _signer_for(schedule_id)
+    # A run carries a signed context or a permit-backed run identity, never both.
+    gateway_context.schedule_run = None
     gateway_context.task_context = (
         signer.issue(
             team_id=team_id,
             person_id=None,
+            root_task_id=root_task_id,
             conversation_id=getattr(meta, "conversation_id", None),
             schedule_id=schedule_id,
         )
@@ -398,10 +416,12 @@ def sign_system_escalation(agent: Any, meta: Any, *, task_id: str) -> Any:
     for name in PERSON_GATEWAY_FIELDS:
         setattr(signed.gateway_context, name, getattr(stored_context, name, None))
     signed.gateway_context.canonical_user_id = owner
+    signed.gateway_context.schedule_run = None
     signed.gateway_context.task_context = signer.issue(
         team_id=context.team_id,
         person_id=owner,
         person_roles=roles,
+        root_task_id=task_id,
         conversation_id=getattr(meta, "conversation_id", None),
         schedule_id=schedule.schedule_id,
     )
@@ -456,10 +476,12 @@ def sign_for_maintenance_owner(
     for name in PERSON_GATEWAY_FIELDS:
         setattr(signed.gateway_context, name, getattr(stored_context, name, None))
     signed.gateway_context.canonical_user_id = owner
+    signed.gateway_context.schedule_run = None
     signed.gateway_context.task_context = signer.issue(
         team_id=str(agent.team_id),
         person_id=owner,
         person_roles=roles,
+        root_task_id=task_id,
         conversation_id=getattr(meta, "conversation_id", None),
         schedule_id=schedule_id,
     )

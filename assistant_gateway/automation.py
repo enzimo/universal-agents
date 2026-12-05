@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -150,7 +151,7 @@ def build_automation_submission(
     now_utc: datetime,
     correlation_id: str,
     session: AutomationSessionRoute,
-    gateway_context: GatewayContext,
+    build_gateway_context: Callable[[AutomationMessage, str | None], GatewayContext],
     automation_id: str,
     hook_name: str,
     original_envelope: MessageEnvelope,
@@ -209,6 +210,7 @@ def build_automation_submission(
         allowed_decisions=list(allowed_decisions),
         decision_instructions=decision_instructions,
     )
+    gateway_context = build_gateway_context(automation_message, resolved_conversation_id)
     envelope = MessageEnvelope(
         msg_content=automation_message,
         msg_meta=MessageMeta(

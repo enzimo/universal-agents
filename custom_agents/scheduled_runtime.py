@@ -826,6 +826,7 @@ async def _signed_heartbeat_runs(
             claim_token,
             item.heartbeat_item_id,
             run.owner,
+            run.task.task_id,
             heartbeat_item_id=item.heartbeat_item_id,
         )
         if not await sign_scheduled_run(agent, run.meta, signing):
@@ -1470,10 +1471,10 @@ def _runs_for_nobody(scheduled_message: ScheduledMessage) -> bool:
     return spec is not None and spec.system_work
 
 
-def _sign_for_nobody(agent: Any, meta: Any, schedule_id: str) -> bool:
+def _sign_for_nobody(agent: Any, meta: Any, schedule_id: str, *, root_task_id: str | None = None) -> bool:
     """Sign a run as system work for no person; False (logged) when nothing could sign it."""
 
-    sign_system_run(agent, meta, schedule_id=schedule_id)
+    sign_system_run(agent, meta, schedule_id=schedule_id, root_task_id=root_task_id)
     gateway_context = getattr(meta, "gateway_context", None)
     if getattr(gateway_context, "task_context", None) or getattr(gateway_context, "schedule_run", None):
         return True
@@ -1532,12 +1533,14 @@ async def _enqueue_owner_run(
     # A kind whose runs work for no person (system schedule table,
     # ``system_work``) is signed as system work instead.
     if for_nobody:
-        if not await asyncio.to_thread(_sign_for_nobody, agent, internal_meta, scheduled_job_id):
+        if not await asyncio.to_thread(
+            _sign_for_nobody, agent, internal_meta, scheduled_job_id, root_task_id=task.task_id
+        ):
             return False
     elif not await sign_scheduled_run(
         agent,
         internal_meta,
-        ScheduledRun(scheduled_message, claim_token, scheduled_job_id, owner),
+        ScheduledRun(scheduled_message, claim_token, scheduled_job_id, owner, task.task_id),
     ):
         return False
     if await _coalesce_scheduled_fire_if_active(

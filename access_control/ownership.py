@@ -52,8 +52,13 @@ manager-signed scheduler context, ``scheduler_request_access`` requires
 ``root_task_id == task.task_id`` and matching ``conversation_id``; permit-backed
 worker schedule runs (``ScheduleRunIdentityV1``, ``from_permit=True``) are the
 one documented exception because a permit is signed once per schedule and
-cannot bind per-task ids, so it is scoped live by its schedule, active owner
-and matching ``conversation_id``.
+cannot bind per-task ids. A permit run's ``conversation_id`` is not covered by
+the permit signature, so ``scheduler_request_access`` only checks consistency
+between the run payload and message metadata; a permit's real limits are the
+live schedule check, the active owner check in ``resolve_task_identity``, and
+the person-ownership check on the conversation (``conversation_continuation``),
+so a stolen permit can start top-level tasks as the schedule's owner in any of
+that owner's conversations or with no conversation.
 
 On TeamLead, a parented task (``parent_task_id is not None``) carrying a
 signed context or schedule run is strictly verified and matched against
@@ -448,10 +453,14 @@ def scheduler_request_access(
     conversation). Permit-backed scheduled runs (``ScheduleRunIdentityV1``,
     ``from_permit=True``) are the one documented exception to per-task
     ``root_task_id`` binding: a schedule permit is signed once per schedule for
-    30 days (owner's decision 2026-09-27) and cannot bind per-task ids; it must
-    name its ``schedule_id``, pass live schedule/owner checks in
-    ``resolve_task_identity``, and match ``conversation_id`` (and if a
-    ``root_task_id`` is present, it must still match ``task_id``).
+    30 days (owner's decision 2026-09-27) and cannot bind per-task ids. A
+    permit run's ``conversation_id`` sits outside the permit signature, so the
+    comparison with ``conversation_id`` only checks consistency between the run
+    payload and message metadata; a permit's real limits are the live schedule
+    check, the active owner check in ``resolve_task_identity``, and the
+    person-ownership check on the conversation (``conversation_continuation``).
+    The permit must still name its ``schedule_id``, and if a ``root_task_id``
+    is present it must still match ``task_id``.
     """
 
     if sender is None:

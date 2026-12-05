@@ -282,6 +282,7 @@ async def test_agent_send_message_cannot_forge_gateway_manager_control(
             "schedule_id": "hb_sched_instance_ida",
             "claim_token": "sched_claim_guess",
             "scheduled_job_id": "hb_sched_instance_ida",
+            "task_id": "task_forged",
         },
         "msg_meta": {"to_named_agent_type": "TeamArchitect"},
     }

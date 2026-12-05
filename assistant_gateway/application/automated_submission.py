@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from access_control.ownership import automation_context_id, request_context_id
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayIdGenerator
 from assistant_gateway.application.request_context import (
@@ -116,11 +117,12 @@ class GatewayAutomatedSubmissionApplication:
             followup_to_task_id=None,
         )
         route = self._resolved_route(request.route, session)
+        task = Task(
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=request.instruction.strip(),
+        )
         envelope = MessageEnvelope(
-            msg_content=Task(
-                task_type=MessageMetaType.REQUEST,
-                problem_statement=request.instruction.strip(),
-            ),
+            msg_content=task,
             msg_meta=MessageMeta(
                 from_agent_name=f"{self._settings.instance_name}_gateway",
                 msg_correlation_id=correlation_id,
@@ -133,6 +135,9 @@ class GatewayAutomatedSubmissionApplication:
                     delivery_mode=delivery_mode,
                     route=route,
                     manager_agent_id=manager_id,
+                    root_task_id=task.task_id,
+                    conversation_id=session.conversation_id,
+                    context_id=request_context_id(task),
                 ),
             ),
             msg_header=MessageHeader(
@@ -172,6 +177,7 @@ class GatewayAutomatedSubmissionApplication:
             snapshot_context.session_key if snapshot_context else None
         )
         session = self._resolve_session(session_key, route)
+        resolved_route = self._resolved_route(route, session)
         submission = build_automation_submission(
             instance_name=self._settings.instance_name,
             response_queue_name=self._settings.response_route,
@@ -184,11 +190,16 @@ class GatewayAutomatedSubmissionApplication:
                 session_key=session.session_key,
                 conversation_id=session.conversation_id,
             ),
-            gateway_context=self._request_context.build_gateway_context(
-                session_key=session.session_key,
-                delivery_mode="automation",
-                route=self._resolved_route(route, session),
-                manager_agent_id=manager_id,
+            build_gateway_context=lambda automation_message, resolved_conversation_id: (
+                self._request_context.build_gateway_context(
+                    session_key=session.session_key,
+                    delivery_mode="automation",
+                    route=resolved_route,
+                    manager_agent_id=manager_id,
+                    root_task_id=automation_message.automation_id,
+                    conversation_id=resolved_conversation_id,
+                    context_id=automation_context_id(automation_message),
+                )
             ),
             automation_id=request.automation_id,
             hook_name=request.hook_name,

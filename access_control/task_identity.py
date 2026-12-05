@@ -52,10 +52,14 @@ Top-level task admission (``parent_task_id is None``) builds on
 - A schedule permit run identity (``ScheduleRunIdentityV1``) is the one
   documented exception to per-task ``root_task_id`` binding
   (``from_permit=True``): permits are signed once per schedule for 30 days and
-  cannot bind per-task ids, so admission verifies the permit live against the
-  schedule and active owner, requires a non-empty ``schedule_id``, and checks
-  matching ``conversation_id``. Permit-only escalations are never accepted for
-  re-signing by ``sign_system_escalation``.
+  cannot bind per-task ids. A permit run's ``conversation_id`` is not covered
+  by the permit signature, so comparing it with ``meta.conversation_id`` only
+  checks consistency; a permit's real limits are the live schedule check, the
+  active owner check in ``resolve_task_identity``, and the person-ownership
+  check on the conversation (``conversation_continuation``), meaning a stolen
+  permit can start top-level tasks as the schedule's owner in any of that
+  owner's conversations or with no conversation. Permit-only escalations are
+  never accepted for re-signing by ``sign_system_escalation``.
 - Invalid or mismatched signed contexts are refused at admission rather than
   downgraded to ownerless work. On TeamLead, parented tasks
   (``parent_task_id is not None``) carrying a signed context or schedule run

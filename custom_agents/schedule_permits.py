@@ -276,7 +276,13 @@ def attach_run_permit(agent: Any, meta: Any, *, schedule_id: str, person_id: str
     return True
 
 
-def sign_system_run(agent: Any, meta: Any, *, schedule_id: str) -> None:
+def sign_system_run(
+    agent: Any,
+    meta: Any,
+    *,
+    schedule_id: str,
+    root_task_id: str | None = None,
+) -> None:
     """A maintenance run's identity as system work for no person: signed here, or else the schedule's permit.
 
     Without the key and without a usable permit, ``sign_system_context``
@@ -290,7 +296,12 @@ def sign_system_run(agent: Any, meta: Any, *, schedule_id: str) -> None:
             setattr(gateway_context, name, None)
         if attach_run_permit(agent, meta, schedule_id=schedule_id, person_id=None):
             return
-    sign_system_context(meta, team_id=str(getattr(agent, "team_id", "") or ""), schedule_id=schedule_id)
+    sign_system_context(
+        meta,
+        team_id=str(getattr(agent, "team_id", "") or ""),
+        schedule_id=schedule_id,
+        root_task_id=root_task_id,
+    )
 
 
 __all__ = [

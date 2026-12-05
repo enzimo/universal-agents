@@ -418,9 +418,11 @@ async def enqueue_internal_improvement_job(
     meta.gateway_context.delivery_mode = INTERNAL_IMPROVEMENT_DELIVERY_MODE
     meta.gateway_context.scheduled_job_id = schedule_id
     meta.gateway_context.schedule_owner_agent_id = getattr(agent, "id", None)
-    # System work for no person, naming this schedule: signed by the scheduler
-    # here, or else carrying the schedule's permit for no person.
-    await asyncio.to_thread(sign_system_run, agent, meta, schedule_id=schedule_id)
+    # System work for no person, naming this schedule and occurrence task id:
+    # signed by the scheduler here, or else carrying the schedule's permit.
+    await asyncio.to_thread(
+        sign_system_run, agent, meta, schedule_id=schedule_id, root_task_id=occurrence_id
+    )
 
     envelope = MessageEnvelope(
         msg_content=task,

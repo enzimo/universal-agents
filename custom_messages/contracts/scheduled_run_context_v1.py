@@ -64,6 +64,11 @@ class ScheduledRunContextRequestV1(_RunContextContract):
         max_length=240,
         description="The schedule the signed context names; for a heartbeat item, the item id.",
     )
+    task_id: str = Field(
+        min_length=1,
+        max_length=240,
+        description="The task id the signed context binds as root_task_id.",
+    )
     conversation_id: Optional[str] = Field(default=None, max_length=240)
     heartbeat_item_id: Optional[str] = Field(
         default=None, max_length=240, description="Set when the run is one item of a heartbeat schedule."

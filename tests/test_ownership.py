@@ -362,6 +362,8 @@ def _automation(
                 from_agent_id="gateway_queue",
                 to_routing_path="manager_queue",
                 response_routing_key="gateway_queue",
+                timestamp="2026-12-05T00:00:00+00:00",
+                message_id="msg_id_fixed",
             ),
             msg_meta=snapshot_meta
             or MessageMeta(
@@ -503,11 +505,25 @@ def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactl
     assert answer_context_id(TaskQuery.model_validate_json(_answer().model_dump_json())) == answer_id
 
 
-def test_answer_context_id_value_is_unchanged() -> None:
-    """Extending request_context_id must not change answer_context_id."""
+def test_message_context_id_known_answers_are_pinned() -> None:
+    """Known-answer digests computed independently by gateway and agent runtime processes.
+
+    Changing any of these values breaks mixed gateway/runtime versions: requests,
+    quiet-hours automations, or answers signed by a gateway on one version fail
+    verification on a runtime on another. In particular, ``automation_context_id``
+    digests every nested routing model in ``original_envelope_snapshot``
+    (``MessageHeader``, ``MessageMeta``, ``GatewayContext``), so adding even an
+    optional field to any of them changes the digest.
+    """
 
     assert answer_context_id(_answer()) == (
         "message_context_e6c095c8e1b1d44551b6d4e6eb958f32a385156e5321e9540b41e18097f1402d"
+    )
+    assert request_context_id(_request([_file()])) == (
+        "message_context_bb58ace4cc9a8bf9c8bbc9b34cac5de59fe4dbaac470d59018003a4268f718f6"
+    )
+    assert automation_context_id(_automation()) == (
+        "message_context_f740a53ee93ceb35108d7af7b760759277a9dcb41bbaada9050fe70cd734c603"
     )
 
 
@@ -750,6 +766,9 @@ def test_task_request_access_requires_gateway_context_bound_to_task_conversation
             "another_conversation",
         ),
         # Permit-backed schedule runs are the documented exception to per-task root_task_id binding.
+        # A permit run's conversation_id is not signed, so comparing it here checks consistency with
+        # meta.conversation_id only; the permit's real limits are the live schedule and active owner
+        # checks in resolve_task_identity plus person-ownership checks on the conversation.
         (
             _sent(issuer="scheduler", schedule_id="sched_1", root_task_id=None, conversation_id="c1"),
             "task_1",

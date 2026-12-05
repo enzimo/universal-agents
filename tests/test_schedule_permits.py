@@ -599,3 +599,51 @@ def test_a_permit_run_records_its_notes_with_notify_user_as_with_record_schedule
     assert recorded["recorded"] is True
     memory = world.store.get_scheduled_message(SCHEDULE_ID).schedule_memory
     assert (memory.ledger.total_notifications, memory.ledger.total_runs) == (1, 1)
+
+
+def test_a_system_work_scheduled_run_signed_with_key_binds_root_task_id(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C03: _enqueue_owner_run (_sign_for_nobody) binds root_task_id when signed locally."""
+    from access_control.ownership import scheduler_request_access
+    from tests.broker_access_support import use_scheduler_key
+
+    use_scheduler_key(monkeypatch)
+    use_kind(monkeypatch, NO_PERSON_KIND)
+    record_ann(world, ACTIVE, ("admin", "owner"))
+    schedule_id = "sched_knowledge_team_bound"
+    schedule = ScheduledMessage(
+        schedule_id=schedule_id,
+        schedule_name=f"{TEAM_NAME_PREFIX}{TEAM}",
+        management_class=ScheduleManagementClass.SYSTEM,
+        system_schedule_kind=STAND_IN_KIND,
+        payload=Task(task_id="task_knowledge_bound", task_type=MessageMetaType.REQUEST, problem_statement="Curate."),
+        payload_header=MessageHeader(from_agent_id="manager_1", to_routing_path="manager_1"),
+        payload_meta=MessageMeta(
+            to_named_agent_type=CURATOR_AGENT_TYPE,
+            gateway_context=GatewayContext(canonical_user_id=ANN),
+        ),
+        interval_ms=86_400_000,
+        next_fire_at=(datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+    )
+    world.store.add(schedule, claim_team_id=TEAM, claim_named_agent_type=CURATOR_AGENT_TYPE)
+    world.worker.named_agent_type = CURATOR_AGENT_TYPE
+    world.tasks.set_owner_identity(world.worker.id, world.worker.name, TEAM, CURATOR_AGENT_TYPE)
+
+    claimed = world.store.claim_next_due(
+        claimer_agent_id=world.worker.id,
+        claimer_named_agent_type=CURATOR_AGENT_TYPE,
+        claimer_team_id=TEAM,
+    )
+    assert claimed is not None and claimed["schedule_id"] == schedule_id
+    assert asyncio.run(fire(world, claimed)) == {}
+    run = queued_run(world)
+    context = run_context(run)
+    assert context.person_id is None
+    assert context.root_task_id == run.task.task_id
+    assert scheduler_request_access(
+        sender=context,
+        task_id=run.task.task_id,
+        conversation_id=run.meta.conversation_id,
+        from_permit=False,
+    ).allowed

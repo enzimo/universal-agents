@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 
 from access_control.identity import ENV_VERIFY_KEYS, ISSUER_SCHEDULER
+from access_control.ownership import scheduler_request_access
 from custom_agents import access_runtime, scheduled_run_contexts
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.scheduled_run_contexts import (
@@ -109,18 +110,25 @@ def test_the_manager_signs_a_workers_claimed_run_and_its_tool_calls_are_allowed(
 
     assert deadlines == {}, "the run was accepted"
     requests = [content for _subject, content in world.bus.published if isinstance(content, ScheduledRunContextRequestV1)]
-    assert [(request.agent_id, request.schedule_id, request.scheduled_job_id) for request in requests] == [
-        (WORKER_ID, SCHEDULE_ID, SCHEDULE_ID)
+    run = queued_run(world)
+    assert [(request.agent_id, request.schedule_id, request.scheduled_job_id, request.task_id) for request in requests] == [
+        (WORKER_ID, SCHEDULE_ID, SCHEDULE_ID, run.task.task_id)
     ]
     assert "event=scheduled_run_context_signed" in caplog.text
-    run = queued_run(world)
     context = run_context(run)
-    assert (context.issuer, context.person_id, context.person_roles, context.schedule_id) == (
+    assert (context.issuer, context.person_id, context.person_roles, context.schedule_id, context.root_task_id) == (
         ISSUER_SCHEDULER,
         ANN,
         ("member",),
         SCHEDULE_ID,
+        run.task.task_id,
     )
+    assert scheduler_request_access(
+        sender=context,
+        task_id=run.task.task_id,
+        conversation_id=run.meta.conversation_id,
+        from_permit=False,
+    ).allowed
     assert claim_row(world) == (None, None), "the fire advanced the schedule and ended the claim"
 
     agent = access_agent(world, run)
@@ -193,6 +201,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id=SCHEDULE_ID,
+        task_id="task_run_1",
     )
 
     with caplog.at_level(logging.WARNING, logger="custom_agents.scheduled_run_contexts"):
@@ -202,6 +211,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
 
     assert (reply.task_context, reply.refusal) == (None, ScheduledRunContextRefusal.SENDER_MISMATCH)
     assert honest.task_context is not None and honest.refusal is None
+    assert honest.task_context.context.root_task_id == "task_run_1"
     assert keyless.refusal is ScheduledRunContextRefusal.SIGNER_MISSING, "a manager without the key says so"
     assert "reason=sender_mismatch" in caplog.text and "sender=worker_2" in caplog.text
 
@@ -220,6 +230,7 @@ def test_the_manager_refuses_a_run_for_a_disabled_or_removed_owner(world, caplog
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id=SCHEDULE_ID,
+        task_id="task_run_2",
     )
 
     with caplog.at_level(logging.INFO):
@@ -240,6 +251,7 @@ def test_the_manager_refuses_a_context_that_names_another_schedule(world) -> Non
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id="sched_someone_elses",
+        task_id="task_run_3",
     )
 
     reply = asyncio.run(answer_run_context_request(world.manager, request, sender=WORKER_ID, signer=world.signer))
@@ -423,8 +435,43 @@ def test_an_agent_with_the_key_signs_locally_and_sends_nothing(world, monkeypatc
 
     assert asyncio.run(scenario()) == {}
     assert world.bus.published == []
-    context = run_context(queued_run(world))
-    assert (context.issuer, context.person_id, context.person_roles) == (ISSUER_SCHEDULER, ANN, ("member",))
+    run = queued_run(world)
+    context = run_context(run)
+    assert (context.issuer, context.person_id, context.person_roles, context.root_task_id) == (
+        ISSUER_SCHEDULER,
+        ANN,
+        ("member",),
+        run.task.task_id,
+    )
+    assert scheduler_request_access(
+        sender=context,
+        task_id=run.task.task_id,
+        conversation_id=run.meta.conversation_id,
+        from_permit=False,
+    ).allowed
+
+
+def test_worker_rejects_manager_reply_bound_to_another_task_id(world) -> None:
+    record_ann(world, PersonStanding.ACTIVE, ("member",))
+    schedule = save_schedule(world)
+    wrong_task_signed = world.signer.issue(
+        team_id=TEAM,
+        person_id=ANN,
+        person_roles=("member",),
+        schedule_id=SCHEDULE_ID,
+        root_task_id="task_someone_elses",
+    )
+    run = scheduled_run_contexts.ScheduledRun(
+        schedule=schedule,
+        claim_token="claim_1",
+        scheduled_job_id=SCHEDULE_ID,
+        owner=scheduled_run_contexts.run_owner(world.worker, schedule.payload_meta),
+        task_id="task_expected",
+    )
+    assert (
+        scheduled_run_contexts._reply_problem(world.worker, wrong_task_signed, run)
+        == scheduled_run_contexts.NOT_STARTED_REPLY_MISMATCH
+    )
 
 
 # -- heartbeat items ------------------------------------------------------------------
@@ -446,10 +493,25 @@ def test_each_heartbeat_item_is_signed_by_the_manager_for_that_item(world) -> No
 
     assert asyncio.run(scenario()) == {}
     signed = {
-        run_context(info).schedule_id: (run_context(info).person_id, run_context(info).conversation_id)
+        run_context(info).schedule_id: (
+            run_context(info).person_id,
+            run_context(info).conversation_id,
+            run_context(info).root_task_id,
+        )
         for info in queued(world)
     }
-    assert signed == {item.heartbeat_item_id: (ANN, item.conversation_id) for item in items}
+    expected = {}
+    for info in queued(world):
+        ctx = run_context(info)
+        assert scheduler_request_access(
+            sender=ctx,
+            task_id=info.task.task_id,
+            conversation_id=info.meta.conversation_id,
+            from_permit=False,
+        ).allowed
+        expected[ctx.schedule_id] = (ANN, info.meta.conversation_id, info.task.task_id)
+    assert signed == expected
+    assert set(signed) == {item.heartbeat_item_id for item in items}
 
 
 # -- over a live NATS server ------------------------------------------------------------
