@@ -2057,27 +2057,15 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
     if not context_ok:
         # This worker is already the confirmed custody holder, so always emit a failed
         # task.result (copy-first to work.team) to close custody and unblock the requester.
-        send_error = getattr(self, "_send_task_error_response", None)
-        if callable(send_error):
-            await send_error(
-                info.task,
-                info.header,
-                info.meta,
-                REQUEST_CONTEXT_REJECTED_MESSAGE,
-                custody_token=info.custody_token,
-            )
+        await self._send_task_error_response(
+            info.task,
+            info.header,
+            info.meta,
+            REQUEST_CONTEXT_REJECTED_MESSAGE,
+            custody_token=info.custody_token,
+        )
         await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
         return False
-    if getattr(self, "_conversation_store", None) is None:
-        def _apply_verified_owner() -> None:
-            current = self.task_manager.get_task_info(task_id)
-            if current is None:
-                return
-            current.owner_person_id = verified_owner
-            self.task_manager._persist_runtime_state()
-
-        await self.task_manager.operations_runtime.run(_apply_verified_owner)
-        return True
     admitted = await _admit_request_turn(
         self,
         info.task,

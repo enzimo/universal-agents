@@ -6354,15 +6354,13 @@ def build_agent_protocol1_work_bridge(
                 info is not None
                 and info.task.parent_task_id is None
                 and info.protocol1_origin != "system_work"
+                and getattr(agent, "_conversation_store", None) is not None
             ):
-                conv_store = getattr(agent, "_conversation_store", None)
-                get_turn = getattr(conv_store, "get_turn_by_task_id", None) if conv_store is not None else None
+                get_turn = getattr(agent._conversation_store, "get_turn_by_task_id", None)
                 if callable(get_turn):
                     existing = await _run_task_manager_op(agent.task_manager, get_turn, tid)
                     if existing is None:
                         needs_root_finalize = True
-                elif info.awaiting_custody:
-                    needs_root_finalize = True
         if needs_root_finalize:
             finalize_confirmed_pool_root_task = _resolve_pool_root_finalizer()
             ok = await finalize_confirmed_pool_root_task(agent, tid)

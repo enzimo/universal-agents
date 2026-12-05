@@ -44,6 +44,7 @@ from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.protocol1_custody_runtime import PendingCustodyTakeover
 from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
 from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -72,6 +73,7 @@ register_protocol1_stop_executor_hook()
 register_protocol1_steering_hooks()
 runtime_recovery.register_protocol1_recovery_hooks()
 register_confirmation_timeout_handback_hook()
+register_pool_root_finalizer_hook()
 
 
 def _delivery_from_raw(
@@ -126,12 +128,14 @@ def _real_agent(
         ),
         _recovery_retry_deadline_seconds=lambda: None,
         _protocol1_work_bridge=None,
+        _conversation_store=None,
         _schedule_store=None,
         _active_turn_task_id=None,
         _active_turn_handle=None,
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _request_subtask_stop=AsyncMock(return_value=True),
+        _send_task_error_response=AsyncMock(),
     )
 
 
