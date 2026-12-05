@@ -1,10 +1,12 @@
-"""What 0.9.12 and 0.9.13 stored about a conversation's files opens unchanged here.
+"""What 0.9.12 and 0.9.13 stored about a conversation's files opens here after the first-start upgrade.
 
 Those releases shipped the turn's files (``conversation_task_links.attachments_json``,
 ``attachments_recorded`` and its partial index) and the task-history entries
 ``task_files_accepted`` and ``request_files_not_kept``. An instance upgraded in
 place keeps them (AGENTS.md: in-place upgrades from every 0.9 release, no
-fallback readers), so the current readers must take them as written.
+fallback readers). The first-start upgrade (``instance_upgrades.gateway_work``)
+rewrites their files' host-path references as blob references once; the
+current readers must take everything else as written.
 
 The fixtures were written by v0.9.13's own code, not by hand: its
 ``ConversationRepository`` (``append_turn``, ``merge_turn_attachments``) for
@@ -27,6 +29,7 @@ import logging
 import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,6 +47,9 @@ from custom_agents.conversation_attachments import (
 from custom_agents.conversation_store import ConversationStore
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
+from custom_transport.protocol1.blob_errors import canonical_sha256_b64url
+from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from instance_upgrades.gateway_work import _convert_conversation_task_links, _convert_json_tree, _UpgradeContext
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.postgres_connection import connect_postgres
 from storage.sqlite_connection import connect_sqlite
@@ -51,6 +57,8 @@ from storage.sqlite_connection import connect_sqlite
 FIXTURES = Path(__file__).parent / "fixtures" / "upgrade"
 CONVERSATION = "conv_0913"
 PERSON = "usr_ann"
+TEAM = "team_example"
+UPGRADED_AT = datetime(2026, 12, 1, tzinfo=timezone.utc)
 LOGGER = logging.getLogger("test.shipped_file_records")
 
 
@@ -71,39 +79,26 @@ def _statements() -> list[str]:
     return [line for line in text.splitlines() if line.strip() and not line.startswith("--")]
 
 
-def _strip_legacy_local_refs(value: Any) -> Any:
-    """Strip 0.9.13 ``storage_type='local'`` refs as the 0.10 first-start upgrade does."""
-
-    if isinstance(value, dict):
-        if "storage_refs" in value and isinstance(value["storage_refs"], list):
-            kept = [
-                ref
-                for ref in value["storage_refs"]
-                if isinstance(ref, dict) and ref.get("storage_type") == "blob"
-            ]
-            return {**value, "storage_refs": kept}
-        return {k: _strip_legacy_local_refs(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_strip_legacy_local_refs(item) for item in value]
-    return value
+def _upgrade_context() -> _UpgradeContext:
+    return _UpgradeContext(team_id=TEAM, now=UPGRADED_AT, delivery_refs=DeliveryRefs(team=TEAM, key=b"k" * 32))
 
 
 def _load(connect: Callable[[], Any]) -> None:
+    """Write 0.9.13's rows, then convert them with the 0.10 first-start upgrade's own step.
+
+    0.9.13 kept each file as a ``storage_type='local'`` reference to a host path;
+    0.10 reads only blob references, so the upgrade rewrites the rows first
+    (``instance_upgrades.gateway_work``). Running that step here keeps the test
+    on what an upgraded instance really holds.
+    """
+
     with connect() as conn:
         for statement in _statements():
             conn.execute(statement)
-        rows = conn.execute(
-            "SELECT conversation_id, task_id, attachments_json FROM conversation_task_links WHERE attachments_json IS NOT NULL"
-        ).fetchall()
-        for row in rows:
-            conv_id, task_id, raw_json = row[0], row[1], row[2]
-            cleaned = json.dumps(_strip_legacy_local_refs(json.loads(raw_json)))
-            conn.execute(
-                "UPDATE conversation_task_links SET attachments_json = %s WHERE conversation_id = %s AND task_id = %s"
-                if "psycopg" in type(conn).__module__
-                else "UPDATE conversation_task_links SET attachments_json = ? WHERE conversation_id = ? AND task_id = ?",
-                (cleaned, conv_id, task_id),
-            )
+        ctx = _upgrade_context()
+        _convert_conversation_task_links(conn, conn.dialect, ctx)
+        # The four files 0.9.13 recorded (receipt, invoice, guidance, menu) all carry a digest.
+        assert (ctx.counts.attachments_converted, ctx.issues) == (4, [])
         conn.commit()
 
 
@@ -140,8 +135,13 @@ def instance(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[_Instan
 
 
 def _held_request() -> Task:
+    """0.9.13's held request as the upgrade leaves it in ``active_task_runtime``."""
+
     raw = json.loads((FIXTURES / "0.9.13-task-with-files.json").read_text())
-    return Task.model_validate(_strip_legacy_local_refs(raw))
+    ctx = _upgrade_context()
+    converted, _ = _convert_json_tree(raw, ctx=ctx, table="active_task_runtime", record_id="task_held")
+    assert ctx.issues == []
+    return Task.model_validate(converted)
 
 
 def _ids(attachments: Any) -> list[str]:
@@ -160,7 +160,10 @@ def test_turns_0_9_13_saved_list_their_files_and_say_which_request_files_are_unk
     menu = listed[0].attachment
     assert (menu.filename, menu.caption, menu.origin) == ("menu.png", "caption of menu.png", "web_chat")
     assert not hasattr(menu, "local_path")
-    assert menu.blob_ref() is None
+    # The upgrade turned 0.9.13's host-path reference into a blob reference from its recorded digest.
+    assert menu.blob_ref() == {
+        "sha256": canonical_sha256_b64url("1" * 64), "size": 12, "media_type": "image/png", "name": "menu.png"
+    }
     assert _ids(entry.attachment for entry in store.list_turn_attachments(CONVERSATION, attachment_ids=["att_invoice"])) == [
         "att_invoice"
     ]
