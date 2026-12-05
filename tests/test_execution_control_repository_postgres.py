@@ -343,6 +343,8 @@ def test_ssh_target_interaction_bootstrap_lifecycle_and_latch(pg_dsn: str) -> No
         delegated_agent_type="HostBootstrapper",
         delegated_task_id="work_pg_1",
         allow_commands=True,
+        # Commands beside a secret recipe need unrestricted sudo approved (SSHDelegationBoundsV1).
+        allow_broker_sudo=True,
         allowed_secret_recipes=(SSHSecretRecipe.TAILSCALE_UP,),
     )
     stored_interaction = repo.put_ssh_interaction(build_ssh_interaction_activation(sess_c, bounds=bounds), bounds=bounds)
