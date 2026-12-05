@@ -122,6 +122,7 @@ from team_services.people import (
 )
 from team_services.service import OperationFamily
 from team_services.tasks import TeamTaskStopper
+from team_services.team_view import TeamViewWriter
 from team_services.wire_helpers import (
     AGENT_TYPE_RE as _AGENT_TYPE_RE,
     RECORD_ID_RE as _RECORD_ID_RE,
@@ -641,6 +642,7 @@ class ObjectiveOperations:
         heartbeat_store: Optional[HeartbeatStore] = None,
         may_change_system_schedule: Optional[Callable[[CommandPerson], bool]] = None,
         blobs: Any = None,
+        team_view: Optional[TeamViewWriter] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: Optional[logging.Logger] = None,
     ) -> None:
@@ -657,6 +659,7 @@ class ObjectiveOperations:
         self._heartbeat_store = heartbeat_store
         self._may_change_system_schedule = may_change_system_schedule
         self._blobs = blobs
+        self._team_view = team_view
         self._clock = clock
         self._logger = logger or logging.getLogger(__name__)
         self._manager = _TeamObjectiveManager(
@@ -1316,12 +1319,15 @@ class ObjectiveOperations:
                     fallback=outcome.objective,
                 )
             except ObjectiveSaveFailed:
+                await self._sync_objective_team_view_best_effort(outcome.objective)
                 reply = _message_reply(
                     "runtime_error",
                     f"Objective {objective_id} could not be marked deleted. Try again shortly.",
                 )
                 body_model(f"{kind}.reply")[0].validate_python(reply)
                 return reply
+
+        await self._sync_objective_team_view_best_effort(final_objective)
 
         reply = {
             "outcome": "ok",
@@ -1517,6 +1523,21 @@ class ObjectiveOperations:
                 raise ObjectiveSaveFailed(objective_id)
             return deleted
 
+    async def _sync_objective_team_view_best_effort(self, objective: ObjectiveRecord) -> None:
+        if self._team_view is None:
+            return
+        try:
+            await self._team_view.sync_objective(objective, now=self._clock())
+        except Exception:
+            self._logger.warning(
+                "Could not mirror Objective change to UA1_TEAM_VIEW; short sync loop will retry. "
+                "event=team_objective_view_sync_deferred team=%s objective_id=%s status=%s",
+                self._team_id,
+                objective.objective_id,
+                objective.status.value,
+                exc_info=True,
+            )
+
     # -- Person departure support (A5) ------------------------------------------------
 
     async def stop_person_objectives(
@@ -1541,6 +1562,17 @@ class ObjectiveOperations:
         problems: list[str] = []
 
         for candidate in objectives:
+            if self._team_view is not None:
+                try:
+                    await self._team_view.delete_objective(candidate.objective_id)
+                except Exception:
+                    self._logger.warning(
+                        "Could not remove departed person's Objective from UA1_TEAM_VIEW; sync loop will retry. "
+                        "event=person_departure_objective_view_delete_failed team=%s objective_id=%s",
+                        self._team_id,
+                        candidate.objective_id,
+                        exc_info=True,
+                    )
             if candidate.status not in _RUNNING_DEPARTURE_OBJECTIVE_STATES:
                 continue
             obj_command_id = f"{command_id}:{candidate.objective_id}"[:200]

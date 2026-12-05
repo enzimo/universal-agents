@@ -1644,7 +1644,10 @@ class TeamCustodyService:
             now=moment,
             build_forward_stop_outbox=_build_depart_stop,
         )
+        departed_request_ids: set[str] = set()
         for result in results:
+            if result.record is not None and result.record.request_id:
+                departed_request_ids.add(result.record.request_id)
             if result.action in ("withdrawn", "forwarded_to_holder"):
                 task_id = result.record.task_id if result.record is not None else ""
                 await self._finalize_stop_result(
@@ -1654,6 +1657,21 @@ class TeamCustodyService:
                 )
             elif result.record is not None:
                 await self._sync_view_best_effort(result.record, moment)
+        if hasattr(self._team_view, "depart_person_entries"):
+            try:
+                await self._team_view.depart_person_entries(
+                    person_ref,
+                    request_ids=departed_request_ids,
+                    now=moment,
+                )
+            except Exception:
+                self._logger.warning(
+                    "Could not delete departed person's team_view request/objective entries; "
+                    "next reconciliation will retry. event=team_custody_depart_view_cleanup_failed "
+                    "team=%s",
+                    self._team_id,
+                    exc_info=True,
+                )
         if results:
             self._logger.info(
                 "Stopped and cleaned up departed person's task custody and team view entries. "
