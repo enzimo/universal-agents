@@ -360,6 +360,7 @@ def _archive_failed_envelope_task(
     reason: str,
 ) -> str:
     from custom_agents.task_manager import TaskManager
+    from custom_agents.task_terminalization_runtime import run_fail_task_sync
 
     task_manager = TaskManager(
         db_path=context.db_path,
@@ -381,7 +382,13 @@ def _archive_failed_envelope_task(
     if not added:
         raise RuntimeError(f"Failed to admit operator-selected task {task_request.task_id} into the archive path.")
     now_ts = datetime.now(timezone.utc).isoformat()
-    task_manager.fail_task(task_request.task_id, reason, now_ts)
+    run_fail_task_sync(
+        task_manager,
+        task_request.task_id,
+        reason,
+        now_ts,
+        post_write_event="operator_deferred_fail_post_write_error",
+    )
     return task_request.task_id
 
 
@@ -503,6 +510,7 @@ def _fail_persisted_runtime_task(
     reason: str,
 ) -> dict[str, object]:
     from custom_agents.task_manager import TaskManager
+    from custom_agents.task_terminalization_runtime import run_fail_task_sync
 
     task_manager = TaskManager(
         db_path=db_path,
@@ -557,9 +565,21 @@ def _fail_persisted_runtime_task(
     )
     for descendant_id in descendant_ids:
         if task_manager.get_task_info(descendant_id) is not None:
-            task_manager.fail_task(descendant_id, descendant_reason, now_ts)
+            run_fail_task_sync(
+                task_manager,
+                descendant_id,
+                descendant_reason,
+                now_ts,
+                post_write_event="operator_descendant_fail_post_write_error",
+            )
 
-    task_manager.fail_task(resolved_task_id, reason, now_ts)
+    run_fail_task_sync(
+        task_manager,
+        resolved_task_id,
+        reason,
+        now_ts,
+        post_write_event="operator_runtime_fail_post_write_error",
+    )
 
     return {
         "owner_agent_id": owner_agent_id,

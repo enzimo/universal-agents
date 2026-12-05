@@ -1055,10 +1055,10 @@ class PlanCoordinator:
                 return False
             if any(step.status == ExecutionPlanItemStatus.IN_PROGRESS for step in plan.plan_steps):
                 return False
-        if plan.active_execution_task_id is not None:
-            plan.active_execution_task_id = None
-            plan.updated_at = timestamp
-            self._require_save_plan(plan, context="plan_checkpoint_clear_active")
+            if plan.active_execution_task_id is not None:
+                plan.active_execution_task_id = None
+                plan.updated_at = timestamp
+                self._require_save_plan(plan, context="plan_checkpoint_clear_active")
         return self._resume_task_once(
             plan.plan_id,
             root_info,
@@ -1964,10 +1964,26 @@ class PlanCoordinator:
             if selected_policy == PlanStepFailurePolicy.START_ISOLATED_RECOVERY
             else None
         )
-        if existing_retry_id is None and (
-            target_step.status != ExecutionPlanItemStatus.BLOCKED
-            or target_step.current_step_task_id == step_task_id
-            or target_step.last_failure_policy != selected_policy
+        existing_resume = self._find_plan_action(
+            plan,
+            PlanActionType.RESUME_TASK,
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+        )
+        step_moved_on = (
+            target_step.current_step_task_id is not None
+            and target_step.current_step_task_id != step_task_id
+        )
+        if (
+            existing_retry_id is None
+            and existing_recovery_id is None
+            and existing_resume is None
+            and not step_moved_on
+            and (
+                target_step.status != ExecutionPlanItemStatus.BLOCKED
+                or target_step.current_step_task_id == step_task_id
+                or target_step.last_failure_policy != selected_policy
+            )
         ):
             target_step.status = ExecutionPlanItemStatus.BLOCKED
             target_step.status_detail = f"Internal step task ended in {terminal_state.value}."
@@ -2166,16 +2182,37 @@ class PlanCoordinator:
 
         result_summary = self._build_plan_step_result_summary(step_info.task, terminal_state)
         if "objective_work_session_yield" in list(getattr(step_info.task, "errors", None) or []):
-            target_step.status = ExecutionPlanItemStatus.PLANNED
-            target_step.status_detail = "Checkpointed at the bounded Objective work-session boundary."
-            target_step.current_step_task_id = None
-            target_step.failure_type = None
-            target_step.failure_summary = None
-            target_step.last_failure_policy = None
-            target_step.updated_at = timestamp
-            plan.current_focus = target_step.title
-            plan.updated_at = timestamp
-            self._require_save_plan(plan, context="plan_step_yield")
+            existing_yield_resume = self._find_plan_action(
+                plan,
+                PlanActionType.RESUME_TASK,
+                related_task_id=step_task_id,
+                plan_step_id=target_step.step_id,
+            )
+            step_moved_on = (
+                target_step.current_step_task_id is not None
+                and target_step.current_step_task_id != step_task_id
+            ) or target_step.status in {
+                ExecutionPlanItemStatus.COMPLETED,
+                ExecutionPlanItemStatus.DROPPED,
+            }
+            if (
+                existing_yield_resume is None
+                and not step_moved_on
+                and (
+                    target_step.status != ExecutionPlanItemStatus.PLANNED
+                    or target_step.current_step_task_id == step_task_id
+                )
+            ):
+                target_step.status = ExecutionPlanItemStatus.PLANNED
+                target_step.status_detail = "Checkpointed at the bounded Objective work-session boundary."
+                target_step.current_step_task_id = None
+                target_step.failure_type = None
+                target_step.failure_summary = None
+                target_step.last_failure_policy = None
+                target_step.updated_at = timestamp
+                plan.current_focus = target_step.title
+                plan.updated_at = timestamp
+                self._require_save_plan(plan, context="plan_step_yield")
             resumed = self._resume_checkpointed_plan_root(
                 plan,
                 root_info,

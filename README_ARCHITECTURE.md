@@ -192,6 +192,20 @@ sides of every action: **the agent side and the person the task works for.**
   grant and claim the approval in one store transaction. Team skill
   installations run static SkillSpector checks and optional native semantic
   review before approval.
+- **Guaranteed task archival and exactly-once terminal effects:** All three
+  terminal transitions (`fail_task`, `cancel_task`, `complete_task`) share one
+  engine (`custom_agents.task_manager_terminalization`) backed by a task-scoped
+  `TaskTerminalizationRecord` persisted alongside the terminal state in
+  `RuntimeSnapshotV3.terminalization_records`. Each post-transition effect
+  (errors, history, activity, recovery merge, plan-step merge, objective finish,
+  objective review, and archive) runs in isolation with store-level idempotency
+  so partial failures or restarts never duplicate retries, resumes, history,
+  activity, objective reviews, or AAR batch schedules, and `completed_tasks`
+  remains the final seal. Callers handle post-save errors through
+  `custom_agents.task_terminalization_runtime` and record `requester_notified`
+  once a failure reply is sent; startup recovery and periodic scheduler passes
+  finish any remaining records (without touching terminal delegated subtasks
+  held by a live parent) and tell the requester at most once.
 - **Tools follow access:** An agent's available tools are synchronized from its
   grants before model calls; on-request tool groups load into a task on demand
   without granting new authority, and MCP server tools load dynamically rather

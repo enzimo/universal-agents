@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -772,3 +773,103 @@ def test_c10_recovery_rerun_does_not_resume_original_that_waits_again(
     assert res["resumed"] is True
     assert mgr.get_task_info("orig").state == ProgressState.WAITING
     assert "orig" not in mgr.task_state.task_queue
+
+
+def test_yield_merge_rerun_with_active_resume_preserves_new_active_execution(
+    tmp_path, monkeypatch
+):
+    """C12: re-running a yield merge with an ACTIVE RESUME_TASK must not clear a newer active_execution_task_id."""
+    mgr = _manager(tmp_path, "c12_ckpt_active_clear")
+    _add_root(mgr, "root-ckpt")
+    plan = mgr.activate_plan_execution(
+        "root-ckpt",
+        steps=[{"title": "Step 1", "objective": "Yield"}, {"title": "Step 2", "objective": "Later"}],
+        final_review=False,
+    )
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    ts = _iso()
+    mgr.get_task_info(step1).task.errors = ["objective_work_session_yield"]
+    mgr.get_task_info(step1).update_state(ProgressState.COMPLETED, ts)
+    monkeypatch.setattr(
+        mgr.objective_work_coordinator,
+        "session_for_task",
+        lambda tid: SimpleNamespace(checkpoint_id="ckpt-1") if tid == "root-ckpt" else None,
+    )
+
+    pc = mgr.plan_coordinator
+    orig = pc._update_plan_action_status
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("status save down")
+        return orig(*args, **kwargs)
+
+    pc._update_plan_action_status = flaky
+    with pytest.raises(RuntimeError, match="status save down"):
+        mgr.merge_plan_step_result_and_continue(step1, ProgressState.COMPLETED, ts)
+
+    # Root runs and establishes a new execution window on the plan.
+    mgr.task_state.task_queue.remove("root-ckpt")
+    mgr.update_main_task_state("root-ckpt", ProgressState.IN_PROGRESS, _iso())
+    updated_plan = mgr.get_plan(plan.plan_id)
+    assert updated_plan is not None
+    updated_plan.active_execution_task_id = "root-ckpt"
+    assert pc._save_plan(updated_plan)
+
+    res = mgr.merge_plan_step_result_and_continue(step1, ProgressState.COMPLETED, _iso())
+    assert res is not None
+    assert res["resumed_root"] is True
+    assert mgr.get_plan(plan.plan_id).active_execution_task_id == "root-ckpt"
+
+
+def test_yield_merge_rerun_does_not_reset_restarted_plan_step(tmp_path, monkeypatch):
+    """C12: re-running a yield merge after the next work session restarted the step keeps it IN_PROGRESS."""
+    mgr = _manager(tmp_path, "c12_ckpt_restarted_step")
+    _add_root(mgr, "root-ckpt")
+    plan = mgr.activate_plan_execution(
+        "root-ckpt",
+        steps=[{"title": "Step 1", "objective": "Yield"}, {"title": "Step 2", "objective": "Later"}],
+        final_review=False,
+    )
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    ts = _iso()
+    mgr.get_task_info(step1).task.errors = ["objective_work_session_yield"]
+    mgr.get_task_info(step1).update_state(ProgressState.COMPLETED, ts)
+    monkeypatch.setattr(
+        mgr.objective_work_coordinator,
+        "session_for_task",
+        lambda tid: SimpleNamespace(checkpoint_id="ckpt-1") if tid == "root-ckpt" else None,
+    )
+    monkeypatch.setattr(mgr.objective_work_coordinator, "admits_plan_step", lambda *a, **k: True)
+
+    pc = mgr.plan_coordinator
+    orig = pc._commit_plan_step_link
+    calls = {"n": 0}
+
+    def flaky(link, status, t):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("persist down yield")
+        return orig(link, status, t)
+
+    pc._commit_plan_step_link = flaky
+    with pytest.raises(RuntimeError, match="persist down yield"):
+        mgr.merge_plan_step_result_and_continue(step1, ProgressState.COMPLETED, ts)
+
+    mgr.task_state.task_queue.remove("root-ckpt")
+    mgr.update_main_task_state("root-ckpt", ProgressState.IN_PROGRESS, _iso())
+    new_info = mgr._enqueue_next_plan_step_task(
+        mgr.get_plan(plan.plan_id), root_task_info=mgr.get_task_info("root-ckpt"), timestamp=_iso()
+    )
+    assert new_info is not None
+    new_step_task = new_info.task.task_id
+
+    res = mgr.merge_plan_step_result_and_continue(step1, ProgressState.COMPLETED, _iso())
+    assert res is not None
+    step_after = mgr.get_plan(plan.plan_id).plan_steps[0]
+    assert step_after.status == ExecutionPlanItemStatus.IN_PROGRESS
+    assert step_after.current_step_task_id == new_step_task

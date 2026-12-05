@@ -313,6 +313,7 @@ class TaskManager(
                 append_history_entry=self.append_history_entry,
                 durable_manager_scope_id=self.durable_manager_scope_id,
                 fail_task=self.fail_task,
+                finish_task_terminalization=self.finish_task_terminalization,
                 get_plan=self.get_plan,
                 get_task_from_db=self.get_task_from_db,
                 get_task_info=self.get_task_info,

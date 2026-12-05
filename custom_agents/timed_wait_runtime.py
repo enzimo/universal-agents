@@ -828,6 +828,8 @@ async def fail_timed_wait_outlasting_deadline(
                 exc,
                 post_write_event="timed_wait_wind_down_fail_post_write_error",
                 custody_moved_event="timed_wait_wind_down_custody_moved",
+                reason=message,
+                timestamp=now_iso,
             )
         if not failed:
             return None

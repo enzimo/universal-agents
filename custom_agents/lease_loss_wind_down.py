@@ -51,6 +51,10 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
+from custom_agents.task_terminalization_runtime import (
+    mark_requester_notified_best_effort,
+    run_fail_task,
+)
 from custom_agents.timed_wait_runtime import (
     fail_timed_wait_outlasting_deadline,
     resume_due_timed_waits,
@@ -500,6 +504,8 @@ async def _send_wind_down_error_response(
             state.evidence.launch_id,
             exc_info=True,
         )
+    else:
+        await mark_requester_notified_best_effort(agent, agent.task_manager, task_info.task.task_id)
 
 
 async def _fail_hopeless_timed_waits(
@@ -651,12 +657,16 @@ async def _fail_waiting_task(
     # access request it waited on and end its task-bound grants
     # (access_runtime.register_task_access_cleanup), so the person's Inbox
     # review closes too.
-    failed = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.fail_task,
+    now_iso = datetime.now(timezone.utc).isoformat()
+    outcome = await run_fail_task(
+        agent,
         task_id,
         message,
-        datetime.now(timezone.utc).isoformat(),
+        now_iso,
+        post_write_event="worker_wind_down_wait_fail_post_write_error",
+        custody_moved_event="worker_wind_down_wait_custody_moved",
     )
+    failed = outcome.terminalized
     await discard_task_steering_state(agent, task_id=task_id, reason="wind_down_wait_expired")
     agent._logger.warning(
         "Waiting task failed after the wind-down deadline. "

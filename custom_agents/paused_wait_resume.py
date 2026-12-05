@@ -20,9 +20,14 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
-from custom_agents.custody_loss import custody_moved
 from custom_agents.orphaned_subtasks import stop_pending_subtasks
 from custom_agents.pending_work_runtime import schedule_pending_work
+from custom_agents.task_terminalization_runtime import (
+    is_terminal_requester_notified,
+    mark_requester_notified_best_effort,
+    saved_as_terminal,
+    terminalized_despite_error,
+)
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     get_human_interaction_blocker,
@@ -99,11 +104,7 @@ async def resume_from_note(
 def saved_as_failed(manager: Any, task_id: str) -> bool:
     """Whether this agent's own records show ``task_id`` FAILED (in memory, or archived once it left memory)."""
 
-    task_info = manager.get_task_info(task_id)
-    if task_info is not None:
-        return bool(task_info.state == ProgressState.FAILED)
-    archived = manager.get_task_from_db(task_id)
-    return archived is not None and archived.get("status") == ProgressState.FAILED
+    return saved_as_terminal(manager, task_id, ProgressState.FAILED)
 
 
 async def failed_despite_error(
@@ -114,34 +115,25 @@ async def failed_despite_error(
     *,
     post_write_event: str,
     custody_moved_event: str,
+    reason: str | None = None,
+    timestamp: str | None = None,
+    finish_if_unarchived: bool = True,
 ) -> bool:
     """Decide whether a ``fail_task`` that raised still failed the task; re-raise when it did not."""
 
-    run_ops = manager.operations_runtime.run
-    if await run_ops(partial(saved_as_failed, manager), task_id):
-        logger.warning(
-            "Waiting task moved to FAILED, but a post-transition write failed; "
-            "continuing cleanup and requester notification. "
-            "event=%s task_id=%s agent_id=%s error_type=%s",
-            post_write_event,
-            task_id,
-            getattr(agent, "id", "-"),
-            type(error).__name__,
-            exc_info=True,
-        )
-        return True
-    if custody_moved(agent, task_id, error):
-        logger.warning(
-            "Another agent took over a waiting task this agent tried to fail; "
-            "leaving it to that agent without answering. "
-            "event=%s task_id=%s agent_id=%s error_type=%s",
-            custody_moved_event,
-            task_id,
-            getattr(agent, "id", "-"),
-            type(error).__name__,
-        )
-        return False
-    raise error
+    outcome = await terminalized_despite_error(
+        agent,
+        manager,
+        task_id,
+        error,
+        state=ProgressState.FAILED,
+        post_write_event=post_write_event,
+        custody_moved_event=custody_moved_event,
+        reason=reason,
+        timestamp=timestamp,
+        finish_if_unarchived=finish_if_unarchived,
+    )
+    return outcome.terminalized
 
 
 async def _uncancelled_subtasks(
@@ -286,7 +278,9 @@ async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id
             )
 
     send_error = getattr(agent, "_send_task_error_response", None)
-    if callable(send_error):
+    if callable(send_error) and not await run_ops(
+        partial(is_terminal_requester_notified, manager), task_id
+    ):
         try:
             await send_error(task_info.task, task_info.header, task_info.meta, message)
         except Exception as exc:  # noqa: BLE001 - task is already FAILED
@@ -297,6 +291,8 @@ async def _cleanup_failed_unreadable_wait(agent: Any, task_info: Any, *, task_id
                 getattr(agent, "id", "-"),
                 type(exc).__name__,
             )
+        else:
+            await mark_requester_notified_best_effort(agent, manager, task_id)
 
 
 async def _pending_subtasks(manager: Any, task_id: str) -> tuple[Any, ...]:
@@ -435,6 +431,9 @@ async def fail_unreadable_wait_task(
             exc,
             post_write_event="unreadable_wait_fail_post_write_error",
             custody_moved_event="unreadable_wait_custody_moved",
+            reason=message,
+            timestamp=now_iso,
+            finish_if_unarchived=False,
         )
     if not failed:
         return False

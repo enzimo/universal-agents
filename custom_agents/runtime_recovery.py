@@ -12,6 +12,11 @@ from custom_agents.task_human_interaction_blockers import (
     has_pending_human_interaction,
 )
 from custom_agents.task_records import TaskInfo
+from custom_agents.task_terminalization_runtime import (
+    finish_unarchived_terminal_tasks,
+    mark_requester_notified_best_effort,
+    run_fail_task,
+)
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType, TaskQueryDecision
 from storage.runtime_custody import CustodyStore, RuntimeRecoveryConflict
@@ -61,9 +66,16 @@ async def fail_recovered_executing_task(
     await agent._finalize_conversation_turn(
         task_info, task_status=ProgressState.FAILED.value
     )
-    await agent.task_manager.operations_runtime.run(
-        agent.task_manager.fail_task, task_id, reason, now_ts
+    outcome = await run_fail_task(
+        agent,
+        task_id,
+        reason,
+        now_ts,
+        post_write_event="stale_recovery_fail_post_write_error",
+        custody_moved_event="stale_recovery_custody_moved",
     )
+    if outcome.custody_lost:
+        return
     try:
         await agent._send_task_error_response(
             task_info.task,
@@ -75,6 +87,8 @@ async def fail_recovered_executing_task(
         agent._logger.warning(
             f"[{agent.id}] Failed to send stale-recovery error response for task {task_id}: {exc}"
         )
+    else:
+        await mark_requester_notified_best_effort(agent, agent.task_manager, task_id)
 
 
 async def tell_task_about_its_restarts(agent: Any, task_id: str, now_ts: str) -> None:
@@ -165,9 +179,16 @@ async def discard_runtime_state_for_team_change(
         await agent._finalize_conversation_turn(
             task_info, task_status=ProgressState.FAILED.value
         )
-        await agent.task_manager.operations_runtime.run(
-            agent.task_manager.fail_task, task_info.task.task_id, error_message, now_ts
+        outcome = await run_fail_task(
+            agent,
+            task_info.task.task_id,
+            error_message,
+            now_ts,
+            post_write_event="team_change_discard_fail_post_write_error",
+            custody_moved_event="team_change_discard_custody_moved",
         )
+        if outcome.custody_lost:
+            continue
         try:
             await agent._send_task_error_response(
                 task_info.task,
@@ -179,6 +200,10 @@ async def discard_runtime_state_for_team_change(
             agent._logger.warning(
                 f"[{agent.id}] Failed to send team-change discard response for task "
                 f"{task_info.task.task_id}: {exc}"
+            )
+        else:
+            await mark_requester_notified_best_effort(
+                agent, agent.task_manager, task_info.task.task_id
             )
 
 
@@ -441,6 +466,10 @@ async def recover_runtime_after_restart(agent: Any) -> None:
         agent.task_manager.get_locally_executable_task_infos,
     ):
         task_id = task_info.task.task_id
+        if await agent.task_manager.operations_runtime.run(
+            agent.task_manager.is_terminal_state, task_info.state
+        ):
+            continue
         # The supervisor can stop us after another tool has moved this task
         # into a wait, or after recovery has re-queued it. Its saved state
         # does not tell us whether it asked for a restart.
@@ -583,6 +612,25 @@ async def recover_runtime_after_restart(agent: Any) -> None:
 
     await _resume_ended_setup_runs(agent)
     await _resume_due_timed_waits(agent)
+    await _finish_unarchived_terminal_tasks(agent, now_ts)
+
+
+async def _finish_unarchived_terminal_tasks(agent: Any, now_ts: str) -> None:
+    """Finish pending terminalizations and notify unnotified FAILED requesters once on startup."""
+    try:
+        await finish_unarchived_terminal_tasks(
+            agent,
+            now_ts,
+            spaced_pass=False,
+            notify_failed_requesters=True,
+            wake=False,
+        )
+    except Exception:
+        agent._logger.exception(
+            "Could not finish unarchived terminal tasks during recovery. "
+            "event=terminal_task_recovery_failed agent_id=%s",
+            agent.id,
+        )
 
 
 async def _resume_ended_setup_runs(agent: Any) -> None:
