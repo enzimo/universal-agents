@@ -84,6 +84,12 @@ def capture_runtime_snapshot(
         runtime_leases=execution.runtime_leases,
         runtime_mailbox_events=execution.runtime_mailbox_events,
         task_state_projection_records=execution.task_state_projection_records,
+        terminalization_records={
+            task_id: record
+            for task_id, record in execution.terminalization_records.items()
+            if (info := task.tasks.get(task_id)) is not None
+            and info.state == record.terminal_state
+        },
         task_to_plan_id=plan.task_to_plan_id if plans_enabled else {},
         task_to_objective_id=objective.task_to_objective_id if objectives_enabled else {},
         plan_to_objective_id=objective.plan_to_objective_id if objectives_enabled else {},
@@ -324,6 +330,33 @@ def _link_plans_from_task_links(state: PlanRuntimeState, tasks: dict[str, TaskIn
             state.task_to_plan_id.setdefault(step_link.root_task_id, step_link.plan_id)
 
 
+def _drop_mismatched_terminalization_records(
+    workflow: WorkflowRuntimeState, logger: logging.Logger
+) -> None:
+    """Drop terminalization records whose task is not in the recorded terminal state."""
+    records = workflow.execution_state.terminalization_records
+    for task_id in list(records):
+        record = records[task_id]
+        task_info = workflow.task_state.tasks.get(task_id)
+        if task_info is not None and task_info.state == record.terminal_state:
+            continue
+        records.pop(task_id, None)
+        actual_state = task_info.state.value if task_info is not None else None
+        logger.warning(
+            "Dropped terminalization record whose task is not in its recorded terminal state. "
+            "event=terminalization_record_state_mismatch task_id=%s record_state=%s task_state=%s",
+            task_id,
+            record.terminal_state.value,
+            actual_state,
+            extra={
+                "event": "terminalization_record_state_mismatch",
+                "task_id": task_id,
+                "record_state": record.terminal_state.value,
+                "task_state": actual_state,
+            },
+        )
+
+
 def _recover_interrupted_operations(state: ExecutionRuntimeState, logger: logging.Logger) -> None:
     for key, record in state.turn_action_outbox.items():
         if record.status != "dispatching":
@@ -369,6 +402,7 @@ def restore_snapshot_state(
     if objectives_enabled:
         enabled_states.add("objective_state")
     _restore_scoped_records(workflow, sources, kept_from, enabled_states=enabled_states, logger=logger)
+    _drop_mismatched_terminalization_records(workflow, logger)
     for task_id in tasks:
         workflow.task_state.task_to_taskquery_list.setdefault(task_id, [])
     if plans_enabled:

@@ -1,22 +1,204 @@
-"""Compare-and-set terminal Task operations shared by TaskManager."""
+"""Unified compare-and-set terminalization engine shared by TaskManager."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
 import logging
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 from custom_agents.task_records import TaskInfo
+from custom_messages.records.reviews import (
+    AfterActionReportReviewBatchRecord,
+)
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TERMINALIZED_TASK_STATES,
+    TaskTerminalizationRecord,
+    TerminalEffect,
+)
+from custom_messages.contracts.task_v1 import written_by_this_task
 from custom_messages.enums import (
+    ExecutionPlanItemStatus,
+    PlanActionStatus,
+    PlanActionType,
     ProgressState,
     TaskActivityStage,
     TaskActivityType,
     TaskHistoryImportance,
+    TaskHistorySource,
     TaskHistoryType,
+)
+from storage.runtime_custody import RuntimeCustodyLost
+
+# Bounded spaced-retry policy (C02): immediate Pass 1 and caller Pass 2 never
+# increment failed_attempts or force-archive. Only spaced scheduler passes
+# (spaced_pass=True) count toward archival, at most once per 30 s, and archive
+# is forced only after both 5 spaced passes and 5 minutes since first failure.
+MIN_SPACED_RETRY_INTERVAL_SECONDS = 30.0
+MAX_SPACED_TERMINALIZATION_ATTEMPTS = 5
+MIN_FORCE_ARCHIVE_AGE_SECONDS = 300.0
+
+_TERMINAL_ALLOWED_FROM = frozenset(
+    {
+        ProgressState.ACCEPTED,
+        ProgressState.IN_PROGRESS,
+        ProgressState.WAITING,
+        ProgressState.PAUSED,
+        ProgressState.PREPARING,
+        ProgressState.NOT_STARTED,
+        ProgressState.PARTIAL,
+        ProgressState.RETRYING,
+        ProgressState.UNDEFINED,
+        ProgressState.FINALIZING_PLAN,
+    }
 )
 
 
+_module_logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TerminalizationResult:
+    """Outcome of running or finishing a task's terminalization chain."""
+
+    task_id: str
+    terminal_state: ProgressState
+    archived: bool
+    aar_batches: tuple[AfterActionReportReviewBatchRecord, ...] = ()
+    failed_effects: tuple[TerminalEffect, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalizationOutcome:
+    """Result of a caller-side terminalization call or post-error recovery."""
+
+    terminalized: bool
+    archived: bool = False
+    custody_lost: bool = False
+    aar_batches: tuple[Any, ...] = ()
+
+
+def saved_as_terminal(manager: Any, task_id: str, state: ProgressState) -> bool:
+    """Whether this agent's own records show ``task_id`` in ``state`` (active or archived)."""
+    task_info = manager.get_task_info(task_id)
+    if task_info is not None:
+        return bool(task_info.state == state)
+    archived = manager.get_task_from_db(task_id)
+    return archived is not None and archived.get("status") == state
+
+
+def terminalized_despite_error_sync(
+    manager_or_ops: Any,
+    task_id: str,
+    error: Exception,
+    *,
+    state: ProgressState,
+    post_write_event: str,
+    reason: str | None = None,
+    timestamp: str | None = None,
+    review_objective: bool = True,
+) -> TerminalizationOutcome:
+    """Synchronous post-error check and immediate Pass-2 retry for manager callers (C05, C14).
+
+    Always re-raises ``RuntimeCustodyLost`` so custody loss is never masked.
+    """
+    if isinstance(error, RuntimeCustodyLost):
+        raise error
+    if not saved_as_terminal(manager_or_ops, task_id, state):
+        raise error
+    _module_logger.warning(
+        "Task moved to %s, but a post-transition write failed; retrying remaining effects synchronously. "
+        "event=%s task_id=%s error_type=%s",
+        state.value,
+        post_write_event,
+        task_id,
+        type(error).__name__,
+        exc_info=True,
+    )
+    if manager_or_ops.get_task_info(task_id) is None:
+        return TerminalizationOutcome(terminalized=True, archived=True)
+    finish_fn = getattr(manager_or_ops, "finish_task_terminalization", None)
+    if callable(finish_fn):
+        try:
+            result = finish_fn(
+                task_id,
+                reason=reason,
+                timestamp=timestamp,
+                review_objective=review_objective,
+                spaced_pass=False,
+            )
+        except RuntimeCustodyLost:
+            raise
+        except Exception as retry_exc:  # noqa: BLE001 - task is already terminal; sweep will retry
+            _module_logger.warning(
+                "Synchronous retry of pending terminal effects failed; leaving task for sweep. "
+                "event=terminal_finish_retry_failed task_id=%s terminal_state=%s error_type=%s",
+                task_id,
+                state.value,
+                type(retry_exc).__name__,
+            )
+            return TerminalizationOutcome(terminalized=True, archived=False)
+        if result is not None:
+            return TerminalizationOutcome(
+                terminalized=True,
+                archived=bool(result.archived),
+                aar_batches=tuple(result.aar_batches),
+            )
+    return TerminalizationOutcome(terminalized=True, archived=False)
+
+
+def run_fail_task_sync(
+    manager_or_ops: Any,
+    task_id: str,
+    reason: str,
+    timestamp: str,
+    *,
+    post_write_event: str,
+) -> TerminalizationOutcome:
+    """Synchronous ``fail_task`` with post-save Pass-2 retry (C05, C14)."""
+    try:
+        failed = bool(manager_or_ops.fail_task(task_id, reason, timestamp))
+        return TerminalizationOutcome(terminalized=failed, archived=failed)
+    except Exception as exc:
+        return terminalized_despite_error_sync(
+            manager_or_ops,
+            task_id,
+            exc,
+            state=ProgressState.FAILED,
+            post_write_event=post_write_event,
+            reason=reason,
+            timestamp=timestamp,
+        )
+
+
+def _parse_utc_timestamp(raw: Optional[str]) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _elapsed_seconds(start_ts: Optional[str], end_ts: str) -> float:
+    start_dt = _parse_utc_timestamp(start_ts)
+    end_dt = _parse_utc_timestamp(end_ts)
+    if start_dt is None or end_dt is None:
+        return 0.0
+    return max(0.0, (end_dt - start_dt).total_seconds())
+
+
 class TaskManagerTerminalizationMixin:
-    """Apply terminal side effects only after the state transition succeeds."""
+    """Apply terminal side effects idempotently after a durable CAS state transition."""
 
     _logger: logging.Logger
     _owner_agent_id: Optional[str]
@@ -29,132 +211,816 @@ class TaskManagerTerminalizationMixin:
     _emit_activity: Callable[..., Any]
     merge_recovery_result_and_resume_original: Callable[..., Any]
     merge_plan_step_result_and_continue: Callable[..., Any]
-    _save_completed_task: Callable[[str, ProgressState], Any]
     review_objective_after_task_terminal: Callable[..., Any]
     objective_id_for_task_end: Callable[[str], Optional[str]]
+    begin_after_action_report_completion_window: Callable[
+        ..., List[AfterActionReportReviewBatchRecord]
+    ]
 
-    def fail_task(self, task_id: str, error_msg: str, timestamp: str) -> bool:
-        """Mark a task failed and emit terminal effects after a successful CAS."""
-
+    def _save_completed_task(self, task_id: str, status: ProgressState | str) -> None:
+        """Archive a task to durable storage and remove it from active memory."""
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning("Tried to fail non-existent task %s", task_id)
-            return False
-        if self.is_terminal_state(task_info.state):
+            return
+        status_label = status.value if isinstance(status, ProgressState) else status
+        try:
+            self._sync_plan_from_task(task_id, create=False)
+        except Exception:
             self._logger.warning(
-                "Ignoring fail_task for terminal task %s in state %s.",
+                "Plan sync failed before task archive; continuing archive. "
+                "event=plan_sync_before_archive_failed task_id=%s status=%s",
                 task_id,
-                task_info.state.value,
+                status_label,
+                exc_info=True,
             )
-            return False
-
-        transitioned = self.try_transition_task_state(
-            task_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PREPARING,
-                ProgressState.NOT_STARTED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-                ProgressState.FINALIZING_PLAN,
-            },
-            to_state=ProgressState.FAILED,
-            timestamp=timestamp,
-            reason=error_msg,
-            source="terminal",
+        try:
+            self.task_archive_repository.save_completed_task(
+                archive_id=self._build_archive_id(task_id),
+                task_id=task_id,
+                owner_agent_id=self.identity.owner_agent_id,
+                owner_agent_name=self.identity.owner_agent_name,
+                team_id=self.identity.team_id,
+                # The person recorded at admission (TaskInfo.owner_person_id).
+                owner_canonical_user_id=task_info.owner_person_id,
+                task_json=json.dumps(task_info.task.model_dump()),
+                status=status,
+            )
+        except Exception:
+            self._logger.error(
+                "Failed to save task %s to archive repository. "
+                "event=task_archive_save_failed task_id=%s status=%s",
+                task_id,
+                task_id,
+                status_label,
+                exc_info=True,
+            )
+            raise
+        self._logger.info(
+            "Task %s gracefully archived to database with status %s.", task_id, status
         )
-        if not transitioned:
+        try:
+            self.remove_task(task_id)
+        except RuntimeCustodyLost:
+            raise
+        except Exception:
+            # Already archived in task_archive_repository and removed from memory by _forget_task.
             self._logger.warning(
-                "Task %s could not transition to failed; terminal side effects were skipped.",
+                "Post-archive snapshot persist failed after task was archived and removed from memory. "
+                "event=post_archive_snapshot_persist_failed task_id=%s status=%s",
                 task_id,
+                status_label,
+                exc_info=True,
             )
-            return False
 
-        self._finish_failed_task_effects(task_info, task_id, error_msg, timestamp)
-        return True
+    def _restore_or_drop_terminalization_record(
+        self, task_id: str, previous_record: Optional[TaskTerminalizationRecord]
+    ) -> None:
+        if previous_record is not None:
+            self.execution_state.terminalization_records[task_id] = previous_record
+        else:
+            self.execution_state.terminalization_records.pop(task_id, None)
 
-    def finish_failed_task_terminalization(
-        self,
-        task_id: str,
-        error_msg: str,
-        timestamp: str,
-    ) -> bool:
-        """Complete terminalization for an unarchived task whose ``FAILED`` state was already persisted."""
+    def _persist_terminalization_record(
+        self, record: TaskTerminalizationRecord, *, context: str
+    ) -> None:
+        try:
+            self._persist_runtime_state()
+        except RuntimeCustodyLost:
+            raise
+        except Exception:
+            self._logger.warning(
+                "Failed to persist terminalization progress record. "
+                "event=terminalization_record_persist_failed task_id=%s terminal_state=%s context=%s",
+                record.task_id,
+                record.terminal_state.value,
+                context,
+                exc_info=True,
+            )
 
+    def _non_archive_effects_for_record(
+        self, record: TaskTerminalizationRecord
+    ) -> tuple[TerminalEffect, ...]:
+        effects: list[TerminalEffect] = [TerminalEffect.TRACKING_AND_CALLBACKS]
+        if record.terminal_state in {ProgressState.FAILED, ProgressState.CANCELLED}:
+            effects.append(TerminalEffect.ERRORS)
+        effects.extend((TerminalEffect.HISTORY, TerminalEffect.ACTIVITY))
+        if record.terminal_state in {ProgressState.FAILED, ProgressState.COMPLETED}:
+            effects.extend((TerminalEffect.RECOVERY_MERGE, TerminalEffect.PLAN_STEP_MERGE))
+        effects.append(TerminalEffect.OBJECTIVE_FINISH)
+        if record.review_objective:
+            effects.append(TerminalEffect.OBJECTIVE_REVIEW)
+        return tuple(effects)
+
+    def _run_tracking_and_callbacks_effect(
+        self, task_info: TaskInfo, record: TaskTerminalizationRecord
+    ) -> None:
         from custom_agents.task_queue_safety import remove_queue_entry
         from custom_agents.task_state_transitions import apply_task_state_tracking
 
-        task_info = self.get_task_info(task_id)
-        if not task_info or task_info.state != ProgressState.FAILED:
-            return False
+        task_id = record.task_id
         remove_queue_entry(self, task_id)
-        apply_task_state_tracking(self, task_info, ProgressState.FAILED, timestamp)
-        self._finish_failed_task_effects(task_info, task_id, error_msg, timestamp)
-        return True
+        apply_task_state_tracking(self, task_info, record.terminal_state, record.timestamp)
+        for callback in tuple(getattr(self, "_task_terminal_callbacks", ())):
+            try:
+                callback(task_id, record.terminal_state, record.timestamp)
+            except Exception:
+                self._logger.exception(
+                    "Task terminal callback failed. event=task_terminal_callback_failed "
+                    "task_id=%s state=%s",
+                    task_id,
+                    record.terminal_state.value,
+                )
+        self._persist_runtime_state()
 
-    def _finish_failed_task_effects(
-        self, task_info: TaskInfo, task_id: str, error_msg: str, timestamp: str
+    def _run_errors_effect(
+        self, task_info: TaskInfo, record: TaskTerminalizationRecord
     ) -> None:
+        reason = record.reason or ""
         task_info.task.errors = list(task_info.task.errors or [])
-        if not any(error_msg in existing for existing in task_info.task.errors):
-            task_info.task.errors.append(f"{timestamp}: {error_msg}")
-        failure_summary = f"Task failed: {error_msg}"
+        if reason and not any(reason in existing for existing in task_info.task.errors):
+            task_info.task.errors.append(f"{record.timestamp}: {reason}")
+
+    def _run_history_effect(
+        self, task_info: TaskInfo, record: TaskTerminalizationRecord
+    ) -> None:
+        reason = record.reason or ""
+        if record.terminal_state == ProgressState.FAILED:
+            summary = f"Task failed: {reason}"
+            entry_type = TaskHistoryType.ERROR_EVENT
+            importance = TaskHistoryImportance.CRITICAL
+            details: Optional[dict[str, Any]] = {"error": reason}
+        elif record.terminal_state == ProgressState.CANCELLED:
+            summary = f"Task cancelled: {reason}"
+            entry_type = TaskHistoryType.TASK_EVENT
+            importance = TaskHistoryImportance.HIGH
+            details = {"reason": reason}
+        else:
+            summary = "Task completed successfully."
+            entry_type = TaskHistoryType.TASK_EVENT
+            importance = TaskHistoryImportance.HIGH
+            details = None
+
         history = list(getattr(task_info.task, "execution_history", None) or [])
         already_recorded = any(
-            getattr(entry, "entry_type", None) == TaskHistoryType.ERROR_EVENT
-            and getattr(entry, "summary", None) == failure_summary
+            written_by_this_task(entry)
+            and getattr(entry, "entry_type", None) == entry_type
+            and getattr(entry, "summary", None) == summary
             for entry in history
         )
         if not already_recorded:
             self.append_history_entry(
-                task_id,
-                failure_summary,
-                entry_type=TaskHistoryType.ERROR_EVENT,
-                importance=TaskHistoryImportance.CRITICAL,
-                timestamp=timestamp,
-                details={"error": error_msg},
+                record.task_id,
+                summary,
+                entry_type=entry_type,
+                importance=importance,
+                timestamp=record.timestamp,
+                details=details,
             )
+
+    def _run_activity_effect(self, record: TaskTerminalizationRecord) -> None:
+        reason = record.reason or ""
+        stable_event_id = f"activity_terminal_{record.task_id}_{record.terminal_state.value}"
+        if record.terminal_state == ProgressState.FAILED:
             self._emit_activity(
                 activity_type=TaskActivityType.FAILED,
                 stage=TaskActivityStage.FAILED,
-                task_id=task_id,
+                task_id=record.task_id,
                 summary="Task failed.",
-                detail=error_msg,
-                details={"error": error_msg},
-                created_at=timestamp,
+                detail=reason,
+                details={"error": reason},
+                created_at=record.timestamp,
+                activity_event_id=stable_event_id,
             )
-        self.merge_recovery_result_and_resume_original(
-            task_id,
-            ProgressState.FAILED,
-            timestamp,
-            agent_name=self.identity.owner_agent_name,
-            agent_id=self.identity.owner_agent_id,
+        elif record.terminal_state == ProgressState.CANCELLED:
+            self._emit_activity(
+                activity_type=TaskActivityType.CANCELLED,
+                stage=TaskActivityStage.CANCELLED,
+                task_id=record.task_id,
+                summary="Task cancelled.",
+                detail=reason,
+                details={"reason": reason},
+                created_at=record.timestamp,
+                activity_event_id=stable_event_id,
+            )
+        else:
+            self._emit_activity(
+                activity_type=TaskActivityType.COMPLETED,
+                stage=TaskActivityStage.COMPLETED,
+                task_id=record.task_id,
+                summary="Task completed.",
+                detail="Task execution finished successfully.",
+                created_at=record.timestamp,
+                activity_event_id=stable_event_id,
+            )
+
+    def _run_objective_review_effect(self, record: TaskTerminalizationRecord) -> None:
+        task_id = record.task_id
+        objective_id = record.objective_id or self.objective_id_for_task_end(task_id)
+        if objective_id and record.objective_id is None:
+            record.objective_id = objective_id
+        try:
+            self._sync_plan_from_task(task_id, create=False)
+        except Exception:
+            self._logger.warning(
+                "Plan sync failed before objective review; continuing review. "
+                "event=plan_sync_before_objective_review_failed task_id=%s status=%s",
+                task_id,
+                record.terminal_state.value,
+                exc_info=True,
+            )
+        review_summary = (
+            "Linked task completed successfully."
+            if record.terminal_state == ProgressState.COMPLETED
+            else (record.reason or "")
         )
-        self.merge_plan_step_result_and_continue(
-            task_id,
-            ProgressState.FAILED,
-            timestamp,
-            agent_name=self.identity.owner_agent_name,
-            agent_id=self.identity.owner_agent_id,
-        )
-        self.objective_work_coordinator.finish_for_task(
-            task_id,
-            ProgressState.FAILED,
-            timestamp=timestamp,
-        )
-        objective_id = self.objective_id_for_task_end(task_id)
-        self._save_completed_task(task_id, ProgressState.FAILED)
         self.review_objective_after_task_terminal(
             task_id,
-            ProgressState.FAILED,
+            record.terminal_state,
             objective_id=objective_id,
-            timestamp=timestamp,
-            summary=error_msg,
+            timestamp=record.timestamp,
+            summary=review_summary,
         )
+
+    def _run_terminal_effect(
+        self,
+        effect: TerminalEffect,
+        task_info: TaskInfo,
+        record: TaskTerminalizationRecord,
+    ) -> None:
+        if effect == TerminalEffect.TRACKING_AND_CALLBACKS:
+            self._run_tracking_and_callbacks_effect(task_info, record)
+        elif effect == TerminalEffect.ERRORS:
+            self._run_errors_effect(task_info, record)
+        elif effect == TerminalEffect.HISTORY:
+            self._run_history_effect(task_info, record)
+        elif effect == TerminalEffect.ACTIVITY:
+            self._run_activity_effect(record)
+        elif effect == TerminalEffect.RECOVERY_MERGE:
+            self.merge_recovery_result_and_resume_original(
+                record.task_id,
+                record.terminal_state,
+                record.timestamp,
+                agent_name=self.identity.owner_agent_name,
+                agent_id=self.identity.owner_agent_id,
+            )
+        elif effect == TerminalEffect.PLAN_STEP_MERGE:
+            self.merge_plan_step_result_and_continue(
+                record.task_id,
+                record.terminal_state,
+                record.timestamp,
+                agent_name=self.identity.owner_agent_name,
+                agent_id=self.identity.owner_agent_id,
+            )
+        elif effect == TerminalEffect.OBJECTIVE_FINISH:
+            self.objective_work_coordinator.finish_for_task(
+                record.task_id,
+                record.terminal_state,
+                timestamp=record.timestamp,
+            )
+        elif effect == TerminalEffect.OBJECTIVE_REVIEW:
+            self._run_objective_review_effect(record)
+
+    def _parent_has_other_wait_or_already_resumed(
+        self,
+        parent_info: TaskInfo,
+        *,
+        parent_task_id: str,
+        child_task_id: str,
+        plan_id: Optional[str] = None,
+    ) -> bool:
+        """True when ``parent_task_id`` is waiting on something else or already resumed for ``child_task_id``."""
+        if self.is_waiting_on_task_query(parent_task_id):
+            return True
+        if self.task_state.human_interaction_blockers.get(parent_task_id):
+            return True
+        if self.has_pending_subtasks(parent_task_id):
+            return True
+        for other_step in self.plan_state.plan_step_task_links.values():
+            if (
+                other_step.root_task_id == parent_task_id
+                and other_step.step_task_id != child_task_id
+                and other_step.completed_at is None
+                and other_step.step_task_id in self.task_state.tasks
+            ):
+                return True
+        for other_recovery in self.plan_state.recovery_links.values():
+            if (
+                other_recovery.original_task_id == parent_task_id
+                and other_recovery.recovery_task_id != child_task_id
+                and other_recovery.merged_at is None
+                and other_recovery.recovery_task_id in self.task_state.tasks
+            ):
+                return True
+        for entry in list(getattr(parent_info.task, "execution_history", None) or []):
+            if not written_by_this_task(entry):
+                continue
+            entry_details = entry.details or {}
+            if (
+                entry_details.get("event") == "forced_archive_resumed_waiting_parent"
+                and entry_details.get("child_task_id") == child_task_id
+            ):
+                return True
+        if plan_id:
+            try:
+                plan = self.get_plan(plan_id)
+            except Exception:
+                plan = None
+            if plan is not None:
+                for action in list(getattr(plan, "plan_actions", None) or []):
+                    if (
+                        action.action_type == PlanActionType.RESUME_TASK
+                        and action.status == PlanActionStatus.COMPLETED
+                        and (
+                            action.related_task_id == child_task_id
+                            or action.recovery_task_id == child_task_id
+                        )
+                    ):
+                        return True
+        return False
+
+    def _clear_plan_step_before_forced_archive(
+        self,
+        *,
+        link: Any,
+        terminal_state: ProgressState,
+        now_ts: str,
+    ) -> None:
+        """Best-effort mark a force-archived plan step failed and clear active execution so its root stays unstuck."""
+        try:
+            plan = self.get_plan(link.plan_id)
+            if plan is None:
+                return
+            changed = False
+            for step in plan.plan_steps:
+                if step.step_id != link.step_id:
+                    continue
+                if step.current_step_task_id == link.step_task_id:
+                    if step.status in {
+                        ExecutionPlanItemStatus.PLANNED,
+                        ExecutionPlanItemStatus.IN_PROGRESS,
+                    }:
+                        step.status = ExecutionPlanItemStatus.BLOCKED
+                        step.failure_type = "forced_archive_after_merge_failures"
+                        step.failure_summary = (
+                            f"Plan step task {link.step_task_id} was force-archived after "
+                            f"repeated merge failures ({terminal_state.value})."
+                        )
+                        step.status_detail = step.failure_summary
+                    step.current_step_task_id = None
+                    step.updated_at = now_ts
+                    changed = True
+                break
+            has_other_active_step = any(
+                other.root_task_id == link.root_task_id
+                and other.step_task_id != link.step_task_id
+                and other.completed_at is None
+                and other.step_task_id in self.task_state.tasks
+                for other in self.plan_state.plan_step_task_links.values()
+            )
+            if plan.active_execution_task_id == link.root_task_id and not has_other_active_step:
+                plan.active_execution_task_id = None
+                changed = True
+            if changed:
+                plan.updated_at = now_ts
+                self._save_plan(plan)
+        except RuntimeCustodyLost:
+            raise
+        except Exception:
+            self._logger.warning(
+                "Failed to clear plan step state before forced archive. "
+                "event=forced_archive_clear_plan_step_failed task_id=%s plan_id=%s step_id=%s",
+                link.step_task_id,
+                link.plan_id,
+                link.step_id,
+                exc_info=True,
+            )
+
+    def _unstick_waiting_parent(
+        self,
+        *,
+        child_task_id: str,
+        parent_task_id: str,
+        link_kind: str,
+        terminal_state: ProgressState,
+        now_ts: str,
+        plan_id: Optional[str] = None,
+    ) -> None:
+        parent_info = self.get_task_info(parent_task_id)
+        if parent_info is None or parent_info.state != ProgressState.WAITING:
+            return
+        if self._parent_has_other_wait_or_already_resumed(
+            parent_info,
+            parent_task_id=parent_task_id,
+            child_task_id=child_task_id,
+            plan_id=plan_id,
+        ):
+            return
+        try:
+            self.update_main_task_state(parent_task_id, ProgressState.PARTIAL, now_ts)
+            self.append_history_entry(
+                parent_task_id,
+                (
+                    f"Child {link_kind} task {child_task_id} ended ({terminal_state.value}), "
+                    "but its merge effect could not be saved after repeated retries; "
+                    "resuming this task so it does not remain stranded."
+                ),
+                source=TaskHistorySource.SYSTEM,
+                entry_type=TaskHistoryType.PLAN_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                timestamp=now_ts,
+                related_task_id=child_task_id,
+                details={
+                    "event": "forced_archive_resumed_waiting_parent",
+                    "link_kind": link_kind,
+                    "child_task_id": child_task_id,
+                    "terminal_state": terminal_state.value,
+                },
+            )
+            self.enqueue_task(parent_task_id, front=True)
+            self._logger.warning(
+                "Resumed waiting parent task before forced archive of terminal child. "
+                "event=forced_archive_resumed_waiting_parent task_id=%s parent_task_id=%s "
+                "link_kind=%s terminal_state=%s",
+                child_task_id,
+                parent_task_id,
+                link_kind,
+                terminal_state.value,
+            )
+        except RuntimeCustodyLost:
+            raise
+        except Exception:
+            self._logger.warning(
+                "Failed to resume waiting parent task before forced archive. "
+                "event=forced_archive_resume_parent_failed task_id=%s parent_task_id=%s "
+                "link_kind=%s terminal_state=%s",
+                child_task_id,
+                parent_task_id,
+                link_kind,
+                terminal_state.value,
+                exc_info=True,
+            )
+
+    def _unstick_waiting_parents_before_forced_archive(
+        self,
+        task_id: str,
+        terminal_state: ProgressState,
+        failed_effects: Sequence[TerminalEffect],
+        now_ts: str,
+    ) -> None:
+        if TerminalEffect.PLAN_STEP_MERGE in failed_effects:
+            link = self.plan_state.plan_step_task_links.get(task_id)
+            if link is not None:
+                self._clear_plan_step_before_forced_archive(
+                    link=link,
+                    terminal_state=terminal_state,
+                    now_ts=now_ts,
+                )
+                self._unstick_waiting_parent(
+                    child_task_id=task_id,
+                    parent_task_id=link.root_task_id,
+                    link_kind="plan_step",
+                    terminal_state=terminal_state,
+                    now_ts=now_ts,
+                    plan_id=link.plan_id,
+                )
+        if TerminalEffect.RECOVERY_MERGE in failed_effects:
+            rlink = self.plan_state.recovery_links.get(task_id)
+            if rlink is not None:
+                self._unstick_waiting_parent(
+                    child_task_id=task_id,
+                    parent_task_id=rlink.original_task_id,
+                    link_kind="recovery",
+                    terminal_state=terminal_state,
+                    now_ts=now_ts,
+                    plan_id=rlink.original_plan_id,
+                )
+
+    @staticmethod
+    def _needs_requester_notification(
+        task_info: TaskInfo, record: TaskTerminalizationRecord
+    ) -> bool:
+        return (
+            record.terminal_state == ProgressState.FAILED
+            and not record.requester_notified
+            and bool(getattr(task_info.meta, "is_response_requested", False))
+        )
+
+    def _finish_terminal_effects(
+        self,
+        record: TaskTerminalizationRecord,
+        *,
+        now_ts: str,
+        spaced_pass: bool,
+        raise_on_failure: bool,
+        defer_archive_until_notified: bool = False,
+    ) -> TerminalizationResult:
+        task_id = record.task_id
+        terminal_state = record.terminal_state
+        task_info = self.get_task_info(task_id)
+        if task_info is None:
+            return TerminalizationResult(
+                task_id=task_id,
+                terminal_state=terminal_state,
+                archived=False,
+            )
+
+        failed_effects: list[TerminalEffect] = []
+        first_error: Optional[Exception] = None
+        attempt_number = record.failed_attempts + (1 if spaced_pass else 0)
+
+        for effect in self._non_archive_effects_for_record(record):
+            if effect in record.completed_effects:
+                continue
+            if self.get_task_info(task_id) is not task_info:
+                return TerminalizationResult(
+                    task_id=task_id,
+                    terminal_state=terminal_state,
+                    archived=False,
+                )
+            try:
+                self._run_terminal_effect(effect, task_info, record)
+            except RuntimeCustodyLost:
+                raise
+            except Exception as exc:
+                self._logger.error(
+                    "Terminal effect failed; continuing remaining effects. "
+                    "event=terminal_effect_failed effect=%s task_id=%s "
+                    "terminal_state=%s error_type=%s attempt=%d",
+                    effect.value,
+                    task_id,
+                    terminal_state.value,
+                    type(exc).__name__,
+                    attempt_number,
+                    exc_info=True,
+                )
+                failed_effects.append(effect)
+                if first_error is None:
+                    first_error = exc
+                continue
+
+            if self.get_task_info(task_id) is not task_info:
+                return TerminalizationResult(
+                    task_id=task_id,
+                    terminal_state=terminal_state,
+                    archived=False,
+                )
+            if effect not in record.completed_effects:
+                record.completed_effects.append(effect)
+            if effect == TerminalEffect.ACTIVITY:
+                self._persist_terminalization_record(record, context="activity_completed")
+
+        # C03: recompute unscheduled AAR batches on every COMPLETED pass instead
+        # of recording aar_window in completed_effects, so whichever pass
+        # archives returns the unscheduled batches cleanly.
+        aar_batches: tuple[AfterActionReportReviewBatchRecord, ...] = ()
+        aar_failed = False
+        if (
+            terminal_state == ProgressState.COMPLETED
+            and self.get_task_info(task_id) is task_info
+        ):
+            try:
+                aar_batches = tuple(
+                    self.begin_after_action_report_completion_window(
+                        task_id, timestamp=record.timestamp
+                    )
+                )
+            except RuntimeCustodyLost:
+                raise
+            except Exception as exc:
+                self._logger.error(
+                    "Terminal effect failed; continuing remaining effects. "
+                    "event=terminal_effect_failed effect=aar_window task_id=%s "
+                    "terminal_state=%s error_type=%s attempt=%d",
+                    task_id,
+                    terminal_state.value,
+                    type(exc).__name__,
+                    attempt_number,
+                    exc_info=True,
+                )
+                aar_failed = True
+                if first_error is None:
+                    first_error = exc
+
+        if self.get_task_info(task_id) is not task_info:
+            return TerminalizationResult(
+                task_id=task_id,
+                terminal_state=terminal_state,
+                archived=False,
+            )
+
+        has_non_archive_failure = bool(failed_effects) or aar_failed
+        if has_non_archive_failure:
+            record.first_failed_at = record.first_failed_at or now_ts
+            if first_error is not None:
+                record.last_error = f"{type(first_error).__name__}: {first_error}"
+            if spaced_pass:
+                record.failed_attempts += 1
+                record.last_spaced_attempt_at = now_ts
+            should_force_archive = (
+                spaced_pass
+                and record.failed_attempts >= MAX_SPACED_TERMINALIZATION_ATTEMPTS
+                and _elapsed_seconds(record.first_failed_at, now_ts)
+                >= MIN_FORCE_ARCHIVE_AGE_SECONDS
+            )
+            if not should_force_archive:
+                self._persist_terminalization_record(record, context="effects_partial_failure")
+                if raise_on_failure and first_error is not None:
+                    raise first_error
+                return TerminalizationResult(
+                    task_id=task_id,
+                    terminal_state=terminal_state,
+                    archived=False,
+                    aar_batches=(),
+                    failed_effects=tuple(failed_effects),
+                )
+            self._logger.warning(
+                "Forcing task archive after repeated terminal effect failures. "
+                "event=terminal_archive_forced_after_effect_failures task_id=%s "
+                "terminal_state=%s failed_effects=%s failed_attempts=%d first_failed_at=%s",
+                task_id,
+                terminal_state.value,
+                ",".join(
+                    [*(effect.value for effect in failed_effects), *(["aar_window"] if aar_failed else [])]
+                ),
+                record.failed_attempts,
+                record.first_failed_at,
+            )
+            self._unstick_waiting_parents_before_forced_archive(
+                task_id, terminal_state, failed_effects, now_ts
+            )
+        elif defer_archive_until_notified and self._needs_requester_notification(
+            task_info, record
+        ):
+            record.first_failed_at = record.first_failed_at or now_ts
+            if spaced_pass:
+                record.failed_attempts += 1
+                record.last_spaced_attempt_at = now_ts
+            should_force_archive = (
+                spaced_pass
+                and record.failed_attempts >= MAX_SPACED_TERMINALIZATION_ATTEMPTS
+                and _elapsed_seconds(record.first_failed_at, now_ts)
+                >= MIN_FORCE_ARCHIVE_AGE_SECONDS
+            )
+            if not should_force_archive:
+                self._persist_terminalization_record(
+                    record, context="awaiting_requester_notification"
+                )
+                return TerminalizationResult(
+                    task_id=task_id,
+                    terminal_state=terminal_state,
+                    archived=False,
+                    aar_batches=(),
+                    failed_effects=(),
+                )
+            self._logger.warning(
+                "Forcing task archive after repeated requester notification failures. "
+                "event=terminal_archive_forced_after_requester_notify_failures task_id=%s "
+                "terminal_state=%s failed_attempts=%d first_failed_at=%s",
+                task_id,
+                terminal_state.value,
+                record.failed_attempts,
+                record.first_failed_at,
+            )
+
+        try:
+            self._save_completed_task(task_id, terminal_state)
+        except RuntimeCustodyLost:
+            raise
+        except Exception as exc:
+            self._logger.error(
+                "Terminal effect failed; task remains unarchived in memory for retry. "
+                "event=terminal_effect_failed effect=%s task_id=%s "
+                "terminal_state=%s error_type=%s attempt=%d",
+                TerminalEffect.ARCHIVE.value,
+                task_id,
+                terminal_state.value,
+                type(exc).__name__,
+                attempt_number,
+                exc_info=True,
+            )
+            failed_effects.append(TerminalEffect.ARCHIVE)
+            if not has_non_archive_failure:
+                record.first_failed_at = record.first_failed_at or now_ts
+                if spaced_pass:
+                    record.failed_attempts += 1
+                    record.last_spaced_attempt_at = now_ts
+            record.last_error = f"{type(exc).__name__}: {exc}"
+            self._persist_terminalization_record(record, context="archive_failed")
+            if raise_on_failure:
+                raise
+            return TerminalizationResult(
+                task_id=task_id,
+                terminal_state=terminal_state,
+                archived=False,
+                aar_batches=(),
+                failed_effects=tuple(failed_effects),
+            )
+
+        return TerminalizationResult(
+            task_id=task_id,
+            terminal_state=terminal_state,
+            archived=True,
+            aar_batches=aar_batches,
+            failed_effects=tuple(failed_effects),
+        )
+
+    def _transition_and_terminalize(
+        self,
+        task_id: str,
+        *,
+        to_state: ProgressState,
+        reason: str,
+        timestamp: str,
+        review_objective: bool = True,
+        defer_archive_until_notified: bool = False,
+        requester_notified: bool = False,
+        turn_finalized: bool = False,
+    ) -> Optional[TerminalizationResult]:
+        task_info = self.get_task_info(task_id)
+        if not task_info:
+            self._logger.warning("Tried to mark non-existent task %s as %s", task_id, to_state.value)
+            return None
+        if self.is_terminal_state(task_info.state):
+            self._logger.warning(
+                "Ignoring %s transition for terminal task %s in state %s.",
+                to_state.value,
+                task_id,
+                task_info.state.value,
+            )
+            return None
+
+        objective_id = self.objective_id_for_task_end(task_id) if review_objective else None
+        record = TaskTerminalizationRecord(
+            task_id=task_id,
+            terminal_state=to_state,
+            reason=reason,
+            timestamp=timestamp,
+            review_objective=review_objective,
+            objective_id=objective_id,
+            turn_finalized=bool(turn_finalized),
+            requester_notified=bool(requester_notified),
+        )
+        previous_record = self.execution_state.terminalization_records.get(task_id)
+        # C01: insert before try_transition_task_state so the very first durable
+        # write saves both the terminal state and this record atomically.
+        self.execution_state.terminalization_records[task_id] = record
+        try:
+            transitioned = self.try_transition_task_state(
+                task_id,
+                allowed_from=set(_TERMINAL_ALLOWED_FROM),
+                to_state=to_state,
+                timestamp=timestamp,
+                reason=reason,
+                source="terminal",
+            )
+        except Exception as exc:
+            current_info = self.get_task_info(task_id)
+            if current_info is None or current_info.state != to_state:
+                self._restore_or_drop_terminalization_record(task_id, previous_record)
+            else:
+                record.first_failed_at = record.first_failed_at or timestamp
+                record.last_error = f"{type(exc).__name__}: {exc}"
+            raise
+
+        if not transitioned or self.get_task_info(task_id) is not task_info:
+            self._restore_or_drop_terminalization_record(task_id, previous_record)
+            self._logger.warning(
+                "Task %s could not transition to %s; terminal side effects were skipped.",
+                task_id,
+                to_state.value,
+            )
+            return None
+
+        return self._finish_terminal_effects(
+            record,
+            now_ts=timestamp,
+            spaced_pass=False,
+            raise_on_failure=True,
+            defer_archive_until_notified=defer_archive_until_notified,
+        )
+
+    def fail_task(
+        self,
+        task_id: str,
+        error_msg: str,
+        timestamp: str,
+        *,
+        defer_archive_until_notified: bool = False,
+        requester_notified: bool = False,
+        turn_finalized: bool = False,
+    ) -> bool:
+        """Mark a task failed and emit terminal effects after a successful CAS."""
+        result = self._transition_and_terminalize(
+            task_id,
+            to_state=ProgressState.FAILED,
+            reason=error_msg,
+            timestamp=timestamp,
+            review_objective=True,
+            defer_archive_until_notified=defer_archive_until_notified,
+            requester_notified=requester_notified,
+            turn_finalized=turn_finalized,
+        )
+        return result is not None
 
     def cancel_task(
         self,
@@ -165,80 +1031,193 @@ class TaskManagerTerminalizationMixin:
         review_objective: bool = True,
     ) -> bool:
         """Mark a task cancelled and emit terminal effects after a successful CAS."""
+        result = self._transition_and_terminalize(
+            task_id,
+            to_state=ProgressState.CANCELLED,
+            reason=reason,
+            timestamp=timestamp,
+            review_objective=review_objective,
+        )
+        return result is not None
 
+    def complete_task(
+        self, task_id: str, timestamp: str
+    ) -> List[AfterActionReportReviewBatchRecord]:
+        """Mark a task completed, run terminal effects, and archive it to DB.
+
+        Returns the task's after-action report batches whose review should now
+        be scheduled (normally at most one: a task works for one person).
+        """
+        result = self._transition_and_terminalize(
+            task_id,
+            to_state=ProgressState.COMPLETED,
+            reason="Task completed successfully.",
+            timestamp=timestamp,
+            review_objective=True,
+        )
+        if result is None:
+            return []
+        return list(result.aar_batches)
+
+    def finish_task_terminalization(
+        self,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        timestamp: Optional[str] = None,
+        review_objective: bool = True,
+        spaced_pass: bool = False,
+        defer_archive_until_notified: bool = False,
+    ) -> Optional[TerminalizationResult]:
+        """Finish pending terminal effects and archive for an already-terminal task.
+
+        Explicit single-task calls synthesize a ``TaskTerminalizationRecord`` if
+        none exists yet (e.g. a crash right after a raw state write outside the
+        normal entry points).
+        """
         task_info = self.get_task_info(task_id)
-        if not task_info:
-            self._logger.warning("Tried to cancel non-existent task %s", task_id)
-            return False
-        if self.is_terminal_state(task_info.state):
+        if task_info is None or task_info.state not in TERMINALIZED_TASK_STATES:
+            return None
+        now_ts = timestamp or datetime.now(timezone.utc).isoformat()
+        record = self.execution_state.terminalization_records.get(task_id)
+        if record is not None and record.terminal_state != task_info.state:
             self._logger.warning(
-                "Ignoring cancel_task for terminal task %s in state %s.",
+                "Dropping terminalization record whose terminal state disagrees with the task's current state. "
+                "event=terminalization_record_state_mismatch task_id=%s record_state=%s task_state=%s",
                 task_id,
+                record.terminal_state.value,
                 task_info.state.value,
             )
-            return False
-
-        transitioned = self.try_transition_task_state(
-            task_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PREPARING,
-                ProgressState.NOT_STARTED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-                ProgressState.FINALIZING_PLAN,
-            },
-            to_state=ProgressState.CANCELLED,
-            timestamp=timestamp,
-            reason=reason,
-            source="terminal",
-        )
-        if not transitioned:
-            self._logger.warning(
-                "Task %s could not transition to cancelled; terminal side effects were skipped.",
-                task_id,
-            )
-            return False
-
-        task_info.task.errors = list(task_info.task.errors or [])
-        task_info.task.errors.append(f"{timestamp}: {reason}")
-        self.append_history_entry(
-            task_id,
-            f"Task cancelled: {reason}",
-            entry_type=TaskHistoryType.TASK_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            timestamp=timestamp,
-            details={"reason": reason},
-        )
-        self._emit_activity(
-            activity_type=TaskActivityType.CANCELLED,
-            stage=TaskActivityStage.CANCELLED,
-            task_id=task_id,
-            summary="Task cancelled.",
-            detail=reason,
-            details={"reason": reason},
-            created_at=timestamp,
-        )
-        self.objective_work_coordinator.finish_for_task(
-            task_id,
-            ProgressState.CANCELLED,
-            timestamp=timestamp,
-        )
-        objective_id = self.objective_id_for_task_end(task_id) if review_objective else None
-        self._save_completed_task(task_id, ProgressState.CANCELLED)
-        if review_objective:
-            self.review_objective_after_task_terminal(
-                task_id,
-                ProgressState.CANCELLED,
+            self.execution_state.terminalization_records.pop(task_id, None)
+            record = None
+        if record is None:
+            objective_id = self.objective_id_for_task_end(task_id) if review_objective else None
+            record = TaskTerminalizationRecord(
+                task_id=task_id,
+                terminal_state=task_info.state,
+                reason=reason,
+                timestamp=now_ts,
+                review_objective=review_objective,
                 objective_id=objective_id,
-                timestamp=timestamp,
-                summary=reason,
             )
-        return True
+            self.execution_state.terminalization_records[task_id] = record
+        elif reason and not record.reason:
+            record.reason = reason
+
+        return self._finish_terminal_effects(
+            record,
+            now_ts=now_ts,
+            spaced_pass=spaced_pass,
+            raise_on_failure=False,
+            defer_archive_until_notified=defer_archive_until_notified,
+        )
+
+    def finish_failed_task_terminalization(
+        self,
+        task_id: str,
+        error_msg: str,
+        timestamp: str,
+        *,
+        defer_archive_until_notified: bool = False,
+    ) -> bool:
+        """Complete terminalization for an unarchived task whose ``FAILED`` state was already persisted."""
+        task_info = self.get_task_info(task_id)
+        if not task_info or task_info.state != ProgressState.FAILED:
+            return False
+        result = self.finish_task_terminalization(
+            task_id,
+            reason=error_msg,
+            timestamp=timestamp,
+            review_objective=True,
+            spaced_pass=False,
+            defer_archive_until_notified=defer_archive_until_notified,
+        )
+        return result is not None
+
+    def finish_pending_terminalizations(
+        self,
+        *,
+        now_ts: Optional[str] = None,
+        spaced_pass: bool = False,
+        defer_archive_until_notified: bool = False,
+    ) -> List[TerminalizationResult]:
+        """Advance all tasks with a persisted ``TaskTerminalizationRecord``.
+
+        Uses ``execution_state.terminalization_records`` as its sole trigger
+        (C01) so terminal delegated subtasks held in memory by a live parent are
+        never touched. Drops records whose ``terminal_state`` disagrees with the
+        task's current state (C09).
+        """
+        ts = now_ts or datetime.now(timezone.utc).isoformat()
+        results: List[TerminalizationResult] = []
+        for task_id, record in list(self.execution_state.terminalization_records.items()):
+            task_info = self.get_task_info(task_id)
+            if task_info is None:
+                self.execution_state.terminalization_records.pop(task_id, None)
+                self._persist_terminalization_record(record, context="drop_orphan_record")
+                continue
+            if task_info.state != record.terminal_state:
+                self._logger.warning(
+                    "Dropping terminalization record whose terminal state disagrees with the task's current state. "
+                    "event=terminalization_record_state_mismatch task_id=%s record_state=%s task_state=%s",
+                    task_id,
+                    record.terminal_state.value,
+                    task_info.state.value,
+                )
+                self.execution_state.terminalization_records.pop(task_id, None)
+                self._persist_terminalization_record(record, context="drop_mismatched_record")
+                continue
+            if spaced_pass:
+                anchor = record.last_spaced_attempt_at or record.first_failed_at
+                if (
+                    anchor is not None
+                    and _elapsed_seconds(anchor, ts) < MIN_SPACED_RETRY_INTERVAL_SECONDS
+                ):
+                    continue
+            results.append(
+                self._finish_terminal_effects(
+                    record,
+                    now_ts=ts,
+                    spaced_pass=spaced_pass,
+                    raise_on_failure=False,
+                    defer_archive_until_notified=defer_archive_until_notified,
+                )
+            )
+        return results
+
+    def mark_terminal_turn_finalized(self, task_id: str) -> None:
+        """Record that conversation/context turn finalization ran for an unarchived terminal task.
+
+        No-op on the happy path where the task and its record are already
+        archived and removed from memory (C17).
+        """
+        record = self.execution_state.terminalization_records.get(task_id)
+        if record is None or record.turn_finalized:
+            return
+        record.turn_finalized = True
+        self._persist_terminalization_record(record, context="turn_finalized")
+
+    def mark_terminal_requester_notified(self, task_id: str) -> None:
+        """Record that the requester was notified for an unarchived terminal task.
+
+        No-op on the happy path where the task and its record are already
+        archived and removed from memory (C04).
+        """
+        record = self.execution_state.terminalization_records.get(task_id)
+        if record is None or record.requester_notified:
+            return
+        record.requester_notified = True
+        self._persist_terminalization_record(record, context="requester_notified")
 
 
-__all__ = ["TaskManagerTerminalizationMixin"]
+__all__ = [
+    "MAX_SPACED_TERMINALIZATION_ATTEMPTS",
+    "MIN_FORCE_ARCHIVE_AGE_SECONDS",
+    "MIN_SPACED_RETRY_INTERVAL_SECONDS",
+    "TaskManagerTerminalizationMixin",
+    "TerminalizationOutcome",
+    "TerminalizationResult",
+    "run_fail_task_sync",
+    "saved_as_terminal",
+    "terminalized_despite_error_sync",
+]

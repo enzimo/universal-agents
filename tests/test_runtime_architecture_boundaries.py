@@ -1227,3 +1227,16 @@ def test_reusable_grant_ids_is_confined_to_trusted_enforcement_points() -> None:
             ):
                 offenders.append(f"{relative}:{node.lineno} string 'reusable_grant_ids'")
     assert offenders == []
+
+
+def test_task_manager_layer_does_not_import_task_terminalization_runtime() -> None:
+    """C14: task-manager modules must not depend on the agent-side task_terminalization_runtime."""
+    offenders: list[str] = []
+    for path in sorted((REPO_ROOT / "custom_agents").glob("task_manager*.py")):
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        for imported in _imports(path):
+            if imported == "custom_agents.task_terminalization_runtime" or imported.startswith(
+                "custom_agents.task_terminalization_runtime."
+            ):
+                offenders.append(f"{relative} imports {imported}")
+    assert offenders == []

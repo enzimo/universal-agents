@@ -13,6 +13,7 @@ from custom_agents.task_runtime_state import (
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
     build_task_history_entry,
+    mark_terminal_tracking_effect,
     rollback_task_state_change,
 )
 from custom_agents.task_manager_ports import (
@@ -312,6 +313,7 @@ class TaskManager(
                 append_history_entry=self.append_history_entry,
                 durable_manager_scope_id=self.durable_manager_scope_id,
                 fail_task=self.fail_task,
+                finish_task_terminalization=self.finish_task_terminalization,
                 get_plan=self.get_plan,
                 get_task_from_db=self.get_task_from_db,
                 get_task_info=self.get_task_info,
@@ -533,6 +535,7 @@ class TaskManager(
         user_visible: bool = True,
         details: Optional[Dict[str, Any]] = None,
         created_at: Optional[str] = None,
+        activity_event_id: Optional[str] = None,
     ) -> None:
         if self._activity_emitter is None:
             return
@@ -548,21 +551,24 @@ class TaskManager(
             objective_context = self._objective_activity_context(
                 task_id or effective_top_level_task_id
             )
-            self._activity_emitter(
-                activity_type=activity_type,
-                stage=stage,
-                summary=summary,
-                detail=detail,
-                task_id=task_id,
-                parent_task_id=effective_parent_task_id,
-                top_level_task_id=effective_top_level_task_id,
-                objective_id=objective_context["objective_id"],
-                objective_title=objective_context["objective_title"],
-                meta=effective_meta,
-                user_visible=user_visible,
-                details=details or {},
-                created_at=created_at,
-            )
+            emit_kwargs: Dict[str, Any] = {
+                "activity_type": activity_type,
+                "stage": stage,
+                "summary": summary,
+                "detail": detail,
+                "task_id": task_id,
+                "parent_task_id": effective_parent_task_id,
+                "top_level_task_id": effective_top_level_task_id,
+                "objective_id": objective_context["objective_id"],
+                "objective_title": objective_context["objective_title"],
+                "meta": effective_meta,
+                "user_visible": user_visible,
+                "details": details or {},
+                "created_at": created_at,
+            }
+            if activity_event_id is not None:
+                emit_kwargs["activity_event_id"] = activity_event_id
+            self._activity_emitter(**emit_kwargs)
         except Exception as exc:
             self._logger.warning(
                 "Failed to emit task activity for task %s: %s", task_id, exc
@@ -1728,33 +1734,6 @@ class TaskManager(
             owner_agent_ids
         )
 
-    def _save_completed_task(self, task_id: str, status: str):
-        """Archives a task and removes it from active memory."""
-        task_info = self.get_task_info(task_id)
-        if not task_info:
-            return
-
-        try:
-            self._sync_plan_from_task(task_id, create=False)
-            task_json = json.dumps(task_info.task.model_dump())
-            self.task_archive_repository.save_completed_task(
-                archive_id=self._build_archive_id(task_id),
-                task_id=task_id,
-                owner_agent_id=self.identity.owner_agent_id,
-                owner_agent_name=self.identity.owner_agent_name,
-                team_id=self.identity.team_id,
-                # The person recorded at admission (TaskInfo.owner_person_id).
-                owner_canonical_user_id=task_info.owner_person_id,
-                task_json=task_json,
-                status=status,
-            )
-            self._logger.info(
-                f"Task {task_id} gracefully archived to database with status {status}."
-            )
-            self.remove_task(task_id)
-        except Exception as e:
-            self._logger.error(f"Failed to save task {task_id} to database: {e}")
-
     def _build_history_entry(
         self,
         summary: str,
@@ -2900,19 +2879,44 @@ class TaskManager(
         return latest
 
     def has_unfinished_local_tasks(self) -> bool:
-        """True while this agent holds any unfinished task of its own.
+        """True while this agent holds any unfinished task of its own or a pending terminalization record.
 
         Counts every non-terminal task this agent works on, waiting or paused
-        ones and tasks delegated to it from another agent included; subtasks it
-        delegated out are not its own work. A worker's idle timer uses it
+        ones and tasks delegated to it from another agent included, as well as
+        any terminal task that still has a pending ``TaskTerminalizationRecord``
+        awaiting reply, effects, or archival; subtasks it delegated out are not
+        its own work. A worker's idle timer and pool drain use it
         (``strands_team``): replies to a waiting task are addressed to this
-        agent, so it must not exit while it holds one.
+        agent, and pending terminalizations must finish before the worker exits.
         """
         delegated_out = self.task_state.subtask_to_parent_map
+        pending_terminalizations = self.execution_state.terminalization_records
         return any(
-            task_id not in delegated_out and not self.is_terminal_state(info.state)
+            task_id not in delegated_out
+            and (
+                not self.is_terminal_state(info.state)
+                or task_id in pending_terminalizations
+            )
             for task_id, info in self.task_state.tasks.items()
         )
+
+    def has_pending_plan_or_recovery_children(self, task_id: str) -> bool:
+        """True while ``task_id`` has an active unmerged plan-step or isolated-recovery child task."""
+        for link in self.plan_state.plan_step_task_links.values():
+            if (
+                link.root_task_id == task_id
+                and link.completed_at is None
+                and link.step_task_id in self.task_state.tasks
+            ):
+                return True
+        for rlink in self.plan_state.recovery_links.values():
+            if (
+                rlink.original_task_id == task_id
+                and rlink.merged_at is None
+                and rlink.recovery_task_id in self.task_state.tasks
+            ):
+                return True
+        return False
 
     def has_queued_top_level_tasks(self) -> bool:
         """Return True when there is at least one runnable top-level task in the queue."""
@@ -3794,6 +3798,7 @@ class TaskManager(
                         task_id,
                         new_state.value,
                     )
+            mark_terminal_tracking_effect(self, task_id, new_state)
         if new_state == ProgressState.WAITING:
             waiting_on_user = self.is_waiting_on_task_query(task_id)
             self._emit_activity(
@@ -4060,81 +4065,6 @@ class TaskManager(
         self._logger.debug("Task %s removed from active tracking.", task_id)
         self._check_queue_backlog_warning()
         return True
-
-    def complete_task(
-        self, task_id: str, timestamp: str
-    ) -> List[AfterActionReportReviewBatchRecord]:
-        """Marks a task as completed and archives it to DB.
-
-        Returns the task's after-action report batches whose review should now
-        be scheduled (normally at most one: a task works for one person).
-        """
-        if self.try_transition_task_state(
-            task_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PREPARING,
-                ProgressState.NOT_STARTED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-                ProgressState.FINALIZING_PLAN,
-            },
-            to_state=ProgressState.COMPLETED,
-            timestamp=timestamp,
-            reason="Task completed successfully.",
-            source="terminal",
-        ):
-            self.append_history_entry(
-                task_id,
-                "Task completed successfully.",
-                entry_type=TaskHistoryType.TASK_EVENT,
-                importance=TaskHistoryImportance.HIGH,
-                timestamp=timestamp,
-            )
-            self._emit_activity(
-                activity_type=TaskActivityType.COMPLETED,
-                stage=TaskActivityStage.COMPLETED,
-                task_id=task_id,
-                summary="Task completed.",
-                detail="Task execution finished successfully.",
-                created_at=timestamp,
-            )
-            self.merge_recovery_result_and_resume_original(
-                task_id,
-                ProgressState.COMPLETED,
-                timestamp,
-                agent_name=self.identity.owner_agent_name,
-                agent_id=self.identity.owner_agent_id,
-            )
-            self.merge_plan_step_result_and_continue(
-                task_id,
-                ProgressState.COMPLETED,
-                timestamp,
-                agent_name=self.identity.owner_agent_name,
-                agent_id=self.identity.owner_agent_id,
-            )
-            self.objective_work_coordinator.finish_for_task(
-                task_id,
-                ProgressState.COMPLETED,
-                timestamp=timestamp,
-            )
-            objective_id = self.objective_id_for_task_end(task_id)
-            self._save_completed_task(task_id, ProgressState.COMPLETED)
-            self.review_objective_after_task_terminal(
-                task_id,
-                ProgressState.COMPLETED,
-                objective_id=objective_id,
-                timestamp=timestamp,
-                summary="Linked task completed successfully.",
-            )
-            return self.begin_after_action_report_completion_window(
-                task_id, timestamp=timestamp
-            )
-        return []
 
     def has_pending_subtasks(self, parent_task_id: str) -> bool:
         """Use the same terminal-state rule as pending-subtask enumeration."""

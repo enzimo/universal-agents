@@ -1665,12 +1665,12 @@ async def test_a2_timed_wait_missing_wait_id_ordinary_db_error_still_retries(
     orig_fail = mgr.fail_task
     attempts = 0
 
-    def _flaky_fail(task_id: str, error_msg: str, timestamp: str) -> bool:
+    def _flaky_fail(task_id: str, error_msg: str, timestamp: str, **kwargs: Any) -> bool:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise sqlite3.OperationalError("database is locked")
-        return orig_fail(task_id, error_msg, timestamp)
+        return orig_fail(task_id, error_msg, timestamp, **kwargs)
 
     monkeypatch.setattr(mgr, "fail_task", _flaky_fail)
 

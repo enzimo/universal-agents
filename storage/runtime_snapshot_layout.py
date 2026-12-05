@@ -16,6 +16,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
 MAP_SECTIONS = (
     "subtask_to_parent_map", "task_queries", "turn_action_batches", "turn_action_outbox",
     "runtime_leases", "runtime_mailbox_events", "task_state_projection_records",
+    "terminalization_records",
     "task_to_plan_id", "task_to_objective_id", "plan_to_objective_id", "recovery_links",
     "plan_step_task_links", "recoverable_pause_records",
     "partial_tool_call_limit_overrides", "runtime_resume_directives", "human_interaction_blockers",

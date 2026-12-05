@@ -51,6 +51,12 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
+from custom_agents.task_terminalization_runtime import (
+    failure_reply_in_flight,
+    finish_unarchived_terminal_tasks,
+    mark_requester_notified_best_effort,
+    run_fail_task,
+)
 from custom_agents.timed_wait_runtime import (
     fail_timed_wait_outlasting_deadline,
     resume_due_timed_waits,
@@ -244,6 +250,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             await _hand_back_unstarted_task(agent, state, task_info)
         await _hand_back_deferred_requests(agent, state)
         await _wait_for_resumable_tasks(agent, state)
+        await _finish_pending_terminalizations_before_exit(agent, state)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -262,6 +269,31 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             state.evidence.launch_id,
         )
         await agent.exit_agent()
+
+
+async def _finish_pending_terminalizations_before_exit(
+    agent: Any, state: LeaseLossWindDown
+) -> None:
+    """Finish any pending terminalizations before a winding-down worker exits (F4)."""
+    try:
+        await finish_unarchived_terminal_tasks(
+            agent,
+            datetime.now(timezone.utc).isoformat(),
+            spaced_pass=False,
+            notify_failed_requesters=True,
+            wake=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        agent._logger.warning(
+            "Could not finish pending terminalizations before wind-down exit; "
+            "remaining records stay in saved state for takeover. "
+            "event=worker_wind_down_terminalization_finish_failed agent_id=%s launch_id=%s",
+            agent.id,
+            state.evidence.launch_id,
+            exc_info=True,
+        )
 
 
 async def _leave_shared_queue(agent: Any) -> None:
@@ -500,6 +532,14 @@ async def _send_wind_down_error_response(
             state.evidence.launch_id,
             exc_info=True,
         )
+    else:
+        await mark_requester_notified_best_effort(
+            agent,
+            agent.task_manager,
+            task_info.task.task_id,
+            post_write_event="worker_wind_down_wait_fail_post_write_error",
+            custody_moved_event="worker_wind_down_wait_custody_moved",
+        )
 
 
 async def _fail_hopeless_timed_waits(
@@ -651,24 +691,29 @@ async def _fail_waiting_task(
     # access request it waited on and end its task-bound grants
     # (access_runtime.register_task_access_cleanup), so the person's Inbox
     # review closes too.
-    failed = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.fail_task,
-        task_id,
-        message,
-        datetime.now(timezone.utc).isoformat(),
-    )
-    await discard_task_steering_state(agent, task_id=task_id, reason="wind_down_wait_expired")
-    agent._logger.warning(
-        "Waiting task failed after the wind-down deadline. "
-        "event=worker_wind_down_wait_expired agent_id=%s task_id=%s prior_state=%s "
-        "failed=%s",
-        agent.id,
-        task_id,
-        task_info.state.value,
-        failed,
-    )
-    if failed:
-        await _send_wind_down_error_response(agent, state, task_info, message)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with failure_reply_in_flight(agent, task_id):
+        outcome = await run_fail_task(
+            agent,
+            task_id,
+            message,
+            now_iso,
+            post_write_event="worker_wind_down_wait_fail_post_write_error",
+            custody_moved_event="worker_wind_down_wait_custody_moved",
+        )
+        failed = outcome.terminalized
+        await discard_task_steering_state(agent, task_id=task_id, reason="wind_down_wait_expired")
+        agent._logger.warning(
+            "Waiting task failed after the wind-down deadline. "
+            "event=worker_wind_down_wait_expired agent_id=%s task_id=%s prior_state=%s "
+            "failed=%s",
+            agent.id,
+            task_id,
+            task_info.state.value,
+            failed,
+        )
+        if failed:
+            await _send_wind_down_error_response(agent, state, task_info, message)
 
 
 async def _stop_pending_subtasks(agent: Any, task_id: str, *, reason: str) -> None:

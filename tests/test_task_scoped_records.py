@@ -37,6 +37,8 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     RuntimeMailboxEventRecord,
     TaskRuntimeLeaseRecord,
     TaskStateProjectionRecord,
+    TaskTerminalizationRecord,
+    TerminalEffect,
     TurnActionBatchRecord,
     TurnActionOutboxRecord,
     decode_runtime_snapshot,
@@ -117,6 +119,9 @@ def _fill_every_field(manager: TaskManager, task_id: str, other: str) -> None:
     )
     es.task_state_projection_records[f"proj_{task_id}"] = TaskStateProjectionRecord(
         projection_id=f"proj_{task_id}", task_id=task_id, from_state="accepted", to_state="in_progress", reason="r",
+    )
+    es.terminalization_records[task_id] = TaskTerminalizationRecord(
+        task_id=task_id, terminal_state=ProgressState.FAILED, reason="r", timestamp=_iso(),
     )
 
 
@@ -317,3 +322,102 @@ def test_restore_keeps_the_final_review_marker_of_a_restored_task(tmp_path):
     assert restarted.plan_state.final_review_attempt_counts == {"reviewing": 1}
     assert restarted.plan_state.final_review_pending_task_ids == {"reviewing"}  # only restored tasks keep one
     assert restarted.get_next_task_to_process() == "reviewing"
+
+
+def test_restore_keeps_terminalization_record_and_drops_orphan(tmp_path):
+    """Restoring a snapshot preserves active terminalization records and drops orphaned ones."""
+    manager = _manager(tmp_path)
+    _add(manager, "unarchived_fail")
+    now = _iso()
+    manager.get_task_info("unarchived_fail").update_state(ProgressState.FAILED, now)
+    manager.execution_state.terminalization_records["unarchived_fail"] = TaskTerminalizationRecord(
+        task_id="unarchived_fail",
+        terminal_state=ProgressState.FAILED,
+        reason="db busy",
+        timestamp=now,
+        completed_effects=[TerminalEffect.ERRORS, TerminalEffect.HISTORY],
+        failed_attempts=1,
+        first_failed_at=now,
+        requester_notified=True,
+    )
+    manager.execution_state.terminalization_records["orphan_task"] = TaskTerminalizationRecord(
+        task_id="orphan_task",
+        terminal_state=ProgressState.CANCELLED,
+        reason="gone",
+        timestamp=now,
+    )
+    manager._persist_runtime_state()
+
+    restarted = _manager(tmp_path)
+    restarted.restore_runtime_state()
+
+    kept = restarted.execution_state.terminalization_records
+    assert list(kept.keys()) == ["unarchived_fail"]
+    record = kept["unarchived_fail"]
+    assert record.terminal_state == ProgressState.FAILED
+    assert record.completed_effects == [TerminalEffect.ERRORS, TerminalEffect.HISTORY]
+    assert record.failed_attempts == 1
+    assert record.requester_notified is True
+
+
+def test_restore_drops_mismatched_terminalization_record_with_warning(tmp_path, caplog):
+    """Full snapshot capture filters mismatched records, and restore drops them with a warning."""
+    from custom_agents.runtime_snapshot_codec import (
+        SnapshotSource,
+        capture_runtime_snapshot,
+        restore_snapshot_state,
+    )
+    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+
+    manager = _manager(tmp_path)
+    _add(manager, "still_running")
+    now = _iso()
+    manager.execution_state.terminalization_records["still_running"] = TaskTerminalizationRecord(
+        task_id="still_running",
+        terminal_state=ProgressState.FAILED,
+        reason="rolled back",
+        timestamp=now,
+    )
+    captured = capture_runtime_snapshot(
+        manager.runtime_snapshot_coordinator.state, plans_enabled=True, objectives_enabled=True
+    )
+    assert "still_running" not in captured.terminalization_records
+
+    # Even if a stored snapshot contains a mismatched record, restore drops it and logs a warning.
+    snapshot = RuntimeSnapshotV3(
+        schema_version=3,
+        tasks=[
+            TaskSnapshotRecord(
+                task_id="still_running",
+                state=ProgressState.IN_PROGRESS,
+                task=Task(task_id="still_running", task_type=MessageMetaType.REQUEST, problem_statement="w"),
+                header=MessageHeader(message_id="m_run", timestamp=now),
+                meta=MessageMeta(),
+                owner_person_id=None,
+            )
+        ],
+        terminalization_records={
+            "still_running": TaskTerminalizationRecord(
+                task_id="still_running",
+                terminal_state=ProgressState.FAILED,
+                reason="stale",
+                timestamp=now,
+            )
+        },
+    )
+    with caplog.at_level(logging.WARNING):
+        restored = restore_snapshot_state(
+            [SnapshotSource("owner_1", now, snapshot)],
+            cancelled=set(),
+            plans_enabled=True,
+            objectives_enabled=True,
+            logger=logging.getLogger("restore_test"),
+        )
+    assert restored.execution_state.terminalization_records == {}
+    mismatches = [
+        r for r in caplog.records if getattr(r, "event", None) == "terminalization_record_state_mismatch"
+    ]
+    assert len(mismatches) == 1
+    assert mismatches[0].task_id == "still_running"
+    assert mismatches[0].record_state == "failed"
+    assert mismatches[0].task_state == "in_progress"

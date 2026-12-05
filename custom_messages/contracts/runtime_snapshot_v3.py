@@ -4,6 +4,7 @@ These are persistence contracts, independent of mutable task-owner collections.
 Transport envelopes and UI rendering have separate owners.
 """
 
+from enum import StrEnum
 from typing import Annotated, Any, Dict, Literal, Optional, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -247,6 +248,60 @@ class TurnActionOutboxRecord(SnapshotRecord):
 PositiveCount = Annotated[int, Field(ge=1)]
 NonnegativeCount = Annotated[int, Field(ge=0)]
 
+# States produced by fail_task / cancel_task / complete_task.
+# ProgressState.ABANDONED (included in custom_agents.task_wait_reasons.TERMINAL_STATES)
+# is terminal too, but never goes through the terminalization chain and never gets a record.
+TERMINALIZED_TASK_STATES = frozenset(
+    {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}
+)
+
+
+class TerminalEffect(StrEnum):
+    """Named effects recorded once in ``TaskTerminalizationRecord.completed_effects``."""
+
+    TRACKING_AND_CALLBACKS = "tracking_and_callbacks"
+    ERRORS = "errors"
+    HISTORY = "history"
+    ACTIVITY = "activity"
+    RECOVERY_MERGE = "recovery_merge"
+    PLAN_STEP_MERGE = "plan_step_merge"
+    OBJECTIVE_FINISH = "objective_finish"
+    OBJECTIVE_REVIEW = "objective_review"
+    ARCHIVE = "archive"
+
+
+class TaskTerminalizationRecord(SnapshotRecord):
+    """Runtime-owned progress record for a task's terminal effects and archival.
+
+    Created in memory right before the terminal state transition is persisted so
+    the first durable write saves both the terminal state and this record. Serves
+    as the sole trigger for startup and periodic sweeps, keeping terminal
+    delegated subtasks (which are not terminalized through fail/cancel/complete)
+    untouched.
+    """
+
+    task_id: str
+    terminal_state: ProgressState
+    reason: Optional[str] = None
+    timestamp: str = ""
+    review_objective: bool = True
+    objective_id: Optional[str] = None
+    completed_effects: list[TerminalEffect] = Field(default_factory=list)
+    failed_attempts: NonnegativeCount = 0
+    first_failed_at: Optional[str] = None
+    last_spaced_attempt_at: Optional[str] = None
+    turn_finalized: bool = False
+    requester_notified: bool = False
+    last_error: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_terminal_state(self) -> Self:
+        if self.terminal_state not in TERMINALIZED_TASK_STATES:
+            raise ValueError(
+                f"TaskTerminalizationRecord requires a terminalized state, got {self.terminal_state!r}"
+            )
+        return self
+
 
 class RuntimeSnapshotV3(SnapshotRecord):
     """Complete durable owner state; older versions and unknown fields are rejected.
@@ -267,6 +322,9 @@ class RuntimeSnapshotV3(SnapshotRecord):
         default_factory=dict
     )
     task_state_projection_records: dict[str, TaskStateProjectionRecord] = Field(
+        default_factory=dict
+    )
+    terminalization_records: dict[str, TaskTerminalizationRecord] = Field(
         default_factory=dict
     )
     task_to_plan_id: dict[str, str] = Field(default_factory=dict)
@@ -300,6 +358,7 @@ class RuntimeSnapshotV3(SnapshotRecord):
             (self.runtime_leases, "lease_id"),
             (self.runtime_mailbox_events, "event_id"),
             (self.task_state_projection_records, "projection_id"),
+            (self.terminalization_records, "task_id"),
             (self.recovery_links, "recovery_task_id"),
             (self.plan_step_task_links, "step_task_id"),
             (self.recoverable_pause_records, "pause_id"),

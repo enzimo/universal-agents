@@ -818,8 +818,19 @@ async def fail_timed_wait_outlasting_deadline(
         task_info, blocker, pending_subtasks = found
         message = message_for_blocker(blocker)
         now_iso = timed_waits_rules.utc_now().isoformat()
+        defer_archive = callable(getattr(agent, "_send_task_error_response", None))
         try:
-            failed = bool(await run_ops(manager.fail_task, task_id, message, now_iso))
+            failed = bool(
+                await run_ops(
+                    partial(
+                        manager.fail_task,
+                        task_id,
+                        message,
+                        now_iso,
+                        defer_archive_until_notified=defer_archive,
+                    )
+                )
+            )
         except Exception as exc:
             failed = await failed_despite_error(
                 agent,
@@ -828,6 +839,9 @@ async def fail_timed_wait_outlasting_deadline(
                 exc,
                 post_write_event="timed_wait_wind_down_fail_post_write_error",
                 custody_moved_event="timed_wait_wind_down_custody_moved",
+                reason=message,
+                timestamp=now_iso,
+                defer_archive_until_notified=defer_archive,
             )
         if not failed:
             return None

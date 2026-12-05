@@ -17,6 +17,7 @@ from custom_agents.message_routing import (
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
+from custom_agents.task_terminalization_runtime import run_cancel_task
 from custom_messages.contracts.control_v1 import (
     ControlInstruction,
     SystemStatusMessage,
@@ -358,13 +359,16 @@ async def _terminalize_cancelled_graph(
         graph,
         key=lambda candidate: candidate.task.task_id == root_task_id,
     ):
-        if await agent.task_manager.operations_runtime.run(
-            agent.task_manager.cancel_task,
+        outcome = await run_cancel_task(
+            agent,
             item.task.task_id,
             reason,
             timestamp,
             review_objective=False,
-        ):
+            post_write_event="cancel_graph_post_write_error",
+            custody_moved_event="cancel_graph_custody_moved",
+        )
+        if outcome.terminalized:
             cancelled += 1
     return cancelled
 

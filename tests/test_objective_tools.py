@@ -683,19 +683,32 @@ def test_a_schedule_or_heartbeat_item_its_objective_could_not_record_stays_with_
 def test_a_task_ends_normally_when_its_objective_review_is_not_saved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
+    from datetime import datetime, timedelta, timezone
+    from custom_agents.task_manager_objectives import ObjectiveSaveFailed
+    from custom_messages.enums import ProgressState
+
     manager = _task_manager(tmp_path)
     task = _add_current_task(manager)
     set_agent_ref(_FakeAgent(manager))
     created = tool_json(create_objective(title="Try once", desired_outcome="Tried.", why="Asked."))
     _break_objective_saves(monkeypatch, manager)
 
+    t0 = datetime(2026, 10, 16, 10, 0, 0, tzinfo=timezone.utc)
     with caplog.at_level("WARNING", logger="test_objective_tools"):
-        manager.fail_task(task.task_id, "The attempt failed.", "2026-10-16T10:00:00+00:00")
+        with pytest.raises(ObjectiveSaveFailed):
+            manager.fail_task(task.task_id, "The attempt failed.", t0.isoformat())
 
-    assert manager.get_task_info(task.task_id) is None or manager.is_terminal_state(
-        manager.get_task_info(task.task_id).state
-    )
+    # Pass 1 saved FAILED and retained the task for spaced review retry.
+    assert manager.get_task_info(task.task_id) is not None
+    assert manager.get_task_info(task.task_id).state == ProgressState.FAILED
     assert f"event=objective_save_skipped objective_id={created['objective_id']} step=task_end_review:" in caplog.text
+
+    # Once spaced retries pass the bounded threshold (5 passes, >= 5 min), the task still archives.
+    for step in range(1, 6):
+        now = t0 + timedelta(seconds=step * 60)
+        manager.finish_pending_terminalizations(now_ts=now.isoformat(), spaced_pass=True)
+    assert manager.get_task_info(task.task_id) is None
+    assert manager.get_task_from_db(task.task_id)["status"] == ProgressState.FAILED
 
 
 def _recurring_objective_with_schedule(manager: TaskManager, agent: _FakeAgent) -> tuple[str, str]:
