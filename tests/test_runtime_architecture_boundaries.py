@@ -1206,3 +1206,16 @@ def test_retired_shared_nats_login_and_team_services_revocation_hook_do_not_retu
                 hook_offenders.append(f"{relative}:{node.lineno} is_nats_key_revoked")
     assert attr_offenders == []
     assert hook_offenders == []
+
+
+def test_task_manager_layer_does_not_import_task_terminalization_runtime() -> None:
+    """Task-manager modules must not depend on the agent-side task_terminalization_runtime."""
+    offenders: list[str] = []
+    for path in sorted((REPO_ROOT / "custom_agents").glob("task_manager*.py")):
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        for imported in _imports(path):
+            if imported == "custom_agents.task_terminalization_runtime" or imported.startswith(
+                "custom_agents.task_terminalization_runtime."
+            ):
+                offenders.append(f"{relative} imports {imported}")
+    assert offenders == []

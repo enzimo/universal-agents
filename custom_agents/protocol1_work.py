@@ -6497,6 +6497,9 @@ def build_agent_protocol1_work_bridge(
         clock=clock,
         logger=agent_logger,
     )
+    def _lookup_custody_row(tid: str) -> Optional[Any]:
+        return team_custody_repo.get(team_id, tid)
+
     custody_coordinator = Protocol1CustodyCoordinator(
         agent_id=agent_id,
         task_manager=agent.task_manager,
@@ -6513,6 +6516,7 @@ def build_agent_protocol1_work_bridge(
         on_adopted_task_gone=_on_adopted_task_gone_cb,
         on_adopted_task_draining=_on_adopted_task_draining_cb,
         on_terminal_custody_lost=_on_terminal_custody_lost,
+        custody_row_lookup=_lookup_custody_row,
         ack_wait_seconds=ack_wait,
         clock=clock,
         logger=agent_logger,
@@ -7621,9 +7625,6 @@ def build_agent_protocol1_work_bridge(
         from custom_agents.agent_requests import ask_team
 
         return await ask_team(agent, "custody.decide", body, timeout=timeout)
-
-    def _lookup_custody_row(tid: str) -> Optional[Any]:
-        return team_custody_repo.get(team_id, tid)
 
     async def _adopt_approved_takeover(
         takeover: Any,

@@ -338,6 +338,7 @@ class Protocol1CustodyCoordinator:
         on_adopted_task_gone: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
         on_adopted_task_draining: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
         on_terminal_custody_lost: Optional[Callable[[str, str], Any]] = None,
+        custody_row_lookup: Optional[CustodyRowLookup] = None,
         ack_wait_seconds: float = DEFAULT_CUSTODY_ACK_WAIT_SECONDS,
         takeover_stuck_warning_after_seconds: float = DEFAULT_TAKEOVER_STUCK_WARNING_AFTER_SECONDS,
         max_buffered_events: int = DEFAULT_MAX_BUFFERED_CUSTODY_EVENTS,
@@ -358,6 +359,7 @@ class Protocol1CustodyCoordinator:
         self._on_adopted_task_gone = on_adopted_task_gone
         self._on_adopted_task_draining = on_adopted_task_draining
         self._on_terminal_custody_lost = on_terminal_custody_lost
+        self._custody_row_lookup = custody_row_lookup
         self._ack_wait_seconds = max(0.01, float(ack_wait_seconds))
         self._takeover_stuck_warning_after_seconds = max(0.0, float(takeover_stuck_warning_after_seconds))
         self._max_buffered_events = max(16, int(max_buffered_events))
@@ -1315,9 +1317,123 @@ class Protocol1CustodyCoordinator:
                     name=f"p1_custody_wait_{self._agent_id}_{task_id}",
                 )
 
+    def _former_holders_for_task(self, task_id: str, info: Any) -> set[str]:
+        former_holders: set[str] = set()
+        raw_from = getattr(info, "takeover_from_agent_id", None)
+        if isinstance(raw_from, str) and raw_from.strip():
+            former_holders.add(raw_from.strip())
+        pending_takeover = self._pending_takeovers.get(task_id)
+        if pending_takeover is not None:
+            if pending_takeover.from_holder_agent_id:
+                former_holders.add(str(pending_takeover.from_holder_agent_id))
+            if pending_takeover.source_owner_agent_id:
+                former_holders.add(str(pending_takeover.source_owner_agent_id))
+        return former_holders
+
+    async def _confirm_terminal_task_from_custody_row(
+        self,
+        task_id: str,
+        info: Any,
+        custody_row: Any,
+        *,
+        info_seq: int,
+        info_token: int,
+        deferred_settlements: list[tuple[PendingCustodyTakeover, str]],
+        reason: str,
+    ) -> bool:
+        """Confirm an unarchived terminal task directly from a ``STATE_CLAIMED`` row held by this agent (C12, C13)."""
+        row_token = max(1, int(getattr(custody_row, "custody_token", 0) or info_token or 1))
+        row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
+        row_window = dict(
+            getattr(custody_row, "custody_window", None)
+            or getattr(info, "custody_window", None)
+            or {}
+        )
+        self._logger.info(
+            "Confirming adopted terminal task from team_services_task_custody row held by this agent. "
+            "event=protocol1_terminal_custody_confirmed_from_row agent_id=%s task_id=%s custody_token=%d reason=%s",
+            self._agent_id,
+            task_id,
+            row_token,
+            reason,
+        )
+        outcome = await self._apply_confirmed_custody(
+            task_id=task_id,
+            custody_token=row_token,
+            sequence=row_seq,
+            custody_window=row_window,
+            owner_person_id=None,
+            authority_record=None,
+            deferred_settlements=deferred_settlements,
+        )
+        return outcome == "confirmed"
+
+    async def _handle_terminal_confirmation_timeout_locked(
+        self,
+        task_id: str,
+        info: Any,
+        *,
+        info_seq: int,
+        info_token: int,
+        deferred_settlements: list[tuple[PendingCustodyTakeover, str]],
+    ) -> bool:
+        """Resolve a confirmation timeout for a task with a ``TaskTerminalizationRecord`` by reading custody first (C12)."""
+        custody_row = (
+            await asyncio.to_thread(self._custody_row_lookup, task_id)
+            if self._custody_row_lookup is not None
+            else None
+        )
+        if (
+            custody_row is not None
+            and custody_row.state == STATE_CLAIMED
+            and custody_row.holder_agent_id == self._agent_id
+        ):
+            return await self._confirm_terminal_task_from_custody_row(
+                task_id,
+                info,
+                custody_row,
+                info_seq=info_seq,
+                info_token=info_token,
+                deferred_settlements=deferred_settlements,
+                reason=CONFIRMATION_TIMEOUT_REASON,
+            )
+
+        if (
+            custody_row is not None
+            and custody_row.state == STATE_CLAIMED
+            and not bool(getattr(custody_row, "stop_requested", False))
+            and custody_row.holder_agent_id
+            and str(custody_row.holder_agent_id) in self._former_holders_for_task(task_id, info)
+        ):
+            self._logger.info(
+                "Confirmation timed out for an adopted terminal task whose custody is still on the gone former holder; "
+                "re-arming wait timer under awaiting_custody_since bound. "
+                "event=protocol1_terminal_custody_timeout_still_on_former_holder agent_id=%s task_id=%s former_holder=%s",
+                self._agent_id,
+                task_id,
+                custody_row.holder_agent_id,
+            )
+            self.arm_confirmation_timer(task_id)
+            return False
+
+        await self._finish_terminal_task_on_custody_loss(
+            task_id, outcome=CONFIRMATION_TIMEOUT_REASON
+        )
+        self._cancel_timer(task_id)
+        self._awaiting_meta.pop(task_id, None)
+        self._record_dropped(
+            task_id,
+            sequence=info_seq if info_seq > 0 else None,
+            min_custody_token=max(2, info_token + 1),
+        )
+        await self._invoke_callback(self._on_dropped, task_id, CONFIRMATION_TIMEOUT_REASON)
+        return True
+
     async def _on_confirmation_timeout(self, task_id: str) -> bool:
         """Persist/enqueue ``not_started`` handback BEFORE dropping an unconfirmed task (F7/F10/F12)."""
 
+        deferred_settlements: list[tuple[PendingCustodyTakeover, str]] = []
+        result = False
         async with self._task_lock(task_id):
             info = await run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
             if info is None or not getattr(info, "protocol1_custody", False) or not getattr(info, "awaiting_custody", False):
@@ -1331,9 +1447,41 @@ class Protocol1CustodyCoordinator:
             else:
                 reply_target, reply_id = _reply_target_from_task_info(info)
 
-            if await self._finish_terminal_task_on_custody_loss(
-                task_id, outcome=CONFIRMATION_TIMEOUT_REASON
-            ):
+            if await run_tm_op(self._task_manager, self._has_terminalization_record, task_id):
+                result = await self._handle_terminal_confirmation_timeout_locked(
+                    task_id,
+                    info,
+                    info_seq=info_seq,
+                    info_token=info_token,
+                    deferred_settlements=deferred_settlements,
+                )
+            else:
+                self._logger.warning(
+                    "Protocol 1 task confirmation timed out before custody.confirmed; handing back not_started and dropping. "
+                    "event=protocol1_custody_confirmation_timeout agent_id=%s task_id=%s reply_target=%s "
+                    "reply_id=%s ack_wait_seconds=%.2f",
+                    self._agent_id,
+                    task_id,
+                    reply_target,
+                    reply_id or "-",
+                    self._ack_wait_seconds,
+                )
+                # F10 (FA-1/CON-6): Persist/enqueue task.handback BEFORE dropping the local task so a
+                # failure or crash before durable handback enqueue leaves the task recoverable on restart.
+                await self._on_timeout_handback(task_id, reply_target, reply_id)
+
+                dropped = await run_tm_op(
+                    self._task_manager,
+                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                    task_id,
+                    sequence=None,
+                    require_unconfirmed=True,
+                    notify_released=False,
+                )
+                if not dropped:
+                    self._awaiting_meta.pop(task_id, None)
+                    return False
+
                 self._cancel_timer(task_id)
                 self._awaiting_meta.pop(task_id, None)
                 self._record_dropped(
@@ -1341,45 +1489,13 @@ class Protocol1CustodyCoordinator:
                     sequence=info_seq if info_seq > 0 else None,
                     min_custody_token=max(2, info_token + 1),
                 )
+                self._record_timed_out_meta(task_id, reply_target, reply_id)
                 await self._invoke_callback(self._on_dropped, task_id, CONFIRMATION_TIMEOUT_REASON)
-                return True
+                result = True
 
-            self._logger.warning(
-                "Protocol 1 task confirmation timed out before custody.confirmed; handing back not_started and dropping. "
-                "event=protocol1_custody_confirmation_timeout agent_id=%s task_id=%s reply_target=%s "
-                "reply_id=%s ack_wait_seconds=%.2f",
-                self._agent_id,
-                task_id,
-                reply_target,
-                reply_id or "-",
-                self._ack_wait_seconds,
-            )
-            # F10 (FA-1/CON-6): Persist/enqueue task.handback BEFORE dropping the local task so a
-            # failure or crash before durable handback enqueue leaves the task recoverable on restart.
-            await self._on_timeout_handback(task_id, reply_target, reply_id)
-
-            dropped = await run_tm_op(
-                self._task_manager,
-                partial(drop_unconfirmed_protocol1_task, self._task_manager),
-                task_id,
-                sequence=None,
-                require_unconfirmed=True,
-                notify_released=False,
-            )
-            if not dropped:
-                self._awaiting_meta.pop(task_id, None)
-                return False
-
-            self._cancel_timer(task_id)
-            self._awaiting_meta.pop(task_id, None)
-            self._record_dropped(
-                task_id,
-                sequence=info_seq if info_seq > 0 else None,
-                min_custody_token=max(2, info_token + 1),
-            )
-            self._record_timed_out_meta(task_id, reply_target, reply_id)
-            await self._invoke_callback(self._on_dropped, task_id, CONFIRMATION_TIMEOUT_REASON)
-            return True
+        for settled_takeover, settled_outcome in deferred_settlements:
+            await self._notify_takeover_settled(settled_takeover, settled_outcome)
+        return result
 
     async def handle_custody_confirmed(
         self,
@@ -2423,10 +2539,38 @@ class Protocol1CustodyCoordinator:
             handled_task_ids.add(task_id)
             takeover = self._pending_takeovers.get(task_id)
             row: Optional[TeamTaskCustodyRecord] = None
-            if lookup_custody_row is not None and (takeover is not None or persisted_from_holder is not None or send_custody_decide is not None):
-                row = await asyncio.to_thread(lookup_custody_row, task_id)
+            effective_lookup = lookup_custody_row or self._custody_row_lookup
+            if effective_lookup is not None and (takeover is not None or persisted_from_holder is not None or send_custody_decide is not None):
+                row = await asyncio.to_thread(effective_lookup, task_id)
 
             if takeover is None and persisted_from_holder is not None and send_custody_decide is not None:
+                if (
+                    row is not None
+                    and row.state == STATE_CLAIMED
+                    and row.holder_agent_id == self._agent_id
+                    and bool(getattr(row, "stop_requested", False))
+                    and await run_tm_op(self._task_manager, self._has_terminalization_record, task_id)
+                ):
+                    deferred_settlements: list[tuple[PendingCustodyTakeover, str]] = []
+                    async with self._task_lock(task_id):
+                        current_info = await run_tm_op(self._task_manager, self._task_manager.get_task_info, task_id)
+                        if (
+                            current_info is not None
+                            and getattr(current_info, "protocol1_custody", False)
+                            and getattr(current_info, "awaiting_custody", False)
+                        ):
+                            await self._confirm_terminal_task_from_custody_row(
+                                task_id,
+                                current_info,
+                                row,
+                                info_seq=int(getattr(current_info, "custody_sequence", 0) or 0),
+                                info_token=int(getattr(current_info, "custody_token", 0) or 0),
+                                deferred_settlements=deferred_settlements,
+                                reason="rearm_stop_requested_held_by_self",
+                            )
+                    for settled_takeover, settled_outcome in deferred_settlements:
+                        await self._notify_takeover_settled(settled_takeover, settled_outcome)
+                    continue
                 if row is not None and (
                     row.state in TERMINAL_CUSTODY_STATES
                     or bool(getattr(row, "stop_requested", False))

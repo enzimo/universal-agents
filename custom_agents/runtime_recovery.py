@@ -1517,7 +1517,10 @@ async def prepare_protocol1_takeover_tasks(
         return
 
     from custom_agents.protocol1_control_work import get_team_custody_repository
-    from custom_agents.task_manager import mark_protocol1_awaiting_custody
+    from custom_agents.task_manager import (
+        confirm_protocol1_custody,
+        mark_protocol1_awaiting_custody,
+    )
 
     custody_repo = get_team_custody_repository(agent)
     schedule_store = getattr(agent, "_schedule_store", None)
@@ -1581,10 +1584,15 @@ async def prepare_protocol1_takeover_tasks(
                 continue
             continue
 
+        held_by_self = bool(
+            custody_row is not None
+            and custody_row.state == STATE_CLAIMED
+            and custody_row.holder_agent_id == str(agent.id)
+        )
         if custody_row is not None and (
             custody_row.is_terminal
-            or custody_row.stop_requested
             or custody_row.state == STATE_HANDED_BACK
+            or (custody_row.stop_requested and not (held_by_self and has_terminal_record))
         ):
             if has_terminal_record:
                 outcome = (
@@ -1630,7 +1638,53 @@ async def prepare_protocol1_takeover_tasks(
             )
             continue
 
-        if custody_row is not None and custody_row.state == STATE_CLAIMED and custody_row.holder_agent_id == str(agent.id):
+        if held_by_self and custody_row is not None:
+            if has_terminal_record and custody_row.stop_requested:
+                # C13: A STATE_CLAIMED + stop_requested row already held by this agent still expects
+                # the holder's task.result (and retrying task.claimed would cancel the row before
+                # the failure reason is delivered). Confirm custody locally with the row's token so
+                # the terminalization sweep sends the FAILED task.result and closes the row.
+                row_token = max(1, int(custody_row.custody_token or 1))
+                info_seq = int(getattr(info, "custody_sequence", 0) or 0)
+                row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
+                row_window = dict(
+                    getattr(custody_row, "custody_window", None)
+                    or getattr(info, "custody_window", None)
+                    or {}
+                )
+
+                def _confirm_held_terminal() -> bool:
+                    current = agent.task_manager.task_state.tasks.get(task_id)
+                    if current is None:
+                        return False
+                    prev_p1 = current.protocol1_custody
+                    current.protocol1_custody = True
+                    try:
+                        applied = confirm_protocol1_custody(
+                            agent.task_manager,
+                            task_id,
+                            custody_token=row_token,
+                            sequence=row_seq,
+                            custody_window=row_window,
+                            clear_awaiting=True,
+                            advance_sequence=True,
+                        )
+                    except Exception:
+                        current.protocol1_custody = prev_p1
+                        raise
+                    if not applied:
+                        current.protocol1_custody = prev_p1
+                    return applied
+
+                await agent.task_manager.operations_runtime.run(_confirm_held_terminal)
+                agent._logger.info(
+                    "Confirmed held stop_requested custody locally for an unarchived terminal task so the failure reply closes the row (C13). "
+                    "event=protocol1_takeover_held_stop_requested_terminal_ready agent_id=%s task_id=%s custody_token=%d",
+                    agent.id,
+                    task_id,
+                    row_token,
+                )
+                continue
             # Custody already moved to this agent id before a restart prior to snapshot commit;
             # gate behind awaiting_custody so rearm sends recovered task.claimed and gets custody.confirmed.
             await agent.task_manager.operations_runtime.run(

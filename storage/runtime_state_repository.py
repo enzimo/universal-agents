@@ -94,13 +94,16 @@ def allows_unarchived_terminal_recovery(
 ) -> bool:
     """Whether recovery may keep an unarchived terminal task whose team custody row closed or stopped.
 
-    Shared by ``_transfer_task_custody`` and ``_taken_by_other_agents`` (C01):
+    Shared by ``_transfer_task_custody`` and ``_taken_by_other_agents`` (C01, C13):
     - The snapshot must carry a terminal ``TaskProgressState`` matching ``TaskTerminalizationRecord.terminal_state``.
     - The effective custody holder (``holder_agent_id`` when set, else ``prior_holder_agent_id``)
       must belong to ``allowed_holders`` so another agent's subsequent claim or completion is never overridden.
-    - The custody state must be consistent with ``record_terminal_state`` (``failed`` with ``FAILED``,
-      ``completed``/``partial`` with ``COMPLETED``, ``cancelled``/``withdrawn`` or ``claimed``+``stop_requested``
-      with ``CANCELLED``). ``STATE_HANDED_BACK`` and all other mismatches stay refused.
+    - For terminal custody rows, the custody state must be consistent with ``record_terminal_state``
+      (``failed`` with ``FAILED``, ``completed``/``partial`` with ``COMPLETED``, ``cancelled``/``withdrawn``
+      with ``CANCELLED``).
+    - For an open ``STATE_CLAIMED`` row with ``stop_requested`` held by an allowed holder, ``team_services``
+      still expects the holder's ``task.result`` (including ``FAILED``) to close the row, so any consistent
+      unarchived terminal record is allowed. ``STATE_HANDED_BACK`` and all other mismatches stay refused.
     """
     if record_terminal_state not in TERMINALIZED_TASK_STATES:
         return False
@@ -112,7 +115,7 @@ def allows_unarchived_terminal_recovery(
     if custody_state.state in TERMINAL_CUSTODY_STATES:
         return custody_state.state in _CONSISTENT_TERMINAL_CUSTODY_STATES[record_terminal_state]
     if custody_state.state == STATE_CLAIMED and custody_state.stop_requested:
-        return record_terminal_state == ProgressState.CANCELLED
+        return True
     return False
 
 

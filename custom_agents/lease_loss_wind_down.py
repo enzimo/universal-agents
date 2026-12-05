@@ -740,13 +740,15 @@ async def _send_wind_down_error_response(
             exc_info=True,
         )
     else:
-        await mark_requester_notified_best_effort(
-            agent,
-            agent.task_manager,
-            task_info.task.task_id,
-            post_write_event="worker_wind_down_wait_fail_post_write_error",
-            custody_moved_event="worker_wind_down_wait_custody_moved",
-        )
+        manager = getattr(agent, "task_manager", None)
+        if manager is not None:
+            await mark_requester_notified_best_effort(
+                agent,
+                manager,
+                task_info.task.task_id,
+                post_write_event="worker_wind_down_wait_fail_post_write_error",
+                custody_moved_event="worker_wind_down_wait_custody_moved",
+            )
 
 
 async def _fail_hopeless_timed_waits(

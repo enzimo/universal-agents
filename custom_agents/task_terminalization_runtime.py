@@ -36,6 +36,7 @@ from custom_agents.task_manager_terminalization import (
 from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 from custom_messages.enums import ProgressState
 from storage.runtime_custody import RuntimeCustodyLost
+from storage.team_custody_repository import STATE_HANDED_BACK
 
 logger = logging.getLogger(__name__)
 
@@ -798,7 +799,13 @@ async def _send_recovered_error_response(
 
 
 async def _custody_already_closed_for_task(agent: Any, task_id: str) -> str | None:
-    """Return a closed custody state label when ``team_services_task_custody`` already closed ``task_id``."""
+    """Return a closed custody state label when ``team_services_task_custody`` no longer expects this agent's result.
+
+    Per C13, a ``STATE_CLAIMED`` row with ``stop_requested`` held by this agent still
+    expects the holder's ``task.result`` (which ``record_task_result_copy`` accepts to
+    close the row), so only terminal rows, handed-back rows, or rows held by another
+    agent suppress the recovered reply.
+    """
     team_id = str(getattr(agent, "team_id", "") or "")
     if not team_id:
         return None
@@ -817,8 +824,13 @@ async def _custody_already_closed_for_task(agent: Any, task_id: str) -> str | No
         return None
     if getattr(custody_row, "is_terminal", False):
         return str(getattr(custody_row, "state", "terminal"))
-    if getattr(custody_row, "stop_requested", False):
-        return "stop_requested"
+    state = str(getattr(custody_row, "state", "") or "")
+    if state == STATE_HANDED_BACK:
+        return STATE_HANDED_BACK
+    holder = getattr(custody_row, "holder_agent_id", None)
+    own_id = str(getattr(agent, "id", "") or "")
+    if holder and own_id and str(holder) != own_id:
+        return f"held_by:{holder}"
     return None
 
 

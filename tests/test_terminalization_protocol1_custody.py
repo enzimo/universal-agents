@@ -310,21 +310,23 @@ def _exercise_c01_c_completed_and_c_failed_refused(settings: StorageSettings, su
 
 
 def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: str) -> None:
-    """C01 Scenario 2: stop_requested refuses FAILED copies and other-holder closures, allows own CANCELLED."""
+    """C01/C13 Scenario 2: terminal stop mismatches and other-holder closures stay refused; open claimed+stop_requested held by self is allowed."""
     team_id = f"team_c01_stop_{suffix}"
     owner_a = f"agent_a_{suffix}"
     owner_c = f"agent_c_{suffix}"
     task_other_closed = f"task_stop_other_{suffix}"
-    task_failed_vs_stop = f"task_stop_fail_{suffix}"
+    task_cancelled_vs_failed = f"task_stop_cancelled_vs_fail_{suffix}"
+    task_claimed_stop_failed = f"task_stop_claimed_fail_{suffix}"
     task_own_cancel = f"task_stop_own_{suffix}"
     custody_repo = TeamCustodyRepository(settings)
 
     mgr_a = _manager_with_settings(settings, owner_id=owner_a, team_id=team_id)
     _add_task(mgr_a, task_other_closed, response_requested=True, custody_token=1)
-    _add_task(mgr_a, task_failed_vs_stop, response_requested=True, custody_token=1)
+    _add_task(mgr_a, task_cancelled_vs_failed, response_requested=True, custody_token=1)
+    _add_task(mgr_a, task_claimed_stop_failed, response_requested=True, custody_token=1)
     _add_task(mgr_a, task_own_cancel, response_requested=True, custody_token=1)
 
-    # Keep all three unarchived in memory with matching terminalization records.
+    # Keep all four unarchived in memory with matching terminalization records.
     orig_archive = mgr_a.task_archive_repository.save_completed_task
 
     def _fail_archive(*_args: Any, **_kwargs: Any) -> None:
@@ -336,7 +338,8 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
     with pytest.raises(RuntimeError):
         mgr_a.cancel_task(task_own_cancel, "stopped", _utc(0))
     mgr_a.task_archive_repository.save_completed_task = orig_archive  # type: ignore[method-assign]
-    assert mgr_a.fail_task(task_failed_vs_stop, "err before stop", _utc(0), defer_archive_until_notified=True) is True
+    assert mgr_a.fail_task(task_cancelled_vs_failed, "err before cancel", _utc(0), defer_archive_until_notified=True) is True
+    assert mgr_a.fail_task(task_claimed_stop_failed, "err before stop", _utc(0), defer_archive_until_notified=True) is True
 
     # 1. Another holder C closed the stopped task -> refused for A.
     _seed_custody_row(
@@ -348,16 +351,25 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
         prior_holder_agent_id=owner_a,
         stop_requested=True,
     )
-    # 2. Person stopped the task while A had FAILED (inconsistent with stop_requested) -> refused.
+    # 2. Custody already closed as terminal STATE_CANCELLED while A had FAILED -> refused (inconsistent terminal state).
     _seed_custody_row(
         custody_repo,
         team_id=team_id,
-        task_id=task_failed_vs_stop,
+        task_id=task_cancelled_vs_failed,
+        state=STATE_CANCELLED,
+        holder_agent_id=owner_a,
+        stop_requested=True,
+    )
+    # 3. C13: Open STATE_CLAIMED + stop_requested still held by A with FAILED record -> allowed so restart answers and closes the row.
+    _seed_custody_row(
+        custody_repo,
+        team_id=team_id,
+        task_id=task_claimed_stop_failed,
         state=STATE_CLAIMED,
         holder_agent_id=owner_a,
         stop_requested=True,
     )
-    # 3. Person stopped the task and A already cancelled it locally (or withdrawn with prior_holder=A) -> allowed.
+    # 4. Person stopped the task and A already cancelled it locally (withdrawn with prior_holder=A) -> allowed.
     _seed_custody_row(
         custody_repo,
         team_id=team_id,
@@ -373,7 +385,8 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
     source = SnapshotSource(rows[0].owner_agent_id, rows[0].updated_at, decode_runtime_snapshot(rows[0].runtime_state_json))
     taken = mgr_restart.runtime_snapshot_coordinator._taken_by_other_agents([source], {owner_a})
     assert taken[task_other_closed] == ALREADY_FINISHED
-    assert taken[task_failed_vs_stop] == ALREADY_FINISHED
+    assert taken[task_cancelled_vs_failed] == ALREADY_FINISHED
+    assert task_claimed_stop_failed not in taken
     assert task_own_cancel not in taken
 
     # Direct commit of the unfiltered snapshot is rejected by _transfer_task_custody.
@@ -390,11 +403,13 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
             ),
         )
 
-    # Full restore keeps ONLY task_own_cancel so its local CANCELLED archive finishes.
+    # Full restore keeps task_claimed_stop_failed and task_own_cancel while filtering out the refused tasks.
     restored = mgr_restart.restore_runtime_state()
     assert restored is not None
     assert mgr_restart.get_task_info(task_other_closed) is None
-    assert mgr_restart.get_task_info(task_failed_vs_stop) is None
+    assert mgr_restart.get_task_info(task_cancelled_vs_failed) is None
+    assert mgr_restart.get_task_info(task_claimed_stop_failed) is not None
+    assert mgr_restart.get_task_info(task_claimed_stop_failed).state == ProgressState.FAILED
     assert mgr_restart.get_task_info(task_own_cancel) is not None
     assert mgr_restart.get_task_info(task_own_cancel).state == ProgressState.CANCELLED
 
@@ -549,14 +564,20 @@ async def test_c02_pre_adoption_takeover_queues_unnotified_failed_and_confirmed_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome_case",
-    ["refused", "moved_handed_back", "confirmation_timeout", "closed_on_prepare_takeover"],
+    [
+        "refused",
+        "moved_handed_back",
+        "confirmation_timeout_held_by_other",
+        "confirmation_timeout_terminal",
+        "closed_on_prepare_takeover",
+    ],
 )
 async def test_c02_non_confirmed_custody_outcomes_finish_local_effects_and_archive_without_reply(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     outcome_case: str,
 ) -> None:
-    """C02: refused, moved/handed back, confirmation timeout, or closed-on-takeover finish effects and archive with 0 replies."""
+    """C02/C12: refused, moved/handed back, timeout when another agent or terminal row owns custody, or closed-on-takeover finish and archive with 0 replies."""
     settings = _sqlite_settings(tmp_path, f"c02_{outcome_case}")
     custody_repo = TeamCustodyRepository(settings)
     mgr = _manager_with_settings(settings, owner_id="agent-b")
@@ -585,11 +606,16 @@ async def test_c02_non_confirmed_custody_outcomes_finish_local_effects_and_archi
             agent, tid, outcome=outcome
         )
 
+    async def _on_confirmed(tid: str) -> None:
+        await task_terminalization_runtime.finish_terminal_task_after_custody_confirmed(agent, tid)
+
     coord = Protocol1CustodyCoordinator(
         agent_id="agent-b",
         task_manager=mgr,
         on_timeout_handback=_on_timeout_handback,
+        on_confirmed=_on_confirmed,
         on_terminal_custody_lost=_on_terminal_lost,
+        custody_row_lookup=lambda tid: custody_repo.get(TEAM, tid),
         ack_wait_seconds=60.0,
     )
     agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
@@ -610,10 +636,32 @@ async def test_c02_non_confirmed_custody_outcomes_finish_local_effects_and_archi
             )
             assert res == "dropped"
             expected_outcome = "custody_moved:handed_back"
-        elif outcome_case == "confirmation_timeout":
+        elif outcome_case == "confirmation_timeout_held_by_other":
+            _seed_custody_row(
+                custody_repo,
+                team_id=TEAM,
+                task_id="t-out",
+                state=STATE_CLAIMED,
+                holder_agent_id="agent-c",
+                prior_holder_agent_id="agent-a",
+                custody_token=3,
+            )
             timed_out = await coord._on_confirmation_timeout("t-out")
             assert timed_out is True
             # Must NOT send a not_started handback that could re-queue an already-failed task.
+            assert timeout_handbacks == []
+            expected_outcome = CONFIRMATION_TIMEOUT_REASON
+        elif outcome_case == "confirmation_timeout_terminal":
+            _seed_custody_row(
+                custody_repo,
+                team_id=TEAM,
+                task_id="t-out",
+                state=STATE_FAILED,
+                holder_agent_id="agent-a",
+                custody_token=1,
+            )
+            timed_out = await coord._on_confirmation_timeout("t-out")
+            assert timed_out is True
             assert timeout_handbacks == []
             expected_outcome = CONFIRMATION_TIMEOUT_REASON
         else:
@@ -640,6 +688,151 @@ async def test_c02_non_confirmed_custody_outcomes_finish_local_effects_and_archi
         and f"outcome={expected_outcome}" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_c12_confirmation_timeout_claimed_by_self_confirms_sends_reply_with_token_and_archives(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C12: confirmation timeout when team_services_task_custody is claimed by this agent treats it as confirmed and replies with row token."""
+    settings = _sqlite_settings(tmp_path, "c12_claimed_self")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    _add_task(
+        mgr,
+        "t-timeout-self",
+        response_requested=True,
+        custody_token=1,  # stale local token; custody row holds token 2
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    assert mgr.fail_task("t-timeout-self", "failed before crash", _utc(0), defer_archive_until_notified=True) is True
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-timeout-self",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent-b",
+        prior_holder_agent_id="agent-a",
+        custody_token=2,
+    )
+
+    agent = _fake_agent(mgr, agent_id="agent-b", custody_repo=custody_repo)
+    timeout_handbacks: list[str] = []
+
+    async def _on_timeout_handback(tid: str, _rt: str, _ri: str) -> None:
+        timeout_handbacks.append(tid)
+
+    async def _on_confirmed(tid: str) -> None:
+        await task_terminalization_runtime.finish_terminal_task_after_custody_confirmed(agent, tid)
+
+    async def _on_terminal_lost(tid: str, outcome: str) -> bool:
+        return await task_terminalization_runtime.finish_terminal_task_without_reply(
+            agent, tid, outcome=outcome
+        )
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=_on_timeout_handback,
+        on_confirmed=_on_confirmed,
+        on_terminal_custody_lost=_on_terminal_lost,
+        custody_row_lookup=lambda tid: custody_repo.get(TEAM, tid),
+        ack_wait_seconds=60.0,
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            resolved = await coord._on_confirmation_timeout("t-timeout-self")
+        assert resolved is True
+        assert timeout_handbacks == []
+        assert agent._send_task_error_response.await_count == 1
+        assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+        assert mgr.get_task_info("t-timeout-self") is None
+        assert "t-timeout-self" not in mgr.execution_state.terminalization_records
+        assert mgr.get_task_from_db("t-timeout-self")["status"] == ProgressState.FAILED
+        assert any(
+            "event=protocol1_terminal_custody_confirmed_from_row" in rec.getMessage()
+            and "task_id=t-timeout-self" in rec.getMessage()
+            and "custody_token=2" in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        await coord.close()
+
+
+@pytest.mark.asyncio
+async def test_c12_confirmation_timeout_still_on_former_holder_rearms_timer_and_waits(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C12: confirmation timeout when custody is still on the gone former holder re-arms wait timer under awaiting_custody_since bound."""
+    settings = _sqlite_settings(tmp_path, "c12_former_holder")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    _add_task(
+        mgr,
+        "t-timeout-former",
+        response_requested=True,
+        custody_token=1,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    info = mgr.get_task_info("t-timeout-former")
+    assert info is not None
+    info.takeover_from_agent_id = "agent-a"
+    mgr._persist_runtime_state(task_id="t-timeout-former")
+    assert mgr.fail_task("t-timeout-former", "failed before crash", _utc(0), defer_archive_until_notified=True) is True
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-timeout-former",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent-a",
+        custody_token=1,
+    )
+
+    agent = _fake_agent(mgr, agent_id="agent-b", custody_repo=custody_repo)
+    timeout_handbacks: list[str] = []
+
+    async def _on_timeout_handback(tid: str, _rt: str, _ri: str) -> None:
+        timeout_handbacks.append(tid)
+
+    async def _on_confirmed(tid: str) -> None:
+        await task_terminalization_runtime.finish_terminal_task_after_custody_confirmed(agent, tid)
+
+    async def _on_terminal_lost(tid: str, outcome: str) -> bool:
+        return await task_terminalization_runtime.finish_terminal_task_without_reply(
+            agent, tid, outcome=outcome
+        )
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=_on_timeout_handback,
+        on_confirmed=_on_confirmed,
+        on_terminal_custody_lost=_on_terminal_lost,
+        custody_row_lookup=lambda tid: custody_repo.get(TEAM, tid),
+        ack_wait_seconds=60.0,
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            resolved = await coord._on_confirmation_timeout("t-timeout-former")
+        assert resolved is False
+        assert coord.active_timer_count == 1
+        assert timeout_handbacks == []
+        assert agent._send_task_error_response.await_count == 0
+        assert mgr.get_task_info("t-timeout-former") is not None
+        assert "t-timeout-former" in mgr.execution_state.terminalization_records
+        assert any(
+            "event=protocol1_terminal_custody_timeout_still_on_former_holder" in rec.getMessage()
+            and "task_id=t-timeout-former" in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        await coord.close()
 
 
 @pytest.mark.asyncio
@@ -1028,3 +1221,240 @@ async def test_c03_delivery_refused_task_closed_marks_notified_and_archives_with
         and "task_id=t-refused" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+# ---------------------------------------------------------------------------
+# C13: Claimed + stop_requested held by this agent still expects the result
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c13_sweep_claimed_stop_requested_held_by_self_sends_reply_and_closes_custody(
+    tmp_path: Path,
+) -> None:
+    """C13: startup sweep sends FAILED reply for a claimed + stop_requested row held by this agent, closing the row."""
+    settings = _sqlite_settings(tmp_path, "c13_stop_self")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="lead")
+    _add_task(mgr, "t-stop-self", response_requested=True, custody_token=3)
+    assert mgr.fail_task("t-stop-self", "failed before stop", _utc(0), defer_archive_until_notified=True) is True
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-stop-self",
+        state=STATE_CLAIMED,
+        holder_agent_id="lead",
+        custody_token=3,
+        stop_requested=True,
+    )
+
+    # Restart restores the FAILED task even though stop_requested is set on lead's claimed row.
+    mgr_restart = _manager_with_settings(settings, owner_id="lead")
+    assert mgr_restart.restore_runtime_state() is not None
+    assert mgr_restart.get_task_info("t-stop-self") is not None
+
+    agent = _fake_agent(mgr_restart, agent_id="lead", custody_repo=custody_repo)
+
+    async def _send_and_record_copy(
+        task_req: Task,
+        _hdr: MessageHeader,
+        _meta: MessageMeta,
+        _reason: str,
+        *,
+        custody_token: int | None = None,
+    ) -> None:
+        transition = custody_repo.record_task_result_copy(
+            team_id=TEAM,
+            task_id=task_req.task_id,
+            sender_agent_id="lead",
+            sender_is_team_services=False,
+            outcome_state="failed",
+            outcome_custody_token=custody_token,
+            now=datetime(2026, 12, 5, 18, 0, 10, tzinfo=timezone.utc),
+        )
+        assert transition.refusal_code is None
+        assert transition.applied is True
+        assert transition.record is not None
+        assert transition.record.state == STATE_FAILED
+
+    agent._send_task_error_response = AsyncMock(side_effect=_send_and_record_copy)
+
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
+    )
+
+    assert agent._send_task_error_response.await_count == 1
+    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 3
+    assert mgr_restart.get_task_info("t-stop-self") is None
+    assert mgr_restart.get_task_from_db("t-stop-self")["status"] == ProgressState.FAILED
+    closed_row = custody_repo.get(TEAM, "t-stop-self")
+    assert closed_row is not None and closed_row.state == STATE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_c13_sweep_claimed_by_other_agent_skips_reply_and_archives(tmp_path: Path) -> None:
+    """C13: a row claimed by another agent suppresses the stale agent's reply and archives locally."""
+    settings = _sqlite_settings(tmp_path, "c13_other_holder")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="agent-a")
+    _add_task(mgr, "t-other-holder", response_requested=True, custody_token=1)
+    assert mgr.fail_task("t-other-holder", "stale err", _utc(0), defer_archive_until_notified=True) is True
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-other-holder",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent-c",
+        prior_holder_agent_id="agent-a",
+        custody_token=2,
+    )
+    agent = _fake_agent(mgr, agent_id="agent-a", custody_repo=custody_repo)
+
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
+    )
+
+    assert agent._send_task_error_response.await_count == 0
+    assert mgr.get_task_info("t-other-holder") is None
+    assert mgr.get_task_from_db("t-other-holder")["status"] == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_c13_prepare_takeover_stop_requested_gone_holder_vs_held_by_self(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C13: prepare_protocol1_takeover_tasks skips reply when stop_requested is on the gone holder, but answers when held by self."""
+    settings = _sqlite_settings(tmp_path, "c13_prepare")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    _add_task(mgr, "t-gone-stop", response_requested=True, custody_token=1, protocol1_custody=True)
+    _add_task(mgr, "t-self-stop", response_requested=True, custody_token=1, protocol1_custody=True)
+    assert mgr.fail_task("t-gone-stop", "gone err", _utc(0), defer_archive_until_notified=True) is True
+    assert mgr.fail_task("t-self-stop", "self err", _utc(0), defer_archive_until_notified=True) is True
+
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-gone-stop",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent-a",
+        custody_token=1,
+        stop_requested=True,
+    )
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-self-stop",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent-b",
+        prior_holder_agent_id="agent-a",
+        custody_token=2,
+        stop_requested=True,
+    )
+
+    agent = _fake_agent(mgr, agent_id="agent-b", custody_repo=custody_repo)
+    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=None)
+
+    with caplog.at_level(logging.INFO):
+        await runtime_recovery.prepare_protocol1_takeover_tasks(
+            agent,
+            {"t-gone-stop": "agent-a", "t-self-stop": "agent-a"},
+        )
+
+    # t-gone-stop was archived without reply (dead-holder sweep owns it).
+    assert mgr.get_task_info("t-gone-stop") is None
+    assert mgr.get_task_from_db("t-gone-stop")["status"] == ProgressState.FAILED
+    assert any(
+        "event=protocol1_terminal_custody_outcome" in rec.getMessage()
+        and "task_id=t-gone-stop" in rec.getMessage()
+        and "outcome=custody_stop_requested" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # t-self-stop is ready (not awaiting_custody) with custody_token=2 so the sweep replies once and archives.
+    self_info = mgr.get_task_info("t-self-stop")
+    assert self_info is not None
+    assert self_info.awaiting_custody is False
+    assert self_info.custody_token == 2
+
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
+    )
+    assert agent._send_task_error_response.await_count == 1
+    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+    assert mgr.get_task_info("t-self-stop") is None
+    assert mgr.get_task_from_db("t-self-stop")["status"] == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_c13_rearm_awaiting_stop_requested_held_by_self_confirms_and_sends_reply(
+    tmp_path: Path,
+) -> None:
+    """C13: rearm_awaiting_tasks_on_startup confirms a stop_requested row already held by self instead of dropping it."""
+    settings = _sqlite_settings(tmp_path, "c13_rearm")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    _add_task(
+        mgr,
+        "t-rearm-stop",
+        response_requested=True,
+        custody_token=1,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    info = mgr.get_task_info("t-rearm-stop")
+    assert info is not None
+    info.takeover_from_agent_id = "agent-a"
+    mgr._persist_runtime_state(task_id="t-rearm-stop")
+    assert mgr.fail_task("t-rearm-stop", "failed before stop", _utc(0), defer_archive_until_notified=True) is True
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="t-rearm-stop",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent-b",
+        prior_holder_agent_id="agent-a",
+        custody_token=2,
+        stop_requested=True,
+    )
+
+    agent = _fake_agent(mgr, agent_id="agent-b", custody_repo=custody_repo)
+    claims_sent: list[str] = []
+
+    async def _send_claim(tid: str, _rt: str, _ri: str, _parent: Optional[str]) -> None:
+        claims_sent.append(tid)
+
+    async def _send_decide(_body: dict[str, Any]) -> dict[str, Any]:
+        return {"outcome": "ok"}
+
+    async def _on_confirmed(tid: str) -> None:
+        await task_terminalization_runtime.finish_terminal_task_after_custody_confirmed(agent, tid)
+
+    async def _on_terminal_lost(tid: str, outcome: str) -> bool:
+        return await task_terminalization_runtime.finish_terminal_task_without_reply(
+            agent, tid, outcome=outcome
+        )
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=AsyncMock(),
+        on_confirmed=_on_confirmed,
+        on_terminal_custody_lost=_on_terminal_lost,
+        custody_row_lookup=lambda tid: custody_repo.get(TEAM, tid),
+        ack_wait_seconds=60.0,
+    )
+    try:
+        await coord.rearm_awaiting_tasks_on_startup(
+            send_recovered_claim=_send_claim,
+            send_custody_decide=_send_decide,
+        )
+        assert claims_sent == []
+        assert agent._send_task_error_response.await_count == 1
+        assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+        assert mgr.get_task_info("t-rearm-stop") is None
+        assert mgr.get_task_from_db("t-rearm-stop")["status"] == ProgressState.FAILED
+    finally:
+        await coord.close()
