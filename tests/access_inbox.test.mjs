@@ -10,7 +10,7 @@ import {
   decidableReviewCount, decisionOutcome, emptyNoticesText, followUpCardParts, followUpLinks, followUpOutcomes,
   handOffFollowUpLinks,
   inboxBadgeLabel, inboxBadgeText, inboxCounts, inboxPath, localTimeFormatter, markedText, parseAccessRequestLink,
-  renderDecidedCard, renderNoticeRow, renderReviewCard, reviewCardModel, unreadNoticeCount,
+  renderDecidedCard, renderNoticeRow, renderReviewCard, reviewCardModel, storedDecisionOutcome, unreadNoticeCount,
 } from "../assistant_gateway/onboarding_web/assets/access_inbox.mjs";
 
 // A small DOM stand-in. innerHTML throws, so any HTML parsing path fails the tests.
@@ -256,6 +256,18 @@ test("decision outcomes follow the saved status and the chosen approval", () => 
   assert.equal(decisionOutcome("approve_all", { status: "granted" }).label, "Approved as proposed");
   assert.equal(decisionOutcome("deny", { status: "denied" }).label, "Denied");
   assert.equal(decisionOutcome("approve", { status: "withdrawn" }).label, "Withdrawn");
+  assert.match(decisionOutcome("approve", { status: "withdrawn" }).explanation, /ended first/);
+  const movedOutcome = decisionOutcome("approve", { status: "withdrawn", withdrawal_reason: "task_moved" });
+  assert.equal(movedOutcome.label, "Withdrawn");
+  assert.equal(movedOutcome.tone, "waiting");
+  assert.match(movedOutcome.explanation, /moved to another agent/);
+  const storedEnded = storedDecisionOutcome({ status: "withdrawn" });
+  assert.equal(storedEnded.label, "Withdrawn");
+  assert.match(storedEnded.explanation, /ended first/);
+  const storedMoved = storedDecisionOutcome({ status: "withdrawn", withdrawal_reason: "task_moved" });
+  assert.equal(storedMoved.label, "Withdrawn");
+  assert.equal(storedMoved.tone, "waiting");
+  assert.match(storedMoved.explanation, /moved to another agent/);
   assert.equal(decisionOutcome("approve", undefined).label, "Decision saved");
   // Approved, then refused when applied: the server's reason is shown, and nothing was given.
   const refused = decisionOutcome("approve", {

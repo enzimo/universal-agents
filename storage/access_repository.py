@@ -133,6 +133,8 @@ _LEGACY_ONE_ACTIVE_LINK_INDEX = "access_account_links_one_active"
 PERSON_REF_INDEX = "access_people_person_ref"
 # The index that finds the grants one decision stored (``GrantV1.approval_id``).
 APPROVAL_ID_INDEX = "access_grants_approval"
+# Refusal message when a former holder tries to withdraw a request already rebound to a new holder.
+REQUEST_MOVED_REFUSAL = "Access request {request_id} now belongs to another agent."
 # The open write transaction that the owning thread's other store operations
 # join (see ``_joining``). A context variable travels with copied contexts
 # (``asyncio.to_thread``), so the owner's thread id is part of the record.
@@ -2086,34 +2088,61 @@ class AccessRepository:
             conn.commit()
 
     def rebind_requests(
-        self, team_id: str, request_ids: list[str], *, agent_type: str, to_agent_id: str
+        self,
+        team_id: str,
+        request_ids: list[str],
+        *,
+        agent_type: str,
+        to_agent_id: str,
+        task_id: str,
     ) -> list[str]:
-        """Point requests at the agent that now holds their task; the ids changed.
+        """Point unapplied requests of one task at the agent that now holds it; the ids changed.
 
         An agent's id is new after every restart, and a restarted agent of the
         same type takes over its predecessor's tasks (``runtime_recovery``).
         ``team_services`` prefers the claimed custody holder in
         ``team_services_task_custody`` and falls back to ``requester_agent_id``
-        when no custody row exists, so rebinding keeps fallback routing aligned
-        with the new holder. Only requests made by the same agent type move, and
-        each row is compare-and-set on its stored payload so a concurrent
-        decision is not overwritten. Returns the ids that moved.
+        when no custody row exists, so rebinding keeps fallback routing and
+        ``apply_change`` lookups (which match ``requester_agent_id`` for
+        decided-but-unapplied change requests) aligned with the new holder.
+
+        ``WITHDRAWN`` rows and already-applied change rows (``applied != 0``)
+        never move, requests belonging to another ``task_id`` are skipped and
+        logged, and each update compare-and-sets on status, ``applied=0``,
+        ``task_id``, and stored payload so a concurrent decision, claim, or
+        withdrawal is never overwritten. Returns the ids that moved.
         """
 
         p = self.dialect.bind
         moved: list[str] = []
+        skipped_wrong_task: list[str] = []
         with self._connect() as conn:
             conn.begin_write()
             for request_id in request_ids:
                 row = conn.execute(
-                    f"SELECT payload_json FROM access_requests WHERE request_id={p} AND team_id={p}",
+                    f"SELECT status, applied, task_id, payload_json FROM access_requests "
+                    f"WHERE request_id={p} AND team_id={p}",
                     (request_id, team_id),
                 ).fetchone()
                 if row is None:
                     continue
-                request = AccessRequestV1.model_validate_json(row[0])
+                status_val = row[0]
+                applied_val = row[1]
+                row_task_id = row[2]
+                payload_json = row[3]
+                if row_task_id != task_id:
+                    skipped_wrong_task.append(request_id)
+                    continue
+                if status_val == AccessRequestStatus.WITHDRAWN.value or int(applied_val or 0) != 0:
+                    continue
+                request = AccessRequestV1.model_validate_json(payload_json)
+                if request.task_id != task_id:
+                    skipped_wrong_task.append(request_id)
+                    continue
                 if (
-                    request.requester_agent_type != agent_type
+                    request.status is AccessRequestStatus.WITHDRAWN
+                    or request.applied_at_utc is not None
+                    or request.requester_agent_type != agent_type
                     or not request.requester_agent_id
                     or request.requester_agent_id == to_agent_id
                 ):
@@ -2121,12 +2150,29 @@ class AccessRepository:
                 updated = request.model_copy(update={"requester_agent_id": to_agent_id})
                 cursor = conn.execute(
                     f"UPDATE access_requests SET payload_json={p}, tool_use_key={p} "
-                    f"WHERE request_id={p} AND payload_json={p}",
-                    (updated.model_dump_json(), self.tool_use_key(updated), request_id, row[0]),
+                    f"WHERE request_id={p} AND team_id={p} AND task_id={p} "
+                    f"AND status<>{p} AND applied=0 AND payload_json={p}",
+                    (
+                        updated.model_dump_json(),
+                        self.tool_use_key(updated),
+                        request_id,
+                        team_id,
+                        task_id,
+                        AccessRequestStatus.WITHDRAWN.value,
+                        payload_json,
+                    ),
                 )
                 if cursor.rowcount == 1:
                     moved.append(request_id)
             conn.commit()
+        if skipped_wrong_task:
+            logger.warning(
+                "Skipped rebinding access requests belonging to another task. "
+                "event=access_request_rebind_task_mismatch task_id=%s to_agent_id=%s skipped_request_ids=%s",
+                task_id,
+                to_agent_id,
+                ",".join(skipped_wrong_task),
+            )
         return moved
 
     def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
@@ -2138,6 +2184,17 @@ class AccessRepository:
             ).fetchall()
         requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
         return [request for request in requests if request.requester_agent_id == agent_id]
+
+    def waiting_for_task_id(self, team_id: str, task_id: str) -> list[AccessRequestV1]:
+        """All waiting requests for one task across any requester agent."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
+                (team_id, task_id, AccessRequestStatus.WAITING.value),
+            ).fetchall()
+        return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
     def change_requests_for_task(
         self, *, team_id: str, agent_id: str, task_id: str, change_id: str
@@ -2951,27 +3008,50 @@ class AccessRepository:
             ).fetchall()
         return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
-    def finish_request(self, updated: AccessRequestV1, *, claim_id: str | None = None) -> AccessRequestV1:
-        """Record a waiting request's outcome once (raises if it was already decided).
+    def finish_request(
+        self,
+        updated: AccessRequestV1,
+        *,
+        claim_id: str | None = None,
+        expected_requester_agent_id: str | None = None,
+    ) -> AccessRequestV1:
+        """Record a waiting request's outcome once (raises if it was already decided or moved).
 
         Inside ``decision_transaction`` this joins the decision's transaction,
         so its grants and its outcome are stored together. A decision with
         work outside the database passes its claim (``claim_decision``); a
-        withdrawal passes none (see ``_finish_in``).
+        withdrawal passes none (see ``_finish_in``) and may pass
+        ``expected_requester_agent_id`` so a former holder never withdraws a
+        request already rebound to the task's new holder.
         """
 
         with self._connect() as conn:
             conn.begin_write()
-            self._finish_in(conn, updated, claim_id=claim_id)
+            self._finish_in(
+                conn,
+                updated,
+                claim_id=claim_id,
+                expected_requester_agent_id=expected_requester_agent_id,
+            )
             conn.commit()
         return _as_decided(updated)
 
-    def _finish_in(self, conn: Any, updated: AccessRequestV1, *, claim_id: str | None) -> None:
+    def _finish_in(
+        self,
+        conn: Any,
+        updated: AccessRequestV1,
+        *,
+        claim_id: str | None,
+        expected_requester_agent_id: str | None = None,
+    ) -> None:
         """Record the outcome inside an open write transaction; a lost race raises and rolls it back.
 
         - ``claim_id`` is the deciding claim of a decision with work outside
           the database: the outcome is stored only while that claim still
           holds the request.
+        - ``expected_requester_agent_id``, when set, requires the waiting row's
+          ``requester_agent_id`` to still match (otherwise raises
+          ``AccessStoreConflict`` with ``REQUEST_MOVED_REFUSAL``).
         - A withdrawal (the task ended, or its person left) passes no claim
           and closes the request even while such a decision runs; that
           decision then fails to store its outcome and takes back its work.
@@ -2990,6 +3070,8 @@ class AccessRepository:
             waiting = self._require_claim_in(conn, DecisionClaim(updated.request_id, claim_id))
         else:
             waiting = self._waiting_in(conn, updated.request_id, message="Access request {request_id} was already decided.")
+        if expected_requester_agent_id is not None and waiting.requester_agent_id != expected_requester_agent_id:
+            raise AccessStoreConflict(REQUEST_MOVED_REFUSAL.format(request_id=updated.request_id))
         # A withdrawn request's task ended; no agent waits for a message.
         done = updated.status is AccessRequestStatus.WITHDRAWN
         result = conn.execute(
@@ -3454,4 +3536,5 @@ __all__ = [
     "AccessNoticePage",
     "AccessRepository",
     "AccessStoreConflict",
+    "REQUEST_MOVED_REFUSAL",
 ]

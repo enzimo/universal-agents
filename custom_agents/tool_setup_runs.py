@@ -307,11 +307,24 @@ def plan_run(reports: Iterable[dict[str, Any]], catalog: Any, *, is_admin: bool)
 # -- 3. the workflow -----------------------------------------------------------------
 
 
+def settled_access_steps(run: ToolSetupRunV1) -> list[str]:
+    """The workflow access steps whose pieces are all done or skipped."""
+
+    steps = {piece.workflow_step_id for piece in run.pieces if piece.kind == PIECE_ACCESS}
+    return [
+        step_id
+        for step_id in sorted(item for item in steps if item)
+        if all(item.status in SETTLED for item in run.pieces if item.workflow_step_id == step_id)
+    ]
+
+
 def _slug(text: str) -> str:
     return "".join(char if char.isalnum() else "_" for char in text.lower())[:40].strip("_") or "tool"
 
 
-def _step_id(piece: RunPieceV1) -> str:
+def piece_step_id(piece: RunPieceV1) -> str:
+    """The deterministic workflow step id ``set_up_tools`` uses for one setup piece."""
+
     tool = _slug(piece.tool_id.split(":", 1)[-1])
     if piece.kind == PIECE_ACCESS:
         return f"access_{tool}"
@@ -345,7 +358,7 @@ def needs_workflow(pieces: Iterable[RunPieceV1]) -> bool:
 def _piece_step(piece: RunPieceV1, name: str, level: str, depends_on: list[str]) -> dict[str, Any]:
     title = piece_title(piece, name)
     step: dict[str, Any] = {
-        "step_id": _step_id(piece),
+        "step_id": piece_step_id(piece),
         "title": title[:160],
         "depends_on": depends_on,
         "success_criterion": f"{title[:150]}: done.",
@@ -384,7 +397,7 @@ def workflow_proposal(
     steps: dict[str, dict[str, Any]] = {}
     step_of: dict[str, str] = {}
     for piece in run.pieces:
-        step_id = _step_id(piece)
+        step_id = piece_step_id(piece)
         step_of[piece.piece_id] = step_id
         depends = sorted({step_of[item] for item in piece.depends_on if item in step_of} - {step_id})
         if step_id in steps:  # worker access shares its tool's access step
@@ -614,6 +627,7 @@ __all__ = [
     "outcome",
     "piece_for_request",
     "piece_for_setup",
+    "piece_step_id",
     "piece_title",
     "plan_run",
     "record_access_decision",
@@ -623,6 +637,7 @@ __all__ = [
     "run_id_for",
     "service_name",
     "settle",
+    "settled_access_steps",
     "still_waits",
     "workflow_notice",
     "workflow_proposal",

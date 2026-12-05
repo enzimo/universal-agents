@@ -22,6 +22,7 @@ from custom_agents.task_manager_ports import (
     ObjectiveCoordinatorOperations,
     ObjectiveWorkSessionCoordinatorOperations,
     SolutionVariationCoordinatorOperations,
+    run_task_custody_confirmed_callbacks,
 )
 from custom_agents.objective_work_config import ObjectiveWorkExecutionConfig
 from storage.objective_work_repository import ObjectiveWorkRepository
@@ -192,7 +193,10 @@ class TaskManager(
         ] = []
         # Called for a task another agent took over, before it is dropped
         # (``add_task_release_callback``).
-        self._task_release_callbacks: list[Callable[[str], None]] = []
+        self._task_release_callbacks: list[Callable[[str, Optional[str]], None]] = []
+        # Called once when protocol 1 custody first confirms for a task
+        # (``add_task_custody_confirmed_callback``).
+        self._task_custody_confirmed_callbacks: list[Callable[[str], None]] = []
         self._db_path = (
             storage_settings.sqlite_path
             if storage_settings and storage_settings.sqlite_path
@@ -3773,26 +3777,29 @@ class TaskManager(
         if callback not in self._task_terminal_callbacks:
             self._task_terminal_callbacks.append(callback)
 
-    def add_task_release_callback(self, callback: Callable[[str], None]) -> None:
+    def add_task_release_callback(self, callback: Callable[[str, Optional[str]], None]) -> None:
         """Register one in-process cleanup callback for a task this agent no longer holds.
 
         It runs on the task lane before the task is dropped, so the task's
-        pending subtasks and waits can still be read. The task does not end:
-        nothing may record an outcome or a cancellation for the task itself.
+        pending subtasks and waits can still be read. ``reason`` carries the
+        authoritative ``custody.moved`` reason when known (e.g. ``reassigned``,
+        ``withdrawn``, or ``cancelled``), or ``None`` when unspecified. The
+        task is not archived here: nothing may record a task outcome for it.
         """
 
         if callback not in self._task_release_callbacks:
             self._task_release_callbacks.append(callback)
 
-    def _run_task_release_callbacks(self, task_id: str) -> None:
+    def _run_task_release_callbacks(self, task_id: str, reason: Optional[str] = None) -> None:
         for callback in tuple(self._task_release_callbacks):
             try:
-                callback(task_id)
+                callback(task_id, reason)
             except Exception:
                 # The task is still dropped: its new holder runs it.
                 self._logger.exception(
-                    "Task release callback failed. event=task_release_callback_failed task_id=%s",
+                    "Task release callback failed. event=task_release_callback_failed task_id=%s reason=%s",
                     task_id,
+                    reason,
                 )
 
     def get_task_from_db(
@@ -4248,6 +4255,7 @@ def confirm_protocol1_custody(
         info.owner_person_id,
         info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
     )
+    was_awaiting = bool(info.awaiting_custody)
     if clear_awaiting:
         info.awaiting_custody = False
         info.awaiting_custody_since = None
@@ -4292,6 +4300,8 @@ def confirm_protocol1_custody(
             info.meta.gateway_context,
         ) = prev_state
         raise
+    if clear_awaiting and was_awaiting:
+        run_task_custody_confirmed_callbacks(task_manager, task_id)
     return True
 
 
@@ -4326,6 +4336,7 @@ def drop_unconfirmed_protocol1_task(
     sequence: Optional[int] = None,
     require_unconfirmed: bool = True,
     notify_released: bool = True,
+    release_reason: Optional[str] = None,
 ) -> bool:
     """Drop a local protocol 1 task on ``custody.moved`` or confirmation timeout without archiving it.
 
@@ -4333,8 +4344,9 @@ def drop_unconfirmed_protocol1_task(
     timeout path), only tasks still ``awaiting_custody`` are dropped so a racing timeout
     never removes an already-confirmed or running task. Callers handling ``custody.moved``
     for an already-confirmed task pass ``sequence=<int>`` with ``require_unconfirmed=False``,
-    and set ``notify_released=False`` for ``adopted_elsewhere`` where the replacement took
-    over the delegation records with the saved work (C28).
+    pass ``release_reason=decoded.reason``, and set ``notify_released=False`` for
+    ``adopted_elsewhere`` where the replacement took over the delegation records with the
+    saved work (C28).
     """
 
     info = task_manager.task_state.tasks.get(task_id)
@@ -4345,14 +4357,14 @@ def drop_unconfirmed_protocol1_task(
     if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
         return False
     if not require_unconfirmed and not info.awaiting_custody and notify_released:
-        notify_task_released(task_manager, task_id)
+        notify_task_released(task_manager, task_id, reason=release_reason)
     return task_manager.remove_task(task_id)
 
 
-def notify_task_released(task_manager: TaskManager, task_id: str) -> None:
+def notify_task_released(task_manager: TaskManager, task_id: str, *, reason: Optional[str] = None) -> None:
     """Run registered task-release callbacks before dropping a released task (C28, C36)."""
 
-    task_manager._run_task_release_callbacks(task_id)
+    task_manager._run_task_release_callbacks(task_id, reason)
 
 
 def adopt_tasks_from_owner(

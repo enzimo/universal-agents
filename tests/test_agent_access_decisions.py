@@ -1525,6 +1525,10 @@ async def test_f2_post_adoption_real_custody_coordinator_defers_and_setup_recove
     )
     new_lead.task_manager.update_main_task_state("task_f2_pa", ProgressState.WAITING, clock.now.isoformat())
 
+    # While the adopted task is still awaiting custody confirmation, recovery does not resume it.
+    assert await tool_setup_run_runtime.resume_ended_setup_runs(new_lead, now=400.0, at_start=True) == 0
+    # Once custody is confirmed, setup recovery reconciles the decided PIECE_ACCESS piece.
+    info.awaiting_custody = False
     resumed_runs = await tool_setup_run_runtime.resume_ended_setup_runs(new_lead, now=500.0, at_start=True)
     assert resumed_runs == 1
     reconciled_run = run_repository(new_lead).get("run_f2_recover")

@@ -1911,8 +1911,13 @@ Agents, and a final work step). You can also open
 over the ordinary requests you decide in the Inbox, and a plan grants nothing.
 
 Each step shows the requests the agent made for it and their current status:
-waiting for a decision, approved, approved and applied, denied, or withdrawn. A
-waiting request links to its Inbox review. A request made by a worker for its
+waiting for a decision, approved, approved and applied, denied, withdrawn
+because the task ended first, or withdrawn because the task moved to another
+agent. A request withdrawn because the task moved to another agent does not
+block its step: the new agent's replacement request takes over if it asks
+again, and otherwise the step explains that it is waiting to see whether the
+new agent asks again. A waiting request links to its Inbox review. A request
+made by a worker for its
 team lead's plan shows on the team lead's step with the worker's name. Requests
 that matched no single step are listed separately; so are folder requests,
 because steps name tools and changes, not folders.
