@@ -5,7 +5,11 @@ after the request that created it, so each firing gets a fresh context signed
 by the scheduler (``access_control.identity``, issuer ``scheduler``) for the
 schedule's owner, taken from the authoritative schedule row.
 
-Only the manager process holds the scheduler's signing key. An agent running
+Only the manager process holds the scheduler's signing key (``scheduler_signer``),
+which also signs the team lead's guidance status proofs
+(``GuidanceStatusProofV1``, verified by the gateway with
+``ACCESS_CONTEXT_VERIFY_KEYS``) under its own domain in
+``custom_agents.task_steering_runtime``. An agent running
 inside it (the team lead, and workers the manager starts on demand as
 threads) signs its runs here. A worker running as its own process (started
 from team composition) has no key. It gives the run its schedule's permit

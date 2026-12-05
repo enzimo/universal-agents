@@ -143,10 +143,46 @@ sides of every action: **the agent side and the person the task works for.**
   unsigned message fields or model text. Proactive guidance sent to a person's
   top-level task—with or without attachments—requires a gateway-signed context
   bound to that task, conversation, and message (`task_guidance_access` and
-  `steering_context_id`); because `steering_context_id` binds the guidance key,
-  text, replied message, and files on both sides, the gateway and every
-  team-lead runtime must run the same build (upgrade them together rather than
-  running mixed builds). Incoming task requests arrive with no trusted
+  `steering_context_id`). In return, the gateway settles held guidance only on a
+  `TaskSteering(STATUS)` reply carrying a `SignedGuidanceStatusProofV1`
+  (`TaskSteering.status_proof`) signed by the manager runtime's existing
+  scheduler key (`ACCESS_SCHEDULER_SIGNING_KEY`, issuer `scheduler`, dedicated
+  domain `ua-guidance-status-v1`, verified with `ACCESS_CONTEXT_VERIFY_KEYS`)
+  and bound to the current `manager_id`, `correlation_id`,
+  `steering_context_id`, `target_task_id`, `delivery_digest` (SHA-256 of the
+  re-signed `GatewayContext.task_context` received on that delivery), and exact
+  status fields; reusing the manager-only scheduler key adds no new secret and
+  keeps signing keys out of worker agent processes. To stop another process from
+  using the team lead as a signing oracle against held guidance, the lead signs
+  a status proof only when the incoming guidance passes
+  `access_control.ownership.guidance_message_intact` against its verified
+  gateway context (genuine gateway-signed refusals still get a valid proof,
+  while forged, stripped, or unverifiable copies get an unsigned reply and a
+  warning log). Each status reply leaves `MessageHeader.idempotency_key` unset
+  so its unique per-reply `MessageHeader.message_id` becomes `Nats-Msg-Id`,
+  ensuring only true transport resends dedupe in JetStream and an ignored,
+  forged, unsigned, or prior-lead reply cannot suppress a later genuine signed
+  reply. Unverified replies are logged (rate-limited per held message and
+  reason) and ignored without settling the held copy; the gateway wait loop
+  discards them until a verified reply arrives or its `loop.time()` deadline
+  expires, backs off retries exponentially (capped) when an attempt gets only
+  unsigned replies from the current manager without delaying other threads, and
+  never tells the person the message will be passed when only unsigned refusals
+  came back. Known limit: each status proof binds the specific delivery's
+  `delivery_digest` and the gateway accepts only the current or most recent
+  attempt's proof, so an earlier attempt's proof (for example an earlier
+  `STALE`/`TARGET_TASK_NOT_FOUND`) cannot be replayed onto a newer resend;
+  however, while a delivery remains the latest attempt (before a newer resend
+  replaces `delivery_digest` or the message settles), another NATS process that
+  overheard that delivery can replay the overheard guidance to the lead to mint
+  fresh proofs for that same delivery for up to the gateway task context's
+  7-day lifetime (`DEFAULT_CONTEXT_LIFETIME`), not merely the 24-hour proof
+  lifetime. Because `steering_context_id` binds the guidance key,
+  text, replied message, and files on both sides and the gateway requires signed
+  status proofs (leaving guidance held and blocking later messages if an older
+  lead sends unsigned replies), the gateway and every team-lead runtime must run
+  the same build (upgrade them together rather than running mixed builds).
+  Incoming task requests arrive with no trusted
   `execution_history` (any entries present are dropped at admission), and
   `written_by_this_task` keeps a task's own runtime events separate from
   bubbled subtask copies. `get_proposal_status` reports only proposals

@@ -82,10 +82,10 @@ from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringSt
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
+from tests.broker_access_support import forget_task_context_keys, use_gateway_and_scheduler_keys
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachments_regression import _answer, _lead
 from tests.test_escalation_answer_files import (  # noqa: F401  (autouse fixtures)
-    _keys,
     _last_sent,
     _no_background_work,
     _sent,
@@ -104,6 +104,16 @@ pytestmark = pytest.mark.integration
 
 PAGE, LATE_PAGE = "tool_setup_req_escalation", "tool_setup_req_escalation_late"
 GUIDANCE_TEXT = "Use page two too."
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch: pytest.MonkeyPatch):
+    # The gateway signs requests/guidance with the gateway key, the lead signs
+    # guidance status proofs with the manager's scheduler key, and both trust
+    # the shared verify key set.
+    use_gateway_and_scheduler_keys(monkeypatch)
+    yield
+    forget_task_context_keys()
 
 
 @dataclass(frozen=True)

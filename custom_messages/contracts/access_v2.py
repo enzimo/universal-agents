@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from custom_messages.contracts.cli_tool_v1 import CLI_NAME_PATTERN, InstalledCliV1
 from custom_messages.endpoints import EndpointKind, endpoint_address
+from custom_messages.enums import TaskSteeringStatus, TaskSteeringStatusCode
 from custom_messages.contracts.tool_setup_spec_v1 import ToolSetupSpecV1
 
 
@@ -853,6 +854,43 @@ class ScheduleRunIdentityV1(AccessContractModel):
     context_id: str = Field(min_length=1, max_length=120, pattern=rf"^{SCHEDULE_RUN_ID_PREFIX}_")
     conversation_id: str | None = Field(default=None, max_length=240)
     started_at_utc: datetime
+
+
+class GuidanceStatusProofV1(AccessContractModel):
+    """The team lead's signed statement of how it handled one guidance message.
+
+    Signed by the manager runtime's scheduler key (``ACCESS_SCHEDULER_SIGNING_KEY``,
+    issuer ``scheduler``) under its own signature domain and verified by the
+    gateway with ``ACCESS_CONTEXT_VERIFY_KEYS``. Binding the manager agent id,
+    correlation id, ``steering_context_id``, ``delivery_digest`` (SHA-256 of the
+    re-signed gateway task context received on that delivery), target task id,
+    and status fields prevents another process on NATS from forging, replaying
+    across messages or across delivery attempts, or mutating a
+    ``TaskSteering(STATUS)`` reply to settle a person's held guidance.
+    ``record_kind`` and the dedicated signature domain keep a status proof from
+    ever passing as a task context or schedule permit.
+    """
+
+    schema_version: Literal[1] = 1
+    record_kind: Literal["guidance_status_proof"] = "guidance_status_proof"
+    issuer: Literal["scheduler"]
+    team_id: str = Field(min_length=1, max_length=120)
+    agent_id: str = Field(min_length=1, max_length=240)
+    correlation_id: str = Field(min_length=1, max_length=240)
+    steering_context_id: str = Field(min_length=1, max_length=120)
+    delivery_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    target_task_id: str | None = Field(default=None, max_length=240)
+    status: TaskSteeringStatus
+    status_code: TaskSteeringStatusCode | None = None
+    status_reason: str | None = Field(default=None, max_length=2000)
+    issued_at_utc: datetime
+    expires_at_utc: datetime
+
+
+class SignedGuidanceStatusProofV1(AccessContractModel):
+    proof: GuidanceStatusProofV1
+    key_id: str = Field(min_length=1, max_length=120)
+    signature: str = Field(min_length=1, max_length=400)
 
 
 # ---------------------------------------------------------------------------
@@ -1841,9 +1879,11 @@ __all__ = [
     "GrantLifetime",
     "GrantStatus",
     "GrantV1",
+    "GuidanceStatusProofV1",
     "LIFETIME_RANK",
     "MESSAGE_CONTEXT_ID_PREFIX",
     "SignInService",
+    "SignedGuidanceStatusProofV1",
     "SignedTaskContextV1",
     "SCHEDULE_RUN_ID_PREFIX",
     "SchedulePermitV1",

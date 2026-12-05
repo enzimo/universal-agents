@@ -1963,6 +1963,123 @@
       "title": "GatewayContext",
       "type": "object"
     },
+    "GuidanceStatusProofV1": {
+      "additionalProperties": false,
+      "description": "The team lead's signed statement of how it handled one guidance message.\n\nSigned by the manager runtime's scheduler key (``ACCESS_SCHEDULER_SIGNING_KEY``,\nissuer ``scheduler``) under its own signature domain and verified by the\ngateway with ``ACCESS_CONTEXT_VERIFY_KEYS``. Binding the manager agent id,\ncorrelation id, ``steering_context_id``, ``delivery_digest`` (SHA-256 of the\nre-signed gateway task context received on that delivery), target task id,\nand status fields prevents another process on NATS from forging, replaying\nacross messages or across delivery attempts, or mutating a\n``TaskSteering(STATUS)`` reply to settle a person's held guidance.\n``record_kind`` and the dedicated signature domain keep a status proof from\never passing as a task context or schedule permit.",
+      "properties": {
+        "agent_id": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Agent Id",
+          "type": "string"
+        },
+        "correlation_id": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Correlation Id",
+          "type": "string"
+        },
+        "delivery_digest": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Delivery Digest",
+          "type": "string"
+        },
+        "expires_at_utc": {
+          "format": "date-time",
+          "title": "Expires At Utc",
+          "type": "string"
+        },
+        "issued_at_utc": {
+          "format": "date-time",
+          "title": "Issued At Utc",
+          "type": "string"
+        },
+        "issuer": {
+          "const": "scheduler",
+          "title": "Issuer",
+          "type": "string"
+        },
+        "record_kind": {
+          "const": "guidance_status_proof",
+          "default": "guidance_status_proof",
+          "title": "Record Kind",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/TaskSteeringStatus"
+        },
+        "status_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskSteeringStatusCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status_reason": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status Reason"
+        },
+        "steering_context_id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Steering Context Id",
+          "type": "string"
+        },
+        "target_task_id": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Task Id"
+        },
+        "team_id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Team Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "issuer",
+        "team_id",
+        "agent_id",
+        "correlation_id",
+        "steering_context_id",
+        "delivery_digest",
+        "status",
+        "issued_at_utc",
+        "expires_at_utc"
+      ],
+      "title": "GuidanceStatusProofV1",
+      "type": "object"
+    },
     "HandedBackTaskV1": {
       "additionalProperties": false,
       "description": "A task returned with its original request so it can run again unchanged.",
@@ -6692,6 +6809,33 @@
       "title": "SecureCredentialFieldSpec",
       "type": "object"
     },
+    "SignedGuidanceStatusProofV1": {
+      "additionalProperties": false,
+      "properties": {
+        "key_id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Key Id",
+          "type": "string"
+        },
+        "proof": {
+          "$ref": "#/$defs/GuidanceStatusProofV1"
+        },
+        "signature": {
+          "maxLength": 400,
+          "minLength": 1,
+          "title": "Signature",
+          "type": "string"
+        }
+      },
+      "required": [
+        "proof",
+        "key_id",
+        "signature"
+      ],
+      "title": "SignedGuidanceStatusProofV1",
+      "type": "object"
+    },
     "SignedSchedulePermitV1": {
       "additionalProperties": false,
       "properties": {
@@ -8447,6 +8591,18 @@
           ],
           "default": null,
           "description": "Machine-readable reason for a stale or rejected status."
+        },
+        "status_proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignedGuidanceStatusProofV1"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Signed proof from the team lead's manager runtime authenticating a STATUS reply for one guidance message (custom_messages.contracts.access_v2.SignedGuidanceStatusProofV1)."
         },
         "status_reason": {
           "anyOf": [
