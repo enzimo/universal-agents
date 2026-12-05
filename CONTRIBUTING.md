@@ -400,6 +400,12 @@ and kills and reaps one that does not stop within its time limit:
 - `stop_owned_process` is only for a path that is already raising an error,
   which stays the error the test reports.
 
+Tests write only under `tmp_path`. A test that relies on a default location,
+such as an agent built without `instance_root` or a store given `"."`, writes
+into the current folder, and such files were once committed by accident. The
+run fails when tests leave a new top-level entry in the checkout that git does
+not ignore, naming it (`tests/checkout_leak_guard.py`).
+
 A server that had to be killed has a shutdown defect, and pytest shows the
 warning about it only for a failing test. So the first two fail a test that
 otherwise passed when its server had to be killed; `stopped_at_exit` keeps the

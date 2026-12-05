@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from live_provider_safety import sanitize_provider_failure  # noqa: E402
+from tests.checkout_leak_guard import leaked_entries, top_level_entries  # noqa: E402
 from tests.postgres_marker_guard import unmarked_postgres_cases  # noqa: E402
 from tests.upgrade_schemas import (  # noqa: E402,F401 - pytest hooks: --upgrade-from, --capture-schema
     pytest_addoption,
@@ -32,6 +34,33 @@ import storage.sqlite_connection as _sqlite_connection  # noqa: E402
 # NORMAL. tests/test_sqlite_connection.py checks the product's setting in a fresh
 # process; child processes the tests start keep the product's setting.
 _sqlite_connection.SQLITE_SYNCHRONOUS = "NORMAL"
+
+
+_CHECKOUT_ENTRIES_AT_START: set[str] = set()
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    global _CHECKOUT_ENTRIES_AT_START
+    _CHECKOUT_ENTRIES_AT_START = top_level_entries(PROJECT_ROOT)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Fail the run when tests left new files in the checkout (tests/checkout_leak_guard.py)."""
+
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    leaked = leaked_entries(PROJECT_ROOT, _CHECKOUT_ENTRIES_AT_START)
+    if leaked is None:
+        if reporter is not None:
+            reporter.write_line("checkout leak check skipped: git could not list ignored files", yellow=True)
+        return
+    if not leaked:
+        return
+    if reporter is not None:
+        reporter.write_line("")
+        reporter.write_sep("=", "tests left new files in the checkout", red=True)
+        reporter.write_line(", ".join(leaked) + " (tests write under tmp_path)", red=True)
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -72,17 +101,24 @@ def pytest_runtest_makereport(
         report.sections = []
 
 
+@pytest.fixture(scope="session")
+def rtk_history_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("rtk-history")
+
+
 @pytest.fixture(autouse=True)
-def isolate_rtk_tracking_between_tests(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep real RTK commands independent of usage-history disk writes.
+def isolate_rtk_tracking_between_tests(monkeypatch: pytest.MonkeyPatch, rtk_history_dir: Path) -> None:
+    """Keep real RTK commands independent of the person's usage history.
 
     RTK records statistics after a command exits. SQLite commits on a busy
     build disk can exceed shell cancellation and execution deadlines even for
-    ``printf``. Tests need the real commands and sandbox, but no usage history.
-    Each RTK process gets its own in-memory database instead.
+    ``printf``. Tests need the real commands and sandbox, but no shared usage
+    history: each test gets its own history file in the session's temporary
+    folder (created only when the test runs RTK). RTK takes ``RTK_DB_PATH`` as a
+    file path, so ``:memory:`` would leave a file of that name in the current folder.
     """
 
-    monkeypatch.setenv("RTK_DB_PATH", ":memory:")
+    monkeypatch.setenv("RTK_DB_PATH", str(rtk_history_dir / f"{uuid.uuid4().hex}.db"))
 
 
 @pytest.fixture(autouse=True)
