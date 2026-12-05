@@ -19,7 +19,6 @@ import logging
 import os
 from pathlib import Path
 import secrets
-import select
 import shutil
 import signal
 import stat
@@ -38,6 +37,7 @@ from runtime_hosting.execution_contracts import (
 from runtime_hosting.ssh_network import ssh_host_key_alias
 from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from secure_tool_broker.fd_wait import wait_readable
 from secure_tool_broker.redaction import redact_text
 from secure_tools.providers import ToolResult
 
@@ -648,8 +648,7 @@ def _read_line_with_deadline(fd: int, deadline: float) -> tuple[str | None, bool
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, True
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
+        if not wait_readable(fd, remaining):
             return None, True
         try:
             chunk = os.read(fd, 256)
@@ -681,10 +680,9 @@ def _drain_fd_with_timeout(
         if remaining <= 0:
             break
         try:
-            ready, _, _ = select.select([fd], [], [], remaining)
+            if not wait_readable(fd, remaining):
+                break
         except (OSError, ValueError):
-            break
-        if not ready:
             break
         try:
             chunk = os.read(fd, min(1024, max_bytes - len(buf)))

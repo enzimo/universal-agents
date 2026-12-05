@@ -6,7 +6,6 @@ import json
 import os
 import pty
 import re
-import select
 import shutil
 import subprocess
 import threading
@@ -16,6 +15,7 @@ from typing import Any, Mapping
 from urllib.parse import urlparse
 
 from secure_tool_broker.credential_state import credential_owner_environment
+from secure_tool_broker.fd_wait import wait_readable
 from secure_tool_broker.redaction import parse_and_redact_stdout, redact_text
 from secure_tools.providers import ToolResult
 
@@ -229,8 +229,7 @@ def _run_bw_with_pty(
                 process.wait(timeout=5)
                 return ToolResult(status="error", error=f"bw command timed out after {timeout_seconds}s")
 
-            readable, _, _ = select.select([master_fd], [], [], min(0.1, remaining))
-            if readable:
+            if wait_readable(master_fd, min(0.1, remaining)):
                 try:
                     chunk = os.read(master_fd, 4096)
                 except OSError:
@@ -240,8 +239,7 @@ def _run_bw_with_pty(
 
             if process.poll() is not None:
                 while True:
-                    readable, _, _ = select.select([master_fd], [], [], 0)
-                    if not readable:
+                    if not wait_readable(master_fd, 0):
                         break
                     try:
                         chunk = os.read(master_fd, 4096)
