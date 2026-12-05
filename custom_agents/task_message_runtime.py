@@ -1,4 +1,17 @@
-"""Task request, response, query, and local execution-loop helpers."""
+"""Task request, response, query, and local execution-loop helpers.
+
+Top-level task admission verifies authority tokens and schedule permits strictly via
+``custom_agents.access_runtime.resolve_meta_identity_strict_async`` (preserving
+``valid_at``/``reached_at`` = ``message_stored_at`` for redelivery and takeover, never
+silently downgrading invalid tokens to ownerless work) and enforces
+``access_control.ownership.task_request_access`` (gateway tokens) and
+``access_control.ownership.scheduler_request_access`` (scheduler identities).
+Refusals from a protocol 1 frame receiver raise ``DeliveryRefused("edge_not_allowed")``
+before claiming custody; deferred synthetic escalations answer any waiting worker
+question and return cleanly without blocking the lane; Decision 43 pool root tasks
+refused after custody confirmation emit a failed ``task.result`` with their
+``custody_token`` before removal.
+"""
 
 from __future__ import annotations
 

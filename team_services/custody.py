@@ -15,6 +15,13 @@ Processes durable frames on ``UA1_TEAM_WORK_<team>``:
   provenance columns (C03), emit signed failed ``task.result`` to ``work.edge.<edge>`` on
   edge-bound confirmation-timeout ``not_started`` handbacks (C01), and update/clean up
   ``UA1_TEAM_VIEW_<team>``.
+- ``delivery.refused`` (``refused_kind="task.request"``, ``reason="edge_not_allowed"``) ->
+  closes queued custody rows to ``rejected`` when an eligible target refuses a request sent
+  without an agent (gateway submissions — ``person_request``, ``schedule_run``, or ``system_work``),
+  emits a failed ``task.result`` with a plain retry message when ``requester_target == "edge"``,
+  updates ``UA1_TEAM_VIEW_<team>``, and marks root blobs ended. Agent-sent ``task.request``
+  refusals (including lead handback redispatches and delegations) carry ``issuer.agent`` so
+  ``delivery.refused`` routes back to the sending agent rather than ``team_services``.
 - Upkeep -> sweeps expired unsent copies (Step 1 open point), flushes dirty ``UA1_TEAM_VIEW_<team>``
   entries, and removes edge-terminal team-view entries whose 7-day fallback TTL elapsed.
 """
@@ -710,7 +717,14 @@ class TeamCustodyService:
         reason: str,
         task_id: str,
     ) -> ReplayStatus:
-        """Close queued task custody when an eligible target refuses ``task.request``."""
+        """Close queued task custody when an eligible target refuses a gateway-sent ``task.request``.
+
+        Applies only to ``task.request`` frames sent without an agent (gateway submissions —
+        ``person_request``, ``schedule_run``, or ``system_work``): agent-sent ``task.request``
+        frames carry ``issuer.agent`` and route ``delivery.refused`` back to the sending agent
+        rather than ``team_services``. Emits a failed ``task.result`` to ``work.edge.<edge>`` when
+        ``requester_target == "edge"``.
+        """
 
         verified = delivery.verified
         raw_sender = verified.frame.issuer.agent

@@ -5754,15 +5754,40 @@ answers (`tasks.steer` / `task.steer` `attachments`), and files sent with an ans
 question on `TaskQuery.attachments`. Web Chat and chat apps send an answer's
 files with the answer.
 
-Which files are kept. The agent side cannot read the gateway's upload records,
-so the team lead keeps a message's files only when the message's own signed
-context vouches for them: it names the person the task works for, the task,
-its conversation, and an id derived from that message and its exact file
+Which files and requests are admitted. The agent side cannot read the gateway's
+upload records, so the team lead keeps a message's files only when the message's
+own signed context vouches for them: it names the person the task works for, the
+task, its conversation, and an id derived from that message and its exact file
 records (`access_control.ownership.sent_files_access`, `request_context_id`,
-`steering_context_id`, `answer_context_id`). The id is needed because other
-agent processes hold copies of a request's signed context and could send one
-again with other files. Refused files are dropped from the message and logged
-one by one.
+`steering_context_id`, `answer_context_id`). For a new top-level request,
+`request_context_id` digests the task id, text (`problem_statement`), canonical
+`replied_message` (`custom_messages/contracts/replied_message_v1.py`, shared across
+inline frames, `work.root_request` blobs, and digesting), `conversation_id`, and
+file records. Top-level admission resolves identity strictly
+(`custom_agents.access_runtime.resolve_meta_identity_strict_async`, preserving
+`message_stored_at` for JetStream redelivery and takeover, never silently
+downgrading invalid tokens to ownerless work) and enforces
+`access_control.ownership.task_request_access` (exact `root_task_id == task.task_id`,
+matching `request_context_id`, clean runtime-only `Task` fields) for gateway tokens
+and `access_control.ownership.scheduler_request_access` (exact
+`root_task_id == task_id` for per-run `svc.scheduler` tokens, paired with
+`team_services.scheduler` binding `run_context.sign` to
+`custom_agents.schedule_occurrences.expected_scheduled_run_task_id`; bare schedule
+permits are refused on the wire by `verify_frame`) for scheduler identities.
+Protocol 1 intake (`custom_agents.protocol1_work.decode_task_request_envelope` and
+`team_services.custody`) also rejects top-level `task_id != root_task_id` and
+non-gateway `origin == "person_request"`. When an eligible target refuses a
+gateway-sent `task.request` (no `issuer.agent`) with
+`DeliveryRefused("edge_not_allowed")`, `team_services.custody` closes the queued
+custody row to `rejected` and sends a failed `task.result` with a plain retry
+message when `requester_target == "edge"` (agent-sent `task.request` refusals route
+`delivery.refused` back to the sending agent rather than `team_services`);
+handback redispatches preserve `replied_message` and any dropped original
+`received_request_attachments` so a second pool worker verifies the same gateway
+digest directly. Gateway and agent runtimes must be upgraded together when the
+`request_context_id` digest changes: older gateways are refused with the plain
+retry message rather than downgraded. Refused files on admitted messages are
+dropped from the message and logged one by one.
 
 Who a message is signed for: with gateway users on (`gateway.users.enabled`,
 the default), a chat account linked to nobody cannot send requests or
@@ -8430,8 +8455,9 @@ only a task whose authority token the gateway issued for a person, with no sched
 and its `root_task_id` is the gateway's own request task, which delegated tasks carry
 unchanged. A schedule-run identity or a task without an authority token is answered without
 reading the store, and scheduled runs and system work report nothing. The signed
-`context_id` was not used because for a new request it is a digest of the request's task
-and files (`access_control.ownership.request_context_id`), which the gateway does not keep.
+`context_id` was not used because for a new request it is a digest of the request's task,
+text, replied message, conversation and files (`access_control.ownership.request_context_id`),
+which the gateway does not keep.
 Turn start and end report the agent's state (`turn_registry`, through the agent's own
 `_report_record_state`); a changed set rewrites the record within the 2-second rule but
 does not move `since`, which says when the state began. Ids reported since the last

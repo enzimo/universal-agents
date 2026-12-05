@@ -18,7 +18,10 @@ certificate and serves two duties:
    scheduler checks the claim against ``verified.frame.issuer.agent`` (cryptographically
    proven by the agent's session, refusing others as ``claim_not_held``), verifies the
    schedule is not stopped, checks heartbeat targets, verifies the owner is active and
-   vouched (or marks ``system_work: true`` for system-work schedules), and returns a fresh
+   vouched (or marks ``system_work: true`` for system-work schedules), checks or binds
+   ``root_task_id`` against ``custom_agents.schedule_occurrences.expected_scheduled_run_task_id``
+   for ``claim_purpose == "claim"`` (refusing mismatched run ids as ``claim_not_held`` so a
+   claim holder cannot mint a run token for an arbitrary task id), and returns a fresh
    scheduler-signed protocol 1 root-task ``AuthorityToken``.
 """
 

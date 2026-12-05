@@ -16,6 +16,11 @@ and PostgreSQL (``SELECT ... FOR UPDATE``):
   and sets ``team_view_dirty = 1`` inside the SQL transaction; after the signed KV write
   or delete succeeds, compare-and-set clears ``team_view_dirty = 0`` so transient KV
   errors self-heal on upkeep or startup reconciliation.
+- ``delivery.refused`` frames on ``work.team`` for ``task.request`` (``reason="edge_not_allowed"``)
+  close queued custody rows to ``rejected`` when sent by an eligible target for a gateway-submitted
+  request (no ``issuer.agent``), and atomically enqueue a failed ``task.result`` to ``work.edge.<edge>``
+  when ``requester_target == "edge"``. Agent-sent ``task.request`` frames route ``delivery.refused``
+  back to the sending agent rather than ``team_services``.
 - Forward migration from legacy ``runtime_task_custody`` runs idempotently during schema
   setup (``INSERT ... ON CONFLICT (team_id, task_id) DO NOTHING``) so 0.9 upgrades keep
   active holders visible to holder checks and ``RuntimeStateRepository.get_task_custody``.
@@ -2291,7 +2296,13 @@ class TeamCustodyRepository:
         replay_admission: Optional[ReplayAdmission] = None,
         build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
-        """Close a queued custody row to ``rejected`` when an eligible target refuses ``task.request``."""
+        """Close a queued custody row to ``rejected`` when an eligible target refuses a gateway-sent ``task.request``.
+
+        Applies only to ``task.request`` frames sent without an agent (gateway submissions —
+        ``person_request``, ``schedule_run``, or ``system_work``): agent-sent ``task.request``
+        frames carry ``issuer.agent``, so ``Protocol1DurableReceiver`` routes their
+        ``delivery.refused`` back to the sending agent rather than ``team_services``.
+        """
 
         p = self.dialect.bind
         now_utc = _utc(now)

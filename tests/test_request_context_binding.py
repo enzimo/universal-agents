@@ -627,6 +627,47 @@ def test_phase3_worker_host_task_request_and_edge_adapter_authority_refused_by_v
         )
     assert adapter_err.value.code == "bad_authority"
 
+    # 3. Bare standing schedule permit cannot cross a frame boundary (C06)
+    from custom_transport.protocol1.authority_tokens import schedule_permit_token
+
+    sched_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
+    permit_auth = schedule_permit_token(
+        sched_id,
+        team=TEAM,
+        schedule_id="sched_permit_wire_1",
+        person_ref=PERSON_REF_ANN,
+        issued=clock.now,
+    )
+    permit_body = build_task_request_body(
+        task_id=str(permit_auth["bound_to"]["id"]),
+        instructions="Schedule permit on wire",
+        delivery_ref=DREF_1,
+        reply_edge="web",
+        conversation_id=CONV,
+    )
+    permit_frame = sign_durable_frame(
+        identity=lead_id,
+        kind="task.request",
+        team=TEAM,
+        body=permit_body,
+        audience=audience,
+        agent="lead",
+        authority=permit_auth,
+        issued_at=clock.now,
+    )
+    with pytest.raises(FrameRefused) as permit_err:
+        verify_frame(
+            permit_frame.frame_bytes,
+            trust=trust,
+            receiver=receiver,
+            arrived_on=permit_frame.subject,
+            headers=permit_frame.headers,
+            replay=lambda _k: None,
+            stored_at=clock.now,
+            now=clock.now,
+        )
+    assert permit_err.value.code == "bad_authority"
+
 
 def test_decode_task_request_envelope_refuses_binding_and_origin_violations(tmp_path: Path) -> None:
     clock = _FakeClock()
@@ -2274,3 +2315,336 @@ async def test_worker_interruption_escalation_resigns_review_task_for_admission(
     assert admitted.meta.manager_escalation.source_task_id == "task_hb_orig"
     assert admitted.owner_person_id == ANN
     assert admitted.meta.gateway_context.task_context.bound_to.id == review_task_id
+
+
+# ---------------------------------------------------------------------------
+# C05: JetStream redelivery, gone-agent takeover past expiry, maintenance fire
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_jetstream_redelivery_and_gone_agent_takeover_preserve_stored_at_past_token_expiry(
+    tmp_path: Path,
+) -> None:
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+
+    clock = _FakeClock()
+    t0 = clock.now
+    trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    people_store = broker_people_store()
+    people_store.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
+    set_process_verifier(
+        AuthorityTokenVerifier(trust, people=people_store, installation=INSTALLATION, clock=clock)
+    )
+
+    lead = _make_lead(tmp_path, team_id=TEAM)
+    lead.id = "lead"
+    lead.task_manager.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
+    p1_storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "p1_takeover.db"))
+    replay_ledger = Protocol1ReplayLedger(p1_storage, receiver_scope=f"agent:lead:{TEAM}")
+    outbox_repo = Protocol1DurableOutboxRepository(p1_storage)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _BindOnlyFakeJetStream(),
+        owner_scope="agent:lead",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+    )
+
+    async def _on_task_request(decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
+        env = decoded.envelope
+        return await task_message_runtime._handle_task_request(
+            lead,
+            env.msg_content,
+            env.msg_header,
+            env.msg_meta,
+            source_queue_name="protocol1:agent:lead",
+            message_stored_at=decoded.stored_at,
+            replay_admission=admission,
+            replay_ledger=replay_ledger,
+            protocol1_custody=True,
+            awaiting_custody=False,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
+            from_pool=decoded.from_pool,
+        )
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        identity_provider=lambda: lead_id,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        on_task_request=_on_task_request,
+        person_resolver=lambda ref: ANN if ref == PERSON_REF_ANN else None,
+        emit_claim_on_admit=False,
+        clock=clock,
+    )
+
+    # 1. JetStream redelivery after outage past token expiry: stored_at < expires_at < now
+    redeliv_task = Task(task_id="task_redeliv_1", task_type=MessageMetaType.REQUEST, problem_statement="Check status")
+    redeliv_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id="task_redeliv_1",
+        request_id=request_context_id(redeliv_task, conversation_id=CONV),
+        issued=t0,
+        expires_at=t0 + timedelta(hours=1),
+    )
+    redeliv_body = build_task_request_body(
+        task_id="task_redeliv_1",
+        instructions="Check status",
+        delivery_ref=DREF_1,
+        reply_edge="web",
+        conversation_id=CONV,
+    )
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"}
+    redeliv_frame = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=redeliv_body,
+        audience=audience,
+        authority=redeliv_auth,
+        issued_at=t0,
+    )
+
+    # 2. Gone-agent consumer takeover past token expiry: stored_at < expires_at < now
+    takeover_task = Task(task_id="task_takeover_1", task_type=MessageMetaType.REQUEST, problem_statement="Resume work")
+    takeover_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id="task_takeover_1",
+        request_id=request_context_id(takeover_task, conversation_id=CONV),
+        issued=t0,
+        expires_at=t0 + timedelta(hours=1),
+    )
+    takeover_body = build_task_request_body(
+        task_id="task_takeover_1",
+        instructions="Resume work",
+        delivery_ref=DREF_2,
+        reply_edge="web",
+        conversation_id=CONV,
+    )
+    takeover_audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_gone"}
+    takeover_frame = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=takeover_body,
+        audience=takeover_audience,
+        authority=takeover_auth,
+        issued_at=t0,
+    )
+
+    # Advance clock past token expiry (2 hours > 1 hour lifetime)
+    stored_before_expiry = t0 + timedelta(minutes=5)
+    clock.now = t0 + timedelta(hours=2)
+
+    receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
+    verified_redeliv = verify_frame(
+        redeliv_frame.frame_bytes,
+        trust=trust,
+        receiver=receiver,
+        arrived_on=redeliv_frame.subject,
+        headers=redeliv_frame.headers,
+        replay=lambda _k: None,
+        stored_at=stored_before_expiry,
+        now=clock.now,
+    )
+    await bridge._handle_task_request(
+        DurableDelivery(
+            verified=verified_redeliv,
+            message=_FakeJetStreamMsg(subject=redeliv_frame.subject, data=redeliv_frame.frame_bytes),
+            arrived_on=redeliv_frame.subject,
+            stored_at=stored_before_expiry,
+            admission=ReplayAdmission.from_verified(f"agent:lead:{TEAM}", verified_redeliv, now=clock.now),
+        ),
+        from_pool=False,
+    )
+    redeliv_info = lead.task_manager.get_task_info("task_redeliv_1")
+    assert redeliv_info is not None
+    assert redeliv_info.owner_person_id == ANN
+
+    # Gone-agent consumer takeover verified for lead_gone, admitted on lead
+    gone_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead_gone", "lead-host-1", agent_role="lead")
+    verified_takeover = verify_frame(
+        takeover_frame.frame_bytes,
+        trust=trust,
+        receiver=gone_receiver,
+        arrived_on=takeover_frame.subject,
+        headers=takeover_frame.headers,
+        replay=lambda _k: None,
+        stored_at=stored_before_expiry,
+        now=clock.now,
+    )
+    await bridge._handle_task_request(
+        DurableDelivery(
+            verified=verified_takeover,
+            message=_FakeJetStreamMsg(subject=takeover_frame.subject, data=takeover_frame.frame_bytes),
+            arrived_on=takeover_frame.subject,
+            stored_at=stored_before_expiry,
+            admission=ReplayAdmission.from_verified(f"agent:lead:{TEAM}", verified_takeover, now=clock.now),
+        ),
+        from_pool=False,
+        taken_over_from_agent_id="lead_gone",
+    )
+    takeover_info = lead.task_manager.get_task_info("task_takeover_1")
+    assert takeover_info is not None
+    assert takeover_info.owner_person_id == ANN
+
+    # Contrast: a token stored AFTER expiry is refused (not downgraded to ownerless)
+    late_task = Task(task_id="task_late_1", task_type=MessageMetaType.REQUEST, problem_statement="Too late")
+    late_meta = MessageMeta(
+        conversation_id=CONV,
+        msg_correlation_id="corr_late",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(
+            canonical_user_id=ANN,
+            delivery_mode=DELIVERY_MODE_INTERACTIVE,
+            task_context=AuthorityTokenRecord.model_validate(
+                root_task_token(
+                    gw_id,
+                    team=TEAM,
+                    person_ref=PERSON_REF_ANN,
+                    root_task_id="task_late_1",
+                    request_id=request_context_id(late_task, conversation_id=CONV),
+                    issued=t0,
+                    expires_at=t0 + timedelta(hours=1),
+                )
+            ),
+        ),
+    )
+    await task_message_runtime._handle_task_request(
+        lead,
+        late_task,
+        _header(),
+        late_meta,
+        message_stored_at=clock.now,
+    )
+    assert lead.task_manager.get_task_info("task_late_1") is None
+
+
+@pytest.mark.asyncio
+async def test_maintenance_schedule_fire_replaces_stored_gateway_context_and_admits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from access_control.people_directory import PersonNow, PersonStanding
+    from custom_agents import scheduled_runtime
+    from custom_messages.contracts.access_v2 import TeamPersonV1
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from storage.access_repository import AccessRepository
+
+    now = datetime.now(timezone.utc)
+    lead = _make_lead(tmp_path)
+    lead._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead, **kw)
+    lead._enqueue_scheduled_task_locally = AsyncMock()
+
+    ann_rec = broker_people_store().register(TEST_TEAM, ANN, roles=("admin",))
+    access_repo = AccessRepository(lead.task_manager.storage_settings)
+    access_repo.record_person(
+        TeamPersonV1(
+            person_id=ANN,
+            person_ref=ann_rec.person_ref,
+            team_id=TEST_TEAM,
+            display_name="Ann",
+            standing=PersonStanding.ACTIVE,
+            roles=("admin",),
+            changed_at_utc=now,
+        )
+    )
+
+    # Build a maintenance schedule carrying a gateway-built task_context whose root_task_id
+    # is the unbound task_context_<uuid> produced by maintenance_schedules.py:595-607.
+    stale_gw_token = signed_task_token(
+        ANN,
+        team_id=TEST_TEAM,
+        roles=("admin",),
+        root_task_id="task_context_stale_maint_1",
+        request_id="req_stale_maint_1",
+    )
+    schedule_id = "sched_maint_fire_1"
+    maint_payload = Task(
+        task_id="task_maint_template",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Run routine maintenance check",
+    )
+    maint_meta = MessageMeta(
+        conversation_id=CONV,
+        msg_correlation_id="corr_maint",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        gateway_context=GatewayContext(
+            canonical_user_id=ANN,
+            delivery_mode="autonomous",
+            scheduled_job_id=schedule_id,
+            task_context=stale_gw_token,
+        ),
+    )
+    sched = ScheduledMessage(
+        schedule_id=schedule_id,
+        schedule_name="Routine Maintenance",
+        management_class=ScheduleManagementClass.USER,
+        claim_team_id=TEST_TEAM,
+        interval_ms=3_600_000,
+        repeat_count=None,
+        payload=maint_payload,
+        payload_header=_header(),
+        payload_meta=maint_meta,
+        next_fire_at=now.isoformat(),
+    )
+    sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
+    lead._schedule_store = sched_store
+    sched_store.add(sched, claim_team_id=TEST_TEAM, owner_vouched=True)
+    permit = signed_schedule_permit(schedule_id, person_id=ANN, team_id=TEST_TEAM, roles=("admin",))
+    assert sched_store.set_run_permit(
+        schedule_id,
+        permit=permit,
+        checked_owner=ANN,
+        recheck_at=now + timedelta(hours=1),
+        require_owner_vouched=True,
+    )
+
+    admitted_tasks: list[tuple[Task, MessageMeta]] = []
+
+    async def _admit_directly(
+        _agent: Any,
+        _schedule_id: str,
+        _scheduled_message: Any,
+        task: Task,
+        internal_header: MessageHeader,
+        internal_meta: MessageMeta,
+        **_kwargs: Any,
+    ) -> bool:
+        await task_message_runtime._handle_task_request(lead, task, internal_header, internal_meta)
+        admitted_tasks.append((task, internal_meta))
+        return True
+
+    monkeypatch.setattr(scheduled_runtime, "_queue_fired_task", _admit_directly)
+
+    owner = PersonNow(
+        person_id=ANN,
+        standing=PersonStanding.ACTIVE,
+        roles=("admin",),
+        display_name="Ann",
+    )
+    delivered = await scheduled_runtime._enqueue_owner_run(
+        lead,
+        schedule_id,
+        sched,
+        owner=owner,
+        is_aar_review_schedule=False,
+        schedule_admission=None,
+        claim_token="claim_maint_1",
+    )
+    assert delivered is True
+    assert len(admitted_tasks) == 1
+    fired_task, fired_meta = admitted_tasks[0]
+    assert fired_meta.gateway_context is not None
+    assert fired_meta.gateway_context.task_context is None, "Stale gateway task_context must be cleared"
+    assert fired_meta.gateway_context.schedule_run is not None
+    admitted = lead.task_manager.get_task_info(fired_task.task_id)
+    assert admitted is not None, "Maintenance schedule run must be admitted after replacing stored gateway context"
+    assert admitted.owner_person_id == ANN

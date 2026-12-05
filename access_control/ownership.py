@@ -42,7 +42,17 @@ decided by ``sent_files_access``: only files the gateway vouches it sent for
 that task, in that conversation, for that person, with a signed context
 bound to that one message and its files (``request_context_id``,
 ``steering_context_id``, ``answer_context_id``; see its docstring for why a
-context another agent process holds or overheard cannot pass). Work done for
+context another agent process holds or overheard cannot pass). For a new
+top-level request, ``request_context_id`` covers the task id, text
+(``problem_statement``), canonical ``replied_message``
+(``custom_messages.contracts.replied_message_v1``), ``conversation_id``, and
+file records; top-level admission enforces ``task_request_access`` (exact
+``root_task_id == task.task_id``, matching ``request_context_id``, clean
+runtime-only ``Task`` fields) for gateway tokens and ``scheduler_request_access``
+(exact ``root_task_id == task_id`` for per-run ``svc.scheduler`` tokens; standing
+schedule permits are not run-bound and cannot cross a frame boundary because
+``verify_frame`` refuses bare permits on the wire) for scheduler identities.
+Work done for
 a request (a plan step, an isolated recovery task, work the team lead does
 for an escalation) shares the request's files only when both work for the
 same person (``request_files_access``), and the files people's answers bring
