@@ -8950,21 +8950,22 @@ plans with versions and events. The gateway's workflow page
 (`assistant_gateway.access_workflows_page`) reads each request's current status
 from the access store and decides through the access Inbox. A denied request
 closes its step, and a new request that only that step covers is refused.
-When a task waiting on a request moves to another agent (`custody.moved` with
-reason `reassigned`, or `RuntimeCustodyLost`), the former holder withdraws its
-waiting requests with `CUSTODY_MOVE_WITHDRAWAL_REASON`
+When a task waiting on a request is reassigned to another agent (`custody.moved`
+with reason `reassigned`), the former holder withdraws its waiting requests
+with `CUSTODY_MOVE_WITHDRAWAL_REASON`
 (`custom_agents.access_runtime._clean_up_released_task`, using compare-and-set
 `expected_requester_agent_id` in `AccessRepository.finish_request` and
 failing closed on custody checks in `custom_agents.task_custody.holds_task_custody`).
 Unrelated release reasons (`cancelled`, `withdrawn`, or a missing reason, which
 logs `event=task_release_missing_reason`) withdraw as task-ended instead.
-On `custody.confirmed`, an adopted task carrying its predecessor's access-wait
-blocker immediately rebinds only those blocker request ids to self through the
-shared `custom_agents.access_runtime.rebind_waiting_task_requests` helper (so
-a fresh same-type delivery with no blocker never takes over the previous
-holder's live request, while an adopted task's requests follow it before the
-periodic pass). In `custom_agents.access_workflows`, an owned custody-move
-withdrawal reads as `OUTCOME_TASK_MOVED` and does not block its step: the new
+After a full takeover (`RuntimeCustodyLost` / adopted work), the predecessor's
+requests are not withdrawn; on `custody.confirmed`, the adopting holder
+immediately rebinds its access-wait blocker request ids to itself through the
+shared `custom_agents.access_runtime.rebind_waiting_task_requests` helper so
+they keep their place on the step (and a fresh same-type delivery with no
+blocker never takes over the previous holder's live request, while an adopted
+task's requests follow it before the periodic pass). In
+`custom_agents.access_workflows`, an owned custody-move withdrawal reads as `OUTCOME_TASK_MOVED` and does not block its step: the new
 holder's replacement request links onto the same open step and is the only live
 request, approving it completes the step, denying it closes the step, and a
 step whose new holder never asks again reports `task_moved_to_another_agent`

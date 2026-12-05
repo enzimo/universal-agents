@@ -28,17 +28,21 @@ only a blocked step covers is refused, so an agent cannot ask again
 automatically. The access store stays the source of every request's status.
 
 Custody moves. When a task waiting on a request is reassigned to another agent
-(``custody.moved`` with reason ``reassigned`` or ``RuntimeCustodyLost``), the
-old holder withdraws its waiting request with ``CUSTODY_MOVE_WITHDRAWAL_REASON``
+(``custody.moved`` with reason ``reassigned``), the old holder withdraws its
+waiting request with ``CUSTODY_MOVE_WITHDRAWAL_REASON``
 (``access_control.requests.is_custody_move_withdrawal``). On the workflow step,
 that owned withdrawal reads as ``OUTCOME_TASK_MOVED`` and is non-blocking: the
 new holder's replacement request links onto the same open step and is the only
 live request, the step completes once that replacement is approved (and any
 change applied) and closes if it is denied, and a step whose new holder never
 asks again shows ``task_moved_to_another_agent`` instead of staying stuck on a
-stale withdrawal. Unrelated withdrawals (task ended, ``custody.moved``
-``cancelled`` or ``withdrawn``, missing release reason, or withdrawn by a
-person) stay ``OUTCOME_WITHDRAWN`` and keep blocking the step.
+stale withdrawal. After a full takeover (``RuntimeCustodyLost`` / adopted work),
+the predecessor's requests are not withdrawn; the adopting holder rebinds its
+access-wait blocker requests to itself on ``custody.confirmed``
+(``rebind_waiting_task_requests``), so they keep their place on the step.
+Unrelated withdrawals (task ended, ``custody.moved`` ``cancelled`` or
+``withdrawn``, missing release reason, or withdrawn by a person) stay
+``OUTCOME_WITHDRAWN`` and keep blocking the step.
 
 This module grants nothing and decides no access; every request is decided
 by a person or the access service, and every call is decided again when made.
