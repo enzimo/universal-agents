@@ -51,7 +51,7 @@ from strands import tool
 
 from access_control.safe_open import UnsafePath
 from custom_tools import file_access
-from custom_tools.call_arg_rules import is_report_site_kind
+from custom_tools.call_arg_rules import is_report_site_kind, normalize_site_kind
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_tools.work_report import render_work_report_page, validate_stats
@@ -165,7 +165,7 @@ def _validate_site_id(site_id: str) -> str:
 
 
 def _normalize_site_kind(value: Any) -> str:
-    normalized = _text(value).lower().replace("-", "_").replace(" ", "_") or "article"
+    normalized = normalize_site_kind(value)
     if normalized not in _SITE_KINDS:
         choices = ", ".join(_SITE_KINDS)
         raise ValueError(f"site_kind must be one of: {choices}.")

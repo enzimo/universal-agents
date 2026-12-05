@@ -34,11 +34,9 @@ from custom_tools.call_arg_rules import (
     parse_bool_arg,
     validate_shell_command as _validate_command,
 )
-from custom_tools.path_policy import (
-    PathPolicyError,
-    _shares_decided,
-)
+from custom_tools.path_policy import PathPolicyError
 from custom_tools.path_rules import (
+    lazy_data_folders,
     resolve_shell_work_dir_in_scope,
     validate_shell_command_path_tokens_in_scope,
 )
@@ -109,8 +107,8 @@ def _resolve_work_dir(base_dir: str, override: str | None) -> str:
         override,
         scope=current_workspace_scope(agent),
         layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
-        shares_decided=_shares_decided(agent),
+        data_folders=lazy_data_folders(agent),
+        shares_decided=False,
     )
 
 
@@ -152,8 +150,8 @@ def _validate_command_path_tokens(command: str, *, cwd: str) -> None:
         cwd=cwd,
         scope=current_workspace_scope(agent),
         layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
-        shares_decided=_shares_decided(agent),
+        data_folders=lazy_data_folders(agent),
+        shares_decided=False,
     )
 
 

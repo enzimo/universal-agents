@@ -1,10 +1,12 @@
-"""Shared argument normalization and input-validation helpers for multi-decision tools.
+"""Cycle-free shared argument normalization and input-validation rules for multi-decision tools.
 
 Both the tool implementations and ``custom_agents.call_access_checks`` call
-these pure leaf helpers so the pre-tool access hook and the tools agree on
-case/whitespace normalization, boolean coercion, and input-only rejection
+these cycle-free shared helpers so the pre-tool access hook and the tools agree
+on case/whitespace normalization, boolean coercion, and input-only rejection
 guards (preventing missed secondary checks or unnecessary grant consumption on
-invalid inputs).
+invalid inputs). ``lookup_pending_aar_review_for_lesson`` reads the task
+manager's review record synchronously so both sides apply the same review
+eligibility checks.
 
 This module intentionally has zero imports from ``custom_agents`` or other
 ``custom_tools`` modules so the production runtime import graph remains acyclic.
@@ -184,12 +186,17 @@ def resolve_python_env_slug(env_name: Any, *, context_id: str | None) -> str:
     return slug
 
 
+def normalize_site_kind(value: Any) -> str:
+    """Normalize a single-page site kind string, defaulting empty values to ``'article'``."""
+
+    text = str(value).strip() if value is not None else ""
+    return text.lower().replace("-", "_").replace(" ", "_") or "article"
+
+
 def is_report_site_kind(site_kind: Any) -> bool:
     """Whether ``site_kind`` normalizes to the coder-critic ``report`` kind."""
 
-    text = str(site_kind).strip() if site_kind is not None else ""
-    normalized = text.lower().replace("-", "_").replace(" ", "_") or "article"
-    return normalized == _REPORT_SITE_KIND
+    return normalize_site_kind(site_kind) == _REPORT_SITE_KIND
 
 
 def parse_after_action_report_review_status(
@@ -233,6 +240,12 @@ def lesson_problem(saving: bool, lesson: KnowledgeLesson) -> str:
     return ""
 
 
+def aar_review_matches_person(review: Any, person_id: str | None) -> bool:
+    """Whether ``review`` belongs to the same person's work as ``person_id``."""
+
+    return (person_id or "") == (getattr(review, "person_id", None) or "")
+
+
 def lookup_pending_aar_review_for_lesson(
     agent: Any,
     *,
@@ -243,10 +256,12 @@ def lookup_pending_aar_review_for_lesson(
     """Look up a pending review eligible to save a lesson for ``person_id``.
 
     Shared by ``custom_tools.providers.context_memory._save_lesson`` and
-    ``custom_agents.call_access_checks._aar_review_extra_ops`` so the pre-tool
-    hook skips ``fn:knowledge`` when the tool will stop before
-    ``save_review_lesson`` (missing review, already resolved, or belonging to
-    another person's work).
+    ``custom_agents.call_access_checks._aar_review_extra_ops`` so both check
+    missing and already-resolved reviews identically. The person-mismatch check
+    stays in ``custom_agents.after_action_report_knowledge.save_review_lesson``
+    (using ``aar_review_matches_person``) so the tool path preserves its
+    ``event=aar_knowledge_person_mismatch`` warning log with review, report,
+    and task ids, while the hook calls ``aar_review_matches_person`` directly.
     """
 
     tasks = getattr(agent, "task_manager", None)
@@ -269,11 +284,6 @@ def lookup_pending_aar_review_for_lesson(
     if review.status is not AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
         return None, {
             "error": f"This review is already resolved ({review.status.value}); a lesson is saved once."
-        }
-    if (person_id or "") != (review.person_id or ""):
-        return None, {
-            "error": "This review is about other work than the work this task does, so its lesson was not saved.",
-            "error_code": "review_person_mismatch",
         }
     return review, None
 
@@ -529,6 +539,7 @@ __all__ = [
     "SAFE_SHELL_DEVICE_PATHS",
     "SECRET_LITERAL_PATTERNS",
     "URL_TOKEN_RE",
+    "aar_review_matches_person",
     "bare_credential_file_name",
     "blocked_credential_command",
     "is_python_command_name",
@@ -541,6 +552,7 @@ __all__ = [
     "normalize_python_env_args",
     "normalize_python_env_packages",
     "normalize_shell_commands",
+    "normalize_site_kind",
     "parse_after_action_report_review_status",
     "parse_bool_arg",
     "parse_python_env_command",

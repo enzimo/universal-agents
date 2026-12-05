@@ -34,7 +34,7 @@ from typing import Any
 
 from custom_agents.access_runtime import decide_call, refusal_text
 from custom_messages.records.reviews import AfterActionReportReviewRecord
-from custom_tools.call_arg_rules import KnowledgeLesson, lesson_problem
+from custom_tools.call_arg_rules import KnowledgeLesson, aar_review_matches_person, lesson_problem
 from custom_tools.providers.knowledge import knowledge_service, knowledge_actor, knowledge_write
 from knowledge_base.records import KnowledgeError, KnowledgeWriteKey, KnowledgeWriteReceipt
 from knowledge_base.service import DraftInput
@@ -58,7 +58,7 @@ def save_review_lesson(agent: Any, review: AfterActionReportReviewRecord, lesson
     """Write the lesson for the review's person; the note to record on the review. Raises ``LessonRefused``."""
 
     actor = knowledge_actor(agent)
-    if actor.work_person_id != (review.person_id or ""):
+    if not aar_review_matches_person(review, actor.work_person_id):
         logger.warning(
             "Refused to save a review's lesson for another person's work. event=aar_knowledge_person_mismatch "
             "review_id=%s report_id=%s task_id=%s review_has_person=%s task_has_person=%s",

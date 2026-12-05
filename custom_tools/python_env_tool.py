@@ -27,16 +27,16 @@ from custom_tools.call_arg_rules import (
     resolve_python_env_slug,
 )
 from custom_tools.non_interactive_shell import execute_non_interactive_command
-from custom_tools.path_policy import _shares_decided, ensure_allowed_path
+from custom_tools.path_policy import ensure_allowed_path
 from custom_tools.path_rules import (
     inspect_python_source_in_scope,
     is_same_or_child as _same_or_child,
+    lazy_data_folders,
     resolve_python_env_path_in_scope,
 )
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_stop import ToolStop, tracked_tool_call
 from custom_tools.workspace_scope import (
-    configured_data_folders,
     current_instance_layout,
     current_workspace_scope,
 )
@@ -110,9 +110,9 @@ def _resolve_env_path(env_dir: Path, raw_path: str | None, *, default: str, for_
         default=default,
         scope=current_workspace_scope(agent),
         layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
+        data_folders=lazy_data_folders(agent),
         for_write=for_write,
-        shares_decided=_shares_decided(agent),
+        shares_decided=False,
     )
 
 

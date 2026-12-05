@@ -30,7 +30,7 @@ import logging
 import os
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +41,7 @@ from access_control.folders import (
     FOLDER_ROOT_DATA,
     PATH_SPELLING_MISMATCH,
     PATH_SPELLING_UNVERIFIABLE,
+    DataFolder,
     FolderRoots,
     PathSpellingError,
     check_spelling_below,
@@ -51,9 +52,9 @@ from custom_tools.path_policy import (
     ensure_allowed_path,
     readable_skill_dir,
 )
-from custom_tools.path_rules import collect_folder_checks
+from custom_tools.path_rules import collect_folder_checks, is_same_or_child, lazy_data_folders
 from custom_tools.runtime_context import get_agent_ref
-from custom_tools.workspace_scope import configured_data_folders, current_workspace_scope
+from custom_tools.workspace_scope import current_workspace_scope
 from runtime_settings.instance_layout import USERS_DIRNAME, WorkspaceScope
 
 logger = logging.getLogger(__name__)
@@ -93,7 +94,12 @@ def _real_roots(scope: WorkspaceScope) -> tuple[Path, ...]:
     return tuple(Path(os.path.realpath(root)) for root in scope.roots)
 
 
-def _root_of(real: Path, scope: WorkspaceScope, agent: Any) -> tuple[Path, bool]:
+def _root_of(
+    real: Path,
+    scope: WorkspaceScope,
+    agent: Any,
+    load_data_folders: Callable[[], tuple[DataFolder, ...]],
+) -> tuple[Path, bool]:
     """The trusted folder holding ``real``, and whether it is one of the task's own."""
 
     skill_dir = readable_skill_dir(real, agent)
@@ -102,15 +108,15 @@ def _root_of(real: Path, scope: WorkspaceScope, agent: Any) -> tuple[Path, bool]
     for root in _real_roots(scope):
         if real == root or root in real.parents:
             return root, True
-    for folder in configured_data_folders(agent):
-        root = Path(os.path.realpath(folder.path))
-        if real == root or root in real.parents:
-            return root, False
     users = Path(os.path.realpath(scope.workspaces_dir)) / USERS_DIRNAME
     if users in real.parents:
         # Another person's folder, reached only through what they shared with
         # the task's person; the access service decides (decision D15).
         return users / real.relative_to(users).parts[0], False
+    for folder in load_data_folders():
+        root = Path(os.path.realpath(folder.path))
+        if real == root or root in real.parents:
+            return root, False
     # ensure_allowed_path refuses every other path first.
     raise PathPolicyError(f"No registered folder holds {real}.", reason_code=UNSAFE_PATH)
 
@@ -126,10 +132,16 @@ def locate(
 
     agent = agent if agent is not None else get_agent_ref()
     scope = current_workspace_scope(agent)
-    real = ensure_allowed_path(str(raw), for_write=for_write, agent=agent)
-    root, task_folder = _root_of(real, scope, agent)
-    data_folders = configured_data_folders(agent)
-    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), data_folders)
+    load_data_folders = lazy_data_folders(agent)
+    real = ensure_allowed_path(
+        str(raw), for_write=for_write, agent=agent, data_folders=load_data_folders
+    )
+    root, task_folder = _root_of(real, scope, agent, load_data_folders)
+    real_workspaces = Path(os.path.realpath(scope.workspaces_dir))
+    data_folders = (
+        () if is_same_or_child(real, real_workspaces) else load_data_folders()
+    )
+    roots = FolderRoots(real_workspaces, data_folders)
     checks, _checked_paths = collect_folder_checks(
         ((real, for_write, is_file),), scope=scope, data_folders=data_folders
     )
