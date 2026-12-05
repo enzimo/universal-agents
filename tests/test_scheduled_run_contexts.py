@@ -582,6 +582,45 @@ def test_each_heartbeat_item_is_signed_by_the_manager_for_that_item(world) -> No
         ).allowed
 
 
+def test_fired_task_shares_occurrence_task_id(world) -> None:
+    from custom_agents.schedule_occurrences import prepare_occurrence
+    from custom_agents.scheduled_runtime import _fired_task
+
+    base = save_schedule(world)
+    one_off = base.model_copy(
+        update={
+            "claim_named_agent_type": None,
+            "claim_agent_id": None,
+            "interval_ms": None,
+            "repeat_count": 1,
+        }
+    )
+    assert occurrence_task_id(one_off) == one_off.payload.task_id
+    assert _fired_task(one_off, None).task_id == occurrence_task_id(one_off)
+
+    child_recurring = base.model_copy(
+        update={
+            "claim_named_agent_type": None,
+            "claim_agent_id": None,
+            "payload": base.payload.model_copy(update={"parent_task_id": "task_parent_1"}),
+        }
+    )
+    assert occurrence_task_id(child_recurring) == child_recurring.payload.task_id
+    assert _fired_task(child_recurring, None).task_id == occurrence_task_id(child_recurring)
+
+    parentless_recurring = base.model_copy(
+        update={"claim_named_agent_type": None, "claim_agent_id": None}
+    )
+    assert occurrence_task_id(parentless_recurring) is None
+    fired_parentless = _fired_task(parentless_recurring, None)
+    assert fired_parentless.task_id != parentless_recurring.payload.task_id
+
+    admission = prepare_occurrence(world.worker, base, "claim_tok_1")
+    assert admission is not None
+    assert admission.task_id == occurrence_task_id(base)
+    assert _fired_task(base, admission).task_id == admission.task_id
+
+
 # -- over a live NATS server ------------------------------------------------------------
 
 

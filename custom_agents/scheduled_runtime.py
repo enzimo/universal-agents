@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable, Optional
 from access_control.ownership import PRIVATE_UPDATE, objective_access
 from custom_agents.access_runtime import resolve_meta_identity, verified_meta_person_id
 from custom_agents.knowledge_curation_runtime import prepare_knowledge_curation_schedule
+from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.schedule_permits import maybe_renew_schedule_permits, sign_system_run
 from custom_agents.scheduled_run_contexts import ScheduledRun, sign_scheduled_run
 from custom_agents.scheduled_run_failures import report_failing_scheduled_runs
@@ -74,7 +75,7 @@ from custom_agents.schedule_management import (
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
@@ -751,8 +752,6 @@ async def _prepared_heartbeat_run(
         )
         return None
 
-    from custom_agents.schedule_occurrences import occurrence_task_id
-
     task_id = occurrence_task_id(scheduled_message, heartbeat_item_id=item.heartbeat_item_id)
     assert task_id is not None
     task = Task(
@@ -1300,10 +1299,13 @@ def _fired_task(
     task.problem_statement = _append_schedule_memory_context(
         task.problem_statement, scheduled_message
     )
-    if is_recurring_schedule(scheduled_message) and task.parent_task_id is None:
-        task.task_id = new_id("task_id")
     if schedule_admission is not None:
         task.task_id = schedule_admission.task_id
+    else:
+        deterministic_task_id = occurrence_task_id(scheduled_message)
+        task.task_id = (
+            deterministic_task_id if deterministic_task_id is not None else new_id("task_id")
+        )
     return task
 
 
