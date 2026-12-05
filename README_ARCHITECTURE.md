@@ -3979,10 +3979,14 @@ person which command to run or asking whether to start:
    review card in the exact words people will see.
 4. The run (`ToolSetupRunV1`, stored in `tool_setup_runs` in the manager's
    database by `storage/tool_setup_run_repository.py`, compare-and-swap
-   versions) holds each piece's state. The call publishes one access workflow
-   for two or more pieces (or any outside step, which the person marks done on
-   the workflow page), with TeamLead's `extra_steps` and a final work step;
-   asks for TeamLead's missing access (found again by the call's id); and
+   versions) holds each piece's state. If the task already has an open
+   same-person workflow (for example, after a `custody.moved` `reassigned` move
+   where a new TeamLead starts a fresh `set_up_tools` call), the run attaches
+   to that workflow and links each `PIECE_ACCESS` piece to its matching open
+   unblocked `capability` step; otherwise the call publishes one access
+   workflow for two or more pieces (or any outside step, which the person marks
+   done on the workflow page), with TeamLead's `extra_steps` and a final work
+   step; asks for TeamLead's missing access (found again by the call's id); and
    pauses the turn with a local Strands interrupt (`tool_setup_run`), which
    `task_steering_runtime` keeps local like access requests and records as the
    task's blocker. `custom_agents/tool_setup_run_runtime.py` then opens every
@@ -8946,6 +8950,27 @@ plans with versions and events. The gateway's workflow page
 (`assistant_gateway.access_workflows_page`) reads each request's current status
 from the access store and decides through the access Inbox. A denied request
 closes its step, and a new request that only that step covers is refused.
+When a task waiting on a request moves to another agent (`custody.moved` with
+reason `reassigned`, or `RuntimeCustodyLost`), the former holder withdraws its
+waiting requests with `CUSTODY_MOVE_WITHDRAWAL_REASON`
+(`custom_agents.access_runtime._clean_up_released_task`, using compare-and-set
+`expected_requester_agent_id` in `AccessRepository.finish_request` and
+failing closed on custody checks in `custom_agents.task_custody.holds_task_custody`).
+Unrelated release reasons (`cancelled`, `withdrawn`, or a missing reason, which
+logs `event=task_release_missing_reason`) withdraw as task-ended instead.
+On `custody.confirmed`, an adopted task carrying its predecessor's access-wait
+blocker immediately rebinds only those blocker request ids to self through the
+shared `custom_agents.access_runtime.rebind_waiting_task_requests` helper (so
+a fresh same-type delivery with no blocker never takes over the previous
+holder's live request, while an adopted task's requests follow it before the
+periodic pass). In `custom_agents.access_workflows`, an owned custody-move
+withdrawal reads as `OUTCOME_TASK_MOVED` and does not block its step: the new
+holder's replacement request links onto the same open step and is the only live
+request, approving it completes the step, denying it closes the step, and a
+step whose new holder never asks again reports `task_moved_to_another_agent`
+(the Inbox, chat buttons, and workflow page show distinct moved-task copy
+without altering task-ended or person-withdrawn copy). Unrelated withdrawals
+remain `OUTCOME_WITHDRAWN` and keep blocking the step.
 `request_access_workflow_approvals` submits one change request per staged
 change and pauses once; `apply_change` finds each approval by its change id.
 The graph neither executes commands nor grants access.

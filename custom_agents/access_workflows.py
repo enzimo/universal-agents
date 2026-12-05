@@ -27,6 +27,19 @@ request the step covers, a progress report, or the page. A new request that
 only a blocked step covers is refused, so an agent cannot ask again
 automatically. The access store stays the source of every request's status.
 
+Custody moves. When a task waiting on a request is reassigned to another agent
+(``custody.moved`` with reason ``reassigned`` or ``RuntimeCustodyLost``), the
+old holder withdraws its waiting request with ``CUSTODY_MOVE_WITHDRAWAL_REASON``
+(``access_control.requests.is_custody_move_withdrawal``). On the workflow step,
+that owned withdrawal reads as ``OUTCOME_TASK_MOVED`` and is non-blocking: the
+new holder's replacement request links onto the same open step and is the only
+live request, the step completes once that replacement is approved (and any
+change applied) and closes if it is denied, and a step whose new holder never
+asks again shows ``task_moved_to_another_agent`` instead of staying stuck on a
+stale withdrawal. Unrelated withdrawals (task ended, ``custody.moved``
+``cancelled`` or ``withdrawn``, missing release reason, or withdrawn by a
+person) stay ``OUTCOME_WITHDRAWN`` and keep blocking the step.
+
 This module grants nothing and decides no access; every request is decided
 by a person or the access service, and every call is decided again when made.
 """
@@ -160,6 +173,14 @@ def _request_title(request: AccessRequestV1) -> str:
 
 
 def _outcome(request: AccessRequestV1) -> str:
+    """Map an access request to its workflow outcome.
+
+    A withdrawal caused by a task custody move (``is_custody_move_withdrawal``)
+    reads as ``OUTCOME_TASK_MOVED`` so it does not block the step; unrelated
+    withdrawals (task ended, stopped/cancelled, or person-withdrawn) stay
+    ``OUTCOME_WITHDRAWN`` and continue to block.
+    """
+
     if request.status is AccessRequestStatus.WAITING:
         return OUTCOME_PENDING
     if request.status is AccessRequestStatus.DENIED:
@@ -466,6 +487,14 @@ class AccessWorkflowService:
             raise WorkflowConflict("Check the previous result before trying this step again.")
 
     def _require_requests_done(self, record: AccessWorkflowV2, step: WorkflowStepV2) -> None:
+        """Require every linked request to have succeeded before completing a step.
+
+        Replaced refused requests and owned custody-move withdrawals
+        (``OUTCOME_TASK_MOVED``) are skipped because they represent superseded
+        attempts; unowned/missing records stay ``OUTCOME_UNAVAILABLE`` and still
+        block completion.
+        """
+
         store = self.access_store()
         stored: list[tuple[str, AccessRequestV1 | None]] = []
         for request_id in step.request_ids:

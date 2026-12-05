@@ -167,7 +167,7 @@ class _Start:
         existing = [
             wf
             for wf in service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
-            if not wf.terminal and wf.owner_person_id == run.person_id
+            if wf.owner_person_id == run.person_id
         ]
         return existing[0] if existing else None
 
@@ -183,17 +183,12 @@ class _Start:
         """
 
         from custom_agents.access_workflows import workflow_service_for
-        from custom_agents.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS, piece_step_id
-        from custom_messages.contracts.access_workflow_v2 import (
-            OPEN_STEP_STATES,
-            WorkflowProgressV2,
-            WorkflowStepState,
-        )
+        from custom_agents.tool_setup_runs import PIECE_ACCESS, piece_step_id
+        from custom_messages.contracts.access_workflow_v2 import OPEN_STEP_STATES
 
         service = workflow_service_for(self.agent)
         requested_level = AccessLevel(run.level)
         updated_pieces = []
-        steps_to_start: list[str] = []
         for piece in run.pieces:
             if piece.kind == PIECE_ACCESS and piece.workflow_step_id is None:
                 step = workflow.step(piece_step_id(piece))
@@ -209,16 +204,7 @@ class _Start:
                     and service.denied_request_id(step) is None
                 ):
                     piece = piece.model_copy(update={"workflow_step_id": step.step_id})
-                    if step.state is WorkflowStepState.PENDING and step.step_id not in steps_to_start:
-                        steps_to_start.append(step.step_id)
             updated_pieces.append(piece)
-        record = workflow
-        for step_id in steps_to_start:
-            record = service.trusted_progress(
-                service.repository.get(record.workflow_id) or record,
-                WorkflowProgressV2(step_id=step_id, state="running", summary="Asking for access."),
-                code=ACCESS_REQUESTED_CODE,
-            )
         note = "This task already has a workflow; setup pages show on its steps that expect them."
         return run.model_copy(
             update={
