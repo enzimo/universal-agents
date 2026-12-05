@@ -446,13 +446,19 @@ class TeamViewTaskWriter:
     async def _delete_key(self, records: StateRecords, key: str) -> bool:
         """Delete ``key`` from ``UA1_TEAM_VIEW_<team>`` with CAS retry; returns True when absent."""
 
-        # Preserve ``_last_sequences[key]`` across deletes so a recreated key (for example a
-        # stable-ID agent restarting within the same millisecond) always gets a strictly higher sequence.
+        # C20: Keep sequence memory only for roster keys (stable-ID agents can exit and
+        # restart under the same key within one millisecond). Digest-keyed task, request,
+        # and objective keys are never reused, so pop them on delete to bound memory.
+        keep_sequence = key.startswith(f"{self._team_id}.roster.")
         for _ in range(3):
             revision = await records.revision(TEAM_VIEW_RECORD, key)
             if revision == 0:
+                if not keep_sequence:
+                    self._last_sequences.pop(key, None)
                 return True
             if await records.delete(TEAM_VIEW_RECORD, key, last_revision=revision):
+                if not keep_sequence:
+                    self._last_sequences.pop(key, None)
                 return True
         return False
 
@@ -667,6 +673,16 @@ class TeamViewWriter(TeamViewTaskWriter):
         self._objective_snapshots: dict[str, tuple[str, str, str, str]] = {}
         self._topologies_published: Optional[dict[str, Any]] = None
         self._departed_person_refs: set[str] = set()
+        # C18: Independent per-entry-type startup readiness flags so a fault in one entry type
+        # never degrades the Step 7a task mirror or triggers repeated forced task writes.
+        self._requests_reconciled: bool = False
+        self._objectives_reconciled: bool = False
+        self._topologies_reconciled: bool = False
+        self._roster_reconciled: bool = False
+        # C19: Per-pass objective scan cache so unchanged passes avoid per-objective people queries.
+        self._last_objective_scan_rows: dict[str, tuple[str, str, Optional[str], Optional[str]]] = {}
+        self._last_objective_people_sig: Optional[frozenset[tuple[str, bool, Optional[str]]]] = None
+        self._last_objective_expected: dict[str, tuple[dict[str, Any], tuple[str, str, str, str]]] = {}
 
     def family(self) -> OperationFamily:
         """Expose full team-view startup preparation, background sync, and periodic upkeep."""
@@ -679,8 +695,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         )
 
     async def prepare_once(self) -> None:
-        if not self._startup_reconciled:
-            await self.reconcile_startup()
+        await self.reconcile_all(now=self._clock(), force=False)
 
     def _live_lead_agent_id(self) -> Optional[str]:
         if self._team_agents is None:
@@ -1134,6 +1149,66 @@ class TeamViewWriter(TeamViewTaskWriter):
             self._objective_snapshots[key] = sig
             return True
 
+    def _resolve_active_objective_owner_ref_from_map(
+        self,
+        objective: ObjectiveRecord,
+        people_map: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Resolve an active owner's opaque ``person_ref`` from a pre-fetched ``people()`` map (C03, C19)."""
+
+        owner_id = str(objective.owner_canonical_user_id or "").strip()
+        if not owner_id:
+            self._logger.debug(
+                "Omitting Objective without owner from UA1_TEAM_VIEW. "
+                "event=team_view_objective_omitted team=%s objective_id=%s reason=no_owner",
+                self._team_id,
+                objective.objective_id,
+            )
+            return None
+        if self._people is None:
+            self._logger.debug(
+                "Omitting Objective from UA1_TEAM_VIEW because PeopleDirectory is unavailable. "
+                "event=team_view_objective_omitted team=%s objective_id=%s reason=no_people_directory",
+                self._team_id,
+                objective.objective_id,
+            )
+            return None
+        person = people_map.get(owner_id)
+        if person is None or not person.active:
+            self._logger.debug(
+                "Omitting Objective owned by inactive/departed person from UA1_TEAM_VIEW. "
+                "event=team_view_objective_omitted team=%s objective_id=%s reason=owner_inactive",
+                self._team_id,
+                objective.objective_id,
+            )
+            return None
+        ref = str(person.person_ref or "").strip()
+        if not ref or not _PERSON_REF_RE.fullmatch(ref):
+            self._logger.debug(
+                "Omitting Objective whose owner has no opaque person_ref from UA1_TEAM_VIEW. "
+                "event=team_view_objective_omitted team=%s objective_id=%s reason=missing_person_ref",
+                self._team_id,
+                objective.objective_id,
+            )
+            return None
+        self._departed_person_refs.discard(ref)
+        return ref
+
+    async def _load_people_map_once(self, owner_ids: Iterable[str]) -> dict[str, Any]:
+        """Load the team's people map once per objective sync pass (C19)."""
+
+        if self._people is None:
+            return {}
+        bulk_fn = getattr(self._people, "people", None)
+        if callable(bulk_fn):
+            return dict(await asyncio.to_thread(bulk_fn))
+        # Fallback for minimal test stubs exposing only person(owner_id): look up each unique owner once.
+        result: dict[str, Any] = {}
+        for oid in dict.fromkeys(owner_ids):
+            if oid:
+                result[oid] = await asyncio.to_thread(self._people.person, oid)
+        return result
+
     async def sync_objectives_from_repository(
         self,
         *,
@@ -1142,7 +1217,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         delete_untracked_kv_keys: bool = False,
         force: bool = False,
     ) -> tuple[int, int]:
-        """Diff ``ObjectiveRepository`` against ``UA1_TEAM_VIEW_<team>`` objective entries (C02, C03, C04)."""
+        """Diff ``ObjectiveRepository`` against ``UA1_TEAM_VIEW_<team>`` objective entries (C02, C03, C04, C19)."""
 
         records = self._records_fn()
         if records is None or self._objective_repository is None:
@@ -1160,6 +1235,37 @@ class TeamViewWriter(TeamViewTaskWriter):
             if existing is None or str(item.updated_at or "") >= str(existing.updated_at or ""):
                 deduped[item.objective_id] = item
 
+        scan_rows: dict[str, tuple[str, str, Optional[str], Optional[str]]] = {
+            oid: (item.status.value, item.title, item.updated_at, item.owner_canonical_user_id)
+            for oid, item in deduped.items()
+        }
+        # C19: Skip even the single bulk people read when objectives are unchanged since the last
+        # pass (departures already delete KV entries directly via stop_person_objectives and
+        # depart_person_entries, and maintain() passes delete_untracked_kv_keys=True to re-verify).
+        all_expected_synced = (
+            len(self._objective_snapshots) == len(self._last_objective_expected)
+            and all(
+                self._objective_snapshots.get(k) == sig
+                for k, (_body, sig) in self._last_objective_expected.items()
+            )
+        )
+        if (
+            not force
+            and not delete_untracked_kv_keys
+            and self._last_objective_people_sig is not None
+            and scan_rows == self._last_objective_scan_rows
+            and all_expected_synced
+        ):
+            return 0, 0
+
+        open_owner_ids = [
+            str(item.owner_canonical_user_id or "").strip()
+            for item in deduped.values()
+            if item.status.value in OPEN_OBJECTIVE_TEAM_VIEW_STATES and item.owner_canonical_user_id
+        ]
+        people_map = await self._load_people_map_once(open_owner_ids) if open_owner_ids else {}
+        people_sig = frozenset((pid, bool(p.active), p.person_ref) for pid, p in people_map.items())
+
         expected: dict[str, tuple[dict[str, Any], tuple[str, str, str, str]]] = {}
         for item in deduped.values():
             if item.status.value not in OPEN_OBJECTIVE_TEAM_VIEW_STATES:
@@ -1172,7 +1278,7 @@ class TeamViewWriter(TeamViewTaskWriter):
                     item.objective_id,
                 )
                 continue
-            owner_ref = await self._resolve_active_objective_owner_ref(item)
+            owner_ref = self._resolve_active_objective_owner_ref_from_map(item, people_map)
             if owner_ref is None:
                 continue
             key = team_view_objective_key(self._team_id, item.objective_id)
@@ -1208,6 +1314,9 @@ class TeamViewWriter(TeamViewTaskWriter):
                 await self._put_signed_entry(records, key, body, moment=moment)
                 self._objective_snapshots[key] = sig
                 published += 1
+        self._last_objective_scan_rows = scan_rows
+        self._last_objective_people_sig = people_sig
+        self._last_objective_expected = expected
         return published, deleted
 
     # -- Entry 5: topologies ----------------------------------------------------------
@@ -1318,35 +1427,100 @@ class TeamViewWriter(TeamViewTaskWriter):
 
     # -- Startup reconciliation, upkeep, and background runner ------------------------
 
-    async def reconcile_startup(self, *, now: Optional[datetime] = None) -> tuple[int, int]:
-        """Reconcile all five ``UA1_TEAM_VIEW_<team>`` entry types at startup."""
+    async def reconcile_all(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        force: bool = False,
+    ) -> tuple[int, int]:
+        """Reconcile all five ``UA1_TEAM_VIEW_<team>`` entry types with isolated fault boundaries (C18).
+
+        Does NOT override ``TeamViewTaskWriter.reconcile_startup`` so ``TeamCustodyService`` stays
+        strictly on the Step 7a task-only mirror and a failure in request, objective, topology,
+        or roster reconciliation never degrades task mirroring or triggers repeated forced task writes.
+        """
 
         records = self._records_fn()
         if records is None:
             return 0, 0
         moment = _utc(now or self._clock())
-        task_pub, task_del, tasks_ok = await self._reconcile_tasks_startup(now=moment)
-        req_pub, req_del = await self.reconcile_requests(now=moment, force=True)
-        obj_pub, obj_del = await self.sync_objectives_from_repository(
-            now=moment,
-            max_writes_per_pass=0,
-            delete_untracked_kv_keys=True,
-            force=True,
-        )
-        topo_pub, topo_del = await self._reconcile_topologies_startup(now=moment)
-        roster_pub, roster_del = (
-            await self.reconcile_roster(now=moment, force=True)
-            if self._team_agents is not None and self._team_agents.ready.is_set()
-            else (0, 0)
-        )
-        if tasks_ok and topo_pub >= 1:
-            self._startup_reconciled = True
+        task_pub = task_del = 0
+        req_pub = req_del = 0
+        obj_pub = obj_del = 0
+        topo_pub = topo_del = 0
+        roster_pub = roster_del = 0
+
+        if force or not self._startup_reconciled:
+            try:
+                task_pub, task_del = await self.reconcile_startup(now=moment)
+            except Exception:
+                self._logger.warning(
+                    "Team view startup reconciliation failed for task entries; upkeep will retry. "
+                    "event=team_view_reconcile_entry_failed team=%s entry=task",
+                    self._team_id,
+                    exc_info=True,
+                )
+
+        if force or not self._requests_reconciled:
+            try:
+                req_pub, req_del = await self.reconcile_requests(now=moment, force=True)
+                self._requests_reconciled = True
+            except Exception:
+                self._logger.warning(
+                    "Team view startup reconciliation failed for request entries; upkeep will retry. "
+                    "event=team_view_reconcile_entry_failed team=%s entry=request",
+                    self._team_id,
+                    exc_info=True,
+                )
+
+        if force or not self._objectives_reconciled:
+            try:
+                obj_pub, obj_del = await self.sync_objectives_from_repository(
+                    now=moment,
+                    max_writes_per_pass=0,
+                    delete_untracked_kv_keys=True,
+                    force=True,
+                )
+                self._objectives_reconciled = True
+            except Exception:
+                self._logger.warning(
+                    "Team view startup reconciliation failed for objective entries; upkeep will retry. "
+                    "event=team_view_reconcile_entry_failed team=%s entry=objective",
+                    self._team_id,
+                    exc_info=True,
+                )
+
+        if force or not self._topologies_reconciled:
+            try:
+                topo_pub, topo_del = await self._reconcile_topologies_startup(now=moment)
+                if topo_pub >= 1:
+                    self._topologies_reconciled = True
+            except Exception:
+                self._logger.warning(
+                    "Team view startup reconciliation failed for topologies entry; upkeep will retry. "
+                    "event=team_view_reconcile_entry_failed team=%s entry=topologies",
+                    self._team_id,
+                    exc_info=True,
+                )
+
+        if (force or not self._roster_reconciled) and self._team_agents is not None and self._team_agents.ready.is_set():
+            try:
+                roster_pub, roster_del = await self.reconcile_roster(now=moment, force=True)
+                self._roster_reconciled = True
+            except Exception:
+                self._logger.warning(
+                    "Team view startup reconciliation failed for roster entries; upkeep will retry. "
+                    "event=team_view_reconcile_entry_failed team=%s entry=roster",
+                    self._team_id,
+                    exc_info=True,
+                )
+
         total_pub = task_pub + req_pub + obj_pub + topo_pub + roster_pub
         total_del = task_del + req_del + obj_del + topo_del + roster_del
         self._logger.info(
-            "Reconciled full UA1_TEAM_VIEW entries at startup. "
+            "Reconciled full UA1_TEAM_VIEW entries. "
             "event=team_view_reconciled team=%s tasks=%d/%d requests=%d/%d objectives=%d/%d "
-            "topologies=%d/%d roster=%d/%d complete=%s",
+            "topologies=%d/%d roster=%d/%d ready=tasks:%s,requests:%s,objectives:%s,topologies:%s,roster:%s",
             self._team_id,
             task_pub,
             task_del,
@@ -1359,25 +1533,64 @@ class TeamViewWriter(TeamViewTaskWriter):
             roster_pub,
             roster_del,
             self._startup_reconciled,
+            self._requests_reconciled,
+            self._objectives_reconciled,
+            self._topologies_reconciled,
+            self._roster_reconciled,
         )
         return total_pub, total_del
 
     async def maintain(self, *, now: Optional[datetime] = None) -> None:
-        """Periodic upkeep healing any missed request, objective, topology, or roster updates."""
+        """Periodic upkeep retrying any unready entry type and healing drift with isolated faults (C18)."""
 
         moment = _utc(now or self._clock())
-        if not self._startup_reconciled:
-            await self.reconcile_startup(now=moment)
-            return
-        await self.sync_topologies(now=moment, force=False)
-        await self.reconcile_requests(now=moment, force=False)
-        await self.sync_objectives_from_repository(
-            now=moment,
-            delete_untracked_kv_keys=True,
-            force=False,
+        needs_reconcile = (
+            not self._startup_reconciled
+            or not self._requests_reconciled
+            or not self._objectives_reconciled
+            or not self._topologies_reconciled
+            or (
+                not self._roster_reconciled
+                and self._team_agents is not None
+                and self._team_agents.ready.is_set()
+            )
         )
+        if needs_reconcile:
+            await self.reconcile_all(now=moment, force=False)
+
+        for step_name, step_fn in (
+            ("topologies", lambda: self.sync_topologies(now=moment, force=False)),
+            ("requests", lambda: self.reconcile_requests(now=moment, force=False)),
+            (
+                "objectives",
+                lambda: self.sync_objectives_from_repository(
+                    now=moment,
+                    delete_untracked_kv_keys=True,
+                    force=False,
+                ),
+            ),
+        ):
+            try:
+                await step_fn()
+            except Exception:
+                self._logger.warning(
+                    "Team view upkeep step failed; continuing remaining entry types. "
+                    "event=team_view_maintain_step_failed team=%s step=%s",
+                    self._team_id,
+                    step_name,
+                    exc_info=True,
+                )
         if self._team_agents is not None and self._team_agents.ready.is_set():
-            await self.reconcile_roster(now=moment, force=False)
+            try:
+                await self.reconcile_roster(now=moment, force=False)
+                self._roster_reconciled = True
+            except Exception:
+                self._logger.warning(
+                    "Team view upkeep step failed; continuing remaining entry types. "
+                    "event=team_view_maintain_step_failed team=%s step=roster",
+                    self._team_id,
+                    exc_info=True,
+                )
 
     async def _run_roster_loop(self, stop: asyncio.Event) -> None:
         agents = self._team_agents
@@ -1419,6 +1632,7 @@ class TeamViewWriter(TeamViewTaskWriter):
 
             try:
                 await self.reconcile_roster(force=False)
+                self._roster_reconciled = True
                 await self.reconcile_requests(force=False)
             except asyncio.CancelledError:
                 raise

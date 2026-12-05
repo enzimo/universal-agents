@@ -1307,7 +1307,7 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
         kept_owner_ids: list[str] = []
         for oid in owner_ids:
             if is_restarting_active_stable_agent(
-                agent, oid, updated_at=updated_by_owner.get(oid), now=now_utc
+                agent, oid, updated_at=updated_by_owner.get(oid), now=now_utc, startup_recovery=True
             ):
                 agent._logger.info(
                     "Deferred startup task takeover for an active configured stable agent within its restart grace. "
@@ -1368,7 +1368,7 @@ async def _take_over_deferred_messages(agent: Any) -> bool:
             if oid in blocked:
                 continue
             if is_restarting_active_stable_agent(
-                agent, oid, updated_at=deferred_updated.get(oid), now=now_utc
+                agent, oid, updated_at=deferred_updated.get(oid), now=now_utc, startup_recovery=True
             ):
                 agent._logger.info(
                     "Deferred startup deferred-message takeover for an active configured stable agent within its restart grace. "

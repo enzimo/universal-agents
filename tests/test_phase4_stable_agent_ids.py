@@ -116,6 +116,7 @@ class _FakePartitionTracker:
         *,
         prefix: str = "agent",
         exclude_ids: set[str] | tuple[str, ...] = (),
+        **_kwargs: Any,
     ) -> str:
         return draw_agent_id(
             self.team,
@@ -893,3 +894,184 @@ def test_c15_configured_startup_worker_slots_matches_launcher_including_replace_
     mem_review_slot = worker_identity_slot(agent_host_runtime(MEM_REVIEW_AGENT_TYPE), MEM_REVIEW_AGENT_TYPE)
     assert mem_review_slot in expected_slots
     assert mem_review_slot in (actual_slots or frozenset())
+
+
+def test_c16_overnight_restart_defers_startup_takeover_and_allows_post_grace_orphan_takeover(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C16: Even when owner snapshot & heartbeat are hours old (overnight stop), startup takeover defers."""
+
+    from custom_agents.agent_state_store import AgentStateStore
+    from custom_agents.orphaned_work_takeover import is_restarting_active_stable_agent
+    from custom_agents.runtime_recovery import _restore_saved_tasks, _take_over_deferred_messages
+    from custom_messages.contracts.control_v1 import AgentStatus
+
+    settings = _storage_settings(tmp_path, "c16.db")
+    store = RuntimeStateStore(storage_settings=settings)
+    state_store = AgentStateStore(storage_settings=settings)
+    owner_id = "res_overnight_owner"
+    sibling_id = "res_overnight_sib"
+    boot_now = datetime.now(timezone.utc)
+    hours_ago = boot_now - timedelta(hours=8)
+
+    for slot_host, aid in (("agent-researcher-2", owner_id), ("agent-researcher-1", sibling_id)):
+        store.claim_or_get_stable_agent_identity(
+            team_id=TEAM,
+            identity_slot=worker_identity_slot(slot_host, "Researcher"),
+            host_runtime=slot_host,
+            named_agent_type="Researcher",
+            role=ROLE_WORKER,
+            candidate_agent_id=aid,
+        )
+
+    # Hours-old snapshot + dead prior process status (8 hours > 600s owner_gone_after).
+    import sqlite3
+
+    _save_snapshot(store, owner_agent_id=owner_id, agent_type="Researcher", task_id="task-overnight")
+    with sqlite3.connect(settings.sqlite_path) as conn:
+        conn.execute(
+            "UPDATE active_task_runtime SET updated_at = ? WHERE owner_agent_id = ?",
+            (hours_ago.isoformat(), owner_id),
+        )
+        conn.commit()
+    state_store.upsert(
+        AgentStatus(
+            self_id=owner_id,
+            team_id=TEAM,
+            name="Researcher",
+            named_agent_type="Researcher",
+            agent_role="worker",
+            is_paused=False,
+            status_type=MessageMetaType.RESPONSE,
+            last_seen_at=hours_ago.isoformat(),
+            process_identity="host:oldrun:999998:1",
+        )
+    )
+    monkeypatch.setattr(
+        "custom_agents.runtime_recovery.gone_owner_ids",
+        lambda _agent, owner_ids, **_kwargs: asyncio.sleep(0, result=[o for o in owner_ids if o != sibling_id]),
+    )
+
+    class _OpsRuntime:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    adopted_owners: list[list[str]] = []
+    deferred_filtered: list[list[str]] = []
+
+    class _FakeDeferredInbox:
+        async def restore_role(self, *, stale_owner_filter: Any) -> bool:
+            eligible = await stale_owner_filter([owner_id])
+            deferred_filtered.append(list(eligible))
+            return bool(eligible)
+
+    sibling = SimpleNamespace(
+        id=sibling_id,
+        name="Researcher",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        is_team_lead=False,
+        _started_at=boot_now,
+        schedule_maintenance={},
+        _agent_state_store=state_store,
+        _runtime_state_store=store,
+        _logger=logging.getLogger("test.c16.sibling"),
+        _agent_liveness_owner_gone_after_seconds=600.0,
+        _recovered_previous_agent_ids=(),
+        deferred_inbox=_FakeDeferredInbox(),
+        task_manager=SimpleNamespace(
+            operations_runtime=_OpsRuntime(),
+            runtime_state_store=store,
+            storage_settings=settings,
+            restore_runtime_state=lambda: None,
+            restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1},
+        ),
+    )
+
+    # Idle sibling reaches startup recovery first: must NOT steal the 8-hour-old active stable owner's task or deferred inbox.
+    assert asyncio.run(_restore_saved_tasks(sibling, same_role_takeover_enabled=True)) is None
+    assert adopted_owners == []
+    assert asyncio.run(_take_over_deferred_messages(sibling)) is False
+    assert deferred_filtered == [[]]
+
+    # Shortly after boot (within 600s of sibling._started_at), orphaned_work_takeover also defers.
+    assert is_restarting_active_stable_agent(
+        sibling, owner_id, updated_at=hours_ago, now=boot_now + timedelta(seconds=30)
+    ) is True
+
+    # Once owner_gone_after elapses AFTER boot_now without the owner returning, orphan takeover is allowed.
+    assert is_restarting_active_stable_agent(
+        sibling, owner_id, updated_at=hours_ago, now=boot_now + timedelta(seconds=601)
+    ) is False
+
+
+def test_c17_assign_partition_agent_id_runs_lost_reassignment_when_usable_wait_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C17: assign_partition_agent_id runs C14 lost-partition reassignment even when usable wait returns empty."""
+
+    from custom_agents.agent_host import AgentProcessHost, assign_partition_agent_id
+    from custom_transport.protocol1.host_runtime import HostProfile
+    from runtime_settings.instance_layout import InstanceLayout
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c17.db"))
+    persisted_id = draw_agent_id(TEAM, {1}, 8, prefix="leadc17")
+    slot = lead_identity_slot(LEAD_HOST_RUNTIME)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+
+    # Persisted partition 1 starts released (so wait_for_usable_partition returns empty on a joined host).
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable=set())
+    tracker.set_record(1, _owned_part(1, LEAD_HOST_RUNTIME, state=RELEASED, reason="host_lost", sequence=2))
+    host = AgentProcessHost(
+        InstanceLayout(tmp_path / "inst_c17"),
+        HostProfile(LEAD_HOST_RUNTIME, (TEAM,), ("lead_host",), agent_types=("TeamLead",), session_limit=4),
+        TEAM,
+    )
+    host.ensure_started = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    host.partitions = tracker  # type: ignore[assignment]
+    host.partition_wait_seconds = 0.05
+
+    async def _empty_usable(*_args: Any, **_kwargs: Any) -> frozenset[int]:
+        return frozenset()
+
+    host.wait_for_usable_partition = _empty_usable  # type: ignore[method-assign]
+    monkeypatch.setattr("custom_agents.agent_host.process_host", lambda: host)
+
+    adopted: list[str] = []
+    lead_agent = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_random_c17")
+
+    def _adopt(new_id: str) -> None:
+        adopted.append(new_id)
+        lead_agent.id = new_id
+
+    lead_agent._adopt_agent_id = _adopt
+    fake_adapter = SimpleNamespace(nats_connection=None)
+
+    async def _run() -> None:
+        async def _rebalance() -> None:
+            await asyncio.sleep(0.08)
+            tracker.set_record(1, _owned_part(1, "other-live-host", state=OWNED, sequence=3))
+            tracker.set_usable({4})
+
+        task = asyncio.create_task(_rebalance())
+        await assign_partition_agent_id(lead_agent, fake_adapter)
+        await task
+
+    asyncio.run(_run())
+
+    assert len(adopted) == 1
+    assert lead_agent.id != persisted_id
+    assert lead_agent.id != "agent_random_c17"
+    assert agent_partition(TEAM, lead_agent.id, 8) == 4
+    old_row = store.get_stable_agent_identity_by_agent_id(team_id=TEAM, agent_id=persisted_id)
+    assert old_row is not None and old_row.status == "retired"
+    assert persisted_id in lead_agent._recovered_previous_agent_ids

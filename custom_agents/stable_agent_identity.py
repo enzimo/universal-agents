@@ -262,12 +262,17 @@ def is_restarting_active_stable_agent(
     updated_at: Optional[datetime] = None,
     last_seen: Optional[datetime] = None,
     now: Optional[datetime] = None,
+    startup_recovery: bool = False,
 ) -> bool:
-    """Shared deferral guard for active configured stable agents during restarts (C13).
+    """Shared deferral guard for active configured stable agents during restarts (C13, C16).
 
     Used by both ``orphaned_work_takeover`` and ``runtime_recovery`` (tasks and deferred
     messages) so an idle sibling or pool worker cannot steal a restarting configured agent's
-    saved work. Retired rows, IDs this agent just reassigned away from
+    saved work — including after downtime longer than ``owner_gone_after``. The grace clock
+    starts at the later of the owner's last proof of life and this agent's start time
+    (``agent._started_at``), so startup recovery always defers an active, still-configured
+    stable slot while periodic ``orphaned_work_takeover`` takes over once ``owner_gone_after``
+    elapses after the restart. Retired rows, IDs this agent just reassigned away from
     (``_recovered_previous_agent_ids``), and non-stable ephemeral workers remain eligible.
     """
 
@@ -287,16 +292,31 @@ def is_restarting_active_stable_agent(
     if identity is None or identity.status != STABLE_IDENTITY_ACTIVE:
         return False
     moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
     proof_times: list[datetime] = []
     if updated_at is not None:
-        proof_times.append(updated_at)
+        proof_times.append(updated_at.replace(tzinfo=timezone.utc) if updated_at.tzinfo is None else updated_at)
     if last_seen is not None:
-        proof_times.append(last_seen)
+        proof_times.append(last_seen.replace(tzinfo=timezone.utc) if last_seen.tzinfo is None else last_seen)
     else:
         status = lookup_owner_status(agent, owner_agent_id)
         parsed_seen = None if status is None else parse_utc(status.last_seen_at)
         if parsed_seen is not None:
             proof_times.append(parsed_seen)
+    agent_started_at = getattr(agent, "_started_at", None)
+    if isinstance(agent_started_at, datetime):
+        started_utc = (
+            agent_started_at.replace(tzinfo=timezone.utc)
+            if agent_started_at.tzinfo is None
+            else agent_started_at.astimezone(timezone.utc)
+        )
+        if started_utc <= moment:
+            proof_times.append(started_utc)
+    elif startup_recovery:
+        # Startup recovery runs at process start; an active stable slot is always within its
+        # post-restart grace even when the prior snapshot and heartbeat are hours old (C16).
+        proof_times.append(moment)
     if not proof_times:
         return False
     latest_proof = max(proof_times)

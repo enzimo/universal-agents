@@ -1414,9 +1414,10 @@ class TeamCustodyService:
     # -- Startup, upkeep, and person departure ---------------------------------------
 
     async def prepare(self) -> None:
-        """Reconcile ``UA1_TEAM_VIEW_<team>`` task entries before serving requests."""
+        """Reconcile ``UA1_TEAM_VIEW_<team>`` task entries before serving requests (no-op if already reconciled, C18)."""
 
-        await self._team_view.reconcile_startup(now=self._clock())
+        if not self._team_view.startup_reconciled:
+            await self._team_view.reconcile_startup(now=self._clock())
 
     async def expire_unsent_copies(self, *, now: Optional[datetime] = None) -> list[TeamTaskCustodyRecord]:
         """Sweep unclaimed expired ``task.request`` copies (Step 1 open point)."""

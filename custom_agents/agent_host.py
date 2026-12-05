@@ -2655,12 +2655,31 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     usable = await host.wait_for_usable_partition()
 
     if persisted is not None:
-        if host.partitions is None or not usable:
-            # Slow partition startup or host still joining: always adopt the persisted ID
-            # rather than keeping a random boot ID (C12).
+        # C12 + C17: Always adopt the persisted ID provisionally so a slow start never keeps a
+        # random boot ID, and whenever the host has joined (or finishes joining) run
+        # resolve_stable_agent_id even if wait_for_usable_partition() returned empty so
+        # pending/lost partition classification and atomic reassignment (C01/C14) run before attach.
+        if host.partitions is None and host.loop is not None and not host.loop.is_closed() and host._joined is not None:
+            async def _wait_for_join() -> None:
+                assert host._joined is not None and host._stop is not None
+                if not host._joined.is_set() and not host._stop.is_set() and not host._drain_started.is_set():
+                    await _first_of(host._joined, host._drain_started, host._stop)
+
+            try:
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_wait_for_join(), host.loop))
+            except Exception:
+                host.logger.warning(
+                    "Could not wait for host join before stable agent ID resolution; keeping persisted ID. "
+                    "event=stable_agent_id_join_wait_failed team=%s slot=%s persisted_agent_id=%s",
+                    host.team,
+                    persisted.identity_slot,
+                    persisted.agent_id,
+                    exc_info=True,
+                )
+        if host.partitions is None:
             new_agent_id = persisted.agent_id
             host.logger.info(
-                "Adopted persisted stable agent ID before usable partitions were ready. "
+                "Adopted persisted stable agent ID before host partition tracker was ready. "
                 "event=stable_agent_id_adopted_before_partitions team=%s slot=%s agent_id=%s",
                 host.team,
                 persisted.identity_slot,

@@ -359,7 +359,7 @@ async def test_all_five_entries_valid_against_schema_and_trust_store(tmp_path: P
 
     objective_repo.insert_objective(_make_objective("obj_alpha_1", title="Ship Phase 4"))
 
-    published, deleted = await writer.reconcile_startup(now=NOW)
+    published, deleted = await writer.reconcile_all(now=NOW)
     assert published >= 5
     assert deleted == 0
     assert writer.startup_reconciled is True
@@ -908,7 +908,7 @@ async def test_startup_reconciliation_cleans_stale_and_departed_keys_across_all_
         )
     )
 
-    published, deleted = await writer.reconcile_startup(now=NOW + timedelta(seconds=2))
+    published, deleted = await writer.reconcile_all(now=NOW + timedelta(seconds=2))
     assert published == 5
     assert deleted == len(stale_keys)
 
@@ -1033,4 +1033,219 @@ async def test_run_loop_roster_listener_reader_stopped_and_request_closing_and_s
     finally:
         stop.set()
         await runner
+
+
+@pytest.mark.asyncio
+async def test_c18_objective_startup_fault_isolated_from_task_mirror_and_no_double_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C18: Objective fault at startup does not re-write tasks or block dirty task flushing; custody.prepare is no-op."""
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    records: _CountingWatchableStateRecords = env["records"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    objective_repo = env["objective_repo"]
+
+    _st, task_rec, _ch = custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c18_1",
+            root_task_id="task_c18_1",
+            parent_task_id=None,
+            request_id="req_c18_1",
+            task_number=1,
+            origin="person_request",
+            requester_id="gateway-1",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="01950000-0000-7000-8000-000000000181",
+            authority_token=None,
+            person_ref=_PERSON_ALICE_REF,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    assert task_rec is not None
+    objective_repo.insert_objective(_make_objective("obj_c18_1", owner_canonical_user_id=_PERSON_ALICE_ID))
+
+    # Inject transient Objective repository failure during startup reconciliation.
+    real_list_team_objectives = objective_repo.list_team_objectives
+    fail_objectives = True
+
+    def _flaky_list(*args: Any, **kwargs: Any) -> Any:
+        if fail_objectives:
+            raise RuntimeError("transient objective DB outage")
+        return real_list_team_objectives(*args, **kwargs)
+
+    monkeypatch.setattr(objective_repo, "list_team_objectives", _flaky_list)
+
+    custody_service = TeamCustodyService(
+        team_id=TEAM,
+        repository=custody_repo,
+        team_view=writer,
+        outbox_fn=lambda: None,
+        installation_fn=lambda: INSTALLATION,
+        people=env["people"],
+        clock=env["clock"],
+    )
+
+    # TeamViewWriter.prepare_once runs first; then custody.prepare runs.
+    await writer.prepare_once()
+    await custody_service.prepare()
+
+    task_key = team_view_task_key(TEAM, "task_c18_1")
+    obj_key = team_view_objective_key(TEAM, "obj_c18_1")
+    # Task was published ONCE (not twice!) and startup_reconciled is True despite objective failure.
+    assert writer.startup_reconciled is True
+    assert records.put_counts[task_key] == 1
+    assert obj_key not in env["js"].buckets[env["bucket_name"]].entries
+
+    # Subsequent custody upkeep flushes dirty task rows cleanly without forcing task re-writes or raising.
+    _st, task_rec2, _ch = custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c18_2",
+            root_task_id="task_c18_2",
+            parent_task_id=None,
+            request_id="req_c18_2",
+            task_number=1,
+            origin="person_request",
+            requester_id="gateway-1",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="01950000-0000-7000-8000-000000000182",
+            authority_token=None,
+            person_ref=_PERSON_ALICE_REF,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW + timedelta(seconds=1),
+        )
+    )
+    assert task_rec2 is not None
+    await custody_service.sync_pending_team_view(now=NOW + timedelta(seconds=1))
+    assert records.put_counts[task_key] == 1
+    assert records.put_counts[team_view_task_key(TEAM, "task_c18_2")] == 1
+
+    # Once objective DB recovers, writer.maintain() reconciles the missed Objective entry.
+    fail_objectives = False
+    await writer.maintain(now=NOW + timedelta(seconds=2))
+    assert obj_key in env["js"].buckets[env["bucket_name"]].entries
+    _verify_all_bucket_entries(env, now=NOW + timedelta(seconds=2))
+
+
+@pytest.mark.asyncio
+async def test_c19_objective_sync_batches_people_lookup_and_skips_unchanged_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C19: Objective sync uses a single bulk people() call (zero per-objective person() calls) and skips unchanged passes."""
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    objective_repo = env["objective_repo"]
+    people: PeopleDirectory = env["people"]
+
+    for i in range(5):
+        objective_repo.insert_objective(
+            _make_objective(f"obj_c19_{i}", owner_canonical_user_id=_PERSON_ALICE_ID)
+        )
+
+    bulk_calls = 0
+    single_calls = 0
+    real_people = people.people
+    real_person = people.person
+
+    def _counting_people() -> Any:
+        nonlocal bulk_calls
+        bulk_calls += 1
+        return real_people()
+
+    def _counting_person(person_id: str) -> Any:
+        nonlocal single_calls
+        single_calls += 1
+        return real_person(person_id)
+
+    monkeypatch.setattr(people, "people", _counting_people)
+    monkeypatch.setattr(people, "person", _counting_person)
+
+    pub1, del1 = await writer.sync_objectives_from_repository(now=NOW)
+    assert (pub1, del1) == (5, 0)
+    assert bulk_calls == 1
+    assert single_calls == 0
+
+    # Second pass with no changes: zero additional people lookups and zero writes.
+    pub2, del2 = await writer.sync_objectives_from_repository(now=NOW + timedelta(seconds=2))
+    assert (pub2, del2) == (0, 0)
+    assert bulk_calls == 1
+    assert single_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_c20_last_sequences_pops_non_roster_deletes_and_retains_roster_keys(
+    tmp_path: Path,
+) -> None:
+    """C20: Deleted task/request/objective keys are popped from _last_sequences while roster keys stay retained."""
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+
+    # Roster write + delete retains sequence memory.
+    team_agents.set_live(_make_agent("dev_c20", state="idle"), notify=False)
+    await writer.sync_roster_changes(["dev_c20"], now=NOW)
+    roster_key = team_view_roster_key(TEAM, "dev_c20")
+    assert roster_key in writer._last_sequences
+    await writer.delete_roster_agent("dev_c20")
+    assert roster_key in writer._last_sequences
+
+    # Objective write + delete pops sequence memory.
+    obj = _make_objective("obj_c20_1", owner_canonical_user_id=_PERSON_ALICE_ID)
+    await writer.sync_objective(obj, now=NOW)
+    obj_key = team_view_objective_key(TEAM, "obj_c20_1")
+    assert obj_key in writer._last_sequences
+    await writer.delete_objective("obj_c20_1")
+    assert obj_key not in writer._last_sequences
+
+    # Task & request write + delete pop sequence memory.
+    _st, rec, _ch = custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c20_1",
+            root_task_id="task_c20_1",
+            parent_task_id=None,
+            request_id="req_c20_1",
+            task_number=1,
+            origin="person_request",
+            requester_id="gateway-1",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="01950000-0000-7000-8000-000000000201",
+            authority_token=None,
+            person_ref=_PERSON_ALICE_REF,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    assert rec is not None
+    await writer.sync_record(rec, now=NOW)
+    task_key = team_view_task_key(TEAM, "task_c20_1")
+    req_key = team_view_request_key(TEAM, "req_c20_1")
+    assert task_key in writer._last_sequences
+    assert req_key in writer._last_sequences
+    await writer.delete_task("task_c20_1")
+    await writer.depart_person_entries(_PERSON_ALICE_REF, request_ids=["req_c20_1"])
+    assert task_key not in writer._last_sequences
+    assert req_key not in writer._last_sequences
+
 
