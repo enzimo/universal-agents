@@ -1260,6 +1260,7 @@ def test_a_copy_and_its_original_carry_different_keys_and_the_copy_has_no_receiv
     copy_frame = fixtures.example_frame("task.result", "copy-to-team-services")
     assert copy_frame["body"] == original["body"] and copy_frame["audience"]["target"] == "team_services"
     assert copy_frame["idempotency_key"] != original["idempotency_key"]
+    assert copy_frame["causation_id"] == original["message_id"]
     fixtures.verify(json.dumps(copy_frame).encode(), copy_frame)
     assert "team_services" not in kinds.KINDS["task.result"].receivers
     assert kinds.KINDS["task.result"].copies == ("team_services",)
@@ -2251,9 +2252,11 @@ def test_tasks_for_a_worker_pool_carry_no_token_and_their_copies_do() -> None:
         if frame["audience"]["target"] == "pool":
             assert "authority" not in frame, path.name
     copy_frame = fixtures.example_frame("task.request", "scheduled-run-copy-to-team-services")
+    original = fixtures.example_frame("task.request", "scheduled-run")
     confirmed = fixtures.example_frame("custody.confirmed", "claim-with-token")
     assert copy_frame["authority"] == confirmed["authority"]
-    assert confirmed["body"]["task_id"] == fixtures.example_frame("task.request", "scheduled-run")["body"]["task_id"]
+    assert copy_frame["causation_id"] == original["message_id"]
+    assert confirmed["body"]["task_id"] == original["body"]["task_id"]
 
 
 @pytest.mark.parametrize(("narrower", "problem"), [

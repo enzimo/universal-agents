@@ -481,13 +481,23 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
 
     # Protocol1DurableOutbox signs the primary frame's message_id into the work.team
     # copy's causation_id so delivery.refused (which names the primary message_id) can
-    # be bound strictly to the request team_services recorded (F1 / C17).
+    # be bound strictly to the request team_services recorded (F1 / C17 / C20).
     raw_causation = getattr(verified.frame, "causation_id", None)
-    dispatch_message_id = (
-        str(raw_causation).strip()
-        if isinstance(raw_causation, str) and raw_causation.strip()
-        else verified.frame.message_id
-    )
+    if isinstance(raw_causation, str) and raw_causation.strip():
+        dispatch_message_id = raw_causation.strip()
+    else:
+        dispatch_message_id = verified.frame.message_id
+        audience = getattr(verified.frame, "audience", None)
+        if getattr(audience, "target", None) == "team_services":
+            _LOGGER.warning(
+                "Received task.request durable copy without causation_id naming the primary frame; "
+                "falling back to the copy message_id (delivery.refused naming the primary frame will not match). "
+                "event=task_request_copy_missing_causation team=%s task_id=%s message_id=%s runtime=%s",
+                team_id,
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+            )
 
     return NewTaskCustodyRequest(
         team_id=team_id,

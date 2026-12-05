@@ -4205,6 +4205,157 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
     assert not any("event=worker_interruption_escalated " in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_c20_task_request_copy_without_causation_id_logs_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C20: a task.request work.team copy without causation_id logs task_request_copy_missing_causation instead of falling back silently."""
+    from team_services.team_view import TeamViewTaskWriter
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    services_id = example_identity("team-services-1", "test-services-key-1", 2)
+
+    ts_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "ts_c20.db"))
+    custody_repo = TeamCustodyRepository(ts_settings)
+    ts_outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(ts_settings),
+        _BindOnlyFakeJetStream(),
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: services_id,
+        clock=clock,
+    )
+    custody_svc = TeamCustodyService(
+        team_id=TEAM,
+        repository=custody_repo,
+        team_view=TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: None, repository=custody_repo, clock=clock),
+        outbox_fn=lambda: ts_outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=clock,
+    )
+    ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services-1")
+    copy_audience = {"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM}
+
+    # 1. Copy WITHOUT causation_id logs event=task_request_copy_missing_causation with task_id and message_id.
+    task_missing = "task_c20_missing_causation"
+    auth_missing = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=task_missing,
+        request_id="message_context_" + "a" * 64,
+        issued=clock.now,
+    )
+    copy_without_causation = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body={
+            "task_id": task_missing,
+            "target": {"kind": "agent", "id": "lead"},
+            "work": {
+                "origin": "person_request",
+                "reply_to": {"target": "edge", "id": "web"},
+                "root_task_id": task_missing,
+                "conversation_id": CONV,
+                "delivery_ref": DREF_1,
+                "topology": "hub_and_spoke",
+            },
+            "instructions": "hello without causation",
+        },
+        audience=copy_audience,
+        issued_at=clock.now,
+        authority=auth_missing,
+    )
+    verified_missing = verify_frame(
+        copy_without_causation.frame_bytes,
+        trust=trust,
+        receiver=ts_receiver,
+        arrived_on=copy_without_causation.subject,
+        headers=copy_without_causation.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    with caplog.at_level(logging.WARNING, logger="team_services.custody"):
+        await custody_svc.handle_task_request_copy(
+            DurableDelivery(
+                verified=verified_missing,
+                admission=ReplayAdmission.from_verified(f"team_services:{TEAM}", verified_missing, now=clock.now),
+                message=_FakeJetStreamMsg(subject=copy_without_causation.subject, data=copy_without_causation.frame_bytes),
+                arrived_on=copy_without_causation.subject,
+                stored_at=clock.now,
+            )
+        )
+    warnings_missing = [
+        r.getMessage() for r in caplog.records if "event=task_request_copy_missing_causation" in r.getMessage()
+    ]
+    assert len(warnings_missing) == 1
+    assert f"task_id={task_missing}" in warnings_missing[0]
+    assert f"message_id={copy_without_causation.message_id}" in warnings_missing[0]
+    row_missing = custody_repo.get(TEAM, task_missing)
+    assert row_missing is not None and row_missing.dispatch_message_id == copy_without_causation.message_id
+
+    # 2. Copy WITH causation_id naming the primary frame records the primary message_id without warning.
+    caplog.clear()
+    task_present = "task_c20_with_causation"
+    primary_msg_id = "01928f3a-7b2c-7c20-8000-00000000c201"
+    auth_present = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=task_present,
+        request_id="message_context_" + "b" * 64,
+        issued=clock.now,
+    )
+    copy_with_causation = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body={
+            "task_id": task_present,
+            "target": {"kind": "agent", "id": "lead"},
+            "work": {
+                "origin": "person_request",
+                "reply_to": {"target": "edge", "id": "web"},
+                "root_task_id": task_present,
+                "conversation_id": CONV,
+                "delivery_ref": DREF_1,
+                "topology": "hub_and_spoke",
+            },
+            "instructions": "hello with causation",
+        },
+        audience=copy_audience,
+        issued_at=clock.now,
+        authority=auth_present,
+        causation_id=primary_msg_id,
+    )
+    verified_present = verify_frame(
+        copy_with_causation.frame_bytes,
+        trust=trust,
+        receiver=ts_receiver,
+        arrived_on=copy_with_causation.subject,
+        headers=copy_with_causation.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    with caplog.at_level(logging.WARNING, logger="team_services.custody"):
+        await custody_svc.handle_task_request_copy(
+            DurableDelivery(
+                verified=verified_present,
+                admission=ReplayAdmission.from_verified(f"team_services:{TEAM}", verified_present, now=clock.now),
+                message=_FakeJetStreamMsg(subject=copy_with_causation.subject, data=copy_with_causation.frame_bytes),
+                arrived_on=copy_with_causation.subject,
+                stored_at=clock.now,
+            )
+        )
+    assert not any("event=task_request_copy_missing_causation" in r.getMessage() for r in caplog.records)
+    row_present = custody_repo.get(TEAM, task_present)
+    assert row_present is not None and row_present.dispatch_message_id == primary_msg_id
+
+
 @pytest.mark.postgres
 def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_path: Path) -> None:
     """F1 + F4 + F11 on real PostgreSQL: copy-first distinct message_id, claimed takeover, early refusal, and concurrent copy-vs-refusal race."""

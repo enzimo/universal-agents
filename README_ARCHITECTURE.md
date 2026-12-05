@@ -5781,10 +5781,10 @@ so in-process permit runs are not bound to one run task id) for scheduler identi
 with `origin == "person_request"` additionally requiring a gateway issuer.
 Protocol 1 intake (`custom_agents.protocol1_work.decode_task_request_envelope`) and
 `team_services.custody` also reject top-level `task_id != root_task_id` and
-non-gateway `origin == "person_request"` (and non-`root_task` tokens). Each
-`Protocol1DurableOutbox` `work.team` copy frame carries the primary frame's
-`message_id` in `causation_id`, which `team_services.custody` stores as
-`dispatch_message_id`. When an eligible target or current holder refuses a
+non-gateway `origin == "person_request"` (and non-`root_task` tokens). Each durable `work.team` copy frame carries its original frame's `message_id` in
+`causation_id` (documented under `contracts/messages/v1/README.md` "Durable copies" and
+`frame.schema.json`), which `team_services.custody` stores as `dispatch_message_id` (and
+logs `event=task_request_copy_missing_causation` when a `task.request` copy omits it). When an eligible target or current holder refuses a
 top-level `task.request` with `DeliveryRefused("edge_not_allowed")` (gateway
 submissions, gone-lead takeovers on `claimed` rows, or agent-sent top-level
 redispatches that passed decode and failed admission context verification, which

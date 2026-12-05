@@ -1564,6 +1564,9 @@ cannot read the requester's inbox; a kind's `copy_to` addresses get a second fra
   reader. A copy and its original are never stored in one stream (the copies' inbox,
   `UA1_TEAM_WORK_<team>`, holds nothing else), so no stream's duplicate window, which drops a
   repeated `Nats-Msg-Id` on any of its subjects, can take one for the other;
+- its original frame's `message_id` in `causation_id`, so `team_services` can match a later
+  `delivery.refused` (which names the primary frame's `message_id`) strictly to the dispatch
+  it recorded;
 - saved before publishing and retried unchanged, like any durable frame;
 - published before the frame for the agent, pool or edge, which the sender publishes only
   after the stream acknowledged the copy, so the team services hold a task before anyone
