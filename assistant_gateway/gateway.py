@@ -1555,6 +1555,9 @@ class UserGateway:
         self.stored_data = _stored_data(
             config, state_store=self.state_store, access_inbox=self.access_inbox, person_changes=person_changes
         )
+        team_view_cache = getattr(
+            getattr(resolved_manager_runtime, "message_host", None), "team_view_tasks", None
+        )
         self._task_progress_service = GatewayTaskProgressService(
             settings=GatewayTaskProgressSettings(
                 default_session_key=config.user.default_session_key,
@@ -1572,6 +1575,8 @@ class UserGateway:
                 timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
             ),
             delivery_refs=schedule_delivery_refs,
+            team_view_cache=team_view_cache,
+            person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
             logger=logger,
         )
         self._secure_broker = (
@@ -1694,6 +1699,8 @@ class UserGateway:
             private_authorizer=self._private_authorizer,
             delivery_refs=schedule_delivery_refs,
             blobs=_knowledge_blobs(resolved_manager_runtime, team=config.manager.team_id),
+            team_view_cache=team_view_cache,
+            person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
             logger=logger,
         )
         self.manager_transitions = GatewayManagerTransitionApplication(

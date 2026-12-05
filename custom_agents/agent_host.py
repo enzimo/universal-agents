@@ -364,6 +364,8 @@ class AgentProcessHost:
     _cleanup_needed: bool = True
     # The team's live agents (module docstring).
     team_agents: Optional[TeamAgents] = None
+    # Verified 5-entry UA1_TEAM_VIEW_<team> watcher for turn digests and roster lookups.
+    team_view_reader: Optional[Any] = None
     event_handlers: dict[str, AgentHandler] = field(default_factory=dict)
     # Partition ownership tracking, partition-scoped IDs, and handover steps 2-3 (A3, A4).
     partitions: Optional[HostPartitionTracker] = None
@@ -895,6 +897,10 @@ class AgentProcessHost:
             tracker.on_change(self._wake_partitions)
             self._spawn(lambda: tracker.run(stop), "partition_watch")
             self._spawn(lambda: self._partition_coordinator(stop), "partition_coordinator")
+            from custom_agents.team_view_reader import TeamViewReader
+
+            reader = self.team_view_reader = TeamViewReader(self.team, logger=self.logger)
+            self._spawn(lambda: reader.run(self.host, stop), "team_view_reader")
         self._spawn(lambda: team_agents.run(stop), "team_view")
         self._spawn(self._serve_events, "team_events")
         self._joined.set()

@@ -1,14 +1,18 @@
-"""Gateway reader and cache for ``UA1_TEAM_VIEW_<team>`` task entries.
+"""Gateway reader and cache for all five ``UA1_TEAM_VIEW_<team>`` entry types.
 
-Watches signed ``<team>.task.*`` records written by ``team_services`` (``team_services.team_view``)
-and verifies every record against the gateway's ``TrustStore`` before caching it. On cache miss
-or holder/custody_token mismatch, ``lookup_task(..., refresh=True)`` performs a direct
+Watches signed records written by ``team_services`` (``team_services.team_view``) under
+``UA1_TEAM_VIEW_<team>`` (``roster``, ``task``, ``request``, ``objective``, ``topologies``)
+and verifies every record against the gateway's ``TrustStore`` before caching it. On cache
+miss or holder/custody_token mismatch, ``lookup_task(..., refresh=True)`` performs a direct
 ``StateRecords.read_report`` read against ``UA1_TEAM_VIEW_<team>`` so watch lag never causes
 false refusals for a legitimate holder.
 
-Every record's key is verified both via ``require_record_key`` and against
-``team_view_task_key(team, body.task_id)`` so a valid record copied under another task's bucket
-key cannot spoof another task's holder.
+Every record's key is verified both via ``require_record_key`` and against the entry type's
+deterministic key builder so a valid record copied under another entry's bucket key cannot
+spoof another item.
+
+Also tracks watch liveness freshness (``last_watch_alive_at``) so status queries can serve
+person-scoped cached status with explicit cache age when ``team_services`` is unreachable.
 """
 
 from __future__ import annotations
@@ -24,6 +28,16 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, cast
 
 from pydantic import MISSING
 
+from custom_agents.team_view_reader import (
+    TeamViewEntry,
+    TeamViewObjectiveEntry,
+    TeamViewRequestEntry,
+    TeamViewRosterEntry,
+    TeamViewTaskEntry,
+    TeamViewTopologiesEntry,
+    parse_verified_team_view_entry,
+)
+from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
@@ -33,6 +47,7 @@ from team_services.team_view import TEAM_VIEW_RECORD, team_view_task_key
 _LOGGER = logging.getLogger(__name__)
 _WATCH_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
 _DEFAULT_MAX_INACTIVE_SEQUENCES = 10_000
+_DEFAULT_WATCH_LIVENESS_INTERVAL_SECONDS = 5.0
 
 
 def _present(value: Any) -> Any:
@@ -41,6 +56,19 @@ def _present(value: Any) -> Any:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _format_cache_age(age_seconds: float) -> str:
+    whole = max(0, int(age_seconds))
+    if whole < 1:
+        return "just now"
+    if whole < 60:
+        return f"{whole}s ago"
+    minutes, rem_secs = divmod(whole, 60)
+    if minutes < 60:
+        return f"{minutes}m {rem_secs}s ago" if rem_secs else f"{minutes}m ago"
+    hours, rem_mins = divmod(minutes, 60)
+    return f"{hours}h {rem_mins}m ago" if rem_mins else f"{hours}h ago"
 
 
 @dataclass(frozen=True)
@@ -60,6 +88,37 @@ class VerifiedTeamViewTask:
     objective_id: Optional[str] = None
     sequence: int = 0
     writer_runtime: str = ""
+
+
+@dataclass(frozen=True)
+class OfflineCachedStatus:
+    """Person-scoped cached team-view status served while ``team_services`` is unreachable (C09)."""
+
+    as_of: datetime
+    age_seconds: float
+    roster: tuple[TeamViewRosterEntry, ...]
+    requests: tuple[TeamViewRequestEntry, ...]
+    tasks: tuple[VerifiedTeamViewTask, ...]
+    objectives: tuple[TeamViewObjectiveEntry, ...]
+    topologies: Optional[TeamViewTopologiesEntry] = None
+
+
+def _task_entry_to_verified_task(entry: TeamViewTaskEntry) -> VerifiedTeamViewTask:
+    return VerifiedTeamViewTask(
+        key=entry.key,
+        task_id=entry.task_id,
+        request_id=entry.request_id,
+        number=entry.number,
+        requester=entry.requester,
+        state=entry.state,
+        since=entry.since,
+        holder=entry.holder,
+        custody_token=entry.custody_token,
+        custody_window=entry.custody_window,
+        objective_id=entry.objective_id,
+        sequence=entry.sequence,
+        writer_runtime=entry.writer_runtime,
+    )
 
 
 def _to_verified_task(
@@ -115,7 +174,7 @@ def _to_verified_task(
 
 
 class GatewayTeamViewTasks:
-    """Watches and reads verified ``<team>.task.*`` entries in ``UA1_TEAM_VIEW_<team>``."""
+    """Watches and caches verified ``UA1_TEAM_VIEW_<team>`` entries (all 5 types) for the gateway."""
 
     def __init__(
         self,
@@ -126,6 +185,7 @@ class GatewayTeamViewTasks:
         fetch_trust_fn: Optional[Callable[[bytes], Awaitable[bool]]] = None,
         clock: Callable[[], datetime] = _utc_now,
         max_inactive_sequences: int = _DEFAULT_MAX_INACTIVE_SEQUENCES,
+        liveness_interval_seconds: float = _DEFAULT_WATCH_LIVENESS_INTERVAL_SECONDS,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         if not team or "." in team:
@@ -138,12 +198,19 @@ class GatewayTeamViewTasks:
         self._fetch_trust_fn = fetch_trust_fn
         self._clock = clock
         self._max_inactive_sequences = int(max_inactive_sequences)
+        self._liveness_interval_seconds = max(0.05, float(liveness_interval_seconds))
         self._logger = logger
         self._host: Optional[Any] = None
+        # Task-specific maps preserved for Step 7a/7b/8 callers; _entries_by_key stores all 5 types.
         self._by_key: dict[str, VerifiedTeamViewTask] = {}
         self._by_task_id: dict[str, VerifiedTeamViewTask] = {}
+        self._entries_by_key: dict[str, TeamViewEntry] = {}
+        self._roster_by_agent: dict[str, TeamViewRosterEntry] = {}
+        self._requests_by_id: dict[str, TeamViewRequestEntry] = {}
+        self._objectives_by_id: dict[str, TeamViewObjectiveEntry] = {}
+        self._topologies: Optional[TeamViewTopologiesEntry] = None
         # Monotonic sequence tracking per (key, writer_runtime) so stale copies never regress state.
-        # Active keys in _by_key are always retained; inactive/deleted slots are LRU-bounded (C18)
+        # Active keys in _entries_by_key are always retained; inactive/deleted slots are LRU-bounded (C18)
         # and deleted slots carry a tombstone rejecting <= prev_seq to prevent resurrection (C19).
         self._sequences: dict[tuple[str, str], tuple[int, str]] = {}
         self._key_writers: dict[str, set[str]] = {}
@@ -151,6 +218,8 @@ class GatewayTeamViewTasks:
         self._delete_generations: OrderedDict[str, int] = OrderedDict()
         self._cache_generation: int = 0
         self._key_cache_generations: dict[str, int] = {}
+        # C09: Set on initial catch-up, refreshed while watch is alive and connected, frozen on disconnect.
+        self._last_watch_alive_at: Optional[datetime] = None
         self.ready = asyncio.Event()
         self.running = False
 
@@ -164,6 +233,21 @@ class GatewayTeamViewTasks:
         """Whether this reader is backed by a live ``StateRecords`` source (watch or direct ``read_report``)."""
 
         return self._active_records() is not None or self.running or self.ready.is_set()
+
+    @property
+    def last_watch_alive_at(self) -> Optional[datetime]:
+        """UTC timestamp when the ``UA1_TEAM_VIEW_<team>`` watch was last confirmed live (C09)."""
+
+        return self._last_watch_alive_at
+
+    def cache_age_seconds(self, *, now: Optional[datetime] = None) -> Optional[float]:
+        """Age in seconds since ``last_watch_alive_at``, or ``None`` before initial catch-up (C09)."""
+
+        alive = self._last_watch_alive_at
+        if alive is None:
+            return None
+        moment = (now or self._now()).astimezone(timezone.utc)
+        return max(0.0, (moment - alive.astimezone(timezone.utc)).total_seconds())
 
     def _active_records(self) -> Optional[StateRecords]:
         if self._host is not None:
@@ -211,10 +295,165 @@ class GatewayTeamViewTasks:
                     return value.astimezone(timezone.utc)
         return self._clock().astimezone(timezone.utc)
 
+    def _connection_alive(self) -> bool:
+        if self._host is not None:
+            nc = getattr(self._host, "nc", None)
+            if nc is not None and hasattr(nc, "is_connected"):
+                return bool(nc.is_connected)
+        return True
+
     def cached_task(self, task_id: str) -> Optional[VerifiedTeamViewTask]:
         """Return the currently cached verified entry for ``task_id`` without network I/O."""
 
         return self._by_task_id.get(task_id) if task_id else None
+
+    def cached_roster(self) -> tuple[TeamViewRosterEntry, ...]:
+        return tuple(self._roster_by_agent[aid] for aid in sorted(self._roster_by_agent))
+
+    def cached_requests(self, *, person_ref: Optional[str] = None) -> tuple[TeamViewRequestEntry, ...]:
+        items = [self._requests_by_id[rid] for rid in sorted(self._requests_by_id)]
+        if person_ref is not None:
+            items = [item for item in items if item.person == person_ref]
+        return tuple(items)
+
+    def cached_tasks(self, *, person_ref: Optional[str] = None) -> tuple[VerifiedTeamViewTask, ...]:
+        items = [self._by_task_id[tid] for tid in sorted(self._by_task_id)]
+        if person_ref is not None:
+            allowed_reqs = {
+                req.request_id for req in self._requests_by_id.values() if req.person == person_ref
+            }
+            items = [item for item in items if item.request_id in allowed_reqs]
+        return tuple(items)
+
+    def cached_objectives(self, *, person_ref: Optional[str] = None) -> tuple[TeamViewObjectiveEntry, ...]:
+        items = [self._objectives_by_id[oid] for oid in sorted(self._objectives_by_id)]
+        if person_ref is not None:
+            items = [item for item in items if item.owner == person_ref]
+        return tuple(items)
+
+    def cached_topologies(self) -> Optional[TeamViewTopologiesEntry]:
+        return self._topologies
+
+    def offline_status_snapshot(
+        self,
+        *,
+        person_ref: Optional[str],
+        now: Optional[datetime] = None,
+    ) -> Optional[OfflineCachedStatus]:
+        """Build a person-scoped offline status snapshot from cached ``UA1_TEAM_VIEW_<team>`` entries (C09)."""
+
+        alive = self._last_watch_alive_at
+        if alive is None:
+            return None
+        age = self.cache_age_seconds(now=now)
+        assert age is not None
+        if person_ref:
+            requests = self.cached_requests(person_ref=person_ref)
+            tasks = self.cached_tasks(person_ref=person_ref)
+            objectives = self.cached_objectives(person_ref=person_ref)
+        else:
+            requests = ()
+            tasks = ()
+            objectives = ()
+        return OfflineCachedStatus(
+            as_of=alive,
+            age_seconds=age,
+            roster=self.cached_roster(),
+            requests=requests,
+            tasks=tasks,
+            objectives=objectives,
+            topologies=self._topologies,
+        )
+
+    def render_offline_task_progress(
+        self,
+        person_ref: Optional[str],
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[str]:
+        """Render cached task progress with explicit cache age when ``team_services`` is unreachable."""
+
+        if not person_ref:
+            return None
+        snap = self.offline_status_snapshot(person_ref=person_ref, now=now)
+        if snap is None:
+            return None
+        header = (
+            f"Team services are currently unreachable. Showing cached status "
+            f"(as of {format_timestamp(snap.as_of)}, {_format_cache_age(snap.age_seconds)}):"
+        )
+        lines = [header]
+        if not snap.requests and not snap.tasks:
+            lines.append("No active tasks were in the cached team view.")
+            return "\n".join(lines)
+        for req in snap.requests:
+            lines.append(f"- Request {req.request_id}: {req.state} (lead: {req.lead})")
+        for task in snap.tasks:
+            holder = task.holder or "unassigned"
+            state_label = task.state.replace("_", " ")
+            lines.append(f"- Task #{task.number} ({task.task_id}): {state_label}, holder: {holder}")
+        return "\n".join(lines)
+
+    def render_offline_inventory(
+        self,
+        person_ref: Optional[str],
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[str]:
+        """Render cached task/request/roster inventory with explicit cache age when ``team_services`` is unreachable."""
+
+        if not person_ref:
+            return None
+        snap = self.offline_status_snapshot(person_ref=person_ref, now=now)
+        if snap is None:
+            return None
+        header = (
+            f"Team services are currently unreachable. Showing cached status "
+            f"(as of {format_timestamp(snap.as_of)}, {_format_cache_age(snap.age_seconds)}):"
+        )
+        lines = [header]
+        if snap.requests:
+            lines.append("Open requests:")
+            for req in snap.requests:
+                lines.append(f"- {req.request_id}: {req.state} (lead: {req.lead})")
+        if snap.tasks:
+            lines.append("Tasks:")
+            for task in snap.tasks:
+                holder = task.holder or "unassigned"
+                lines.append(f"- #{task.number} ({task.task_id}): {task.state.replace('_', ' ')} (holder: {holder})")
+        if not snap.requests and not snap.tasks:
+            lines.append("No active tasks were in the cached team view.")
+        if snap.roster:
+            lines.append("Team members:")
+            for member in snap.roster:
+                label = member.display_name or member.agent
+                lines.append(f"- {label} ({member.agent_type}, {member.role}): {member.availability}")
+        return "\n".join(lines)
+
+    def render_offline_objectives(
+        self,
+        person_ref: Optional[str],
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[str]:
+        """Render cached open Objectives with explicit cache age when ``team_services`` is unreachable."""
+
+        if not person_ref:
+            return None
+        snap = self.offline_status_snapshot(person_ref=person_ref, now=now)
+        if snap is None:
+            return None
+        header = (
+            f"Team services are currently unreachable. Showing cached Objectives "
+            f"(as of {format_timestamp(snap.as_of)}, {_format_cache_age(snap.age_seconds)}):"
+        )
+        lines = [header]
+        if not snap.objectives:
+            lines.append("No open Objectives were in the cached team view.")
+            return "\n".join(lines)
+        for obj in snap.objectives:
+            lines.append(f'- {obj.objective_id}: "{obj.title}" ({obj.state})')
+        return "\n".join(lines)
 
     def _mark_inactive_slot(self, slot: tuple[str, str], *, deleted: bool) -> None:
         """Move ``slot`` into the bounded inactive LRU (with optional deleted tombstone, C18/C19)."""
@@ -224,7 +463,7 @@ class GatewayTeamViewTasks:
         self._inactive_slots.move_to_end(slot)
         while len(self._inactive_slots) > self._max_inactive_sequences:
             (evicted_key, evicted_writer), _ = self._inactive_slots.popitem(last=False)
-            active = self._by_key.get(evicted_key)
+            active = self._entries_by_key.get(evicted_key)
             if active is None or active.writer_runtime != evicted_writer:
                 self._sequences.pop((evicted_key, evicted_writer), None)
                 writers = self._key_writers.get(evicted_key)
@@ -233,67 +472,103 @@ class GatewayTeamViewTasks:
                     if not writers:
                         self._key_writers.pop(evicted_key, None)
 
+    def _remove_entry_indexes(self, key: str, removed: Optional[TeamViewEntry]) -> None:
+        task_removed = self._by_key.pop(key, None)
+        if task_removed is not None and self._by_task_id.get(task_removed.task_id) == task_removed:
+            self._by_task_id.pop(task_removed.task_id, None)
+        if isinstance(removed, TeamViewRosterEntry):
+            if self._roster_by_agent.get(removed.agent) == removed:
+                self._roster_by_agent.pop(removed.agent, None)
+        elif isinstance(removed, TeamViewRequestEntry):
+            if self._requests_by_id.get(removed.request_id) == removed:
+                self._requests_by_id.pop(removed.request_id, None)
+        elif isinstance(removed, TeamViewObjectiveEntry):
+            if self._objectives_by_id.get(removed.objective_id) == removed:
+                self._objectives_by_id.pop(removed.objective_id, None)
+        elif isinstance(removed, TeamViewTopologiesEntry):
+            if self._topologies == removed:
+                self._topologies = None
+
     def _delete_cached_key(self, key: str) -> None:
         gen = self._delete_generations.get(key, 0) + 1
         self._delete_generations[key] = gen
         self._delete_generations.move_to_end(key)
         while len(self._delete_generations) > self._max_inactive_sequences:
             self._delete_generations.popitem(last=False)
-        removed = self._by_key.pop(key, None)
+        removed = self._entries_by_key.pop(key, None)
         self._key_cache_generations.pop(key, None)
-        if removed is not None and self._by_task_id.get(removed.task_id) == removed:
-            self._by_task_id.pop(removed.task_id, None)
+        self._remove_entry_indexes(key, removed)
         for writer_runtime in tuple(self._key_writers.get(key, ())):
             self._mark_inactive_slot((key, writer_runtime), deleted=True)
 
     def _evict_unseen_cached_key_on_catchup(self, key: str) -> None:
-        """Evict a pre-watch cached key not seen during initial catch-up without tombstoning (F9).
+        """Evict a pre-watch cached key not seen during initial catch-up without tombstoning (F9)."""
 
-        Only genuine KV delete events (``raw is None`` or ``read_report`` returning ``None``)
-        record a deleted tombstone in ``_inactive_slots``. Catch-up eviction must leave live
-        watch events and direct refreshes at the same sequence acceptable.
-        """
-
-        removed = self._by_key.pop(key, None)
+        removed = self._entries_by_key.pop(key, None)
         self._key_cache_generations.pop(key, None)
-        if removed is not None and self._by_task_id.get(removed.task_id) == removed:
-            self._by_task_id.pop(removed.task_id, None)
+        self._remove_entry_indexes(key, removed)
         for writer_runtime in tuple(self._key_writers.get(key, ())):
             self._mark_inactive_slot((key, writer_runtime), deleted=False)
 
-    def _accept_verified(self, key: str, verified: VerifiedRecord) -> Optional[VerifiedTeamViewTask]:
-        task = _to_verified_task(self.team, key, verified)
-        if task is None:
-            return None
-        slot = (key, task.writer_runtime)
+    def _accept_verified_entry(self, key: str, verified: VerifiedRecord) -> TeamViewEntry:
+        entry = parse_verified_team_view_entry(self.team, key, verified, fallback_now=self._now())
+        slot = (key, entry.writer_runtime)
         prev = self._sequences.get(slot)
         was_deleted = self._inactive_slots.get(slot, False)
         if prev is not None:
             prev_seq, prev_digest = prev
-            if task.sequence < prev_seq or (
-                task.sequence == prev_seq and (verified.digest != prev_digest or was_deleted)
+            if entry.sequence < prev_seq or (
+                entry.sequence == prev_seq and (verified.digest != prev_digest or was_deleted)
             ):
                 raise FrameRefused(
                     "replayed",
-                    "an older team_view task record or conflicting content for its sequence",
+                    "an older team_view record or conflicting content for its sequence",
                     at="/sequence",
                 )
-        self._sequences[slot] = (task.sequence, verified.digest)
-        self._key_writers.setdefault(key, set()).add(task.writer_runtime)
+        self._sequences[slot] = (entry.sequence, verified.digest)
+        self._key_writers.setdefault(key, set()).add(entry.writer_runtime)
         self._inactive_slots.pop(slot, None)
-        previous = self._by_key.get(key)
+
+        previous = self._entries_by_key.get(key)
         if previous is not None:
-            if previous.task_id != task.task_id and self._by_task_id.get(previous.task_id) == previous:
-                self._by_task_id.pop(previous.task_id, None)
-            if previous.writer_runtime != task.writer_runtime:
+            if type(previous) is not type(entry):
+                self._remove_entry_indexes(key, previous)
+            elif previous.writer_runtime != entry.writer_runtime:
                 self._mark_inactive_slot((key, previous.writer_runtime), deleted=False)
-        self._by_key[key] = task
-        self._by_task_id[task.task_id] = task
+
+        self._entries_by_key[key] = entry
+        if isinstance(entry, TeamViewTaskEntry):
+            task = _task_entry_to_verified_task(entry)
+            prev_task = self._by_key.get(key)
+            if prev_task is not None and prev_task.task_id != task.task_id:
+                if self._by_task_id.get(prev_task.task_id) == prev_task:
+                    self._by_task_id.pop(prev_task.task_id, None)
+            self._by_key[key] = task
+            self._by_task_id[task.task_id] = task
+        elif isinstance(entry, TeamViewRosterEntry):
+            self._roster_by_agent[entry.agent] = entry
+        elif isinstance(entry, TeamViewRequestEntry):
+            self._requests_by_id[entry.request_id] = entry
+        elif isinstance(entry, TeamViewObjectiveEntry):
+            self._objectives_by_id[entry.objective_id] = entry
+        elif isinstance(entry, TeamViewTopologiesEntry):
+            self._topologies = entry
+
         self._cache_generation += 1
         self._key_cache_generations[key] = self._cache_generation
-        return task
+        return entry
 
-    async def _verify_and_cache_raw(self, key: str, raw: bytes) -> Optional[VerifiedTeamViewTask]:
+    def _accept_verified(self, key: str, verified: VerifiedRecord) -> Optional[VerifiedTeamViewTask]:
+        entry = self._accept_verified_entry(key, verified)
+        if isinstance(entry, TeamViewTaskEntry):
+            return self._by_key.get(key)
+        raise FrameRefused(
+            "invalid_body",
+            f"expected team_view entry='task' for direct task lookup, got {type(entry).__name__}",
+            at="/body/entry",
+        )
+
+    async def _verify_and_cache_raw(self, key: str, raw: bytes) -> Optional[TeamViewEntry]:
         trust_store = self._active_trust_store()
         if trust_store is None:
             return None
@@ -304,7 +579,7 @@ class GatewayTeamViewTasks:
             fetch_trust = self._active_fetch_trust()
             if refused.code != "unknown_key" or fetch_trust is None or not await fetch_trust(raw):
                 self._logger.warning(
-                    "Gateway refused invalid UA1_TEAM_VIEW task entry. "
+                    "Gateway refused invalid UA1_TEAM_VIEW entry. "
                     "event=gateway_team_view_task_refused team=%s key=%s code=%s detail=%s",
                     self.team,
                     key,
@@ -316,7 +591,7 @@ class GatewayTeamViewTasks:
                 verified = trust_store.verify(raw, record=TEAM_VIEW_RECORD, now=now)
             except FrameRefused as retry_refused:
                 self._logger.warning(
-                    "Gateway refused invalid UA1_TEAM_VIEW task entry after trust fetch. "
+                    "Gateway refused invalid UA1_TEAM_VIEW entry after trust fetch. "
                     "event=gateway_team_view_task_refused team=%s key=%s code=%s detail=%s",
                     self.team,
                     key,
@@ -325,10 +600,10 @@ class GatewayTeamViewTasks:
                 )
                 return None
         try:
-            return self._accept_verified(key, verified)
+            return self._accept_verified_entry(key, verified)
         except FrameRefused as refused:
             self._logger.warning(
-                "Gateway refused invalid UA1_TEAM_VIEW task entry. "
+                "Gateway refused invalid UA1_TEAM_VIEW entry. "
                 "event=gateway_team_view_task_refused team=%s key=%s code=%s detail=%s",
                 self.team,
                 key,
@@ -392,11 +667,11 @@ class GatewayTeamViewTasks:
             return self._by_task_id.get(task_id) if refused.code == "replayed" else None
 
     async def _watch_once(self, records: StateRecords, stop: asyncio.Event) -> None:
-        prefix_filter = f"{self.team}.task.*"
+        team_prefix = f"{self.team}."
         caught_up = asyncio.Event()
         seen_on_init: set[str] = set()
         watch_start_gen = self._cache_generation
-        pre_existing_keys = set(self._by_key)
+        pre_existing_keys = set(self._entries_by_key)
         reconciled = False
 
         def _reconcile_caught_up() -> None:
@@ -413,12 +688,13 @@ class GatewayTeamViewTasks:
                     continue
                 self._evict_unseen_cached_key_on_catchup(stale_key)
             reconciled = True
+            self._last_watch_alive_at = self._now()
             self.ready.set()
 
         async def _consume() -> None:
             async for key, raw in records.watch(
                 TEAM_VIEW_RECORD,
-                prefix_filter,
+                ">",
                 team=self.team,
                 caught_up=caught_up,
             ):
@@ -426,19 +702,34 @@ class GatewayTeamViewTasks:
                     return
                 if not reconciled and caught_up.is_set():
                     _reconcile_caught_up()
+                if not key.startswith(team_prefix):
+                    continue
                 if not reconciled:
                     seen_on_init.add(key)
                 if raw is None:
                     self._delete_cached_key(key)
                 else:
                     await self._verify_and_cache_raw(key, raw)
+                if reconciled:
+                    self._last_watch_alive_at = self._now()
 
         async def _mark_caught_up() -> None:
             await caught_up.wait()
             _reconcile_caught_up()
 
+        async def _liveness_heartbeat() -> None:
+            await caught_up.wait()
+            while not stop.is_set():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=self._liveness_interval_seconds)
+                if stop.is_set():
+                    return
+                if reconciled and self._connection_alive():
+                    self._last_watch_alive_at = self._now()
+
         consume_task = asyncio.create_task(_consume(), name=f"gateway_team_view_tasks_watch_{self.team}")
         caught_up_task = asyncio.create_task(_mark_caught_up(), name=f"gateway_team_view_tasks_init_{self.team}")
+        liveness_task = asyncio.create_task(_liveness_heartbeat(), name=f"gateway_team_view_liveness_{self.team}")
         stop_task = asyncio.create_task(stop.wait(), name=f"gateway_team_view_tasks_stop_{self.team}")
         try:
             done, _ = await asyncio.wait(
@@ -448,13 +739,15 @@ class GatewayTeamViewTasks:
             if consume_task in done:
                 consume_task.result()
         finally:
-            for task in (consume_task, caught_up_task, stop_task):
+            for task in (consume_task, caught_up_task, liveness_task, stop_task):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(consume_task, caught_up_task, stop_task, return_exceptions=True)
+            await asyncio.gather(
+                consume_task, caught_up_task, liveness_task, stop_task, return_exceptions=True
+            )
 
     async def run(self, host: Any, stop: asyncio.Event) -> None:
-        """Watch ``UA1_TEAM_VIEW_<team>`` task entries until ``stop``, reconnecting on errors."""
+        """Watch ``UA1_TEAM_VIEW_<team>`` entries until ``stop``, reconnecting on errors."""
 
         self._host = host
         self.running = True
@@ -478,7 +771,7 @@ class GatewayTeamViewTasks:
                     delay = _WATCH_BACKOFF_SECONDS[min(attempt, len(_WATCH_BACKOFF_SECONDS) - 1)]
                     attempt += 1
                     self._logger.warning(
-                        "Gateway UA1_TEAM_VIEW task watcher stopped unexpectedly; retrying after backoff. "
+                        "Gateway UA1_TEAM_VIEW watcher stopped unexpectedly; retrying after backoff. "
                         "event=gateway_team_view_tasks_watch_failed team=%s attempt=%d retry_in_seconds=%.1f",
                         self.team,
                         attempt,
@@ -496,5 +789,6 @@ class GatewayTeamViewTasks:
 
 __all__ = [
     "GatewayTeamViewTasks",
+    "OfflineCachedStatus",
     "VerifiedTeamViewTask",
 ]

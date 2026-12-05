@@ -55,6 +55,10 @@ def _no_person_role_context(_meta: MessageMeta) -> str:
     return ""
 
 
+def _no_team_view_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
 @dataclass
 class ContextEngineAdapters:
     build_request_time_context: Callable[[MessageMeta], str]
@@ -72,6 +76,9 @@ class ContextEngineAdapters:
     # TeamLead's line naming the verified person's team role, for guidance only
     # (custom_agents.person_role_context.person_role_context); empty for others.
     build_person_role_context: Callable[[MessageMeta], str] = _no_person_role_context
+    # Person-scoped, change-only UA1_TEAM_VIEW_<team> digest
+    # (custom_agents.team_view_reader.team_view_digest_for_agent); returns text or TeamViewDigestResult.
+    build_team_view_context: Callable[[MessageMeta], Any] = _no_team_view_context
 
 
 class DefaultContextEngine:
@@ -280,6 +287,29 @@ class DefaultContextEngine:
             pinned=True,
             source="UniversalAgent._build_team_routing_prompt_context",
         )
+
+        team_view_commit: Optional[Callable[[], None]] = None
+        if "team_view_context" not in degraded_sections:
+            raw_team_view = self.adapters.build_team_view_context(request.identity_meta)
+            if isinstance(raw_team_view, str):
+                team_view_text = raw_team_view
+            elif raw_team_view is not None:
+                team_view_text = str(getattr(raw_team_view, "text", "") or "")
+                maybe_commit = getattr(raw_team_view, "commit", None)
+                if callable(maybe_commit):
+                    team_view_commit = maybe_commit
+            else:
+                team_view_text = ""
+            if team_view_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="team_view_context",
+                    text=team_view_text,
+                    priority=32,
+                    pinned=False,
+                    source="team_view_reader.team_view_digest_for_agent",
+                )
 
         if isinstance(request.incoming_content, Task) and request.incoming_content.task_type == MessageMetaType.REQUEST:
             if request.isolated_recovery_task or request.plan_step_task:
@@ -560,6 +590,9 @@ class DefaultContextEngine:
                 continue
             if plugin_result is not None:
                 assembly = plugin_result
+        # C07: Advance the team-view digest cursor only after assembly succeeds.
+        if team_view_commit is not None:
+            team_view_commit()
         return assembly
 
     def compact(

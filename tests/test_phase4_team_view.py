@@ -1249,3 +1249,578 @@ async def test_c20_last_sequences_pops_non_roster_deletes_and_retains_roster_key
     assert req_key not in writer._last_sequences
 
 
+# -- Checkpoint 3 (A3): Agent TeamViewReader & Gateway Offline Cached Status ----------
+
+
+@pytest.mark.asyncio
+async def test_a3_team_view_reader_watches_all_five_entries_rejects_key_mismatch_and_scopes_digest(
+    tmp_path: Path,
+) -> None:
+    """A3, C03, C06, C07: TeamViewReader verifies all 5 entries, enforces strict person/worker scoping,
+    ignores timestamp/sequence-only churn, and isolates cursors per (agent_id, scope)."""
+
+    from custom_agents.team_view_reader import TeamViewReader
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    objective_repo = env["objective_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+    records: _CountingWatchableStateRecords = env["records"]
+    clock: _FakeClock = env["clock"]
+
+    team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", display_name="Lead", is_lead=True), notify=False)
+    team_agents.set_live(_make_agent("dev_1", agent_type="Developer", display_name="Dev", state="idle"), notify=False)
+
+    # Seed work for BOTH Alice and Bob.
+    for task_id, req_id, person_ref, obj_id in (
+        ("task_a_1", "req_a_1", _PERSON_ALICE_REF, "obj_a_1"),
+        ("task_b_1", "req_b_1", _PERSON_BOB_REF, "obj_b_1"),
+    ):
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=task_id,
+                root_task_id=task_id,
+                parent_task_id=None,
+                request_id=req_id,
+                task_number=1,
+                origin="person_request",
+                requester_id="gateway-1",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_1",
+                dispatch_message_id=f"01950000-0000-7000-8000-0000000003{len(task_id):02d}",
+                authority_token=None,
+                person_ref=person_ref,
+                schedule_id=None,
+                objective_id=obj_id,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+    objective_repo.insert_objective(
+        _make_objective("obj_a_1", owner_canonical_user_id=_PERSON_ALICE_ID, title="Alice Milestone")
+    )
+    objective_repo.insert_objective(
+        _make_objective("obj_b_1", owner_canonical_user_id=_PERSON_BOB_ID, title="Bob Secret Goal")
+    )
+    await writer.reconcile_all(now=NOW)
+
+    # Inject a key-mismatched objective entry to prove TeamViewReader refuses it.
+    bad_key = team_view_objective_key(TEAM, "spoofed_target")
+    bad_body = {
+        "entry": "objective",
+        "objective_id": "different_objective_id",
+        "title": "Spoofed",
+        "state": "active",
+        "owner": _PERSON_ALICE_REF,
+        "updated_at": format_timestamp(NOW),
+    }
+    bad_doc = records.signed(TEAM_VIEW_RECORD, bad_key, bad_body, sequence=1, issued_at=NOW)
+    await records.put(TEAM_VIEW_RECORD, bad_key, bad_doc)
+
+    reader = TeamViewReader(
+        TEAM,
+        records_fn=lambda: records,
+        trust_fn=lambda: env["trust"],
+        clock=clock,
+        liveness_interval_seconds=10.0,
+    )
+    assert reader.last_watch_alive_at is None
+    assert reader.cache_age_seconds() is None
+
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(reader.run(None, stop))
+    try:
+        await asyncio.wait_for(reader.ready.wait(), timeout=2.0)
+        assert reader.last_watch_alive_at == NOW
+        snap = reader.snapshot()
+        assert set(snap.roster) == {"lead_1", "dev_1"}
+        assert set(snap.requests) == {"req_a_1", "req_b_1"}
+        assert set(snap.tasks) == {"task_a_1", "task_b_1"}
+        assert set(snap.objectives) == {"obj_a_1", "obj_b_1"}
+        assert "different_objective_id" not in snap.objectives
+        assert snap.topologies is not None and snap.topologies.default == "hub_and_spoke"
+
+        # Lead turn for Alice: sees Alice's work + roster/topologies, NEVER Bob's, ZERO canonical user IDs.
+        alice_initial = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+        )
+        assert "Team View (current):" in alice_initial
+        assert "req_a_1" in alice_initial
+        assert "task_a_1" in alice_initial
+        assert "Alice Milestone" in alice_initial
+        assert "req_b_1" not in alice_initial
+        assert "task_b_1" not in alice_initial
+        assert "Bob Secret Goal" not in alice_initial
+        assert _PERSON_ALICE_ID not in alice_initial
+        assert _PERSON_BOB_ID not in alice_initial
+
+        # C07: Bob's scope on the same lead agent has an independent cursor and still gets its initial digest.
+        bob_initial = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_BOB_REF,
+        )
+        assert "Team View (current):" in bob_initial
+        assert "req_b_1" in bob_initial
+        assert "Bob Secret Goal" in bob_initial
+        assert "req_a_1" not in bob_initial
+        assert "Alice Milestone" not in bob_initial
+
+        # System work (person_ref=None): sees roster & topologies ONLY, zero requests/tasks/objectives.
+        sys_digest = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=None,
+        )
+        assert "lead_1" in sys_digest or "Lead" in sys_digest
+        assert "req_a_1" not in sys_digest
+        assert "req_b_1" not in sys_digest
+        assert "Alice Milestone" not in sys_digest
+        assert "Bob Secret Goal" not in sys_digest
+
+        # Worker turn scoped to req_a_1 for Alice: sees req_a_1, task_a_1, and linked obj_a_1; NEVER Bob's.
+        worker_digest = reader.render_turn_digest(
+            agent_id="dev_1",
+            is_team_lead=False,
+            person_ref=_PERSON_ALICE_REF,
+            request_id="req_a_1",
+        )
+        assert "req_a_1" in worker_digest
+        assert "task_a_1" in worker_digest
+        assert "Alice Milestone" in worker_digest
+        assert "req_b_1" not in worker_digest
+        assert "Bob Secret Goal" not in worker_digest
+
+        # C06: Re-write roster with newer updated_at & higher sequence but unchanged meaningful fields -> ZERO digest!
+        clock.advance(10)
+        await writer.sync_roster_agent(
+            _make_agent("dev_1", agent_type="Developer", display_name="Dev", state="idle", since=clock.now),
+            now=clock.now,
+            force=True,
+        )
+        await asyncio.sleep(0.05)
+        assert reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+        ) == ""
+
+        # Meaningful state change (dev_1 -> busy) produces a compact Team View Changes digest!
+        clock.advance(5)
+        team_agents.set_live(
+            _make_agent("dev_1", agent_type="Developer", display_name="Dev", state="busy", since=clock.now),
+            notify=False,
+        )
+        await writer.sync_roster_changes(["dev_1"], now=clock.now)
+        for _ in range(30):
+            if reader.roster_agent("dev_1") and reader.roster_agent("dev_1").availability == "busy":  # type: ignore[union-attr]
+                break
+            await asyncio.sleep(0.02)
+
+        alice_diff = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+        )
+        assert "Team View Changes:" in alice_diff
+        assert "Dev" in alice_diff and "busy" in alice_diff
+        assert "Alice Milestone" not in alice_diff  # unchanged entries omitted!
+
+        # Next turn with no further changes emits empty string.
+        assert reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+        ) == ""
+    finally:
+        stop.set()
+        await watch_task
+
+
+@pytest.mark.asyncio
+async def test_c07_context_engine_advances_team_view_cursor_only_after_successful_assembly(
+    tmp_path: Path,
+) -> None:
+    """C07: DefaultContextEngine commits the team-view cursor only after assembly succeeds (not on budget failure or degradation)."""
+
+    from custom_agents.context_engine.base import ContextAssemblyRequest, ContextBudgetExceededError
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.team_view_reader import TeamViewReader
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+    team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", display_name="Lead", is_lead=True), notify=False)
+    await writer.reconcile_all(now=NOW)
+
+    reader = TeamViewReader(
+        TEAM,
+        records_fn=lambda: env["records"],
+        trust_fn=lambda: env["trust"],
+        clock=env["clock"],
+    )
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(reader.run(None, stop))
+    try:
+        await asyncio.wait_for(reader.ready.wait(), timeout=2.0)
+
+        header = MessageHeader(sender_id="gateway", receiver_id="lead_1")
+        meta = MessageMeta(message_type=MessageMetaType.REQUEST, correlation_id="corr_c07")
+        task = Task(task_id="task_c07", problem_statement="Check team status", task_type=MessageMetaType.REQUEST)
+
+        class _MinimalTaskManager:
+            def render_earlier_turn_work_markdown(self, *_args: Any, **_kwargs: Any) -> str:
+                return ""
+
+            def render_execution_digest_markdown(self, *_args: Any, **_kwargs: Any) -> str:
+                return ""
+
+            def summarize_task_history_markdown(self, *_args: Any, **_kwargs: Any) -> str:
+                return ""
+
+            def get_task_info(self, *_args: Any, **_kwargs: Any) -> Any:
+                return None
+
+        adapters = ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: None,
+            build_team_view_context=lambda _m: reader.build_turn_digest(
+                agent_id="lead_1",
+                is_team_lead=True,
+                person_ref=_PERSON_ALICE_REF,
+            ),
+        )
+
+        class _FakeModel:
+            def count_tokens(self, messages: Any, **_kwargs: Any) -> int:
+                return max(1, len(str(messages)) // 4)
+
+        # 1. Failing assembly (hard budget exceeded): cursor MUST NOT advance.
+        tiny_engine = DefaultContextEngine(
+            agent_id="lead_1",
+            logger=logging.getLogger("test.c07.tiny"),
+            task_manager=_MinimalTaskManager(),
+            conversation_store=None,
+            conversation_compactor=None,
+            model=_FakeModel(),
+            context_window_tokens=20,
+            reserved_output_tokens=15,
+            hard_limit_behavior="error",
+            is_team_lead=True,
+            adapters=adapters,
+        )
+        req = ContextAssemblyRequest(
+            incoming_header=header,
+            incoming_meta=meta,
+            identity_meta=meta,
+            incoming_content=task,
+            execution_task_id="task_c07",
+            incoming_message_json=task.model_dump_json(),
+        )
+        with pytest.raises(ContextBudgetExceededError):
+            tiny_engine.assemble(req)
+
+        # 2. Degraded assembly omitting team_view_context: cursor MUST NOT advance.
+        normal_engine = DefaultContextEngine(
+            agent_id="lead_1",
+            logger=logging.getLogger("test.c07.normal"),
+            task_manager=_MinimalTaskManager(),
+            conversation_store=None,
+            conversation_compactor=None,
+            model=_FakeModel(),
+            context_window_tokens=100_000,
+            reserved_output_tokens=1024,
+            is_team_lead=True,
+            adapters=adapters,
+        )
+        degraded_assembly = normal_engine.assemble(
+            ContextAssemblyRequest(
+                incoming_header=header,
+                incoming_meta=meta,
+                identity_meta=meta,
+                incoming_content=task,
+                execution_task_id="task_c07",
+                incoming_message_json=task.model_dump_json(),
+                degraded_sections=("team_view_context",),
+            )
+        )
+        assert "Team View (current):" not in degraded_assembly.prompt
+
+        # 3. First successful non-degraded assembly receives initial digest AND commits cursor.
+        first_ok = normal_engine.assemble(req)
+        assert "Team View (current):" in first_ok.prompt
+        assert "Lead" in first_ok.prompt
+
+        # 4. Next successful assembly with no changes emits empty digest.
+        second_ok = normal_engine.assemble(req)
+        assert "Team View" not in second_ok.prompt
+    finally:
+        stop.set()
+        await watch_task
+
+
+@pytest.mark.asyncio
+async def test_a3_c09_gateway_offline_cached_status_fallback_and_frozen_freshness(
+    tmp_path: Path,
+) -> None:
+    """A3, C09: Gateway serves person-scoped cached status with cache age when team_services is unreachable;
+    last_watch_alive_at freezes on disconnect and stays None before initial catch-up."""
+
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.operational_control import (
+        GatewayOperationalControlApplication,
+        GatewayOperationalControlSettings,
+        GatewayStopControlRequest,
+    )
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from assistant_gateway.application.task_progress import (
+        TASK_STATUS_RECONNECTING_TEXT,
+        GatewayTaskProgressRequest,
+        GatewayTaskProgressService,
+        GatewayTaskProgressSettings,
+    )
+    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from assistant_gateway.domain.sessions import SessionRecord
+    from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    objective_repo = env["objective_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+    clock: _FakeClock = env["clock"]
+
+    team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", display_name="Lead", is_lead=True), notify=False)
+    for task_id, req_id, person_ref in (
+        ("task_off_alice", "req_off_alice", _PERSON_ALICE_REF),
+        ("task_off_bob", "req_off_bob", _PERSON_BOB_REF),
+    ):
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=task_id,
+                root_task_id=task_id,
+                parent_task_id=None,
+                request_id=req_id,
+                task_number=1,
+                origin="person_request",
+                requester_id="gateway-1",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_1",
+                dispatch_message_id=f"01950000-0000-7000-8000-0000000004{len(task_id):02d}",
+                authority_token=None,
+                person_ref=person_ref,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+    objective_repo.insert_objective(
+        _make_objective("obj_off_alice", owner_canonical_user_id=_PERSON_ALICE_ID, title="Alice Offline Obj")
+    )
+    objective_repo.insert_objective(
+        _make_objective("obj_off_bob", owner_canonical_user_id=_PERSON_BOB_ID, title="Bob Offline Obj")
+    )
+    await writer.reconcile_all(now=NOW)
+
+    gw_cache = GatewayTeamViewTasks(
+        TEAM,
+        records_fn=lambda: env["records"],
+        trust_fn=lambda: env["trust"],
+        clock=clock,
+        liveness_interval_seconds=0.05,
+    )
+
+    class _FakeSessions:
+        def resolve_session(self, **_kwargs: Any) -> SessionRecord:
+            return SessionRecord(
+                session_key="web:alice",
+                session_alias="alice",
+                conversation_id="conv_alice",
+                last_task_id=None,
+                manager_agent_id="lead_1",
+                channel_name="website",
+                user_id="alice",
+                chat_id="chat_alice",
+                thread_id=None,
+                status="active",
+                created_at=format_timestamp(NOW),
+                updated_at=format_timestamp(NOW),
+                owner_canonical_user_id=_PERSON_ALICE_ID,
+            )
+
+    class _FakeRequestContext:
+        users_enabled = True
+
+        def canonical_user_id(self, _route: Any) -> str:
+            return _PERSON_ALICE_ID
+
+        def requester_presentation_for_session(self, _session: Any, _route: Any) -> Any:
+            return type("Pres", (), {"canonical_user_id": _PERSON_ALICE_ID})()
+
+        def manager_principal(self, _route: Any) -> Any:
+            return type("P", (), {"canonical_user_id": _PERSON_ALICE_ID})()
+
+    class _FakeRequests:
+        def record(self, **_kwargs: Any) -> None:
+            return None
+
+        def update_status(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeIdGen:
+        def new_correlation_id(self) -> str:
+            return "corr_offline_1"
+
+        def new_message_id(self) -> str:
+            return "msg_offline_1"
+
+    class _OfflineTeamCommands:
+        def __init__(self, exc: Exception) -> None:
+            self.exc = exc
+
+        async def request(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise self.exc
+
+    person_refs = {_PERSON_ALICE_ID: _PERSON_ALICE_REF, _PERSON_BOB_ID: _PERSON_BOB_REF}
+    local_responses = GatewayLocalResponseFactory(
+        settings=GatewayLocalResponseSettings(instance_name="gw-test", response_route="resp"),
+        id_generator=_FakeIdGen(),  # type: ignore[arg-type]
+    )
+
+    progress_reconnecting = GatewayTaskProgressService(
+        settings=GatewayTaskProgressSettings(
+            default_session_key="web:alice",
+            default_owner_canonical_user_id=_PERSON_ALICE_ID,
+        ),
+        sessions=_FakeSessions(),  # type: ignore[arg-type]
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        manager=type("M", (), {"manager_id": "lead_1"})(),  # type: ignore[arg-type]
+        id_generator=_FakeIdGen(),  # type: ignore[arg-type]
+        local_responses=local_responses,
+        team_commands=_OfflineTeamCommands(GatewayMessageServerReconnecting()),  # type: ignore[arg-type]
+        team_view_cache=gw_cache,
+        person_ref_resolver=person_refs.get,
+    )
+
+    # 1. Before initial catch-up: last_watch_alive_at is None -> existing fallback text preserved!
+    assert gw_cache.last_watch_alive_at is None
+    before_resp = await progress_reconnecting.request(GatewayTaskProgressRequest(conversation_id="conv_alice"))
+    assert before_resp.text == TASK_STATUS_RECONNECTING_TEXT
+
+    # 2. Catch up the gateway watcher, verify liveness advances while live, then disconnect -> timestamp freezes!
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(gw_cache.run(None, stop))
+    await asyncio.wait_for(gw_cache.ready.wait(), timeout=2.0)
+    assert gw_cache.last_watch_alive_at == NOW
+
+    clock.advance(10)
+    await asyncio.sleep(0.08)
+    alive_before_disconnect = gw_cache.last_watch_alive_at
+    assert alive_before_disconnect == NOW + timedelta(seconds=10)
+
+    # Disconnect watch (stop it) and advance clock by 95 seconds: last_watch_alive_at stays frozen!
+    stop.set()
+    await watch_task
+    clock.advance(95)
+    assert gw_cache.last_watch_alive_at == alive_before_disconnect
+    assert gw_cache.cache_age_seconds() == 95.0
+
+    # 3. Offline progress query serves Alice's cached status with exact as_of + cache age, never Bob's!
+    progress_unavail = GatewayTaskProgressService(
+        settings=GatewayTaskProgressSettings(
+            default_session_key="web:alice",
+            default_owner_canonical_user_id=_PERSON_ALICE_ID,
+        ),
+        sessions=_FakeSessions(),  # type: ignore[arg-type]
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        manager=type("M", (), {"manager_id": "lead_1"})(),  # type: ignore[arg-type]
+        id_generator=_FakeIdGen(),  # type: ignore[arg-type]
+        local_responses=local_responses,
+        team_commands=_OfflineTeamCommands(TeamServicesUnavailable("team_services offline")),  # type: ignore[arg-type]
+        team_view_cache=gw_cache,
+        person_ref_resolver=person_refs.get,
+    )
+    prog_resp = await progress_unavail.request(GatewayTaskProgressRequest(conversation_id="conv_alice"))
+    assert "cached status" in prog_resp.text.lower()
+    assert format_timestamp(alive_before_disconnect) in prog_resp.text
+    assert "1m 35s ago" in prog_resp.text
+    assert "req_off_alice" in prog_resp.text
+    assert "task_off_alice" in prog_resp.text
+    assert "req_off_bob" not in prog_resp.text
+    assert "task_off_bob" not in prog_resp.text
+
+    # 4. Operational controls: read-only inventory & list_objectives serve cached status; cancel does NOT!
+    ops = GatewayOperationalControlApplication(
+        settings=GatewayOperationalControlSettings(
+            response_route="resp",
+            default_session_key="web:alice",
+            default_owner_canonical_user_id=_PERSON_ALICE_ID,
+        ),
+        sessions=_FakeSessions(),  # type: ignore[arg-type]
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        requests=_FakeRequests(),  # type: ignore[arg-type]
+        manager=type("M", (), {"manager_id": "lead_1"})(),  # type: ignore[arg-type]
+        id_generator=_FakeIdGen(),  # type: ignore[arg-type]
+        team_commands=_OfflineTeamCommands(TeamServicesUnavailable("team_services offline")),  # type: ignore[arg-type]
+        local_responses=local_responses,
+        team_view_cache=gw_cache,
+        person_ref_resolver=person_refs.get,
+    )
+    inv_resp = await ops.stop(GatewayStopControlRequest(action="inventory", conversation_id="conv_alice"))
+    assert "cached status" in inv_resp.text.lower()
+    assert "1m 35s ago" in inv_resp.text
+    assert "req_off_alice" in inv_resp.text
+    assert "Lead" in inv_resp.text
+    assert "req_off_bob" not in inv_resp.text
+
+    obj_resp = await ops.stop(GatewayStopControlRequest(action="list_objectives", conversation_id="conv_alice"))
+    assert "cached objectives" in obj_resp.text.lower()
+    assert "1m 35s ago" in obj_resp.text
+    assert "Alice Offline Obj" in obj_resp.text
+    assert "Bob Offline Obj" not in obj_resp.text
+
+    cancel_resp = await ops.stop(
+        GatewayStopControlRequest(action="cancel", target_task_id="task_off_alice", conversation_id="conv_alice")
+    )
+    assert "cached status" not in cancel_resp.text.lower()
+    assert "team_services offline" in cancel_resp.text
+
+
+def test_c03_verified_meta_team_view_scope_ignores_unverified_meta_fields() -> None:
+    """C03: verified_meta_team_view_scope returns (None, None) when meta has no valid signed authority token."""
+
+    from custom_agents.access_runtime import verified_meta_team_view_scope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.enums import MessageMetaType
+
+    spoofed_meta = MessageMeta(
+        message_type=MessageMetaType.REQUEST,
+        correlation_id="corr_spoof",
+        gateway_context=GatewayContext(
+            canonical_user_id=_PERSON_ALICE_ID,
+            chat_id="chat-secret-999",
+            user_id="alice_raw",
+        ),
+    )
+    fake_agent = type("FakeAgent", (), {"team_id": TEAM})()
+    assert verified_meta_team_view_scope(fake_agent, spoofed_meta) == (None, None)
+
+
+
+

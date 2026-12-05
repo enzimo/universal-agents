@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -527,6 +527,14 @@ def _render_objective_control_chat_text(
     return "\n".join(lines) if lines else result.message
 
 
+class GatewayOfflineOperationalStatusCache(Protocol):
+    """Runtime-neutral read-only cache port for offline cached status (C09)."""
+
+    def render_offline_inventory(self, person_ref: str | None) -> str | None: ...
+
+    def render_offline_objectives(self, person_ref: str | None) -> str | None: ...
+
+
 class GatewayOperationalControlApplication:
     """Own stop/objective/debug control targeting, persistence, exchange, and rendering."""
 
@@ -544,6 +552,8 @@ class GatewayOperationalControlApplication:
         private_authorizer: GatewayPrivateResourceAuthorizer | None = None,
         delivery_refs: GatewayDeliveryRefLookup | None = None,
         blobs: Any | None = None,
+        team_view_cache: GatewayOfflineOperationalStatusCache | None = None,
+        person_ref_resolver: Callable[[str], str | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -557,7 +567,27 @@ class GatewayOperationalControlApplication:
         self._private_authorizer = private_authorizer
         self._delivery_refs = delivery_refs
         self._blobs = blobs
+        self._team_view_cache = team_view_cache
+        self._person_ref_resolver = person_ref_resolver
         self._logger = logger or logging.getLogger(__name__)
+
+    def _offline_cached_read_text(
+        self, action: str, canonical_user_id: str | None
+    ) -> str | None:
+        if self._team_view_cache is None or not canonical_user_id:
+            return None
+        if action not in {"inventory", "list_objectives"}:
+            return None
+        person_ref = (
+            self._person_ref_resolver(canonical_user_id)
+            if self._person_ref_resolver is not None
+            else None
+        )
+        if not person_ref:
+            return None
+        if action == "inventory":
+            return self._team_view_cache.render_offline_inventory(person_ref)
+        return self._team_view_cache.render_offline_objectives(person_ref)
 
     def _authorize_private(
         self,
@@ -737,6 +767,18 @@ class GatewayOperationalControlApplication:
                 resolved.correlation_id,
                 request.action,
             )
+            cached_text = self._offline_cached_read_text(request.action, person.canonical_user_id)
+            if cached_text is not None:
+                await asyncio.to_thread(
+                    self._requests.update_status, resolved.correlation_id, "completed"
+                )
+                return self._local_responses.create(
+                    text=cached_text,
+                    message_type="runtime_work_control",
+                    correlation_id=resolved.correlation_id,
+                    conversation_id=resolved.conversation_id,
+                    task_id=request.target_task_id,
+                )
             await asyncio.to_thread(
                 self._requests.update_status, resolved.correlation_id, "timed_out"
             )
@@ -756,6 +798,18 @@ class GatewayOperationalControlApplication:
                 resolved.session_key,
                 request.action,
             )
+            cached_text = self._offline_cached_read_text(request.action, person.canonical_user_id)
+            if cached_text is not None:
+                await asyncio.to_thread(
+                    self._requests.update_status, resolved.correlation_id, "completed"
+                )
+                return self._local_responses.create(
+                    text=cached_text,
+                    message_type="runtime_work_control",
+                    correlation_id=resolved.correlation_id,
+                    conversation_id=resolved.conversation_id,
+                    task_id=request.target_task_id,
+                )
             await asyncio.to_thread(
                 self._requests.update_status,
                 resolved.correlation_id,
@@ -794,6 +848,22 @@ class GatewayOperationalControlApplication:
                 request.action,
                 exc,
             )
+            cached_text = (
+                None
+                if isinstance(exc, TeamCommandRefused)
+                else self._offline_cached_read_text(request.action, person.canonical_user_id)
+            )
+            if cached_text is not None:
+                await asyncio.to_thread(
+                    self._requests.update_status, resolved.correlation_id, "completed"
+                )
+                return self._local_responses.create(
+                    text=cached_text,
+                    message_type="runtime_work_control",
+                    correlation_id=resolved.correlation_id,
+                    conversation_id=resolved.conversation_id,
+                    task_id=request.target_task_id,
+                )
             await asyncio.to_thread(
                 self._requests.update_status,
                 resolved.correlation_id,
