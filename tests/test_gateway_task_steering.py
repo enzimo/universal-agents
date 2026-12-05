@@ -1383,8 +1383,9 @@ async def test_unverifiable_gateway_context_refusal_stays_held_and_blocks_later_
 @pytest.mark.asyncio
 async def test_signed_stale_not_found_from_real_lead_returns_not_started_and_retry_settles(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C04c: signed STALE/TARGET_TASK_NOT_FOUND returns NOT_STARTED and keeps held; retry after admission settles."""
+    """C04c + C10: signed STALE/TARGET_TASK_NOT_FOUND returns NOT_STARTED and keeps held; retry settles, both logging ignored_count=0."""
     harness = _RealLeadGatewayHarness(tmp_path)
     # Point the running request at a task the lead has not admitted yet.
     not_yet_task = "task_queued_not_admitted"
@@ -1399,7 +1400,9 @@ async def test_signed_stale_not_found_from_real_lead_returns_not_started_and_ret
         run_state=RUN_STATE_RUNNING,
     )
 
-    reply = await harness.send_guidance("Wait for admission.")
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        reply = await harness.send_guidance("Wait for admission.")
     assert harness.lead_replies[-1].msg_content.status is TaskSteeringStatus.STALE
     assert (
         harness.lead_replies[-1].msg_content.status_code
@@ -1408,6 +1411,11 @@ async def test_signed_stale_not_found_from_real_lead_returns_not_started_and_ret
     assert harness.lead_replies[-1].msg_content.status_proof is not None
     assert reply.text == NOT_STARTED_TEXT
     assert harness.gateway.request_repository.get_held_guidance(reply.correlation_id) is not None
+    assert any(
+        "event=gateway_guidance_held" in record.getMessage()
+        and "ignored_count=0" in record.getMessage()
+        for record in caplog.records
+    )
 
     # Once the lead admits the task, retry_held settles the held guidance as ACCEPTED.
     assert harness.manager.add_task(
@@ -1420,11 +1428,18 @@ async def test_signed_stale_not_found_from_real_lead_returns_not_started_and_ret
         MessageMeta(msg_correlation_id="corr_running", conversation_id=harness.conversation_id),
         owner_person_id=harness.owner_id,
     )
-    await harness.gateway._thread_guidance.retry_held()
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await harness.gateway._thread_guidance.retry_held()
     assert harness.lead_replies[-1].msg_content.status is TaskSteeringStatus.ACCEPTED
     assert harness.lead_replies[-1].msg_content.status_proof is not None
     assert harness.gateway.request_repository.get_held_guidance(reply.correlation_id) is None
     assert harness.gateway.state_store.get_request(reply.correlation_id).status == "accepted"
+    assert any(
+        "event=gateway_guidance_settled" in record.getMessage()
+        and "ignored_count=0" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

@@ -36,7 +36,19 @@ current ``manager_id``, ``held.correlation_id``, ``steering_context_id``,
 or forged replies are logged (``event=gateway_guidance_answer_ignored``) and
 ignored without settling the held copy; during an active wait attempt, the
 wait loop discards them and keeps waiting until a verified reply arrives or the
-attempt deadline (from ``loop.time()``) expires.
+attempt deadline (from ``loop.time()``) expires. Because a newer gateway ignores
+unsigned ``TaskSteering(STATUS)`` replies, the gateway and manager runtime must
+upgrade together (an older lead without status proofs leaves guidance held and
+blocks later messages until the request finishes).
+
+Known limit: a status proof binds the guidance message's correlation id,
+``steering_context_id``, ``target_task_id``, and status fields rather than a
+per-delivery nonce. Within a proof's 24-hour lifetime, another process on NATS
+could replay a genuine proof the lead signed on an earlier delivery of that same
+guidance message onto a later resend of the same message (for example, replaying
+an earlier ``STALE``/``TARGET_TASK_NOT_FOUND`` or ``REJECTED`` proof after the
+target task starts or settings change). The impact is bounded to replaying an
+outcome the lead genuinely signed for that exact message.
 """
 
 from __future__ import annotations
@@ -507,48 +519,29 @@ class GatewayThreadGuidance:
     async def _settle(self, held: HeldGuidanceRecord, attempt: _Attempt, *, notify: bool) -> None:
         status = _released_status(attempt)
         if status is None:
-            if attempt.ignored_count:
-                self._logger.info(
-                    "Guidance stays held for its running request. event=gateway_guidance_held "
-                    "correlation_id=%s target_correlation_id=%s reason=%s ignored_count=%d",
-                    held.correlation_id,
-                    held.target_correlation_id,
-                    attempt.outcome.value,
-                    attempt.ignored_count,
-                )
-            else:
-                self._logger.info(
-                    "Guidance stays held for its running request. event=gateway_guidance_held "
-                    "correlation_id=%s target_correlation_id=%s reason=%s",
-                    held.correlation_id,
-                    held.target_correlation_id,
-                    attempt.outcome.value,
-                )
+            self._logger.info(
+                "Guidance stays held for its running request. event=gateway_guidance_held "
+                "correlation_id=%s target_correlation_id=%s reason=%s ignored_count=%d",
+                held.correlation_id,
+                held.target_correlation_id,
+                attempt.outcome.value,
+                attempt.ignored_count,
+            )
             return
         released = await asyncio.to_thread(
             self._requests.release_guidance, held.correlation_id, status=status
         )
         if not released:
             return  # Another answer or process settled it first.
-        if attempt.ignored_count:
-            self._logger.info(
-                "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
-                "target_correlation_id=%s outcome=%s status=%s ignored_count=%d",
-                held.correlation_id,
-                held.target_correlation_id,
-                attempt.outcome.value,
-                status,
-                attempt.ignored_count,
-            )
-        else:
-            self._logger.info(
-                "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
-                "target_correlation_id=%s outcome=%s status=%s",
-                held.correlation_id,
-                held.target_correlation_id,
-                attempt.outcome.value,
-                status,
-            )
+        self._logger.info(
+            "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
+            "target_correlation_id=%s outcome=%s status=%s ignored_count=%d",
+            held.correlation_id,
+            held.target_correlation_id,
+            attempt.outcome.value,
+            status,
+            attempt.ignored_count,
+        )
         if notify and attempt.outcome != GuidanceDelivery.ACCEPTED:
             await self._notify(held, self._unused_notice(held, attempt))
 

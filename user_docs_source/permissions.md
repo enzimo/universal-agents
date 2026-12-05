@@ -812,7 +812,10 @@ checks the following, whether authorization is on or off:
 2. **Who the task works for.** When the gateway accepts a request, it signs a
    record of the person and their current team roles (a *signed task
    context*). The manager's scheduler signs one for each scheduled run's
-   owner. Delegated tasks carry the record unchanged, so a later step cannot
+   owner, and the manager runtime also uses that same scheduler key (under its
+   own signature domain) to sign the team lead's guidance status replies so the
+   gateway can verify them with `ACCESS_CONTEXT_VERIFY_KEYS`. Delegated tasks
+   carry the record unchanged, so a later step cannot
    change whom the work is for. The broker refuses a request whose record is
    missing, forged, or names a different person. The signing keys
    (`ACCESS_GATEWAY_SIGNING_KEY`, `ACCESS_SCHEDULER_SIGNING_KEY`,

@@ -143,10 +143,32 @@ sides of every action: **the agent side and the person the task works for.**
   unsigned message fields or model text. Proactive guidance sent to a person's
   top-level task—with or without attachments—requires a gateway-signed context
   bound to that task, conversation, and message (`task_guidance_access` and
-  `steering_context_id`); because `steering_context_id` binds the guidance key,
-  text, replied message, and files on both sides, the gateway and every
-  team-lead runtime must run the same build (upgrade them together rather than
-  running mixed builds). Incoming task requests arrive with no trusted
+  `steering_context_id`). In return, the gateway settles held guidance only on a
+  `TaskSteering(STATUS)` reply carrying a `SignedGuidanceStatusProofV1`
+  (`TaskSteering.status_proof`) signed by the manager runtime's existing
+  scheduler key (`ACCESS_SCHEDULER_SIGNING_KEY`, issuer `scheduler`, dedicated
+  domain `ua-guidance-status-v1`, verified with `ACCESS_CONTEXT_VERIFY_KEYS`)
+  and bound to the current `manager_id`, `correlation_id`,
+  `steering_context_id`, `target_task_id`, and exact status fields; reusing the
+  manager-only scheduler key adds no new secret and keeps signing keys out of
+  worker agent processes. To stop another process from using the team lead as a
+  signing oracle against held guidance, the lead signs a status proof only when
+  the incoming guidance passes `access_control.ownership.guidance_message_intact`
+  against its verified gateway context (genuine gateway-signed refusals still
+  get a valid proof, while forged, stripped, or unverifiable copies get an
+  unsigned reply and a warning log). Unverified replies are logged and ignored
+  without settling the held copy; the gateway wait loop discards them until a
+  verified reply arrives or its `loop.time()` deadline expires. Known limit:
+  status proofs bind the guidance message rather than a per-delivery nonce, so
+  within a proof's 24-hour lifetime another NATS process can replay a genuine
+  proof the lead signed on an earlier delivery of that same message onto a later
+  retry of the same message (bounded to an outcome the lead genuinely signed for
+  that exact message). Because `steering_context_id` binds the guidance key,
+  text, replied message, and files on both sides and the gateway requires signed
+  status proofs (leaving guidance held and blocking later messages if an older
+  lead sends unsigned replies), the gateway and every team-lead runtime must run
+  the same build (upgrade them together rather than running mixed builds).
+  Incoming task requests arrive with no trusted
   `execution_history` (any entries present are dropped at admission), and
   `written_by_this_task` keeps a task's own runtime events separate from
   bubbled subtask copies. `get_proposal_status` reports only proposals

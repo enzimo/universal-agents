@@ -636,7 +636,10 @@ it, so the broker knows which process is calling; the broker never accepts the
 plain value. A gateway or agent started by hand makes its own token at start. The internal credentials step also writes the
 task-context signing keys (`ACCESS_GATEWAY_SIGNING_KEY`,
 `ACCESS_SCHEDULER_SIGNING_KEY`, `ACCESS_CONTEXT_VERIFY_KEYS`), which sign the
-record of whom each task works for. Do not edit them. The signing keys can also
+record of whom each task works for; the manager runtime also uses
+`ACCESS_SCHEDULER_SIGNING_KEY` under its own domain to sign the team lead's
+guidance status replies, which the gateway verifies with
+`ACCESS_CONTEXT_VERIFY_KEYS`. Do not edit them. The signing keys can also
 come from Docker secrets (`ACCESS_GATEWAY_SIGNING_KEY_FILE`,
 `ACCESS_SCHEDULER_SIGNING_KEY_FILE`); the supervisor derives the verification
 keys from them. See
