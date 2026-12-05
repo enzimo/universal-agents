@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
 from custom_agents.task_records import TaskInfo
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskAnswer
+from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskAnswer, written_by_this_task
 from custom_messages.enums import ExecutionPlanItemStatus, ExecutionUnknownStatus, MessageMetaType, ObjectiveEventType, PlanActionStatus, PlanActionType, PlanStatus, PlanStepFailurePolicy, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
 from custom_messages.records.objectives import ObjectiveRecord
 from custom_messages.records.plans import PlanActionRecord, PlanRecord, PlanStepRecord
@@ -1188,69 +1188,416 @@ class PlanCoordinator:
             agent_id=agent_id,
         )
 
-    def merge_plan_step_result_and_continue(
-        self,
-        step_task_id: str,
-        terminal_state: ProgressState,
-        timestamp: str,
+    @staticmethod
+    def _find_plan_action(
+        plan: Optional[PlanRecord],
+        action_type: PlanActionType,
         *,
+        related_task_id: Optional[str] = None,
+        recovery_task_id: Optional[str] = None,
+        plan_step_id: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> Optional[PlanActionRecord]:
+        if plan is None:
+            return None
+        checks = (
+            ("action_type", action_type),
+            ("related_task_id", related_task_id),
+            ("recovery_task_id", recovery_task_id),
+            ("plan_step_id", plan_step_id),
+            ("reason", reason),
+        )
+        for action in plan.plan_actions:
+            if all(expected is None or getattr(action, attr) == expected for attr, expected in checks):
+                return action
+        return None
+
+    def _record_plan_action_once(
+        self,
+        plan_id: str,
+        root_task_id: str,
+        action_type: PlanActionType,
+        summary: str,
+        *,
+        context: str,
+        status: PlanActionStatus = PlanActionStatus.RECORDED,
+        reason: Optional[str] = None,
+        related_task_id: Optional[str] = None,
+        recovery_task_id: Optional[str] = None,
+        plan_step_id: Optional[str] = None,
+        branch_id: Optional[str] = None,
+        user_visible: bool = False,
+        details: Optional[Dict[str, Any]] = None,
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        link = self.plan_state.plan_step_task_links.get(step_task_id)
-        if link is None:
-            return None
-        if link.completed_at is not None or link.status != "active":
-            return None
-        step_info = self.operations.get_task_info(step_task_id)
-        if step_info is None:
-            self._logger.warning("Cannot merge plan-step task %s because it is no longer active.", step_task_id)
-            return None
-        root_info = self.operations.get_task_info(link.root_task_id)
-        plan = self.get_plan(link.plan_id)
-        if root_info is None or plan is None:
-            link.status = "skipped_missing_root_or_plan"
-            link.completed_at = timestamp
+        timestamp: Optional[str] = None,
+        match_reason: bool = False,
+    ) -> Optional[PlanActionRecord]:
+        """Record a plan action at most once per matching key; raise if persisting fails."""
+        plan = self.get_plan(plan_id)
+        existing = self._find_plan_action(
+            plan,
+            action_type,
+            related_task_id=related_task_id,
+            recovery_task_id=recovery_task_id,
+            plan_step_id=plan_step_id,
+            reason=reason if match_reason else None,
+        )
+        if existing is not None:
+            return existing
+        action = self.record_plan_action(
+            root_task_id,
+            action_type,
+            summary,
+            status=status,
+            reason=reason,
+            related_task_id=related_task_id,
+            recovery_task_id=recovery_task_id,
+            plan_step_id=plan_step_id,
+            branch_id=branch_id,
+            user_visible=user_visible,
+            details=details,
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
+        return self._require_plan_action(plan, action, context=context)
+
+    def _record_plan_progress_notice_once(
+        self,
+        plan_id: str,
+        root_task_id: str,
+        summary: str,
+        *,
+        context: str,
+        reason: Optional[str] = None,
+        related_task_id: Optional[str] = None,
+        plan_step_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        agent_name: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        timestamp: Optional[str] = None,
+    ) -> Optional[PlanActionRecord]:
+        return self._record_plan_action_once(
+            plan_id,
+            root_task_id,
+            PlanActionType.USER_NOTICE,
+            summary,
+            context=context,
+            status=PlanActionStatus.COMPLETED,
+            reason=reason,
+            related_task_id=related_task_id,
+            plan_step_id=plan_step_id,
+            user_visible=True,
+            details={"notice_type": "plan_progress", **(details or {})},
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+            match_reason=True,
+        )
+
+    @staticmethod
+    def _has_root_plan_step_history(
+        root_info: TaskInfo, *, step_task_id: str, step_id: str
+    ) -> bool:
+        for entry in list(getattr(root_info.task, "execution_history", None) or []):
+            if not written_by_this_task(entry):
+                continue
+            if (
+                entry.entry_type == TaskHistoryType.PLAN_EVENT
+                and entry.related_task_id == step_task_id
+                and entry.plan_step_id == step_id
+                and (entry.details or {}).get("action") == "plan_step_result_merged"
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _has_original_recovery_history(
+        original_info: TaskInfo, *, recovery_task_id: str
+    ) -> bool:
+        for entry in list(getattr(original_info.task, "execution_history", None) or []):
+            if not written_by_this_task(entry):
+                continue
+            if (
+                entry.entry_type == TaskHistoryType.PLAN_EVENT
+                and (entry.details or {}).get("recovery_task_id") == recovery_task_id
+            ):
+                return True
+        return False
+
+    def _require_save_plan(self, plan: PlanRecord, *, context: str) -> None:
+        if not self._save_plan(plan):
+            raise RuntimeError(f"Failed to persist plan {plan.plan_id} during {context}.")
+
+    def _require_plan_action(
+        self,
+        plan: Optional[PlanRecord],
+        action: Optional[PlanActionRecord],
+        *,
+        context: str,
+    ) -> Optional[PlanActionRecord]:
+        if self.operations.plans_enabled() and plan is not None and action is None:
+            raise RuntimeError(
+                f"Failed to persist plan action for plan {plan.plan_id} during {context}."
+            )
+        return action
+
+    def _commit_plan_step_link(
+        self, link: PlanStepTaskLink, status: str, timestamp: str
+    ) -> None:
+        previous_status = link.status
+        previous_completed_at = link.completed_at
+        link.status = status
+        link.completed_at = timestamp
+        try:
             self.operations.persist_runtime_state()
-            return {"step_task_id": step_task_id, "merge_status": link.status}
+        except Exception:
+            link.status = previous_status
+            link.completed_at = previous_completed_at
+            raise
 
-        target_step = next((step for step in plan.plan_steps if step.step_id == link.step_id), None)
-        if target_step is None:
-            link.status = "skipped_missing_step"
-            link.completed_at = timestamp
+    def _commit_recovery_link(
+        self, link: RecoveryTaskLink, merge_status: str, timestamp: str
+    ) -> None:
+        previous_merge_status = link.merge_status
+        previous_merged_at = link.merged_at
+        link.merge_status = merge_status
+        link.merged_at = timestamp
+        try:
             self.operations.persist_runtime_state()
-            return {"step_task_id": step_task_id, "merge_status": link.status}
+        except Exception:
+            link.merge_status = previous_merge_status
+            link.merged_at = previous_merged_at
+            raise
 
-        result_summary = self._build_plan_step_result_summary(step_info.task, terminal_state)
-        resumed = False
-        next_step_info = None
-        recovery_task_started = False
-        selected_policy: Optional[PlanStepFailurePolicy] = None
+    def _resume_plan_root_as_partial(self, root_info: TaskInfo, timestamp: str) -> bool:
+        if root_info.state in {
+            ProgressState.COMPLETED,
+            ProgressState.FAILED,
+            ProgressState.CANCELLED,
+            ProgressState.ABANDONED,
+        }:
+            return False
+        if root_info.state != ProgressState.PARTIAL:
+            self.operations.update_main_task_state(
+                root_info.task.task_id, ProgressState.PARTIAL, timestamp
+            )
+        return self.operations.enqueue_task(root_info.task.task_id, front=True)
 
-        if "objective_work_session_yield" in list(getattr(step_info.task, "errors", None) or []):
-            target_step.status = ExecutionPlanItemStatus.PLANNED
-            target_step.status_detail = "Checkpointed at the bounded Objective work-session boundary."
-            target_step.current_step_task_id = None
-            target_step.failure_type = None
-            target_step.failure_summary = None
-            target_step.last_failure_policy = None
-            target_step.updated_at = timestamp
-            plan.current_focus = target_step.title
+    def _sync_existing_step_task_to_plan(
+        self,
+        plan: PlanRecord,
+        step: PlanStepRecord,
+        *,
+        step_task_id: str,
+        root_task_id: str,
+        timestamp: str,
+    ) -> None:
+        """Finish syncing a follow-up step task created in snapshot state before plan save."""
+        if step_task_id not in step.step_task_ids:
+            step.status = ExecutionPlanItemStatus.IN_PROGRESS
+            step.status_detail = "Internal manager step task is queued."
+            step.current_step_task_id = step_task_id
+            step.step_task_ids.append(step_task_id)
+            step.attempt_count = max(int(step.attempt_count or 0), 0) + 1
+            step.updated_at = timestamp
             plan.updated_at = timestamp
-            link.status = "checkpointed_for_next_work_session"
-            link.completed_at = timestamp
-            self._save_plan(plan)
-            resumed = self._resume_checkpointed_plan_root(plan, root_info, timestamp)
-            self.operations.persist_runtime_state()
-            return {
-                "step_task_id": step_task_id,
-                "merge_status": link.status,
-                "plan_id": plan.plan_id,
-                "plan_step_id": target_step.step_id,
-                "resumed_root": resumed,
-            }
+            plan.related_task_ids = self._related_task_ids_for_plan(plan.plan_id, plan)
+            self._require_save_plan(plan, context="plan_step_followup_sync")
+        latest = self.get_plan(plan.plan_id) or plan
+        if (
+            self._find_plan_action(
+                latest,
+                PlanActionType.PLAN_STEP_STARTED,
+                related_task_id=step_task_id,
+                plan_step_id=step.step_id,
+            )
+            is None
+        ):
+            action = self.record_plan_action(
+                root_task_id,
+                PlanActionType.PLAN_STEP_STARTED,
+                f"Started plan step: {step.title}",
+                status=PlanActionStatus.ACTIVE,
+                plan_step_id=step.step_id,
+                related_task_id=step_task_id,
+                user_visible=False,
+                details={"step_order": step.order_index},
+                agent_name=self.identity.owner_agent_name,
+                agent_id=self.identity.owner_agent_id,
+                timestamp=timestamp,
+            )
+            self._require_plan_action(latest, action, context="plan_step_started_sync")
 
-        if terminal_state == ProgressState.COMPLETED:
+    def _existing_retry_step_task(
+        self,
+        plan: PlanRecord,
+        target_step: PlanStepRecord,
+        link: PlanStepTaskLink,
+        timestamp: str,
+    ) -> Optional[str]:
+        """Return an already-created retry task id for ``link`` (snapshot first, plan second)."""
+        prior_ids: set[str] = set()
+        later_ids: list[str] = []
+        if link.step_task_id in target_step.step_task_ids:
+            idx = target_step.step_task_ids.index(link.step_task_id)
+            prior_ids = set(target_step.step_task_ids[:idx])
+            later_ids = list(target_step.step_task_ids[idx + 1 :])
+
+        for other in self.plan_state.plan_step_task_links.values():
+            if (
+                other.plan_id != link.plan_id
+                or other.step_id != link.step_id
+                or other.step_task_id == link.step_task_id
+                or other.step_task_id in prior_ids
+            ):
+                continue
+            if link.created_at and other.created_at and other.created_at < link.created_at:
+                continue
+            self._sync_existing_step_task_to_plan(
+                plan,
+                target_step,
+                step_task_id=other.step_task_id,
+                root_task_id=link.root_task_id,
+                timestamp=timestamp,
+            )
+            return other.step_task_id
+
+        if later_ids:
+            return later_ids[-1]
+        if (
+            target_step.current_step_task_id
+            and target_step.current_step_task_id != link.step_task_id
+            and target_step.current_step_task_id not in prior_ids
+        ):
+            return target_step.current_step_task_id
+        return None
+
+    @staticmethod
+    def _is_later_plan_step(target_step: PlanStepRecord, candidate: PlanStepRecord) -> bool:
+        return candidate.step_id != target_step.step_id and (
+            candidate.order_index > target_step.order_index
+            or target_step.step_id in candidate.depends_on_step_ids
+        )
+
+    def _existing_next_step_task(
+        self,
+        plan: PlanRecord,
+        target_step: PlanStepRecord,
+        link: PlanStepTaskLink,
+        timestamp: str,
+    ) -> Optional[str]:
+        """Return an already-created next-step task id after ``link`` (snapshot first, plan second)."""
+        steps_by_id = {step.step_id: step for step in plan.plan_steps}
+        for other in self.plan_state.plan_step_task_links.values():
+            other_step = steps_by_id.get(other.step_id)
+            if (
+                other.plan_id != link.plan_id
+                or other.step_task_id == link.step_task_id
+                or other_step is None
+                or not self._is_later_plan_step(target_step, other_step)
+            ):
+                continue
+            if link.created_at and other.created_at and other.created_at < link.created_at:
+                continue
+            self._sync_existing_step_task_to_plan(
+                plan,
+                other_step,
+                step_task_id=other.step_task_id,
+                root_task_id=link.root_task_id,
+                timestamp=timestamp,
+            )
+            return other.step_task_id
+
+        for other_step in plan.plan_steps:
+            if not self._is_later_plan_step(target_step, other_step):
+                continue
+            if other_step.status == ExecutionPlanItemStatus.IN_PROGRESS or other_step.step_task_ids:
+                return other_step.current_step_task_id or other_step.step_task_ids[-1]
+        return None
+
+    def _existing_step_recovery_task(
+        self,
+        plan: PlanRecord,
+        link: PlanStepTaskLink,
+        *,
+        timestamp: str,
+        agent_name: Optional[str],
+        agent_id: Optional[str],
+    ) -> Optional[str]:
+        """Return an already-created isolated recovery task id for ``link`` (snapshot first, plan second)."""
+        for rlink in self.plan_state.recovery_links.values():
+            if (
+                rlink.original_plan_id == link.plan_id
+                and rlink.affected_step_id == link.step_id
+                and rlink.affected_subtask_id == link.step_task_id
+            ):
+                if (
+                    self._find_plan_action(
+                        plan,
+                        PlanActionType.START_ISOLATED_RECOVERY,
+                        recovery_task_id=rlink.recovery_task_id,
+                    )
+                    is None
+                ):
+                    action = self.record_plan_action(
+                        link.root_task_id,
+                        PlanActionType.START_ISOLATED_RECOVERY,
+                        f"Started isolated recovery: {rlink.failure_summary}",
+                        status=PlanActionStatus.ACTIVE,
+                        reason=rlink.failure_type,
+                        related_task_id=link.step_task_id,
+                        recovery_task_id=rlink.recovery_task_id,
+                        plan_step_id=link.step_id,
+                        branch_id=rlink.branch_id,
+                        user_visible=False,
+                        details={
+                            "failure_type": rlink.failure_type,
+                            "failure_summary": rlink.failure_summary,
+                            "affected_step_id": link.step_id,
+                            "affected_subtask_id": link.step_task_id,
+                            "recovery_task_id": rlink.recovery_task_id,
+                            "branch_id": rlink.branch_id,
+                            "policy": PlanStepFailurePolicy.START_ISOLATED_RECOVERY.value,
+                            "source": "plan_step_failure_policy",
+                        },
+                        agent_name=agent_name,
+                        agent_id=agent_id,
+                        timestamp=timestamp,
+                    )
+                    self._require_plan_action(plan, action, context="isolated_recovery_start_sync")
+                return rlink.recovery_task_id
+
+        existing = self._find_plan_action(
+            plan,
+            PlanActionType.START_ISOLATED_RECOVERY,
+            related_task_id=link.step_task_id,
+            plan_step_id=link.step_id,
+        )
+        if existing is not None:
+            return existing.recovery_task_id or existing.action_id
+        return None
+
+    def _merge_completed_plan_step(
+        self,
+        *,
+        link: PlanStepTaskLink,
+        plan: PlanRecord,
+        target_step: PlanStepRecord,
+        root_info: TaskInfo,
+        result_summary: str,
+        timestamp: str,
+        agent_name: Optional[str],
+        agent_id: Optional[str],
+    ) -> tuple[bool, bool]:
+        """Record a completed plan step and enqueue the next step if runnable."""
+        step_task_id = link.step_task_id
+        if (
+            target_step.status != ExecutionPlanItemStatus.COMPLETED
+            or target_step.current_step_task_id == step_task_id
+            or target_step.result_summary != result_summary
+        ):
             target_step.status = ExecutionPlanItemStatus.COMPLETED
             target_step.status_detail = "Internal step task completed."
             target_step.result_summary = result_summary
@@ -1259,12 +1606,13 @@ class PlanCoordinator:
             target_step.last_failure_policy = None
             target_step.current_step_task_id = None
             target_step.updated_at = timestamp
-            link.status = "completed"
-            link.completed_at = timestamp
             plan.current_focus = target_step.title
             plan.updated_at = timestamp
-            self._save_plan(plan)
+            self._require_save_plan(plan, context="plan_step_completed")
 
+        if not self._has_root_plan_step_history(
+            root_info, step_task_id=step_task_id, step_id=target_step.step_id
+        ):
             self.operations.append_history_entry(
                 link.root_task_id,
                 f"Plan step completed: {target_step.title}. Result: {result_summary}",
@@ -1277,63 +1625,140 @@ class PlanCoordinator:
                 related_task_id=step_task_id,
                 plan_step_id=target_step.step_id,
                 tracks_to_plan=True,
-                details={"action": "plan_step_result_merged", "terminal_state": terminal_state.value},
+                details={"action": "plan_step_result_merged", "terminal_state": ProgressState.COMPLETED.value},
             )
-            self.record_plan_action(
-                link.root_task_id,
-                PlanActionType.PLAN_STEP_COMPLETED,
-                f"Completed plan step: {target_step.title}",
-                status=PlanActionStatus.COMPLETED,
-                related_task_id=step_task_id,
-                plan_step_id=target_step.step_id,
-                user_visible=False,
-                details={"terminal_state": terminal_state.value},
-                agent_name=agent_name,
-                agent_id=agent_id,
-                timestamp=timestamp,
-            )
-            self._record_plan_progress_notice(
-                link.root_task_id,
-                f"Plan milestone completed: {target_step.title}",
-                reason="plan_step_completed",
-                related_task_id=step_task_id,
-                plan_step_id=target_step.step_id,
-                details={"terminal_state": terminal_state.value, "result_summary": result_summary},
-                agent_name=agent_name,
-                agent_id=agent_id,
-                timestamp=timestamp,
-            )
+        self._record_plan_action_once(
+            link.plan_id,
+            link.root_task_id,
+            PlanActionType.PLAN_STEP_COMPLETED,
+            f"Completed plan step: {target_step.title}",
+            context="plan_step_completed_action",
+            status=PlanActionStatus.COMPLETED,
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            details={"terminal_state": ProgressState.COMPLETED.value},
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
+        self._record_plan_progress_notice_once(
+            link.plan_id,
+            link.root_task_id,
+            f"Plan milestone completed: {target_step.title}",
+            context="plan_step_completed_notice",
+            reason="plan_step_completed",
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            details={"terminal_state": ProgressState.COMPLETED.value, "result_summary": result_summary},
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
+        latest_plan = self.get_plan(link.plan_id) or plan
+        if self._existing_next_step_task(latest_plan, target_step, link, timestamp) is not None:
+            return True, False
+        next_step_info = self._enqueue_next_plan_step_task(
+            latest_plan, root_task_info=root_info, timestamp=timestamp
+        )
+        if next_step_info is not None:
+            return True, False
+        resumed = self._resume_checkpointed_plan_root(
+            self.get_plan(link.plan_id) or latest_plan, root_info, timestamp
+        )
+        return False, resumed
 
-            latest_plan = self.get_plan(link.plan_id) or plan
-            next_step_info = self._enqueue_next_plan_step_task(
-                latest_plan,
-                root_task_info=root_info,
-                timestamp=timestamp,
+    def _resolve_plan_step_failure_decision(
+        self,
+        *,
+        plan: PlanRecord,
+        target_step: PlanStepRecord,
+        step_info: TaskInfo,
+        terminal_state: ProgressState,
+        result_summary: str,
+    ) -> tuple[str, PlanStepFailurePolicy]:
+        existing = self._find_plan_action(
+            plan,
+            PlanActionType.RECORD_FAILURE,
+            related_task_id=step_info.task.task_id,
+            plan_step_id=target_step.step_id,
+        )
+        if existing is not None:
+            details = existing.details or {}
+            failure_type = str(
+                details.get("failure_type")
+                or existing.reason
+                or self._classify_plan_step_failure(step_info.task, terminal_state, result_summary)
             )
-            if next_step_info is None:
-                resumed = self._resume_checkpointed_plan_root(
-                    self.get_plan(link.plan_id) or latest_plan, root_info, timestamp,
+            raw_policy = details.get("failure_policy")
+            policy = (
+                PlanStepFailurePolicy(raw_policy)
+                if raw_policy
+                else self._resolve_plan_step_failure_policy(
+                    failure_type=failure_type, target_step=target_step
                 )
-        else:
-            failure_type = self._classify_plan_step_failure(step_info.task, terminal_state, result_summary)
+            )
+            return failure_type, policy
+        failure_type = self._classify_plan_step_failure(step_info.task, terminal_state, result_summary)
+        policy = self._resolve_plan_step_failure_policy(
+            failure_type=failure_type, target_step=target_step
+        )
+        return failure_type, policy
+
+    def _merge_failed_plan_step(
+        self,
+        *,
+        link: PlanStepTaskLink,
+        plan: PlanRecord,
+        target_step: PlanStepRecord,
+        step_info: TaskInfo,
+        root_info: TaskInfo,
+        terminal_state: ProgressState,
+        result_summary: str,
+        timestamp: str,
+        agent_name: Optional[str],
+        agent_id: Optional[str],
+    ) -> tuple[PlanStepFailurePolicy, bool, bool, bool]:
+        """Record a failed/cancelled plan step and apply its failure policy idempotently."""
+        step_task_id = link.step_task_id
+        failure_type, selected_policy = self._resolve_plan_step_failure_decision(
+            plan=plan,
+            target_step=target_step,
+            step_info=step_info,
+            terminal_state=terminal_state,
+            result_summary=result_summary,
+        )
+        existing_retry_id = (
+            self._existing_retry_step_task(plan, target_step, link, timestamp)
+            if selected_policy == PlanStepFailurePolicy.RETRY_STEP
+            else None
+        )
+        existing_recovery_id = (
+            self._existing_step_recovery_task(
+                plan, link, timestamp=timestamp, agent_name=agent_name, agent_id=agent_id
+            )
+            if selected_policy == PlanStepFailurePolicy.START_ISOLATED_RECOVERY
+            else None
+        )
+        if existing_retry_id is None and (
+            target_step.status != ExecutionPlanItemStatus.BLOCKED
+            or target_step.current_step_task_id == step_task_id
+            or target_step.last_failure_policy != selected_policy
+        ):
             target_step.status = ExecutionPlanItemStatus.BLOCKED
             target_step.status_detail = f"Internal step task ended in {terminal_state.value}."
             target_step.result_summary = result_summary
             target_step.failure_type = failure_type
             target_step.failure_summary = result_summary
-            selected_policy = self._resolve_plan_step_failure_policy(
-                failure_type=failure_type,
-                target_step=target_step,
-            )
             target_step.last_failure_policy = selected_policy
             target_step.current_step_task_id = None
             target_step.updated_at = timestamp
-            link.status = terminal_state.value
-            link.completed_at = timestamp
             plan.current_focus = target_step.title
             plan.updated_at = timestamp
-            self._save_plan(plan)
+            self._require_save_plan(plan, context="plan_step_failed")
 
+        if not self._has_root_plan_step_history(
+            root_info, step_task_id=step_task_id, step_id=target_step.step_id
+        ):
             self.operations.append_history_entry(
                 link.root_task_id,
                 f"Plan step failed: {target_step.title}. Failure type: {failure_type}. Result: {result_summary}",
@@ -1353,128 +1778,219 @@ class PlanCoordinator:
                     "failure_policy": selected_policy.value,
                 },
             )
-            self.record_plan_action(
-                link.root_task_id,
-                PlanActionType.PLAN_STEP_COMPLETED,
-                f"Failed plan step: {target_step.title}",
-                status=PlanActionStatus.FAILED,
-                reason=failure_type,
-                related_task_id=step_task_id,
-                plan_step_id=target_step.step_id,
-                user_visible=False,
-                details={"terminal_state": terminal_state.value, "failure_type": failure_type},
-                agent_name=agent_name,
-                agent_id=agent_id,
-                timestamp=timestamp,
-            )
-            self.record_plan_action(
-                link.root_task_id,
-                PlanActionType.RECORD_FAILURE,
-                f"Plan step failure policy selected: {selected_policy.value}",
-                status=PlanActionStatus.RECORDED,
-                reason=failure_type,
-                related_task_id=step_task_id,
-                plan_step_id=target_step.step_id,
-                user_visible=False,
-                details={
-                    "terminal_state": terminal_state.value,
-                    "failure_type": failure_type,
-                    "failure_summary": result_summary,
-                    "failure_policy": selected_policy.value,
-                    "attempt_count": target_step.attempt_count,
-                    "max_attempts": target_step.max_attempts,
-                },
-                agent_name=agent_name,
-                agent_id=agent_id,
-                timestamp=timestamp,
-            )
-            self._record_plan_progress_notice(
-                link.root_task_id,
-                f"Plan milestone failed: {target_step.title}. Failure type: {failure_type}. Next action: {selected_policy.value}.",
-                reason=failure_type,
-                related_task_id=step_task_id,
-                plan_step_id=target_step.step_id,
-                details={
-                    "terminal_state": terminal_state.value,
-                    "failure_type": failure_type,
-                    "failure_policy": selected_policy.value,
-                    "attempt_count": target_step.attempt_count,
-                    "max_attempts": target_step.max_attempts,
-                },
-                agent_name=agent_name,
-                agent_id=agent_id,
-                timestamp=timestamp,
-            )
+        self._record_plan_action_once(
+            link.plan_id,
+            link.root_task_id,
+            PlanActionType.PLAN_STEP_COMPLETED,
+            f"Failed plan step: {target_step.title}",
+            context="plan_step_failed_action",
+            status=PlanActionStatus.FAILED,
+            reason=failure_type,
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            details={"terminal_state": terminal_state.value, "failure_type": failure_type},
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
+        self._record_plan_action_once(
+            link.plan_id,
+            link.root_task_id,
+            PlanActionType.RECORD_FAILURE,
+            f"Plan step failure policy selected: {selected_policy.value}",
+            context="plan_step_record_failure",
+            status=PlanActionStatus.RECORDED,
+            reason=failure_type,
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            details={
+                "terminal_state": terminal_state.value,
+                "failure_type": failure_type,
+                "failure_summary": result_summary,
+                "failure_policy": selected_policy.value,
+                "attempt_count": target_step.attempt_count,
+                "max_attempts": target_step.max_attempts,
+            },
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
+        self._record_plan_progress_notice_once(
+            link.plan_id,
+            link.root_task_id,
+            f"Plan milestone failed: {target_step.title}. Failure type: {failure_type}. Next action: {selected_policy.value}.",
+            context="plan_step_failed_notice",
+            reason=failure_type,
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            details={
+                "terminal_state": terminal_state.value,
+                "failure_type": failure_type,
+                "failure_policy": selected_policy.value,
+                "attempt_count": target_step.attempt_count,
+                "max_attempts": target_step.max_attempts,
+            },
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
 
-            if selected_policy == PlanStepFailurePolicy.RETRY_STEP:
-                latest_plan = self.get_plan(link.plan_id) or plan
-                retry_step = next((step for step in latest_plan.plan_steps if step.step_id == link.step_id), target_step)
-                retry_step.status = ExecutionPlanItemStatus.PLANNED
-                retry_step.status_detail = f"Retrying after {failure_type}."
-                retry_step.current_step_task_id = None
-                retry_step.updated_at = timestamp
-                latest_plan.updated_at = timestamp
-                self._save_plan(latest_plan)
+        if selected_policy == PlanStepFailurePolicy.RETRY_STEP:
+            if existing_retry_id is not None:
+                return selected_policy, True, False, False
+            latest_plan = self.get_plan(link.plan_id) or plan
+            retry_step = next(
+                (step for step in latest_plan.plan_steps if step.step_id == link.step_id), target_step
+            )
+            retry_step.status = ExecutionPlanItemStatus.PLANNED
+            retry_step.status_detail = f"Retrying after {failure_type}."
+            retry_step.current_step_task_id = None
+            retry_step.updated_at = timestamp
+            latest_plan.updated_at = timestamp
+            self._require_save_plan(latest_plan, context="plan_step_retry_reset")
+            if root_info.state != ProgressState.WAITING:
                 self.operations.update_main_task_state(link.root_task_id, ProgressState.WAITING, timestamp)
-                next_step_info = self._enqueue_plan_step_task(
-                    latest_plan,
-                    retry_step,
-                    root_task_info=root_info,
-                    timestamp=timestamp,
-                )
-            elif selected_policy == PlanStepFailurePolicy.START_ISOLATED_RECOVERY:
+            next_info = self._enqueue_plan_step_task(
+                latest_plan, retry_step, root_task_info=root_info, timestamp=timestamp
+            )
+            return selected_policy, next_info is not None, False, False
+
+        if selected_policy == PlanStepFailurePolicy.START_ISOLATED_RECOVERY:
+            if existing_recovery_id is not None:
+                return selected_policy, False, True, False
+            if root_info.state != ProgressState.WAITING:
                 self.operations.update_main_task_state(link.root_task_id, ProgressState.WAITING, timestamp)
-                recovery_info = self._start_isolated_recovery_for_plan_step_failure(
-                    root_info=root_info,
-                    step_info=step_info,
-                    plan=self.get_plan(link.plan_id) or plan,
+            recovery_info = self._start_isolated_recovery_for_plan_step_failure(
+                root_info=root_info,
+                step_info=step_info,
+                plan=self.get_plan(link.plan_id) or plan,
+                target_step=target_step,
+                failure_type=failure_type,
+                result_summary=result_summary,
+                timestamp=timestamp,
+                agent_name=agent_name,
+                agent_id=agent_id,
+            )
+            if recovery_info is not None:
+                return selected_policy, False, True, False
+            resumed = self._resume_plan_root_as_partial(root_info, timestamp)
+            self._record_plan_action_once(
+                link.plan_id,
+                link.root_task_id,
+                PlanActionType.RESUME_TASK,
+                "Root task queued to replan because isolated recovery could not be started.",
+                context="plan_step_recovery_fallback_resume",
+                status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
+                reason="isolated_recovery_start_failed",
+                related_task_id=step_task_id,
+                plan_step_id=target_step.step_id,
+                details={"resume_enqueued": resumed, "failure_type": failure_type},
+                agent_name=agent_name,
+                agent_id=agent_id,
+                timestamp=timestamp,
+                match_reason=True,
+            )
+            return selected_policy, False, False, resumed
+
+        resumed = self._resume_plan_root_as_partial(root_info, timestamp)
+        return selected_policy, False, False, resumed
+
+    def merge_plan_step_result_and_continue(
+        self,
+        step_task_id: str,
+        terminal_state: ProgressState,
+        timestamp: str,
+        *,
+        agent_name: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        link = self.plan_state.plan_step_task_links.get(step_task_id)
+        if link is None or link.completed_at is not None or link.status != "active":
+            return None
+        step_info = self.operations.get_task_info(step_task_id)
+        if step_info is None:
+            self._logger.warning("Cannot merge plan-step task %s because it is no longer active.", step_task_id)
+            return None
+        root_info = self.operations.get_task_info(link.root_task_id)
+        plan = self.get_plan(link.plan_id)
+        if root_info is None or plan is None:
+            self._commit_plan_step_link(link, "skipped_missing_root_or_plan", timestamp)
+            return {"step_task_id": step_task_id, "merge_status": link.status}
+
+        target_step = next((step for step in plan.plan_steps if step.step_id == link.step_id), None)
+        if target_step is None:
+            self._commit_plan_step_link(link, "skipped_missing_step", timestamp)
+            return {"step_task_id": step_task_id, "merge_status": link.status}
+
+        result_summary = self._build_plan_step_result_summary(step_info.task, terminal_state)
+        if "objective_work_session_yield" in list(getattr(step_info.task, "errors", None) or []):
+            target_step.status = ExecutionPlanItemStatus.PLANNED
+            target_step.status_detail = "Checkpointed at the bounded Objective work-session boundary."
+            target_step.current_step_task_id = None
+            target_step.failure_type = None
+            target_step.failure_summary = None
+            target_step.last_failure_policy = None
+            target_step.updated_at = timestamp
+            plan.current_focus = target_step.title
+            plan.updated_at = timestamp
+            self._require_save_plan(plan, context="plan_step_yield")
+            resumed = self._resume_checkpointed_plan_root(plan, root_info, timestamp)
+            self._commit_plan_step_link(link, "checkpointed_for_next_work_session", timestamp)
+            return {
+                "step_task_id": step_task_id,
+                "merge_status": link.status,
+                "plan_id": plan.plan_id,
+                "plan_step_id": target_step.step_id,
+                "resumed_root": resumed,
+            }
+
+        recovery_task_started = False
+        selected_policy: Optional[PlanStepFailurePolicy] = None
+        if terminal_state == ProgressState.COMPLETED:
+            final_link_status = "completed"
+            next_step_enqueued, resumed = self._merge_completed_plan_step(
+                link=link,
+                plan=plan,
+                target_step=target_step,
+                root_info=root_info,
+                result_summary=result_summary,
+                timestamp=timestamp,
+                agent_name=agent_name,
+                agent_id=agent_id,
+            )
+        else:
+            final_link_status = terminal_state.value
+            selected_policy, next_step_enqueued, recovery_task_started, resumed = (
+                self._merge_failed_plan_step(
+                    link=link,
+                    plan=plan,
                     target_step=target_step,
-                    failure_type=failure_type,
+                    step_info=step_info,
+                    root_info=root_info,
+                    terminal_state=terminal_state,
                     result_summary=result_summary,
                     timestamp=timestamp,
                     agent_name=agent_name,
                     agent_id=agent_id,
                 )
-                recovery_task_started = recovery_info is not None
-                if recovery_info is None:
-                    self.operations.update_main_task_state(link.root_task_id, ProgressState.PARTIAL, timestamp)
-                    resumed = self.operations.enqueue_task(link.root_task_id, front=True)
-                    self.record_plan_action(
-                        link.root_task_id,
-                        PlanActionType.RESUME_TASK,
-                        "Root task queued to replan because isolated recovery could not be started.",
-                        status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
-                        reason="isolated_recovery_start_failed",
-                        related_task_id=step_task_id,
-                        plan_step_id=target_step.step_id,
-                        user_visible=False,
-                        details={"resume_enqueued": resumed, "failure_type": failure_type},
-                        agent_name=agent_name,
-                        agent_id=agent_id,
-                        timestamp=timestamp,
-                    )
-            else:
-                self.operations.update_main_task_state(link.root_task_id, ProgressState.PARTIAL, timestamp)
-                resumed = self.operations.enqueue_task(link.root_task_id, front=True)
+            )
 
+        latest_terminal_plan = self.get_plan(link.plan_id) or plan
         all_terminal = all(
-            step.status in {
-                ExecutionPlanItemStatus.COMPLETED,
-                ExecutionPlanItemStatus.DROPPED,
-            }
-            for step in (self.get_plan(link.plan_id) or plan).plan_steps
+            step.status in {ExecutionPlanItemStatus.COMPLETED, ExecutionPlanItemStatus.DROPPED}
+            for step in latest_terminal_plan.plan_steps
         )
-        if all_terminal:
-            latest_terminal_plan = self.get_plan(link.plan_id) or plan
+        if all_terminal and latest_terminal_plan.active_execution_task_id is not None:
             latest_terminal_plan.active_execution_task_id = None
             latest_terminal_plan.updated_at = timestamp
-            self._save_plan(latest_terminal_plan)
-        if terminal_state == ProgressState.COMPLETED and next_step_info is None and all_terminal:
-            self.operations.update_main_task_state(link.root_task_id, ProgressState.PARTIAL, timestamp)
-            resumed = self.operations.enqueue_task(link.root_task_id, front=True)
-            self._record_plan_progress_notice(
+            self._require_save_plan(latest_terminal_plan, context="plan_steps_terminal_clear")
+        if terminal_state == ProgressState.COMPLETED and not next_step_enqueued and all_terminal:
+            resumed = self._resume_plan_root_as_partial(root_info, timestamp)
+            self._record_plan_progress_notice_once(
+                link.plan_id,
                 link.root_task_id,
                 "All runtime plan milestones are complete. Preparing the final response.",
+                context="plan_steps_terminal_notice",
                 reason="plan_steps_terminal",
                 related_task_id=step_task_id,
                 plan_step_id=target_step.step_id,
@@ -1483,44 +1999,48 @@ class PlanCoordinator:
                 agent_id=agent_id,
                 timestamp=timestamp,
             )
-            self.record_plan_action(
+            self._record_plan_action_once(
+                link.plan_id,
                 link.root_task_id,
                 PlanActionType.RESUME_TASK,
                 "Root task queued to continue after runtime plan-step execution.",
+                context="plan_steps_terminal_resume",
                 status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
                 reason="plan_steps_terminal",
                 related_task_id=step_task_id,
                 plan_step_id=target_step.step_id,
-                user_visible=False,
                 details={"resume_enqueued": resumed, "all_steps_terminal": all_terminal},
                 agent_name=agent_name,
                 agent_id=agent_id,
                 timestamp=timestamp,
+                match_reason=True,
             )
         elif selected_policy == PlanStepFailurePolicy.RESUME_ROOT_FOR_REPLAN:
-            self.record_plan_action(
+            self._record_plan_action_once(
+                link.plan_id,
                 link.root_task_id,
                 PlanActionType.RESUME_TASK,
                 "Root task queued to replan after a failed runtime plan step.",
+                context="plan_step_replan_resume",
                 status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
                 reason="plan_step_needs_replanning",
                 related_task_id=step_task_id,
                 plan_step_id=target_step.step_id,
-                user_visible=False,
                 details={"resume_enqueued": resumed, "all_steps_terminal": all_terminal},
                 agent_name=agent_name,
                 agent_id=agent_id,
                 timestamp=timestamp,
+                match_reason=True,
             )
 
-        self.operations.persist_runtime_state()
+        self._commit_plan_step_link(link, final_link_status, timestamp)
         return {
             "step_task_id": step_task_id,
             "root_task_id": link.root_task_id,
             "plan_id": link.plan_id,
             "terminal_state": terminal_state.value,
             "merge_status": link.status,
-            "next_step_enqueued": next_step_info is not None,
+            "next_step_enqueued": next_step_enqueued,
             "recovery_task_started": recovery_task_started,
             "root_resumed": resumed,
             "failure_policy": selected_policy.value if selected_policy else None,
@@ -1591,6 +2111,7 @@ class PlanCoordinator:
             self.plan_repository.save_plan(plan)
         except Exception as exc:
             self._logger.error("Failed to update recovery start action status for %s: %s", link.recovery_task_id, exc)
+            raise
 
     def merge_recovery_result_and_resume_original(
         self,
@@ -1623,67 +2144,94 @@ class PlanCoordinator:
         original_waiting_on_user = bool(
             original_is_active and self.operations.is_waiting_on_task_query(link.original_task_id)
         )
-        original_can_resume = bool(
-            original_info is not None
-            and original_info.state == ProgressState.WAITING
-            and not original_waiting_on_user
+        plan = self.get_plan(link.original_plan_id)
+        existing_ready = self._find_plan_action(
+            plan,
+            PlanActionType.RECOVERY_RESULT_READY,
+            recovery_task_id=recovery_task_id,
         )
-        result_summary = self._build_recovery_result_summary(recovery_info.task, terminal_state)
+        if existing_ready is not None:
+            details = dict(existing_ready.details or {})
+            merge_status = str(details.get("merge_status") or "merged_not_resumed")
+            result_summary = str(
+                details.get("result_summary")
+                or self._build_recovery_result_summary(recovery_info.task, terminal_state)
+            )
+            action = existing_ready
+            # On re-entry after a split write where original already moved WAITING -> PARTIAL
+            # before enqueue_task ran, recover the resume decision from the stored action.
+            should_resume = bool(
+                merge_status == "merged_resumed"
+                and original_info is not None
+                and not original_waiting_on_user
+                and original_info.state in {ProgressState.WAITING, ProgressState.PARTIAL}
+            )
+        else:
+            original_can_resume = bool(
+                original_info is not None
+                and original_info.state == ProgressState.WAITING
+                and not original_waiting_on_user
+            )
+            result_summary = self._build_recovery_result_summary(recovery_info.task, terminal_state)
+            merge_status = "merged_resumed" if original_can_resume else "merged_not_resumed"
+            skip_reason = None
+            if not original_is_active:
+                merge_status = "skipped_original_not_active"
+                skip_reason = "original_task_not_active"
+            elif original_waiting_on_user:
+                merge_status = "merged_waiting_on_user"
+                skip_reason = "original_task_waiting_on_user"
+            elif original_info and original_info.state != ProgressState.WAITING:
+                skip_reason = f"original_task_state_{original_info.state.value}"
+
+            details = {
+                "merge_status": merge_status,
+                "terminal_state": terminal_state.value,
+                "recovery_task_id": recovery_task_id,
+                "original_task_id": link.original_task_id,
+                "original_plan_id": link.original_plan_id,
+                "branch_id": link.branch_id,
+                "failure_type": link.failure_type,
+                "failure_summary": link.failure_summary,
+                "affected_step_id": link.affected_step_id,
+                "affected_subtask_id": link.affected_subtask_id,
+                "checkpoint_schedule_id": link.checkpoint_schedule_id,
+                "result_summary": result_summary,
+                "skip_reason": skip_reason,
+            }
+            action = self.record_plan_action(
+                link.original_task_id,
+                PlanActionType.RECOVERY_RESULT_READY,
+                "Isolated recovery produced a compact result for the original task.",
+                status=PlanActionStatus.COMPLETED if terminal_state == ProgressState.COMPLETED else PlanActionStatus.FAILED,
+                reason=link.failure_type,
+                related_task_id=link.affected_subtask_id,
+                recovery_task_id=recovery_task_id,
+                plan_step_id=link.affected_step_id,
+                branch_id=link.branch_id,
+                user_visible=False,
+                details=details,
+                agent_name=agent_name,
+                agent_id=agent_id,
+                timestamp=timestamp,
+            )
+            self._require_plan_action(plan, action, context="recovery_result_ready")
+            should_resume = original_can_resume
+
         if terminal_state == ProgressState.COMPLETED:
             history_summary = f"Isolated recovery completed. Recovery guidance: {result_summary}"
         else:
             history_summary = f"Isolated recovery did not complete cleanly. Recovery guidance: {result_summary}"
 
-        merge_status = "merged_resumed" if original_can_resume else "merged_not_resumed"
-        skip_reason = None
-        if not original_is_active:
-            merge_status = "skipped_original_not_active"
-            skip_reason = "original_task_not_active"
-        elif original_waiting_on_user:
-            merge_status = "merged_waiting_on_user"
-            skip_reason = "original_task_waiting_on_user"
-        elif original_info and original_info.state != ProgressState.WAITING:
-            skip_reason = f"original_task_state_{original_info.state.value}"
-
-        details = {
-            "merge_status": merge_status,
-            "terminal_state": terminal_state.value,
-            "recovery_task_id": recovery_task_id,
-            "original_task_id": link.original_task_id,
-            "original_plan_id": link.original_plan_id,
-            "branch_id": link.branch_id,
-            "failure_type": link.failure_type,
-            "failure_summary": link.failure_summary,
-            "affected_step_id": link.affected_step_id,
-            "affected_subtask_id": link.affected_subtask_id,
-            "checkpoint_schedule_id": link.checkpoint_schedule_id,
-            "result_summary": result_summary,
-            "skip_reason": skip_reason,
-        }
-
-        action = self.record_plan_action(
-            link.original_task_id,
-            PlanActionType.RECOVERY_RESULT_READY,
-            "Isolated recovery produced a compact result for the original task.",
-            status=PlanActionStatus.COMPLETED if terminal_state == ProgressState.COMPLETED else PlanActionStatus.FAILED,
-            reason=link.failure_type,
-            related_task_id=link.affected_subtask_id,
-            recovery_task_id=recovery_task_id,
-            plan_step_id=link.affected_step_id,
-            branch_id=link.branch_id,
-            user_visible=False,
-            details=details,
-            agent_name=agent_name,
-            agent_id=agent_id,
-            timestamp=timestamp,
-        )
         self._mark_recovery_start_action_terminal(
             link,
             PlanActionStatus.COMPLETED if terminal_state == ProgressState.COMPLETED else PlanActionStatus.FAILED,
             timestamp,
         )
 
-        if original_info is not None:
+        if original_info is not None and not self._has_original_recovery_history(
+            original_info, recovery_task_id=recovery_task_id
+        ):
             self.operations.append_history_entry(
                 link.original_task_id,
                 history_summary,
@@ -1698,29 +2246,35 @@ class PlanCoordinator:
             )
 
         resumed = False
-        if original_can_resume:
-            self.operations.update_main_task_state(link.original_task_id, ProgressState.PARTIAL, timestamp)
+        if should_resume and original_info is not None:
+            if original_info.state == ProgressState.WAITING:
+                self.operations.update_main_task_state(link.original_task_id, ProgressState.PARTIAL, timestamp)
             resumed = self.operations.enqueue_task(link.original_task_id, front=True)
-            self.record_plan_action(
+            self._record_plan_action_once(
+                link.original_plan_id,
                 link.original_task_id,
                 PlanActionType.RESUME_TASK,
                 "Original task queued to continue from the isolated recovery result.",
+                context="recovery_resume_task",
                 status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
                 reason="isolated_recovery_result_ready",
                 related_task_id=link.affected_subtask_id,
                 recovery_task_id=recovery_task_id,
                 plan_step_id=link.affected_step_id,
                 branch_id=link.branch_id,
-                user_visible=False,
                 details={**details, "resume_enqueued": resumed},
                 agent_name=agent_name,
                 agent_id=agent_id,
                 timestamp=timestamp,
             )
+        elif (
+            merge_status == "merged_resumed"
+            and original_info is not None
+            and original_info.state == ProgressState.IN_PROGRESS
+        ):
+            resumed = True
 
-        link.merge_status = "resumed" if resumed else merge_status
-        link.merged_at = timestamp
-        self.operations.persist_runtime_state()
+        self._commit_recovery_link(link, "resumed" if resumed else merge_status, timestamp)
         self._logger.info(
             "Merged isolated recovery result. original_active=%s resumed=%s merge_status=%s",
             original_is_active,

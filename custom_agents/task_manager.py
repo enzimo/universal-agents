@@ -13,6 +13,7 @@ from custom_agents.task_runtime_state import (
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
     build_task_history_entry,
+    mark_terminal_tracking_effect,
     rollback_task_state_change,
 )
 from custom_agents.task_manager_ports import (
@@ -1727,33 +1728,6 @@ class TaskManager(
         return self.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(
             owner_agent_ids
         )
-
-    def _save_completed_task(self, task_id: str, status: str):
-        """Archives a task and removes it from active memory."""
-        task_info = self.get_task_info(task_id)
-        if not task_info:
-            return
-
-        try:
-            self._sync_plan_from_task(task_id, create=False)
-            task_json = json.dumps(task_info.task.model_dump())
-            self.task_archive_repository.save_completed_task(
-                archive_id=self._build_archive_id(task_id),
-                task_id=task_id,
-                owner_agent_id=self.identity.owner_agent_id,
-                owner_agent_name=self.identity.owner_agent_name,
-                team_id=self.identity.team_id,
-                # The person recorded at admission (TaskInfo.owner_person_id).
-                owner_canonical_user_id=task_info.owner_person_id,
-                task_json=task_json,
-                status=status,
-            )
-            self._logger.info(
-                f"Task {task_id} gracefully archived to database with status {status}."
-            )
-            self.remove_task(task_id)
-        except Exception as e:
-            self._logger.error(f"Failed to save task {task_id} to database: {e}")
 
     def _build_history_entry(
         self,
@@ -3794,6 +3768,7 @@ class TaskManager(
                         task_id,
                         new_state.value,
                     )
+            mark_terminal_tracking_effect(self, task_id, new_state)
         if new_state == ProgressState.WAITING:
             waiting_on_user = self.is_waiting_on_task_query(task_id)
             self._emit_activity(

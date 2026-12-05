@@ -4,6 +4,7 @@ These are persistence contracts, independent of mutable task-owner collections.
 Transport envelopes and UI rendering have separate owners.
 """
 
+from enum import StrEnum
 from typing import Annotated, Any, Dict, Literal, Optional, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -247,9 +248,26 @@ class TurnActionOutboxRecord(SnapshotRecord):
 PositiveCount = Annotated[int, Field(ge=1)]
 NonnegativeCount = Annotated[int, Field(ge=0)]
 
-TERMINAL_TASK_STATES = frozenset(
+# States produced by fail_task / cancel_task / complete_task.
+# ProgressState.ABANDONED (included in custom_agents.task_wait_reasons.TERMINAL_STATES)
+# is terminal too, but never goes through the terminalization chain and never gets a record.
+TERMINALIZED_TASK_STATES = frozenset(
     {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}
 )
+
+
+class TerminalEffect(StrEnum):
+    """Named effects recorded once in ``TaskTerminalizationRecord.completed_effects``."""
+
+    TRACKING_AND_CALLBACKS = "tracking_and_callbacks"
+    ERRORS = "errors"
+    HISTORY = "history"
+    ACTIVITY = "activity"
+    RECOVERY_MERGE = "recovery_merge"
+    PLAN_STEP_MERGE = "plan_step_merge"
+    OBJECTIVE_FINISH = "objective_finish"
+    OBJECTIVE_REVIEW = "objective_review"
+    ARCHIVE = "archive"
 
 
 class TaskTerminalizationRecord(SnapshotRecord):
@@ -268,7 +286,7 @@ class TaskTerminalizationRecord(SnapshotRecord):
     timestamp: str = ""
     review_objective: bool = True
     objective_id: Optional[str] = None
-    completed_effects: list[str] = Field(default_factory=list)
+    completed_effects: list[TerminalEffect] = Field(default_factory=list)
     failed_attempts: NonnegativeCount = 0
     first_failed_at: Optional[str] = None
     last_spaced_attempt_at: Optional[str] = None
@@ -277,9 +295,9 @@ class TaskTerminalizationRecord(SnapshotRecord):
 
     @model_validator(mode="after")
     def validate_terminal_state(self) -> Self:
-        if self.terminal_state not in TERMINAL_TASK_STATES:
+        if self.terminal_state not in TERMINALIZED_TASK_STATES:
             raise ValueError(
-                f"TaskTerminalizationRecord requires a terminal state, got {self.terminal_state!r}"
+                f"TaskTerminalizationRecord requires a terminalized state, got {self.terminal_state!r}"
             )
         return self
 

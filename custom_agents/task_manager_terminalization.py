@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Callable, Optional
 
@@ -13,6 +14,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
+from storage.runtime_custody import RuntimeCustodyLost
 
 
 class TaskManagerTerminalizationMixin:
@@ -29,9 +31,63 @@ class TaskManagerTerminalizationMixin:
     _emit_activity: Callable[..., Any]
     merge_recovery_result_and_resume_original: Callable[..., Any]
     merge_plan_step_result_and_continue: Callable[..., Any]
-    _save_completed_task: Callable[[str, ProgressState], Any]
     review_objective_after_task_terminal: Callable[..., Any]
     objective_id_for_task_end: Callable[[str], Optional[str]]
+
+    def _save_completed_task(self, task_id: str, status: ProgressState | str) -> None:
+        """Archive a task to durable storage and remove it from active memory."""
+        task_info = self.get_task_info(task_id)
+        if not task_info:
+            return
+        status_label = status.value if isinstance(status, ProgressState) else status
+        try:
+            self._sync_plan_from_task(task_id, create=False)
+        except Exception:
+            self._logger.warning(
+                "Plan sync failed before task archive; continuing archive. "
+                "event=plan_sync_before_archive_failed task_id=%s status=%s",
+                task_id,
+                status_label,
+                exc_info=True,
+            )
+        try:
+            self.task_archive_repository.save_completed_task(
+                archive_id=self._build_archive_id(task_id),
+                task_id=task_id,
+                owner_agent_id=self.identity.owner_agent_id,
+                owner_agent_name=self.identity.owner_agent_name,
+                team_id=self.identity.team_id,
+                # The person recorded at admission (TaskInfo.owner_person_id).
+                owner_canonical_user_id=task_info.owner_person_id,
+                task_json=json.dumps(task_info.task.model_dump()),
+                status=status,
+            )
+        except Exception:
+            self._logger.error(
+                "Failed to save task %s to archive repository. "
+                "event=task_archive_save_failed task_id=%s status=%s",
+                task_id,
+                task_id,
+                status_label,
+                exc_info=True,
+            )
+            raise
+        self._logger.info(
+            "Task %s gracefully archived to database with status %s.", task_id, status
+        )
+        try:
+            self.remove_task(task_id)
+        except RuntimeCustodyLost:
+            raise
+        except Exception:
+            # Already archived in task_archive_repository and removed from memory by _forget_task.
+            self._logger.warning(
+                "Post-archive snapshot persist failed after task was archived and removed from memory. "
+                "event=post_archive_snapshot_persist_failed task_id=%s status=%s",
+                task_id,
+                status_label,
+                exc_info=True,
+            )
 
     def fail_task(self, task_id: str, error_msg: str, timestamp: str) -> bool:
         """Mark a task failed and emit terminal effects after a successful CAS."""

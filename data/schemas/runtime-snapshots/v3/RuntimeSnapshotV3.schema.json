@@ -2826,7 +2826,7 @@
       "properties": {
         "completed_effects": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/TerminalEffect"
           },
           "title": "Completed Effects",
           "type": "array"
@@ -2926,6 +2926,22 @@
       ],
       "title": "TaskTerminalizationRecord",
       "type": "object"
+    },
+    "TerminalEffect": {
+      "description": "Named effects recorded once in ``TaskTerminalizationRecord.completed_effects``.",
+      "enum": [
+        "tracking_and_callbacks",
+        "errors",
+        "history",
+        "activity",
+        "recovery_merge",
+        "plan_step_merge",
+        "objective_finish",
+        "objective_review",
+        "archive"
+      ],
+      "title": "TerminalEffect",
+      "type": "string"
     },
     "TurnActionBatchRecord": {
       "additionalProperties": false,

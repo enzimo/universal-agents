@@ -51,6 +51,8 @@ def restore(documents, *, cancelled=()):
     lambda doc: doc.update(turn_action_batches={"wrong_key": {"batch_id": "batch", "source_task_id": "work"}}),
     lambda doc: doc.update(terminalization_records={"wrong_key": {"task_id": "work", "terminal_state": "failed"}}),
     lambda doc: doc.update(terminalization_records={"work": {"task_id": "work", "terminal_state": "in_progress"}}),
+    lambda doc: doc.update(terminalization_records={"work": {"task_id": "work", "terminal_state": "abandoned"}}),
+    lambda doc: doc.update(terminalization_records={"work": {"task_id": "work", "terminal_state": "failed", "completed_effects": ["objective_reveiw"]}}),
 ])
 def test_invalid_snapshot_rejects_whole_document_instead_of_dropping_records(corrupt):
     snapshot = json.loads(snapshot_json())
@@ -105,11 +107,13 @@ def test_terminalization_record_round_trips_through_snapshot():
             "last_error": "RuntimeError: disk full",
         }
     }
+    from custom_messages.contracts.runtime_snapshot_v3 import TerminalEffect
+
     decoded = decode_runtime_snapshot(json.dumps(snapshot_doc))
     rec = decoded.terminalization_records["work"]
     assert rec.task_id == "work"
     assert rec.terminal_state.value == "failed"
-    assert rec.completed_effects == ["tracking_and_callbacks", "errors"]
+    assert rec.completed_effects == [TerminalEffect.TRACKING_AND_CALLBACKS, TerminalEffect.ERRORS]
     assert rec.failed_attempts == 2
     assert rec.requester_notified is True
     assert rec.last_error == "RuntimeError: disk full"

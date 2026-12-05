@@ -1564,9 +1564,25 @@ class ObjectiveCoordinator:
         return reviewed or objective
 
     def _reviews_task_end(self, objective: ObjectiveRecord, task_id: str) -> bool:
-        """Whether a task's end is reviewed on this Objective: one of its own tasks, while it is open."""
+        """Whether a task's end is reviewed on this Objective: one of its own tasks, while it is open.
+
+        Also checks ``objective.event_log`` for a prior ``REVIEW_COMPLETED`` entry for
+        ``task_id`` as a store-level second guard against duplicate reviews (note:
+        ``_append_objective_event`` caps ``event_log`` at 200 entries, so
+        ``TerminalEffect.OBJECTIVE_REVIEW`` in ``TaskTerminalizationRecord.completed_effects``
+        remains the primary exactly-once guard on busy standing Objectives).
+        """
         owned = set(objective.related_task_ids or []) | set(objective.recovery_task_ids or [])
-        return task_id in owned and objective.status not in self._objective_terminal_statuses()
+        if task_id not in owned or objective.status in self._objective_terminal_statuses():
+            return False
+        return not any(
+            event.event_type == ObjectiveEventType.REVIEW_COMPLETED
+            and (
+                event.task_id == task_id
+                or (event.details or {}).get("terminal_task_id") == task_id
+            )
+            for event in (objective.event_log or [])
+        )
 
     def _apply_task_end_review(self, objective: ObjectiveRecord, review: "_TaskEndReview") -> None:
         """Record the review on the stored record; sets ``review.conclusion``.

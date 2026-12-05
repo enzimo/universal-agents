@@ -21,6 +21,7 @@ from custom_agents.task_runtime_state import (
     restore_turn_start_notes,
     snapshot_turn_start_notes,
 )
+from custom_messages.contracts.runtime_snapshot_v3 import TerminalEffect
 from custom_messages.contracts.task_v1 import TaskHistoryEntry
 from custom_messages.enums import (
     ProgressState,
@@ -121,6 +122,19 @@ def apply_task_state_tracking(
         manager.task_state.waiting_top_level_task_ids.discard(task_id)
     elif is_top_level:
         manager.task_state.waiting_top_level_task_ids.discard(task_id)
+
+
+def mark_terminal_tracking_effect(
+    manager: Any, task_id: str, new_state: ProgressState
+) -> None:
+    """Record ``TRACKING_AND_CALLBACKS`` when a matching terminalization record exists."""
+    record = manager.execution_state.terminalization_records.get(task_id)
+    if (
+        record is not None
+        and record.terminal_state == new_state
+        and TerminalEffect.TRACKING_AND_CALLBACKS not in record.completed_effects
+    ):
+        record.completed_effects.append(TerminalEffect.TRACKING_AND_CALLBACKS)
 
 
 def rollback_task_state_change(
