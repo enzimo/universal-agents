@@ -269,9 +269,10 @@ words. On an access request:
   single tool call needs more than one access decision (such as `code:unconfined`,
   saving a review lesson to `fn:knowledge`, execution or SSH access checks, or
   opening folders), all required checks are decided together so one-time grants
-  are used in one all-or-nothing step; a refused call or a read-only check uses
-  nothing, and an agent that already holds lasting or standard access for the
-  call keeps its one-time grant untouched. Once a call's access checks pass,
+  are used in one all-or-nothing step. A refused call, or a check that only
+  looks at access without running the tool, uses nothing, and an agent that
+  already holds lasting or standard access for the call keeps its one-time
+  grant untouched. Once a call's access checks pass,
   the one-time grants for that call stay used even if the tool fails later for
   a non-access reason (such as a command exiting with an error or the task
   being stopped). One use covers one tool call: a one-time `code:unconfined`
