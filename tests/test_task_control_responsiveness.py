@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from access_control.ownership import request_context_id
 from assistant_gateway.gateway import MANAGER_CONTROL_TIMEOUT_SECONDS
 from custom_agents.conversation_runtime import ensure_task_conversation_context
 from custom_agents.conversation_store import ConversationStore
@@ -163,17 +164,25 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
                 adapter, name="full-queue-chat", routing_key=agent.id,
                 durable_name=adapter.mapper.durable_name("full_queue_chat"),
             )
+            rejected_task = Task(
+                task_id="rejected_chat",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Please answer me",
+            )
             await agent.team_comms.send_message(
                 message=MessageEnvelope(
-                    msg_content=Task(task_id="rejected_chat", task_type=MessageMetaType.REQUEST,
-                                     problem_statement="Please answer me"),
+                    msg_content=rejected_task,
                     msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=agent.id,
                                              response_routing_key=reply),
                     msg_meta=MessageMeta(msg_correlation_id="corr_rejected_chat",
                                          gateway_context=GatewayContext(
                                              canonical_user_id="owner",
                                              task_context=context_signer().issue(
-                                                 team_id=team, person_id="owner", person_roles=("member",),
+                                                 team_id=team,
+                                                 person_id="owner",
+                                                 person_roles=("member",),
+                                                 root_task_id=rejected_task.task_id,
+                                                 context_id=request_context_id(rejected_task),
                                              ),
                                          )),
                 ), routing_key=agent.id,

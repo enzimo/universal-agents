@@ -27,6 +27,7 @@ from tests.pending_work_support import idle_runtime_coordinator
 from strands import Agent
 from strands.models.model import Model
 
+from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
@@ -92,17 +93,19 @@ async def _wait_until(predicate, timeout: float) -> None:
 
 def _chat_task(task_id: str, reply: str, agent_id: str, *, team_id: str) -> MessageEnvelope:
     conversation_id = f"conv_{task_id}"
+    task = Task(
+        task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=task_id
+    )
     signed = context_signer().issue(
         team_id=team_id,
         person_id="owner",
         person_roles=("owner",),
         root_task_id=task_id,
         conversation_id=conversation_id,
+        context_id=request_context_id(task),
     )
     return MessageEnvelope(
-        msg_content=Task(
-            task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=task_id
-        ),
+        msg_content=task,
         msg_header=MessageHeader(
             from_agent_id="gateway", to_routing_path=agent_id, response_routing_key=reply
         ),
