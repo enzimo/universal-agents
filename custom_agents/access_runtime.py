@@ -73,8 +73,10 @@ from access_control.task_identity import (
     resolve_task_identity_async,
 )
 from custom_agents.call_access_checks import (
+    execution_guard_check_for_call,
     extra_operation_checks,
     folder_checks_for_call,
+    has_execution_guard_check,
     has_folder_checks,
 )
 from custom_messages.contracts.access_v2 import (
@@ -458,7 +460,12 @@ def active_call_for(
     from custom_tools.runtime_context import active_tool_call
 
     active = active_tool_call()
-    if active is None or active.task_id != task_id or active.identity_key != identity_key:
+    if (
+        active is None
+        or active.operation_id is None
+        or active.task_id != task_id
+        or active.identity_key != identity_key
+    ):
         return None
     return active
 
@@ -582,6 +589,21 @@ def _decide_call_outcome(
         if has_folder_checks(function)
         else None
     )
+    before_consume = (
+        partial(
+            execution_guard_check_for_call,
+            agent=agent,
+            access=access,
+            principal=principal,
+            person=person,
+            task_id=task_id,
+            function=function,
+            resolution=resolution,
+            arguments=arguments,
+        )
+        if has_execution_guard_check(function)
+        else None
+    )
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     decisions = access.service.decide_all(
         agent=principal,
@@ -591,6 +613,11 @@ def _decide_call_outcome(
         consume=True,
         operation_id=effective_op_id,
         extra_checks_if_consuming=extra_folders,
+        before_consume=(
+            (lambda pending: before_consume(pending_grant_ids=pending))
+            if before_consume is not None
+            else None
+        ),
     )
     if active is not None:
         observe_in_tool_decisions(active=active, decisions=decisions)
@@ -1174,7 +1201,28 @@ class AccessDecisionHook:
             # Drop any stale frame left by a previous top-level call that unwound
             # without AfterToolCallEvent before evaluating, skipping, or cancelling.
             drop_active_tool_calls()
-        if event.cancel_tool or _is_turn_output(event):
+        if event.cancel_tool:
+            return
+        function = str(event.tool_use.get("name") or "").strip()
+        call_key = _hook_call_key(event)
+
+        def _push_undecided_frame() -> None:
+            # Push a frame with operation_id=None so nested undecided calls
+            # (such as decided_elsewhere tools inside run_tool_script) do not
+            # inherit an outer frame's operation_id; after_tool_call pops it.
+            begin_active_tool_call(
+                ActiveToolCall(
+                    task_id=None,
+                    identity_key=None,
+                    operation_id=None,
+                    call_key=call_key,
+                    function_name=function,
+                ),
+                nested=nested,
+            )
+
+        if _is_turn_output(event):
+            _push_undecided_frame()
             return
         if event.selected_tool is None:
             # The agent has no tool by this name, so nothing can run: Strands
@@ -1188,8 +1236,8 @@ class AccessDecisionHook:
                 getattr(self.agent, "id", None),
                 event.tool_use.get("name"),
             )
+            _push_undecided_frame()
             return
-        function = str(event.tool_use.get("name") or "").strip()
         arguments = event.tool_use.get("input")
         # When no model step exists in message history, call_operation_id logs
         # event=tool_call_without_model_step and returns None; an ephemeral
@@ -1214,16 +1262,19 @@ class AccessDecisionHook:
                  "reason": "The access check could not run, so the call was refused."}
             )
             return
-        if outcome is not None and not outcome.decision.allowed:
+        if outcome is None:
+            _push_undecided_frame()
+            return
+        if not outcome.decision.allowed:
             event.cancel_tool = refusal_text(outcome.decision)
             return
-        if outcome is not None and outcome.identity_key is not None:
+        if outcome.identity_key is not None:
             begin_active_tool_call(
                 ActiveToolCall(
                     task_id=outcome.task_id,
                     identity_key=outcome.identity_key,
                     operation_id=op_id,
-                    call_key=_hook_call_key(event),
+                    call_key=call_key,
                     function_name=function,
                     hook_consumed_grant_ids=frozenset(outcome.consumed_grant_ids),
                 ),

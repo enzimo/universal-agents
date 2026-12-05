@@ -79,12 +79,15 @@ class ActiveToolCall:
     ``AccessService`` / Cedar fresh on every check, passing ``operation_id`` so
     one-time grants already taken by this call's pre-tool hook are kept without
     spending a second use, and ``hook_consumed_grant_ids`` so unplanned
-    post-spend refusals or extra consumptions are logged.
+    post-spend refusals or extra consumptions are logged. Calls the hook does
+    not decide (such as ``decided_elsewhere`` tools inside a ``run_tool_script``
+    call) push a frame with ``operation_id=None`` so in-tool checks never
+    inherit an outer call's id.
     """
 
     task_id: str | None
-    identity_key: tuple[Any, ...]
-    operation_id: str
+    identity_key: tuple[Any, ...] | None
+    operation_id: str | None
     call_key: str
     function_name: str = ""
     hook_consumed_grant_ids: frozenset[str] = frozenset()

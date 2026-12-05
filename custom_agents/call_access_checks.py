@@ -3,7 +3,7 @@
 Some agent tool calls perform a second access decision inside the tool after
 the pre-tool hook runs:
 
-- Operation-level second decisions:
+- Operation-level second decisions (bundled into ``AccessService.decide_all``):
   - ``shell`` (``unconfined=true``) -> ``code:unconfined`` (``FULL``), only
     after the same cheap command/policy/work_dir checks ``shell`` runs first;
   - ``python_env`` (``action`` in ``{"install", "run"}`` and ``unconfined=true``)
@@ -11,20 +11,25 @@ the pre-tool hook runs:
     script/syntax checks ``python_env`` runs first;
   - ``resolve_after_action_report_review`` (``status="saved_to_knowledge"``)
     -> ``knowledge_write`` (``fn:knowledge``, ``WRITE``), only after the same
-    manager-only, input, and pending-review/person checks the tool runs first;
+    manager-only, input, and pending-review/person checks the tool runs first.
+- Execution/SSH pre-consume guard checks (``execution_guard_check_for_call``,
+  invoked via ``AccessService.decide_all(..., before_consume=...)`` whenever
+  the call would spend one or more one-time grants):
   - ``create_execution_job`` (``activate=true``) and
-    ``set_execution_job_enabled`` (``enabled=true``) -> lasting-only
-    ``fn:execution_control`` (``WRITE``) and, on ``LOCAL`` profiles, lasting-only
-    ``code:unconfined`` (``FULL``) checked non-consumingly before spending any
-    one-time grant;
+    ``set_execution_job_enabled`` (``enabled=true``) -> calls the real
+    ``ExecutionAccessGuard.require_authority`` and (on ``LOCAL`` profiles)
+    ``require_host_execution`` on the activation the tool would build;
   - SSH session tools (``open_execution_ssh_session``,
     ``read_execution_ssh_session``, ``write_execution_ssh_session``,
     ``resize_execution_ssh_session``, ``run_execution_ssh_command``,
     ``get_execution_ssh_command``, ``enroll_execution_ssh_key``,
-    ``run_execution_ssh_sudo``, and ``upload_execution_ssh_bundle``) ->
-    non-one-time held-access checks matching ``require_ssh_connect`` before
-    spending any one-time grant (skipped when both connect and target
-    activations were approved by ``PERSON_APPROVAL``).
+    ``run_execution_ssh_sudo``, and ``upload_execution_ssh_bundle``) -> calls
+    the real ``ExecutionAccessGuard.require_ssh_capability`` with an
+    ``SSHCallerContext`` built from the verified identity and the session,
+    delegation, revocation, and enrolled-target records read directly from the
+    execution repository. When exact inputs cannot be built (for example a
+    missing session, revision, or job, or invalid arguments), no check is added
+    and the tool/broker reports its own error.
 - Folder-level second decisions: every file-using tool that calls
   ``custom_tools.file_access`` (including ``upload_execution_ssh_bundle``'s
   ``paths_json`` workspace bundle reads). When the tool's primary operation (or
@@ -58,7 +63,6 @@ import logging
 import os
 import sqlite3
 import stat
-import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -75,14 +79,19 @@ from access_control import safe_open
 from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
     UNCONFINED_EXECUTION_TOOL_ID,
+    AccessService,
     FolderCheck,
     OperationCheck,
 )
+from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
 from access_control.safe_open import UnsafePath
 from custom_messages.contracts.access_v2 import (
+    AccessDecisionV1,
     AccessLevel,
     ChangeApprovalMode,
+    ChangeApprovalRecordV1,
     ClassificationSource,
+    GrantV1,
     OperationResolutionV1,
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -121,12 +130,28 @@ from custom_tools.path_rules import (
     validate_shell_command_path_tokens_in_scope,
     workspaces_root,
 )
+from runtime_hosting.authorization import (
+    ExecutionAccessGuard,
+    ExecutionAuthorizationDenied,
+    SSHCallerContext,
+    SSHCapability,
+)
 from runtime_hosting.execution_contracts import (
+    AccessHolderV1,
+    ActivationRecordV2,
+    ExecutionActivationKind,
     ExecutionBackendKind,
     OwnerScopeKind,
     OwnerScopeV1,
+    SSHSecretRecipe,
+    TERMINAL_INTERACTIVE_SESSION_STATUSES,
+    parse_ssh_secret_recipe,
+    utc_now,
 )
 from runtime_hosting.profiles import ExecutionProfileNotFound, ExecutionProfileRegistry
+from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES, _RECIPE_REQUIRED_FIELD
+from runtime_hosting.ssh_credentials import FORBIDDEN_EXTRA_SECRET_FIELDS
+from runtime_hosting.ssh_operations import validate_sudo_secret_recipe_params
 from runtime_settings.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
@@ -134,7 +159,6 @@ from runtime_settings.instance_layout import (
     WorkspaceScope,
     workspace_scope,
 )
-from storage.backends import STORAGE_BACKEND_SQLITE
 from storage.execution_control_repository import create_execution_control_repository
 
 logger = logging.getLogger(__name__)
@@ -157,9 +181,6 @@ _PROFILE_LOOKUP_ERRORS: tuple[type[BaseException], ...] = (
     ExecutionProfileNotFound,
     ValueError,
 )
-_EXECUTION_REPO_CACHE_LOCK = threading.Lock()
-_EXECUTION_REPO_CACHE: dict[tuple[str, str, str], tuple[tuple[int, int] | None, Any]] = {}
-_EXECUTION_REPO_CACHE_MAX = 32
 
 UNCONFINED_RESOLUTION = OperationResolutionV1(
     tool_id=UNCONFINED_EXECUTION_TOOL_ID,
@@ -170,19 +191,20 @@ UNCONFINED_RESOLUTION = OperationResolutionV1(
 
 SKILL_SCANS_DIRNAME = "skill_scans"
 _MAX_PREFLIGHT_SCRIPT_BYTES = 2 * 1024 * 1024
-_SSH_CONNECT_FUNCTIONS = frozenset(
-    {
-        "open_execution_ssh_session",
-        "read_execution_ssh_session",
-        "write_execution_ssh_session",
-        "resize_execution_ssh_session",
-        "run_execution_ssh_command",
-        "get_execution_ssh_command",
-        "enroll_execution_ssh_key",
-        "run_execution_ssh_sudo",
-        "upload_execution_ssh_bundle",
-    }
-)
+_EXECUTION_TOOL_ID = "fn:execution_control"
+_EXECUTION_JOB_FUNCTIONS = frozenset({"create_execution_job", "set_execution_job_enabled"})
+_SSH_FUNCTION_CAPABILITIES: dict[str, SSHCapability] = {
+    "open_execution_ssh_session": SSHCapability.CONNECT,
+    "read_execution_ssh_session": SSHCapability.CONNECT,
+    "resize_execution_ssh_session": SSHCapability.CONNECT,
+    "get_execution_ssh_command": SSHCapability.CONNECT,
+    "write_execution_ssh_session": SSHCapability.TYPING,
+    "run_execution_ssh_command": SSHCapability.COMMAND,
+    "enroll_execution_ssh_key": SSHCapability.PASSWORD_BOOTSTRAP,
+    "run_execution_ssh_sudo": SSHCapability.BROKER_SUDO,
+    "upload_execution_ssh_bundle": SSHCapability.WORKSPACE_TRANSFER,
+}
+_SSH_CONNECT_FUNCTIONS = frozenset(_SSH_FUNCTION_CAPABILITIES)
 
 _RawPathItem = tuple[str | Path, bool, bool | None]
 _PathPlanner = Callable[[Any, WorkspaceScope, Mapping[str, Any]], tuple[_RawPathItem, ...]]
@@ -530,6 +552,52 @@ def _aar_review_extra_ops(
     return (OperationCheck(resolution=resolution, hand_on_for_task=True),)
 
 
+class _PostConsumeStoreView:
+    """Read-only view of ``AccessRepository`` reflecting grants about to be decremented by one use."""
+
+    def __init__(self, store: Any, pending_grant_ids: frozenset[str]) -> None:
+        self._store = store
+        self._pending = pending_grant_ids
+
+    def _project(self, grant: GrantV1) -> GrantV1:
+        if grant.grant_id in self._pending and grant.uses_remaining is not None:
+            return grant.model_copy(update={"uses_remaining": max(0, grant.uses_remaining - 1)})
+        return grant
+
+    def for_subjects(self, team_id: str, subjects: Any) -> list[GrantV1]:
+        return [self._project(grant) for grant in self._store.for_subjects(team_id, subjects)]
+
+    def get(self, grant_id: str) -> GrantV1 | None:
+        grant = self._store.get(grant_id)
+        return self._project(grant) if grant is not None else None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+
+def _execution_guard(access: Any, pending_grant_ids: frozenset[str]) -> ExecutionAccessGuard:
+    """Build ``ExecutionAccessGuard`` using ``access`` projected past ``pending_grant_ids``."""
+
+    service = access.service
+    assert service is not None
+    if pending_grant_ids:
+        service = AccessService(
+            store=_PostConsumeStoreView(service.store, pending_grant_ids),  # type: ignore[arg-type]
+            catalog=service.catalog,
+            cedar=service.cedar,
+            team_id=service.team_id,
+            agent_role_of=service.agent_role_of,
+            lead_agent_type=service.lead_agent_type,
+            folder_roots=service.folder_roots,
+            clock=service.clock,
+        )
+    return ExecutionAccessGuard(
+        authorization_enabled=access.enabled,
+        access=service,
+        catalogs=access.catalogs,
+    )
+
+
 def _execution_owner_scope(agent: Any, person_id: str | None) -> OwnerScopeV1 | None:
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     if not team_id:
@@ -551,7 +619,7 @@ def _log_plan_failure(
     revision_id: str = "",
 ) -> None:
     logger.warning(
-        "Execution access pre-tool planner could not inspect %s; falling back to default checks. "
+        "Execution access pre-tool planner could not inspect %s; skipping pre-check so the in-tool guard decides. "
         "event=call_access_plan_failed function=%s step=%s session_id=%s job_id=%s revision_id=%s error=%s",
         step,
         function,
@@ -563,43 +631,6 @@ def _log_plan_failure(
     )
 
 
-def _sqlite_file_identity(path: str) -> tuple[int, int] | None:
-    if not path:
-        return None
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
-
-
-def _cached_execution_repository(storage_settings: Any) -> tuple[tuple[str, str, str], Any]:
-    backend = str(getattr(storage_settings, "backend", "") or "")
-    sqlite_path = str(getattr(storage_settings, "sqlite_path", "") or "")
-    postgres_dsn = str(getattr(storage_settings, "postgres_dsn", "") or "")
-    key = (backend, sqlite_path, postgres_dsn)
-    with _EXECUTION_REPO_CACHE_LOCK:
-        cached = _EXECUTION_REPO_CACHE.get(key)
-        if cached is not None:
-            cached_identity, cached_repo = cached
-            if backend != STORAGE_BACKEND_SQLITE or (
-                cached_identity is not None and _sqlite_file_identity(sqlite_path) == cached_identity
-            ):
-                return key, cached_repo
-    repo = create_execution_control_repository(storage_settings)
-    identity = _sqlite_file_identity(sqlite_path) if backend == STORAGE_BACKEND_SQLITE else None
-    with _EXECUTION_REPO_CACHE_LOCK:
-        if len(_EXECUTION_REPO_CACHE) >= _EXECUTION_REPO_CACHE_MAX and key not in _EXECUTION_REPO_CACHE:
-            _EXECUTION_REPO_CACHE.pop(next(iter(_EXECUTION_REPO_CACHE)))
-        _EXECUTION_REPO_CACHE[key] = (identity, repo)
-    return key, repo
-
-
-def _evict_execution_repository(key: tuple[str, str, str]) -> None:
-    with _EXECUTION_REPO_CACHE_LOCK:
-        _EXECUTION_REPO_CACHE.pop(key, None)
-
-
 def _load_execution_store(
     agent: Any,
     *,
@@ -607,7 +638,7 @@ def _load_execution_store(
     session_id: str = "",
     job_id: str = "",
     revision_id: str = "",
-) -> tuple[Any, tuple[str, str, str], Any] | None:
+) -> tuple[Any, Any] | None:
     from assistant_gateway.config import GatewayInstanceConfig
 
     configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
@@ -628,7 +659,7 @@ def _load_execution_store(
     if not config.execution_control.enabled:
         return None
     try:
-        cache_key, repo = _cached_execution_repository(config.resolve_manager_storage_settings())
+        repo = create_execution_control_repository(config.resolve_manager_storage_settings())
     except _EXECUTION_STORE_ERRORS as exc:
         _log_plan_failure(
             function=function,
@@ -639,58 +670,111 @@ def _load_execution_store(
             revision_id=revision_id,
         )
         return None
-    return config, cache_key, repo
+    return config, repo
 
 
-def _execution_revision_is_local(
-    agent: Any,
+def _parse_sudo_recipe_if_valid(args: Mapping[str, Any]) -> tuple[bool, SSHSecretRecipe | None]:
+    """Validate ``run_execution_ssh_sudo`` arguments as ``runtime_hosting.ssh.run_sudo`` does."""
+
+    normalized_cmd = str(args.get("command") or "").strip() or None
+    normalized_extra = str(args.get("extra_secret_field") or "").strip() or None
+    raw_recipe = str(args.get("secret_recipe") or "").strip()
+    try:
+        parsed_recipe = parse_ssh_secret_recipe(raw_recipe) if raw_recipe else None
+    except ValueError:
+        return False, None
+    raw_params = str(args.get("recipe_params_json") or "").strip()
+    recipe_params: dict[str, Any] | None = None
+    if raw_params:
+        try:
+            loaded = json.loads(raw_params)
+        except json.JSONDecodeError:
+            return False, None
+        if not isinstance(loaded, dict):
+            return False, None
+        recipe_params = dict(loaded)
+    if normalized_extra is not None:
+        if normalized_extra in FORBIDDEN_EXTRA_SECRET_FIELDS or parsed_recipe is None:
+            return False, None
+        if normalized_extra != _RECIPE_REQUIRED_FIELD.get(parsed_recipe):
+            return False, None
+    if parsed_recipe is not None:
+        if normalized_cmd is not None:
+            return False, None
+        try:
+            validate_sudo_secret_recipe_params(parsed_recipe, recipe_params)
+        except ValueError:
+            return False, None
+    elif normalized_cmd is None or recipe_params is not None:
+        return False, None
+    return True, parsed_recipe
+
+
+def _check_execution_job_guard(
     *,
+    agent: Any,
+    guard: ExecutionAccessGuard,
+    principal: AgentPrincipal,
+    person: PersonPrincipal | None,
+    task_id: str | None,
     function: str,
-    person_id: str | None,
-    revision_id: str = "",
-    job_id: str = "",
-) -> bool:
-    if agent is None:
-        return False
+    resolution: OperationResolutionV1,
+    args: Mapping[str, Any],
+) -> AccessDecisionV1 | None:
+    if principal.agent_type != TEAM_ARCHITECT_AGENT_TYPE:
+        return None
+    if function == "create_execution_job":
+        if not parse_bool_arg(args.get("activate"), default=False):
+            return None
+        clean_revision_id = str(args.get("revision_id") or "").strip()
+        if not clean_revision_id:
+            return None
+        clean_job_id = ""
+    elif function == "set_execution_job_enabled":
+        if not parse_bool_arg(args.get("enabled"), default=False):
+            return None
+        clean_job_id = str(args.get("job_id") or "").strip()
+        if not clean_job_id:
+            return None
+        clean_revision_id = ""
+    else:
+        return None
+
+    person_id = person.person_id if person is not None else None
     owner = _execution_owner_scope(agent, person_id)
     if owner is None:
-        return False
-    clean_revision_id = revision_id.strip()
-    clean_job_id = job_id.strip()
+        return None
     loaded = _load_execution_store(
-        agent,
-        function=function,
-        job_id=clean_job_id,
-        revision_id=clean_revision_id,
+        agent, function=function, job_id=clean_job_id, revision_id=clean_revision_id
     )
     if loaded is None:
-        return False
-    config, cache_key, repo = loaded
+        return None
+    config, repo = loaded
+    job = None
     target_revision_id = clean_revision_id
     try:
-        if not target_revision_id and clean_job_id:
+        if clean_job_id:
             job = repo.get_job(team_id=owner.team_id, job_id=clean_job_id)
             if job is None or job.owner != owner:
-                return False
+                return None
             target_revision_id = job.revision_id
-        if not target_revision_id:
-            return False
         revision = repo.get_revision(team_id=owner.team_id, revision_id=target_revision_id)
     except _EXECUTION_STORE_ERRORS as exc:
-        _evict_execution_repository(cache_key)
         _log_plan_failure(
             function=function,
             step="read_revision",
             exc=exc,
             job_id=clean_job_id,
-            revision_id=target_revision_id or clean_revision_id,
+            revision_id=target_revision_id,
         )
-        return False
+        return None
     if revision is None or revision.owner != owner:
-        return False
+        return None
     try:
-        profiles = ExecutionProfileRegistry(config.execution_control.profiles)
-        profile = profiles.require(profile_id=revision.profile_id, profile_digest=revision.profile_digest)
+        profile = ExecutionProfileRegistry(config.execution_control.profiles).require(
+            profile_id=revision.profile_id,
+            profile_digest=revision.profile_digest,
+        )
     except _PROFILE_LOOKUP_ERRORS as exc:
         _log_plan_failure(
             function=function,
@@ -699,97 +783,126 @@ def _execution_revision_is_local(
             job_id=clean_job_id,
             revision_id=target_revision_id,
         )
-        return False
-    return profile.backend is ExecutionBackendKind.LOCAL
-
-
-def _execution_job_extra_ops(
-    catalog: ToolCatalog,
-    function: str,
-    args: Mapping[str, Any],
-    *,
-    agent: Any = None,
-    person_id: str | None = None,
-) -> tuple[OperationCheck, ...]:
-    if function == "create_execution_job":
-        if not parse_bool_arg(args.get("activate"), default=False):
-            return ()
-        checks: list[OperationCheck] = [
-            OperationCheck(
-                resolution=catalog.resolve_function(function, args),
-                hand_on_for_task=False,
-                lasting_only=True,
-            )
-        ]
-        if _execution_revision_is_local(
-            agent,
-            function=function,
-            person_id=person_id,
-            revision_id=str(args.get("revision_id") or ""),
-        ):
-            checks.append(
-                OperationCheck(
-                    resolution=UNCONFINED_RESOLUTION,
-                    hand_on_for_task=False,
-                    lasting_only=True,
-                )
-            )
-        return tuple(checks)
-    if function == "set_execution_job_enabled":
-        if not parse_bool_arg(args.get("enabled"), default=False):
-            return ()
-        checks = [
-            OperationCheck(
-                resolution=catalog.resolve_function(function, args),
-                hand_on_for_task=False,
-                lasting_only=True,
-            )
-        ]
-        if _execution_revision_is_local(
-            agent,
-            function=function,
-            person_id=person_id,
-            job_id=str(args.get("job_id") or ""),
-        ):
-            checks.append(
-                OperationCheck(
-                    resolution=UNCONFINED_RESOLUTION,
-                    hand_on_for_task=False,
-                    lasting_only=True,
-                )
-            )
-        return tuple(checks)
-    return ()
-
-
-def _ssh_session_held_checks(
-    catalog: ToolCatalog,
-    agent: Any,
-    *,
-    function: str,
-    person_id: str | None,
-    session_id: str,
-) -> tuple[OperationCheck, ...] | None:
-    """Return held-access checks required by ``session_id``, or None when falling back to conservative defaults."""
-
-    if agent is None or not session_id:
         return None
+
+    now = utc_now()
+    holder = AccessHolderV1(
+        agent_id=principal.agent_id,
+        agent_type=principal.agent_type,
+        person_id=person_id,
+        person_roles=tuple(person.roles) if person is not None else (),
+        task_id=principal.work_id or task_id,
+    )
+    activation = ActivationRecordV2.build(
+        kind=ExecutionActivationKind.RUN,
+        resource_id=job.job_id if job is not None else "preflight",
+        resource_digest=revision.revision_digest,
+        generation=(job.generation + 1) if job is not None else 1,
+        owner=owner,
+        operation=operation_id(_EXECUTION_TOOL_ID, function),
+        holder=holder,
+        approval=ChangeApprovalRecordV1(
+            mode=ChangeApprovalMode.HELD_ACCESS,
+            approved_by=principal.agent_type,
+            approved_at_utc=now,
+        ),
+        activated_at_utc=now,
+        expires_at_utc=job.expires_at_utc if job is not None else None,
+    )
+    try:
+        guard.require_authority(activation)
+    except ExecutionAuthorizationDenied as exc:
+        return AccessDecisionV1(
+            allowed=False,
+            tool_id=resolution.tool_id,
+            operation=resolution.operation,
+            level=resolution.level,
+            reason=str(exc),
+            next_step=(
+                f"Call request_access with tool_id={_EXECUTION_TOOL_ID!r}, "
+                f"level={resolution.level.value!r}, and lifetime='until_revoked' (or 'until'), "
+                f"saying why you need it; a person who can give {resolution.level.value} access "
+                f"to {_EXECUTION_TOOL_ID} decides."
+            ),
+        )
+    if profile.backend is ExecutionBackendKind.LOCAL:
+        try:
+            guard.require_host_execution(activation)
+        except ExecutionAuthorizationDenied as exc:
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id=UNCONFINED_EXECUTION_TOOL_ID,
+                operation=UNCONFINED_EXECUTION_OPERATION,
+                level=AccessLevel.FULL,
+                reason=str(exc),
+                next_step=(
+                    f"Call request_access with tool_id={UNCONFINED_EXECUTION_TOOL_ID!r}, "
+                    "level='full', and lifetime='until_revoked', or promote the code under a "
+                    "sandboxed profile."
+                ),
+            )
+    return None
+
+
+def _check_ssh_session_guard(
+    *,
+    agent: Any,
+    guard: ExecutionAccessGuard,
+    principal: AgentPrincipal,
+    person: PersonPrincipal | None,
+    function: str,
+    resolution: OperationResolutionV1,
+    args: Mapping[str, Any],
+) -> AccessDecisionV1 | None:
+    capability = _SSH_FUNCTION_CAPABILITIES.get(function)
+    if capability is None:
+        return None
+    session_id = str(args.get("session_id") or "").strip()
+    if not session_id:
+        return None
+    if function == "write_execution_ssh_session":
+        if len(str(args.get("text") or "").encode("utf-8")) > MAX_PTY_WRITE_BYTES:
+            return None
+    elif function == "run_execution_ssh_command":
+        if not str(args.get("command") or "").strip():
+            return None
+    secret_recipe: SSHSecretRecipe | None = None
+    if function == "run_execution_ssh_sudo":
+        valid_sudo, secret_recipe = _parse_sudo_recipe_if_valid(args)
+        if not valid_sudo:
+            return None
+
+    person_id = person.person_id if person is not None else None
     owner = _execution_owner_scope(agent, person_id)
     if owner is None:
         return None
     loaded = _load_execution_store(agent, function=function, session_id=session_id)
     if loaded is None:
         return None
-    _config, cache_key, repo = loaded
+    config, repo = loaded
+    if not config.execution_control.ssh.enabled:
+        return None
     try:
         session = repo.get_interactive_session(team_id=owner.team_id, session_id=session_id)
+        if session is None or session.owner != owner:
+            return None
+        if (
+            function == "get_execution_ssh_command"
+            and session.status in TERMINAL_INTERACTIVE_SESSION_STATUSES
+        ):
+            # Finished commands on closed/disconnected sessions are checked against
+            # in-broker command metadata without calling require_ssh_connect.
+            return None
+        interaction = repo.get_ssh_interaction(team_id=owner.team_id, session_id=session.session_id)
+        revocation = repo.get_interactive_session_revocation(
+            team_id=owner.team_id, session_id=session.session_id
+        )
         enrolled_target = (
             repo.get_ssh_target(team_id=owner.team_id, target_id=session.target.target_id)
-            if session is not None and session.target.target_id is not None
+            if session.target.target_id is not None
             else None
         )
     except _EXECUTION_STORE_ERRORS as exc:
-        _evict_execution_repository(cache_key)
         _log_plan_failure(
             function=function,
             step="read_interactive_session",
@@ -797,68 +910,89 @@ def _ssh_session_held_checks(
             session_id=session_id,
         )
         return None
-    if session is None or session.owner != owner or session.connect_activation is None:
-        return None
-    connect_mode = session.connect_activation.approval.mode
-    if connect_mode is ChangeApprovalMode.AGREEMENT:
-        return None
-    checks: list[OperationCheck] = []
-    if connect_mode is ChangeApprovalMode.HELD_ACCESS:
-        holder_task_id = session.connect_activation.holder.task_id
-        checks.append(
-            OperationCheck(
-                resolution=catalog.resolve_function("create_execution_ssh_session"),
-                hand_on_for_task=False,
-                lasting_only=(holder_task_id is None),
-                allow_one_time=False,
-                task_id_override=holder_task_id,
-            )
-        )
-    if (
-        enrolled_target is not None
-        and enrolled_target.activation is not None
-        and enrolled_target.activation.approval.mode is ChangeApprovalMode.HELD_ACCESS
-    ):
-        target_task_id = enrolled_target.activation.holder.task_id
-        checks.append(
-            OperationCheck(
-                resolution=catalog.resolve_function("plan_execution_ssh_target"),
-                hand_on_for_task=False,
-                lasting_only=(target_task_id is None),
-                allow_one_time=False,
-                task_id_override=target_task_id,
-            )
-        )
-    return tuple(checks)
 
-
-def _ssh_session_extra_ops(
-    catalog: ToolCatalog,
-    function: str,
-    args: Mapping[str, Any],
-    *,
-    agent: Any = None,
-    person_id: str | None = None,
-) -> tuple[OperationCheck, ...]:
-    session_id = str(args.get("session_id") or "").strip()
-    planned = _ssh_session_held_checks(
-        catalog,
-        agent,
-        function=function,
+    caller = SSHCallerContext(
+        agent_type=principal.agent_type,
+        task_id=principal.work_id,
         person_id=person_id,
-        session_id=session_id,
     )
-    if planned is not None:
-        return planned
-    return (
-        OperationCheck(
-            resolution=catalog.resolve_function("create_execution_ssh_session"),
-            hand_on_for_task=False,
-            lasting_only=False,
-            allow_one_time=False,
-            task_id_override=None,
-        ),
-    )
+    try:
+        guard.require_ssh_capability(
+            session,
+            interaction,
+            capability=capability,
+            caller=caller,
+            enrolled_target=enrolled_target,
+            session_revocation=revocation,
+            allow_password_bootstrap_setting=config.execution_control.ssh.allow_password_bootstrap,
+            secret_recipe=secret_recipe,
+        )
+    except ExecutionAuthorizationDenied as exc:
+        return AccessDecisionV1(
+            allowed=False,
+            tool_id=resolution.tool_id,
+            operation=resolution.operation,
+            level=resolution.level,
+            reason=str(exc),
+            next_step=(
+                f"Check the SSH session's held access, delegation, and revocation state before calling {function}."
+            ),
+        )
+    return None
+
+
+def has_execution_guard_check(function: str) -> bool:
+    """Whether ``function`` runs an in-tool/broker ``ExecutionAccessGuard`` check."""
+
+    return function in _EXECUTION_JOB_FUNCTIONS or function in _SSH_CONNECT_FUNCTIONS
+
+
+def execution_guard_check_for_call(
+    *,
+    agent: Any,
+    access: Any,
+    principal: AgentPrincipal,
+    person: PersonPrincipal | None,
+    task_id: str | None,
+    function: str,
+    resolution: OperationResolutionV1,
+    arguments: Mapping[str, Any] | None,
+    pending_grant_ids: frozenset[str],
+) -> AccessDecisionV1 | None:
+    """Run the real ``ExecutionAccessGuard`` check before spending any one-time grant.
+
+    Returns a refused ``AccessDecisionV1`` when ``ExecutionAccessGuard`` raises
+    ``ExecutionAuthorizationDenied``, or ``None`` when the guard allows or exact
+    inputs cannot be built (leaving the in-tool or broker guard to report its
+    own error).
+    """
+
+    if agent is None or access is None or access.service is None:
+        return None
+    args = arguments if isinstance(arguments, Mapping) else {}
+    guard = _execution_guard(access, pending_grant_ids)
+    if function in _EXECUTION_JOB_FUNCTIONS:
+        return _check_execution_job_guard(
+            agent=agent,
+            guard=guard,
+            principal=principal,
+            person=person,
+            task_id=task_id,
+            function=function,
+            resolution=resolution,
+            args=args,
+        )
+    if function in _SSH_CONNECT_FUNCTIONS:
+        return _check_ssh_session_guard(
+            agent=agent,
+            guard=guard,
+            principal=principal,
+            person=person,
+            function=function,
+            resolution=resolution,
+            args=args,
+        )
+    return None
 
 
 def extra_operation_checks(
@@ -870,7 +1004,7 @@ def extra_operation_checks(
     person_id: str | None = None,
     context_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
-    """Secondary operation checks that ``function`` will decide inside the tool."""
+    """Secondary Cedar operation checks that ``function`` will decide inside the tool."""
 
     args = arguments if isinstance(arguments, Mapping) else {}
     if function == "shell":
@@ -879,10 +1013,6 @@ def extra_operation_checks(
         return _python_env_extra_ops(args, agent=agent, person_id=person_id, context_id=context_id)
     if function == "resolve_after_action_report_review":
         return _aar_review_extra_ops(catalog, args, agent=agent, person_id=person_id)
-    if function in {"create_execution_job", "set_execution_job_enabled"}:
-        return _execution_job_extra_ops(catalog, function, args, agent=agent, person_id=person_id)
-    if function in _SSH_CONNECT_FUNCTIONS:
-        return _ssh_session_extra_ops(catalog, function, args, agent=agent, person_id=person_id)
     return ()
 
 
@@ -1162,7 +1292,9 @@ def folder_checks_for_call(
 __all__ = [
     "SKILL_SCANS_DIRNAME",
     "UNCONFINED_RESOLUTION",
+    "execution_guard_check_for_call",
     "extra_operation_checks",
     "folder_checks_for_call",
+    "has_execution_guard_check",
     "has_folder_checks",
 ]

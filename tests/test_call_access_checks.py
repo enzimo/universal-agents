@@ -1,39 +1,50 @@
-"""Tests for pre-tool multi-decision access bundling and active-call operation_id propagation.
+"""End-to-end and unit tests for multi-decision tool access bundling and active-call operation_id propagation.
 
 Covers release/0.10's ``custom_agents.call_access_checks``,
 ``custom_agents.access_runtime`` (``AccessDecisionHook``, ``decide_call``,
 ``observe_in_tool_decisions``), ``custom_agents.code_access``,
 ``custom_agents.folder_access``, ``custom_agents.after_action_report_knowledge``,
-and ``custom_tools.runtime_context`` with real Cedar and SQLite.
+and ``custom_tools.runtime_context`` through a real Strands ``Agent``,
+``ChangesFirstToolExecutor`` / ``ConcurrentToolExecutor``, real tools, real
+Cedar, and SQLite.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
-from datetime import datetime, timezone
+import sys
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from strands import Agent, tool
+from strands.models.model import Model
+from strands.tools.executors import ConcurrentToolExecutor
+from strands.interrupt import Interrupt, InterruptException
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import DataFolderRegistry
-from access_control.decisions import AccessService, FolderCheck
+from access_control.decisions import AccessService, FolderCheck, OperationCheck
 from access_control.entities import PersonPrincipal
-from custom_agents import access_runtime, code_access, folder_access
-from custom_agents.access_runtime import AccessDecisionHook, decide_call
+from custom_agents import access_runtime, call_access_checks, code_access, folder_access
+from custom_agents.access_runtime import AccessDecisionHook, active_call_for
 from custom_agents.call_access_checks import (
     UNCONFINED_RESOLUTION,
     _FOLDER_CHECK_PLANNERS,
-    _SSH_CONNECT_FUNCTIONS,
     extra_operation_checks,
     folder_checks_for_call,
     has_folder_checks,
 )
+from custom_agents.default_tools import builtin_tool_catalog
+from custom_agents.execution_control_service import ExecutionControlService
+from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     ChangeApprovalMode,
@@ -47,24 +58,46 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.enums import AfterActionReportReviewStatus
+from custom_messages.records.reviews import AfterActionReportReviewRecord
+from custom_tools.local_media_context_tool import load_local_media_for_model_context
+from custom_tools.non_interactive_file_tools import (
+    file_move,
+    file_read,
+    file_write,
+    workspace_file_link,
+)
+from custom_tools.non_interactive_shell import shell
 from custom_tools.path_rules import _data_folder_cache
+from custom_tools.providers import _execution_ssh as ssh_tool_mod
+from custom_tools.providers import execution_control as exec_tools
+from custom_tools.providers.context_memory import resolve_after_action_report_review
+from custom_tools.providers.runtime_settings import validate_llm_overrides_yaml
+from custom_tools.python_env_tool import python_env
 from custom_tools.runtime_context import active_tool_call, drop_active_tool_calls, set_agent_ref
+from custom_tools.single_page_site_tools import publish_single_page_site
 from custom_tools.tool_script_context import tool_script_call
+from custom_tools.user_attachment_tools import inspect_user_attachment
+from custom_tools.web_research_artifact_tools import web_artifact_inspect
 from id_generation import new_id
 from runtime_hosting.execution_contracts import (
     AccessHolderV1,
     ActivationRecordV2,
+    AutomationScheduleKind,
+    AutomationScheduleV1,
     ExecutionActivationKind,
     InteractiveSessionStatus,
     InteractiveSessionV1,
     OwnerScopeKind,
     OwnerScopeV1,
     SSHConnectionTargetV1,
+    SSHDelegationBoundsV1,
+    ssh_interaction_resource_digest,
 )
 from runtime_settings.instance_layout import InstanceLayout, workspace_scope
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.execution_control_repository import create_execution_control_repository
+from storage.knowledge_repository import create_knowledge_repository
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
@@ -73,6 +106,8 @@ from tests.broker_access_support import (
 from tests.execution_access_support import (
     execution_instance,
     host_key_fingerprint,
+    kubernetes_profile,
+    local_profile,
 )
 from tests.task_work_support import bind_task
 
@@ -89,8 +124,82 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+class _ScriptedModel(Model):
+    """Scripted Strands model emitting one or more tool calls with exact JSON inputs."""
+
+    def __init__(self, steps: list[list[tuple[str, str, dict[str, Any]]]]) -> None:
+        self.steps = steps
+        self.step = 0
+
+    def update_config(self, **config: Any) -> None:
+        del config
+
+    def get_config(self) -> dict[str, Any]:
+        return {"model_id": "scripted"}
+
+    async def structured_output(self, *args: Any, **kwargs: Any):
+        del args, kwargs
+        raise AssertionError("No structured output call expected")
+        yield
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+        del messages, tool_specs, system_prompt, kwargs
+        self.step += 1
+        yield {"messageStart": {"role": "assistant"}}
+        if self.step <= len(self.steps):
+            for function, call_id, arguments in self.steps[self.step - 1]:
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": call_id, "name": function}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(arguments)}}}}
+                yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            return
+        yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "done"}}}
+        yield {"contentBlockStop": {"contentBlockIndex": 0}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
+
+
+def _step_results(agent: Agent) -> list[dict[str, Mapping[str, Any]]]:
+    """Tool results seen by the model, one mapping per model step, keyed by toolUseId."""
+
+    steps: list[dict[str, Mapping[str, Any]]] = []
+    for message in agent.messages:
+        found = {
+            block["toolResult"]["toolUseId"]: block["toolResult"]
+            for block in message.get("content", ())
+            if isinstance(block, Mapping) and "toolResult" in block
+        }
+        if found:
+            steps.append(found)
+    return steps
+
+
+def _result_text(result: Mapping[str, Any]) -> str:
+    return "".join(str(block.get("text") or "") for block in result.get("content", ()))
+
+
+def _run_strands_agent(
+    ua_agent: Any,
+    tools_list: list[Any],
+    steps: list[list[tuple[str, str, dict[str, Any]]]],
+    *,
+    executor: Any | None = None,
+) -> tuple[Agent, list[dict[str, Mapping[str, Any]]]]:
+    """Run a real Strands ``Agent`` with ``AccessDecisionHook`` and ``ChangesFirstToolExecutor``."""
+
+    set_agent_ref(ua_agent)
+    strands_agent = Agent(
+        model=_ScriptedModel(steps),
+        tools=tools_list,
+        callback_handler=None,
+        hooks=[AccessDecisionHook(ua_agent)],
+        tool_executor=executor or ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+    )
+    strands_agent("run scripted tools")
+    return strands_agent, _step_results(strands_agent)
+
+
 class _HookTestEnv:
-    """Real Cedar + SQLite environment with a workspace layout and helper grant/hook runners."""
+    """Real Cedar + SQLite environment with workspace layout and grant/agent helpers."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path
@@ -143,6 +252,7 @@ class _HookTestEnv:
         person: PersonPrincipal = OWNER,
         reviews: dict[str, Any] | None = None,
         instance_config_path: str | None = None,
+        with_knowledge: bool = False,
     ) -> SimpleNamespace:
         signed = signed_task_token(
             person.person_id, team_id=TEAM, roles=person.roles, root_task_id=task_id
@@ -156,6 +266,32 @@ class _HookTestEnv:
             def run_sync(self, fn, *args, **kwargs):
                 return fn(*args, **kwargs)
 
+        def _resolve_review(
+            review_id: str | None = None,
+            *,
+            person_id: str | None = None,
+            report_id: str | None = None,
+            status: AfterActionReportReviewStatus,
+            decision_summary: str,
+            review_rationale: str | None = None,
+            agent_name: str | None = None,
+            agent_id: str | None = None,
+        ) -> Any:
+            del person_id, report_id, agent_name, agent_id
+            record = review_map.get(review_id or "")
+            if record is None:
+                return None
+            updated = record.model_copy(
+                update={
+                    "status": status,
+                    "decision_summary": decision_summary,
+                    "review_rationale": review_rationale,
+                    "resolution_history_entry_id": "hist-1",
+                }
+            )
+            review_map[record.review_id] = updated
+            return updated
+
         task_manager = SimpleNamespace(
             storage_settings=self.storage,
             current_task_id=task_id,
@@ -163,13 +299,15 @@ class _HookTestEnv:
             get_task_info=lambda _tid: SimpleNamespace(meta=meta),
             get_after_action_report_review=lambda rid, person_id=None: review_map.get(rid),
             get_after_action_report_review_by_report_id=lambda rep, person_id=None: None,
+            resolve_after_action_report_review=_resolve_review,
             task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_kw: None),
             add_task_terminal_callback=lambda _cb: None,
             add_task_release_callback=lambda _cb: None,
         )
         bind_task(task_id)
-        return SimpleNamespace(
+        agent = SimpleNamespace(
             id=f"agent-{agent_type}-{task_id}",
+            name=agent_type,
             named_agent_type=agent_type,
             team_id=TEAM,
             is_team_lead=lead,
@@ -181,6 +319,10 @@ class _HookTestEnv:
             instance_config_path=instance_config_path,
             work_id=signed.bound_to.request_id,
         )
+        if with_knowledge:
+            agent.knowledge_config = {"enabled": True}
+            agent._knowledge_repository = create_knowledge_repository(self.storage)
+        return agent
 
     def grant_tool(
         self,
@@ -202,7 +344,9 @@ class _HookTestEnv:
                 target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
                 level=level,
                 lifetime=lifetime,
-                task_id=agent.work_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
+                task_id=agent.work_id
+                if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK}
+                else None,
                 uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
                 for_person_id=OWNER.person_id,
                 granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
@@ -230,7 +374,9 @@ class _HookTestEnv:
                 target=TargetRefV1(kind=TargetKind.FOLDER, id=folder_id),
                 level=level,
                 lifetime=lifetime,
-                task_id=agent.work_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
+                task_id=agent.work_id
+                if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK}
+                else None,
                 uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
                 for_person_id=OWNER.person_id,
                 granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
@@ -309,6 +455,58 @@ def env(tmp_path: Path):
         forget_task_context_keys()
 
 
+def _make_exec_env(tmp_path: Path) -> tuple[Any, AccessRepository, CedarAccessClient, AccessService, Any, Any, Any]:
+    """Create a real execution_instance with TeamArchitect (lead) and WebResearchAgent (worker) sharing one request."""
+
+    instance = execution_instance(tmp_path, authorization_enabled=True)
+    storage = instance.config.resolve_manager_storage_settings()
+    signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-exec")
+    meta = SimpleNamespace(
+        gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-exec"
+    )
+    task_manager = SimpleNamespace(
+        storage_settings=storage,
+        current_task_id="task-exec",
+        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+        add_task_terminal_callback=lambda _cb: None,
+        add_task_release_callback=lambda _cb: None,
+    )
+    bind_task("task-exec")
+    workspaces = instance.root / "workspaces"
+    workspaces.mkdir(parents=True, exist_ok=True)
+    lead = SimpleNamespace(
+        id="agent-lead-exec",
+        named_agent_type=LEAD_TYPE,
+        team_id=TEAM,
+        is_team_lead=True,
+        access_role="team_lead",
+        authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+        task_manager=task_manager,
+        workspace_dir=str(workspaces),
+        instance_root=str(instance.root),
+        instance_config_path=str(instance.config_path),
+        work_id=signed.bound_to.request_id,
+    )
+    worker = SimpleNamespace(
+        id="agent-worker-exec",
+        named_agent_type=WORKER_TYPE,
+        team_id=TEAM,
+        is_team_lead=False,
+        access_role="worker",
+        authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+        task_manager=task_manager,
+        workspace_dir=str(workspaces),
+        instance_root=str(instance.root),
+        instance_config_path=str(instance.config_path),
+        work_id=signed.bound_to.request_id,
+    )
+    repo = AccessRepository(storage)
+    cedar = CedarAccessClient(binary=str(BINARY))
+    service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM)
+    exec_repo = create_execution_control_repository(storage)
+    return instance, repo, cedar, service, exec_repo, lead, worker
+
+
 def test_extra_operation_checks_shell_python_env_and_aar(env: _HookTestEnv) -> None:
     catalog = load_catalog(None)
     alice_home = env.layout.workspaces_dir / "users" / OWNER.person_id
@@ -381,7 +579,6 @@ def test_extra_operation_checks_shell_python_env_and_aar(env: _HookTestEnv) -> N
         catalog, "resolve_after_action_report_review", aar_args, agent=lead, person_id=OWNER.person_id
     )
     assert len(aar_checks) == 1 and aar_checks[0].resolution.tool_id == "fn:knowledge"
-    # Non-manager worker and person-mismatched review both skip fn:knowledge.
     assert (
         extra_operation_checks(
             catalog, "resolve_after_action_report_review", aar_args, agent=agent, person_id=OWNER.person_id
@@ -400,6 +597,1248 @@ def test_extra_operation_checks_shell_python_env_and_aar(env: _HookTestEnv) -> N
     )
 
 
+def test_c01_two_decided_tools_in_one_step_see_distinct_operation_ids(
+    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C01(a): Two decided tools in one step via ChangesFirstToolExecutor and ConcurrentToolExecutor see distinct operation_ids."""
+
+    agent = env.make_agent()
+    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
+    doc = env.data_dir / "concurrent.txt"
+    doc.write_text("hello", encoding="utf-8")
+
+    # Case 1: ChangesFirstToolExecutor with two non-change decided tools (runs concurrently via ConcurrentToolExecutor).
+    g_shell = env.grant_tool(agent, "code:shell", level=AccessLevel.FULL)
+    g_unconf = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL)
+    g_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ)
+
+    observed: dict[str, str | None] = {}
+    in_flight = 0
+    both_entered = asyncio.Event()
+
+    @tool(name="shell")
+    async def spy_shell(command: str, unconfined: bool = False) -> str:
+        nonlocal in_flight
+        del command
+        in_flight += 1
+        if in_flight >= 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        frame = active_tool_call()
+        observed["shell"] = frame.operation_id if frame is not None else None
+        scope = SimpleNamespace(workspaces_dir=env.layout.workspaces_dir, roots=())
+        plan = code_access.code_access(agent, scope, tool_id="code:shell", unconfined=unconfined)
+        return json.dumps({"unconfined": plan.unconfined})
+
+    @tool(name="file_read")
+    async def spy_file_read(path: str) -> str:
+        nonlocal in_flight
+        in_flight += 1
+        if in_flight >= 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        frame = active_tool_call()
+        observed["file_read"] = frame.operation_id if frame is not None else None
+        decision = folder_access.decide_folder_use(
+            agent, "data/inbox/concurrent.txt", is_file=True, level=AccessLevel.READ
+        )
+        return json.dumps({"allowed": bool(decision and decision.allowed), "path": path})
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        _, results = _run_strands_agent(
+            agent,
+            [spy_shell, spy_file_read],
+            [
+                [
+                    ("shell", "call-shell-1", {"command": "echo ok", "unconfined": True}),
+                    ("file_read", "call-read-1", {"path": str(doc)}),
+                ]
+            ],
+            executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        )
+
+    assert len(results) == 1
+    assert json.loads(_result_text(results[0]["call-shell-1"]))["unconfined"] is True
+    assert json.loads(_result_text(results[0]["call-read-1"]))["allowed"] is True
+    assert observed["shell"] is not None
+    assert observed["file_read"] is not None
+    assert observed["shell"] != observed["file_read"]
+    assert env.repo.get(g_shell.grant_id).uses_remaining == 0
+    assert env.repo.get(g_unconf.grant_id).uses_remaining == 0
+    assert env.repo.get(g_folder.grant_id).uses_remaining == 0
+    assert "event=unplanned_in_tool_decision" not in caplog.text
+    assert active_tool_call() is None
+
+    # Case 2: Direct ConcurrentToolExecutor also propagates distinct frames per sibling.
+    g_shell_2 = env.grant_tool(agent, "code:shell", level=AccessLevel.FULL)
+    g_unconf_2 = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL)
+    g_folder_2 = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ)
+    observed.clear()
+    in_flight = 0
+    both_entered = asyncio.Event()
+    _, results2 = _run_strands_agent(
+        agent,
+        [spy_shell, spy_file_read],
+        [
+            [
+                ("shell", "call-shell-2", {"command": "echo ok", "unconfined": True}),
+                ("file_read", "call-read-2", {"path": str(doc)}),
+            ]
+        ],
+        executor=ConcurrentToolExecutor(),
+    )
+    assert len(results2) == 1
+    assert observed["shell"] is not None and observed["file_read"] is not None
+    assert observed["shell"] != observed["file_read"]
+    assert env.repo.get(g_shell_2.grant_id).uses_remaining == 0
+    assert env.repo.get(g_unconf_2.grant_id).uses_remaining == 0
+    assert env.repo.get(g_folder_2.grant_id).uses_remaining == 0
+
+
+def test_c01_interrupted_change_followed_by_undecided_call_does_not_reuse_operation_id(
+    env: _HookTestEnv,
+) -> None:
+    """C01(b): Interrupted tool leaves no stale frame for a subsequent undecided call running an in-tool folder check."""
+
+    agent = env.make_agent()
+    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
+    doc = env.data_dir / "interrupted.txt"
+    doc.write_text("secret", encoding="utf-8")
+
+    # One-time folder grant consumed by the interrupted call.
+    g_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ)
+    # Give worker a one-time fn:publishing grant to trigger hook decision on the first call.
+    g_pub = env.grant_tool(agent, "fn:publishing", level=AccessLevel.WRITE)
+
+    undecided_checked: list[dict[str, Any]] = []
+
+    @tool(name="publish_single_page_site")
+    def interrupting_publish(site_kind: str, site_spec_path: str) -> str:
+        del site_kind, site_spec_path
+        # Raise InterruptException so Strands unwinds without AfterToolCallEvent.
+        raise InterruptException(Interrupt(id="int-1", name="wait", reason="paused"))
+
+    @tool(name="secure_cli")
+    def undecided_broker_tool() -> str:
+        # secure_cli is decided_elsewhere, so AccessDecisionHook skips deciding it.
+        # An in-tool folder check must NOT inherit the interrupted call's operation_id.
+        decision = folder_access.decide_folder_use(
+            agent, "data/inbox/interrupted.txt", is_file=True, level=AccessLevel.READ
+        )
+        frame = active_tool_call()
+        undecided_checked.append(
+            {
+                "frame_op_id": frame.operation_id if frame is not None else None,
+                "allowed": bool(decision and decision.allowed),
+            }
+        )
+        return json.dumps(undecided_checked[-1])
+
+    # Run interrupting call inside a real ChangesFirstToolExecutor + Strands Agent.
+    # Strands catches InterruptException and returns stop_reason == "interrupt" without AfterToolCallEvent.
+    set_agent_ref(agent)
+    executor = ChangesFirstToolExecutor(builtin_tool_catalog().record_kind)
+    first_agent = Agent(
+        model=_ScriptedModel(
+            [
+                [
+                    (
+                        "publish_single_page_site",
+                        "call-int-1",
+                        {"site_kind": "report", "site_spec_path": str(doc)},
+                    )
+                ]
+            ]
+        ),
+        tools=[interrupting_publish, undecided_broker_tool],
+        callback_handler=None,
+        hooks=[AccessDecisionHook(agent)],
+        tool_executor=executor,
+    )
+    first_result = first_agent("pause in publish")
+    assert first_result.stop_reason == "interrupt"
+    assert env.repo.get(g_pub.grant_id).uses_remaining == 0
+    assert env.repo.get(g_folder.grant_id).uses_remaining == 0
+
+    # Immediately run an undecided call (secure_cli) in the SAME context/executor.
+    # Its BeforeToolCallEvent must clear the stale frame and push an operation_id=None frame.
+    _, results2 = _run_strands_agent(
+        agent,
+        [undecided_broker_tool],
+        [[("secure_cli", "call-undecided-2", {})]],
+        executor=executor,
+    )
+    assert len(results2) == 1
+    assert len(undecided_checked) == 1
+    assert undecided_checked[0]["frame_op_id"] is None
+    assert undecided_checked[0]["allowed"] is False
+
+
+def test_nested_tool_script_preserves_outer_frame_and_isolates_undecided_and_decided_inner_calls(
+    env: _HookTestEnv,
+) -> None:
+    """C01/C14: Nested run_tool_script isolates cancelled, undecided (decided_elsewhere), and decided inner calls."""
+
+    agent = env.make_agent()
+    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
+    env.grant_tool(agent, "fn:tool_scripts", level=AccessLevel.WRITE, lifetime=GrantLifetime.TASK, uses=None)
+    env.grant_tool(agent, "fn:publishing", level=AccessLevel.WRITE, lifetime=GrantLifetime.ONE_TIME, uses=1)
+    hook = AccessDecisionHook(agent)
+
+    outer_ev = env.make_hook_event("run_tool_script", {"script": "x"}, tool_use_id="outer-1", tracking_id="s-script")
+
+    async def _run_nested() -> None:
+        await hook.before_tool_call(outer_ev)
+        assert not outer_ev.cancel_tool
+        outer_frame = active_tool_call()
+        assert outer_frame is not None and outer_frame.function_name == "run_tool_script"
+        assert outer_frame.identity_key is not None
+
+        with tool_script_call("outer-1"):
+            # 1. Cancelled inner call must NOT pop outer_frame.
+            bad_inner = env.make_hook_event(
+                "publish_single_page_site",
+                {"site_kind": "report", "site_spec_path": str(env.restricted_dir / "nope.json")},
+                tool_use_id="outer-1#1",
+                tracking_id="s-script",
+            )
+            bad_inner.agent = outer_ev.agent
+            await hook.before_tool_call(bad_inner)
+            assert bad_inner.cancel_tool
+            hook.after_tool_call(bad_inner)
+            assert active_tool_call() == outer_frame
+
+            # 2. Undecided inner call (secure_cli -> decided_elsewhere -> outcome None) must push
+            #    an operation_id=None frame so in-tool checks cannot inherit outer_frame.operation_id,
+            #    and after_tool_call must restore outer_frame.
+            undecided_inner = env.make_hook_event(
+                "secure_cli",
+                {"argv": ["gh", "pr", "list"]},
+                tool_use_id="outer-1#undecided",
+                tracking_id="s-script",
+            )
+            undecided_inner.agent = outer_ev.agent
+            await hook.before_tool_call(undecided_inner)
+            assert not undecided_inner.cancel_tool
+            inner_undecided_frame = active_tool_call()
+            assert inner_undecided_frame is not None
+            assert inner_undecided_frame.operation_id is None
+            assert active_call_for(outer_frame.task_id, outer_frame.identity_key) is None
+            hook.after_tool_call(undecided_inner)
+            assert active_tool_call() == outer_frame
+
+            # 3. Decided inner call gets its own distinct operation_id and restores outer_frame on exit.
+            owner_home = workspace_scope(env.layout.workspaces_dir, OWNER.person_id).home
+            owner_home.mkdir(parents=True, exist_ok=True)
+            good_file = owner_home / "ok.json"
+            good_file.write_text("{}", encoding="utf-8")
+            good_inner = env.make_hook_event(
+                "publish_single_page_site",
+                {"site_kind": "report", "site_spec_path": str(good_file)},
+                tool_use_id="outer-1#2",
+                tracking_id="s-script",
+            )
+            good_inner.agent = outer_ev.agent
+            await hook.before_tool_call(good_inner)
+            assert not good_inner.cancel_tool
+            inner_frame = active_tool_call()
+            assert inner_frame is not None and inner_frame.function_name == "publish_single_page_site"
+            assert inner_frame.operation_id != outer_frame.operation_id
+            hook.after_tool_call(good_inner)
+            assert active_tool_call() == outer_frame
+
+        hook.after_tool_call(outer_ev)
+        assert active_tool_call() is None
+
+    asyncio.run(_run_nested())
+    assert active_tool_call() is None
+
+
+def test_e2e_shell_unconfined_multi_command_and_parallel_through_strands_agent(
+    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C04/A1: Real shell tool (multi-command + parallel unconfined) through Strands Agent + ChangesFirstToolExecutor."""
+
+    agent = env.make_agent()
+    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
+
+    # 1. One-time code:shell without code:unconfined -> hook refuses and leaves code:shell unspent.
+    g_shell = env.grant_tool(agent, "code:shell", level=AccessLevel.FULL)
+    _, denied_steps = _run_strands_agent(
+        agent,
+        [shell],
+        [
+            [
+                (
+                    "shell",
+                    "sh-denied-1",
+                    {"command": ["echo alpha", "echo beta"], "unconfined": True, "parallel": True},
+                )
+            ]
+        ],
+    )
+    assert denied_steps[0]["sh-denied-1"]["status"] == "error"
+    assert "code:unconfined" in _result_text(denied_steps[0]["sh-denied-1"])
+    assert env.repo.get(g_shell.grant_id).uses_remaining == 1
+
+    # 2. Add one-time code:unconfined -> real shell executes both commands in parallel; each grant spent once.
+    g_unconf = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL)
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        _, ok_steps = _run_strands_agent(
+            agent,
+            [shell],
+            [
+                [
+                    (
+                        "shell",
+                        "sh-ok-1",
+                        {"command": ["echo alpha", "echo beta"], "unconfined": True, "parallel": True},
+                    )
+                ],
+                # Step 2: grants are now exhausted, so a follow-up shell call is refused.
+                [("shell", "sh-exhausted-2", {"command": "echo gamma", "unconfined": False})],
+            ],
+        )
+    assert ok_steps[0]["sh-ok-1"]["status"] == "success"
+    ok_text = _result_text(ok_steps[0]["sh-ok-1"])
+    assert "alpha" in ok_text and "beta" in ok_text
+    assert env.repo.get(g_shell.grant_id).uses_remaining == 0
+    assert env.repo.get(g_unconf.grant_id).uses_remaining == 0
+    assert "event=unplanned_in_tool_decision" not in caplog.text
+    assert ok_steps[1]["sh-exhausted-2"]["status"] == "error"
+    assert active_tool_call() is None
+
+
+def test_shell_unconfined_mid_call_block_logs_unplanned_in_tool_decision(
+    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Mid-call block on code:unconfined denies fresh via Cedar and logs event=unplanned_in_tool_decision."""
+
+    agent = env.make_agent()
+    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
+    hook = AccessDecisionHook(agent)
+    g_shell = env.grant_tool(agent, "code:shell", level=AccessLevel.FULL)
+    g_unconf = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL)
+    ev = env.make_hook_event(
+        "shell", {"command": ["echo 1", "echo 2"], "unconfined": True}, tool_use_id="c-block", tracking_id="s-block"
+    )
+
+    async def _run() -> None:
+        await hook.before_tool_call(ev)
+        assert not ev.cancel_tool
+        assert env.repo.get(g_shell.grant_id).uses_remaining == 0
+        assert env.repo.get(g_unconf.grant_id).uses_remaining == 0
+        scope = SimpleNamespace(workspaces_dir=env.layout.workspaces_dir, roots=())
+        assert code_access.code_access(agent, scope, tool_id="code:shell", unconfined=True).unconfined
+        env.block_target(agent, kind=TargetKind.TOOL, target_id="code:unconfined", level=AccessLevel.FULL)
+        with pytest.raises(code_access.CodeAccessRefused):
+            code_access.code_access(agent, scope, tool_id="code:shell", unconfined=True)
+        assert "event=unplanned_in_tool_decision" in caplog.text
+        hook.after_tool_call(ev)
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        asyncio.run(_run())
+    assert active_tool_call() is None
+
+
+def test_e2e_python_env_unconfined_through_strands_agent(
+    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C04/A1: Real python_env tool (unconfined run) through Strands Agent + ChangesFirstToolExecutor."""
+
+    agent = env.make_agent()
+    owner_home = workspace_scope(env.layout.workspaces_dir, OWNER.person_id).home
+    env_dir = owner_home / "python_envs" / "demo"
+    (env_dir / "src").mkdir(parents=True)
+    (env_dir / ".venv" / "bin").mkdir(parents=True)
+    py_wrapper = env_dir / ".venv" / "bin" / "python"
+    py_wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    py_wrapper.chmod(0o755)
+    (env_dir / "manifest.json").write_text(json.dumps({"name": "demo"}), encoding="utf-8")
+    (env_dir / "src" / "main.py").write_text('print("py-unconfined-e2e-ok")\n', encoding="utf-8")
+
+    # 1. One-time code:python without code:unconfined -> refused before spending code:python.
+    g_py = env.grant_tool(agent, "code:python", level=AccessLevel.FULL)
+    _, denied_steps = _run_strands_agent(
+        agent,
+        [python_env],
+        [
+            [
+                (
+                    "python_env",
+                    "py-denied-1",
+                    {"action": "run", "env_name": "demo", "path": "src/main.py", "unconfined": True},
+                )
+            ]
+        ],
+    )
+    assert denied_steps[0]["py-denied-1"]["status"] == "error"
+    assert "code:unconfined" in _result_text(denied_steps[0]["py-denied-1"])
+    assert env.repo.get(g_py.grant_id).uses_remaining == 1
+
+    # 2. Add one-time code:unconfined -> real python_env runs script and spends each grant once.
+    g_unconf = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL)
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        _, ok_steps = _run_strands_agent(
+            agent,
+            [python_env],
+            [
+                [
+                    (
+                        "python_env",
+                        "py-ok-1",
+                        {"action": "run", "env_name": "demo", "path": "src/main.py", "unconfined": True},
+                    )
+                ]
+            ],
+        )
+    assert ok_steps[0]["py-ok-1"]["status"] == "success", _result_text(ok_steps[0]["py-ok-1"])
+    assert "py-unconfined-e2e-ok" in _result_text(ok_steps[0]["py-ok-1"])
+    assert env.repo.get(g_py.grant_id).uses_remaining == 0
+    assert env.repo.get(g_unconf.grant_id).uses_remaining == 0
+    assert "event=unplanned_in_tool_decision" not in caplog.text
+
+
+def test_e2e_aar_saved_to_knowledge_through_strands_agent(
+    env: _HookTestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C04/A1: Real resolve_after_action_report_review(saved_to_knowledge) through Strands Agent + ChangesFirstToolExecutor."""
+
+    from access_control import decisions as decisions_mod
+    from access_control.standard_grants import standard_grants as real_standard_grants
+
+    # Omit team_lead standard grants so both fn:conversations and fn:knowledge use agent-side one-time grants.
+    monkeypatch.setattr(
+        decisions_mod,
+        "standard_grants",
+        lambda team_id: [
+            g for g in real_standard_grants(team_id) if g.subject.id != f"{team_id}/team_lead"
+        ],
+    )
+    review = AfterActionReportReviewRecord(
+        review_id="rev-e2e-10",
+        report_id="rep-e2e-10",
+        task_id="task-source-10",
+        owner_agent_id=f"agent-{LEAD_TYPE}-task-1",
+        owner_agent_name=LEAD_TYPE,
+        team_id=TEAM,
+        person_id=OWNER.person_id,
+        status=AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW,
+        summary="After-action review summary for E2E test",
+        created_at=NOW.isoformat(),
+        updated_at=NOW.isoformat(),
+    )
+    lead = env.make_agent(
+        agent_type=LEAD_TYPE,
+        lead=True,
+        reviews={review.review_id: review},
+        with_knowledge=True,
+    )
+    aar_args = {
+        "review_id": review.review_id,
+        "status": "saved_to_knowledge",
+        "decision_summary": "Keep release lesson",
+        "knowledge_page": "team/release-lessons",
+        "knowledge_title": "Release Lessons",
+        "knowledge_body": "Always verify atomic consumption end to end.",
+    }
+
+    # 1. Missing fn:knowledge -> hook refuses before spending one-time fn:conversations.
+    g_conv = env.grant_tool(lead, "fn:conversations", level=AccessLevel.WRITE)
+    _, denied_steps = _run_strands_agent(
+        lead,
+        [resolve_after_action_report_review],
+        [[("resolve_after_action_report_review", "aar-denied-1", aar_args)]],
+    )
+    assert denied_steps[0]["aar-denied-1"]["status"] == "error"
+    assert "fn:knowledge" in _result_text(denied_steps[0]["aar-denied-1"])
+    assert env.repo.get(g_conv.grant_id).uses_remaining == 1
+
+    # 2. Add one-time fn:knowledge -> real tool saves the lesson via save_review_lesson and resolves the review.
+    g_know = env.grant_tool(lead, "fn:knowledge", level=AccessLevel.WRITE)
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        _, ok_steps = _run_strands_agent(
+            lead,
+            [resolve_after_action_report_review],
+            [[("resolve_after_action_report_review", "aar-ok-1", aar_args)]],
+        )
+    assert ok_steps[0]["aar-ok-1"]["status"] == "success"
+    payload = json.loads(_result_text(ok_steps[0]["aar-ok-1"]))
+    assert payload["review"]["status"] == "saved_to_knowledge"
+    assert env.repo.get(g_conv.grant_id).uses_remaining == 0
+    assert env.repo.get(g_know.grant_id).uses_remaining == 0
+    assert "event=unplanned_in_tool_decision" not in caplog.text
+
+
+def test_e2e_execution_job_activate_and_enable_through_strands_agent(tmp_path: Path) -> None:
+    """C04/C12/A1: Real create_execution_job and set_execution_job_enabled through Strands Agent + ExecutionAccessGuard."""
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    drop_active_tool_calls()
+    cedar: CedarAccessClient | None = None
+    try:
+        instance, repo, cedar, service, _exec_repo, lead, _worker = _make_exec_env(tmp_path)
+        set_agent_ref(lead)
+        exec_service = ExecutionControlService(lead, config=instance.config)
+        k8s_rev = exec_service.promote_revision(
+            source="print('ok')\n",
+            source_name="job.py",
+            language="python",
+            profile_id=kubernetes_profile().profile_id,
+        )
+        local_rev = exec_service.promote_revision(
+            source="print('local')\n",
+            source_name="local_job.py",
+            language="python",
+            profile_id=local_profile().profile_id,
+        )
+        inactive_job = exec_service.create_job(
+            name="inactive-job",
+            revision_id=k8s_rev.revision_id,
+            schedule=AutomationScheduleV1(
+                schedule_kind=AutomationScheduleKind.ONE_SHOT,
+                one_shot_at_utc=NOW + timedelta(hours=1),
+            ),
+            activate=False,
+        )
+
+        # 1. TeamArchitect with ONLY one-time fn:execution_control:
+        #    create_execution_job(activate=True) and set_execution_job_enabled(enabled=True)
+        #    both call ExecutionAccessGuard.require_authority and refuse BEFORE spending.
+        g_exec = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=lead.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        _, steps_create = _run_strands_agent(
+            lead,
+            [exec_tools.create_execution_job, exec_tools.set_execution_job_enabled],
+            [
+                [
+                    (
+                        "create_execution_job",
+                        "job-create-denied",
+                        {"name": "j1", "revision_id": k8s_rev.revision_id, "activate": True},
+                    )
+                ],
+                [
+                    (
+                        "set_execution_job_enabled",
+                        "job-enable-denied",
+                        {"job_id": inactive_job.job_id, "enabled": True},
+                    )
+                ],
+            ],
+        )
+        assert steps_create[0]["job-create-denied"]["status"] == "error"
+        assert steps_create[1]["job-enable-denied"]["status"] == "error"
+        assert repo.get(g_exec.grant_id).uses_remaining == 1
+
+        # 2. Missing revision: exact inputs cannot be built -> reaches the real tool's own not_found error.
+        _, steps_missing = _run_strands_agent(
+            lead,
+            [exec_tools.create_execution_job],
+            [
+                [
+                    (
+                        "create_execution_job",
+                        "job-missing-rev",
+                        {"name": "j-missing", "revision_id": "no-such-rev", "activate": True},
+                    )
+                ]
+            ],
+        )
+        assert steps_missing[0]["job-missing-rev"]["status"] == "success"
+        missing_payload = json.loads(_result_text(steps_missing[0]["job-missing-rev"]))
+        assert missing_payload["error_code"] == "not_found"
+        assert repo.get(g_exec.grant_id).uses_remaining == 0
+
+        # 3. C12(b): Even if a scheduled run holds a lasting schedule grant on fn:execution_control,
+        #    guard.require_authority evaluates AgentPrincipal(holder, work_id=None, schedule_id=None),
+        #    so create_execution_job(activate=True) STILL refuses before spending a one-time grant.
+        g_exec_sched = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=lead.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.SCHEDULE, id=f"{TEAM}/sched-1"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        _, steps_sched = _run_strands_agent(
+            lead,
+            [exec_tools.create_execution_job],
+            [
+                [
+                    (
+                        "create_execution_job",
+                        "job-sched-denied",
+                        {"name": "j-sched", "revision_id": k8s_rev.revision_id, "activate": True},
+                    )
+                ]
+            ],
+        )
+        assert steps_sched[0]["job-sched-denied"]["status"] == "error"
+        assert repo.get(g_exec_sched.grant_id).uses_remaining == 1
+
+        # 4. LOCAL profile revision with lasting fn:execution_control + one-time code:unconfined:
+        #    create_execution_job refuses host execution and leaves one-time code:unconfined unspent.
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        g_unconf = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+                level=AccessLevel.FULL,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=lead.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        _, steps_local = _run_strands_agent(
+            lead,
+            [exec_tools.create_execution_job],
+            [
+                [
+                    (
+                        "create_execution_job",
+                        "job-local-denied",
+                        {"name": "j-local", "revision_id": local_rev.revision_id, "activate": True},
+                    )
+                ]
+            ],
+        )
+        local_payload = json.loads(_result_text(steps_local[0]["job-local-denied"]))
+        assert local_payload["error_code"] == "execution_access_refused"
+        assert "code:unconfined" in local_payload["error"]
+        assert repo.get(g_unconf.grant_id).uses_remaining == 1
+    finally:
+        set_agent_ref(None)
+        drop_active_tool_calls()
+        if cedar is not None:
+            cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()
+
+
+def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C04/C12/A1: Delegated worker allowed & spent once; revoked/blocked holder refused before spend; missing session reaches tool error; upload_execution_ssh_bundle atomic."""
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    folder_access.forget_kept_answers()
+    _data_folder_cache.clear()
+    drop_active_tool_calls()
+    cedar: CedarAccessClient | None = None
+    try:
+        instance, repo, cedar, service, exec_repo, lead, worker = _make_exec_env(tmp_path)
+        owner_scope = OwnerScopeV1(
+            scope_kind=OwnerScopeKind.USER, owner_id=OWNER.person_id, team_id=TEAM
+        )
+        target = SSHConnectionTargetV1(
+            host="ops.internal",
+            port=22,
+            username="automation",
+            host_key_algorithm="ssh-ed25519",
+            host_key_fingerprint=host_key_fingerprint(),
+            credential_binding_id="ssh_binding_primary",
+        )
+        holder = AccessHolderV1(
+            agent_id=lead.id,
+            agent_type=LEAD_TYPE,
+            person_id=OWNER.person_id,
+            person_roles=OWNER.roles,
+            task_id=lead.work_id,
+        )
+        connect_act = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_CONNECT,
+            resource_id="sess-deleg",
+            resource_digest=target.calculate_digest(),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#create_execution_ssh_session",
+            holder=holder,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.HELD_ACCESS,
+                approved_by=LEAD_TYPE,
+                approved_at_utc=NOW,
+            ),
+            activated_at_utc=NOW,
+        )
+        session = InteractiveSessionV1(
+            session_id="sess-deleg",
+            owner=owner_scope,
+            target=target,
+            target_digest=target.calculate_digest(),
+            status=InteractiveSessionStatus.OPEN,
+            connect_activation=connect_act,
+        )
+        exec_repo.create_interactive_session(session)
+
+        bounds = SSHDelegationBoundsV1(
+            delegated_agent_type=WORKER_TYPE,
+            delegated_task_id=lead.work_id,
+            allow_commands=True,
+            allow_typing=False,
+            allow_workspace_transfer=True,
+        )
+        interact_act = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_INTERACT,
+            resource_id="sess-deleg",
+            resource_digest=ssh_interaction_resource_digest(
+                target_digest=session.target_digest, bounds=bounds
+            ),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#plan_execution_ssh_interaction",
+            holder=holder,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.PERSON_APPROVAL,
+                approved_by=OWNER.person_id,
+                approved_at_utc=NOW,
+                access_request_id="req-deleg-1",
+            ),
+            activated_at_utc=NOW,
+            expires_at_utc=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        exec_repo.put_ssh_interaction(interact_act, bounds=bounds)
+
+        # Holder (TeamArchitect) holds task-bound write on fn:execution_control.
+        g_lead_task = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                task_id=lead.work_id,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+
+        # Mock only the broker HTTP call so the real SSH tool functions run end-to-end.
+        broker_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_broker(action: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            broker_calls.append((action, dict(payload)))
+            return {"status": "ok", "action": action, "session_id": payload.get("session_id")}
+
+        monkeypatch.setattr(ssh_tool_mod, "call_execution_ssh_broker", _fake_broker)
+
+        def _give_worker_one_time() -> GrantV1:
+            return service.grant_by_person(
+                OWNER,
+                GrantV1(
+                    grant_id="new",
+                    team_id=TEAM,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                    level=AccessLevel.WRITE,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    task_id=worker.work_id,
+                    uses_remaining=1,
+                    for_person_id=OWNER.person_id,
+                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    created_at_utc=NOW,
+                ),
+            )
+
+        # 1. C12: Delegated worker with ONLY a one-time fn:execution_control grant is ALLOWED
+        #    on holder's HELD_ACCESS session and spends its one-time grant ONCE.
+        g_w1 = _give_worker_one_time()
+        _, steps_deleg = _run_strands_agent(
+            worker,
+            [exec_tools.read_execution_ssh_session],
+            [[("read_execution_ssh_session", "ssh-deleg-read", {"session_id": "sess-deleg"})]],
+        )
+        assert steps_deleg[0]["ssh-deleg-read"]["status"] == "success"
+        assert json.loads(_result_text(steps_deleg[0]["ssh-deleg-read"]))["status"] == "ok"
+        assert len(broker_calls) == 1 and broker_calls[-1][0] == "read_execution_ssh_session"
+        assert repo.get(g_w1.grant_id).uses_remaining == 0
+
+        # 2. C12: Unapproved capability (write_execution_ssh_session when allow_typing=False)
+        #    is refused BEFORE spending worker's one-time grant.
+        g_w2 = _give_worker_one_time()
+        _, steps_no_type = _run_strands_agent(
+            worker,
+            [exec_tools.write_execution_ssh_session],
+            [
+                [
+                    (
+                        "write_execution_ssh_session",
+                        "ssh-no-typing",
+                        {"session_id": "sess-deleg", "text": "ls\n"},
+                    )
+                ]
+            ],
+        )
+        assert steps_no_type[0]["ssh-no-typing"]["status"] == "error"
+        assert "allow_typing" in _result_text(steps_no_type[0]["ssh-no-typing"])
+        assert repo.get(g_w2.grant_id).uses_remaining == 1
+
+        # 3. C12: Revoked holder -> delegated worker is refused BEFORE spending its one-time grant.
+        owner_ref = SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id)
+        repo.revoke(g_lead_task.grant_id, actor=owner_ref, at=NOW)
+        _, steps_revoked = _run_strands_agent(
+            worker,
+            [exec_tools.read_execution_ssh_session, exec_tools.run_execution_ssh_command],
+            [
+                [("read_execution_ssh_session", "ssh-revoked-read", {"session_id": "sess-deleg"})],
+                [
+                    (
+                        "run_execution_ssh_command",
+                        "ssh-revoked-cmd",
+                        {"session_id": "sess-deleg", "command": "echo hi"},
+                    )
+                ],
+            ],
+        )
+        assert steps_revoked[0]["ssh-revoked-read"]["status"] == "error"
+        assert steps_revoked[1]["ssh-revoked-cmd"]["status"] == "error"
+        assert repo.get(g_w2.grant_id).uses_remaining == 1
+        assert len(broker_calls) == 1
+
+        # 4. C12: Blocked holder -> delegated worker is refused BEFORE spending its one-time grant.
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                task_id=lead.work_id,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        b_lead = repo.create(
+            GrantV1(
+                grant_id=new_id("block"),
+                team_id=TEAM,
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                for_person_id=None,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            )
+        )
+        _, steps_blocked = _run_strands_agent(
+            worker,
+            [exec_tools.read_execution_ssh_session],
+            [[("read_execution_ssh_session", "ssh-blocked-holder", {"session_id": "sess-deleg"})]],
+        )
+        assert steps_blocked[0]["ssh-blocked-holder"]["status"] == "error"
+        assert repo.get(g_w2.grant_id).uses_remaining == 1
+        repo.revoke(b_lead.grant_id, actor=owner_ref, at=NOW)
+
+        # 5. C12: Missing session reaches the real tool's own error (not falsely refused as missing access).
+        _, steps_missing = _run_strands_agent(
+            worker,
+            [exec_tools.read_execution_ssh_session],
+            [[("read_execution_ssh_session", "ssh-missing-sess", {"session_id": "no-such-session"})]],
+        )
+        assert steps_missing[0]["ssh-missing-sess"]["status"] == "success"
+        missing_payload = json.loads(_result_text(steps_missing[0]["ssh-missing-sess"]))
+        assert missing_payload["error_code"] == "not_found"
+        assert "not found" in missing_payload["error"].lower()
+        assert repo.get(g_w2.grant_id).uses_remaining == 0
+
+        # 6. Holder calling its own HELD_ACCESS session with ONLY a 1-use one-time grant:
+        #    _PostConsumeStoreView reflects the post-spend uses_remaining==0, so guard refuses before spend.
+        #    (Use a fresh session held by worker itself so no task grant applies.)
+        worker_act = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_CONNECT,
+            resource_id="sess-self",
+            resource_digest=target.calculate_digest(),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#create_execution_ssh_session",
+            holder=AccessHolderV1(
+                agent_id=worker.id,
+                agent_type=WORKER_TYPE,
+                person_id=OWNER.person_id,
+                person_roles=OWNER.roles,
+                task_id=worker.work_id,
+            ),
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.HELD_ACCESS,
+                approved_by=WORKER_TYPE,
+                approved_at_utc=NOW,
+            ),
+            activated_at_utc=NOW,
+        )
+        exec_repo.create_interactive_session(
+            InteractiveSessionV1(
+                session_id="sess-self",
+                owner=owner_scope,
+                target=target,
+                target_digest=target.calculate_digest(),
+                status=InteractiveSessionStatus.PENDING,
+                connect_activation=worker_act,
+            )
+        )
+        g_w3 = _give_worker_one_time()
+        _, steps_self = _run_strands_agent(
+            worker,
+            [exec_tools.open_execution_ssh_session],
+            [[("open_execution_ssh_session", "ssh-self-onetime", {"session_id": "sess-self"})]],
+        )
+        assert steps_self[0]["ssh-self-onetime"]["status"] == "error"
+        assert repo.get(g_w3.grant_id).uses_remaining == 1
+
+        # 7. upload_execution_ssh_bundle with real tool + folder check (atomic primary + folder + SSH guard).
+        data_dir = tmp_path / "bundle_data"
+        data_dir.mkdir()
+        (data_dir / "deploy.sh").write_text("echo deploy\n", encoding="utf-8")
+        restricted_dir = tmp_path / "bundle_restricted"
+        restricted_dir.mkdir()
+        (restricted_dir / "secret.sh").write_text("echo nope\n", encoding="utf-8")
+        DataFolderRegistry(repo, TEAM).register(
+            OWNER,
+            name="bundlebox",
+            path=str(data_dir),
+            writable=False,
+            reason="bundle test",
+            protected=(instance.root,),
+            now=NOW,
+        )
+        DataFolderRegistry(repo, TEAM).register(
+            OWNER,
+            name="restrictedbox",
+            path=str(restricted_dir),
+            writable=False,
+            reason="restricted bundle test",
+            protected=(instance.root,),
+            now=NOW,
+        )
+        # Ungranted folder -> refuses before spending g_w3.
+        _, steps_bad_folder = _run_strands_agent(
+            worker,
+            [exec_tools.upload_execution_ssh_bundle],
+            [
+                [
+                    (
+                        "upload_execution_ssh_bundle",
+                        "ssh-bundle-denied-folder",
+                        {
+                            "session_id": "sess-deleg",
+                            "paths_json": json.dumps([str(restricted_dir / "secret.sh")]),
+                            "remote_destination": "~/out",
+                        },
+                    )
+                ]
+            ],
+        )
+        assert steps_bad_folder[0]["ssh-bundle-denied-folder"]["status"] == "error"
+        assert repo.get(g_w3.grant_id).uses_remaining == 1
+
+        # Grant one-time folder on data/bundlebox -> both spent once, real _collect_workspace_bundle_entries succeeds,
+        # and predicted folders equal checked folders in both directions.
+        g_bundle_folder = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/bundlebox"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=worker.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        bundle_args = {
+            "session_id": "sess-deleg",
+            "paths_json": json.dumps([str(data_dir / "deploy.sh")]),
+            "remote_destination": "~/out",
+        }
+        predicted_bundle = {
+            (c.target_id, c.is_file, c.level)
+            for c in folder_checks_for_call(
+                worker, OWNER.person_id, "upload_execution_ssh_bundle", bundle_args
+            )
+        }
+        actual_bundle: set[tuple[str, bool, AccessLevel]] = set()
+        real_decide_folder = folder_access.decide_folder_use
+
+        def _spy_bundle_folder(ag: Any, target_id: str, *, is_file: bool, level: AccessLevel):
+            actual_bundle.add((target_id, is_file, level))
+            return real_decide_folder(ag, target_id, is_file=is_file, level=level)
+
+        monkeypatch.setattr(folder_access, "decide_folder_use", _spy_bundle_folder)
+        with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+            _, steps_bundle_ok = _run_strands_agent(
+                worker,
+                [exec_tools.upload_execution_ssh_bundle],
+                [[("upload_execution_ssh_bundle", "ssh-bundle-ok", bundle_args)]],
+            )
+        assert steps_bundle_ok[0]["ssh-bundle-ok"]["status"] == "success"
+        assert json.loads(_result_text(steps_bundle_ok[0]["ssh-bundle-ok"]))["status"] == "ok"
+        assert predicted_bundle == actual_bundle
+        assert repo.get(g_w3.grant_id).uses_remaining == 0
+        assert repo.get(g_bundle_folder.grant_id).uses_remaining == 0
+        assert "event=unplanned_in_tool_decision" not in caplog.text
+    finally:
+        set_agent_ref(None)
+        drop_active_tool_calls()
+        if cedar is not None:
+            cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        folder_access.forget_kept_answers()
+        _data_folder_cache.clear()
+        forget_task_context_keys()
+
+
+def test_e2e_file_and_publishing_tools_and_bidirectional_folder_parity(
+    env: _HookTestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C04/A1: Real file/publishing tools through Strands Agent + bidirectional parity (predicted == checked folders)."""
+
+    agent = env.make_agent()
+    owner_home = workspace_scope(env.layout.workspaces_dir, OWNER.person_id).home
+    owner_home.mkdir(parents=True)
+    inbox_file = env.data_dir / "a.txt"
+    inbox_file.write_text("inbox-content", encoding="utf-8")
+    restricted_file = env.restricted_dir / "b.txt"
+    restricted_file.write_text("secret", encoding="utf-8")
+
+    # 1. Real publish_single_page_site: one-time fn:publishing + ungranted folder -> refused, primary unspent.
+    g_pub = env.grant_tool(agent, "fn:publishing", level=AccessLevel.WRITE)
+    _, denied_pub = _run_strands_agent(
+        agent,
+        [publish_single_page_site],
+        [
+            [
+                (
+                    "publish_single_page_site",
+                    "pub-denied",
+                    {"site_kind": "report", "site_spec_path": str(restricted_file)},
+                )
+            ]
+        ],
+    )
+    assert denied_pub[0]["pub-denied"]["status"] == "error"
+    assert env.repo.get(g_pub.grant_id).uses_remaining == 1
+
+    # 1b. Real publish_single_page_site with one-time fn:publishing + one-time folder grant:
+    #     both spent once, in-tool file_access.read_text reuses operation_id with no unplanned warning.
+    g_pub_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ)
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        _, allowed_pub = _run_strands_agent(
+            agent,
+            [publish_single_page_site],
+            [
+                [
+                    (
+                        "publish_single_page_site",
+                        "pub-allowed",
+                        {"site_kind": "report", "site_spec_path": str(inbox_file)},
+                    )
+                ]
+            ],
+        )
+    assert "access_denied" not in _result_text(allowed_pub[0]["pub-allowed"])
+    assert env.repo.get(g_pub.grant_id).uses_remaining == 0
+    assert env.repo.get(g_pub_folder.grant_id).uses_remaining == 0
+    assert "event=unplanned_in_tool_decision" not in caplog.text
+
+    # 2. Real file_move: standard fn:files + active one-time folder grant + ungranted sibling -> folder grant unspent.
+    g_move_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.WRITE)
+    _, denied_move = _run_strands_agent(
+        agent,
+        [file_move],
+        [
+            [
+                (
+                    "file_move",
+                    "move-denied",
+                    {
+                        "source": str(inbox_file),
+                        "destination": str(restricted_file),
+                        "keep_original": True,
+                    },
+                )
+            ]
+        ],
+    )
+    assert denied_move[0]["move-denied"]["status"] == "error"
+    assert env.repo.get(g_move_folder.grant_id).uses_remaining == 1
+
+    # 3. Real file_read with one-time folder grant: allowed, spent once, content read cleanly.
+    # Revoke g_move_folder BEFORE granting g_read_folder (one entry per folder per holder).
+    env.repo.revoke(
+        g_move_folder.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
+    )
+    g_read_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ)
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        _, ok_read = _run_strands_agent(
+            agent,
+            [file_read],
+            [[("file_read", "read-ok", {"path": str(inbox_file)})]],
+        )
+    assert ok_read[0]["read-ok"]["status"] == "success"
+    assert "inbox-content" in _result_text(ok_read[0]["read-ok"])
+    assert env.repo.get(g_read_folder.grant_id).uses_remaining == 0
+    assert "event=unplanned_in_tool_decision" not in caplog.text
+
+    # 4. Bidirectional folder parity (predicted == checked) across real file-using tools.
+    # Grant task-bound WRITE on data/inbox so all real tools execute cleanly while we spy on decide_folder_use.
+    env.grant_folder(
+        agent, "data/inbox", level=AccessLevel.WRITE, lifetime=GrantLifetime.TASK, uses=None
+    )
+
+    checked: list[tuple[str, bool, AccessLevel]] = []
+    real_decide_folder = folder_access.decide_folder_use
+
+    def _spy_decide_folder(ag: Any, target_id: str, *, is_file: bool, level: AccessLevel):
+        checked.append((target_id, is_file, level))
+        return real_decide_folder(ag, target_id, is_file=is_file, level=level)
+
+    monkeypatch.setattr(folder_access, "decide_folder_use", _spy_decide_folder)
+    set_agent_ref(agent)
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    cfg = GatewayInstanceConfig.create(
+        instance_name="parity-test",
+        instance_root=str(env.layout.root),
+        team_id=TEAM,
+        timezone="UTC",
+        manager_storage_sqlite_path=str(env.layout.dbs_dir / "manager.db"),
+    )
+    agent.instance_config_path = str(cfg.save(env.layout.root / "instance_config.yaml"))
+
+    yaml_file = env.data_dir / "overrides.yaml"
+    yaml_file.write_text("models: {}\n", encoding="utf-8")
+    report_file = env.data_dir / "stats.json"
+    report_file.write_text("{}", encoding="utf-8")
+    png_file = env.data_dir / "pic.png"
+    png_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+    art_dir = owner_home / "research" / "run1"
+    art_dir.mkdir(parents=True)
+    (art_dir / "manifest.json").write_text('{"kind": "test"}', encoding="utf-8")
+
+    parity_cases: list[tuple[str, Any, dict[str, Any]]] = [
+        ("file_read", file_read, {"path": str(inbox_file)}),
+        ("file_write", file_write, {"path": str(env.data_dir / "written.txt"), "content": "ok"}),
+        (
+            "file_move",
+            file_move,
+            {
+                "source": str(env.data_dir / "written.txt"),
+                "destination": str(env.data_dir / "copied.txt"),
+                "keep_original": True,
+            },
+        ),
+        (
+            "file_move",
+            file_move,
+            {
+                "source": str(env.data_dir / "copied.txt"),
+                "destination": str(env.data_dir / "moved.txt"),
+                "keep_original": False,
+            },
+        ),
+        ("workspace_file_link", workspace_file_link, {"path": str(inbox_file)}),
+        ("validate_llm_overrides_yaml", validate_llm_overrides_yaml, {"path": str(yaml_file)}),
+        (
+            "load_local_media_for_model_context",
+            load_local_media_for_model_context,
+            {"path": str(png_file)},
+        ),
+        ("inspect_user_attachment", inspect_user_attachment, {"path": str(inbox_file)}),
+        (
+            "web_artifact_inspect",
+            web_artifact_inspect,
+            {"path": str(art_dir), "action": "manifest"},
+        ),
+        (
+            "publish_single_page_site",
+            publish_single_page_site,
+            {"site_kind": "report", "site_spec_path": str(report_file)},
+        ),
+    ]
+
+    for fn_name, tool_obj, kwargs in parity_cases:
+        folder_access.forget_kept_answers()
+        checked.clear()
+        predicted = {
+            (c.target_id, c.is_file, c.level)
+            for c in folder_checks_for_call(agent, OWNER.person_id, fn_name, kwargs)
+        }
+        tool_obj._tool_func(**kwargs)
+        actual = set(checked)
+        assert predicted == actual, f"Folder parity mismatch for {fn_name}({kwargs}): predicted={predicted} actual={actual}"
+
+
 def test_folder_checks_for_call_covers_file_tools_and_ssh_bundle(env: _HookTestEnv) -> None:
     agent = env.make_agent()
     alice_home = env.layout.workspaces_dir / "users" / OWNER.person_id
@@ -408,33 +1847,9 @@ def test_folder_checks_for_call_covers_file_tools_and_ssh_bundle(env: _HookTestE
     doc.write_text("hi", encoding="utf-8")
     bundle_file = alice_home / "deploy.sh"
     bundle_file.write_text("echo ok\n", encoding="utf-8")
-    artifact_dir = alice_home / "research" / "run1"
-    artifact_dir.mkdir(parents=True)
-    (artifact_dir / "manifest.json").write_text("{}", encoding="utf-8")
 
     assert has_folder_checks("file_read")
     assert has_folder_checks("upload_execution_ssh_bundle")
-
-    read_checks = folder_checks_for_call(agent, OWNER.person_id, "file_read", {"path": str(doc)})
-    assert read_checks == (
-        FolderCheck(target_id="data/inbox/doc.txt", is_file=True, level=AccessLevel.READ, hand_on_for_task=True),
-    )
-
-    move_checks = folder_checks_for_call(
-        agent,
-        OWNER.person_id,
-        "file_move",
-        {"source": str(doc), "destination": str(alice_home / "copied.txt"), "keep_original": True},
-    )
-    assert [c.level for c in move_checks] == [AccessLevel.READ, AccessLevel.WRITE]
-
-    manifest_checks = folder_checks_for_call(
-        agent,
-        OWNER.person_id,
-        "web_artifact_inspect",
-        {"path": str(artifact_dir), "action": "manifest"},
-    )
-    assert any(c.target_id.endswith("/manifest.json") for c in manifest_checks)
 
     bundle_checks = folder_checks_for_call(
         agent,
@@ -467,411 +1882,7 @@ def test_folder_checks_for_call_covers_file_tools_and_ssh_bundle(env: _HookTestE
     )
 
 
-def test_shell_unconfined_hook_and_in_tool_atomic_and_multi_command(
-    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
-) -> None:
-    agent = env.make_agent()
-    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
-    hook = AccessDecisionHook(agent)
-
-    # 1. One-time code:shell without code:unconfined -> hook refuses and leaves code:shell unspent.
-    g_shell = env.grant_tool(agent, "code:shell", level=AccessLevel.FULL)
-    event1 = env.make_hook_event(
-        "shell", {"command": ["echo 1", "echo 2"], "unconfined": True}, tool_use_id="c1", tracking_id="s1"
-    )
-    asyncio.run(hook.before_tool_call(event1))
-    assert event1.cancel_tool
-    assert json.loads(event1.cancel_tool)["tool_id"] == "code:unconfined"
-    assert env.repo.get(g_shell.grant_id).uses_remaining == 1
-    assert active_tool_call() is None
-
-    # 2. Add one-time code:unconfined -> hook spends both once, multi-command in-tool checks reuse op_id.
-    g_unconf = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL)
-    event2 = env.make_hook_event(
-        "shell", {"command": ["echo 1", "echo 2"], "unconfined": True}, tool_use_id="c2", tracking_id="s2"
-    )
-
-    async def _run_call_2() -> None:
-        await hook.before_tool_call(event2)
-        assert not event2.cancel_tool
-        assert env.repo.get(g_shell.grant_id).uses_remaining == 0
-        assert env.repo.get(g_unconf.grant_id).uses_remaining == 0
-        assert active_tool_call() is not None
-
-        scope = SimpleNamespace(workspaces_dir=env.layout.workspaces_dir, roots=())
-        first = code_access.code_access(agent, scope, tool_id="code:shell", unconfined=True)
-        second = code_access.code_access(agent, scope, tool_id="code:shell", unconfined=True)
-        assert first.unconfined and second.unconfined
-        assert "event=unplanned_in_tool_decision" not in caplog.text
-
-        # 3. Mid-call block on code:unconfined still denies fresh via Cedar and logs unplanned_in_tool_decision.
-        env.block_target(agent, kind=TargetKind.TOOL, target_id="code:unconfined", level=AccessLevel.FULL)
-        with pytest.raises(code_access.CodeAccessRefused):
-            code_access.code_access(agent, scope, tool_id="code:shell", unconfined=True)
-        assert "event=unplanned_in_tool_decision" in caplog.text
-        hook.after_tool_call(event2)
-        assert active_tool_call() is None
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
-        asyncio.run(_run_call_2())
-    assert active_tool_call() is None
-
-    # 4. A later tool call with a new id cannot reuse the spent one-time grants.
-    event3 = env.make_hook_event(
-        "shell", {"command": "echo 3", "unconfined": False}, tool_use_id="c3", tracking_id="s3"
-    )
-    asyncio.run(hook.before_tool_call(event3))
-    assert event3.cancel_tool
-
-
-def test_file_tools_one_time_primary_and_folder_atomic(
-    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
-) -> None:
-    agent = env.make_agent()
-    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
-    inbox_file = env.data_dir / "a.txt"
-    inbox_file.write_text("inbox", encoding="utf-8")
-    restricted_file = env.restricted_dir / "b.txt"
-    restricted_file.write_text("secret", encoding="utf-8")
-    hook = AccessDecisionHook(agent)
-
-    # 1. One-time fn:publishing (non-standard primary) with ungranted folder -> refused with primary unspent.
-    g_pub = env.grant_tool(agent, "fn:publishing", level=AccessLevel.WRITE)
-    ev_denied = env.make_hook_event(
-        "publish_single_page_site",
-        {"site_kind": "report", "site_spec_path": str(restricted_file)},
-        tool_use_id="f1",
-        tracking_id="fs1",
-    )
-    asyncio.run(hook.before_tool_call(ev_denied))
-    assert ev_denied.cancel_tool
-    assert env.repo.get(g_pub.grant_id).uses_remaining == 1
-
-    # 2. One-time fn:publishing + one-time folder grant -> spent once; two in-tool folder checks succeed cleanly.
-    g_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ)
-    ev_ok = env.make_hook_event(
-        "publish_single_page_site",
-        {"site_kind": "report", "site_spec_path": str(inbox_file)},
-        tool_use_id="f2",
-        tracking_id="fs2",
-    )
-
-    async def _run_file_ok() -> None:
-        await hook.before_tool_call(ev_ok)
-        assert not ev_ok.cancel_tool
-        assert env.repo.get(g_pub.grant_id).uses_remaining == 0
-        assert env.repo.get(g_folder.grant_id).uses_remaining == 0
-
-        d1 = folder_access.decide_folder_use(
-            agent, "data/inbox/a.txt", is_file=True, level=AccessLevel.READ
-        )
-        d2 = folder_access.decide_folder_use(
-            agent, "data/inbox/a.txt", is_file=True, level=AccessLevel.READ
-        )
-        assert d1 is not None and d1.allowed
-        assert d2 is not None and d2.allowed
-        assert "event=unplanned_in_tool_decision" not in caplog.text
-        hook.after_tool_call(ev_ok)
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
-        asyncio.run(_run_file_ok())
-
-    # 3. Outside the call, the one-time folder grant is exhausted.
-    d3 = folder_access.decide_folder_use(
-        agent, "data/inbox/a.txt", is_file=True, level=AccessLevel.READ
-    )
-    assert d3 is not None and not d3.allowed
-
-    # 4. Standard primary fn:files + active one-time folder grant + ungranted sibling -> folder grant stays unspent.
-    g_folder2 = env.grant_folder(agent, "data/inbox", level=AccessLevel.WRITE)
-    ev_move = env.make_hook_event(
-        "file_move",
-        {"source": str(inbox_file), "destination": str(restricted_file), "keep_original": True},
-        tool_use_id="f3",
-        tracking_id="fs3",
-    )
-    asyncio.run(hook.before_tool_call(ev_move))
-    assert ev_move.cancel_tool
-    assert env.repo.get(g_folder2.grant_id).uses_remaining == 1
-
-
-def test_aar_saved_to_knowledge_hook_and_nested_decide_call(
-    env: _HookTestEnv, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    from access_control import decisions as decisions_mod
-    from access_control.standard_grants import standard_grants as real_standard_grants
-
-    # Omit team_lead standard grants so both fn:conversations and fn:knowledge
-    # rely on agent-side one-time grants in this test.
-    monkeypatch.setattr(
-        decisions_mod,
-        "standard_grants",
-        lambda team_id: [
-            g for g in real_standard_grants(team_id) if g.subject.id != f"{team_id}/team_lead"
-        ],
-    )
-    review = SimpleNamespace(
-        review_id="rev-10",
-        report_id="rep-10",
-        status=AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW,
-        person_id=OWNER.person_id,
-    )
-    lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, reviews={"rev-10": review})
-    hook = AccessDecisionHook(lead)
-    args = {
-        "review_id": "rev-10",
-        "status": "saved_to_knowledge",
-        "decision_summary": "Save it",
-        "knowledge_page": "team/lessons",
-        "knowledge_body": "Body text",
-    }
-
-    # 1. Missing fn:knowledge -> hook refuses before spending one-time fn:conversations.
-    g_conv = env.grant_tool(lead, "fn:conversations", level=AccessLevel.WRITE)
-    ev1 = env.make_hook_event(
-        "resolve_after_action_report_review", args, tool_use_id="a1", tracking_id="as1"
-    )
-    asyncio.run(hook.before_tool_call(ev1))
-    assert ev1.cancel_tool
-    assert json.loads(ev1.cancel_tool)["tool_id"] == "fn:knowledge"
-    assert env.repo.get(g_conv.grant_id).uses_remaining == 1
-
-    # 2. Grant one-time fn:knowledge -> hook spends both once, nested decide_call reuses op_id,
-    # and a mid-call block still denies fresh and logs event=unplanned_in_tool_decision.
-    g_know = env.grant_tool(lead, "fn:knowledge", level=AccessLevel.WRITE)
-    ev2 = env.make_hook_event(
-        "resolve_after_action_report_review", args, tool_use_id="a2", tracking_id="as2"
-    )
-
-    async def _run_aar() -> None:
-        await hook.before_tool_call(ev2)
-        assert not ev2.cancel_tool
-        assert env.repo.get(g_conv.grant_id).uses_remaining == 0
-        assert env.repo.get(g_know.grant_id).uses_remaining == 0
-        # Nested in-tool decide_call for knowledge_write inherits active op_id and reuses it.
-        nested = decide_call(lead, "knowledge_write", {"page": "team/lessons"})
-        assert nested is not None and nested.allowed
-        assert env.repo.get(g_know.grant_id).uses_remaining == 0
-        assert "event=unplanned_in_tool_decision" not in caplog.text
-
-        # Mid-call block causes nested decide_call to refuse and log unplanned_in_tool_decision.
-        env.block_target(lead, kind=TargetKind.TOOL, target_id="fn:knowledge", level=AccessLevel.WRITE)
-        nested_blocked = decide_call(lead, "knowledge_write", {"page": "team/lessons"})
-        assert nested_blocked is not None and not nested_blocked.allowed
-        assert "event=unplanned_in_tool_decision" in caplog.text
-        hook.after_tool_call(ev2)
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
-        asyncio.run(_run_aar())
-
-
-def test_execution_job_and_ssh_held_access_refused_before_spending_one_time(tmp_path: Path) -> None:
-    forget_task_context_keys()
-    use_broker_authority_verifier()
-    access_runtime._runtime_access.cache_clear()
-    drop_active_tool_calls()
-    try:
-        instance = execution_instance(tmp_path, authorization_enabled=True)
-        config_path = instance.config_path
-        storage = instance.config.resolve_manager_storage_settings()
-        signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-exec")
-        meta = SimpleNamespace(
-            gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-exec"
-        )
-        task_manager = SimpleNamespace(
-            storage_settings=storage,
-            current_task_id="task-exec",
-            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-            add_task_terminal_callback=lambda _cb: None,
-            add_task_release_callback=lambda _cb: None,
-        )
-        bind_task("task-exec")
-        worker = SimpleNamespace(
-            id="agent-exec",
-            named_agent_type=WORKER_TYPE,
-            team_id=TEAM,
-            is_team_lead=False,
-            access_role="worker",
-            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
-            task_manager=task_manager,
-            instance_root=str(tmp_path),
-            instance_config_path=str(config_path),
-            work_id=signed.bound_to.request_id,
-        )
-        repo = AccessRepository(storage)
-        cedar = CedarAccessClient(binary=str(BINARY))
-        try:
-            service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM)
-            g_exec = service.grant_by_person(
-                OWNER,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                    level=AccessLevel.WRITE,
-                    lifetime=GrantLifetime.ONE_TIME,
-                    task_id=worker.work_id,
-                    uses_remaining=1,
-                    for_person_id=OWNER.person_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                    created_at_utc=NOW,
-                ),
-            )
-            # 1. create_execution_job(activate=True) refuses without spending one-time fn:execution_control.
-            decision = decide_call(
-                worker,
-                "create_execution_job",
-                {"revision_id": "rev-1", "activate": True},
-                operation_id="tool_call:exec1",
-            )
-            assert decision is not None and not decision.allowed
-            assert repo.get(g_exec.grant_id).uses_remaining == 1
-
-            # 2. Seed a HELD_ACCESS SSH session in the execution store.
-            exec_repo = create_execution_control_repository(storage)
-            owner_scope = OwnerScopeV1(
-                scope_kind=OwnerScopeKind.USER, owner_id=OWNER.person_id, team_id=TEAM
-            )
-            target = SSHConnectionTargetV1(
-                host="10.0.0.5",
-                port=22,
-                username="deploy",
-                host_key_algorithm="ssh-ed25519",
-                host_key_fingerprint=host_key_fingerprint(),
-                credential_binding_id="cred-1",
-            )
-            held_act = ActivationRecordV2.build(
-                kind=ExecutionActivationKind.SSH_CONNECT,
-                resource_id="sess-held",
-                resource_digest=target.calculate_digest(),
-                generation=1,
-                owner=owner_scope,
-                operation="fn:execution_control#create_execution_ssh_session",
-                holder=AccessHolderV1(
-                    agent_id=worker.id,
-                    agent_type=WORKER_TYPE,
-                    person_id=OWNER.person_id,
-                    person_roles=OWNER.roles,
-                    task_id=worker.work_id,
-                ),
-                approval=ChangeApprovalRecordV1(
-                    mode=ChangeApprovalMode.HELD_ACCESS,
-                    approved_by=WORKER_TYPE,
-                    approved_at_utc=NOW,
-                ),
-                activated_at_utc=NOW,
-            )
-            held_session = InteractiveSessionV1(
-                session_id="sess-held",
-                owner=owner_scope,
-                target=target,
-                target_digest=target.calculate_digest(),
-                status=InteractiveSessionStatus.PENDING,
-                connect_activation=held_act,
-            )
-            exec_repo.create_interactive_session(held_session)
-
-            # HELD_ACCESS refuses before spending the one-time grant across all 9 SSH connect functions.
-            for fn in sorted(_SSH_CONNECT_FUNCTIONS):
-                refused = decide_call(
-                    worker, fn, {"session_id": "sess-held"}, operation_id=f"tool_call:held-{fn}"
-                )
-                assert refused is not None and not refused.allowed, fn
-            assert repo.get(g_exec.grant_id).uses_remaining == 1
-
-            # Adding a task-bound (non-one-time) grant matching holder.task_id satisfies held access
-            # without spending the one-time grant.
-            service.grant_by_person(
-                OWNER,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                    level=AccessLevel.WRITE,
-                    lifetime=GrantLifetime.TASK,
-                    task_id=worker.work_id,
-                    for_person_id=OWNER.person_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                    created_at_utc=NOW,
-                ),
-            )
-            allowed = decide_call(
-                worker,
-                "open_execution_ssh_session",
-                {"session_id": "sess-held"},
-                operation_id="tool_call:held-task-ok",
-            )
-            assert allowed is not None and allowed.allowed
-            assert repo.get(g_exec.grant_id).uses_remaining == 1
-        finally:
-            cedar.close()
-    finally:
-        drop_active_tool_calls()
-        access_runtime._runtime_access.cache_clear()
-        forget_task_context_keys()
-
-
-def test_nested_tool_script_preserves_outer_frame_and_isolates_inner_operation_id(
-    env: _HookTestEnv,
-) -> None:
-    agent = env.make_agent()
-    (env.layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True)
-    env.grant_tool(agent, "fn:tool_scripts", level=AccessLevel.WRITE, lifetime=GrantLifetime.TASK, uses=None)
-    env.grant_tool(agent, "fn:publishing", level=AccessLevel.WRITE, lifetime=GrantLifetime.ONE_TIME, uses=1)
-    hook = AccessDecisionHook(agent)
-
-    outer_ev = env.make_hook_event("run_tool_script", {"script": "x"}, tool_use_id="outer-1", tracking_id="s-script")
-
-    async def _run_nested() -> None:
-        await hook.before_tool_call(outer_ev)
-        assert not outer_ev.cancel_tool
-        outer_frame = active_tool_call()
-        assert outer_frame is not None and outer_frame.function_name == "run_tool_script"
-
-        with tool_script_call("outer-1"):
-            # Cancelled inner call must NOT pop outer_frame.
-            bad_inner = env.make_hook_event(
-                "publish_single_page_site",
-                {"site_kind": "report", "site_spec_path": str(env.restricted_dir / "nope.json")},
-                tool_use_id="outer-1#1",
-                tracking_id="s-script",
-            )
-            bad_inner.agent = outer_ev.agent
-            await hook.before_tool_call(bad_inner)
-            assert bad_inner.cancel_tool
-            hook.after_tool_call(bad_inner)
-            assert active_tool_call() == outer_frame
-
-            # Allowed inner call gets its own distinct operation_id and restores outer_frame on after_tool_call.
-            owner_home = workspace_scope(env.layout.workspaces_dir, OWNER.person_id).home
-            owner_home.mkdir(parents=True, exist_ok=True)
-            good_file = owner_home / "ok.json"
-            good_file.write_text("{}", encoding="utf-8")
-            good_inner = env.make_hook_event(
-                "publish_single_page_site",
-                {"site_kind": "report", "site_spec_path": str(good_file)},
-                tool_use_id="outer-1#2",
-                tracking_id="s-script",
-            )
-            good_inner.agent = outer_ev.agent
-            await hook.before_tool_call(good_inner)
-            assert not good_inner.cancel_tool
-            inner_frame = active_tool_call()
-            assert inner_frame is not None and inner_frame.function_name == "publish_single_page_site"
-            assert inner_frame.operation_id != outer_frame.operation_id
-            hook.after_tool_call(good_inner)
-            assert active_tool_call() == outer_frame
-
-        hook.after_tool_call(outer_ev)
-        assert active_tool_call() is None
-
-    asyncio.run(_run_nested())
-    assert active_tool_call() is None
-
-
-def test_structural_folder_planners_and_context_memory_boundary() -> None:
+def test_structural_folder_planners_and_c12_c13_invariants() -> None:
     import ast
 
     expected_file_tools = {
@@ -895,6 +1906,14 @@ def test_structural_folder_planners_and_context_memory_boundary() -> None:
         "workspace_file_link",
     }
     assert expected_file_tools <= set(_FOLDER_CHECK_PLANNERS)
+
+    # C12: OperationCheck has no lasting_only / allow_one_time / task_id_override flags.
+    op_check_fields = {f.name for f in dataclasses.fields(OperationCheck)}
+    assert op_check_fields == {"resolution", "hand_on_for_task"}
+
+    # C13: No module-level execution repository cache in call_access_checks.
+    assert not hasattr(call_access_checks, "_EXECUTION_REPO_CACHE")
+    assert not hasattr(call_access_checks, "_cached_execution_repository")
 
     # context_memory must never import call_access_checks (preserves acyclic import graph).
     tree = ast.parse((ROOT / "custom_tools/providers/context_memory.py").read_text(encoding="utf-8"))
