@@ -2671,8 +2671,36 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
                 if not host._joined.is_set() and not host._stop.is_set() and not host._drain_started.is_set():
                     await _first_of(host._joined, host._drain_started, host._stop)
 
+            should_exit = getattr(agent, "_should_exit", None)
+            if isinstance(should_exit, asyncio.Event) and should_exit.is_set():
+                return
             try:
-                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_wait_for_join(), host.loop))
+                join_future = asyncio.run_coroutine_threadsafe(_wait_for_join(), host.loop)
+                wrapped_join = asyncio.wrap_future(join_future)
+                if isinstance(should_exit, asyncio.Event):
+                    exit_task: asyncio.Task[Any] = asyncio.create_task(should_exit.wait())
+                    wait_set: set[asyncio.Future[Any]] = {wrapped_join, exit_task}
+                    try:
+                        done, pending = await asyncio.wait(
+                            wait_set,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not exit_task.done():
+                            exit_task.cancel()
+                            try:
+                                await exit_task
+                            except asyncio.CancelledError:
+                                pass
+                    if should_exit.is_set() and wrapped_join not in done:
+                        join_future.cancel()
+                        for task in pending:
+                            task.cancel()
+                        return
+                    if wrapped_join in done:
+                        wrapped_join.result()
+                else:
+                    await wrapped_join
             except Exception:
                 host.logger.warning(
                     "Could not wait for host join before stable agent ID resolution; keeping persisted ID. "
@@ -2682,6 +2710,8 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
                     persisted.agent_id,
                     exc_info=True,
                 )
+            if isinstance(should_exit, asyncio.Event) and should_exit.is_set():
+                return
         if host.partitions is None:
             new_agent_id = persisted.agent_id
             host.logger.info(

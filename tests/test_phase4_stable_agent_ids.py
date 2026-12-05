@@ -1075,3 +1075,95 @@ def test_c17_assign_partition_agent_id_runs_lost_reassignment_when_usable_wait_e
     old_row = store.get_stable_agent_identity_by_agent_id(team_id=TEAM, agent_id=persisted_id)
     assert old_row is not None and old_row.status == "retired"
     assert persisted_id in lead_agent._recovered_previous_agent_ids
+
+
+def test_c24_assign_partition_agent_id_honors_should_exit_while_waiting_for_join(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C24: assign_partition_agent_id exits promptly without adopting an ID when agent._should_exit fires while waiting for host join."""
+
+    import threading
+
+    from custom_agents.agent_host import AgentProcessHost, assign_partition_agent_id
+    from custom_transport.protocol1.host_runtime import HostProfile
+    from runtime_settings.instance_layout import InstanceLayout
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c24.db"))
+    persisted_id = draw_agent_id(TEAM, {1}, 8, prefix="leadc24")
+    slot = lead_identity_slot(LEAD_HOST_RUNTIME)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+
+    host = AgentProcessHost(
+        InstanceLayout(tmp_path / "inst_c24"),
+        HostProfile(LEAD_HOST_RUNTIME, (TEAM,), ("lead_host",), agent_types=("TeamLead",), session_limit=4),
+        TEAM,
+    )
+    host.ensure_started = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    host.partitions = None
+
+    async def _empty_usable(*_args: Any, **_kwargs: Any) -> frozenset[int]:
+        return frozenset()
+
+    host.wait_for_usable_partition = _empty_usable  # type: ignore[method-assign]
+    monkeypatch.setattr("custom_agents.agent_host.process_host", lambda: host)
+
+    # Start a real background loop for the host with _joined, _stop, _drain_started all unset.
+    bg_loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+
+    def _run_bg_loop() -> None:
+        asyncio.set_event_loop(bg_loop)
+        host.loop = bg_loop
+        host._joined = asyncio.Event()
+        host._stop = asyncio.Event()
+        host._drain_started = asyncio.Event()
+        loop_ready.set()
+        bg_loop.run_forever()
+
+    thread = threading.Thread(target=_run_bg_loop, daemon=True)
+    thread.start()
+    assert loop_ready.wait(timeout=2.0)
+
+    adopted: list[str] = []
+    lead_agent = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot_c24")
+    lead_agent._adopt_agent_id = lambda new_id: adopted.append(new_id)
+    fake_adapter = SimpleNamespace(nats_connection=None)
+
+    async def _run() -> None:
+        lead_agent._should_exit = asyncio.Event()
+
+        async def _trigger_exit() -> None:
+            await asyncio.sleep(0.05)
+            lead_agent._should_exit.set()
+
+        trigger = asyncio.create_task(_trigger_exit())
+        await asyncio.wait_for(assign_partition_agent_id(lead_agent, fake_adapter), timeout=1.0)
+        await trigger
+
+    try:
+        asyncio.run(_run())
+    finally:
+        async def _cancel_all() -> None:
+            current = asyncio.current_task()
+            pending = [t for t in asyncio.all_tasks() if t is not current]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(_cancel_all(), bg_loop).result(timeout=2.0)
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        thread.join(timeout=2.0)
+        bg_loop.close()
+
+    assert adopted == []
+    assert lead_agent.id == "agent_boot_c24"
+

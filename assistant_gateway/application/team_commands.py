@@ -96,11 +96,13 @@ class GatewayTeamCommandService:
     """Send one person's command to the team services and return the reply body."""
 
     def __init__(self, *, team_services: GatewayTeamServices, references: GatewayPersonReferences,
-                 request_ids: Callable[[], str], logger: logging.Logger | None = None) -> None:
+                 request_ids: Callable[[], str], logger: logging.Logger | None = None,
+                 on_reply: Callable[[], None] | None = None) -> None:
         self._team_services = team_services
         self._references = references
         self._request_ids = request_ids
         self._logger = logger or logging.getLogger(__name__)
+        self._on_reply = on_reply
 
     def new_request_id(self) -> str:
         """Generate one fresh command ``request_id`` (UUIDv7) so callers can bind blobs before sending."""
@@ -136,9 +138,12 @@ class GatewayTeamCommandService:
         max_attempts = max(1, SEND_ATTEMPTS if attempts is None else int(attempts))
         for attempt in range(1, max_attempts + 1):
             try:
-                return await self._team_services.command(
+                reply = await self._team_services.command(
                     kind, command, person_ref=reference, request_id=resolved_request_id
                 )
+                if self._on_reply is not None:
+                    self._on_reply()
+                return reply
             except TeamServicesNoAnswer:
                 self._logger.warning("A person's command got no answer in time. event=gateway_team_command_unanswered "
                                      "kind=%s request_id=%s attempt=%s of=%s", kind, resolved_request_id, attempt, max_attempts)

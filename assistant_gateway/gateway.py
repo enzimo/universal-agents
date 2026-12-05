@@ -735,6 +735,12 @@ def _team_commands(
     ``references`` is the gateway's people copy writer, which makes a person's copy current
     before their command (assistant_gateway.people_directory_sync)."""
 
+    def _record_team_services_reply() -> None:
+        cache = getattr(getattr(runtime, "message_host", None), "team_view_tasks", None)
+        recorder = getattr(cache, "record_team_services_seen", None)
+        if callable(recorder):
+            recorder()
+
     return GatewayTeamCommandService(
         team_services=team_services
         or MessageHostTeamServices(
@@ -748,6 +754,7 @@ def _team_commands(
         references=references,
         request_ids=new_request_id,
         logger=logger,
+        on_reply=_record_team_services_reply,
     )
 
 

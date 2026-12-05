@@ -1,24 +1,20 @@
-"""Agent-side ``UA1_TEAM_VIEW_<team>`` watcher, verified cache, and change-only turn digest.
+"""Shared verified ``UA1_TEAM_VIEW_<team>`` cache and agent-side change-only turn digest.
 
-Watches all five signed entry types written by ``team_services.team_view`` under
-``UA1_TEAM_VIEW_<team>`` (``roster``, ``task``, ``request``, ``objective``, ``topologies``),
-verifies every record against the host's ``TrustStore`` and deterministic key invariants,
-tracks watch liveness freshness (``last_watch_alive_at``), and renders a compact,
-person-scoped, change-only digest for prompt context assembly:
-
-- **Authority-bound scoping (C03):** Turn ``person_ref`` and ``request_id`` come strictly
-  from the turn's verified authority token (``verified_meta_team_view_scope``). Unverified
-  message fields never select another person's requests, tasks, or Objectives, and no chat
-  IDs, canonical user IDs, or raw person details appear in the digest.
-- **Timestamp-free fingerprinting (C06):** Entry fingerprints cover only meaningful fields
-  (excluding ``updated_at``, ``since``, ``opened_at``, and ``sequence``) so routine record
-  refreshes produce zero digest output.
-- **Per-(agent, scope) commit-on-use cursor (C07):** Digest cursors are keyed by
-  ``(agent_id, role, person_ref, request_id_for_worker)`` and advance only when the
-  returned ``commit()`` callback runs after context assembly succeeds.
-- **Watch freshness (C09):** ``last_watch_alive_at`` is ``None`` until initial catch-up,
-  updates on delivered KV events and periodic watch liveness checks while connected, and
-  freezes on disconnect.
+Provides:
+- ``VerifiedTeamViewCache``: single shared implementation of the ``UA1_TEAM_VIEW_<team>``
+  watcher, ``TrustStore`` + key-to-body verification, monotonic ``(key, writer_runtime)``
+  sequence and bounded deleted-slot tombstone tracking, F9 catch-up eviction, watch
+  liveness freshness (``last_watch_alive_at``), and ``team_services`` liveness tracking
+  (``team_services_last_seen_at``) used by both agents (``TeamViewReader``) and the
+  gateway (``assistant_gateway.team_view_tasks.GatewayTeamViewTasks``) (C22, C23).
+- ``TeamViewReader``: thin agent-side wrapper adding immutable snapshots and compact,
+  bounded, person-scoped, role-scoped turn digests with:
+  - Authority-bound scoping (C03) via ``verified_meta_team_view_scope``.
+  - Timestamp-free entry fingerprinting (C06).
+  - Per-``(agent_id, role, person_ref, request_id)`` cursors committed only after context
+    assembly succeeds (C07), emitting both a ``Changed since last turn:`` delta and a
+    bounded ``Still open:`` standing view whenever relevant entries change so stateless
+    empty-conversation turns retain baseline context (C21).
 """
 
 from __future__ import annotations
@@ -31,7 +27,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any, Awaitable, Callable, Mapping, Optional, Union, cast
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Union, cast
 
 from pydantic import MISSING
 
@@ -53,6 +49,12 @@ _WATCH_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 10.0, 30.0)
 _DEFAULT_MAX_INACTIVE_SEQUENCES = 10_000
 _DEFAULT_MAX_CURSORS = 2_048
 _DEFAULT_WATCH_LIVENESS_INTERVAL_SECONDS = 5.0
+
+# Bounded caps for standing digest sections (C21).
+_MAX_STANDING_ROSTER = 20
+_MAX_STANDING_REQUESTS = 10
+_MAX_STANDING_TASKS = 20
+_MAX_STANDING_OBJECTIVES = 10
 
 
 def _present(value: Any) -> Any:
@@ -80,6 +82,7 @@ class TeamViewRosterEntry:
     updated_at: datetime
     sequence: int = 0
     writer_runtime: str = ""
+    issued_at: Optional[datetime] = None
 
     def fingerprint(self) -> tuple[Any, ...]:
         return ("roster", self.agent, self.display_name, self.agent_type, self.role, self.availability)
@@ -102,6 +105,7 @@ class TeamViewTaskEntry:
     objective_id: Optional[str] = None
     sequence: int = 0
     writer_runtime: str = ""
+    issued_at: Optional[datetime] = None
 
     def fingerprint(self) -> tuple[Any, ...]:
         return ("task", self.task_id, self.request_id, self.number, self.holder, self.state, self.objective_id)
@@ -121,6 +125,7 @@ class TeamViewRequestEntry:
     opened_at: datetime
     sequence: int = 0
     writer_runtime: str = ""
+    issued_at: Optional[datetime] = None
 
     def fingerprint(self) -> tuple[Any, ...]:
         return ("request", self.request_id, self.topology, self.intent_version, self.lead, self.state)
@@ -138,6 +143,7 @@ class TeamViewObjectiveEntry:
     updated_at: datetime
     sequence: int = 0
     writer_runtime: str = ""
+    issued_at: Optional[datetime] = None
 
     def fingerprint(self) -> tuple[Any, ...]:
         return ("objective", self.objective_id, self.title, self.state)
@@ -152,6 +158,7 @@ class TeamViewTopologiesEntry:
     default: str
     sequence: int = 0
     writer_runtime: str = ""
+    issued_at: Optional[datetime] = None
 
     def fingerprint(self) -> tuple[Any, ...]:
         return ("topologies", self.allowed, self.default)
@@ -204,6 +211,8 @@ def parse_verified_team_view_entry(
     sequence = int(verified.document.sequence)
     writer_runtime = str(getattr(verified.document.writer, "runtime", ""))
     default_time = fallback_now or _utc_now()
+    raw_issued = _present(getattr(verified.document, "issued_at", None))
+    issued_at = parse_timestamp(str(raw_issued)) if isinstance(raw_issued, str) and raw_issued else None
 
     if entry_kind == "roster":
         agent = str(_present(getattr(body, "agent", None)) or "")
@@ -224,6 +233,7 @@ def parse_verified_team_view_entry(
             updated_at=updated_at,
             sequence=sequence,
             writer_runtime=writer_runtime,
+            issued_at=issued_at,
         )
 
     if entry_kind == "task":
@@ -260,6 +270,7 @@ def parse_verified_team_view_entry(
             objective_id=objective_id,
             sequence=sequence,
             writer_runtime=writer_runtime,
+            issued_at=issued_at,
         )
 
     if entry_kind == "request":
@@ -280,6 +291,7 @@ def parse_verified_team_view_entry(
             opened_at=opened_at,
             sequence=sequence,
             writer_runtime=writer_runtime,
+            issued_at=issued_at,
         )
 
     if entry_kind == "objective":
@@ -298,6 +310,7 @@ def parse_verified_team_view_entry(
             updated_at=updated_at,
             sequence=sequence,
             writer_runtime=writer_runtime,
+            issued_at=issued_at,
         )
 
     if entry_kind == "topologies":
@@ -312,64 +325,18 @@ def parse_verified_team_view_entry(
             default=str(_present(getattr(body, "default", None)) or ""),
             sequence=sequence,
             writer_runtime=writer_runtime,
+            issued_at=issued_at,
         )
 
     raise FrameRefused("invalid_body", f"unsupported team_view entry {entry_kind!r}", at="/body/entry")
 
 
-def _format_roster_line(entry: TeamViewRosterEntry) -> str:
-    label = entry.display_name or entry.agent
-    id_suffix = f" [id:{entry.agent}]" if entry.display_name and entry.display_name != entry.agent else ""
-    return f"- {label}{id_suffix} ({entry.agent_type}, {entry.role}): {entry.availability}"
+class VerifiedTeamViewCache:
+    """Shared verified cache and KV watcher for all five ``UA1_TEAM_VIEW_<team>`` entry types (C23)."""
 
-
-def _format_request_line(entry: TeamViewRequestEntry) -> str:
-    return (
-        f"- request {entry.request_id}: state={entry.state}, "
-        f"topology={entry.topology}, lead={entry.lead}"
-    )
-
-
-def _format_task_line(entry: TeamViewTaskEntry) -> str:
-    holder = entry.holder or "unassigned"
-    obj_part = f", objective={entry.objective_id}" if entry.objective_id else ""
-    return f"- task #{entry.number} ({entry.task_id}): state={entry.state}, holder={holder}{obj_part}"
-
-
-def _format_objective_line(entry: TeamViewObjectiveEntry) -> str:
-    return f'- objective {entry.objective_id} ("{entry.title}"): state={entry.state}'
-
-
-def _format_topologies_line(entry: TeamViewTopologiesEntry) -> str:
-    return f"- topologies: default={entry.default}, allowed={', '.join(entry.allowed)}"
-
-
-def _entry_label(entry: TeamViewEntry) -> str:
-    if isinstance(entry, TeamViewRosterEntry):
-        return f"roster {entry.display_name or entry.agent} ({entry.agent})"
-    if isinstance(entry, TeamViewTaskEntry):
-        return f"task #{entry.number} ({entry.task_id})"
-    if isinstance(entry, TeamViewRequestEntry):
-        return f"request {entry.request_id}"
-    if isinstance(entry, TeamViewObjectiveEntry):
-        return f'objective {entry.objective_id} ("{entry.title}")'
-    return "topologies"
-
-
-def _format_entry_line(entry: TeamViewEntry) -> str:
-    if isinstance(entry, TeamViewRosterEntry):
-        return _format_roster_line(entry)
-    if isinstance(entry, TeamViewTaskEntry):
-        return _format_task_line(entry)
-    if isinstance(entry, TeamViewRequestEntry):
-        return _format_request_line(entry)
-    if isinstance(entry, TeamViewObjectiveEntry):
-        return _format_objective_line(entry)
-    return _format_topologies_line(entry)
-
-
-class TeamViewReader:
-    """Watches ``UA1_TEAM_VIEW_<team>`` across all 5 entry types and builds person-scoped turn digests."""
+    _REFUSED_LOG_EVENT: str = "team_view_entry_refused"
+    _WATCH_FAILED_LOG_EVENT: str = "team_view_watch_failed"
+    _WATCH_NAME_PREFIX: str = "team_view"
 
     def __init__(
         self,
@@ -380,45 +347,42 @@ class TeamViewReader:
         fetch_trust_fn: Optional[Callable[[bytes], Awaitable[bool]]] = None,
         clock: Callable[[], datetime] = _utc_now,
         max_inactive_sequences: int = _DEFAULT_MAX_INACTIVE_SEQUENCES,
-        max_cursors: int = _DEFAULT_MAX_CURSORS,
         liveness_interval_seconds: float = _DEFAULT_WATCH_LIVENESS_INTERVAL_SECONDS,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         if not team or "." in team:
-            raise ValueError(f"Invalid team id for TeamViewReader: {team!r}")
+            raise ValueError(f"Invalid team id for {type(self).__name__}: {team!r}")
+        if max_inactive_sequences < 1:
+            raise ValueError(f"max_inactive_sequences must be >= 1, got {max_inactive_sequences!r}")
         self.team = team
         self._records_fn = records_fn
         self._trust_fn = trust_fn
         self._fetch_trust_fn = fetch_trust_fn
         self._clock = clock
-        self._max_inactive_sequences = max(1, int(max_inactive_sequences))
-        self._max_cursors = max(1, int(max_cursors))
+        self._max_inactive_sequences = int(max_inactive_sequences)
         self._liveness_interval_seconds = max(0.05, float(liveness_interval_seconds))
         self._logger = logger
         self._host: Optional[Any] = None
 
-        self._by_key: dict[str, TeamViewEntry] = {}
+        self._entries_by_key: dict[str, TeamViewEntry] = {}
+        self._roster_by_agent: dict[str, TeamViewRosterEntry] = {}
+        self._tasks_by_id: dict[str, TeamViewTaskEntry] = {}
+        self._requests_by_id: dict[str, TeamViewRequestEntry] = {}
+        self._objectives_by_id: dict[str, TeamViewObjectiveEntry] = {}
+        self._topologies: Optional[TeamViewTopologiesEntry] = None
+
         self._sequences: dict[tuple[str, str], tuple[int, str]] = {}
         self._key_writers: dict[str, set[str]] = {}
         self._inactive_slots: OrderedDict[tuple[str, str], bool] = OrderedDict()
+        self._delete_generations: OrderedDict[str, int] = OrderedDict()
         self._cache_generation: int = 0
         self._key_cache_generations: dict[str, int] = {}
-        self._last_watch_alive_at: Optional[datetime] = None
 
-        self._snapshot: TeamViewSnapshot = TeamViewSnapshot(
-            team=team,
-            roster=MappingProxyType({}),
-            tasks=MappingProxyType({}),
-            requests=MappingProxyType({}),
-            objectives=MappingProxyType({}),
-            topologies=None,
-            last_watch_alive_at=None,
-        )
-        # C07: Per-(agent_id, scope) digest cursor, thread-safe for concurrent turns.
-        self._cursor_lock = threading.Lock()
-        self._cursors: OrderedDict[tuple[str, tuple[str, str, str]], dict[str, tuple[tuple[Any, ...], str]]] = (
-            OrderedDict()
-        )
+        # C09 + C22: Watch liveness (frozen on disconnect) and team_services last-confirmed timestamp.
+        self._last_watch_alive_at: Optional[datetime] = None
+        self._team_services_last_seen_at: Optional[datetime] = None
+        self._latest_entry_issued_at: Optional[datetime] = None
+
         self.ready = asyncio.Event()
         self.running = False
 
@@ -426,30 +390,64 @@ class TeamViewReader:
         self._host = host
 
     @property
+    def is_connected(self) -> bool:
+        return self._active_records() is not None or self.running or self.ready.is_set()
+
+    @property
     def last_watch_alive_at(self) -> Optional[datetime]:
         """UTC timestamp when the ``UA1_TEAM_VIEW_<team>`` watch was last proven live (C09)."""
 
         return self._last_watch_alive_at
 
-    def cache_age_seconds(self, *, now: Optional[datetime] = None) -> Optional[float]:
-        """Age in seconds since ``last_watch_alive_at``, or ``None`` before initial catch-up (C09)."""
+    @property
+    def team_services_last_seen_at(self) -> Optional[datetime]:
+        """UTC timestamp when ``team_services`` was last confirmed alive (reply or signed entry, C22)."""
+
+        timestamps = [
+            ts for ts in (self._team_services_last_seen_at, self._latest_entry_issued_at) if ts is not None
+        ]
+        return max(timestamps) if timestamps else None
+
+    def record_team_services_seen(self, at: Optional[datetime] = None) -> None:
+        """Record a live response from ``team_services`` for accurate offline staleness reporting (C22)."""
+
+        moment = (at or self._now()).astimezone(timezone.utc)
+        if self._team_services_last_seen_at is None or moment > self._team_services_last_seen_at:
+            self._team_services_last_seen_at = moment
+
+    def effective_as_of(self, *, writer_unreachable: bool = False) -> Optional[datetime]:
+        """Effective freshness timestamp of the cache (C09, C22).
+
+        Returns ``None`` before initial catch-up. When ``writer_unreachable`` is True (serving
+        offline cached status while ``team_services`` is down), bounds ``last_watch_alive_at``
+        by ``team_services_last_seen_at`` (the latest of the last ``svc.team.*`` reply and the
+        newest signed entry's ``issued_at``) so a live NATS watch never reports ``just now``
+        for a stale cache.
+        """
 
         alive = self._last_watch_alive_at
         if alive is None:
             return None
+        if not writer_unreachable:
+            return alive
+        writer_seen = self.team_services_last_seen_at
+        if writer_seen is not None:
+            return min(alive, writer_seen)
+        return alive
+
+    def cache_age_seconds(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        writer_unreachable: bool = False,
+    ) -> Optional[float]:
+        """Age in seconds since ``effective_as_of``, or ``None`` before initial catch-up (C09, C22)."""
+
+        as_of = self.effective_as_of(writer_unreachable=writer_unreachable)
+        if as_of is None:
+            return None
         moment = (now or self._now()).astimezone(timezone.utc)
-        return max(0.0, (moment - alive.astimezone(timezone.utc)).total_seconds())
-
-    def snapshot(self) -> TeamViewSnapshot:
-        """Read-only snapshot safe to read from any thread without locks."""
-
-        return self._snapshot
-
-    def roster_agent(self, agent_id: str) -> Optional[TeamViewRosterEntry]:
-        return self._snapshot.roster.get(agent_id) if agent_id else None
-
-    def cached_task(self, task_id: str) -> Optional[TeamViewTaskEntry]:
-        return self._snapshot.tasks.get(task_id) if task_id else None
+        return max(0.0, (moment - as_of.astimezone(timezone.utc)).total_seconds())
 
     def _active_records(self) -> Optional[StateRecords]:
         if self._host is not None:
@@ -504,32 +502,8 @@ class TeamViewReader:
                 return bool(nc.is_connected)
         return True
 
-    def _rebuild_snapshot(self) -> None:
-        roster: dict[str, TeamViewRosterEntry] = {}
-        tasks: dict[str, TeamViewTaskEntry] = {}
-        requests: dict[str, TeamViewRequestEntry] = {}
-        objectives: dict[str, TeamViewObjectiveEntry] = {}
-        topologies: Optional[TeamViewTopologiesEntry] = None
-        for entry in self._by_key.values():
-            if isinstance(entry, TeamViewRosterEntry):
-                roster[entry.agent] = entry
-            elif isinstance(entry, TeamViewTaskEntry):
-                tasks[entry.task_id] = entry
-            elif isinstance(entry, TeamViewRequestEntry):
-                requests[entry.request_id] = entry
-            elif isinstance(entry, TeamViewObjectiveEntry):
-                objectives[entry.objective_id] = entry
-            elif isinstance(entry, TeamViewTopologiesEntry):
-                topologies = entry
-        self._snapshot = TeamViewSnapshot(
-            team=self.team,
-            roster=MappingProxyType(roster),
-            tasks=MappingProxyType(tasks),
-            requests=MappingProxyType(requests),
-            objectives=MappingProxyType(objectives),
-            topologies=topologies,
-            last_watch_alive_at=self._last_watch_alive_at,
-        )
+    def _on_entries_mutated(self) -> None:
+        """Hook for subclasses (e.g., ``TeamViewReader``) to rebuild read-only snapshots on data changes."""
 
     def _mark_inactive_slot(self, slot: tuple[str, str], *, deleted: bool) -> None:
         existing_deleted = self._inactive_slots.get(slot, False)
@@ -537,7 +511,7 @@ class TeamViewReader:
         self._inactive_slots.move_to_end(slot)
         while len(self._inactive_slots) > self._max_inactive_sequences:
             (evicted_key, evicted_writer), _ = self._inactive_slots.popitem(last=False)
-            active = self._by_key.get(evicted_key)
+            active = self._entries_by_key.get(evicted_key)
             if active is None or active.writer_runtime != evicted_writer:
                 self._sequences.pop((evicted_key, evicted_writer), None)
                 writers = self._key_writers.get(evicted_key)
@@ -546,20 +520,56 @@ class TeamViewReader:
                     if not writers:
                         self._key_writers.pop(evicted_key, None)
 
+    def _remove_entry_indexes(self, key: str, removed: Optional[TeamViewEntry]) -> None:
+        if isinstance(removed, TeamViewRosterEntry):
+            if self._roster_by_agent.get(removed.agent) == removed:
+                self._roster_by_agent.pop(removed.agent, None)
+        elif isinstance(removed, TeamViewTaskEntry):
+            if self._tasks_by_id.get(removed.task_id) == removed:
+                self._tasks_by_id.pop(removed.task_id, None)
+        elif isinstance(removed, TeamViewRequestEntry):
+            if self._requests_by_id.get(removed.request_id) == removed:
+                self._requests_by_id.pop(removed.request_id, None)
+        elif isinstance(removed, TeamViewObjectiveEntry):
+            if self._objectives_by_id.get(removed.objective_id) == removed:
+                self._objectives_by_id.pop(removed.objective_id, None)
+        elif isinstance(removed, TeamViewTopologiesEntry):
+            if self._topologies == removed:
+                self._topologies = None
+
     def _delete_cached_key(self, key: str) -> None:
-        self._by_key.pop(key, None)
+        gen = self._delete_generations.get(key, 0) + 1
+        self._delete_generations[key] = gen
+        self._delete_generations.move_to_end(key)
+        while len(self._delete_generations) > self._max_inactive_sequences:
+            self._delete_generations.popitem(last=False)
+        removed = self._entries_by_key.pop(key, None)
         self._key_cache_generations.pop(key, None)
+        self._remove_entry_indexes(key, removed)
         for writer_runtime in tuple(self._key_writers.get(key, ())):
             self._mark_inactive_slot((key, writer_runtime), deleted=True)
-        self._rebuild_snapshot()
+        self._on_entries_mutated()
 
     def _evict_unseen_cached_key_on_catchup(self, key: str) -> None:
-        self._by_key.pop(key, None)
+        removed = self._entries_by_key.pop(key, None)
         self._key_cache_generations.pop(key, None)
+        self._remove_entry_indexes(key, removed)
         for writer_runtime in tuple(self._key_writers.get(key, ())):
             self._mark_inactive_slot((key, writer_runtime), deleted=False)
 
-    def _accept_verified(self, key: str, verified: VerifiedRecord) -> TeamViewEntry:
+    def _index_entry(self, key: str, entry: TeamViewEntry) -> None:
+        if isinstance(entry, TeamViewRosterEntry):
+            self._roster_by_agent[entry.agent] = entry
+        elif isinstance(entry, TeamViewTaskEntry):
+            self._tasks_by_id[entry.task_id] = entry
+        elif isinstance(entry, TeamViewRequestEntry):
+            self._requests_by_id[entry.request_id] = entry
+        elif isinstance(entry, TeamViewObjectiveEntry):
+            self._objectives_by_id[entry.objective_id] = entry
+        elif isinstance(entry, TeamViewTopologiesEntry):
+            self._topologies = entry
+
+    def _accept_verified_entry(self, key: str, verified: VerifiedRecord) -> TeamViewEntry:
         entry = parse_verified_team_view_entry(self.team, key, verified, fallback_now=self._now())
         slot = (key, entry.writer_runtime)
         prev = self._sequences.get(slot)
@@ -577,13 +587,23 @@ class TeamViewReader:
         self._sequences[slot] = (entry.sequence, verified.digest)
         self._key_writers.setdefault(key, set()).add(entry.writer_runtime)
         self._inactive_slots.pop(slot, None)
-        previous = self._by_key.get(key)
-        if previous is not None and previous.writer_runtime != entry.writer_runtime:
-            self._mark_inactive_slot((key, previous.writer_runtime), deleted=False)
-        self._by_key[key] = entry
+
+        previous = self._entries_by_key.get(key)
+        if previous is not None:
+            if type(previous) is not type(entry):
+                self._remove_entry_indexes(key, previous)
+            elif previous.writer_runtime != entry.writer_runtime:
+                self._mark_inactive_slot((key, previous.writer_runtime), deleted=False)
+
+        self._entries_by_key[key] = entry
+        self._index_entry(key, entry)
+        if entry.issued_at is not None and (
+            self._latest_entry_issued_at is None or entry.issued_at > self._latest_entry_issued_at
+        ):
+            self._latest_entry_issued_at = entry.issued_at
         self._cache_generation += 1
         self._key_cache_generations[key] = self._cache_generation
-        self._rebuild_snapshot()
+        self._on_entries_mutated()
         return entry
 
     async def _verify_and_cache_raw(self, key: str, raw: bytes) -> Optional[TeamViewEntry]:
@@ -597,8 +617,9 @@ class TeamViewReader:
             fetch_trust = self._active_fetch_trust()
             if refused.code != "unknown_key" or fetch_trust is None or not await fetch_trust(raw):
                 self._logger.warning(
-                    "Agent TeamViewReader refused invalid UA1_TEAM_VIEW entry. "
-                    "event=agent_team_view_entry_refused team=%s key=%s code=%s detail=%s",
+                    "Refused invalid UA1_TEAM_VIEW entry. "
+                    "event=%s team=%s key=%s code=%s detail=%s",
+                    self._REFUSED_LOG_EVENT,
                     self.team,
                     key,
                     refused.code,
@@ -609,8 +630,9 @@ class TeamViewReader:
                 verified = trust_store.verify(raw, record=TEAM_VIEW_RECORD, now=now)
             except FrameRefused as retry_refused:
                 self._logger.warning(
-                    "Agent TeamViewReader refused invalid UA1_TEAM_VIEW entry after trust fetch. "
-                    "event=agent_team_view_entry_refused team=%s key=%s code=%s detail=%s",
+                    "Refused invalid UA1_TEAM_VIEW entry after trust fetch. "
+                    "event=%s team=%s key=%s code=%s detail=%s",
+                    self._REFUSED_LOG_EVENT,
                     self.team,
                     key,
                     retry_refused.code,
@@ -618,11 +640,12 @@ class TeamViewReader:
                 )
                 return None
         try:
-            return self._accept_verified(key, verified)
+            return self._accept_verified_entry(key, verified)
         except FrameRefused as refused:
             self._logger.warning(
-                "Agent TeamViewReader refused invalid UA1_TEAM_VIEW entry. "
-                "event=agent_team_view_entry_refused team=%s key=%s code=%s detail=%s",
+                "Refused invalid UA1_TEAM_VIEW entry. "
+                "event=%s team=%s key=%s code=%s detail=%s",
+                self._REFUSED_LOG_EVENT,
                 self.team,
                 key,
                 refused.code,
@@ -635,25 +658,25 @@ class TeamViewReader:
         caught_up = asyncio.Event()
         seen_on_init: set[str] = set()
         watch_start_gen = self._cache_generation
-        pre_existing_keys = set(self._by_key)
+        pre_existing_keys = set(self._entries_by_key)
         reconciled = False
-
-        def _touch_alive() -> None:
-            self._last_watch_alive_at = self._now()
-            self._rebuild_snapshot()
 
         def _reconcile_caught_up() -> None:
             nonlocal reconciled
             if reconciled:
                 return
+            evicted = False
             for stale_key in pre_existing_keys:
                 if stale_key in seen_on_init:
                     continue
                 if self._key_cache_generations.get(stale_key, 0) > watch_start_gen:
                     continue
                 self._evict_unseen_cached_key_on_catchup(stale_key)
+                evicted = True
             reconciled = True
-            _touch_alive()
+            self._last_watch_alive_at = self._now()
+            if evicted:
+                self._on_entries_mutated()
             self.ready.set()
 
         async def _consume() -> None:
@@ -676,7 +699,7 @@ class TeamViewReader:
                 else:
                     await self._verify_and_cache_raw(key, raw)
                 if reconciled:
-                    _touch_alive()
+                    self._last_watch_alive_at = self._now()
 
         async def _mark_caught_up() -> None:
             await caught_up.wait()
@@ -690,12 +713,15 @@ class TeamViewReader:
                 if stop.is_set():
                     return
                 if reconciled and self._connection_alive():
-                    _touch_alive()
+                    # C23: Update watch liveness timestamp only (no full snapshot rebuild on idle ticks).
+                    self._last_watch_alive_at = self._now()
 
-        consume_task = asyncio.create_task(_consume(), name=f"agent_team_view_watch_{self.team}")
-        caught_up_task = asyncio.create_task(_mark_caught_up(), name=f"agent_team_view_init_{self.team}")
-        liveness_task = asyncio.create_task(_liveness_heartbeat(), name=f"agent_team_view_liveness_{self.team}")
-        stop_task = asyncio.create_task(stop.wait(), name=f"agent_team_view_stop_{self.team}")
+        consume_task = asyncio.create_task(_consume(), name=f"{self._WATCH_NAME_PREFIX}_watch_{self.team}")
+        caught_up_task = asyncio.create_task(_mark_caught_up(), name=f"{self._WATCH_NAME_PREFIX}_init_{self.team}")
+        liveness_task = asyncio.create_task(
+            _liveness_heartbeat(), name=f"{self._WATCH_NAME_PREFIX}_liveness_{self.team}"
+        )
+        stop_task = asyncio.create_task(stop.wait(), name=f"{self._WATCH_NAME_PREFIX}_stop_{self.team}")
         try:
             done, _ = await asyncio.wait(
                 {consume_task, stop_task},
@@ -707,7 +733,9 @@ class TeamViewReader:
             for task in (consume_task, caught_up_task, liveness_task, stop_task):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(consume_task, caught_up_task, liveness_task, stop_task, return_exceptions=True)
+            await asyncio.gather(
+                consume_task, caught_up_task, liveness_task, stop_task, return_exceptions=True
+            )
 
     async def run(self, host: Any, stop: asyncio.Event) -> None:
         """Watch ``UA1_TEAM_VIEW_<team>`` until ``stop``, reconnecting on transient failures."""
@@ -734,8 +762,9 @@ class TeamViewReader:
                     delay = _WATCH_BACKOFF_SECONDS[min(attempt, len(_WATCH_BACKOFF_SECONDS) - 1)]
                     attempt += 1
                     self._logger.warning(
-                        "Agent UA1_TEAM_VIEW watcher stopped unexpectedly; retrying after backoff. "
-                        "event=agent_team_view_watch_failed team=%s attempt=%d retry_in_seconds=%.1f",
+                        "UA1_TEAM_VIEW watcher stopped unexpectedly; retrying after backoff. "
+                        "event=%s team=%s attempt=%d retry_in_seconds=%.1f",
+                        self._WATCH_FAILED_LOG_EVENT,
                         self.team,
                         attempt,
                         delay,
@@ -749,7 +778,190 @@ class TeamViewReader:
             if self._host is host:
                 self._host = None
 
-    # -- Person-scoped, change-only turn digest (A3, C03, C06, C07) -------------------
+
+def _format_roster_line(entry: TeamViewRosterEntry) -> str:
+    label = entry.display_name or entry.agent
+    id_suffix = f" [id:{entry.agent}]" if entry.display_name and entry.display_name != entry.agent else ""
+    return f"- {label}{id_suffix} ({entry.agent_type}, {entry.role}): {entry.availability}"
+
+
+def _format_request_line(entry: TeamViewRequestEntry) -> str:
+    return (
+        f"- request {entry.request_id}: state={entry.state}, "
+        f"topology={entry.topology}, lead={entry.lead}"
+    )
+
+
+def _format_task_line(entry: TeamViewTaskEntry) -> str:
+    holder = entry.holder or "unassigned"
+    obj_part = f", objective={entry.objective_id}" if entry.objective_id else ""
+    return f"- task #{entry.number} ({entry.task_id}): state={entry.state}, holder={holder}{obj_part}"
+
+
+def _format_objective_line(entry: TeamViewObjectiveEntry) -> str:
+    return f'- objective {entry.objective_id} ("{entry.title}"): state={entry.state}'
+
+
+def _format_topologies_line(entry: TeamViewTopologiesEntry) -> str:
+    return f"- topologies: default={entry.default}, allowed={', '.join(entry.allowed)}"
+
+
+def _entry_label(entry: TeamViewEntry) -> str:
+    if isinstance(entry, TeamViewRosterEntry):
+        return f"roster {entry.display_name or entry.agent} ({entry.agent})"
+    if isinstance(entry, TeamViewTaskEntry):
+        return f"task #{entry.number} ({entry.task_id})"
+    if isinstance(entry, TeamViewRequestEntry):
+        return f"request {entry.request_id}"
+    if isinstance(entry, TeamViewObjectiveEntry):
+        return f'objective {entry.objective_id} ("{entry.title}")'
+    return "topologies"
+
+
+def _format_entry_line(entry: TeamViewEntry) -> str:
+    if isinstance(entry, TeamViewRosterEntry):
+        return _format_roster_line(entry)
+    if isinstance(entry, TeamViewTaskEntry):
+        return _format_task_line(entry)
+    if isinstance(entry, TeamViewRequestEntry):
+        return _format_request_line(entry)
+    if isinstance(entry, TeamViewObjectiveEntry):
+        return _format_objective_line(entry)
+    return _format_topologies_line(entry)
+
+
+def _entry_sort_key(entry: TeamViewEntry) -> tuple[int, str]:
+    if isinstance(entry, TeamViewRosterEntry):
+        return (0, entry.agent)
+    if isinstance(entry, TeamViewRequestEntry):
+        return (1, entry.request_id)
+    if isinstance(entry, TeamViewTaskEntry):
+        return (2, f"{entry.request_id}:{entry.number:06d}:{entry.task_id}")
+    if isinstance(entry, TeamViewObjectiveEntry):
+        return (3, entry.objective_id)
+    return (4, entry.key)
+
+
+def _ordered_entries(entries: Iterable[TeamViewEntry]) -> list[TeamViewEntry]:
+    return sorted(entries, key=_entry_sort_key)
+
+
+def _bounded_standing_lines(entries: Iterable[TeamViewEntry]) -> list[str]:
+    """Render a compact, bounded standing list by category (C21)."""
+
+    roster: list[TeamViewRosterEntry] = []
+    requests: list[TeamViewRequestEntry] = []
+    tasks: list[TeamViewTaskEntry] = []
+    objectives: list[TeamViewObjectiveEntry] = []
+    topologies: list[TeamViewTopologiesEntry] = []
+    for item in _ordered_entries(entries):
+        if isinstance(item, TeamViewRosterEntry):
+            roster.append(item)
+        elif isinstance(item, TeamViewRequestEntry):
+            requests.append(item)
+        elif isinstance(item, TeamViewTaskEntry):
+            tasks.append(item)
+        elif isinstance(item, TeamViewObjectiveEntry):
+            objectives.append(item)
+        elif isinstance(item, TeamViewTopologiesEntry):
+            topologies.append(item)
+
+    lines: list[str] = []
+    for bucket, cap, plural in (
+        (roster, _MAX_STANDING_ROSTER, "roster entries"),
+        (requests, _MAX_STANDING_REQUESTS, "requests"),
+        (tasks, _MAX_STANDING_TASKS, "tasks"),
+        (objectives, _MAX_STANDING_OBJECTIVES, "objectives"),
+    ):
+        for item in bucket[:cap]:
+            lines.append(_format_entry_line(item))
+        if len(bucket) > cap:
+            lines.append(f"- ... (+{len(bucket) - cap} more {plural})")
+    for item in topologies:
+        lines.append(_format_entry_line(item))
+    return lines
+
+
+class TeamViewReader(VerifiedTeamViewCache):
+    """Agent-side ``UA1_TEAM_VIEW_<team>`` reader adding thread-safe snapshots and turn digests."""
+
+    _REFUSED_LOG_EVENT = "agent_team_view_entry_refused"
+    _WATCH_FAILED_LOG_EVENT = "agent_team_view_watch_failed"
+    _WATCH_NAME_PREFIX = "agent_team_view"
+
+    def __init__(
+        self,
+        team: str,
+        *,
+        records_fn: Optional[Callable[[], Optional[StateRecords]]] = None,
+        trust_fn: Optional[Callable[[], Any]] = None,
+        fetch_trust_fn: Optional[Callable[[bytes], Awaitable[bool]]] = None,
+        clock: Callable[[], datetime] = _utc_now,
+        max_inactive_sequences: int = _DEFAULT_MAX_INACTIVE_SEQUENCES,
+        max_cursors: int = _DEFAULT_MAX_CURSORS,
+        liveness_interval_seconds: float = _DEFAULT_WATCH_LIVENESS_INTERVAL_SECONDS,
+        logger: logging.Logger = _LOGGER,
+    ) -> None:
+        super().__init__(
+            team,
+            records_fn=records_fn,
+            trust_fn=trust_fn,
+            fetch_trust_fn=fetch_trust_fn,
+            clock=clock,
+            max_inactive_sequences=max_inactive_sequences,
+            liveness_interval_seconds=liveness_interval_seconds,
+            logger=logger,
+        )
+        self._max_cursors = max(1, int(max_cursors))
+        self._snapshot: TeamViewSnapshot = TeamViewSnapshot(
+            team=team,
+            roster=MappingProxyType({}),
+            tasks=MappingProxyType({}),
+            requests=MappingProxyType({}),
+            objectives=MappingProxyType({}),
+            topologies=None,
+            last_watch_alive_at=None,
+        )
+        # C07 + C21: Per-(agent_id, role, person_ref, request_id) digest cursor, thread-safe.
+        self._cursor_lock = threading.Lock()
+        self._cursors: OrderedDict[tuple[str, tuple[str, str, str]], dict[str, tuple[tuple[Any, ...], str]]] = (
+            OrderedDict()
+        )
+
+    def _on_entries_mutated(self) -> None:
+        self._snapshot = TeamViewSnapshot(
+            team=self.team,
+            roster=MappingProxyType(dict(self._roster_by_agent)),
+            tasks=MappingProxyType(dict(self._tasks_by_id)),
+            requests=MappingProxyType(dict(self._requests_by_id)),
+            objectives=MappingProxyType(dict(self._objectives_by_id)),
+            topologies=self._topologies,
+            last_watch_alive_at=self._last_watch_alive_at,
+        )
+
+    def snapshot(self) -> TeamViewSnapshot:
+        """Read-only snapshot safe to read from any thread without locks."""
+
+        snap = self._snapshot
+        if snap.last_watch_alive_at == self._last_watch_alive_at:
+            return snap
+        return TeamViewSnapshot(
+            team=snap.team,
+            roster=snap.roster,
+            tasks=snap.tasks,
+            requests=snap.requests,
+            objectives=snap.objectives,
+            topologies=snap.topologies,
+            last_watch_alive_at=self._last_watch_alive_at,
+        )
+
+    def roster_agent(self, agent_id: str) -> Optional[TeamViewRosterEntry]:
+        return self._snapshot.roster.get(agent_id) if agent_id else None
+
+    def cached_task(self, task_id: str) -> Optional[TeamViewTaskEntry]:
+        return self._snapshot.tasks.get(task_id) if task_id else None
+
+    # -- Person-scoped, change-only turn digest (A3, C03, C06, C07, C21) --------------
 
     def _scoped_entries(
         self,
@@ -791,8 +1003,6 @@ class TeamViewReader:
                     visible[obj.key] = obj
             return visible
 
-        # Worker scope: roster + topologies + only its own request (when owned by person_ref),
-        # tasks of that request, and objectives referenced by those tasks & owned by person_ref.
         if not request_id or not person_ref:
             return visible
         req_entry = snap.requests.get(request_id)
@@ -821,7 +1031,16 @@ class TeamViewReader:
         person_ref: Optional[str],
         request_id: Optional[str] = None,
     ) -> TeamViewDigestResult:
-        """Build a person-scoped change-only digest without advancing the cursor until ``commit()`` runs (C07)."""
+        """Build a person-scoped change-only digest without advancing the cursor until ``commit()`` runs (C07, C21).
+
+        - Cursors are keyed by ``(agent_id, role, person_ref, request_id)`` for both leads and
+          workers so parallel lanes and new requests never consume each other's baseline (C21).
+        - On the first turn of a scope, emits a bounded standing snapshot (``Team View (current):``).
+        - On later turns of the same scope with no meaningful changes, emits ``""`` (A3, C06).
+        - On later turns of the same scope when entries changed or disappeared, emits a
+          ``Changed since last turn:`` delta together with a bounded ``Still open:`` list of
+          still-open work items in scope so stateless turns retain full context (C21).
+        """
 
         if not agent_id:
             return TeamViewDigestResult("", _noop)
@@ -839,7 +1058,7 @@ class TeamViewReader:
         scope_key = (
             "lead" if is_team_lead else "worker",
             person_ref or "",
-            "" if is_team_lead else (request_id or ""),
+            request_id or "",
         )
         cursor_key = (agent_id, scope_key)
 
@@ -850,7 +1069,7 @@ class TeamViewReader:
             if not current_state:
                 return TeamViewDigestResult("", _noop)
             lines = ["Team View (current):"]
-            lines.extend(_format_entry_line(entry) for entry in _ordered_entries(scoped.values()))
+            lines.extend(_bounded_standing_lines(scoped.values()))
         else:
             changed_entries = [
                 scoped[key]
@@ -862,12 +1081,32 @@ class TeamViewReader:
                 for key in sorted(previous)
                 if key not in current_state
             ]
+            open_work = [
+                entry
+                for entry in scoped.values()
+                if isinstance(entry, (TeamViewRequestEntry, TeamViewTaskEntry, TeamViewObjectiveEntry))
+            ]
             if not changed_entries and not removed_labels:
-                return TeamViewDigestResult("", _noop)
-            lines = ["Team View Changes:"]
-            lines.extend(_format_entry_line(entry) for entry in _ordered_entries(changed_entries))
-            for label in removed_labels:
-                lines.append(f"- removed {label}")
+                # C21: Every model turn starts with an empty conversation, so keep a bounded
+                # standing view of active work items (requests, tasks, objectives) visible on
+                # later turns while omitting unchanged roster/topologies. When no open work
+                # exists in scope, emit nothing so idle/system turns stay silent (A3, C06).
+                if not open_work:
+                    return TeamViewDigestResult("", _noop)
+                lines = ["Team View (still open):"]
+                lines.extend(_bounded_standing_lines(open_work))
+            else:
+                changed_keys = {entry.key for entry in changed_entries}
+                lines = ["Team View Changes:"]
+                lines.extend(_format_entry_line(entry) for entry in _ordered_entries(changed_entries))
+                for label in removed_labels:
+                    lines.append(f"- removed {label}")
+                # C21: Include still-open work items (requests, tasks, objectives) not already
+                # listed in the delta so stateless empty-conversation turns retain standing work.
+                still_open_work = [entry for entry in open_work if entry.key not in changed_keys]
+                if still_open_work:
+                    lines.append("Still open:")
+                    lines.extend(_bounded_standing_lines(still_open_work))
 
         def _commit() -> None:
             with self._cursor_lock:
@@ -898,22 +1137,6 @@ class TeamViewReader:
         if advance_cursor:
             result.commit()
         return result.text
-
-
-def _entry_sort_key(entry: TeamViewEntry) -> tuple[int, str]:
-    if isinstance(entry, TeamViewRosterEntry):
-        return (0, entry.agent)
-    if isinstance(entry, TeamViewRequestEntry):
-        return (1, entry.request_id)
-    if isinstance(entry, TeamViewTaskEntry):
-        return (2, f"{entry.request_id}:{entry.number:06d}:{entry.task_id}")
-    if isinstance(entry, TeamViewObjectiveEntry):
-        return (3, entry.objective_id)
-    return (4, entry.key)
-
-
-def _ordered_entries(entries: Any) -> list[TeamViewEntry]:
-    return sorted(entries, key=_entry_sort_key)
 
 
 def team_view_digest_for_agent(
@@ -951,6 +1174,7 @@ __all__ = [
     "TeamViewSnapshot",
     "TeamViewTaskEntry",
     "TeamViewTopologiesEntry",
+    "VerifiedTeamViewCache",
     "parse_verified_team_view_entry",
     "team_view_digest_for_agent",
 ]

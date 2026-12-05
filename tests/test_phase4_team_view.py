@@ -1396,7 +1396,7 @@ async def test_a3_team_view_reader_watches_all_five_entries_rejects_key_mismatch
         assert "req_b_1" not in worker_digest
         assert "Bob Secret Goal" not in worker_digest
 
-        # C06: Re-write roster with newer updated_at & higher sequence but unchanged meaningful fields -> ZERO digest!
+        # C06: Re-write roster with newer updated_at & higher sequence but unchanged meaningful fields.
         clock.advance(10)
         await writer.sync_roster_agent(
             _make_agent("dev_1", agent_type="Developer", display_name="Dev", state="idle", since=clock.now),
@@ -1404,13 +1404,26 @@ async def test_a3_team_view_reader_watches_all_five_entries_rejects_key_mismatch
             force=True,
         )
         await asyncio.sleep(0.05)
+        # System scope (no open work) stays completely silent on timestamp-only roster churn.
         assert reader.render_turn_digest(
             agent_id="lead_1",
             is_team_lead=True,
-            person_ref=_PERSON_ALICE_REF,
+            person_ref=None,
         ) == ""
+        # Alice's scope has active open work: emits bounded standing work (C21), ZERO Team View Changes / Dev noise.
+        alice_unchanged = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+        )
+        assert "Team View (still open):" in alice_unchanged
+        assert "Team View Changes:" not in alice_unchanged
+        assert "Dev" not in alice_unchanged
+        assert "req_a_1" in alice_unchanged
+        assert "task_a_1" in alice_unchanged
+        assert "Alice Milestone" in alice_unchanged
 
-        # Meaningful state change (dev_1 -> busy) produces a compact Team View Changes digest!
+        # Meaningful state change (dev_1 -> busy) produces Team View Changes PLUS Still open work!
         clock.advance(5)
         team_agents.set_live(
             _make_agent("dev_1", agent_type="Developer", display_name="Dev", state="busy", since=clock.now),
@@ -1429,14 +1442,22 @@ async def test_a3_team_view_reader_watches_all_five_entries_rejects_key_mismatch
         )
         assert "Team View Changes:" in alice_diff
         assert "Dev" in alice_diff and "busy" in alice_diff
-        assert "Alice Milestone" not in alice_diff  # unchanged entries omitted!
+        assert "Still open:" in alice_diff
+        assert "Alice Milestone" in alice_diff  # standing work retained for stateless turns (C21)
 
-        # Next turn with no further changes emits empty string.
-        assert reader.render_turn_digest(
+        # Next turn with no further changes emits standing open work only (no Team View Changes, no Dev).
+        alice_steady = reader.render_turn_digest(
             agent_id="lead_1",
             is_team_lead=True,
             person_ref=_PERSON_ALICE_REF,
-        ) == ""
+        )
+        assert "Team View (still open):" in alice_steady
+        assert "Team View Changes:" not in alice_steady
+        assert "Dev" not in alice_steady
+        assert "req_a_1" in alice_steady
+        # System scope with no open work emits empty string once changes have been seen.
+        assert reader.render_turn_digest(agent_id="lead_1", is_team_lead=True, person_ref=None) != ""
+        assert reader.render_turn_digest(agent_id="lead_1", is_team_lead=True, person_ref=None) == ""
     finally:
         stop.set()
         await watch_task
@@ -1733,6 +1754,8 @@ async def test_a3_c09_gateway_offline_cached_status_fallback_and_frozen_freshnes
     await asyncio.sleep(0.08)
     alive_before_disconnect = gw_cache.last_watch_alive_at
     assert alive_before_disconnect == NOW + timedelta(seconds=10)
+    # Record that team_services was also alive right before the watch disconnected (C22).
+    gw_cache.record_team_services_seen(alive_before_disconnect)
 
     # Disconnect watch (stop it) and advance clock by 95 seconds: last_watch_alive_at stays frozen!
     stop.set()
@@ -1820,6 +1843,296 @@ def test_c03_verified_meta_team_view_scope_ignores_unverified_meta_fields() -> N
     )
     fake_agent = type("FakeAgent", (), {"team_id": TEAM})()
     assert verified_meta_team_view_scope(fake_agent, spoofed_meta) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_c21_stateless_turns_parallel_lanes_and_overflow_retry_retain_team_view(
+    tmp_path: Path,
+) -> None:
+    """C21: Consecutive stateless turns keep open work visible, parallel lanes isolate cursors,
+    and provider-overflow retry re-assemblies preserve the initial turn digest."""
+
+    from dataclasses import replace
+
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.team_view_reader import TeamViewReader
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+
+    team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", display_name="Lead", is_lead=True), notify=False)
+    team_agents.set_live(_make_agent("dev_1", agent_type="Developer", display_name="Dev", state="busy"), notify=False)
+    for idx, (task_id, req_id) in enumerate((("task_c21_1", "req_c21_1"), ("task_c21_2", "req_c21_2")), start=1):
+        _st, rec, _ch = custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=task_id,
+                root_task_id=task_id,
+                parent_task_id=None,
+                request_id=req_id,
+                task_number=idx,
+                origin="person_request",
+                requester_id="gateway-1",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead_1",
+                dispatch_message_id=f"01950000-0000-7000-8000-00000000210{idx}",
+                authority_token=None,
+                person_ref=_PERSON_ALICE_REF,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+        assert rec is not None
+        worker_task_id = f"{task_id}_w"
+        _st2, rec2, _ch2 = custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=worker_task_id,
+                root_task_id=task_id,
+                parent_task_id=task_id,
+                request_id=req_id,
+                task_number=idx + 1,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="dev_1",
+                dispatch_message_id=f"01950000-0000-7000-8000-00000000211{idx}",
+                authority_token=None,
+                person_ref=_PERSON_ALICE_REF,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=NOW + timedelta(hours=1),
+                now=NOW,
+            )
+        )
+        assert rec2 is not None
+        claim = custody_repo.process_claim(
+            team_id=TEAM,
+            task_id=worker_task_id,
+            claimant_agent_id="dev_1",
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type="Developer",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Developer"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=NOW + timedelta(seconds=1),
+        )
+        assert claim.record is not None
+    await writer.reconcile_all(now=NOW)
+
+    reader = TeamViewReader(
+        TEAM,
+        records_fn=lambda: env["records"],
+        trust_fn=lambda: env["trust"],
+        clock=env["clock"],
+    )
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(reader.run(None, stop))
+    try:
+        await asyncio.wait_for(reader.ready.wait(), timeout=2.0)
+
+        class _MinimalTaskManager:
+            def render_earlier_turn_work_markdown(self, *_args: Any, **_kwargs: Any) -> str:
+                return ""
+
+            def render_execution_digest_markdown(self, *_args: Any, **_kwargs: Any) -> str:
+                return ""
+
+            def summarize_task_history_markdown(self, *_args: Any, **_kwargs: Any) -> str:
+                return ""
+
+            def get_task_info(self, *_args: Any, **_kwargs: Any) -> Any:
+                return None
+
+        class _FakeModel:
+            def count_tokens(self, messages: Any, **_kwargs: Any) -> int:
+                return max(1, len(str(messages)) // 4)
+
+        worker_engine = DefaultContextEngine(
+            agent_id="dev_1",
+            logger=logging.getLogger("test.c21.worker"),
+            task_manager=_MinimalTaskManager(),
+            conversation_store=None,
+            conversation_compactor=None,
+            model=_FakeModel(),
+            context_window_tokens=100_000,
+            reserved_output_tokens=1024,
+            is_team_lead=False,
+            adapters=ContextEngineAdapters(
+                build_request_time_context=lambda _m: "",
+                build_request_conversation_context=lambda _m, _t: "",
+                build_team_routing_prompt_context=lambda: "",
+                verified_person_of=lambda _m: None,
+                build_team_view_context=lambda _m: reader.build_turn_digest(
+                    agent_id="dev_1",
+                    is_team_lead=False,
+                    person_ref=_PERSON_ALICE_REF,
+                    request_id="req_c21_1",
+                ),
+            ),
+        )
+
+        # (1) Two consecutive real worker context assemblies with NO team-view change:
+        # Turn 1 gets full current view; Turn 2 still contains the request, lead, task, and holder.
+        req_turn1 = ContextAssemblyRequest(
+            incoming_header=MessageHeader(sender_id="lead_1", receiver_id="dev_1"),
+            incoming_meta=MessageMeta(message_type=MessageMetaType.REQUEST, correlation_id="corr_w_t1"),
+            identity_meta=MessageMeta(message_type=MessageMetaType.REQUEST, correlation_id="corr_w_t1"),
+            incoming_content=Task(task_id="task_c21_1", problem_statement="Step 1", task_type=MessageMetaType.REQUEST),
+            execution_task_id="task_c21_1",
+            incoming_message_json="{}",
+        )
+        turn1 = worker_engine.assemble(req_turn1)
+        assert "Team View (current):" in turn1.prompt
+        assert "req_c21_1" in turn1.prompt
+        assert "lead=lead_1" in turn1.prompt
+        assert "task_c21_1" in turn1.prompt
+        assert "holder=dev_1" in turn1.prompt
+
+        # (3) Provider-overflow retry (recovery_attempt=1) of Turn 1 replays the exact Turn 1 digest!
+        retry_turn1 = worker_engine.assemble(replace(req_turn1, recovery_attempt=1))
+        assert "Team View (current):" in retry_turn1.prompt
+        assert "Dev" in retry_turn1.prompt
+        assert "req_c21_1" in retry_turn1.prompt
+
+        # Turn 2 (new correlation_id, recovery_attempt=0) with NO changes still retains request, task & holder.
+        req_turn2 = ContextAssemblyRequest(
+            incoming_header=MessageHeader(sender_id="lead_1", receiver_id="dev_1"),
+            incoming_meta=MessageMeta(message_type=MessageMetaType.REQUEST, correlation_id="corr_w_t2"),
+            identity_meta=MessageMeta(message_type=MessageMetaType.REQUEST, correlation_id="corr_w_t2"),
+            incoming_content=Task(task_id="task_c21_1", problem_statement="Step 2", task_type=MessageMetaType.REQUEST),
+            execution_task_id="task_c21_1",
+            incoming_message_json="{}",
+        )
+        turn2 = worker_engine.assemble(req_turn2)
+        assert "Team View (still open):" in turn2.prompt
+        assert "req_c21_1" in turn2.prompt
+        assert "lead=lead_1" in turn2.prompt
+        assert "task_c21_1" in turn2.prompt
+        assert "holder=dev_1" in turn2.prompt
+        assert "topologies:" not in turn2.prompt  # unchanged roster/topologies omitted
+
+        # (2) Lead parallel lanes for the same person isolate their cursors by request_id.
+        lane1_first = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+            request_id="req_c21_1",
+        )
+        lane2_first = reader.render_turn_digest(
+            agent_id="lead_1",
+            is_team_lead=True,
+            person_ref=_PERSON_ALICE_REF,
+            request_id="req_c21_2",
+        )
+        assert "Team View (current):" in lane1_first
+        assert "Team View (current):" in lane2_first
+    finally:
+        stop.set()
+        await watch_task
+
+
+@pytest.mark.asyncio
+async def test_c22_live_watch_with_team_services_down_reports_writer_staleness_not_just_now(
+    tmp_path: Path,
+) -> None:
+    """C22: When NATS stays up (live watch heartbeat) while team_services stopped 20 minutes ago,
+    offline cached status reports 20m ago (team_services last confirmed time), NEVER 'just now'."""
+
+    from assistant_gateway.application.team_commands import GatewayTeamCommandService
+    from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+    clock: _FakeClock = env["clock"]
+
+    team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", display_name="Lead", is_lead=True), notify=False)
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c22_1",
+            root_task_id="task_c22_1",
+            parent_task_id=None,
+            request_id="req_c22_1",
+            task_number=1,
+            origin="person_request",
+            requester_id="gateway-1",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="01950000-0000-7000-8000-000000002201",
+            authority_token=None,
+            person_ref=_PERSON_ALICE_REF,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    await writer.reconcile_all(now=NOW)
+
+    gw_cache = GatewayTeamViewTasks(
+        TEAM,
+        records_fn=lambda: env["records"],
+        trust_fn=lambda: env["trust"],
+        clock=clock,
+        liveness_interval_seconds=0.05,
+    )
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(gw_cache.run(None, stop))
+    try:
+        await asyncio.wait_for(gw_cache.ready.wait(), timeout=2.0)
+
+        # Simulate one successful svc.team.* reply at NOW + 60s via GatewayTeamCommandService.on_reply.
+        class _OkTeamServices:
+            async def command(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                return {"ok": True}
+
+        class _Refs:
+            def person_ref(self, _pid: str) -> str:
+                return _PERSON_ALICE_REF
+
+        clock.advance(60)
+        cmd_svc = GatewayTeamCommandService(
+            team_services=_OkTeamServices(),
+            references=_Refs(),
+            request_ids=lambda: "req_cmd_c22",
+            on_reply=gw_cache.record_team_services_seen,
+        )
+        await cmd_svc.request("tasks.progress", {}, person_id=_PERSON_ALICE_ID)
+        last_confirmed = NOW + timedelta(minutes=1)
+        assert gw_cache.team_services_last_seen_at == last_confirmed
+
+        # Now team_services stops, while NATS watch stays LIVE for 20 minutes!
+        clock.advance(20 * 60)
+        await asyncio.sleep(0.08)
+        assert gw_cache.last_watch_alive_at == NOW + timedelta(minutes=21)
+        assert gw_cache.effective_as_of(writer_unreachable=True) == last_confirmed
+        assert gw_cache.cache_age_seconds(writer_unreachable=True) == 20 * 60
+
+        rendered = gw_cache.render_offline_task_progress(_PERSON_ALICE_REF)
+        assert rendered is not None
+        assert "just now" not in rendered.lower()
+        assert "20m ago" in rendered
+        assert "team services last confirmed at" in rendered.lower()
+        assert format_timestamp(last_confirmed) in rendered
+    finally:
+        stop.set()
+        await watch_task
+
 
 
 
