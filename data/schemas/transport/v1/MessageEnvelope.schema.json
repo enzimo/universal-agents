@@ -1965,7 +1965,7 @@
     },
     "GuidanceStatusProofV1": {
       "additionalProperties": false,
-      "description": "The team lead's signed statement of how it handled one guidance message.\n\nSigned by the manager runtime's scheduler key (``ACCESS_SCHEDULER_SIGNING_KEY``,\nissuer ``scheduler``) under its own signature domain and verified by the\ngateway with ``ACCESS_CONTEXT_VERIFY_KEYS``. Binding the manager agent id,\ncorrelation id, ``steering_context_id``, target task id, and status fields\nprevents another process on NATS from forging, replaying, or mutating a\n``TaskSteering(STATUS)`` reply to settle a person's held guidance.\n``record_kind`` and the dedicated signature domain keep a status proof from\never passing as a task context or schedule permit.",
+      "description": "The team lead's signed statement of how it handled one guidance message.\n\nSigned by the manager runtime's scheduler key (``ACCESS_SCHEDULER_SIGNING_KEY``,\nissuer ``scheduler``) under its own signature domain and verified by the\ngateway with ``ACCESS_CONTEXT_VERIFY_KEYS``. Binding the manager agent id,\ncorrelation id, ``steering_context_id``, ``delivery_digest`` (SHA-256 of the\nre-signed gateway task context received on that delivery), target task id,\nand status fields prevents another process on NATS from forging, replaying\nacross messages or across delivery attempts, or mutating a\n``TaskSteering(STATUS)`` reply to settle a person's held guidance.\n``record_kind`` and the dedicated signature domain keep a status proof from\never passing as a task context or schedule permit.",
       "properties": {
         "agent_id": {
           "maxLength": 240,
@@ -1977,6 +1977,13 @@
           "maxLength": 240,
           "minLength": 1,
           "title": "Correlation Id",
+          "type": "string"
+        },
+        "delivery_digest": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Delivery Digest",
           "type": "string"
         },
         "expires_at_utc": {
@@ -2065,6 +2072,7 @@
         "agent_id",
         "correlation_id",
         "steering_context_id",
+        "delivery_digest",
         "status",
         "issued_at_utc",
         "expires_at_utc"

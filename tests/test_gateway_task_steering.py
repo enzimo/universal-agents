@@ -13,6 +13,7 @@ from access_control.identity import (
     ContextSigner,
     ContextVerifier,
     generate_signing_key,
+    guidance_delivery_digest,
     verify_keys_value,
 )
 from access_control.ownership import steering_context_id
@@ -22,6 +23,7 @@ from assistant_gateway.application.thread_guidance import (
     GUIDANCE_REASON_AGENT_MISMATCH,
     GUIDANCE_REASON_CONTEXT_MISMATCH,
     GUIDANCE_REASON_CORRELATION_MISMATCH,
+    GUIDANCE_REASON_DELIVERY_MISMATCH,
     GUIDANCE_REASON_PROOF_INVALID,
     GUIDANCE_REASON_PROOF_MISSING,
     GUIDANCE_REASON_STATUS_MISMATCH,
@@ -30,6 +32,7 @@ from assistant_gateway.application.thread_guidance import (
     NOT_STARTED_TEXT,
     REQUEST_FINISHED_TEXT,
     UNCONFIRMED_TEXT,
+    UNVERIFIED_REFUSAL_TEXT,
 )
 from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
 from assistant_gateway.config import GatewayInstanceConfig
@@ -128,11 +131,14 @@ class _SteeringTransport:
         assert isinstance(steering, TaskSteering)
         correlation_id = envelope.msg_meta.msg_correlation_id
         assert correlation_id is not None
+        assert envelope.msg_meta.gateway_context is not None
+        assert envelope.msg_meta.gateway_context.task_context is not None
         proof = scheduler_context_signer().issue_guidance_status(
             team_id=self.gateway.config.gateway.team_id,
             agent_id="manager_agent_1",
             correlation_id=correlation_id,
             steering_context_id=steering_context_id(steering),
+            delivery_digest=guidance_delivery_digest(envelope.msg_meta.gateway_context.task_context),
             target_task_id=steering.target_task_id,
             status=TaskSteeringStatus.ACCEPTED,
             status_code=None,
@@ -182,11 +188,14 @@ class _StaleSteeringThenTaskTransport:
         assert isinstance(steering, TaskSteering)
         correlation_id = envelope.msg_meta.msg_correlation_id
         assert correlation_id is not None
+        assert envelope.msg_meta.gateway_context is not None
+        assert envelope.msg_meta.gateway_context.task_context is not None
         proof = scheduler_context_signer().issue_guidance_status(
             team_id=self.gateway.config.gateway.team_id,
             agent_id="manager_agent_1",
             correlation_id=correlation_id,
             steering_context_id=steering_context_id(steering),
+            delivery_digest=guidance_delivery_digest(envelope.msg_meta.gateway_context.task_context),
             target_task_id=steering.target_task_id,
             status=TaskSteeringStatus.STALE,
             status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
@@ -969,56 +978,65 @@ async def test_forged_status_reply_is_ignored_on_late_and_inline_paths(
     held = harness.gateway.request_repository.get_held_guidance(corr_id)
     assert held is not None
     expected_ctx = steering_context_id(TaskSteering.model_validate_json(held.steering_json))
+    sent_ctx = harness.sent_envelopes[-1].msg_meta.gateway_context.task_context
+    assert sent_ctx is not None
+    delivery_digest = guidance_delivery_digest(sent_ctx)
 
-    if proof_kind == "missing":
-        proof = None
-    elif proof_kind == "bad_signature":
-        genuine = scheduler_context_signer().issue_guidance_status(
-            team_id=harness.team_id,
-            agent_id=harness.lead.id,
-            correlation_id=corr_id,
-            steering_context_id=expected_ctx,
-            target_task_id=harness.task_id,
-            status=status,
-            status_code=status_code,
-            status_reason="Forged refusal.",
-        )
-        proof = genuine.model_copy(update={"signature": "AAAA" + genuine.signature[4:]})
-    elif proof_kind == "unknown_key":
-        other_priv, _pub = generate_signing_key("scheduler")
-        proof = ContextSigner.from_value("scheduler", other_priv).issue_guidance_status(
-            team_id=harness.team_id,
-            agent_id=harness.lead.id,
-            correlation_id=corr_id,
-            steering_context_id=expected_ctx,
-            target_task_id=harness.task_id,
-            status=status,
-            status_code=status_code,
-            status_reason="Forged refusal.",
-        )
-    elif proof_kind == "expired":
-        past = datetime.now(timezone.utc) - timedelta(hours=48)
-        proof = scheduler_context_signer().issue_guidance_status(
-            team_id=harness.team_id,
-            agent_id=harness.lead.id,
-            correlation_id=corr_id,
-            steering_context_id=expected_ctx,
-            target_task_id=harness.task_id,
-            status=status,
-            status_code=status_code,
-            status_reason="Forged refusal.",
-            now=past,
-        )
-    else:
-        raise AssertionError(proof_kind)
+    def make_forged(target_corr: str, target_ctx: str, target_digest: str) -> MessageEnvelope:
+        if proof_kind == "missing":
+            proof = None
+        elif proof_kind == "bad_signature":
+            genuine = scheduler_context_signer().issue_guidance_status(
+                team_id=harness.team_id,
+                agent_id=harness.lead.id,
+                correlation_id=target_corr,
+                steering_context_id=target_ctx,
+                delivery_digest=target_digest,
+                target_task_id=harness.task_id,
+                status=status,
+                status_code=status_code,
+                status_reason="Forged refusal.",
+            )
+            proof = genuine.model_copy(update={"signature": "AAAA" + genuine.signature[4:]})
+        elif proof_kind == "unknown_key":
+            other_priv, _pub = generate_signing_key("scheduler")
+            proof = ContextSigner.from_value("scheduler", other_priv).issue_guidance_status(
+                team_id=harness.team_id,
+                agent_id=harness.lead.id,
+                correlation_id=target_corr,
+                steering_context_id=target_ctx,
+                delivery_digest=target_digest,
+                target_task_id=harness.task_id,
+                status=status,
+                status_code=status_code,
+                status_reason="Forged refusal.",
+            )
+        elif proof_kind == "expired":
+            past = datetime.now(timezone.utc) - timedelta(hours=48)
+            proof = scheduler_context_signer().issue_guidance_status(
+                team_id=harness.team_id,
+                agent_id=harness.lead.id,
+                correlation_id=target_corr,
+                steering_context_id=target_ctx,
+                delivery_digest=target_digest,
+                target_task_id=harness.task_id,
+                status=status,
+                status_code=status_code,
+                status_reason="Forged refusal.",
+                now=past,
+            )
+        else:
+            raise AssertionError(proof_kind)
 
-    forged = harness.forged_status_envelope(
-        correlation_id=corr_id,
-        status=status,
-        status_code=status_code,
-        status_reason="Forged refusal.",
-        status_proof=proof,
-    )
+        return harness.forged_status_envelope(
+            correlation_id=target_corr,
+            status=status,
+            status_code=status_code,
+            status_reason="Forged refusal.",
+            status_proof=proof,
+        )
+
+    forged = make_forged(corr_id, expected_ctx, delivery_digest)
 
     # Late path: ignored, stays held, person told nothing, warning logged.
     caplog.clear()
@@ -1033,17 +1051,27 @@ async def test_forged_status_reply_is_ignored_on_late_and_inline_paths(
         for record in caplog.records
     )
 
-    # Inline retry path: forged reply arrives during wait -> ignored, stays held.
-    async def inject_forged(envelope: MessageEnvelope) -> None:
-        del envelope
-        await harness.gateway._manager_client.handle_response(forged)
+    # Inline retry path on a fresh harness: forged reply arrives during wait -> ignored, stays held.
+    inline_harness = _RealLeadGatewayHarness(tmp_path / "inline")
+    inline_harness.drop_outbound = True
+    inline_held = await inline_harness.send_guidance("Use July figures.")
+    inline_corr = inline_held.correlation_id
+    inline_record = inline_harness.gateway.request_repository.get_held_guidance(inline_corr)
+    assert inline_record is not None
+    inline_ctx = steering_context_id(TaskSteering.model_validate_json(inline_record.steering_json))
 
-    harness.on_publish = inject_forged
+    async def inject_forged(envelope: MessageEnvelope) -> None:
+        env_ctx = envelope.msg_meta.gateway_context.task_context
+        assert env_ctx is not None
+        inline_forged = make_forged(inline_corr, inline_ctx, guidance_delivery_digest(env_ctx))
+        await inline_harness.gateway._manager_client.handle_response(inline_forged)
+
+    inline_harness.on_publish = inject_forged
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        await harness.gateway._thread_guidance.retry_held()
-    assert harness.gateway.request_repository.get_held_guidance(corr_id) is not None
-    assert harness.emitted == []
+        await inline_harness.gateway._thread_guidance.retry_held()
+    assert inline_harness.gateway.request_repository.get_held_guidance(inline_corr) is not None
+    assert inline_harness.emitted == []
     assert any(
         f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
         and f"reason={expected_reason}" in record.getMessage()
@@ -1091,12 +1119,15 @@ async def test_replayed_genuine_proof_from_another_guidance_message_is_rejected(
         for record in caplog.records
     )
 
-    # Replay 2: proof matching G2's correlation_id but naming G1's steering_context_id.
+    # Replay 2: proof matching G2's correlation_id and delivery_digest but naming G1's steering_context_id.
+    g2_ctx = harness.sent_envelopes[-1].msg_meta.gateway_context.task_context
+    assert g2_ctx is not None
     wrong_ctx_proof = scheduler_context_signer().issue_guidance_status(
         team_id=harness.team_id,
         agent_id=harness.lead.id,
         correlation_id=g2_corr,
         steering_context_id=g1_proof.proof.steering_context_id,
+        delivery_digest=guidance_delivery_digest(g2_ctx),
         target_task_id=harness.task_id,
         status=TaskSteeringStatus.ACCEPTED,
         status_code=None,
@@ -1314,7 +1345,7 @@ async def test_wait_loop_discards_racing_forged_replies_and_logs_once_with_ignor
             harness.send_guidance("Second guidance flooded."), timeout=2.0
         )
 
-    assert held_reply.text == UNCONFIRMED_TEXT
+    assert held_reply.text == UNVERIFIED_REFUSAL_TEXT
     assert harness.gateway.request_repository.get_held_guidance(held_reply.correlation_id) is not None
     ignored_warnings = [
         record.getMessage()
@@ -1351,10 +1382,12 @@ async def test_unverifiable_gateway_context_refusal_stays_held_and_blocks_later_
         first = await harness.send_guidance("First message with unverifiable gateway key.")
 
     # Lead sent unsigned REJECTED and logged event=guidance_status_unsigned_refusal;
-    # gateway ignored it with reason=proof_missing, kept it held, and replied UNCONFIRMED_TEXT.
+    # gateway ignored it with reason=proof_missing, kept it held, and did NOT promise
+    # the message would be passed.
     assert harness.lead_replies[-1].msg_content.status is TaskSteeringStatus.REJECTED
     assert harness.lead_replies[-1].msg_content.status_proof is None
-    assert first.text == UNCONFIRMED_TEXT
+    assert first.text == UNVERIFIED_REFUSAL_TEXT
+    assert "will be passed" not in first.text
     assert harness.gateway.request_repository.get_held_guidance(first.correlation_id) is not None
     assert any(
         f"event={GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT}" in record.getMessage()
@@ -1368,16 +1401,22 @@ async def test_unverifiable_gateway_context_refusal_stays_held_and_blocks_later_
         for record in caplog.records
     )
 
-    # A second message on the same request waits behind the held first copy (never published out of order).
+    # Immediate retry_held backs off instead of resending or logging again.
+    sent_after_first = len(harness.sent_envelopes)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await harness.gateway._thread_guidance.retry_held()
+    assert len(harness.sent_envelopes) == sent_after_first
+    assert caplog.records == []
+
+    # A second message on the same request waits behind the held first copy (never published out of order)
+    # and also does not promise the message will be passed.
     sent_before_second = len(harness.sent_envelopes)
     second = await harness.send_guidance("Second message behind unverifiable copy.")
-    assert second.text == UNCONFIRMED_TEXT
+    assert second.text == UNVERIFIED_REFUSAL_TEXT
+    assert "will be passed" not in second.text
     assert harness.gateway.request_repository.get_held_guidance(second.correlation_id) is not None
-    # Deliver retried first (still held) and did not publish second.
-    assert all(
-        env.msg_content.guidance_text != "Second message behind unverifiable copy."
-        for env in harness.sent_envelopes[sent_before_second:]
-    )
+    assert len(harness.sent_envelopes) == sent_before_second
 
 
 @pytest.mark.asyncio
@@ -1532,3 +1571,345 @@ async def test_proof_from_previous_lead_after_manager_change_is_ignored_and_retr
     assert harness.lead_replies[-1].msg_content.status_proof.proof.agent_id == new_lead_id
     assert harness.gateway.request_repository.get_held_guidance(corr_id) is None
     assert harness.gateway.state_store.get_request(corr_id).status == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_unsigned_reply_backoff_caps_rate_limits_warnings_and_does_not_delay_other_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F2: unsigned-only attempts back off exponentially (capped), rate-limit warnings, keep other threads fast, and still settle on request finish or lead change."""
+    import dataclasses
+    from assistant_gateway.application import thread_guidance as tg_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(tg_mod, "_monotonic_now", lambda: now[0])
+
+    harness = _RealLeadGatewayHarness(tmp_path, status_timeout_seconds=0.05)
+    guidance_svc = harness.gateway._thread_guidance
+    guidance_svc._settings = dataclasses.replace(
+        guidance_svc._settings,
+        unsigned_retry_initial_seconds=60.0,
+        unsigned_retry_max_seconds=150.0,
+        ignored_warning_interval_seconds=300.0,
+    )
+
+    # Simulate stale gateway verify keys on the lead so every attempt gets an unsigned refusal.
+    _other_priv, other_pub = generate_signing_key(ISSUER_GATEWAY)
+    monkeypatch.setenv(ENV_VERIFY_KEYS, verify_keys_value([other_pub]))
+    forget_task_context_keys()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        first = await harness.send_guidance("Stuck with stale lead keys.")
+    corr_stuck = first.correlation_id
+    assert first.text == UNVERIFIED_REFUSAL_TEXT
+    assert len(harness.sent_envelopes) == 1
+    assert sum(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in r.getMessage() for r in caplog.records
+    ) == 1
+
+    # Add a second independent thread with a held message while the first is backed off.
+    other_session = harness.store.create_session(
+        session_key="website:web-chat:other-thread",
+        conversation_id="conv_other_thread",
+        manager_agent_id=harness.lead.id,
+        channel_name="website",
+        user_id=harness.owner_id,
+        chat_id="web-chat",
+        owner_canonical_user_id=harness.owner_id,
+    )
+    harness.store.record_request(
+        correlation_id="corr_other_running",
+        session_key=other_session.session_key,
+        request_kind="interactive",
+        request_text="Other thread request",
+        conversation_id="conv_other_thread",
+        followup_to_task_id=None,
+        active_task_id="task_other_running",
+        run_state=RUN_STATE_RUNNING,
+    )
+    assert harness.manager.add_task(
+        Task(
+            task_id="task_other_running",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Other thread request",
+        ),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="corr_other_running", conversation_id="conv_other_thread"),
+        owner_person_id=harness.owner_id,
+    )
+
+    # Restore valid keys before creating the second thread's held guidance via drop_outbound,
+    # while keeping corr_stuck in backoff (t=1010 < 1060).
+    use_gateway_and_scheduler_keys(monkeypatch)
+    harness.drop_outbound = True
+    other_reply = await harness.gateway.application.send_user_message(
+        "Other thread guidance.",
+        session_key=other_session.session_key,
+        canonical_user_id=harness.owner_id,
+    )
+    corr_other = other_reply.correlation_id
+    assert other_reply.text == UNCONFIRMED_TEXT
+    harness.drop_outbound = False
+
+    # Retry at t=1010: corr_stuck is skipped (still backed off until 1060), while corr_other settles immediately!
+    now[0] = 1010.0
+    sent_before = len(harness.sent_envelopes)
+    await guidance_svc.retry_held()
+    sent_now = [env.msg_meta.msg_correlation_id for env in harness.sent_envelopes[sent_before:]]
+    assert corr_stuck not in sent_now
+    assert corr_other in sent_now
+    assert harness.gateway.request_repository.get_held_guidance(corr_other) is None
+    assert harness.gateway.state_store.get_request(corr_other).status == "accepted"
+
+    # Re-break lead keys to verify exponential backoff cap (60s -> 120s -> 150s cap) and warning rate limit.
+    monkeypatch.setenv(ENV_VERIFY_KEYS, verify_keys_value([other_pub]))
+    forget_task_context_keys()
+
+    # Attempt #2 at t=1060 (after 60s): retries, schedules next at +120s (1180), warning rate-limited!
+    now[0] = 1060.0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await guidance_svc.retry_held()
+    assert harness.sent_envelopes[-1].msg_meta.msg_correlation_id == corr_stuck
+    assert guidance_svc._unsigned_backoff[corr_stuck].failures == 2
+    assert guidance_svc._unsigned_backoff[corr_stuck].next_retry_at == 1180.0
+    assert sum(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in r.getMessage() for r in caplog.records
+    ) == 0
+
+    # At t=1179: still skipped.
+    now[0] = 1179.0
+    before_skip = len(harness.sent_envelopes)
+    await guidance_svc.retry_held()
+    assert len(harness.sent_envelopes) == before_skip
+
+    # Attempt #3 at t=1180: schedules next at capped +150s (1330), still within 300s warning interval (1180-1000=180 < 300).
+    now[0] = 1180.0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await guidance_svc.retry_held()
+    assert guidance_svc._unsigned_backoff[corr_stuck].failures == 3
+    assert guidance_svc._unsigned_backoff[corr_stuck].next_retry_at == 1330.0
+    assert sum(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in r.getMessage() for r in caplog.records
+    ) == 0
+
+    # Attempt #4 at t=1330 (330s > 300s interval): warning fires again once.
+    now[0] = 1330.0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await guidance_svc.retry_held()
+    assert guidance_svc._unsigned_backoff[corr_stuck].next_retry_at == 1480.0
+    assert sum(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in r.getMessage() for r in caplog.records
+    ) == 1
+
+    # Changing manager_id clears backoff immediately (even at t=1331 < 1480) and settles once keys match.
+    use_gateway_and_scheduler_keys(monkeypatch)
+    now[0] = 1331.0
+    harness.lead.id = "manager_after_key_fix"
+    harness.gateway._manager_client._manager_id = "manager_after_key_fix"
+    await guidance_svc.retry_held()
+    assert harness.gateway.request_repository.get_held_guidance(corr_stuck) is None
+    assert harness.gateway.state_store.get_request(corr_stuck).status == "accepted"
+    assert corr_stuck not in guidance_svc._unsigned_backoff
+
+    # Also verify REQUEST_FINISHED settles immediately even while backed off.
+    monkeypatch.setenv(ENV_VERIFY_KEYS, verify_keys_value([other_pub]))
+    forget_task_context_keys()
+    stuck_two = await harness.send_guidance("Stuck until request ends.")
+    assert stuck_two.correlation_id in guidance_svc._unsigned_backoff
+    harness.gateway._request_service.finish("corr_running")
+    now[0] = 1332.0
+    await guidance_svc.retry_held()
+    assert harness.gateway.request_repository.get_held_guidance(stuck_two.correlation_id) is None
+    assert harness.gateway.state_store.get_request(stuck_two.correlation_id).status == "request_finished"
+    assert stuck_two.correlation_id not in guidance_svc._unsigned_backoff
+
+
+@pytest.mark.asyncio
+async def test_earlier_delivery_proof_is_rejected_on_resend_inline_and_late(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F3: a genuine proof signed for delivery #1 (e.g. STALE/TARGET_TASK_NOT_FOUND) cannot settle or downgrade delivery #2."""
+    harness = _RealLeadGatewayHarness(tmp_path)
+    queued_task = "task_queued_f3"
+    harness.store.record_request(
+        correlation_id="corr_running",
+        session_key=harness.session.session_key,
+        request_kind="interactive",
+        request_text="Prepare the report",
+        conversation_id=harness.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=queued_task,
+        run_state=RUN_STATE_RUNNING,
+    )
+
+    # Delivery #1: task not admitted yet -> lead signs STALE/TARGET_TASK_NOT_FOUND for delivery #1.
+    first_reply = await harness.send_guidance("Apply F3 delivery binding.")
+    corr_id = first_reply.correlation_id
+    assert first_reply.text == NOT_STARTED_TEXT
+    saved_stale_delivery1 = harness.lead_replies[-1]
+    assert saved_stale_delivery1.msg_content.status is TaskSteeringStatus.STALE
+    assert (
+        saved_stale_delivery1.msg_content.status_code
+        is TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND
+    )
+    assert saved_stale_delivery1.msg_content.status_proof is not None
+
+    # Lead now admits the task.
+    assert harness.manager.add_task(
+        Task(
+            task_id=queued_task,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Prepare the report",
+        ),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="corr_running", conversation_id=harness.conversation_id),
+        owner_person_id=harness.owner_id,
+    )
+
+    # Inline replay on delivery #2: attacker injects delivery #1's saved STALE proof right
+    # before the lead's genuine delivery #2 ACCEPTED reply arrives.
+    async def inject_old_stale(envelope: MessageEnvelope) -> None:
+        del envelope
+        await harness.gateway._manager_client.handle_response(saved_stale_delivery1)
+
+    harness.on_publish = inject_old_stale
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await harness.gateway._thread_guidance.retry_held()
+
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is None
+    assert harness.gateway.state_store.get_request(corr_id).status == "accepted"
+    assert any(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+        and f"reason={GUIDANCE_REASON_DELIVERY_MISMATCH}" in record.getMessage()
+        for record in caplog.records
+    )
+
+    # Late replay across deliveries: delivery #1 times out (proof saved), delivery #2 times out,
+    # then delivery #1's proof arrives late -> rejected with delivery_mismatch; delivery #2's settles.
+    harness.on_publish = None
+    harness.deliver_reply_inline = False
+    second = await harness.send_guidance("Late delivery mismatch check.")
+    corr2 = second.correlation_id
+    assert second.text == UNCONFIRMED_TEXT
+    delivery1_accepted = harness.deferred_replies.pop()
+
+    await harness.gateway._thread_guidance.retry_held()
+    delivery2_accepted = harness.deferred_replies.pop()
+    assert (
+        delivery1_accepted.msg_content.status_proof.proof.delivery_digest
+        != delivery2_accepted.msg_content.status_proof.proof.delivery_digest
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await harness.gateway._manager_client.handle_response(delivery1_accepted)
+    assert harness.gateway.request_repository.get_held_guidance(corr2) is not None
+    assert harness.emitted == []
+    assert any(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+        and f"reason={GUIDANCE_REASON_DELIVERY_MISMATCH}" in record.getMessage()
+        for record in caplog.records
+    )
+
+    await harness.gateway._manager_client.handle_response(delivery2_accepted)
+    assert harness.gateway.request_repository.get_held_guidance(corr2) is None
+    assert harness.gateway.state_store.get_request(corr2).status == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_late_genuine_proof_for_earlier_target_task_is_rejected(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F4 (kills M28): moving active_task_id after the lead signs causes the genuine late reply to be ignored with target_task_mismatch."""
+    harness = _RealLeadGatewayHarness(tmp_path)
+    harness.deliver_reply_inline = False
+    held_reply = await harness.send_guidance("Late genuine reply after target moved.")
+    corr_id = held_reply.correlation_id
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is not None
+    genuine_reply = harness.deferred_replies.pop()
+    assert genuine_reply.msg_content.status_proof is not None
+    assert genuine_reply.msg_content.target_task_id == harness.task_id
+    assert genuine_reply.msg_content.status_proof.proof.target_task_id == harness.task_id
+
+    # Move the running request's active_task_id in the gateway store after the lead signed.
+    harness.store.record_request(
+        correlation_id="corr_running",
+        session_key=harness.session.session_key,
+        request_kind="interactive",
+        request_text="Prepare the report",
+        conversation_id=harness.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_moved_newer",
+        run_state=RUN_STATE_RUNNING,
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await harness.gateway._manager_client.handle_response(genuine_reply)
+
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is not None
+    assert harness.emitted == []
+    assert any(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+        and f"reason={GUIDANCE_REASON_TARGET_TASK_MISMATCH}" in record.getMessage()
+        and f"held_correlation_id={corr_id}" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_late_body_retargeted_proof_for_earlier_target_task_is_rejected(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F4 (kills M09): retargeting the reply body's target_task_id to the moved active_task_id while keeping the earlier proof is rejected with target_task_mismatch."""
+    harness = _RealLeadGatewayHarness(tmp_path)
+    harness.deliver_reply_inline = False
+    held_reply = await harness.send_guidance("Late retargeted reply after target moved.")
+    corr_id = held_reply.correlation_id
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is not None
+    genuine_reply = harness.deferred_replies.pop()
+    assert genuine_reply.msg_content.status_proof is not None
+    assert genuine_reply.msg_content.status_proof.proof.target_task_id == harness.task_id
+
+    moved_task_id = "task_moved_newer"
+    harness.store.record_request(
+        correlation_id="corr_running",
+        session_key=harness.session.session_key,
+        request_kind="interactive",
+        request_text="Prepare the report",
+        conversation_id=harness.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=moved_task_id,
+        run_state=RUN_STATE_RUNNING,
+    )
+
+    retargeted = genuine_reply.model_copy(
+        update={
+            "msg_content": genuine_reply.msg_content.model_copy(
+                update={"target_task_id": moved_task_id}
+            )
+        }
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await harness.gateway._manager_client.handle_response(retargeted)
+
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is not None
+    assert harness.emitted == []
+    assert any(
+        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+        and f"reason={GUIDANCE_REASON_TARGET_TASK_MISMATCH}" in record.getMessage()
+        and f"held_correlation_id={corr_id}" in record.getMessage()
+        for record in caplog.records
+    )

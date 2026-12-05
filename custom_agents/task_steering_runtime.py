@@ -26,13 +26,19 @@ The team lead (``agent.is_team_lead``) attaches a ``SignedGuidanceStatusProofV1`
 (``custom_agents.task_context_runtime.scheduler_signer``) only when the incoming
 guidance message passes ``access_control.ownership.guidance_message_intact``
 against the verified gateway context (verified at most once per message in
-``handle_task_steering_message``). Genuine gateway-signed refusals (such as
-``another_person``, ``another_conversation``, ``TARGET_TASK_NOT_FOUND``,
-``TARGET_TASK_TERMINAL``, or disabled steering) carry a valid proof so the
-gateway settles them cleanly; forged, stripped, re-addressed, or unverifiable
-copies receive an unsigned reply (logging ``event=guidance_status_unsigned_refusal``
-on refusals and ``event=guidance_status_unsigned_reply`` on accepted replies) so
-the lead cannot be used as a signing oracle against held guidance.
+``handle_task_steering_message``), binding the proof to that delivery's
+``delivery_digest`` (SHA-256 of the received ``GatewayContext.task_context``).
+Genuine gateway-signed refusals (such as ``another_person``,
+``another_conversation``, ``TARGET_TASK_NOT_FOUND``, ``TARGET_TASK_TERMINAL``,
+or disabled steering) carry a valid proof so the gateway settles them cleanly;
+forged, stripped, re-addressed, or unverifiable copies receive an unsigned reply
+(logging ``event=guidance_status_unsigned_refusal`` on refusals and
+``event=guidance_status_unsigned_reply`` on accepted replies) so the lead cannot
+be used as a signing oracle against held guidance. Each status reply leaves
+``MessageHeader.idempotency_key`` unset so its unique per-reply
+``MessageHeader.message_id`` becomes ``Nats-Msg-Id``; only true transport
+resends of that exact envelope dedupe in JetStream, preventing forged, unsigned,
+or prior-lead replies from preempting a later genuine signed reply.
 
 When saved guidance is reconstructed from task history
 (``_saved_proactive_guidance``), only entries written by this task's own
@@ -73,6 +79,7 @@ from weakref import WeakValueDictionary
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
+from access_control.identity import guidance_delivery_digest
 from access_control.ownership import (
     OwnershipDecision,
     guidance_message_integrity_reason,
@@ -368,11 +375,12 @@ def _sign_guidance_status_proof(
         )
         return None
     agent_id = str(getattr(agent, "id", "") or "").strip()
-    if not team_id or not agent_id:
+    signed_context = getattr(getattr(incoming_meta, "gateway_context", None), "task_context", None)
+    if not team_id or not agent_id or signed_context is None:
         agent._logger.warning(
-            "[%s] Missing team_id or agent_id when signing a guidance status reply; sending an unsigned reply "
-            "that the gateway will ignore. event=%s correlation_id=%s steering_id=%s status=%s "
-            "team_id=%s agent_id=%s",
+            "[%s] Missing team_id, agent_id, or signed task_context when signing a guidance status reply; "
+            "sending an unsigned reply that the gateway will ignore. event=%s correlation_id=%s "
+            "steering_id=%s status=%s team_id=%s agent_id=%s has_signed_context=%s",
             agent_id or "-",
             GUIDANCE_STATUS_SIGNING_FAILED_EVENT,
             correlation_id,
@@ -380,6 +388,7 @@ def _sign_guidance_status_proof(
             status.value,
             team_id or "-",
             agent_id or "-",
+            signed_context is not None,
         )
         return None
     try:
@@ -388,6 +397,7 @@ def _sign_guidance_status_proof(
             agent_id=agent_id,
             correlation_id=correlation_id,
             steering_context_id=steering_context_id(incoming),
+            delivery_digest=guidance_delivery_digest(signed_context),
             target_task_id=incoming.target_task_id,
             status=status,
             status_code=status_code,
@@ -470,13 +480,11 @@ async def _send_steering_status_response(
             to_routing_path=routing_key,
             response_routing_key=None,
             agent_signature="",
-            # A retry can change NOT_FOUND to ACCEPTED after the task is
-            # admitted. Deduplicate repeated outcomes without suppressing a
-            # later outcome on the durable response stream.
-            idempotency_key=(
-                f"{response.idempotency_key or response.steering_id}:status:"
-                f"{status.value}:{status_code.value if status_code else 'none'}"
-            ),
+            # Leave idempotency_key unset so each status reply uses its unique
+            # per-reply message_id as Nats-Msg-Id. A predictable shared key on
+            # the durable response stream lets a forged, unsigned, or prior-lead
+            # reply suppress the genuine signed reply for the JetStream
+            # duplicate window; the gateway settles held guidance idempotently.
         ),
         msg_meta=MessageMeta(
             from_agent_name=agent.name,

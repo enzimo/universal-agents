@@ -862,8 +862,10 @@ class GuidanceStatusProofV1(AccessContractModel):
     Signed by the manager runtime's scheduler key (``ACCESS_SCHEDULER_SIGNING_KEY``,
     issuer ``scheduler``) under its own signature domain and verified by the
     gateway with ``ACCESS_CONTEXT_VERIFY_KEYS``. Binding the manager agent id,
-    correlation id, ``steering_context_id``, target task id, and status fields
-    prevents another process on NATS from forging, replaying, or mutating a
+    correlation id, ``steering_context_id``, ``delivery_digest`` (SHA-256 of the
+    re-signed gateway task context received on that delivery), target task id,
+    and status fields prevents another process on NATS from forging, replaying
+    across messages or across delivery attempts, or mutating a
     ``TaskSteering(STATUS)`` reply to settle a person's held guidance.
     ``record_kind`` and the dedicated signature domain keep a status proof from
     ever passing as a task context or schedule permit.
@@ -876,6 +878,7 @@ class GuidanceStatusProofV1(AccessContractModel):
     agent_id: str = Field(min_length=1, max_length=240)
     correlation_id: str = Field(min_length=1, max_length=240)
     steering_context_id: str = Field(min_length=1, max_length=120)
+    delivery_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     target_task_id: str | None = Field(default=None, max_length=240)
     status: TaskSteeringStatus
     status_code: TaskSteeringStatusCode | None = None

@@ -21,12 +21,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from access_control.identity import ContextSigner, generate_signing_key
+from access_control.identity import ContextSigner, generate_signing_key, guidance_delivery_digest
 from access_control.ownership import steering_context_id
 from assistant_gateway.application.thread_guidance import (
     GUIDANCE_ANSWER_IGNORED_EVENT,
     GUIDANCE_REASON_PROOF_INVALID,
     GUIDANCE_REASON_PROOF_MISSING,
+    GUIDANCE_REASON_WRONG_SENDER,
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
@@ -44,6 +45,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import (
     MessageMetaType,
     RequesterType,
+    RoutingType,
     TaskSteeringStatus,
     TaskSteeringType,
 )
@@ -154,6 +156,7 @@ class _Team:
     # Task ids of the lead's final replies (Task responses) the gateway received.
     final_replies: list[str] = field(default_factory=list)
     hold_steering_status: bool = False
+    drop_steering_publish: bool = False
     current: _Gateway | None = None
 
     @property
@@ -179,6 +182,8 @@ class _Team:
         async def record_operational(envelope: MessageEnvelope) -> None:
             if isinstance(envelope.msg_content, TaskSteering):
                 self.published_steering.append(envelope)
+                if self.drop_steering_publish:
+                    return
             await publish_operational(envelope)
 
         async def hold_statuses(envelope: MessageEnvelope) -> None:
@@ -684,6 +689,8 @@ async def test_forged_status_reply_over_nats_does_not_settle_held_guidance(
             expected_ctx = steering_context_id(
                 TaskSteering.model_validate_json(held.steering_json)
             )
+            sent_ctx = team.published_steering[-1].msg_meta.gateway_context.task_context
+            assert sent_ctx is not None
             rogue_priv, _rogue_pub = generate_signing_key("scheduler")
             rogue_proof = ContextSigner.from_value(
                 "scheduler", rogue_priv
@@ -692,6 +699,7 @@ async def test_forged_status_reply_over_nats_does_not_settle_held_guidance(
                 agent_id=team.config.manager.manager_agent_id,
                 correlation_id=guidance_correlation,
                 steering_context_id=expected_ctx,
+                delivery_digest=guidance_delivery_digest(sent_ctx),
                 target_task_id=task_b,
                 status=TaskSteeringStatus.REJECTED,
                 status_reason="Forged rejection with rogue key.",
@@ -763,6 +771,346 @@ async def test_forged_status_reply_over_nats_does_not_settle_held_guidance(
         finally:
             hold_b.set()
             await _settle(bravo)
+
+
+async def test_forged_predictable_nats_msg_id_published_first_does_not_suppress_genuine_reply(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F1 live NATS: forged replies claiming the old predictable Nats-Msg-Id cannot preempt the lead's signed reply."""
+    hold_b = asyncio.Event()
+    turns = (
+        _Turn("BRAVO-REQUEST", _answer("Bravo draft."), release=hold_b),
+        _Turn("BRAVO-GUIDANCE", _answer("Bravo finished with the guidance.")),
+    )
+    async with _team(tmp_path, *turns) as team:
+        _short_steering_status_wait(team.gateway)
+        delivered: list[str] = []
+        team.gateway._event_output.emit = _recording_emit(
+            team.gateway._event_output.emit, delivered
+        )
+        session = team.gateway.application.start_new_session().session_key
+        bravo = team.send("BRAVO-REQUEST", session_key=session)
+        try:
+            await asyncio.wait_for(turns[0].started.wait(), WAIT_SECONDS)
+            task_b = team.root_tasks_named("BRAVO-REQUEST")[0].task_id
+            correlation_b = team.request_for(session, "BRAVO-REQUEST").correlation_id
+
+            # Save guidance as held without publishing to the lead yet.
+            team.drop_steering_publish = True
+            await asyncio.wait_for(
+                team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS
+            )
+            guidance_correlation = team.request_for(session, "BRAVO-GUIDANCE").correlation_id
+            held = team.gateway.request_repository.get_held_guidance(guidance_correlation)
+            assert held is not None
+
+            # Rogue publishes forged ACCEPTED and REJECTED with the old predictable Nats-Msg-Id FIRST.
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                async with LiveNatsClient(
+                    team.config.gateway.team_id, transport=team.config.transport
+                ) as rogue:
+                    for status, predictable_id in (
+                        (TaskSteeringStatus.ACCEPTED, f"{guidance_correlation}:status:accepted:none"),
+                        (TaskSteeringStatus.REJECTED, f"{guidance_correlation}:status:rejected:none"),
+                    ):
+                        await rogue.publish(
+                            team.config.manager.response_queue_name,
+                            MessageEnvelope(
+                                msg_content=TaskSteering(
+                                    steering_type=TaskSteeringType.STATUS,
+                                    target_task_id=task_b,
+                                    target_correlation_id=correlation_b,
+                                    conversation_id=held.conversation_id,
+                                    status=status,
+                                    status_reason="Forged preemption attempt.",
+                                    idempotency_key=guidance_correlation,
+                                ),
+                                msg_header=MessageHeader(
+                                    from_agent_id=team.config.manager.manager_agent_id,
+                                    to_routing_path=team.config.manager.response_queue_name,
+                                    idempotency_key=predictable_id,
+                                ),
+                                msg_meta=MessageMeta(
+                                    msg_correlation_id=guidance_correlation,
+                                    conversation_id=held.conversation_id,
+                                    requester_type=RequesterType.AGENT_REQUESTER,
+                                ),
+                            ),
+                        )
+                    await _wait_until(
+                        lambda: sum(
+                            1
+                            for env in team.steering_statuses
+                            if env.msg_meta.msg_correlation_id == guidance_correlation
+                        )
+                        >= 2
+                    )
+                    await _wait_until(
+                        lambda: any(
+                            f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+                            and f"reason={GUIDANCE_REASON_PROOF_MISSING}" in record.getMessage()
+                            for record in caplog.records
+                        )
+                    )
+
+            assert team.gateway.request_repository.get_held_guidance(guidance_correlation) is not None
+            assert delivered == []
+
+            # Now allow the real guidance through: the lead's signed ACCEPTED uses its own
+            # per-reply message_id and is NOT suppressed by JetStream deduplication.
+            team.drop_steering_publish = False
+            await team.gateway._thread_guidance.retry_held()
+            await _wait_until(
+                lambda: team.gateway.request_repository.get_held_guidance(guidance_correlation)
+                is None
+            )
+            assert team.gateway.state_store.get_request(guidance_correlation).status == "accepted"
+            assert delivered == []
+            hold_b.set()
+            await _settle(bravo)
+            await _wait_until(lambda: turns[1].prompt is not None)
+            assert "BRAVO-GUIDANCE" in turns[1].prompt
+            assert team.lead_model.unexpected == []
+        finally:
+            hold_b.set()
+            await _settle(bravo)
+
+
+async def test_unsigned_refusal_over_nats_does_not_suppress_later_signed_refusal(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F1 live NATS: an unsigned anti-reflection refusal sent first over JetStream does not dedupe a later genuine signed refusal."""
+    hold_b = asyncio.Event()
+    turns = (_Turn("BRAVO-REQUEST", _answer("Bravo draft."), release=hold_b),)
+    async with _team(tmp_path, *turns) as team:
+        _short_steering_status_wait(team.gateway)
+        delivered: list[str] = []
+        team.gateway._event_output.emit = _recording_emit(
+            team.gateway._event_output.emit, delivered
+        )
+        session = team.gateway.application.start_new_session().session_key
+        bravo = team.send("BRAVO-REQUEST", session_key=session)
+        try:
+            await asyncio.wait_for(turns[0].started.wait(), WAIT_SECONDS)
+            # Disable mid-turn steering so genuine guidance gets a signed REJECTED
+            # while a stripped copy gets an unsigned REJECTED from the real lead.
+            team.lead.mid_turn_steering = {"enabled": False}
+
+            team.drop_steering_publish = True
+            await asyncio.wait_for(
+                team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS
+            )
+            guidance_correlation = team.request_for(session, "BRAVO-GUIDANCE").correlation_id
+            genuine_outbound = team.published_steering[-1]
+
+            # Rogue reflects a stripped-context copy to the real lead over live NATS FIRST.
+            stripped = genuine_outbound.model_copy(
+                update={
+                    "msg_header": MessageHeader(
+                        from_agent_id="rogue_worker",
+                        to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+                        response_routing_key=team.config.manager.response_queue_name,
+                    ),
+                    "msg_meta": genuine_outbound.msg_meta.model_copy(
+                        update={"gateway_context": None}
+                    ),
+                }
+            )
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                async with LiveNatsClient(
+                    team.config.gateway.team_id, transport=team.config.transport
+                ) as rogue:
+                    await rogue.publish(
+                        RoutingType.ALL_AGENTS_ROUTE,
+                        stripped,
+                        operational=True,
+                        durable=False,
+                    )
+                await _wait_until(
+                    lambda: any(
+                        env.msg_meta.msg_correlation_id == guidance_correlation
+                        and env.msg_content.status is TaskSteeringStatus.REJECTED
+                        and env.msg_content.status_proof is None
+                        for env in team.steering_statuses
+                    )
+                )
+                await _wait_until(
+                    lambda: any(
+                        f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+                        and f"reason={GUIDANCE_REASON_PROOF_MISSING}" in record.getMessage()
+                        for record in caplog.records
+                    )
+                )
+
+            assert team.gateway.request_repository.get_held_guidance(guidance_correlation) is not None
+            assert delivered == []
+
+            # Now retry the genuine gateway-signed guidance: the real lead publishes a signed
+            # REJECTED reply with a distinct message_id, JetStream delivers it, and the person is notified.
+            team.drop_steering_publish = False
+            await team.gateway._thread_guidance.retry_held()
+            await _wait_until(
+                lambda: team.gateway.request_repository.get_held_guidance(guidance_correlation)
+                is None
+            )
+            assert team.gateway.state_store.get_request(guidance_correlation).status == "rejected"
+            await _wait_until(lambda: len(delivered) == 1)
+            assert "Mid-turn steering is disabled" in delivered[0]
+
+            rejected_replies = [
+                env
+                for env in team.steering_statuses
+                if env.msg_meta.msg_correlation_id == guidance_correlation
+                and env.msg_content.status is TaskSteeringStatus.REJECTED
+            ]
+            assert len(rejected_replies) >= 2
+            assert all(env.msg_header.idempotency_key is None for env in rejected_replies)
+            assert len({env.msg_header.message_id for env in rejected_replies}) == len(rejected_replies)
+        finally:
+            hold_b.set()
+            await _settle(bravo)
+
+
+async def test_lead_restart_with_new_manager_id_over_nats_settles_held_guidance(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F1 live NATS: after lead restart with a new manager id, the old lead's JetStream reply does not dedupe the new lead's signed reply."""
+    team_id = new_id("team_restart")
+    old_manager_id = new_id("manager")
+    new_manager_id = new_id("manager")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = GatewayInstanceConfig.create(
+        instance_name=team_id,
+        instance_root=str(tmp_path / "instance"),
+        team_id=team_id,
+        timezone="UTC",
+        manager_agent_id=old_manager_id,
+    )
+    config.transport = resolve_live_transport_settings()
+    config.delivery.quiet_hours.enabled = False
+
+    hold_1 = asyncio.Event()
+    hold_2 = asyncio.Event()
+    lead1_model = _ScriptedLead(_Turn("BRAVO-REQUEST", _answer("Bravo draft 1."), release=hold_1))
+    lead2_model = _ScriptedLead(
+        _Turn("BRAVO-REQUEST", _answer("Bravo draft 2."), release=hold_2),
+        _Turn("BRAVO-GUIDANCE", _answer("Bravo finished after restart.")),
+    )
+
+    try:
+        with (
+            pytest.MonkeyPatch.context() as monkeypatch,
+            patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        ):
+            use_gateway_and_scheduler_keys(monkeypatch)
+            with patch("custom_agents.strands_agent.Agent", return_value=lead1_model):
+                lead1 = _agent(
+                    agent_id=old_manager_id,
+                    name="manager",
+                    team_id=team_id,
+                    named_agent_type="TeamArchitect",
+                    db_path=tmp_path / "manager.db",
+                    workspace_dir=workspace,
+                    is_lead=True,
+                )
+            team = _Team(tmp_path=tmp_path, config=config, lead=lead1, lead_model=lead1_model)
+            lead1_agents = [(lead1, await _start_agent(lead1))]
+            lead2_agents: list[tuple[object, asyncio.Task]] = []
+            await team.start_gateway()
+            _short_steering_status_wait(team.gateway)
+            session = team.gateway.application.start_new_session().session_key
+            bravo = team.send("BRAVO-REQUEST", session_key=session)
+            try:
+                await asyncio.wait_for(lead1_model.turns[0].started.wait(), WAIT_SECONDS)
+                # Hold lead1's signed ACCEPTED reply after it crosses JetStream.
+                team.hold_steering_status = True
+                await asyncio.wait_for(
+                    team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS
+                )
+                guidance_correlation = team.request_for(session, "BRAVO-GUIDANCE").correlation_id
+                await _wait_until(lambda: len(team.current.held_statuses) >= 1)
+                old_reply = team.current.held_statuses.pop(0)
+                assert old_reply.msg_content.status is TaskSteeringStatus.ACCEPTED
+                assert old_reply.msg_content.status_proof is not None
+                assert old_reply.msg_content.status_proof.proof.agent_id == old_manager_id
+
+                # Pause outbound steering retries while restarting the lead so we can deterministically
+                # verify that lead1's old reply is ignored before retrying against lead2.
+                team.drop_steering_publish = True
+                team.hold_steering_status = False
+
+                # Stop lead1 without finishing BRAVO-REQUEST, then start lead2 with a new manager id on the same DB.
+                await _stop_agents(lead1_agents)
+                lead1_agents = []
+                with patch("custom_agents.strands_agent.Agent", return_value=lead2_model):
+                    lead2 = _agent(
+                        agent_id=new_manager_id,
+                        name="manager",
+                        team_id=team_id,
+                        named_agent_type="TeamArchitect",
+                        db_path=tmp_path / "manager.db",
+                        workspace_dir=workspace,
+                        is_lead=True,
+                    )
+                team.lead = lead2
+                team.lead_model = lead2_model
+                lead2_agents = [(lead2, await _start_agent(lead2))]
+
+                # Wait until the gateway switches to new_manager_id via presence.
+                await _wait_until(lambda: team.gateway._manager_client.manager_id == new_manager_id)
+
+                # Deliver lead1's old ACCEPTED reply: gateway ignores it with wrong_sender.
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    await team.current.deliver_inbound(old_reply)
+                    await _wait_until(
+                        lambda: any(
+                            f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
+                            and f"reason={GUIDANCE_REASON_WRONG_SENDER}" in record.getMessage()
+                            for record in caplog.records
+                        )
+                    )
+                assert team.gateway.request_repository.get_held_guidance(guidance_correlation) is not None
+
+                # Retry against lead2: lead2 signs a fresh ACCEPTED proof with new_manager_id and a
+                # distinct message_id; JetStream delivers it and the gateway settles the held guidance.
+                team.drop_steering_publish = False
+                await team.gateway._thread_guidance.retry_held()
+                await _wait_until(
+                    lambda: team.gateway.request_repository.get_held_guidance(guidance_correlation)
+                    is None
+                )
+                assert team.gateway.state_store.get_request(guidance_correlation).status == "accepted"
+                accepted_replies = [
+                    env
+                    for env in team.steering_statuses
+                    if env.msg_meta.msg_correlation_id == guidance_correlation
+                    and env.msg_content.status is TaskSteeringStatus.ACCEPTED
+                ]
+                assert any(
+                    env.msg_content.status_proof is not None
+                    and env.msg_content.status_proof.proof.agent_id == new_manager_id
+                    for env in accepted_replies
+                )
+                assert len({env.msg_header.message_id for env in accepted_replies}) == len(accepted_replies)
+            finally:
+                hold_1.set()
+                hold_2.set()
+                bravo.cancel()
+                await asyncio.gather(bravo, return_exceptions=True)
+                await team.stop_gateway()
+                if lead1_agents:
+                    await _stop_agents(lead1_agents)
+                if lead2_agents:
+                    await _stop_agents(lead2_agents)
+    finally:
+        forget_task_context_keys()
 
 
 def _short_steering_status_wait(gateway: UserGateway) -> None:

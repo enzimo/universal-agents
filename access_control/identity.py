@@ -47,6 +47,7 @@ from custom_messages.contracts.access_v2 import (
     SignedSchedulePermitV1,
     SignedTaskContextV1,
     TaskContextV1,
+    contract_digest,
 )
 from custom_messages.enums import TaskSteeringStatus, TaskSteeringStatusCode
 from id_generation import new_id
@@ -86,6 +87,24 @@ def _canonical_permit(permit: SchedulePermitV1) -> bytes:
 
 def _canonical_guidance_status(proof: GuidanceStatusProofV1) -> bytes:
     return _GUIDANCE_STATUS_DOMAIN + _canonical_json(proof)
+
+
+def guidance_delivery_digest(signed_context: SignedTaskContextV1 | Mapping[str, object]) -> str:
+    """SHA-256 hex digest of one gateway-signed task context delivery.
+
+    Each guidance delivery re-signs ``GatewayContext.task_context`` with a
+    fresh ``issued_at_utc`` and Ed25519 signature. Binding a
+    ``GuidanceStatusProofV1`` to this digest ties the lead's status proof to
+    the exact delivery it answered so a saved proof from an earlier attempt
+    cannot be replayed onto a later resend.
+    """
+
+    envelope = (
+        signed_context
+        if isinstance(signed_context, SignedTaskContextV1)
+        else SignedTaskContextV1.model_validate(signed_context)
+    )
+    return contract_digest(envelope.model_dump(mode="json"))
 
 
 def _b64(raw: bytes) -> str:
@@ -204,6 +223,7 @@ class ContextSigner:
         agent_id: str,
         correlation_id: str,
         steering_context_id: str,
+        delivery_digest: str,
         target_task_id: str | None,
         status: TaskSteeringStatus,
         status_code: TaskSteeringStatusCode | None = None,
@@ -222,6 +242,7 @@ class ContextSigner:
             agent_id=agent_id,
             correlation_id=correlation_id,
             steering_context_id=steering_context_id,
+            delivery_digest=delivery_digest,
             target_task_id=target_task_id,
             status=status,
             status_code=status_code,
@@ -388,6 +409,7 @@ __all__ = [
     "IdentityRejected",
     "SCHEDULE_PERMIT_LIFETIME",
     "generate_signing_key",
+    "guidance_delivery_digest",
     "public_entry",
     "verify_keys_value",
 ]

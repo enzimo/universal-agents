@@ -17,6 +17,7 @@ from access_control.identity import (
     ContextVerifier,
     IdentityRejected,
     generate_signing_key,
+    guidance_delivery_digest,
     verify_keys_value,
 )
 from custom_messages.contracts.access_v2 import (
@@ -38,6 +39,7 @@ TEAM = "team_alpha"
 AGENT_ID = "agent_lead_1"
 CORRELATION_ID = "corr_guidance_1"
 STEERING_CONTEXT_ID = "message_context_0123456789abcdef0123456789abcdef"
+DELIVERY_DIGEST = "a" * 64
 TARGET_TASK_ID = "task_id_123456789abc"
 NOW = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -60,6 +62,7 @@ def _issue(
     agent_id: str = AGENT_ID,
     correlation_id: str = CORRELATION_ID,
     steering_context_id: str = STEERING_CONTEXT_ID,
+    delivery_digest: str = DELIVERY_DIGEST,
     target_task_id: str | None = TARGET_TASK_ID,
     status: TaskSteeringStatus = TaskSteeringStatus.ACCEPTED,
     status_code: TaskSteeringStatusCode | None = None,
@@ -72,6 +75,7 @@ def _issue(
         agent_id=agent_id,
         correlation_id=correlation_id,
         steering_context_id=steering_context_id,
+        delivery_digest=delivery_digest,
         target_task_id=target_task_id,
         status=status,
         status_code=status_code,
@@ -97,6 +101,7 @@ def test_guidance_status_proof_round_trip_and_wire_envelope() -> None:
     assert verified.agent_id == AGENT_ID
     assert verified.correlation_id == CORRELATION_ID
     assert verified.steering_context_id == STEERING_CONTEXT_ID
+    assert verified.delivery_digest == DELIVERY_DIGEST
     assert verified.target_task_id == TARGET_TASK_ID
     assert verified.status is TaskSteeringStatus.STALE
     assert verified.status_code is TaskSteeringStatusCode.TARGET_TASK_TERMINAL
@@ -179,6 +184,7 @@ def test_only_scheduler_key_can_sign_guidance_status_proof() -> None:
         ("agent_id", "agent_lead_other"),
         ("correlation_id", "corr_guidance_other"),
         ("steering_context_id", "message_context_fedcba9876543210fedcba9876543210"),
+        ("delivery_digest", "b" * 64),
         ("target_task_id", "task_id_other"),
         ("status", TaskSteeringStatus.REJECTED),
         ("status_code", TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND),
@@ -266,3 +272,36 @@ def test_contract_forbids_extra_fields_and_is_frozen() -> None:
 
     unsigned_steering = TaskSteering(steering_type=TaskSteeringType.STATUS)
     assert unsigned_steering.status_proof is None
+
+    with pytest.raises(ValidationError):
+        GuidanceStatusProofV1.model_validate(
+            {**signed.proof.model_dump(mode="json"), "delivery_digest": "not-a-sha256"}
+        )
+
+
+def test_guidance_delivery_digest_deterministic_across_json_and_distinct_per_delivery() -> None:
+    _scheduler, gateway, _verifier = _keypair()
+    first = gateway.issue(
+        team_id=TEAM,
+        person_id="usr_ann",
+        root_task_id=TARGET_TASK_ID,
+        conversation_id="conv_1",
+        context_id=STEERING_CONTEXT_ID,
+        now=NOW,
+    )
+    second = gateway.issue(
+        team_id=TEAM,
+        person_id="usr_ann",
+        root_task_id=TARGET_TASK_ID,
+        conversation_id="conv_1",
+        context_id=STEERING_CONTEXT_ID,
+        now=NOW + timedelta(microseconds=1),
+    )
+
+    first_digest = guidance_delivery_digest(first)
+    second_digest = guidance_delivery_digest(second)
+    assert len(first_digest) == 64
+    assert first_digest != second_digest
+    round_tripped = SignedTaskContextV1.model_validate_json(first.model_dump_json())
+    assert guidance_delivery_digest(round_tripped) == first_digest
+    assert guidance_delivery_digest(first.model_dump(mode="json")) == first_digest

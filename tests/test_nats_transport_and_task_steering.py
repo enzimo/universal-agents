@@ -56,7 +56,10 @@ from custom_transport.subjects import NatsSubjectMapper
 
 
 @pytest.mark.asyncio
-async def test_steering_status_retries_keep_effect_identity_and_publish_changed_outcomes() -> None:
+async def test_steering_status_replies_use_unique_per_reply_message_ids() -> None:
+    """F1: each status reply uses a unique per-reply message_id as Nats-Msg-Id so ignored replies never suppress later ones."""
+    from custom_transport.base import TransportPublishOptions
+
     agent = SimpleNamespace(
         id="manager_1",
         name="Manager",
@@ -90,10 +93,18 @@ async def test_steering_status_retries_keep_effect_identity_and_publish_changed_
             reason="Synthetic status",
         )
     messages = [call.kwargs["message"] for call in agent.team_comms.send_message.await_args_list]
-    keys = [message.msg_header.idempotency_key for message in messages]
-    assert keys[0] == keys[1]
-    assert keys[2] == keys[3]
-    assert len({keys[0], keys[2], keys[4]}) == 3
+    assert all(message.msg_header.idempotency_key is None for message in messages)
+    message_ids = [message.msg_header.message_id for message in messages]
+    assert len(set(message_ids)) == len(messages)
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(),
+        mapper=NatsSubjectMapper("team_1"),
+    )
+    nats_msg_ids = [
+        adapter._headers_for(message, TransportPublishOptions(durable=True))["Nats-Msg-Id"]
+        for message in messages
+    ]
+    assert nats_msg_ids == message_ids
     assert {message.msg_content.idempotency_key for message in messages} == {"guidance_1"}
     assert {message.msg_meta.msg_correlation_id for message in messages} == {"guidance_1"}
 
@@ -1484,7 +1495,7 @@ async def test_team_lead_signs_status_proof_for_genuine_accepted_and_refused_gui
     expected_code: TaskSteeringStatusCode | None,
 ) -> None:
     """Genuine gateway-signed guidance receives a verifiable scheduler-signed proof for accepted and refused outcomes."""
-    from access_control.identity import ContextVerifier
+    from access_control.identity import ContextVerifier, guidance_delivery_digest
     from access_control.ownership import steering_context_id
     from tests.broker_access_support import (
         all_context_verify_keys,
@@ -1545,6 +1556,8 @@ async def test_team_lead_signs_status_proof_for_genuine_accepted_and_refused_gui
         assert proof.agent_id == agent.id
         assert proof.correlation_id == corr_id
         assert proof.steering_context_id == steering_context_id(steering)
+        assert meta.gateway_context is not None and meta.gateway_context.task_context is not None
+        assert proof.delivery_digest == guidance_delivery_digest(meta.gateway_context.task_context)
         assert proof.target_task_id == target_task
         assert proof.status is expected_status
         assert proof.status_code is expected_code
