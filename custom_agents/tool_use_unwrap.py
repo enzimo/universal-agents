@@ -29,6 +29,90 @@ NameResolver = Callable[[str], str]
 MAX_TOOL_NAME_CHARS = 128
 _VALID_TOOL_NAME = re.compile(rf"[A-Za-z0-9_.:-]{{1,{MAX_TOOL_NAME_CHARS}}}")
 _JSON_DECODER = json.JSONDecoder()
+# Key in Strands invocation_state mapping rewritten call_tool dicts (and their
+# input dicts) back to the original assistant message block dict.
+ORIGINAL_TOOL_USES_STATE_KEY = "_ua_original_tool_uses"
+
+
+def record_original_tool_use(
+    invocation_state: Any,
+    rewritten: Mapping[str, Any],
+    original_tool_use: Any,
+) -> None:
+    """Remember the original assistant message block behind a ``call_tool`` rewrite.
+
+    Strands passes ``rewritten`` directly to ``BeforeToolCallEvent`` hooks and
+    passes a shallow copy ``dict(rewritten)`` (sharing ``rewritten["input"]``
+    by reference) into the tool's ``ToolContext``. Indexing both ``id(rewritten)``
+    and ``id(rewritten["input"])`` with a ``(key_obj, original)`` identity guard
+    lets hooks and tools (``run_tool_script``, timed waits) locate the exact
+    message block even when sibling calls share a ``toolUseId``.
+    """
+
+    if not isinstance(invocation_state, dict):
+        return
+    originals = invocation_state.setdefault(ORIGINAL_TOOL_USES_STATE_KEY, {})
+    if not isinstance(originals, dict):
+        return
+    originals[id(rewritten)] = (rewritten, original_tool_use)
+    rewritten_input = rewritten.get("input")
+    if isinstance(rewritten_input, Mapping):
+        originals[id(rewritten_input)] = (rewritten_input, original_tool_use)
+
+
+def discard_original_tool_use(invocation_state: Any, tool_use: Any) -> None:
+    """Remove recorded rewrite entries for ``tool_use`` once its call finishes."""
+
+    if not isinstance(invocation_state, dict) or tool_use is None:
+        return
+    originals = invocation_state.get(ORIGINAL_TOOL_USES_STATE_KEY)
+    if not isinstance(originals, dict):
+        return
+    _pop_if_same(originals, tool_use)
+    if isinstance(tool_use, Mapping):
+        tool_input = tool_use.get("input")
+        if isinstance(tool_input, Mapping):
+            _pop_if_same(originals, tool_input)
+
+
+def clear_original_tool_uses(invocation_state: Any) -> None:
+    """Drop remaining rewrite mappings when an invocation ends (e.g. on interrupt)."""
+
+    if isinstance(invocation_state, dict):
+        invocation_state.pop(ORIGINAL_TOOL_USES_STATE_KEY, None)
+
+
+def _pop_if_same(originals: dict[Any, Any], key_obj: Any) -> None:
+    entry = originals.get(id(key_obj))
+    if isinstance(entry, tuple) and len(entry) == 2 and entry[0] is key_obj:
+        originals.pop(id(key_obj), None)
+
+
+def _unwrap_recorded_original(entry: Any, expected_key: Any) -> Any | None:
+    if isinstance(entry, tuple) and len(entry) == 2:
+        key_obj, original = entry
+        return original if key_obj is expected_key else None
+    return None
+
+
+def original_tool_use_for(tool_use: Any, invocation_state: Any) -> Any:
+    """Return the pre-rewrite ``call_tool`` block dict for ``tool_use`` (or a shallow copy of it), else ``tool_use``."""
+
+    if not isinstance(invocation_state, Mapping) or tool_use is None:
+        return tool_use
+    originals = invocation_state.get(ORIGINAL_TOOL_USES_STATE_KEY)
+    if not isinstance(originals, Mapping):
+        return tool_use
+    found = _unwrap_recorded_original(originals.get(id(tool_use)), tool_use)
+    if found is not None:
+        return found
+    if isinstance(tool_use, Mapping):
+        tool_input = tool_use.get("input")
+        if isinstance(tool_input, Mapping):
+            found = _unwrap_recorded_original(originals.get(id(tool_input)), tool_input)
+            if found is not None:
+                return found
+    return tool_use
 
 
 def _default_group_target(name: str) -> str:
@@ -398,11 +482,16 @@ __all__ = [
     "CALL_TOOL_NAME",
     "MAX_TOOL_NAME_CHARS",
     "NameResolver",
+    "ORIGINAL_TOOL_USES_STATE_KEY",
     "ResolvedCall",
     "StreamingToolUseUnwrapper",
     "UnwrappedToolUse",
     "checked_target_name",
+    "clear_original_tool_uses",
+    "discard_original_tool_use",
     "is_valid_tool_name",
+    "original_tool_use_for",
+    "record_original_tool_use",
     "resolve_tool_use",
     "unwrap_tool_use",
 ]

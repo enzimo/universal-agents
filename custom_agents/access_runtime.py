@@ -80,6 +80,7 @@ from custom_agents.call_access_checks import (
     has_execution_guard_check,
     has_folder_checks,
 )
+from custom_agents.tool_use_unwrap import original_tool_use_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
@@ -700,6 +701,37 @@ def _hook_call_key(event: Any) -> str:
     return f"obj:{id(tool_use)}"
 
 
+def _message_tool_use_matches(
+    message: Mapping[str, Any],
+    tool_use_id: str,
+) -> list[tuple[int, Mapping[str, Any]]]:
+    matches: list[tuple[int, Mapping[str, Any]]] = []
+    for idx, block in enumerate(message.get("content") or ()):
+        if not isinstance(block, Mapping):
+            continue
+        use = block.get("toolUse")
+        if isinstance(use, Mapping) and use.get("toolUseId") == tool_use_id:
+            matches.append((idx, use))
+    return matches
+
+
+def _disambiguate_block_index(
+    matches: Sequence[tuple[int, Mapping[str, Any]]],
+    tool_use: Any,
+) -> int | None:
+    if tool_use is None:
+        return matches[0][0] if len(matches) == 1 else None
+    exact = next((idx for idx, use in matches if use is tool_use), None)
+    if exact is not None:
+        return exact
+    tool_input = tool_use.get("input") if isinstance(tool_use, Mapping) else None
+    if isinstance(tool_input, Mapping):
+        input_matches = [idx for idx, use in matches if use.get("input") is tool_input]
+        if len(input_matches) == 1:
+            return input_matches[0]
+    return matches[0][0] if len(matches) == 1 else None
+
+
 def _step_block_location(
     messages: Any,
     tool_use_id: str,
@@ -708,35 +740,27 @@ def _step_block_location(
 ) -> tuple[str, int] | None:
     """Return ``(tracking_id, block_index)`` for the model step that requested this tool use.
 
-    Matches the exact ``tool_use`` dict object in ``message["content"]`` first so
-    two sibling calls in one step that repeat ``toolUseId`` get distinct block
-    indices. Falls back to the sole matching block when ``tool_use`` is omitted
-    or copied; returns ``None`` if duplicate ``toolUseId`` blocks in the same
-    step cannot be disambiguated.
+    Matches the exact ``tool_use`` dict object in ``message["content"]`` first,
+    then falls back to unique object identity on ``tool_use["input"]`` (Strands
+    passes tools a shallow copy ``dict(tool_use)`` whose ``input`` mapping is
+    shared by reference), so two sibling calls in one step that repeat
+    ``toolUseId`` get distinct block indices both in hooks and inside tools.
+    Falls back to the sole matching block when ``tool_use`` is omitted; returns
+    ``None`` if duplicate ``toolUseId`` blocks in the same step cannot be
+    disambiguated.
     """
 
     for message in reversed(list(messages or ())):
         if not isinstance(message, Mapping) or message.get("role") != "assistant":
             continue
-        matches: list[tuple[int, Mapping[str, Any]]] = []
-        for idx, block in enumerate(message.get("content") or ()):
-            if not isinstance(block, Mapping):
-                continue
-            use = block.get("toolUse")
-            if isinstance(use, Mapping) and use.get("toolUseId") == tool_use_id:
-                matches.append((idx, use))
+        matches = _message_tool_use_matches(message, tool_use_id)
         if not matches:
             continue
         tracking_id = str(message.get("tracking_id") or "")
         if not tracking_id:
             return None
-        if tool_use is not None:
-            for idx, use in matches:
-                if use is tool_use:
-                    return tracking_id, idx
-        if len(matches) == 1:
-            return tracking_id, matches[0][0]
-        return None
+        block_idx = _disambiguate_block_index(matches, tool_use)
+        return (tracking_id, block_idx) if block_idx is not None else None
     return None
 
 
@@ -747,6 +771,7 @@ def step_tool_call_id(
     *,
     tool_name: str | None = None,
     tool_use: Any = None,
+    invocation_state: Any = None,
 ) -> str | None:
     """Stable id of one model-driven tool call: agent id + step tracking_id + block position + toolUseId (hashed).
 
@@ -775,11 +800,13 @@ def step_tool_call_id(
             # run_tool_script call, using a distinct ``script:`` namespace so a
             # model-chosen top-level toolUseId like ``<id>#script:0`` can never
             # collide with an inner script call.
-            loc = _step_block_location(messages, parent_id, tool_use=script_parent_tool_use())
+            parent_use = original_tool_use_for(script_parent_tool_use(), invocation_state)
+            loc = _step_block_location(messages, parent_id, tool_use=parent_use)
             if loc is not None:
                 slot = f"script:{loc[1]}"
     elif tool_use_id:
-        loc = _step_block_location(messages, tool_use_id, tool_use=tool_use)
+        resolved_use = original_tool_use_for(tool_use, invocation_state)
+        loc = _step_block_location(messages, tool_use_id, tool_use=resolved_use)
         if loc is not None:
             slot = f"block:{loc[1]}"
     if loc is None or slot is None:
@@ -821,19 +848,14 @@ def call_operation_id(agent: Any, event: BeforeToolCallEvent) -> str | None:
     call has a unique step block.
     """
 
-    tool_use = event.tool_use
-    invocation_state = getattr(event, "invocation_state", None)
-    if isinstance(invocation_state, Mapping):
-        originals = invocation_state.get("_ua_original_tool_uses")
-        if isinstance(originals, Mapping):
-            tool_use = originals.get(id(tool_use), tool_use)
     tool_use_id = str(event.tool_use.get("toolUseId") or "")
     return step_tool_call_id(
         agent,
         getattr(event, "agent", None),
         tool_use_id,
         tool_name=event.tool_use.get("name"),
-        tool_use=tool_use,
+        tool_use=event.tool_use,
+        invocation_state=getattr(event, "invocation_state", None),
     )
 
 

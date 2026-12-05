@@ -183,6 +183,7 @@ def _run_strands_agent(
     steps: list[list[tuple[str, str, dict[str, Any]]]],
     *,
     executor: Any | None = None,
+    hooks: list[Any] | None = None,
 ) -> tuple[Agent, list[dict[str, Mapping[str, Any]]]]:
     """Run a real Strands ``Agent`` with ``AccessDecisionHook`` and ``ChangesFirstToolExecutor``."""
 
@@ -191,7 +192,7 @@ def _run_strands_agent(
         model=_ScriptedModel(steps),
         tools=tools_list,
         callback_handler=None,
-        hooks=[AccessDecisionHook(ua_agent)],
+        hooks=list(hooks) if hooks is not None else [AccessDecisionHook(ua_agent)],
         tool_executor=executor or ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
     )
     strands_agent("run scripted tools")
@@ -2125,63 +2126,304 @@ def test_f1_duplicate_tool_use_id_in_one_step_spends_one_time_unconfined_only_on
     assert env.repo.get(g_shell_single.grant_id).uses_remaining == 0
 
 
-def test_f1_script_namespace_and_call_tool_rewrite_cannot_collide(env: _HookTestEnv) -> None:
-    """F1: Top-level toolUseId '<id>#script:1' cannot collide with inner run_tool_script call, and rewritten call_tool siblings stay distinct."""
+def _expected_step_op_id(agent_id: str, tracking_id: str, slot: str, tool_use_id: str) -> str:
+    import hashlib
+
+    parts = "\n".join((agent_id, tracking_id, slot, tool_use_id))
+    return access_runtime.TOOL_CALL_OPERATION_PREFIX + hashlib.sha256(parts.encode("utf-8")).hexdigest()
+
+
+def _first_assistant_tracking_id(strands_agent: Agent) -> str:
+    for message in strands_agent.messages:
+        if isinstance(message, Mapping) and message.get("role") == "assistant":
+            tracking_id = str(message.get("tracking_id") or "")
+            if tracking_id:
+                return tracking_id
+    raise AssertionError("No assistant message with tracking_id found")
+
+
+def test_f1_duplicate_run_tool_script_and_spoofed_top_level_id_through_real_strands_agent(
+    env: _HookTestEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C18/F1: Real Strands Agent runs two run_tool_script siblings sharing a toolUseId (direct and via call_tool)
+    plus a spoofed '<id>#script:1' top-level sibling; Strands' shallow copy of tool_use still resolves exact
+    script:<parent_idx> / block:<idx> slots with zero warnings and spends one-time grants once."""
 
     from strands.hooks import BeforeToolCallEvent
 
+    from custom_agents.tool_calling import CallToolHook
+    from custom_tools import tool_lookup
+    from custom_tools.providers.tool_loading import call_tool
+    from custom_tools.tool_scripts import run_tool_script
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
+
+    base_tools = dict(tool_lookup.trusted_tools())
+    monkeypatch.setattr(
+        tool_lookup,
+        "trusted_tools",
+        lambda: {**base_tools, "file_read": file_read, "run_tool_script": run_tool_script},
+    )
+
     agent = env.make_agent()
-    outer_use = {"toolUseId": "outer-1", "name": "run_tool_script", "input": {"code": "return 1"}}
-    spoof_use = {"toolUseId": "outer-1#script:1", "name": "shell", "input": {"command": "echo spoof"}}
-    dup_call_0 = {"toolUseId": "dup-ct", "name": "call_tool", "input": {"name": "shell", "inputs": {"command": "echo 0"}}}
-    dup_call_1 = {"toolUseId": "dup-ct", "name": "call_tool", "input": {"name": "shell", "inputs": {"command": "echo 1"}}}
-    fake_strands = SimpleNamespace(
-        messages=[
-            {
-                "role": "assistant",
-                "tracking_id": "track-f1-1",
-                "content": [
-                    {"toolUse": outer_use},
-                    {"toolUse": spoof_use},
-                    {"toolUse": dup_call_0},
-                    {"toolUse": dup_call_1},
-                ],
-            }
-        ]
-    )
+    agent.tool_presentation = TOOL_PRESENTATION_INDEX_AND_SCRIPTS
+    agent.tools = [run_tool_script, file_read, call_tool]
+    workspace_scope(env.layout.workspaces_dir, OWNER.person_id).home.mkdir(parents=True)
+    secret_file = env.data_dir / "secret.txt"
+    secret_file.write_text("script-secret", encoding="utf-8")
 
-    top_id = access_runtime.call_operation_id(
-        agent,
-        BeforeToolCallEvent(agent=fake_strands, selected_tool=None, tool_use=spoof_use, invocation_state={}),
-    )
-    with tool_script_call("outer-1", parent_tool_use=outer_use):
-        inner_use = {"toolUseId": "outer-1#script:1", "name": "shell", "input": {"command": "echo inner"}}
-        inner_id = access_runtime.call_operation_id(
+    # 1. Direct run_tool_script siblings with identical toolUseId + top-level spoofed '<id>#script:1'.
+    g_folder = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ, uses=1)
+
+    observed: list[tuple[str, str, str | None]] = []
+    orig_before = AccessDecisionHook.before_tool_call
+
+    async def _recording_before(self: AccessDecisionHook, event: BeforeToolCallEvent) -> None:
+        name = str(event.tool_use.get("name") or "")
+        tuid = str(event.tool_use.get("toolUseId") or "")
+        observed.append((name, tuid, access_runtime.call_operation_id(self.agent, event)))
+        await orig_before(self, event)
+
+    monkeypatch.setattr(AccessDecisionHook, "before_tool_call", _recording_before)
+
+    script_code = f"return tools.file_read(path={str(secret_file)!r})"
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        sa, _ = _run_strands_agent(
             agent,
-            BeforeToolCallEvent(agent=fake_strands, selected_tool=None, tool_use=inner_use, invocation_state={}),
+            [run_tool_script, file_read],
+            [
+                [
+                    ("run_tool_script", "dup-script", {"code": script_code}),
+                    ("run_tool_script", "dup-script", {"code": script_code}),
+                    ("file_read", "dup-script#script:1", {"path": str(secret_file)}),
+                ]
+            ],
+            hooks=[AccessDecisionHook(agent)],
         )
-    assert top_id is not None and inner_id is not None
-    assert top_id != inner_id
 
-    # Rewritten call_tool dicts carry their original block dict via invocation_state["_ua_original_tool_uses"].
-    rewritten_0 = {"toolUseId": "dup-ct", "name": "shell", "input": {"command": "echo 0"}}
-    rewritten_1 = {"toolUseId": "dup-ct", "name": "shell", "input": {"command": "echo 1"}}
-    inv_state = {"_ua_original_tool_uses": {id(rewritten_0): dup_call_0, id(rewritten_1): dup_call_1}}
-    ct_id_0 = access_runtime.call_operation_id(
-        agent,
-        BeforeToolCallEvent(agent=fake_strands, selected_tool=None, tool_use=rewritten_0, invocation_state=inv_state),
+    assert "event=tool_call_without_model_step" not in caplog.text
+    tracking_id = _first_assistant_tracking_id(sa)
+    file_read_ops = {op_id for name, tuid, op_id in observed if name == "file_read" and tuid == "dup-script#script:1"}
+    expected_script_0 = _expected_step_op_id(agent.id, tracking_id, "script:0", "dup-script#script:1")
+    expected_script_1 = _expected_step_op_id(agent.id, tracking_id, "script:1", "dup-script#script:1")
+    expected_block_2 = _expected_step_op_id(agent.id, tracking_id, "block:2", "dup-script#script:1")
+    assert file_read_ops == {expected_script_0, expected_script_1, expected_block_2}
+    assert len({expected_script_0, expected_script_1, expected_block_2}) == 3
+
+    tool_results = [
+        block["toolResult"]
+        for message in sa.messages
+        for block in (message.get("content") or ())
+        if isinstance(block, Mapping) and "toolResult" in block
+    ]
+    assert len(tool_results) == 3
+    # Count how many of the 3 file_read calls (2 inner script calls + 1 direct spoofed call) actually read the file.
+    succeeded_reads = 0
+    for res in tool_results:
+        text = _result_text(res)
+        if res["status"] == "success" and "script-secret" in text:
+            succeeded_reads += 1
+    assert succeeded_reads == 1, tool_results
+    assert env.repo.get(g_folder.grant_id).uses_remaining == 0
+
+    # 2. call_tool-rewritten run_tool_script siblings with identical toolUseId and identical inputs.
+    observed.clear()
+    caplog.clear()
+    g_folder_ct = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ, uses=1)
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        sa_ct, _ = _run_strands_agent(
+            agent,
+            [call_tool, run_tool_script, file_read],
+            [
+                [
+                    ("call_tool", "dup-ct-script", {"name": "run_tool_script", "inputs": {"code": script_code}}),
+                    ("call_tool", "dup-ct-script", {"name": "run_tool_script", "inputs": {"code": script_code}}),
+                ]
+            ],
+            hooks=[CallToolHook(agent), AccessDecisionHook(agent)],
+        )
+
+    assert "event=tool_call_without_model_step" not in caplog.text
+    ct_tracking_id = _first_assistant_tracking_id(sa_ct)
+    ct_file_read_ops = {
+        op_id for name, tuid, op_id in observed if name == "file_read" and tuid == "dup-ct-script#script:1"
+    }
+    assert ct_file_read_ops == {
+        _expected_step_op_id(agent.id, ct_tracking_id, "script:0", "dup-ct-script#script:1"),
+        _expected_step_op_id(agent.id, ct_tracking_id, "script:1", "dup-ct-script#script:1"),
+    }
+    ct_results = [
+        block["toolResult"]
+        for message in sa_ct.messages
+        for block in (message.get("content") or ())
+        if isinstance(block, Mapping) and "toolResult" in block
+    ]
+    assert len(ct_results) == 2
+    assert sum(1 for res in ct_results if res["status"] == "success" and "script-secret" in _result_text(res)) == 1
+    assert env.repo.get(g_folder_ct.grant_id).uses_remaining == 0
+
+
+def test_f1_duplicate_call_tool_shell_and_timed_waits_through_real_strands_agent(
+    env: _HookTestEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C18/F1: Real Strands Agent runs duplicate-toolUseId call_tool->shell(unconfined=True) and
+    duplicate-toolUseId wait (direct and via call_tool), proving block:<idx> disambiguation works
+    across Strands' shallow copy of tool_use and CallToolHook rewrites."""
+
+    from strands.hooks import BeforeToolCallEvent
+
+    from custom_agents.tool_calling import CallToolHook
+    from custom_tools import tool_lookup
+    from custom_tools.providers import timed_waits as timed_waits_mod
+    from custom_tools.providers.timed_waits import wait as timed_wait_tool
+    from custom_tools.providers.tool_loading import call_tool
+    from custom_tools.runtime_context import task_work
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX
+
+    base_tools = dict(tool_lookup.trusted_tools())
+    monkeypatch.setattr(
+        tool_lookup,
+        "trusted_tools",
+        lambda: {**base_tools, "shell": shell, "wait": timed_wait_tool},
     )
-    ct_id_1 = access_runtime.call_operation_id(
-        agent,
-        BeforeToolCallEvent(agent=fake_strands, selected_tool=None, tool_use=rewritten_1, invocation_state=inv_state),
+
+    agent = env.make_agent()
+    agent.tool_presentation = TOOL_PRESENTATION_INDEX
+    agent.tools = [call_tool, shell, timed_wait_tool]
+    workspace_scope(env.layout.workspaces_dir, OWNER.person_id).home.mkdir(parents=True)
+
+    # 1. Duplicate toolUseId through call_tool -> shell(unconfined=True).
+    g_shell = env.grant_tool(agent, "code:shell", level=AccessLevel.FULL, uses=2)
+    g_unconf = env.grant_tool(agent, "code:unconfined", level=AccessLevel.FULL, uses=1)
+
+    observed: list[tuple[str, str, str | None]] = []
+    orig_before = AccessDecisionHook.before_tool_call
+
+    async def _recording_before(self: AccessDecisionHook, event: BeforeToolCallEvent) -> None:
+        observed.append(
+            (
+                str(event.tool_use.get("name") or ""),
+                str(event.tool_use.get("toolUseId") or ""),
+                access_runtime.call_operation_id(self.agent, event),
+            )
+        )
+        await orig_before(self, event)
+
+    monkeypatch.setattr(AccessDecisionHook, "before_tool_call", _recording_before)
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        sa_shell, _ = _run_strands_agent(
+            agent,
+            [call_tool, shell],
+            [
+                [
+                    ("call_tool", "dup-ct-shell", {"name": "shell", "inputs": {"command": "echo one", "unconfined": True}}),
+                    ("call_tool", "dup-ct-shell", {"name": "shell", "inputs": {"command": "echo two", "unconfined": True}}),
+                ]
+            ],
+            hooks=[CallToolHook(agent), AccessDecisionHook(agent)],
+        )
+
+    assert "event=tool_call_without_model_step" not in caplog.text
+    shell_tracking = _first_assistant_tracking_id(sa_shell)
+    shell_ops = {op_id for name, tuid, op_id in observed if name == "shell" and tuid == "dup-ct-shell"}
+    assert shell_ops == {
+        _expected_step_op_id(agent.id, shell_tracking, "block:0", "dup-ct-shell"),
+        _expected_step_op_id(agent.id, shell_tracking, "block:1", "dup-ct-shell"),
+    }
+    shell_results = [
+        block["toolResult"]
+        for message in sa_shell.messages
+        for block in (message.get("content") or ())
+        if isinstance(block, Mapping) and "toolResult" in block
+    ]
+    assert [res["status"] for res in shell_results].count("success") == 1, shell_results
+    assert [res["status"] for res in shell_results].count("error") == 1, shell_results
+    assert env.repo.get(g_unconf.grant_id).uses_remaining == 0
+    assert env.repo.get(g_shell.grant_id).uses_remaining == 1
+
+    # 2. Duplicate toolUseId on direct wait AND call_tool->wait: WaitLedger call_ids must be distinct block:<idx> ids.
+    orig_get_task_info = agent.task_manager.get_task_info
+
+    class _SyncOpsRuntime:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    agent.task_manager.operations_runtime = _SyncOpsRuntime()
+    agent.task_manager.get_task_info = lambda tid: SimpleNamespace(
+        meta=orig_get_task_info(tid).meta,
+        history=[],
     )
-    assert ct_id_0 is not None and ct_id_1 is not None
-    assert ct_id_0 != ct_id_1
-    # Replay of the exact same block produces the exact same operation_id.
-    assert ct_id_0 == access_runtime.call_operation_id(
-        agent,
-        BeforeToolCallEvent(agent=fake_strands, selected_tool=None, tool_use=dup_call_0, invocation_state={}),
-    )
+
+    orig_wait_call_id = timed_waits_mod._call_id
+    observed_wait_call_ids: list[str] = []
+
+    def _recording_wait_call_id(*args: Any, **kwargs: Any) -> str:
+        cid = orig_wait_call_id(*args, **kwargs)
+        observed_wait_call_ids.append(cid)
+        return cid
+
+    monkeypatch.setattr(timed_waits_mod, "_call_id", _recording_wait_call_id)
+
+    for label, tools_list, step_calls, hooks in (
+        (
+            "direct",
+            [timed_wait_tool],
+            [
+                ("wait", "dup-wait", {"minutes": 5, "reason": "first pause"}),
+                ("wait", "dup-wait", {"minutes": 5, "reason": "second pause"}),
+            ],
+            [AccessDecisionHook(agent)],
+        ),
+        (
+            "call_tool",
+            [call_tool, timed_wait_tool],
+            [
+                ("call_tool", "dup-wait", {"name": "wait", "inputs": {"minutes": 5, "reason": "first pause"}}),
+                ("call_tool", "dup-wait", {"name": "wait", "inputs": {"minutes": 5, "reason": "second pause"}}),
+            ],
+            [CallToolHook(agent), AccessDecisionHook(agent)],
+        ),
+    ):
+        caplog.clear()
+        observed_wait_call_ids.clear()
+        set_agent_ref(agent)
+        sa_wait = Agent(
+            model=_ScriptedModel([step_calls]),
+            tools=tools_list,
+            callback_handler=None,
+            hooks=hooks,
+            tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+        )
+        with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"), task_work("task-1"):
+            wait_result = sa_wait("pause twice")
+        assert "event=tool_call_without_model_step" not in caplog.text, label
+        assert wait_result.stop_reason == "interrupt", label
+        wait_tracking = _first_assistant_tracking_id(sa_wait)
+        assert len(observed_wait_call_ids) == 2, (label, observed_wait_call_ids)
+        assert set(observed_wait_call_ids) == {
+            _expected_step_op_id(agent.id, wait_tracking, "block:0", "dup-wait"),
+            _expected_step_op_id(agent.id, wait_tracking, "block:1", "dup-wait"),
+        }, (label, observed_wait_call_ids)
+
+    # 3. Ambiguous shared-input duplicate blocks refuse to guess (return None) rather than picking a wrong block.
+    shared_input: dict[str, Any] = {"command": "echo same"}
+    ambiguous_messages = [
+        {
+            "role": "assistant",
+            "tracking_id": "track-ambig",
+            "content": [
+                {"toolUse": {"toolUseId": "dup-ambig", "name": "shell", "input": shared_input}},
+                {"toolUse": {"toolUseId": "dup-ambig", "name": "shell", "input": shared_input}},
+            ],
+        }
+    ]
+    shallow_copy = {"toolUseId": "dup-ambig", "name": "shell", "input": shared_input}
+    assert access_runtime._step_block_location(ambiguous_messages, "dup-ambig", tool_use=shallow_copy) is None
 
 
 # -- F3 (FA-02) & F4 (FA-03): notify_user attachment parsing & invalid siblings
