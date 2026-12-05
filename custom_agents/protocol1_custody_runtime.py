@@ -39,6 +39,7 @@ from typing import Any, Awaitable, Callable, Optional, Protocol
 from custom_agents.task_manager import (
     advance_protocol1_custody_sequence,
     confirm_protocol1_custody,
+    derive_protocol1_custody_confirmation_from_row,
     drop_unconfirmed_protocol1_task,
 )
 from custom_agents.protocol1_delegation import (
@@ -1336,18 +1337,12 @@ class Protocol1CustodyCoordinator:
         info: Any,
         custody_row: Any,
         *,
-        info_seq: int,
-        info_token: int,
         deferred_settlements: list[tuple[PendingCustodyTakeover, str]],
         reason: str,
     ) -> bool:
         """Confirm an unarchived terminal task directly from a ``STATE_CLAIMED`` row held by this agent (C12, C13)."""
-        row_token = max(1, int(getattr(custody_row, "custody_token", 0) or info_token or 1))
-        row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
-        row_window = dict(
-            getattr(custody_row, "custody_window", None)
-            or getattr(info, "custody_window", None)
-            or {}
+        row_token, row_seq, row_window = derive_protocol1_custody_confirmation_from_row(
+            info, custody_row
         )
         self._logger.info(
             "Confirming adopted terminal task from team_services_task_custody row held by this agent. "
@@ -1373,8 +1368,6 @@ class Protocol1CustodyCoordinator:
         task_id: str,
         info: Any,
         *,
-        info_seq: int,
-        info_token: int,
         deferred_settlements: list[tuple[PendingCustodyTakeover, str]],
     ) -> bool:
         """Resolve a confirmation timeout for a task with a ``TaskTerminalizationRecord`` by reading custody first (C12)."""
@@ -1392,8 +1385,6 @@ class Protocol1CustodyCoordinator:
                 task_id,
                 info,
                 custody_row,
-                info_seq=info_seq,
-                info_token=info_token,
                 deferred_settlements=deferred_settlements,
                 reason=CONFIRMATION_TIMEOUT_REASON,
             )
@@ -1421,6 +1412,8 @@ class Protocol1CustodyCoordinator:
         )
         self._cancel_timer(task_id)
         self._awaiting_meta.pop(task_id, None)
+        info_seq = int(getattr(info, "custody_sequence", 0) or 0)
+        info_token = int(getattr(info, "custody_token", 0) or 0)
         self._record_dropped(
             task_id,
             sequence=info_seq if info_seq > 0 else None,
@@ -1451,8 +1444,6 @@ class Protocol1CustodyCoordinator:
                 result = await self._handle_terminal_confirmation_timeout_locked(
                     task_id,
                     info,
-                    info_seq=info_seq,
-                    info_token=info_token,
                     deferred_settlements=deferred_settlements,
                 )
             else:
@@ -2563,8 +2554,6 @@ class Protocol1CustodyCoordinator:
                                 task_id,
                                 current_info,
                                 row,
-                                info_seq=int(getattr(current_info, "custody_sequence", 0) or 0),
-                                info_token=int(getattr(current_info, "custody_token", 0) or 0),
                                 deferred_settlements=deferred_settlements,
                                 reason="rearm_stop_requested_held_by_self",
                             )

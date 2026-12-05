@@ -40,6 +40,13 @@ from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 _BASE_TS = datetime.now(timezone.utc) + timedelta(minutes=5)
 
 
+@pytest.fixture(autouse=True)
+def _refresh_base_ts() -> None:
+    """Keep synthetic test timestamps ahead of wall-clock link creation even in long suite runs."""
+    global _BASE_TS
+    _BASE_TS = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+
 def _ts(minute: int = 0) -> str:
     return (_BASE_TS + timedelta(minutes=minute)).isoformat()
 

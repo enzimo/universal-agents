@@ -283,6 +283,57 @@ each. They run in parallel on as many workers as the team allows:
   (`RuntimeRecoveryStartFailed`) rather than silently overwriting saved state.
   Every delegation gets a generated task id, never one the model chose, so a
   new task can never look like a copy of an earlier one.
+- **Guaranteed task archival and exactly-once terminal effects.** All three
+  terminal transitions (`fail_task`, `cancel_task`, `complete_task`) share one
+  engine (`custom_agents/task_manager_terminalization.py`) backed by a
+  task-scoped `TaskTerminalizationRecord` persisted atomically alongside the
+  terminal state in `RuntimeSnapshotV3.terminalization_records`. Each
+  post-transition effect (errors, history, activity, recovery merge, plan-step
+  merge, objective finish, objective review, and archive) runs in isolation with
+  store-level idempotency (`entry_written_by_this_task`, keyed plan-step and
+  recovery merges and `RESUME_TASK` actions, Objective review `event_log` dedup,
+  deterministic terminal activity ids, recomputed `COMPLETED` AAR batches, and
+  lineage-scoped `archive_id` dedup on `completed_tasks`) so partial failures or
+  restarts never duplicate retries, resumes, history, activity, objective
+  reviews, or archive rows, and `completed_tasks` remains the final seal. Async
+  callers handle post-save errors through
+  `custom_agents/task_terminalization_runtime.py` (with synchronous manager-side
+  helpers in `custom_agents/task_manager_terminalization.py`), keep `FAILED`
+  tasks whose requester expects a reply unarchived until `requester_notified` is
+  saved (bounded by the spaced retry policy: 30s minimum spacing, at least 5
+  spaced attempts and 300s elapsed), record `turn_finalized` so retried failure
+  replies do not re-run conversation finalization or context `after_turn` hooks,
+  and finish archival once the reply is recorded. On Protocol 1, failure replies
+  forward valid `custody_token` values and adopted unnotified `FAILED` tasks stay
+  `awaiting_custody` until `team_services` confirms or resolves custody: takeover
+  preparation (`runtime_recovery.py`), startup rearm and confirmation timeouts
+  (`protocol1_custody_runtime.py`), custody recovery guards
+  (`storage/runtime_state_repository.py::allows_unarchived_terminal_recovery`),
+  and terminalization sweeps check `team_services_task_custody` so a row already
+  terminal, handed back, or held by another agent finishes local effects and
+  archives without sending a second reply, while a `STATE_CLAIMED` row held by
+  this agent (including `stop_requested`) confirms locally via
+  `confirm_protocol1_custody_from_row`/`derive_protocol1_custody_confirmation_from_row`
+  and delivers one failure reply to close the row. Startup recovery (before
+  re-queuing waiting roots) and periodic scheduler passes send any pending
+  failure replies and finish remaining records without touching terminal
+  delegated subtasks held by a live parent. Workers holding pending records count
+  as holding work for idle/drain exits and orphaned-work takeover, and
+  lease-loss wind-down runs a final finishing pass before exit. Upgrade note:
+  because `RuntimeSnapshotV3.terminalization_records` is the sole sweep trigger,
+  terminal tasks (`failed`, `completed`, `cancelled`) left unarchived by an
+  earlier version without a `TaskTerminalizationRecord` are not swept or migrated
+  automatically on restart. To find them, inspect `active_task_runtime_records`
+  for rows with `section = 'tasks'` in a terminal state that have no matching
+  `section = 'terminalization_records'` row (and are not delegated subtasks
+  listed in `section = 'subtask_to_parent_map'`); to finish and archive one while
+  its owning agent is stopped, run
+  `python strands_main.py --fail-runtime-task <task_id> --owner-agent-id <owner_agent_id>`.
+  Downgrade note: an older binary's `assemble_snapshot`
+  (`storage/runtime_snapshot_layout.py`) reads only the `MAP_SECTIONS` it knows,
+  so it silently ignores `terminalization_records` rather than rejecting the
+  snapshot, and its next full save deletes those rows; any tasks left unarchived
+  across a rollback then require the same operator command after upgrading again.
 - **Worker pool controller** (`custom_agents/worker_pool_controller.py`, trusted
   code in the team host loop). For each worker type it reads waiting tasks, idle
   workers asking and the oldest wait from NATS, plus running, starting and

@@ -4151,6 +4151,7 @@ def confirm_protocol1_custody(
     task_context: Any = None,
     clear_awaiting: bool = True,
     advance_sequence: bool = True,
+    ensure_protocol1_custody: bool = False,
 ) -> bool:
     """Apply a verified ``custody.confirmed`` update to a protocol 1 task and persist its snapshot.
 
@@ -4162,13 +4163,14 @@ def confirm_protocol1_custody(
     from custom_messages.contracts.routing_v1 import GatewayContext
 
     info = task_manager.task_state.tasks.get(task_id)
-    if info is None or not info.protocol1_custody:
+    if info is None or (not info.protocol1_custody and not ensure_protocol1_custody):
         return False
     seq = int(sequence)
     if seq <= int(getattr(info, "custody_sequence", 0) or 0):
         return False
 
     prev_state = (
+        info.protocol1_custody,
         info.awaiting_custody,
         info.awaiting_custody_since,
         info.takeover_from_agent_id,
@@ -4178,6 +4180,8 @@ def confirm_protocol1_custody(
         info.owner_person_id,
         info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
     )
+    if ensure_protocol1_custody:
+        info.protocol1_custody = True
     if clear_awaiting:
         info.awaiting_custody = False
         info.awaiting_custody_since = None
@@ -4212,6 +4216,7 @@ def confirm_protocol1_custody(
         task_manager._persist_runtime_state(task_id=task_id)
     except Exception:
         (
+            info.protocol1_custody,
             info.awaiting_custody,
             info.awaiting_custody_since,
             info.takeover_from_agent_id,
@@ -4223,6 +4228,56 @@ def confirm_protocol1_custody(
         ) = prev_state
         raise
     return True
+
+
+def derive_protocol1_custody_confirmation_from_row(
+    info: Any,
+    custody_row: Any,
+) -> tuple[int, int, dict[str, Any]]:
+    """Derive ``(custody_token, sequence, custody_window)`` from a held-by-self ``team_services_task_custody`` row."""
+    info_token = int(getattr(info, "custody_token", 0) or 0)
+    info_seq = int(getattr(info, "custody_sequence", 0) or 0)
+    row_token = max(1, int(getattr(custody_row, "custody_token", 0) or info_token or 1))
+    row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
+    row_window = dict(
+        getattr(custody_row, "custody_window", None)
+        or getattr(info, "custody_window", None)
+        or {}
+    )
+    return row_token, row_seq, row_window
+
+
+def confirm_protocol1_custody_from_row(
+    task_manager: TaskManager,
+    task_id: str,
+    custody_row: Any,
+    *,
+    clear_awaiting: bool = True,
+    advance_sequence: bool = True,
+    ensure_protocol1_custody: bool = True,
+) -> Optional[int]:
+    """Confirm local protocol 1 custody from a held-by-self ``team_services_task_custody`` row.
+
+    Returns the applied ``custody_token`` when confirmation persisted, or ``None``
+    when the task is missing or rejected by ``confirm_protocol1_custody``.
+    """
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None:
+        return None
+    row_token, row_seq, row_window = derive_protocol1_custody_confirmation_from_row(
+        info, custody_row
+    )
+    applied = confirm_protocol1_custody(
+        task_manager,
+        task_id,
+        custody_token=row_token,
+        sequence=row_seq,
+        custody_window=row_window,
+        clear_awaiting=clear_awaiting,
+        advance_sequence=advance_sequence,
+        ensure_protocol1_custody=ensure_protocol1_custody,
+    )
+    return row_token if applied else None
 
 
 def advance_protocol1_custody_sequence(

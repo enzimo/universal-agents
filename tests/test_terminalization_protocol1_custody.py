@@ -7,10 +7,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import secrets
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock
-import uuid
 
 import pytest
 
@@ -425,7 +425,7 @@ def test_c01_custody_guard_sqlite_allows_consistent_and_refuses_c_completed_and_
 @pytest.mark.postgres
 def test_c01_custody_guard_postgres_allows_consistent_and_refuses_c_completed_and_stop_requested() -> None:
     settings = _postgres_settings_or_skip()
-    suffix = uuid.uuid4().hex[:8]
+    suffix = secrets.token_hex(4)
     _exercise_c01_same_owner_consistent_terminal_allowed(settings, f"pg1_{suffix}")
     _exercise_c01_c_completed_and_c_failed_refused(settings, f"pg2_{suffix}")
     _exercise_c01_stop_requested_by_person(settings, f"pg3_{suffix}")
