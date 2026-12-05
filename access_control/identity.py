@@ -18,9 +18,12 @@ The scheduler key also signs schedule permits (``SchedulePermitV1``): one
 standing statement per schedule that its runs work for its owner, so a worker
 without the key can start runs without asking the manager each time
 (``custom_agents.schedule_permits``, checked by ``access_control.task_identity``).
-A permit is signed under its own domain prefix and names its own record kind,
-so a permit never verifies as a task context and a task context never
-verifies as a permit.
+It also signs the team lead's guidance status proofs (``GuidanceStatusProofV1``),
+so the gateway can verify with ``ACCESS_CONTEXT_VERIFY_KEYS`` that a
+``TaskSteering(STATUS)`` reply came from the current team lead's runtime for
+that exact guidance message. Each record kind is signed under its own domain
+prefix and names its own ``record_kind``, so task contexts, schedule permits,
+and guidance status proofs never verify as one another.
 """
 
 from __future__ import annotations
@@ -38,11 +41,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from custom_messages.contracts.access_v2 import (
+    GuidanceStatusProofV1,
     SchedulePermitV1,
+    SignedGuidanceStatusProofV1,
     SignedSchedulePermitV1,
     SignedTaskContextV1,
     TaskContextV1,
 )
+from custom_messages.enums import TaskSteeringStatus, TaskSteeringStatusCode
 from id_generation import new_id
 
 logger = logging.getLogger(__name__)
@@ -55,15 +61,18 @@ ISSUER_SCHEDULER = "scheduler"
 DEFAULT_CONTEXT_LIFETIME = timedelta(days=7)
 # A schedule permit lasts 30 days; the manager renews it in its last 7.
 SCHEDULE_PERMIT_LIFETIME = timedelta(days=30)
+# A guidance status proof covers one status reply (inline or late delivery).
+GUIDANCE_STATUS_PROOF_LIFETIME = timedelta(hours=24)
 _DOMAIN = b"ua-task-context-v1\x00"
 _PERMIT_DOMAIN = b"ua-schedule-permit-v1\x00"
+_GUIDANCE_STATUS_DOMAIN = b"ua-guidance-status-v1\x00"
 
 
 class IdentityRejected(PermissionError):
-    """A task context is missing, forged, expired, or from an unknown issuer."""
+    """A signed identity record is missing, forged, expired, or from an unknown issuer."""
 
 
-def _canonical_json(record: TaskContextV1 | SchedulePermitV1) -> bytes:
+def _canonical_json(record: TaskContextV1 | SchedulePermitV1 | GuidanceStatusProofV1) -> bytes:
     return json.dumps(record.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
@@ -73,6 +82,10 @@ def _canonical(context: TaskContextV1) -> bytes:
 
 def _canonical_permit(permit: SchedulePermitV1) -> bytes:
     return _PERMIT_DOMAIN + _canonical_json(permit)
+
+
+def _canonical_guidance_status(proof: GuidanceStatusProofV1) -> bytes:
+    return _GUIDANCE_STATUS_DOMAIN + _canonical_json(proof)
 
 
 def _b64(raw: bytes) -> str:
@@ -184,6 +197,44 @@ class ContextSigner:
             permit=permit, key_id=self.key_id, signature=_b64(self.private_key.sign(_canonical_permit(permit)))
         )
 
+    def issue_guidance_status(
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+        correlation_id: str,
+        steering_context_id: str,
+        target_task_id: str | None,
+        status: TaskSteeringStatus,
+        status_code: TaskSteeringStatusCode | None = None,
+        status_reason: str | None = None,
+        lifetime: timedelta = GUIDANCE_STATUS_PROOF_LIFETIME,
+        now: datetime | None = None,
+    ) -> SignedGuidanceStatusProofV1:
+        """A guidance status proof (module docstring); only the manager's scheduler key signs them."""
+
+        if self.issuer != ISSUER_SCHEDULER:
+            raise ValueError(f"A {self.issuer} key cannot sign a guidance status proof.")
+        issued = now or datetime.now(timezone.utc)
+        proof = GuidanceStatusProofV1(
+            issuer=ISSUER_SCHEDULER,
+            team_id=team_id,
+            agent_id=agent_id,
+            correlation_id=correlation_id,
+            steering_context_id=steering_context_id,
+            target_task_id=target_task_id,
+            status=status,
+            status_code=status_code,
+            status_reason=status_reason,
+            issued_at_utc=issued,
+            expires_at_utc=issued + lifetime,
+        )
+        return SignedGuidanceStatusProofV1(
+            proof=proof,
+            key_id=self.key_id,
+            signature=_b64(self.private_key.sign(_canonical_guidance_status(proof))),
+        )
+
 
 def _check_signature(public_key: Ed25519PublicKey, signature: str, signed_bytes: bytes, what: str) -> None:
     try:
@@ -211,6 +262,11 @@ class ContextVerifier:
     def from_env(cls, env: Mapping[str, str] | None = None) -> "ContextVerifier":
         source = os.environ if env is None else env
         return cls.from_value(str(source.get(ENV_VERIFY_KEYS) or ""))
+
+    def has_issuer(self, issuer: str) -> bool:
+        """Whether at least one verification key is loaded for ``issuer``."""
+
+        return any(entry_issuer == issuer for entry_issuer, _ in self.keys.values())
 
     def verify(
         self,
@@ -272,6 +328,41 @@ class ContextVerifier:
             raise IdentityRejected("The schedule permit belongs to another team.")
         return envelope.permit
 
+    def verify_guidance_status(
+        self,
+        signed: SignedGuidanceStatusProofV1 | Mapping[str, object] | None,
+        *,
+        team_id: str,
+        now: datetime | None = None,
+        check_expiry: bool = True,
+    ) -> GuidanceStatusProofV1:
+        """Verify the manager's scheduler signature, expiry, and team on a guidance status proof."""
+
+        if signed is None:
+            raise IdentityRejected("The guidance status reply has no signed proof.")
+        envelope = (
+            signed
+            if isinstance(signed, SignedGuidanceStatusProofV1)
+            else SignedGuidanceStatusProofV1.model_validate(signed)
+        )
+        known = self.keys.get(envelope.key_id)
+        if known is None:
+            raise IdentityRejected(f"The guidance status proof was signed with an unknown key ({envelope.key_id}).")
+        issuer, public_key = known
+        if issuer != ISSUER_SCHEDULER or envelope.proof.issuer != issuer:
+            raise IdentityRejected("Only the scheduler's key signs guidance status proofs.")
+        _check_signature(
+            public_key,
+            envelope.signature,
+            _canonical_guidance_status(envelope.proof),
+            "guidance status proof",
+        )
+        if check_expiry and (now or datetime.now(timezone.utc)) >= envelope.proof.expires_at_utc:
+            raise IdentityRejected("The guidance status proof has expired.")
+        if envelope.proof.team_id != team_id:
+            raise IdentityRejected("The guidance status proof belongs to another team.")
+        return envelope.proof
+
 
 def public_entry(issuer: str, value: str) -> dict[str, str]:
     """The verification entry for a private key value from team.env."""
@@ -292,6 +383,7 @@ __all__ = [
     "ENV_GATEWAY_SIGNING_KEY",
     "ENV_SCHEDULER_SIGNING_KEY",
     "ENV_VERIFY_KEYS",
+    "GUIDANCE_STATUS_PROOF_LIFETIME",
     "ISSUER_GATEWAY",
     "ISSUER_SCHEDULER",
     "IdentityRejected",
