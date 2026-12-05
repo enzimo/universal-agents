@@ -43,7 +43,7 @@ from nats.js.errors import NotFoundError
 from nats.nuid import NUID
 
 from custom_messages.wire import frame as wire_frame
-from custom_messages.wire.buckets import bucket_stream
+from custom_messages.wire.buckets import bucket_stream, bucket_stream_name, bucket_subject
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, KINDS, PARTITION_PROBE_SCOPE
 from custom_messages.wire.partitions import (
     agent_partition,
@@ -913,9 +913,14 @@ async def test_a_receiver_answers_only_the_requesters_inbox(isolated_broker) -> 
     """README, "Answering only the requester's inbox": a reply subject the requester chose is no write path.
 
     allow_responses lets the team services publish one answer to any reply subject, so a
-    worker that names a JetStream API subject as its reply subject gets the stream deleted
-    by a receiver that answers blindly. A receiver that answers through
+    worker that names the team services' lock key as its reply subject gets that lease
+    overwritten by a receiver that answers blindly. A receiver that answers through
     ``answer_subject`` leaves it alone and still answers a request from the worker's inbox.
+
+    Since nats-server 2.15.3 (the version the images ship) the server itself refuses a
+    request whose reply subject is a JetStream API subject, which an earlier server let a
+    blind answer use to delete a stream. Key-value subjects, other hosts' inboxes and
+    service subjects still reach the receiver, so the rule stays.
     """
 
     async with AsyncExitStack() as stack:
@@ -925,24 +930,31 @@ async def test_a_receiver_answers_only_the_requesters_inbox(isolated_broker) -> 
         js = admin.nc.jetstream()
         refusal = {"UA-Refused": "invalid_body", "UA-Refused-At": "/body"}
         address = f"ua.v1.{TEAM}.worker-host-1.svc.team"
+        await create_buckets(admin, teams=(TEAM,))
+        await js.add_stream(config=stream_config(TEAM_STREAM))
+        locks = bucket_stream_name("UA1_LOCKS")
+        lock_key = bucket_subject("UA1_LOCKS", f"team_services.{TEAM}")
 
+        async def lock_writes() -> int:
+            return (await js.stream_info(locks)).state.messages
+
+        # The worker may not write the lock itself.
+        await worker.publish_refused(lock_key)
+
+        # Without the rule, the answer to a request writes over the lock with the receiver's rights.
         async def blindly(message):
             await services.nc.publish(message.reply, b"", headers=refusal)
 
-        # Without the rule, the answer to a request deletes a stream the worker may not touch.
-        await js.add_stream(config=stream_config(TEAM_STREAM))
         blind = await services.nc.subscribe(f"ua.v1.{TEAM}.*.svc.team", cb=blindly)
         await flush_fully(services.nc)
-        await worker.nc.publish(address, b"{}", reply=f"$JS.API.STREAM.DELETE.{TEAM_WORK}")
+        await worker.nc.publish(address, b"{}", reply=lock_key)
         await worker.nc.flush()
-
-        async def stream_names() -> list[str]:
-            return [info.config.name for info in await js.streams_info()]
-
         deadline = time.monotonic() + 2
-        while TEAM_WORK in await stream_names() and time.monotonic() < deadline:
+        while await lock_writes() == 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
-        assert TEAM_WORK not in await stream_names()
+        overwritten = await js.get_last_msg(locks, lock_key)
+        # An empty value (nats-py reads it as None) now stands where the holder's lease was.
+        assert not overwritten.data and overwritten.headers["UA-Refused"] == refusal["UA-Refused"]
         await blind.unsubscribe()
 
         dropped: list[tuple[str, str]] = []
@@ -954,15 +966,23 @@ async def test_a_receiver_answers_only_the_requesters_inbox(isolated_broker) -> 
                 return
             await services.nc.publish(subject, b"", headers=refusal)
 
-        await js.add_stream(config=stream_config(TEAM_STREAM))
+        writes_before = await lock_writes()
         await subscribe_ready(services, f"ua.v1.{TEAM}.*.svc.team", answer)
-        for reply in (f"$JS.API.STREAM.DELETE.{TEAM_WORK}", f"$KV.UA1_LOCKS.team_services.{TEAM}", "_INBOX.lead-host-1.x"):
+        api_reply = f"$JS.API.STREAM.DELETE.{TEAM_WORK}"
+        replies = (api_reply, lock_key, "_INBOX.lead-host-1.x", f"ua.v1.{TEAM}.lead-host-1.svc.team")
+        for reply in replies:
             await worker.nc.publish(address, b"{}", reply=reply)
         await worker.nc.flush()
         answered = await worker.nc.request(address, b"{}", timeout=2)
         assert answered.headers == refusal and answered.data == b""
-        assert [subject for subject, _reply in dropped] == [address] * 3
-        assert (await js.stream_info(TEAM_WORK)).config.name == TEAM_WORK
+        server = admin.nc.connected_server_version
+        if (server.major, server.minor, server.patch) >= (2, 15, 3):
+            # The server refused the JetStream API reply subject before any receiver saw the request.
+            await worker.refused(api_reply)
+            replies = replies[1:]
+        assert dropped == [(address, reply) for reply in replies]
+        assert await lock_writes() == writes_before
+        assert TEAM_WORK in [info.config.name for info in await js.streams_info()]
         assert services.errors.empty() and worker.errors.empty()
 
 
