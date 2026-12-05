@@ -329,6 +329,10 @@ class AccessRepository:
                 used_at TEXT NOT NULL,
                 PRIMARY KEY (grant_id, operation_id)
             )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_grant_uses_operation "
+                "ON access_grant_uses(operation_id)"
+            )
             # sequence keeps the log's order when events share a timestamp: it
             # is the team's next number, taken inside the write transaction.
             conn.execute("""CREATE TABLE IF NOT EXISTS access_events (

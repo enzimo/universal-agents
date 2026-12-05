@@ -960,3 +960,56 @@ def test_decide_all_extra_checks_if_consuming_triggers_and_skips(world):
     assert len(refused_primary) == 1 and not refused_primary[0].allowed
     assert refused_primary[0].folder_id == "data/denied/z.txt"
     assert service.store.get(g_files_one_time.grant_id).uses_remaining == 1
+
+
+def test_decide_all_skips_held_lookup_and_reuses_loaded_grants_for_lasting_calls(world, monkeypatch):
+    service, _clock = world
+    file_read_res = service.catalog.resolve_function("file_read")
+    service.grant_by_person(
+        ALICE, spec(LEAD_TYPE, TargetRefV1(kind=TargetKind.TOOL, id="fn:files"), READ)
+    )
+
+    with service.store._connect() as conn:
+        assert service.store._index_exists(conn, "access_grant_uses_operation")
+
+    held_calls = 0
+    real_held = service.store.held_grant_ids
+
+    def spy_held(operation_id: str) -> frozenset[str]:
+        nonlocal held_calls
+        held_calls += 1
+        return real_held(operation_id)
+
+    principal_calls = 0
+    real_principal_grants = service._principal_grants
+
+    def spy_principal_grants(*args, **kwargs):
+        nonlocal principal_calls
+        principal_calls += 1
+        return real_principal_grants(*args, **kwargs)
+
+    monkeypatch.setattr(service.store, "held_grant_ids", spy_held)
+    monkeypatch.setattr(service, "_principal_grants", spy_principal_grants)
+
+    decisions = service.decide_all(
+        agent=LEAD,
+        person=ALICE,
+        checks=(OperationCheck(file_read_res),),
+        task_id="task-1",
+        operation_id="tool_call:lasting_fast_path",
+        extra_checks_if_consuming=lambda: (FolderCheck("data/denied/x.txt", True, READ),),
+    )
+    assert len(decisions) == 1 and decisions[0].allowed
+    assert held_calls == 0
+    assert principal_calls == 1
+
+    # Single decide() with an operation_id also skips held_grant_ids when a lasting grant matches.
+    single = service.decide(
+        agent=LEAD,
+        person=ALICE,
+        resolution=file_read_res,
+        task_id="task-1",
+        operation_id="tool_call:lasting_single",
+    )
+    assert single.allowed
+    assert held_calls == 0
