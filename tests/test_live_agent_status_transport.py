@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from live_nats_client import LiveNatsClient, resolve_live_transport_settings
 
+from access_control.ownership import request_context_id
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
@@ -693,12 +694,13 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport) -> None:
 
         try:
             await gateway.connect(start_services=False)
+            blocking_task_content = Task(
+                task_id="task_live_blocking",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Hold the manager work consumer open.",
+            )
             blocking_task = MessageEnvelope(
-                msg_content=Task(
-                    task_id="task_live_blocking",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Hold the manager work consumer open.",
-                ),
+                msg_content=blocking_task_content,
                 msg_header=MessageHeader(
                     from_agent_id="live_test_gateway",
                     to_routing_path=manager_id,
@@ -711,7 +713,12 @@ async def _gateway_manager_controls_over_nats(tmp_path, live_transport) -> None:
                         canonical_user_id=config.user.canonical_user_id,
                         session_key=session.session_key,
                         task_context=context_signer().issue(
-                            team_id=team_id, person_id=config.user.canonical_user_id, person_roles=("admin",),
+                            team_id=team_id,
+                            person_id=config.user.canonical_user_id,
+                            person_roles=("admin",),
+                            root_task_id=blocking_task_content.task_id,
+                            conversation_id=session.conversation_id,
+                            context_id=request_context_id(blocking_task_content),
                         ),
                     ),
                 ),

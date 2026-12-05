@@ -140,9 +140,43 @@ sides of every action: **the agent side and the person the task works for.**
 
 - **Verified identity:** Who a task works for comes strictly from a
   gateway-signed task context or a manager-signed schedule permit—never from
-  unsigned message fields or model text. Proactive guidance sent to a person's
-  top-level task—with or without attachments—requires a gateway-signed context
-  bound to that task, conversation, and message (`task_guidance_access` and
+  unsigned message fields or model text. Every new top-level gateway request
+  (interactive chat, autonomous task, or `AutomationMessage`) is admitted as a
+  person's work only when its gateway-signed context names that exact task
+  (`root_task_id == task.task_id`, or `automation_id` for automations), matches
+  its conversation, and carries `context_id == request_context_id(task)` (or
+  `automation_context_id(message)`), covering the task id, text, replied
+  message, and files, with no runtime-only fields (`task_plan`,
+  `execution_digest`, etc.) populated (`task_request_access`). Manager-signed
+  scheduler contexts must bind `root_task_id == task.task_id` and
+  `conversation_id` (`scheduler_request_access`), and the manager verifies that
+  a worker's `ScheduledRunContextRequestV1.task_id` matches the claimed
+  occurrence's deterministic task id. Top-level scheduler runs arriving via
+  `_handle_task_request` are admitted only when this agent owns the matching
+  occurrence in `worker_records` (or the prior worker's occurrence on a
+  worker's redispatched run); the documented exceptions without a
+  `worker_records` row are in-process TeamLead worker-pool reviews,
+  worker-targeted heartbeat items verified in `HeartbeatStore`, and ownerless
+  (`person_id=None`) maintenance runs dispatched to `InternalImprovementAgent`.
+  30-day schedule permits (`ScheduleRunIdentityV1`) remain the documented
+  exception to per-task `root_task_id` binding and are checked live against the
+  schedule row, active owner, and occurrence ownership. On TeamLead, parented
+  tasks must match TeamLead's held or recorded parent context (or a recorded
+  worker scheduled run / heartbeat item, or a recorded maintenance run
+  validated without permits before `sign_system_escalation`; top-level
+  system-work escalations are refused). Parented admission on TeamLead proves
+  that the carried context matches TeamLead's admitted parent record—not which
+  agent process sent the message—and remains valid for the context's 7-day
+  lifetime including after the parent completes; late `worker_result` reports
+  naming an already-archived delegated subtask are refused as
+  `unknown_parent_task`. Memory reviews and worker interruption reviews link to
+  their source task and verify its context rather than minting a new scheduler
+  context. Any carried signed context or permit that fails verification or
+  binding is refused at admission with structured logging
+  (`event=task_request_context_rejected`) and is never silently downgraded to
+  ownerless work. Proactive guidance sent to a person's top-level task—with or
+  without attachments—likewise requires a gateway-signed context bound to that
+  task, conversation, and message (`task_guidance_access` and
   `steering_context_id`). In return, the gateway settles held guidance only on a
   `TaskSteering(STATUS)` reply carrying a `SignedGuidanceStatusProofV1`
   (`TaskSteering.status_proof`) signed by the manager runtime's existing
@@ -177,12 +211,13 @@ sides of every action: **the agent side and the person the task works for.**
   overheard that delivery can replay the overheard guidance to the lead to mint
   fresh proofs for that same delivery for up to the gateway task context's
   7-day lifetime (`DEFAULT_CONTEXT_LIFETIME`), not merely the 24-hour proof
-  lifetime. Because `steering_context_id` binds the guidance key,
-  text, replied message, and files on both sides and the gateway requires signed
-  status proofs (leaving guidance held and blocking later messages if an older
-  lead sends unsigned replies), the gateway and every team-lead runtime must run
-  the same build (upgrade them together rather than running mixed builds).
-  Incoming task requests arrive with no trusted
+  lifetime. Because `request_context_id`, `automation_context_id`,
+  `steering_context_id`, and `ScheduledRunContextRequestV1.task_id` must match on
+  both sides and the gateway requires signed status proofs (leaving guidance
+  held and blocking later messages if an older lead sends unsigned replies), the
+  gateway, manager, team-lead runtimes, and remote workers must run the same
+  build (upgrade them together rather than running mixed builds). Incoming task
+  requests arrive with no trusted
   `execution_history` (any entries present are dropped at admission), and
   `written_by_this_task` keeps a task's own runtime events separate from
   bubbled subtask copies. `get_proposal_status` reports only proposals

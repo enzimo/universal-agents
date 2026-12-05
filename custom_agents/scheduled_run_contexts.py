@@ -62,6 +62,7 @@ from access_control.identity import ISSUER_SCHEDULER, ContextSigner, IdentityRej
 from access_control.people_directory import PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
 from custom_agents.schedule_management import is_system_managed_schedule
+from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.schedule_permits import attach_run_permit
 from custom_agents.schedule_store import schedule_stopped_reason
 from custom_agents.task_context_runtime import (
@@ -112,6 +113,7 @@ class ScheduledRun:
     claim_token: str | None  # None when the run is replayed without a claim
     scheduled_job_id: str  # the schedule id the context names; a heartbeat item's id for its runs
     owner: PersonNow | None  # run_owner for the run's meta
+    task_id: str  # the run's task id, bound as root_task_id when the manager signs it
     heartbeat_item_id: str | None = None
 
 
@@ -149,6 +151,7 @@ async def sign_scheduled_run(agent: Any, meta: Any, run: ScheduledRun) -> bool:
             schedule_id=run.scheduled_job_id,
             owner=run.owner,
             system_managed=is_system_managed_schedule(run.schedule),
+            root_task_id=run.task_id,
         )
         return True
     person_id = run.owner.person_id if run.owner is not None else None
@@ -197,6 +200,7 @@ async def _manager_signed_context(agent: Any, meta: Any, run: ScheduledRun) -> S
         schedule_id=run.schedule.schedule_id,
         claim_token=run.claim_token,
         scheduled_job_id=run.scheduled_job_id,
+        task_id=run.task_id,
         conversation_id=getattr(meta, "conversation_id", None),
         heartbeat_item_id=run.heartbeat_item_id,
     )
@@ -260,6 +264,7 @@ def _reply_problem(agent: Any, signed: SignedTaskContextV1, run: ScheduledRun) -
         context.issuer != ISSUER_SCHEDULER
         or context.schedule_id != run.scheduled_job_id
         or context.person_id != expected_person
+        or context.root_task_id != run.task_id
     ):
         return NOT_STARTED_REPLY_MISMATCH
     return None
@@ -393,6 +398,9 @@ def _signed_or_refusal(
     if isinstance(target, ScheduledRunContextRefusal):
         return target
     scheduled_job_id, conversation_id = target
+    expected_task_id = occurrence_task_id(schedule, heartbeat_item_id=request.heartbeat_item_id)
+    if not expected_task_id or request.task_id != expected_task_id:
+        return ScheduledRunContextRefusal.TASK_ID_MISMATCH
     # The owner comes from the authoritative schedule row (applied on load).
     owner = run_owner(agent, schedule.payload_meta)
     if inactive_owner(owner, schedule_id=scheduled_job_id):
@@ -405,6 +413,7 @@ def _signed_or_refusal(
         conversation_id=conversation_id,
         owner=owner,
         system_managed=is_system_managed_schedule(schedule),
+        root_task_id=expected_task_id,
     )
 
 

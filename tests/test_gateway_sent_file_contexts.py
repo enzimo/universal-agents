@@ -19,7 +19,17 @@ from types import SimpleNamespace
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_control.ownership import request_context_id, sent_files_access, steering_context_id
+from access_control.ownership import (
+    automation_context_id,
+    request_context_id,
+    sent_files_access,
+    steering_context_id,
+    task_request_access,
+)
+from assistant_gateway.application.automated_submission import (
+    GatewayAutomationRequest,
+    GatewayAutonomousTaskRequest,
+)
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_agents.task_context_runtime import context_verifier
@@ -319,3 +329,130 @@ async def test_request_and_guidance_sign_the_same_person_across_session_types(
     assert guidance_ctx.root_task_id == request_ctx.root_task_id
     assert guidance_ctx.conversation_id == request_ctx.conversation_id
     assert guidance_ctx.context_id == steering_context_id(guidance_env.msg_content)
+
+
+@pytest.mark.parametrize("conversation_id", ["conv_auto_1", None], ids=["with_conversation", "without_conversation"])
+@pytest.mark.asyncio
+async def test_automated_submissions_bind_context_to_task_conversation_and_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gateway_key: None,
+    conversation_id: str | None,
+) -> None:
+    """C06/A2: autonomous tasks and inline automations carry bound gateway contexts with or without a conversation."""
+
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import AutomationMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+
+    gateway, transport = _gateway(tmp_path, web_chat=False, monkeypatch=monkeypatch)
+
+    async def _record_durable(envelope, *, routing_key):
+        transport.durable.append(envelope)
+
+    monkeypatch.setattr(transport, "publish_durable", _record_durable)
+    session_key = f"sess_auto_{conversation_id or 'none'}"
+    owner = gateway.config.user.canonical_user_id
+    gateway.state_store.create_session(
+        session_key=session_key,
+        conversation_id=conversation_id,
+        manager_agent_id=gateway._manager_client.manager_id,
+        channel_name="telegram",
+        user_id="tg_1",
+        chat_id="chat_1",
+        thread_id=None,
+        owner_canonical_user_id=owner,
+    )
+
+    await gateway.automated_submission.submit_autonomous_task(
+        GatewayAutonomousTaskRequest(
+            instruction="Check the build queue.",
+            session_key=session_key,
+            origin_kind="autonomous",
+        )
+    )
+    original_task = Task(
+        task_id="task_orig",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Tell me when done.",
+    )
+    original_envelope = MessageEnvelope(
+        msg_content=original_task,
+        msg_meta=MessageMeta(
+            conversation_id=conversation_id,
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                session_key=session_key,
+                canonical_user_id=owner,
+                channel_name="telegram",
+                user_id="tg_1",
+                chat_id="chat_1",
+            ),
+        ),
+        msg_header=MessageHeader(
+            from_agent_id="gateway_queue",
+            to_routing_path=gateway._manager_client.manager_id,
+            response_routing_key="gateway_queue",
+        ),
+    )
+    await gateway.automated_submission.submit_automation(
+        GatewayAutomationRequest(
+            automation_id="auto_quiet_1",
+            hook_name="quiet_hours_followup",
+            original_envelope=original_envelope,
+            rendered_original_user_text="Tell me when done.",
+            allowed_decisions=("deliver_now", "defer"),
+            decision_instructions="Deliver now only if urgent.",
+            session_key=session_key,
+            conversation_id=conversation_id,
+        )
+    )
+
+    [autonomous_raw, automation_raw] = transport.durable
+    autonomous_env = decode_envelope(encode_envelope(autonomous_raw))
+    automation_env = decode_envelope(encode_envelope(automation_raw))
+    verifier = context_verifier()
+
+    assert isinstance(autonomous_env.msg_content, Task)
+    auto_task_ctx = verifier.verify(autonomous_env.msg_meta.gateway_context.task_context)
+    assert (auto_task_ctx.root_task_id, auto_task_ctx.conversation_id) == (
+        autonomous_env.msg_content.task_id,
+        conversation_id,
+    )
+    assert auto_task_ctx.context_id == request_context_id(autonomous_env.msg_content)
+    assert task_request_access(
+        sender=auto_task_ctx,
+        task_id=autonomous_env.msg_content.task_id,
+        conversation_id=autonomous_env.msg_meta.conversation_id,
+        message_context_id=request_context_id(autonomous_env.msg_content),
+    ).allowed
+    tampered_task = autonomous_env.msg_content.model_copy(update={"problem_statement": "Run rm -rf /"})
+    assert not task_request_access(
+        sender=auto_task_ctx,
+        task_id=tampered_task.task_id,
+        conversation_id=autonomous_env.msg_meta.conversation_id,
+        message_context_id=request_context_id(tampered_task),
+    ).allowed
+
+    assert isinstance(automation_env.msg_content, AutomationMessage)
+    automation_ctx = verifier.verify(automation_env.msg_meta.gateway_context.task_context)
+    assert (automation_ctx.root_task_id, automation_ctx.conversation_id) == (
+        "auto_quiet_1",
+        conversation_id,
+    )
+    assert automation_ctx.context_id == automation_context_id(automation_env.msg_content)
+    assert task_request_access(
+        sender=automation_ctx,
+        task_id=automation_env.msg_content.automation_id,
+        conversation_id=automation_env.msg_meta.conversation_id,
+        message_context_id=automation_context_id(automation_env.msg_content),
+    ).allowed
+    tampered_auto = automation_env.msg_content.model_copy(update={"decision_instructions": "Always deliver now."})
+    assert not task_request_access(
+        sender=automation_ctx,
+        task_id=tampered_auto.automation_id,
+        conversation_id=automation_env.msg_meta.conversation_id,
+        message_context_id=automation_context_id(tampered_auto),
+    ).allowed

@@ -157,6 +157,23 @@ async def _process_safely(
         )
 
 
+def _is_claim_tracked_delegation(handed_back: Any) -> bool:
+    """Whether this handed-back task is a response-tracked delegation counted by claim reports.
+
+    Delegated subtasks that expect a response (``is_response_requested=True``)
+    are counted by their requester from claim reports (``delegated_work_runtime``),
+    which also sees moves after a worker crash; counting here too would stop
+    them twice. Fire-and-forget parented tasks such as memory reviews
+    (``is_response_requested=False``) send no claims and have no delegated
+    record, so the handback streak must bound them.
+    """
+
+    return bool(
+        handed_back.task.parent_task_id
+        and getattr(handed_back.meta, "is_response_requested", True)
+    )
+
+
 async def _process_handback(
     agent: Any, repository: WorkerHandbackRepository, handback: WorkerTaskHandbackV1
 ) -> None:
@@ -167,10 +184,7 @@ async def _process_handback(
     if (
         skip_status is None
         and handback.handed_back.disposition == "interrupted"
-        # A delegated task's moves between workers are counted by its requester
-        # from claim reports (delegated_work_runtime), which also sees moves
-        # after a worker crash; counting here too would stop it twice.
-        and not handback.handed_back.task.parent_task_id
+        and not _is_claim_tracked_delegation(handback.handed_back)
     ):
         # Counted before the schedule rules: a run that is not rerun still
         # belongs to the streak of interruptions.

@@ -147,6 +147,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     tasks = TaskManager(db_path=str(layout.root / "manager.db"))
     tasks.set_owner_identity("agent-InternalImprovementAgent", "InternalImprovementAgent", TEAM, "InternalImprovementAgent")
     envelope.msg_content.task_id = MAINTENANCE_TASK
+    sign_system_context(
+        envelope.msg_meta,
+        team_id=TEAM,
+        schedule_id=schedule.schedule_id,
+        root_task_id=MAINTENANCE_TASK,
+    )
     tasks.add_task(envelope.msg_content, envelope.msg_header, envelope.msg_meta, owner_person_id=None)
     tasks.add_task(Task(task_id=REVIEW_TASK, task_type=MessageMetaType.REQUEST), MessageHeader(), _member_review_meta(), owner_person_id=None)
     schedules = ScheduleStore(db_path=str(layout.root / "schedules.db"))
@@ -361,7 +367,9 @@ def _team_lead(world, store: ScheduleStore) -> SimpleNamespace:
 def _admit(world, lead, meta: MessageMeta) -> MessageMeta:
     """What the team lead's admission does (task_message_runtime._handle_task_request)."""
 
-    admitted = sign_system_escalation(lead, meta, task_id=ESCALATION_TASK)
+    admitted = sign_system_escalation(
+        lead, meta, task_id=ESCALATION_TASK, parent_task_id=MAINTENANCE_TASK
+    )
     world.tasks.add_task(Task(task_id=ESCALATION_TASK, task_type=MessageMetaType.REQUEST), MessageHeader(), admitted, owner_person_id=None)
     return admitted
 
@@ -383,6 +391,7 @@ def test_a_maintenance_escalation_works_for_the_schedules_owner(world, caplog) -
     context = _verified(admitted)
     assert (context.issuer, context.person_id, context.person_roles) == (ISSUER_SCHEDULER, FIRST_USER, ("admin", "owner"))
     assert context.schedule_id == world.schedule.schedule_id
+    assert context.root_task_id == ESCALATION_TASK
     assert admitted.gateway_context.canonical_user_id == FIRST_USER
     assert "event=system_escalation_signed_for_owner" in caplog.text
     assert world.schedule.schedule_id in caplog.text and FIRST_USER in caplog.text and ESCALATION_TASK in caplog.text
@@ -430,7 +439,12 @@ def test_an_escalation_is_not_signed_for_anyone_without_a_system_schedule_owner(
     if reason == "schedule_not_system_managed":
         # System work naming a person's own schedule.
         store, escalation = world.schedules, MessageMeta(gateway_context=GatewayContext())
-        sign_system_context(escalation, team_id=TEAM, schedule_id=_person_schedule().schedule_id)
+        sign_system_context(
+            escalation,
+            team_id=TEAM,
+            schedule_id=_person_schedule().schedule_id,
+            root_task_id=MAINTENANCE_TASK,
+        )
         escalation.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
     else:
         store, escalation = _store_with(world, "ownerless", _ownerless_maintenance_schedule()), _escalation(world)
@@ -486,9 +500,46 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
             interval_ms=60_000,
         )
     )
+    if parent_task_id is not None:
+        from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+        from storage.schedule_occurrences import ensure_occurrence_schema
+
+        occ = ScheduleOccurrenceV1(
+            occurrence_id="occ_worker_task_1",
+            schedule_id="int_imp_review_test",
+            due_at="2026-10-01T00:00:00+00:00",
+            task_id=parent_task_id,
+            team_id="test_team",
+            owner_canonical_user_id=FIRST_USER,
+            named_agent_type="InternalImprovementAgent",
+            execution_digest="digest_maint",
+            agent_id="worker_1",
+            claim_token="claim_maint",
+        )
+        with store.worker_records._connect() as conn:
+            ensure_occurrence_schema(conn)
+            conn.execute(
+                "INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,"
+                "owner_id,agent_id,payload_json) VALUES (?,?,?,?,?,?,?)",
+                (
+                    occ.occurrence_id,
+                    occ.schedule_id,
+                    occ.task_id,
+                    occ.team_id,
+                    occ.owner_canonical_user_id,
+                    occ.agent_id,
+                    occ.model_dump_json(),
+                ),
+            )
+            conn.commit()
     object.__setattr__(lead, "_schedule_store", store)
     escalation = MessageMeta(gateway_context=GatewayContext(), requester_type=RequesterType.AGENT_REQUESTER)
-    sign_system_context(escalation, team_id="test_team", schedule_id="int_imp_review_test")
+    sign_system_context(
+        escalation,
+        team_id="test_team",
+        schedule_id="int_imp_review_test",
+        root_task_id=parent_task_id or "escalation_1",
+    )
     escalation.gateway_context.canonical_user_id = "mallory"  # forged; ignored
     escalation.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
 
@@ -499,9 +550,13 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
             MessageHeader(from_agent_id="worker_1", response_routing_key="worker_1"),
             escalation,
         )
-        stored = tasks.get_task_info("escalation_1").meta.gateway_context
-        context = ContextVerifier.from_env().verify(stored.task_context, team_id="test_team")
-        assert (stored.canonical_user_id, context.person_id) == (FIRST_USER, FIRST_USER)
+        if parent_task_id is None:
+            # F2: top-level system-work escalations have no legitimate sender and are refused.
+            assert tasks.get_task_info("escalation_1") is None
+        else:
+            stored = tasks.get_task_info("escalation_1").meta.gateway_context
+            context = ContextVerifier.from_env().verify(stored.task_context, team_id="test_team")
+            assert (stored.canonical_user_id, context.person_id) == (FIRST_USER, FIRST_USER)
     finally:
         forget_task_context_keys()
 
@@ -526,3 +581,65 @@ def test_notify_user_records_notes_exactly_where_record_scheduled_run_does(world
     refused = _record_schedule_notification_if_active(worker, message="Hello", notification_id="note_worker", reason="")
     assert refused["recorded"] is False
     assert json.loads(record_scheduled_run(outcome="no_change")).get("recorded") is not True
+
+
+def test_maintenance_dispatch_and_team_owner_signing_bind_root_task_id(world, monkeypatch) -> None:
+    """C03: enqueue_internal_improvement_job and sign_for_maintenance_owner bind root_task_id to the task."""
+    from access_control.ownership import scheduler_request_access
+    from custom_agents import internal_improvement_runtime
+    from custom_agents.task_context_runtime import sign_for_maintenance_owner
+
+    _record_first_user(world)
+    sent: list[tuple[object, str]] = []
+
+    async def _send_message(*, message, routing_key):
+        sent.append((message, routing_key))
+
+    async def _ensure_worker(*_args, **_kwargs):
+        return True
+
+    async def _cleanups(*_args, **_kwargs):
+        return ("Scratch ok.", "Outputs ok.")
+
+    async def _prune(*_args, **_kwargs):
+        return "Python envs ok."
+
+    async def _check_sched(*_args, **_kwargs):
+        return "Schedules ok."
+
+    monkeypatch.setattr(internal_improvement_runtime, "ensure_maintenance_worker", _ensure_worker)
+    monkeypatch.setattr(internal_improvement_runtime, "trusted_cleanups_for_occurrence", _cleanups)
+    monkeypatch.setattr(internal_improvement_runtime, "prune_python_envs_for_maintenance", _prune)
+    monkeypatch.setattr(internal_improvement_runtime, "check_schedules_for_maintenance", _check_sched)
+
+    lead = _team_lead(world, world.schedules)
+    lead.team_comms = SimpleNamespace(send_message=_send_message)
+    schedule = world.schedule.model_copy(update={"next_fire_at": "2026-12-05T12:00:00+00:00"})
+
+    assert asyncio.run(internal_improvement_runtime.enqueue_internal_improvement_job(lead, schedule.schedule_id, schedule))
+    [(envelope, _routing_key)] = sent
+    dispatch_ctx = _verified(envelope.msg_meta)
+    assert dispatch_ctx.root_task_id == envelope.msg_content.task_id
+    assert dispatch_ctx.person_id is None
+    assert scheduler_request_access(
+        sender=dispatch_ctx,
+        task_id=envelope.msg_content.task_id,
+        conversation_id=envelope.msg_meta.conversation_id,
+        from_permit=False,
+    ).allowed
+
+    review_meta = sign_for_maintenance_owner(
+        lead,
+        MessageMeta(gateway_context=GatewayContext(), requester_type=RequesterType.AGENT_REQUESTER),
+        task_id="worker_pool_review_1",
+        maintenance_schedule_id=schedule.schedule_id,
+    )
+    review_ctx = _verified(review_meta)
+    assert review_ctx.root_task_id == "worker_pool_review_1"
+    assert review_ctx.person_id == FIRST_USER
+    assert scheduler_request_access(
+        sender=review_ctx,
+        task_id="worker_pool_review_1",
+        conversation_id=review_meta.conversation_id,
+        from_permit=False,
+    ).allowed

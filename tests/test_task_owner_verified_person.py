@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.identity import ENV_VERIFY_KEYS
+from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.manager_control_runtime import _runtime_work_roots
@@ -84,15 +85,38 @@ def _lead(tmp_path: Path):
     return agent
 
 
-def _signed_for(person: str | None, *, claims: str | None) -> GatewayContext:
-    signed = context_signer().issue(team_id=TEAM, person_id=person, person_roles=("member",)) if person else None
+def _request_task(task_id: str) -> Task:
+    return Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question")
+
+
+def _signed_for(
+    person: str | None,
+    *,
+    claims: str | None,
+    task_id: str = "t1",
+    conversation_id: str | None = None,
+) -> GatewayContext:
+    task = _request_task(task_id)
+    conv_id = f"c_{task_id}" if conversation_id is None else conversation_id
+    signed = (
+        context_signer().issue(
+            team_id=TEAM,
+            person_id=person,
+            person_roles=("member",),
+            root_task_id=task.task_id,
+            conversation_id=conv_id,
+            context_id=request_context_id(task),
+        )
+        if person
+        else None
+    )
     return GatewayContext(canonical_user_id=claims, task_context=signed)
 
 
 async def _admit(agent, gateway_context: GatewayContext, *, task_id: str = "t1") -> None:
     await task_message_runtime._handle_task_request(
         agent,
-        Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question"),
+        _request_task(task_id),
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
         MessageMeta(
             conversation_id=f"c_{task_id}",

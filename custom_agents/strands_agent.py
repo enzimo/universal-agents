@@ -221,7 +221,13 @@ from custom_agents.context_engine import (
     TurnFinalizationRequest,
     build_context_engine_plugins,
 )
-from custom_agents.access_runtime import authorization_enabled, verified_meta_person_id
+from access_control.identity import IdentityRejected
+from custom_agents.access_runtime import (
+    authorization_enabled,
+    meta_has_signed_identity,
+    resolve_meta_identity_strict,
+    verified_meta_person_id,
+)
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
 from custom_agents.context_debug_dump import (
@@ -3862,17 +3868,60 @@ class UniversalAgent(BaseModel):
             )
             return
 
+        source_task_id = str(payload.get("task_id") or "").strip() or None
         gateway_context = None
         raw_gateway_context = payload.get("gateway_context")
         if isinstance(raw_gateway_context, dict):
             try:
                 gateway_context = GatewayContext.model_validate(raw_gateway_context)
-            except Exception:
-                gateway_context = None
+            except Exception as exc:
+                self._logger.warning(
+                    "[%s] Skipping memory review dispatch for %s because its saved gateway_context is invalid; "
+                    "leaving job queued for scheduled review. "
+                    "event=memory_review_context_rejected job_id=%s source_task_id=%s error=%s",
+                    self.id,
+                    getattr(review_job, "job_id", None),
+                    getattr(review_job, "job_id", None),
+                    source_task_id,
+                    exc,
+                )
+                return
+        if gateway_context is not None and meta_has_signed_identity(
+            MessageMeta(gateway_context=gateway_context)
+        ):
+            if not source_task_id:
+                self._logger.warning(
+                    "[%s] Skipping memory review dispatch for %s because source task_id is missing for a signed context; "
+                    "leaving job queued for scheduled review. "
+                    "event=memory_review_context_rejected job_id=%s reason=missing_source_task_id",
+                    self.id,
+                    getattr(review_job, "job_id", None),
+                    getattr(review_job, "job_id", None),
+                )
+                return
+            check_meta = MessageMeta(
+                conversation_id=payload.get("conversation_id"),
+                gateway_context=gateway_context,
+            )
+            try:
+                await asyncio.to_thread(resolve_meta_identity_strict, self, check_meta)
+            except (IdentityRejected, ValueError) as exc:
+                self._logger.warning(
+                    "[%s] Skipping memory review dispatch for %s because its signed context did not verify; "
+                    "leaving job queued for scheduled review. "
+                    "event=memory_review_context_rejected job_id=%s source_task_id=%s error=%s",
+                    self.id,
+                    getattr(review_job, "job_id", None),
+                    getattr(review_job, "job_id", None),
+                    source_task_id,
+                    exc,
+                )
+                return
         notification_instruction = memory_review_notification_instruction(
             self.memory_config
         )
         task = Task(
+            parent_task_id=source_task_id,
             task_type=MessageMetaType.REQUEST,
             problem_statement=(
                 "Review the queued memory job below. For conversation_window jobs, inspect the sliding "

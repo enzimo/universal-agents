@@ -562,7 +562,7 @@ async def test_memory_review_dispatch_is_fire_and_forget() -> None:
     envelope = call.kwargs["message"]
     assert call.kwargs["routing_key"] == "team_test_MemReviewAgent"
     assert call.kwargs["ttl_seconds"] == 600.0
-    assert envelope.msg_content.parent_task_id is None
+    assert envelope.msg_content.parent_task_id == "task_source"
     assert envelope.msg_meta.requester_type == RequesterType.AGENT_REQUESTER
     assert envelope.msg_meta.is_response_requested is False
     assert envelope.msg_header.from_agent_id == "agent_team"

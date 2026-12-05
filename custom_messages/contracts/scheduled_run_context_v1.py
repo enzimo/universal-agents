@@ -40,6 +40,7 @@ class ScheduledRunContextRefusal(StrEnum):
     CLAIM_NOT_HELD = "claim_not_held"  # the requesting agent does not hold this claim (or it expired)
     SCHEDULE_STOPPED = "schedule_stopped"  # paused, turned off or past its end after it was claimed
     SCHEDULED_JOB_MISMATCH = "scheduled_job_mismatch"  # the schedule the context would name differs from the row's
+    TASK_ID_MISMATCH = "task_id_mismatch"  # the requested task id is not the claimed occurrence's task id
     HEARTBEAT_ITEM_NOT_FOUND = "heartbeat_item_not_found"  # no such item of this heartbeat schedule
     OWNER_INACTIVE = "owner_inactive"  # the schedule's person is disabled or removed
     CHECK_FAILED = "check_failed"  # reading the schedule or the team's people failed
@@ -63,6 +64,11 @@ class ScheduledRunContextRequestV1(_RunContextContract):
         min_length=1,
         max_length=240,
         description="The schedule the signed context names; for a heartbeat item, the item id.",
+    )
+    task_id: str = Field(
+        min_length=1,
+        max_length=240,
+        description="The task id the signed context binds as root_task_id.",
     )
     conversation_id: Optional[str] = Field(default=None, max_length=240)
     heartbeat_item_id: Optional[str] = Field(

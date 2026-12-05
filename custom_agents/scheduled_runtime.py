@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable, Optional
 from access_control.ownership import PRIVATE_UPDATE, objective_access
 from custom_agents.access_runtime import resolve_meta_identity, verified_meta_person_id
 from custom_agents.knowledge_curation_runtime import prepare_knowledge_curation_schedule
+from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.schedule_permits import maybe_renew_schedule_permits, sign_system_run
 from custom_agents.scheduled_run_contexts import ScheduledRun, sign_scheduled_run
 from custom_agents.scheduled_run_failures import report_failing_scheduled_runs
@@ -74,7 +75,7 @@ from custom_agents.schedule_management import (
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
@@ -751,16 +752,10 @@ async def _prepared_heartbeat_run(
         )
         return None
 
-    from custom_messages.contracts.schedule_worker_v1 import occurrence_identity
-
-    # Persisted launchers always have a due time. A directly constructed
-    # launcher has only its creation time, which still identifies that fire.
-    occurrence_id = occurrence_identity(
-        f"{scheduled_message.schedule_id}:{item.heartbeat_item_id}",
-        scheduled_message.next_fire_at or scheduled_message.created_at,
-    )
+    task_id = occurrence_task_id(scheduled_message, heartbeat_item_id=item.heartbeat_item_id)
+    assert task_id is not None
     task = Task(
-        task_id=f"task_{occurrence_id}",
+        task_id=task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=item.instruction,
     )
@@ -826,6 +821,7 @@ async def _signed_heartbeat_runs(
             claim_token,
             item.heartbeat_item_id,
             run.owner,
+            run.task.task_id,
             heartbeat_item_id=item.heartbeat_item_id,
         )
         if not await sign_scheduled_run(agent, run.meta, signing):
@@ -1303,10 +1299,13 @@ def _fired_task(
     task.problem_statement = _append_schedule_memory_context(
         task.problem_statement, scheduled_message
     )
-    if is_recurring_schedule(scheduled_message) and task.parent_task_id is None:
-        task.task_id = new_id("task_id")
     if schedule_admission is not None:
         task.task_id = schedule_admission.task_id
+    else:
+        deterministic_task_id = occurrence_task_id(scheduled_message)
+        task.task_id = (
+            deterministic_task_id if deterministic_task_id is not None else new_id("task_id")
+        )
     return task
 
 
@@ -1470,10 +1469,10 @@ def _runs_for_nobody(scheduled_message: ScheduledMessage) -> bool:
     return spec is not None and spec.system_work
 
 
-def _sign_for_nobody(agent: Any, meta: Any, schedule_id: str) -> bool:
+def _sign_for_nobody(agent: Any, meta: Any, schedule_id: str, *, root_task_id: str | None = None) -> bool:
     """Sign a run as system work for no person; False (logged) when nothing could sign it."""
 
-    sign_system_run(agent, meta, schedule_id=schedule_id)
+    sign_system_run(agent, meta, schedule_id=schedule_id, root_task_id=root_task_id)
     gateway_context = getattr(meta, "gateway_context", None)
     if getattr(gateway_context, "task_context", None) or getattr(gateway_context, "schedule_run", None):
         return True
@@ -1532,14 +1531,40 @@ async def _enqueue_owner_run(
     # A kind whose runs work for no person (system schedule table,
     # ``system_work``) is signed as system work instead.
     if for_nobody:
-        if not await asyncio.to_thread(_sign_for_nobody, agent, internal_meta, scheduled_job_id):
+        if not await asyncio.to_thread(
+            _sign_for_nobody, agent, internal_meta, scheduled_job_id, root_task_id=task.task_id
+        ):
             return False
     elif not await sign_scheduled_run(
         agent,
         internal_meta,
-        ScheduledRun(scheduled_message, claim_token, scheduled_job_id, owner),
+        ScheduledRun(scheduled_message, claim_token, scheduled_job_id, owner, task.task_id),
     ):
         return False
+    # Persist the newly signed gateway_context onto the turn that
+    # _with_conversation recorded before signing, so parented lookups from
+    # workers and after TeamLead completes the run see the real run context.
+    signed_gateway_context = getattr(internal_meta, "gateway_context", None)
+    conversation_store = getattr(agent, "_conversation_store", None)
+    if (
+        task.parent_task_id is None
+        and not is_aar_review_schedule
+        and conversation_store is not None
+        and signed_gateway_context is not None
+        and hasattr(conversation_store, "update_turn_gateway_context")
+    ):
+        payload = (
+            signed_gateway_context.model_dump(mode="json")
+            if hasattr(signed_gateway_context, "model_dump")
+            else dict(signed_gateway_context)
+        )
+        await agent.task_manager.operations_runtime.run(
+            partial(
+                conversation_store.update_turn_gateway_context,
+                task_id=task.task_id,
+                gateway_context=payload,
+            )
+        )
     if await _coalesce_scheduled_fire_if_active(
         agent,
         scheduled_job_id,

@@ -319,16 +319,18 @@ class GatewayRequestContextService:
         """The gateway context for one message to the team.
 
         ``root_task_id``, ``conversation_id`` and ``context_id`` go into the
-        signed context for messages bound to one task: the new request itself,
-        each guidance message sent to it (with or without files), and each
-        answer to a question, which names the task that asked
-        (``clarification``). ``context_id`` binds the context to that one
-        message (``access_control.ownership.request_context_id``,
-        ``steering_context_id``, ``answer_context_id``). The lead accepts
-        top-level guidance (``access_control.ownership.task_guidance_access``)
+        signed context for messages bound to one task: each new top-level
+        request or automation message, each guidance message sent to a task
+        (with or without files), and each answer to a question, which names the
+        task that asked (``clarification``). ``context_id`` binds the context
+        to that one message (``access_control.ownership.request_context_id``,
+        ``automation_context_id``, ``steering_context_id``,
+        ``answer_context_id``). The runtime admits a gateway-signed top-level
+        request (``access_control.ownership.task_request_access``), accepts
+        top-level guidance (``access_control.ownership.task_guidance_access``),
         and keeps sent files (``access_control.ownership.sent_files_access``)
-        only when the context names that task and its conversation and has that
-        id.
+        only when the context names that task and its conversation and carries
+        the matching id.
         """
 
         canonical_user_id = self.canonical_user_id(route)

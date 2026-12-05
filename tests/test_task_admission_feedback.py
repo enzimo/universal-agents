@@ -46,6 +46,7 @@ def _request(task_id):
 async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes(
     tmp_path, monkeypatch, paused,
 ):
+    from access_control.ownership import request_context_id
     from custom_agents.manager_control_runtime import _runtime_work_roots
     from custom_agents.pending_work_runtime import close_pending_work
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -58,7 +59,12 @@ async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes
     monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
     task, header, meta = _request("new-thread")
     meta.gateway_context.task_context = context_signer().issue(
-        team_id=agent.team_id, person_id="alice", person_roles=("member",),
+        team_id=agent.team_id,
+        person_id="alice",
+        person_roles=("member",),
+        root_task_id=task.task_id,
+        conversation_id=meta.conversation_id,
+        context_id=request_context_id(task),
     )
     header.to_routing_path = agent.id
     envelope = MessageEnvelope(msg_content=task, msg_header=header, msg_meta=meta)

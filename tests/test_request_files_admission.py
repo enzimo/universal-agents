@@ -15,8 +15,10 @@ Each test admits Ann's request through the real admission path
 conversation store on SQLite and on PostgreSQL (``LIVE_TEST_POSTGRES_DSN``, a
 schema of its own per test), and reads the stored records back. Covers:
 
-- a request the gateway signed before the update (its context names no task)
-  keeps no file, and its turn is saved as not knowing its request's files;
+- a request with an unbound gateway context (its context names no task) is
+  refused at top-level admission;
+- a request whose file is dropped at admission (outside the upload folders)
+  saves its turn as not knowing its request's files;
 - of a request's two files, one outside the upload folders is dropped from
   the task, its turn, its own files and a default delegation alike;
 - the count of dropped files is saved with the task when it is admitted, so it
@@ -184,31 +186,52 @@ def _files_section(agent: Any, task_id: str = TASK) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_request_signed_before_the_update_keeps_no_file_and_its_turn_does_not_know_them(
+async def test_a_request_signed_before_the_update_is_refused_at_admission(
     tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """An unbound gateway context (no root_task_id or request context id) is refused at admission."""
+
     agent = _lead(tmp_path, layout, storage)
     photo = _upload(layout, "photo.png")
 
-    with caplog.at_level(logging.INFO, logger="custom_agents.conversation_attachments"):
+    with caplog.at_level(logging.WARNING):
         await _admit_signed_before_the_update(agent, [photo])
 
+    assert agent.task_manager.get_task_info(TASK) is None
+    assert _turn(agent) is None
+    assert any(
+        f"event=task_request_context_rejected task_id={TASK}" in record.getMessage()
+        and "reason=context_names_no_task" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_dropped_files_records_unrecorded_turn_for_later_turns(
+    tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When admission drops a request file (here, outside trusted upload folders), both the task
+    and later turns in the conversation see that the turn's files were not all accepted."""
+
+    agent = _lead(tmp_path, layout, storage)
+    outside = _outside(layout)
+
+    with caplog.at_level(logging.INFO, logger="custom_agents.conversation_attachments"):
+        await _admit(agent, task_id=TASK, text="What is in it?", attachments=[outside])
+
     info = agent.task_manager.get_task_info(TASK)
-    assert info.owner_person_id == ANN  # the request itself is admitted
+    assert info.owner_person_id == ANN
     assert info.task.attachments == []
     turn = _turn(agent)
     assert (turn["attachments"], turn["attachments_recorded"]) == ([], False)
-    # The count is saved with the task when it is admitted, before any turn runs.
     assert _not_kept_counts(info.task) == [1]
     assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
     assert any(f"event=request_files_not_kept task_id={TASK}" in record.getMessage() for record in caplog.records)
-    # The request's own prompt says a file was sent but not accepted.
     assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
-    # A later request in the conversation finds that turn among those whose request files are not all known.
     await _admit(agent, task_id=FOLLOW_UP, text="What was in the photo?", attachments=[])
     later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent._conversation_store)
     assert later.last_unrecorded_turn() == turn["turn_index"]
-    assert later.find([photo.attachment_id]) == ([], [photo.attachment_id])
+    assert later.find([outside.attachment_id]) == ([], [outside.attachment_id])
     follow_up = _files_section(agent, FOLLOW_UP)
     assert follow_up.splitlines()[-1] == UNRECORDED_TURNS_NOTE.format(turn=turn["turn_index"])
     assert "were not accepted, so they are not listed" not in follow_up  # that line is for the request itself

@@ -822,7 +822,7 @@
           "type": "array"
         },
         "automation_id": {
-          "description": "Stable automation identifier for this event lineage.",
+          "description": "Unique per-event automation identifier; admission derives the synthetic task id from this value, so callers must generate a fresh automation_id for each distinct automation event.",
           "title": "Automation Id",
           "type": "string"
         },
@@ -6193,6 +6193,7 @@
         "claim_not_held",
         "schedule_stopped",
         "scheduled_job_mismatch",
+        "task_id_mismatch",
         "heartbeat_item_not_found",
         "owner_inactive",
         "check_failed"
@@ -6349,6 +6350,13 @@
           "title": "Schema Version",
           "type": "integer"
         },
+        "task_id": {
+          "description": "The task id the signed context binds as root_task_id.",
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Task Id",
+          "type": "string"
+        },
         "team_id": {
           "maxLength": 240,
           "minLength": 1,
@@ -6362,7 +6370,8 @@
         "agent_id",
         "schedule_id",
         "claim_token",
-        "scheduled_job_id"
+        "scheduled_job_id",
+        "task_id"
       ],
       "title": "ScheduledRunContextRequestV1",
       "type": "object"

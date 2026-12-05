@@ -129,7 +129,11 @@ class AutomationMessage(BaseModel):
     """
 
     automation_id: str = Field(
-        description="Stable automation identifier for this event lineage."
+        description=(
+            "Unique per-event automation identifier; admission derives the synthetic "
+            "task id from this value, so callers must generate a fresh automation_id "
+            "for each distinct automation event."
+        )
     )
     message_class: Literal["AutomationMessage"] = Field(
         default="AutomationMessage", description="Automation Message"

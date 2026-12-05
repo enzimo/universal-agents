@@ -309,6 +309,13 @@ class ConversationRepository(Protocol):
         delivered_at: Optional[str] = None,
     ) -> Optional[dict[str, Any]]: ...
 
+    def update_turn_gateway_context(
+        self,
+        *,
+        task_id: str,
+        gateway_context: dict[str, Any],
+    ) -> bool: ...
+
     def list_conversations(
         self,
         *,
@@ -1401,6 +1408,27 @@ class _RelationalConversationRepository:
             )
             conn.commit()
         return self.get_turn_by_task_id(task_id)
+
+    def update_turn_gateway_context(
+        self,
+        *,
+        task_id: str,
+        gateway_context: dict[str, Any],
+    ) -> bool:
+        """Persist a signed ``gateway_context`` onto an existing conversation turn."""
+
+        now_ts = utc_now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE conversation_task_links
+                SET gateway_context_json = {self._dialect.bind}, updated_at = {self._dialect.bind}
+                WHERE task_id = {self._dialect.bind}
+                """,
+                (json.dumps(gateway_context or {}), now_ts, task_id),
+            )
+            conn.commit()
+            return bool(getattr(cursor, "rowcount", 0))
 
     def update_turn_delivery(
         self,

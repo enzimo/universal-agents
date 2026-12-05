@@ -35,8 +35,10 @@ from pathlib import Path
 import pytest
 
 from access_control.identity import ENV_VERIFY_KEYS, ISSUER_SCHEDULER
+from access_control.ownership import scheduler_request_access
 from custom_agents import access_runtime, scheduled_run_contexts
 from custom_agents.heartbeat_store import HeartbeatStore
+from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.scheduled_run_contexts import (
     answer_run_context_request,
     asks_manager,
@@ -109,18 +111,25 @@ def test_the_manager_signs_a_workers_claimed_run_and_its_tool_calls_are_allowed(
 
     assert deadlines == {}, "the run was accepted"
     requests = [content for _subject, content in world.bus.published if isinstance(content, ScheduledRunContextRequestV1)]
-    assert [(request.agent_id, request.schedule_id, request.scheduled_job_id) for request in requests] == [
-        (WORKER_ID, SCHEDULE_ID, SCHEDULE_ID)
+    run = queued_run(world)
+    assert [(request.agent_id, request.schedule_id, request.scheduled_job_id, request.task_id) for request in requests] == [
+        (WORKER_ID, SCHEDULE_ID, SCHEDULE_ID, run.task.task_id)
     ]
     assert "event=scheduled_run_context_signed" in caplog.text
-    run = queued_run(world)
     context = run_context(run)
-    assert (context.issuer, context.person_id, context.person_roles, context.schedule_id) == (
+    assert (context.issuer, context.person_id, context.person_roles, context.schedule_id, context.root_task_id) == (
         ISSUER_SCHEDULER,
         ANN,
         ("member",),
         SCHEDULE_ID,
+        run.task.task_id,
     )
+    assert scheduler_request_access(
+        sender=context,
+        task_id=run.task.task_id,
+        conversation_id=run.meta.conversation_id,
+        from_permit=False,
+    ).allowed
     assert claim_row(world) == (None, None), "the fire advanced the schedule and ended the claim"
 
     agent = access_agent(world, run)
@@ -184,8 +193,10 @@ def test_a_claim_held_by_another_agent_is_refused(world, caplog) -> None:
 
 def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world, caplog) -> None:
     record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
+    saved = save_schedule(world)
     claimed = claim(world)
+    expected_task_id = occurrence_task_id(saved)
+    assert expected_task_id is not None
     request = ScheduledRunContextRequestV1(
         request_id="run_context_1",
         team_id=TEAM,
@@ -193,6 +204,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id=SCHEDULE_ID,
+        task_id=expected_task_id,
     )
 
     with caplog.at_level(logging.WARNING, logger="custom_agents.scheduled_run_contexts"):
@@ -202,6 +214,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
 
     assert (reply.task_context, reply.refusal) == (None, ScheduledRunContextRefusal.SENDER_MISMATCH)
     assert honest.task_context is not None and honest.refusal is None
+    assert honest.task_context.context.root_task_id == expected_task_id
     assert keyless.refusal is ScheduledRunContextRefusal.SIGNER_MISSING, "a manager without the key says so"
     assert "reason=sender_mismatch" in caplog.text and "sender=worker_2" in caplog.text
 
@@ -209,10 +222,12 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
 @pytest.mark.parametrize("standing", [PersonStanding.DISABLED, PersonStanding.REMOVED])
 def test_the_manager_refuses_a_run_for_a_disabled_or_removed_owner(world, caplog, standing) -> None:
     record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
+    saved = save_schedule(world)
     claimed = claim(world)
     # Ann leaves after the worker checked her standing and before the manager signs.
     record_ann(world, standing, ())
+    expected_task_id = occurrence_task_id(saved)
+    assert expected_task_id is not None
     request = ScheduledRunContextRequestV1(
         request_id="run_context_2",
         team_id=TEAM,
@@ -220,6 +235,7 @@ def test_the_manager_refuses_a_run_for_a_disabled_or_removed_owner(world, caplog
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id=SCHEDULE_ID,
+        task_id=expected_task_id,
     )
 
     with caplog.at_level(logging.INFO):
@@ -240,11 +256,77 @@ def test_the_manager_refuses_a_context_that_names_another_schedule(world) -> Non
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id="sched_someone_elses",
+        task_id="task_run_3",
     )
 
     reply = asyncio.run(answer_run_context_request(world.manager, request, sender=WORKER_ID, signer=world.signer))
 
     assert reply.refusal is ScheduledRunContextRefusal.SCHEDULED_JOB_MISMATCH
+
+
+def test_the_manager_refuses_a_task_id_that_is_not_the_claimed_occurrence(world, caplog) -> None:
+    """F3: a claim holder cannot ask the manager to sign contexts for arbitrary task ids."""
+
+    record_ann(world, PersonStanding.ACTIVE, ("member",))
+    saved = save_schedule(world)
+    claimed = claim(world)
+    forged = ScheduledRunContextRequestV1(
+        request_id="run_context_forged_tid",
+        team_id=TEAM,
+        agent_id=WORKER_ID,
+        schedule_id=SCHEDULE_ID,
+        claim_token=claimed["claim_token"],
+        scheduled_job_id=SCHEDULE_ID,
+        task_id="task_arbitrary_forged_1",
+    )
+    with caplog.at_level(logging.WARNING, logger="custom_agents.scheduled_run_contexts"):
+        refused = asyncio.run(answer_run_context_request(world.manager, forged, sender=WORKER_ID, signer=world.signer))
+    assert (refused.task_context, refused.refusal) == (None, ScheduledRunContextRefusal.TASK_ID_MISMATCH)
+    assert "reason=task_id_mismatch" in caplog.text
+    honest = forged.model_copy(
+        update={"request_id": "run_context_honest_tid", "task_id": occurrence_task_id(saved)}
+    )
+    ok = asyncio.run(answer_run_context_request(world.manager, honest, sender=WORKER_ID, signer=world.signer))
+    assert ok.task_context is not None and ok.refusal is None
+    assert ok.task_context.context.root_task_id == honest.task_id
+
+    # Heartbeat items enforce the same deterministic occurrence task_id check.
+    heartbeats = HeartbeatStore(db_path=world.db_path, storage_settings=world.tasks.storage_settings)
+    heartbeats.upsert_source(source_id="hb_check", title="Checks")
+    item = heartbeats.add_item(source_id="hb_check", title="Check", instruction="Check", conversation_id="conv_hb")
+    hb_sched = save_schedule(world, schedule_id="sched_hb_check", heartbeat_source_id="hb_check")
+    hb_claim = world.store.claim_next_due(
+        claimer_agent_id=WORKER_ID,
+        claimer_named_agent_type="WebResearchAgent",
+        claimer_team_id=TEAM,
+        exclude_schedule_ids=(SCHEDULE_ID,),
+    )
+    assert hb_claim is not None
+    hb_forged = ScheduledRunContextRequestV1(
+        request_id="run_context_hb_forged",
+        team_id=TEAM,
+        agent_id=WORKER_ID,
+        schedule_id=hb_sched.schedule_id,
+        claim_token=hb_claim["claim_token"],
+        scheduled_job_id=item.heartbeat_item_id,
+        task_id="task_hb_forged",
+        heartbeat_item_id=item.heartbeat_item_id,
+    )
+    hb_refused = asyncio.run(
+        answer_run_context_request(world.manager, hb_forged, sender=WORKER_ID, signer=world.signer)
+    )
+    assert (hb_refused.task_context, hb_refused.refusal) == (None, ScheduledRunContextRefusal.TASK_ID_MISMATCH)
+    hb_honest = hb_forged.model_copy(
+        update={
+            "request_id": "run_context_hb_honest",
+            "task_id": occurrence_task_id(hb_sched, heartbeat_item_id=item.heartbeat_item_id),
+        }
+    )
+    hb_ok = asyncio.run(
+        answer_run_context_request(world.manager, hb_honest, sender=WORKER_ID, signer=world.signer)
+    )
+    assert hb_ok.task_context is not None and hb_ok.refusal is None
+    assert hb_ok.task_context.context.root_task_id == hb_honest.task_id
 
 
 def test_a_refusal_releases_the_claim_so_the_schedule_is_retried(world, caplog) -> None:
@@ -423,8 +505,43 @@ def test_an_agent_with_the_key_signs_locally_and_sends_nothing(world, monkeypatc
 
     assert asyncio.run(scenario()) == {}
     assert world.bus.published == []
-    context = run_context(queued_run(world))
-    assert (context.issuer, context.person_id, context.person_roles) == (ISSUER_SCHEDULER, ANN, ("member",))
+    run = queued_run(world)
+    context = run_context(run)
+    assert (context.issuer, context.person_id, context.person_roles, context.root_task_id) == (
+        ISSUER_SCHEDULER,
+        ANN,
+        ("member",),
+        run.task.task_id,
+    )
+    assert scheduler_request_access(
+        sender=context,
+        task_id=run.task.task_id,
+        conversation_id=run.meta.conversation_id,
+        from_permit=False,
+    ).allowed
+
+
+def test_worker_rejects_manager_reply_bound_to_another_task_id(world) -> None:
+    record_ann(world, PersonStanding.ACTIVE, ("member",))
+    schedule = save_schedule(world)
+    wrong_task_signed = world.signer.issue(
+        team_id=TEAM,
+        person_id=ANN,
+        person_roles=("member",),
+        schedule_id=SCHEDULE_ID,
+        root_task_id="task_someone_elses",
+    )
+    run = scheduled_run_contexts.ScheduledRun(
+        schedule=schedule,
+        claim_token="claim_1",
+        scheduled_job_id=SCHEDULE_ID,
+        owner=scheduled_run_contexts.run_owner(world.worker, schedule.payload_meta),
+        task_id="task_expected",
+    )
+    assert (
+        scheduled_run_contexts._reply_problem(world.worker, wrong_task_signed, run)
+        == scheduled_run_contexts.NOT_STARTED_REPLY_MISMATCH
+    )
 
 
 # -- heartbeat items ------------------------------------------------------------------
@@ -445,11 +562,63 @@ def test_each_heartbeat_item_is_signed_by_the_manager_for_that_item(world) -> No
         return await fire(world, claim(world))
 
     assert asyncio.run(scenario()) == {}
+    runs = queued(world)
     signed = {
-        run_context(info).schedule_id: (run_context(info).person_id, run_context(info).conversation_id)
-        for info in queued(world)
+        run_context(info).schedule_id: (
+            run_context(info).person_id,
+            run_context(info).conversation_id,
+        )
+        for info in runs
     }
     assert signed == {item.heartbeat_item_id: (ANN, item.conversation_id) for item in items}
+    for info in runs:
+        ctx = run_context(info)
+        assert ctx.root_task_id == info.task.task_id
+        assert scheduler_request_access(
+            sender=ctx,
+            task_id=info.task.task_id,
+            conversation_id=info.meta.conversation_id,
+            from_permit=False,
+        ).allowed
+
+
+def test_fired_task_shares_occurrence_task_id(world) -> None:
+    from custom_agents.schedule_occurrences import prepare_occurrence
+    from custom_agents.scheduled_runtime import _fired_task
+
+    base = save_schedule(world)
+    one_off = base.model_copy(
+        update={
+            "claim_named_agent_type": None,
+            "claim_agent_id": None,
+            "interval_ms": None,
+            "repeat_count": 1,
+        }
+    )
+    assert occurrence_task_id(one_off) == one_off.payload.task_id
+    assert _fired_task(one_off, None).task_id == occurrence_task_id(one_off)
+
+    child_recurring = base.model_copy(
+        update={
+            "claim_named_agent_type": None,
+            "claim_agent_id": None,
+            "payload": base.payload.model_copy(update={"parent_task_id": "task_parent_1"}),
+        }
+    )
+    assert occurrence_task_id(child_recurring) == child_recurring.payload.task_id
+    assert _fired_task(child_recurring, None).task_id == occurrence_task_id(child_recurring)
+
+    parentless_recurring = base.model_copy(
+        update={"claim_named_agent_type": None, "claim_agent_id": None}
+    )
+    assert occurrence_task_id(parentless_recurring) is None
+    fired_parentless = _fired_task(parentless_recurring, None)
+    assert fired_parentless.task_id != parentless_recurring.payload.task_id
+
+    admission = prepare_occurrence(world.worker, base, "claim_tok_1")
+    assert admission is not None
+    assert admission.task_id == occurrence_task_id(base)
+    assert _fired_task(base, admission).task_id == admission.task_id
 
 
 # -- over a live NATS server ------------------------------------------------------------

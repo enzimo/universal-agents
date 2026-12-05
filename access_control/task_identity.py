@@ -35,6 +35,42 @@ runtime-managed schedule whose kind the system schedule table marks
 ``system_work`` (``custom_messages.system_schedules``; today the
 internal-improvement maintenance of a built-in system agent).
 
+Top-level task admission (``parent_task_id is None``) builds on
+``resolve_task_identity`` with binding checks in ``access_control.ownership``:
+
+- A gateway-signed context (``issuer == "gateway"``) must satisfy
+  ``task_request_access``: ``root_task_id`` equals the task id,
+  ``conversation_id`` matches (both ``None`` allowed before a conversation
+  exists), and ``context_id`` equals ``request_context_id(task)`` (or
+  ``automation_context_id(message)`` for an ``AutomationMessage``).
+- A manager-signed scheduler context (``issuer == "scheduler"``,
+  ``SignedTaskContextV1``) must satisfy ``scheduler_request_access`` with
+  ``from_permit=False``: non-empty ``root_task_id == task_id`` and matching
+  ``conversation_id``. This applies to system work (``person_id is None``) as
+  well, and is checked strictly before ``sign_system_escalation`` re-signs any
+  maintenance escalation for the schedule's owner.
+- A schedule permit run identity (``ScheduleRunIdentityV1``) is the one
+  documented exception to per-task ``root_task_id`` binding
+  (``from_permit=True``): permits are signed once per schedule for 30 days and
+  cannot bind per-task ids. A permit run's ``conversation_id`` is not covered
+  by the permit signature, so comparing it with ``meta.conversation_id`` only
+  checks consistency; a permit's real limits are the live schedule check, the
+  active owner check in ``resolve_task_identity``, and the person-ownership
+  check on the conversation (``conversation_continuation``), meaning a stolen
+  permit can start top-level tasks as the schedule's owner in any of that
+  owner's conversations or with no conversation. Permit-only escalations are
+  never accepted for re-signing by ``sign_system_escalation``.
+- Invalid or mismatched signed contexts are refused at admission rather than
+  downgraded to ownerless work. On TeamLead, parented tasks
+  (``parent_task_id is not None``) carrying a signed context or schedule run
+  are strictly verified and matched against TeamLead's admitted parent record
+  (or worker-claimed scheduled run record, or a bound manager-signed
+  maintenance escalation whose parent is on record in TeamLead's
+  task/conversation store or ``worker_records``). Worker-side parented subtask lineage checks and agent-to-agent
+  delegation authentication remain outside this boundary: workers accept
+  subtasks carrying a valid signed context unchanged from the parent and rely
+  on ``resolve_task_identity`` and ``AccessService`` scoping.
+
 This module reads the schedule row straight from storage
 (``StoredScheduleFacts``) so the broker, which runs no agents, can check run
 identities too.

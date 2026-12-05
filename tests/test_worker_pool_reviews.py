@@ -237,7 +237,7 @@ async def _review_instructions(monkeypatch, details: dict) -> str:
     )
     captured: dict = {}
 
-    async def admit(*, task_request, msg_header, msg_meta) -> None:
+    async def admit(*, task_request, msg_header, msg_meta, **_kwargs) -> None:
         captured["task"] = task_request
 
     agent = SimpleNamespace(id="lead", name="lead", team_id="team", _handle_task_request=admit)

@@ -279,6 +279,25 @@ def _report_person_claim(
         )
 
 
+def report_verified_person_claim(
+    agent: Any,
+    meta: Any,
+    *,
+    verified_person_id: str | None,
+    unverified_reason: object | None = None,
+    context_id: str | None = None,
+) -> None:
+    """Log when the person a message names differs from its verified identity."""
+
+    _report_person_claim(
+        agent,
+        meta,
+        verified_person_id=verified_person_id,
+        unverified_reason=unverified_reason,
+        context_id=context_id,
+    )
+
+
 def verified_person_id(agent: Any) -> str | None:
     """The person the active task works for, taken from its signed context only.
 
@@ -704,6 +723,46 @@ def verified_task_context(agent: Any, access: RuntimeAccess | None = None) -> Ta
         return _active_identity(agent, access)
     except (IdentityRejected, ValueError):
         return None
+
+
+@dataclass(frozen=True)
+class ResolvedMetaIdentity:
+    """Verified identity carried by a message meta, plus whether it came from a schedule permit."""
+
+    context: TaskContextV1
+    from_permit: bool
+
+
+def meta_has_signed_identity(meta: Any) -> bool:
+    """Whether ``meta.gateway_context`` carries a signed task context or a schedule run identity."""
+
+    gateway_context = getattr(meta, "gateway_context", None)
+    return (
+        getattr(gateway_context, "task_context", None) is not None
+        or getattr(gateway_context, "schedule_run", None) is not None
+    )
+
+
+def resolve_meta_identity_strict(agent: Any, meta: Any) -> ResolvedMetaIdentity | None:
+    """Strictly verify the signed context or schedule run identity carried by ``meta``.
+
+    Returns ``None`` only when ``meta`` carries neither ``task_context`` nor
+    ``schedule_run`` (skipping ``runtime_access`` for unsigned tasks). When
+    either field is present, verifies it via ``resolve_task_identity`` and
+    derives ``from_permit`` directly from ``gateway_context.schedule_run is not None``
+    so no caller picks the permit flag by hand. Raises ``IdentityRejected`` or
+    ``ValueError`` when the carried identity is forged, expired, malformed, or
+    fails live schedule/owner checks; storage and ``RuntimeError`` infrastructure
+    failures propagate so transport redelivery can retry them.
+    """
+
+    if not meta_has_signed_identity(meta):
+        return None
+    gateway_context = getattr(meta, "gateway_context", None)
+    schedule_run = getattr(gateway_context, "schedule_run", None)
+    context = _resolve_meta(runtime_access(agent), meta)
+    # resolve_task_identity refuses a message carrying both task_context and schedule_run.
+    return ResolvedMetaIdentity(context=context, from_permit=schedule_run is not None)
 
 
 def resolve_meta_identity(agent: Any, meta: Any) -> TaskContextV1 | None:
@@ -1177,22 +1236,26 @@ __all__ = [
     "authorization_enabled",
     "AuthorizationOff",
     "DEFERRED_CONSUME_FUNCTIONS",
+    "ResolvedMetaIdentity",
     "RuntimeAccess",
     "agent_principal",
     "decide_call",
     "decide_call_and_claim_change",
     "decide_held_change",
     "decided_elsewhere",
+    "meta_has_signed_identity",
     "observe_in_tool_decisions",
     "refusal_text",
     "register_task_access_cleanup",
     "remember_call_decisions",
+    "report_verified_person_claim",
     "request_id_of",
+    "resolve_meta_identity",
+    "resolve_meta_identity_strict",
     "runtime_access",
     "runtime_requests",
     "send_access_notice",
     "send_runtime_notice_once",
-    "resolve_meta_identity",
     "task_access",
     "task_person",
     "tool_call_identity_key",
