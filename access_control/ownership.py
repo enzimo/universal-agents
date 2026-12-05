@@ -37,14 +37,44 @@ task's prompt. The files earlier turns received follow the same rule
 (``conversation_files_access``): a task lists and opens them only while it
 works for the conversation's person.
 
+Whether a new top-level request is admitted as a person's work is decided by
+``task_request_access`` (for gateway-issued contexts) and
+``scheduler_request_access`` (for scheduler-issued contexts and schedule
+permits). For a gateway-signed top-level request, the gateway must vouch that
+it sent that exact request (``root_task_id == task.task_id``, matching
+``conversation_id``, allowing both ``None`` before a conversation exists, and
+``context_id`` equal to ``request_context_id(task)`` or
+``automation_context_id(message)``). ``request_context_id`` digests
+``task_id``, ``problem_statement``, ``replied_message`` and ``attachments``;
+non-user-input fields on a top-level gateway ``Task`` (such as ``task_plan``
+or ``execution_digest``) are refused at admission instead of hashed. For a
+manager-signed scheduler context, ``scheduler_request_access`` requires
+``root_task_id == task.task_id`` and matching ``conversation_id``; permit-backed
+worker schedule runs (``ScheduleRunIdentityV1``, ``from_permit=True``) are the
+one documented exception because a permit is signed once per schedule and
+cannot bind per-task ids, so it is scoped live by its schedule, active owner
+and matching ``conversation_id``.
+
+On TeamLead, a parented task (``parent_task_id is not None``) carrying a
+signed context or schedule run is strictly verified and matched against
+TeamLead's admitted parent record (or worker-claimed scheduled run record, or
+a bound manager-signed maintenance system-work context with
+``root_task_id == parent_task_id`` before re-signing — never permit-only).
+Worker-side parent checks and agent-to-agent delegation authentication remain
+outside this boundary: workers accept subtasks carrying a valid signed context
+unchanged from the parent and rely on ``resolve_task_identity`` and
+``AccessService`` scoping rather than checking parent-task lineage on the
+worker.
+
 Which files become a task's and its conversation's in the first place is
 decided by ``sent_files_access``, and whether a top-level task accepts a
 proactive guidance message at all (with or without files) is decided by
 ``task_guidance_access``: the gateway must vouch that it sent that exact
 message for that task, in that conversation, for that person, with a signed
 context bound to that one message (``request_context_id``,
-``steering_context_id``, ``answer_context_id``; see their docstrings for why a
-context another agent process holds or overheard cannot pass). Work done for
+``automation_context_id``, ``steering_context_id``, ``answer_context_id``; see
+their docstrings for why a context another agent process holds or overheard
+cannot pass). Work done for
 a request (a plan step, an isolated recovery task, work the team lead does
 for an escalation) shares the request's files only when both work for the
 same person (``request_files_access``), and the files people's answers bring
@@ -72,10 +102,11 @@ from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 from access_control.entities import AGENT_ROLE_SYSTEM
-from access_control.identity import ISSUER_GATEWAY
+from access_control.identity import ISSUER_GATEWAY, ISSUER_SCHEDULER
 from access_control.people import is_administrator, normalized_roles
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.schedule_v1 import AutomationMessage
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 
 logger = logging.getLogger(__name__)
@@ -109,17 +140,18 @@ WORKSPACE_FILE_READ = "tool.file.read"  # the gateway's workspace browser
 _CREATABLE = frozenset(
     {RESOURCE_USER_MEMORY, RESOURCE_TEAM_MEMORY, RESOURCE_KNOWLEDGE_PERSONAL_PAGE, RESOURCE_KNOWLEDGE_TEAM_PAGE}
 )
-# The kinds of message a signed context can be bound to (``sent_files_access``);
-# an id of one kind never equals an id of another.
+# The kinds of message a signed context can be bound to (``task_request_access``,
+# ``sent_files_access``, ``task_guidance_access``); an id of one kind never
+# equals an id of another.
 _REQUEST_MESSAGE = "request"
+_AUTOMATION_MESSAGE = "automation"
 _STEERING_MESSAGE = "steering"
 _ANSWER_MESSAGE = "question_answer"
-# ``sent_files_access``'s reason for a gateway context that names no task.
-# Gateways before the update that started keeping each message's files signed
-# a request's context without one, so on a request this is how one still
-# queued for the team lead across that update arrives; on a guidance or an
-# answer it is a context taken from another message
-# (``custom_agents.conversation_attachments`` words each for the log).
+# Reason when a non-permit signed context names no ``root_task_id``
+# (``task_request_access``, ``scheduler_request_access``, ``sent_files_access``,
+# ``task_guidance_access``). For a gateway request this happens when an older
+# gateway did not bind ``root_task_id``, or when a context from a non-task
+# message (such as a status check or control instruction) is replayed.
 CONTEXT_NAMES_NO_TASK = "context_names_no_task"
 # ``escalation_result_files_access``'s reason for work for no person; the
 # worker's log explains it (``custom_agents.sent_files_runtime``).
@@ -357,6 +389,99 @@ def task_guidance_access(
     )
 
 
+def task_request_access(
+    *,
+    sender: TaskContextV1 | None,
+    task_id: str,
+    conversation_id: str | None,
+    message_context_id: str,
+) -> OwnershipDecision:
+    """Whether the gateway vouches for a new top-level request or automation task.
+
+    ``sender`` is the request's own signed context, already verified by the
+    caller (signature, expiry and team). It must be issued by the gateway, name
+    this exact task as ``root_task_id``, match ``conversation_id`` (both
+    ``None`` is allowed for a new request before a conversation exists; ``None``
+    vs non-None or mismatched ids are refused), and carry ``context_id`` equal
+    to ``message_context_id`` (``request_context_id(task)`` for a ``Task``, or
+    ``automation_context_id(message)`` for an ``AutomationMessage``).
+    Non-user-input ``Task`` fields (such as ``task_plan`` or
+    ``execution_digest``) are refused separately at top-level admission so a
+    replayed context with identical text cannot smuggle model-visible state.
+    """
+
+    if sender is None:
+        reason = "gateway_context_required"
+    elif sender.issuer != ISSUER_GATEWAY:
+        reason = "sender_not_gateway"
+    elif not _optional_id(sender.root_task_id):
+        reason = CONTEXT_NAMES_NO_TASK
+    elif not _optional_id(task_id) or sender.root_task_id != task_id:
+        reason = "another_task"
+    elif _optional_id(sender.conversation_id) != _optional_id(conversation_id):
+        reason = "another_conversation"
+    elif not _optional_id(message_context_id) or sender.context_id != message_context_id:
+        reason = "context_not_for_message"
+    else:
+        return OwnershipDecision(True, "sent_by_gateway_for_task")
+    return _denied(
+        reason,
+        _person(sender.person_id) if sender is not None else None,
+        RESOURCE_TASK,
+        task_id,
+        PRIVATE_UPDATE,
+    )
+
+
+def scheduler_request_access(
+    *,
+    sender: TaskContextV1 | None,
+    task_id: str,
+    conversation_id: str | None,
+    from_permit: bool = False,
+) -> OwnershipDecision:
+    """Whether a scheduler-issued identity may start a new top-level task.
+
+    Every manager-signed scheduler ``SignedTaskContextV1`` (``from_permit=False``)
+    must name ``task_id`` as a non-empty ``root_task_id`` and match
+    ``conversation_id`` (both ``None`` is allowed when the task has no
+    conversation). Permit-backed scheduled runs (``ScheduleRunIdentityV1``,
+    ``from_permit=True``) are the one documented exception to per-task
+    ``root_task_id`` binding: a schedule permit is signed once per schedule for
+    30 days (owner's decision 2026-09-27) and cannot bind per-task ids; it must
+    name its ``schedule_id``, pass live schedule/owner checks in
+    ``resolve_task_identity``, and match ``conversation_id`` (and if a
+    ``root_task_id`` is present, it must still match ``task_id``).
+    """
+
+    if sender is None:
+        reason = "scheduler_context_required"
+    elif sender.issuer != ISSUER_SCHEDULER:
+        reason = "sender_not_scheduler"
+    elif not _optional_id(task_id):
+        reason = "another_task"
+    elif from_permit and not _optional_id(sender.schedule_id):
+        reason = "schedule_id_required"
+    elif not from_permit and not _optional_id(sender.root_task_id):
+        reason = CONTEXT_NAMES_NO_TASK
+    elif sender.root_task_id is not None and sender.root_task_id != task_id:
+        reason = "another_task"
+    elif _optional_id(sender.conversation_id) != _optional_id(conversation_id):
+        reason = "another_conversation"
+    else:
+        return OwnershipDecision(
+            True,
+            "issued_by_schedule_permit" if from_permit else "issued_by_scheduler_for_task",
+        )
+    return _denied(
+        reason,
+        _person(sender.person_id) if sender is not None else None,
+        RESOURCE_TASK,
+        task_id,
+        PRIVATE_UPDATE,
+    )
+
+
 def request_files_access(
     *, person_id: str | None, request_person_id: str | None, request_task_id: str
 ) -> OwnershipDecision:
@@ -402,9 +527,48 @@ def escalation_result_files_access(*, person_id: str | None, task_id: str) -> Ow
 
 
 def request_context_id(task: Task) -> str:
-    """The id of the signed context the gateway issues for the new request ``task`` (``sent_files_access``)."""
+    """The id of the signed context the gateway issues for the new request ``task`` (``task_request_access``, ``sent_files_access``).
 
-    return _message_context_id(_REQUEST_MESSAGE, task.task_id, task.attachments)
+    It names the request by ``task.task_id`` and digests its text
+    (``problem_statement``), ``replied_message`` and file records exactly as
+    the gateway sent them, matching ``steering_context_id``. A context reused
+    on another task id, or on the same task id with changed text, replied
+    message or files, never matches.
+    """
+
+    return _message_context_id(
+        _REQUEST_MESSAGE,
+        task.task_id,
+        task.attachments,
+        extra={
+            "text": task.problem_statement,
+            "replied_message": (
+                task.replied_message.model_dump(mode="json")
+                if task.replied_message is not None
+                else None
+            ),
+        },
+    )
+
+
+def automation_context_id(message: AutomationMessage) -> str:
+    """The id of the signed context the gateway issues for one ``AutomationMessage`` (``task_request_access``).
+
+    It names the automation by ``message.automation_id`` under a distinct
+    ``automation`` kind and digests the full canonical JSON payload of
+    ``message`` (all fields rendered into the model prompt by
+    ``custom_agents.automation_prompt_context.build_automation_prompt_context``,
+    including ``original_envelope_snapshot``). A context from a ``Task``,
+    guidance or answer message, or from another or altered automation payload,
+    never matches.
+    """
+
+    return _message_context_id(
+        _AUTOMATION_MESSAGE,
+        message.automation_id,
+        (),
+        extra={"message": message.model_dump(mode="json")},
+    )
 
 
 def steering_context_id(steering: TaskSteering) -> str:
@@ -467,6 +631,10 @@ def _message_context_id(
 
 def _person(person_id: str | None) -> str | None:
     return str(person_id or "").strip() or None
+
+
+def _optional_id(value: str | None) -> str | None:
+    return value if value and value.strip() else None
 
 
 def _conversation_person(
@@ -653,6 +821,7 @@ __all__ = [
     "WORK_FOR_A_PERSON_REQUIRED",
     "access_proposal_access",
     "answer_context_id",
+    "automation_context_id",
     "conversation_continuation",
     "conversation_files_access",
     "escalation_result_files_access",
@@ -661,8 +830,10 @@ __all__ = [
     "private_access",
     "request_context_id",
     "request_files_access",
+    "scheduler_request_access",
     "sent_files_access",
     "steering_context_id",
     "system_work_schedule_access",
     "task_guidance_access",
+    "task_request_access",
 ]

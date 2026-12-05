@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from access_control.identity import ContextSigner, ISSUER_GATEWAY, generate_signing_key
 from access_control.ownership import (
     PRIVATE_CREATE,
     PRIVATE_DELETE,
@@ -21,6 +22,7 @@ from access_control.ownership import (
     WORKSPACE_FILE_READ,
     access_proposal_access,
     answer_context_id,
+    automation_context_id,
     conversation_continuation,
     conversation_files_access,
     escalation_result_files_access,
@@ -29,15 +31,25 @@ from access_control.ownership import (
     private_access,
     request_context_id,
     request_files_access,
+    scheduler_request_access,
     sent_files_access,
     steering_context_id,
     task_guidance_access,
+    task_request_access,
 )
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import (
+    AutomationDeliveryPreferenceSnapshot,
+    AutomationEnvelopeSnapshot,
+    AutomationMessage,
+    AutomationQuietHoursWindow,
+)
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, TaskSteeringType
+from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringType
 
 
 @pytest.mark.parametrize("action", [PRIVATE_READ, PRIVATE_UPDATE, PRIVATE_DELETE])
@@ -314,9 +326,67 @@ def _guidance(
     )
 
 
-def _request(files: list[UserTaskAttachment] | None = None, task_id: str = "task_1") -> Task:
+def _request(
+    files: list[UserTaskAttachment] | None = None,
+    task_id: str = "task_1",
+    text: str | None = "Read it.",
+    replied_message: RepliedMessage | None = None,
+) -> Task:
     return Task(
-        task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Read it.", attachments=files or []
+        task_id=task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=text,
+        attachments=files or [],
+        replied_message=replied_message,
+    )
+
+
+def _automation(
+    automation_id: str = "auto_1",
+    *,
+    hook_name: str = "quiet_hours_followup",
+    rendered_text: str = "Original user request",
+    decision_instructions: str = "Decide whether to deliver now or defer.",
+    allowed_decisions: list[str] | None = None,
+    suggested_later_time: str | None = "2026-12-06T08:00:00-06:00",
+    snapshot_content: dict[str, object] | None = None,
+    snapshot_meta: MessageMeta | None = None,
+    preferred_channel: str = "telegram",
+    quiet_enabled: bool = True,
+) -> AutomationMessage:
+    return AutomationMessage(
+        automation_id=automation_id,
+        hook_name=hook_name,
+        original_envelope_snapshot=AutomationEnvelopeSnapshot(
+            msg_header=MessageHeader(
+                from_agent_id="gateway_queue",
+                to_routing_path="manager_queue",
+                response_routing_key="gateway_queue",
+            ),
+            msg_meta=snapshot_meta
+            or MessageMeta(
+                conversation_id="c1",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(session_key="sess_1", canonical_user_id="usr_a"),
+            ),
+            msg_content=snapshot_content if snapshot_content is not None else {"task_id": "orig_1", "text": "hello"},
+        ),
+        rendered_original_user_text=rendered_text,
+        delivery_preference_snapshot=AutomationDeliveryPreferenceSnapshot(
+            preferred_channel=preferred_channel,
+            preferred_output_chat_id="chat_1",
+        ),
+        requester_local_time="2026-12-05T22:00:00-06:00",
+        quiet_hours_window=AutomationQuietHoursWindow(
+            timezone_name="America/Chicago",
+            enabled=quiet_enabled,
+            start_hour_local=22,
+            end_hour_local=7,
+            currently_within_quiet_hours=True,
+        ),
+        suggested_later_time=suggested_later_time,
+        allowed_decisions=["deliver_now", "defer"] if allowed_decisions is None else allowed_decisions,
+        decision_instructions=decision_instructions,
     )
 
 
@@ -433,15 +503,324 @@ def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactl
     assert answer_context_id(TaskQuery.model_validate_json(_answer().model_dump_json())) == answer_id
 
 
-def test_request_and_answer_context_id_values_are_unchanged() -> None:
-    """Extending steering_context_id must not change request_context_id or answer_context_id."""
+def test_answer_context_id_value_is_unchanged() -> None:
+    """Extending request_context_id must not change answer_context_id."""
 
-    assert request_context_id(_request([_file()])) == (
-        "message_context_bc9df32cada3cbc077004789c70d55106807ca13e03c8d0154e8610d22ed0830"
-    )
     assert answer_context_id(_answer()) == (
         "message_context_e6c095c8e1b1d44551b6d4e6eb958f32a385156e5321e9540b41e18097f1402d"
     )
+
+
+def test_request_context_id_binds_task_id_text_replied_message_and_files() -> None:
+    """A gateway request context id changes whenever task id, text, replied message, or files change."""
+
+    reply = RepliedMessage(author="assistant", text="Earlier report.")
+    base = _request([_file()], task_id="task_1", text="Summarize Q2.", replied_message=reply)
+    base_id = request_context_id(base)
+    ids = {
+        base_id,
+        request_context_id(_request([_file()], task_id="task_2", text="Summarize Q2.", replied_message=reply)),
+        request_context_id(_request([_file()], task_id="task_1", text="Summarize Q3.", replied_message=reply)),
+        request_context_id(_request([_file()], task_id="task_1", text=None, replied_message=reply)),
+        request_context_id(_request([_file()], task_id="task_1", text="Summarize Q2.", replied_message=None)),
+        request_context_id(
+            _request(
+                [_file()],
+                task_id="task_1",
+                text="Summarize Q2.",
+                replied_message=RepliedMessage(author="requester", text="Earlier report."),
+            )
+        ),
+        request_context_id(
+            _request(
+                [_file()],
+                task_id="task_1",
+                text="Summarize Q2.",
+                replied_message=RepliedMessage(author="assistant", text="Different report."),
+            )
+        ),
+        request_context_id(_request([], task_id="task_1", text="Summarize Q2.", replied_message=reply)),
+        request_context_id(
+            _request([_file(), _file("att_2")], task_id="task_1", text="Summarize Q2.", replied_message=reply)
+        ),
+        request_context_id(
+            _request([_file("att_other")], task_id="task_1", text="Summarize Q2.", replied_message=reply)
+        ),
+        steering_context_id(_guidance(key="task_1", files=[_file()], text="Summarize Q2.", replied_message=reply)),
+        answer_context_id(_answer(task_query_id="task_1", files=[_file()])),
+    }
+    assert len(ids) == 12
+    assert base_id.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(base_id) <= 120
+    round_tripped = Task.model_validate_json(base.model_dump_json())
+    assert request_context_id(round_tripped) == base_id
+
+
+def test_automation_context_id_binds_full_payload_and_survives_envelope_round_trip() -> None:
+    """Automation context ids cover all rendered automation fields and stay stable across NATS JSON codec."""
+
+    private_value, _public_entry = generate_signing_key(ISSUER_GATEWAY)
+    signer = ContextSigner.from_value(ISSUER_GATEWAY, private_value)
+    embedded_signed = signer.issue(
+        team_id="team",
+        person_id="usr_a",
+        person_roles=("member",),
+        root_task_id="orig_1",
+        conversation_id="c1",
+    )
+    snapshot_meta = MessageMeta(
+        conversation_id="c1",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(
+            session_key="sess_1",
+            canonical_user_id="usr_a",
+            task_context=embedded_signed,
+        ),
+    )
+    base = _automation("auto_1", snapshot_meta=snapshot_meta)
+    base_id = automation_context_id(base)
+    ids = {
+        base_id,
+        automation_context_id(_automation("auto_2", snapshot_meta=snapshot_meta)),
+        automation_context_id(_automation("auto_1", hook_name="other_hook", snapshot_meta=snapshot_meta)),
+        automation_context_id(_automation("auto_1", rendered_text="Changed text", snapshot_meta=snapshot_meta)),
+        automation_context_id(_automation("auto_1", decision_instructions="Always send.", snapshot_meta=snapshot_meta)),
+        automation_context_id(_automation("auto_1", allowed_decisions=["deliver_now"], snapshot_meta=snapshot_meta)),
+        automation_context_id(_automation("auto_1", suggested_later_time=None, snapshot_meta=snapshot_meta)),
+        automation_context_id(
+            _automation("auto_1", snapshot_content={"task_id": "orig_1", "text": "tampered"}, snapshot_meta=snapshot_meta)
+        ),
+        automation_context_id(_automation("auto_1", preferred_channel="web", snapshot_meta=snapshot_meta)),
+        automation_context_id(_automation("auto_1", quiet_enabled=False, snapshot_meta=snapshot_meta)),
+        request_context_id(_request([], task_id="auto_1")),
+    }
+    assert len(ids) == 11
+    assert base_id.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(base_id) <= 120
+
+    envelope = MessageEnvelope(
+        msg_content=base,
+        msg_meta=MessageMeta(
+            conversation_id="c1",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                session_key="sess_1",
+                canonical_user_id="usr_a",
+                task_context=signer.issue(
+                    team_id="team",
+                    person_id="usr_a",
+                    person_roles=("member",),
+                    root_task_id=base.automation_id,
+                    conversation_id="c1",
+                    context_id=base_id,
+                ),
+            ),
+        ),
+        msg_header=MessageHeader(
+            from_agent_id="gateway_queue",
+            to_routing_path="manager_queue",
+            response_routing_key="gateway_queue",
+        ),
+    )
+    decoded = MessageEnvelope.model_validate_json(envelope.model_dump_json())
+    assert isinstance(decoded.msg_content, AutomationMessage)
+    assert automation_context_id(decoded.msg_content) == base_id
+
+
+REQUEST_CONTEXT_ID = request_context_id(_request())
+
+
+@pytest.mark.parametrize(
+    ("sender", "task_id", "conversation_id", "message_context_id", "reason"),
+    [
+        (_sent(context_id=REQUEST_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "sent_by_gateway_for_task"),
+        (
+            _sent(context_id=REQUEST_CONTEXT_ID, conversation_id=None),
+            "task_1",
+            None,
+            REQUEST_CONTEXT_ID,
+            "sent_by_gateway_for_task",
+        ),
+        (
+            _sent(context_id=REQUEST_CONTEXT_ID, person_id=None),
+            "task_1",
+            "c1",
+            REQUEST_CONTEXT_ID,
+            "sent_by_gateway_for_task",
+        ),
+        (None, "task_1", "c1", REQUEST_CONTEXT_ID, "gateway_context_required"),
+        (_sent(issuer="scheduler", context_id=REQUEST_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "sender_not_gateway"),
+        (_sent(root_task_id=None, context_id=REQUEST_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "context_names_no_task"),
+        (_sent(root_task_id="task_2", context_id=REQUEST_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "another_task"),
+        (_sent(context_id=REQUEST_CONTEXT_ID), "", "c1", REQUEST_CONTEXT_ID, "another_task"),
+        (_sent(conversation_id=None, context_id=REQUEST_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "another_conversation"),
+        (_sent(conversation_id="c1", context_id=REQUEST_CONTEXT_ID), "task_1", None, REQUEST_CONTEXT_ID, "another_conversation"),
+        (_sent(conversation_id="c2", context_id=REQUEST_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "another_conversation"),
+        (_sent(context_id=GUIDANCE_CONTEXT_ID), "task_1", "c1", REQUEST_CONTEXT_ID, "context_not_for_message"),
+        (_sent(context_id="task_context_other"), "task_1", "c1", REQUEST_CONTEXT_ID, "context_not_for_message"),
+        (_sent(context_id=REQUEST_CONTEXT_ID), "task_1", "c1", "", "context_not_for_message"),
+    ],
+)
+def test_task_request_access_requires_gateway_context_bound_to_task_conversation_and_message(
+    sender, task_id, conversation_id, message_context_id, reason, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger="access_control.ownership"):
+        decision = task_request_access(
+            sender=sender,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            message_context_id=message_context_id,
+        )
+    assert (decision.allowed, decision.reason) == (reason == "sent_by_gateway_for_task", reason)
+    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
+    if decision.allowed:
+        assert refusals == []
+    else:
+        [refused] = refusals
+        assert f"reason={reason}" in refused
+        assert f"resource_type={RESOURCE_TASK}" in refused
+        assert f"resource_id={task_id}" in refused
+
+
+@pytest.mark.parametrize(
+    ("sender", "task_id", "conversation_id", "from_permit", "reason"),
+    [
+        # Manager-signed scheduler contexts must bind root_task_id and conversation_id.
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_1", conversation_id="c1"),
+            "task_1",
+            "c1",
+            False,
+            "issued_by_scheduler_for_task",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_1", conversation_id=None),
+            "task_1",
+            None,
+            False,
+            "issued_by_scheduler_for_task",
+        ),
+        (
+            _sent(issuer="scheduler", person_id=None, schedule_id="sched_maint", root_task_id="task_1", conversation_id="c1"),
+            "task_1",
+            "c1",
+            False,
+            "issued_by_scheduler_for_task",
+        ),
+        (None, "task_1", "c1", False, "scheduler_context_required"),
+        (_sent(issuer="gateway", root_task_id="task_1", conversation_id="c1"), "task_1", "c1", False, "sender_not_scheduler"),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id=None, conversation_id="c1"),
+            "task_1",
+            "c1",
+            False,
+            "context_names_no_task",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_2", conversation_id="c1"),
+            "task_1",
+            "c1",
+            False,
+            "another_task",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_1", conversation_id="c1"),
+            "",
+            "c1",
+            False,
+            "another_task",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_1", conversation_id="c2"),
+            "task_1",
+            "c1",
+            False,
+            "another_conversation",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_1", conversation_id=None),
+            "task_1",
+            "c1",
+            False,
+            "another_conversation",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_1", conversation_id="c1"),
+            "task_1",
+            None,
+            False,
+            "another_conversation",
+        ),
+        # Permit-backed schedule runs are the documented exception to per-task root_task_id binding.
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id=None, conversation_id="c1"),
+            "task_1",
+            "c1",
+            True,
+            "issued_by_schedule_permit",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id=None, conversation_id=None),
+            "task_1",
+            None,
+            True,
+            "issued_by_schedule_permit",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id=None, root_task_id=None, conversation_id="c1"),
+            "task_1",
+            "c1",
+            True,
+            "schedule_id_required",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id="task_2", conversation_id="c1"),
+            "task_1",
+            "c1",
+            True,
+            "another_task",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id=None, conversation_id="c2"),
+            "task_1",
+            "c1",
+            True,
+            "another_conversation",
+        ),
+        (
+            _sent(issuer="scheduler", schedule_id="sched_1", root_task_id=None, conversation_id=None),
+            "task_1",
+            "c1",
+            True,
+            "another_conversation",
+        ),
+        (
+            _sent(issuer="gateway", schedule_id="sched_1", root_task_id=None, conversation_id="c1"),
+            "task_1",
+            "c1",
+            True,
+            "sender_not_scheduler",
+        ),
+    ],
+)
+def test_scheduler_request_access_binds_signed_contexts_and_scopes_schedule_permits(
+    sender, task_id, conversation_id, from_permit, reason, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("INFO", logger="access_control.ownership"):
+        decision = scheduler_request_access(
+            sender=sender,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            from_permit=from_permit,
+        )
+    allowed = reason in {"issued_by_scheduler_for_task", "issued_by_schedule_permit"}
+    assert (decision.allowed, decision.reason) == (allowed, reason)
+    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
+    if decision.allowed:
+        assert refusals == []
+    else:
+        [refused] = refusals
+        assert f"reason={reason}" in refused
+        assert f"resource_type={RESOURCE_TASK}" in refused
+        assert f"resource_id={task_id}" in refused
 
 
 def test_steering_context_id_binds_guidance_text_and_replied_message() -> None:
