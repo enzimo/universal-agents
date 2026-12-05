@@ -1306,8 +1306,8 @@ def test_custody_move_predicate_and_superseded_key_for_access_and_change(request
     assert access_key.matches_withdrawn(withdrawn_change_a) is False
 
 
-def test_submit_change_already_held_clears_superseded_key(requests: AccessRequests) -> None:
-    """submit_change notifies watcher.clear_superseded with the CHANGE key when both sides already hold access."""
+def test_submit_change_already_held_defers_clear_to_clear_superseded_change(requests: AccessRequests) -> None:
+    """C17: submit_change does not clear on already_held; clear_superseded_change notifies watcher with the CHANGE key."""
 
     from access_control.requests import SupersededAccessKey
     from custom_messages.contracts.access_v2 import AccessRequestKind, ChangeProposalV1
@@ -1356,6 +1356,14 @@ def test_submit_change_already_held_clears_superseded_key(requests: AccessReques
         task_id="task-mc-held",
     )
     assert outcome.already_held is True and outcome.request is None
+    assert seen_keys == []
+
+    requests.clear_superseded_change(
+        requester=lead,
+        person=OWNER,
+        proposal=proposal,
+        task_id="task-mc-held",
+    )
     assert len(seen_keys) == 1
     key = seen_keys[0]
     assert key.kind is AccessRequestKind.CHANGE

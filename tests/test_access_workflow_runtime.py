@@ -517,3 +517,123 @@ def test_f5_change_reuse_after_transient_link_failure_relinks_and_blocks_on_deny
     assert wf_blocked is not None
     assert wf_blocked.step("specialist").blocked_by_person is True
     assert wf_blocked.step("specialist").state is WorkflowStepState.FAILED
+
+
+def test_c17_held_restaged_change_batch_then_apply_clears_only_one_withdrawn_change(
+    lead, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: calling request_access_workflow_approvals then apply_change on one held re-staged plan
+    with two withdrawn changes on the step clears only the oldest withdrawn change; the second stays task_moved."""
+
+    from datetime import datetime, timezone
+
+    from custom_agents.access_workflows import OUTCOME_TASK_MOVED
+    from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1, TargetKind, TargetRefV1
+
+    use_signed_contexts(monkeypatch)
+    model_choices = StagedChanges("model_choice", "mc_test_")
+    use_staged_changes(monkeypatch, model_choices)
+
+    try:
+        ticks = iter(datetime(2026, 12, 5, 0, 0, sec, tzinfo=timezone.utc) for sec in range(1, 30))
+        access_runtime.runtime_access(lead).service.clock = lambda: next(ticks)
+
+        mc_proposal = {
+            "title": "Switch specialist models",
+            "goal": "Update two specialist models",
+            "target_agent_type": "WebResearchAgent",
+            "steps": [
+                {
+                    "step_id": "models",
+                    "title": "Switch models",
+                    "kind": "setup",
+                    "reason": "Use the requested models",
+                    "success_criterion": "Model changes applied",
+                    "change_kinds": ["model_choice"],
+                }
+            ],
+        }
+        flow = run_tool(lead, tools.submit_access_workflow, mc_proposal, "mc-custody-c17")
+        workflow_id = flow["workflow_id"]
+        run_tool(
+            lead,
+            tools.update_access_workflow,
+            workflow_id,
+            {"step_id": "models", "state": "running", "summary": "Staging model changes"},
+        )
+
+        # Old holder stages TWO model_choice plans before TeamArchitect holds fn:model_choice -> both wait on the step.
+        id_a = model_choices.stage("a", content="model-a-v1")
+        id_b = model_choices.stage("b", content="model-b-v1")
+        call_old = ToolCall("tooluse-c17-old")
+        waiting = batch(lead, workflow_id, [id_a, id_b], call_old)
+        assert waiting["status"] == "waiting", waiting
+
+        wf_svc = workflow_service_for(lead)
+        rec_before = wf_svc.repository.get(workflow_id)
+        assert rec_before is not None
+        w_a, w_b = rec_before.step("models").request_ids
+
+        # Custody moves to a new holder -> both W_A and W_B are withdrawn as task_moved.
+        access_runtime.withdraw_waiting_requests(lead, task_id="task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+        lead.id = f"{lead.id}-new-holder"
+
+        # Owner grants fn:model_choice to TeamArchitect so a re-staged model_choice plan is already_held.
+        service = access_runtime.runtime_access(lead).service
+        _target, level = people_side(lead).change_target("model_choice")
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=access_runtime.agent_principal(lead).type_subject(),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:model_choice"),
+                level=level,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=service.clock(),
+            ),
+        )
+
+        # New holder re-stages ONE plan A' and runs the normal workflow flow: batch tool, then apply_change.
+        id_a2 = model_choices.stage("a-restaged", content="model-a-v2")
+        call_batch = ToolCall("tooluse-c17-batch")
+        batch_res = batch(lead, workflow_id, [id_a2], call_batch)
+        assert "status" not in batch_res or batch_res["status"] != "waiting", batch_res
+        assert call_batch.waits == []
+        # Non-applying batch check leaves both withdrawn changes intact until A' is actually applied.
+        rec_after_batch = wf_svc.repository.get(workflow_id)
+        assert rec_after_batch is not None
+        assert rec_after_batch.step("models").request_ids == (w_a, w_b)
+
+        # apply_change applies A' via held_access and clears ONLY the oldest withdrawn change (W_A).
+        applied = apply(lead, id_a2, "tooluse-c17-apply")
+        assert applied["status"] == "applied", applied
+        assert model_choices.applied[id_a2].mode is ChangeApprovalMode.HELD_ACCESS
+
+        rec_after_apply = wf_svc.repository.get(workflow_id)
+        assert rec_after_apply is not None
+        assert rec_after_apply.step("models").request_ids == (w_b,)
+        ev = next(item for item in wf_svc.evidence(rec_after_apply) if item["step_id"] == "models")
+        assert [(r["request_id"], r["outcome"]) for r in ev["requests"]] == [(w_b, OUTCOME_TASK_MOVED)]
+
+        # Retrying apply_change on the already-applied A' is refused and never removes W_B.
+        retry = apply(lead, id_a2, "tooluse-c17-apply-again")
+        assert retry["status"] == "refused" and "already applied" in retry["reason"]
+        rec_after_retry = wf_svc.repository.get(workflow_id)
+        assert rec_after_retry is not None
+        assert rec_after_retry.step("models").request_ids == (w_b,)
+
+        # Step still completes cleanly and strips the remaining unreplaced task_moved row.
+        done = run_tool(
+            lead,
+            tools.update_access_workflow,
+            workflow_id,
+            {"step_id": "models", "state": "complete", "summary": "Applied the one needed model switch"},
+        )
+        assert "phase" in done, done
+        rec_done = wf_svc.repository.get(workflow_id)
+        assert rec_done is not None
+        assert rec_done.step("models").request_ids == ()
+    finally:
+        access_runtime._runtime_access.cache_clear()

@@ -32,7 +32,8 @@ access-store state so a crash or transient store failure between withdrawal and
 linking self-heals when the new holder asks again. When a retry or new holder
 finds the access is already held and does not open a replacement,
 ``clear_superseded_access`` removes the matching withdrawn id from its open
-step (at most one oldest matching withdrawn change for staged changes). Even if a watcher call fails once with no later retry, completion checks
+step (for staged changes, run once after ``apply_change`` applies a held-access
+plan, removing at most one oldest matching withdrawn change). Even if a watcher call fails once with no later retry, completion checks
 skip owner-matched superseded and custody-move withdrawals (and completion
 strips them in the same save). While a custody-move withdrawal has not been
 replaced on an open step (for example, the new holder never asks again or

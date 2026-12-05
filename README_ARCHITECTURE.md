@@ -187,8 +187,8 @@ sides of every action: **the agent side and the person the task works for.**
   periodic wait recovery skips tasks whose custody moved); when the
   new holder asks again for the same access or kind of staged change (for
   staged changes, replacing at most one oldest unreplaced withdrawn change per
-  new request or held-access clear so any other withdrawn change of that kind
-  stays visible as `task_moved`), the replacement request swaps onto the open
+  new request or applied held-access change so any other withdrawn change of
+  that kind stays visible as `task_moved`), the replacement request swaps onto the open
   workflow step (or clears the stale card when the access is already held) and
   shows only the live card in the Inbox, completing on approval or closing on
   denial. If the new holder never asks again, the open step shows the withdrawn

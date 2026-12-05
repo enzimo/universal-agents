@@ -195,8 +195,9 @@ replacement request takes the old one's place on the open workflow step (or
 clears the stale card if the access is already held), including re-attaching
 open steps in `set_up_tools` and closing unneeded leftover steps when an
 earlier setup run stopped from that move. For staged changes, each new request
-(or held-access clear) replaces at most one oldest unreplaced withdrawn change
-of that kind, so any other withdrawn change of that kind stays visible as moved.
+(or applied held-access change) replaces at most one oldest unreplaced withdrawn
+change of that kind, so any other withdrawn change of that kind stays visible as
+moved.
 The step completes when the
 replacement is approved (and applied, for a change) and closes when it is
 denied. If the new agent never asks again, the open step shows **Withdrawn: the

@@ -300,10 +300,11 @@ class SupersededAccessKey:
     - For ``CHANGE`` requests, a new holder cannot apply the previous holder's
       staged plan and must re-stage (producing a new ``change_id`` and
       ``plan_digest``), so matching is by ``change_kind`` plus the catalog
-      target (``tool#operation``) and level. Workflow linking and already-held
-      clearing then replace at most one matching withdrawn change per request
-      (the oldest still unreplaced), leaving any other withdrawn change of that
-      kind visible as ``task_moved``.
+      target (``tool#operation``) and level. Workflow linking and held-access
+      clearing (run once after ``apply_change`` actually applies a held-access
+      plan) then replace at most one matching withdrawn change per stored
+      request or applied plan (the oldest still unreplaced), leaving any other
+      withdrawn change of that kind visible as ``task_moved``.
     """
 
     team_id: str
@@ -1283,20 +1284,10 @@ class AccessRequests:
             person, target, level, task_id=requester.work_id, agent_type=requester.agent_type
         )
         if agent_holds and person_holds:
-            if task_id and requester.agent_type:
-                self._clear_superseded(
-                    SupersededAccessKey(
-                        team_id=self.service.team_id,
-                        task_id=task_id,
-                        person_id=person.person_id if person else None,
-                        requester_agent_type=requester.agent_type,
-                        target=target,
-                        level=level,
-                        hand_on=False,
-                        kind=AccessRequestKind.CHANGE,
-                        change_kind=proposal.kind,
-                    )
-                )
+            # Do not clear superseded workflow cards here: submit_change is a
+            # non-applying check called by both request_access_workflow_approvals
+            # and apply_change (plus held-to-Inbox fallback). apply_change calls
+            # clear_superseded_change once after adapter.apply succeeds.
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)
         request = AccessRequestV1(
             request_id=new_id("access_req"),
@@ -1327,6 +1318,39 @@ class AccessRequests:
             proposal.change_id,
         )
         return RequestOutcome(f"{proposal.title}: waiting for a person to approve it.", request=request)
+
+    def clear_superseded_change(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        proposal: ChangeProposalV1,
+        task_id: str | None,
+    ) -> None:
+        """Remove at most one matching withdrawn change after a held-access plan is applied.
+
+        Called once by ``apply_change`` after ``adapter.apply`` succeeds on the
+        ``held_access`` path (never inside ``submit_change``), so non-applying
+        checks like ``request_access_workflow_approvals`` or a held-to-Inbox
+        fallback never clear a second withdrawn change.
+        """
+
+        if not task_id or not requester.agent_type:
+            return
+        target, level = self.change_target(proposal.kind)
+        self._clear_superseded(
+            SupersededAccessKey(
+                team_id=self.service.team_id,
+                task_id=task_id,
+                person_id=person.person_id if person else None,
+                requester_agent_type=requester.agent_type,
+                target=target,
+                level=level,
+                hand_on=False,
+                kind=AccessRequestKind.CHANGE,
+                change_kind=proposal.kind,
+            )
+        )
 
     def submit_person_change(
         self, *, requester: PersonPrincipal, proposal: ChangeProposalV1, reason: str
