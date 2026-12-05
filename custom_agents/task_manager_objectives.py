@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from custom_agents.task_records import TaskInfo
+from custom_agents.task_manager_terminalization import run_fail_task_sync
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ObjectiveCompletionPolicy, ObjectiveCriterionStatus, ObjectiveEventType, ObjectiveHorizon, ObjectivePriority, ObjectiveStatus, PlanStatus, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
@@ -1176,10 +1177,12 @@ class ObjectiveCoordinator:
             work_brief=normalized_work_brief,
             current_focus=current_focus,
         ):
-            self.operations.fail_task(
+            run_fail_task_sync(
+                self.operations,
                 task_id,
                 "Failed to create a durable Plan for Objective continuation.",
                 datetime.now(timezone.utc).isoformat(),
+                post_write_event="objective_continuation_plan_fail_post_write_error",
             )
             return None
         try:
@@ -1194,10 +1197,12 @@ class ObjectiveCoordinator:
         except ObjectiveSaveFailed:
             # An Objective that does not show its continuation would not
             # review or pause it, so the new task stops before it runs.
-            self.operations.fail_task(
+            run_fail_task_sync(
+                self.operations,
                 task_id,
                 "The Objective could not record this continuation Task.",
                 datetime.now(timezone.utc).isoformat(),
+                post_write_event="objective_continuation_start_fail_post_write_error",
             )
             raise
         return task_info

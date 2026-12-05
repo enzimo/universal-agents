@@ -313,6 +313,7 @@ class TaskManager(
                 append_history_entry=self.append_history_entry,
                 durable_manager_scope_id=self.durable_manager_scope_id,
                 fail_task=self.fail_task,
+                finish_task_terminalization=self.finish_task_terminalization,
                 get_plan=self.get_plan,
                 get_task_from_db=self.get_task_from_db,
                 get_task_info=self.get_task_info,
@@ -1734,33 +1735,6 @@ class TaskManager(
         return self.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(
             owner_agent_ids
         )
-
-    def _save_completed_task(self, task_id: str, status: str):
-        """Archives a task and removes it from active memory."""
-        task_info = self.get_task_info(task_id)
-        if not task_info:
-            return
-
-        try:
-            self._sync_plan_from_task(task_id, create=False)
-            task_json = json.dumps(task_info.task.model_dump())
-            self.task_archive_repository.save_completed_task(
-                archive_id=self._build_archive_id(task_id),
-                task_id=task_id,
-                owner_agent_id=self.identity.owner_agent_id,
-                owner_agent_name=self.identity.owner_agent_name,
-                team_id=self.identity.team_id,
-                # The person recorded at admission (TaskInfo.owner_person_id).
-                owner_canonical_user_id=task_info.owner_person_id,
-                task_json=task_json,
-                status=status,
-            )
-            self._logger.info(
-                f"Task {task_id} gracefully archived to database with status {status}."
-            )
-            self.remove_task(task_id)
-        except Exception as e:
-            self._logger.error(f"Failed to save task {task_id} to database: {e}")
 
     def _build_history_entry(
         self,
@@ -4001,81 +3975,6 @@ class TaskManager(
         self._logger.debug("Task %s removed from active tracking.", task_id)
         self._check_queue_backlog_warning()
         return True
-
-    def complete_task(
-        self, task_id: str, timestamp: str
-    ) -> List[AfterActionReportReviewBatchRecord]:
-        """Marks a task as completed and archives it to DB.
-
-        Returns the task's after-action report batches whose review should now
-        be scheduled (normally at most one: a task works for one person).
-        """
-        if self.try_transition_task_state(
-            task_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PREPARING,
-                ProgressState.NOT_STARTED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-                ProgressState.FINALIZING_PLAN,
-            },
-            to_state=ProgressState.COMPLETED,
-            timestamp=timestamp,
-            reason="Task completed successfully.",
-            source="terminal",
-        ):
-            self.append_history_entry(
-                task_id,
-                "Task completed successfully.",
-                entry_type=TaskHistoryType.TASK_EVENT,
-                importance=TaskHistoryImportance.HIGH,
-                timestamp=timestamp,
-            )
-            self._emit_activity(
-                activity_type=TaskActivityType.COMPLETED,
-                stage=TaskActivityStage.COMPLETED,
-                task_id=task_id,
-                summary="Task completed.",
-                detail="Task execution finished successfully.",
-                created_at=timestamp,
-            )
-            self.merge_recovery_result_and_resume_original(
-                task_id,
-                ProgressState.COMPLETED,
-                timestamp,
-                agent_name=self.identity.owner_agent_name,
-                agent_id=self.identity.owner_agent_id,
-            )
-            self.merge_plan_step_result_and_continue(
-                task_id,
-                ProgressState.COMPLETED,
-                timestamp,
-                agent_name=self.identity.owner_agent_name,
-                agent_id=self.identity.owner_agent_id,
-            )
-            self.objective_work_coordinator.finish_for_task(
-                task_id,
-                ProgressState.COMPLETED,
-                timestamp=timestamp,
-            )
-            objective_id = self.objective_id_for_task_end(task_id)
-            self._save_completed_task(task_id, ProgressState.COMPLETED)
-            self.review_objective_after_task_terminal(
-                task_id,
-                ProgressState.COMPLETED,
-                objective_id=objective_id,
-                timestamp=timestamp,
-                summary="Linked task completed successfully.",
-            )
-            return self.begin_after_action_report_completion_window(
-                task_id, timestamp=timestamp
-            )
-        return []
 
     def has_pending_subtasks(self, parent_task_id: str) -> bool:
         """Use the same terminal-state rule as pending-subtask enumeration."""
