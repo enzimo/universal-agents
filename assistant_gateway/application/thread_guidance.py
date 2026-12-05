@@ -42,9 +42,10 @@ verified reply arrives or the attempt deadline (from ``loop.time()``) expires.
 When an attempt times out after receiving only unsigned replies from the
 current manager (for example, stale verify keys on the lead), retries for that
 held message back off exponentially up to a cap without delaying other
-threads (clearing immediately if the request finishes or ``manager_id``
-changes), and when only unsigned refusals came back the person is told the
-reply could not be verified rather than promised the message will be passed.
+threads (clearing immediately on a verified reply, if the request finishes, or
+if ``manager_id`` changes), and when only unsigned refusals came back the person
+is told the reply could not be verified rather than promised the message will be
+passed.
 Because a newer gateway ignores unsigned ``TaskSteering(STATUS)`` replies, the
 gateway and manager runtime must upgrade together (an older lead without
 status proofs leaves guidance held and blocks later messages until the request
@@ -812,6 +813,7 @@ class GatewayThreadGuidance:
                 error=reject_error,
             )
             return True
+        self._unsigned_backoff.pop(held.correlation_id, None)
         await self._settle(held, attempt, notify=True)
         return True
 

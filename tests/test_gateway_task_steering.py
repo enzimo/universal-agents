@@ -1731,6 +1731,96 @@ async def test_unsigned_reply_backoff_caps_rate_limits_warnings_and_does_not_del
 
 
 @pytest.mark.asyncio
+async def test_verified_late_not_started_reply_clears_unsigned_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C11: a verified late STALE/TARGET_TASK_NOT_FOUND reply clears unsigned-reply backoff so retry_held resends immediately."""
+    import dataclasses
+    from assistant_gateway.application import thread_guidance as tg_mod
+
+    now = [2000.0]
+    monkeypatch.setattr(tg_mod, "_monotonic_now", lambda: now[0])
+
+    harness = _RealLeadGatewayHarness(tmp_path, status_timeout_seconds=0.05)
+    guidance_svc = harness.gateway._thread_guidance
+    guidance_svc._settings = dataclasses.replace(
+        guidance_svc._settings,
+        unsigned_retry_initial_seconds=60.0,
+        unsigned_retry_max_seconds=300.0,
+    )
+
+    queued_task = "task_queued_c11"
+    harness.store.record_request(
+        correlation_id="corr_running",
+        session_key=harness.session.session_key,
+        request_kind="interactive",
+        request_text="Prepare the report",
+        conversation_id=harness.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=queued_task,
+        run_state=RUN_STATE_RUNNING,
+    )
+
+    # Capture the lead's genuine signed STALE/TARGET_TASK_NOT_FOUND reply to deliver late,
+    # while an unsigned forged refusal naming the manager arrives during the wait window.
+    harness.deliver_reply_inline = False
+
+    async def inject_unsigned_forged_refusal(envelope: MessageEnvelope) -> None:
+        corr_id = envelope.msg_meta.msg_correlation_id
+        assert corr_id is not None
+        forged = harness.forged_status_envelope(
+            correlation_id=corr_id,
+            status=TaskSteeringStatus.REJECTED,
+            status_reason="Forged unsigned refusal.",
+        )
+        await harness.gateway._manager_client.handle_response(forged)
+
+    harness.on_publish = inject_unsigned_forged_refusal
+    first = await harness.send_guidance("Wait for admission despite forged unsigned refusal.")
+    corr_id = first.correlation_id
+    assert first.text == UNVERIFIED_REFUSAL_TEXT
+    assert corr_id in guidance_svc._unsigned_backoff
+    assert guidance_svc._unsigned_backoff[corr_id].next_retry_at == 2060.0
+    late_not_started = harness.deferred_replies.pop()
+    assert late_not_started.msg_content.status is TaskSteeringStatus.STALE
+    assert (
+        late_not_started.msg_content.status_code
+        is TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND
+    )
+    assert late_not_started.msg_content.status_proof is not None
+
+    # Before the late signed reply arrives, retry_held skips the message due to backoff.
+    now[0] = 2010.0
+    sent_before = len(harness.sent_envelopes)
+    await guidance_svc.retry_held()
+    assert len(harness.sent_envelopes) == sent_before
+
+    # Deliver the genuine signed late NOT_STARTED reply: guidance stays held, backoff clears.
+    await harness.gateway._manager_client.handle_response(late_not_started)
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is not None
+    assert corr_id not in guidance_svc._unsigned_backoff
+
+    # Now admit the task and call retry_held well before t=2060: it resends immediately and settles.
+    assert harness.manager.add_task(
+        Task(
+            task_id=queued_task,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Prepare the report",
+        ),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="corr_running", conversation_id=harness.conversation_id),
+        owner_person_id=harness.owner_id,
+    )
+    harness.on_publish = None
+    harness.deliver_reply_inline = True
+    now[0] = 2011.0
+    await guidance_svc.retry_held()
+    assert harness.gateway.request_repository.get_held_guidance(corr_id) is None
+    assert harness.gateway.state_store.get_request(corr_id).status == "accepted"
+
+
+@pytest.mark.asyncio
 async def test_earlier_delivery_proof_is_rejected_on_resend_inline_and_late(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
