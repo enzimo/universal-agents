@@ -2090,6 +2090,18 @@ class AccessRepository:
         requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
         return [request for request in requests if request.requester_agent_id == agent_id]
 
+    def waiting_for_task_and_type(self, team_id: str, task_id: str, agent_type: str) -> list[AccessRequestV1]:
+        """Waiting requests for one task made by any instance of ``agent_type``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
+                (team_id, task_id, AccessRequestStatus.WAITING.value),
+            ).fetchall()
+        requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
+        return [request for request in requests if request.requester_agent_type == agent_type]
+
     def change_requests_for_task(
         self, *, team_id: str, agent_id: str, task_id: str, change_id: str
     ) -> list[AccessRequestV1]:

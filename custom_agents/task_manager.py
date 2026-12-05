@@ -22,6 +22,7 @@ from custom_agents.task_manager_ports import (
     ObjectiveCoordinatorOperations,
     ObjectiveWorkSessionCoordinatorOperations,
     SolutionVariationCoordinatorOperations,
+    run_task_custody_confirmed_callbacks,
 )
 from custom_agents.objective_work_config import ObjectiveWorkExecutionConfig
 from storage.objective_work_repository import ObjectiveWorkRepository
@@ -4295,6 +4296,8 @@ def confirm_protocol1_custody(
             info.meta.gateway_context,
         ) = prev_state
         raise
+    if clear_awaiting:
+        run_task_custody_confirmed_callbacks(task_manager, task_id)
     return True
 
 

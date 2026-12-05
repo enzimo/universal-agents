@@ -41,7 +41,12 @@ from access_catalog.catalog import ToolCatalog
 from access_control.account_sharing import TeamAccountSharing
 from access_control.decisions import HandDownRefused
 from access_control.ownership import private_access
-from access_control.requests import ACCESS_PROPOSAL_CHANGE, LEVEL_WORDS
+from access_control.requests import (
+    ACCESS_PROPOSAL_CHANGE,
+    CUSTODY_MOVE_WITHDRAWAL_CODE,
+    LEVEL_WORDS,
+    is_custody_move_withdrawal,
+)
 from custom_agents.access_workflow_diagnostics import EVENT_EXPLANATIONS, archived_task_evidence
 from custom_agents.access_workflow_setups import (
     check_setup_expectations,
@@ -101,8 +106,10 @@ OUTCOME_APPLIED = "applied"  # an approved change that trusted code applied
 OUTCOME_APPLY_FAILED = "apply_failed"
 OUTCOME_DENIED = "denied"
 OUTCOME_WITHDRAWN = "withdrawn"
+OUTCOME_TASK_MOVED = CUSTODY_MOVE_WITHDRAWAL_CODE
 OUTCOME_UNAVAILABLE = "unavailable"
 SUCCESSFUL_OUTCOMES = frozenset({OUTCOME_APPROVED, OUTCOME_APPLIED})
+NON_BLOCKING_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING, OUTCOME_TASK_MOVED}
 ENDED_TASK_STATES = frozenset({"completed", "failed", "cancelled", "abandoned"})
 
 
@@ -158,7 +165,7 @@ def _outcome(request: AccessRequestV1) -> str:
     if request.status is AccessRequestStatus.DENIED:
         return OUTCOME_DENIED
     if request.status is AccessRequestStatus.WITHDRAWN:
-        return OUTCOME_WITHDRAWN
+        return OUTCOME_TASK_MOVED if is_custody_move_withdrawal(request) else OUTCOME_WITHDRAWN
     if request.status is AccessRequestStatus.REFUSED:
         # Approved, then refused when applied: nothing was granted, and the
         # step stays open so the agent can ask again with a corrected target
@@ -200,7 +207,7 @@ def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependenci
             "blocked_by_person",
             "The person denied a request for this step. It grants nothing and will not be asked for again in this workflow.",
         )
-    if any(outcome not in SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING} for outcome in outcomes):
+    if any(outcome not in NON_BLOCKING_OUTCOMES for outcome in outcomes):
         return (
             "request_not_approved",
             "A request for this step was not approved, or an approved change failed to apply. Check each request.",
@@ -216,6 +223,12 @@ def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependenci
             "execution_needs_attention",
             "The step failed or its result is uncertain. Check existing results before trying again.",
         )
+    if OUTCOME_TASK_MOVED in outcomes and not any(outcome in SUCCESSFUL_OUTCOMES for outcome in outcomes):
+        return (
+            "task_moved_to_another_agent",
+            "The task moved to another agent, so the earlier request was withdrawn. "
+            "If the new agent still needs access, it will ask again.",
+        )
     return (
         "agent_work_remaining",
         "The agent still has to do or check this step and report the result. An approval alone does not finish it.",
@@ -223,7 +236,7 @@ def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependenci
 
 
 def review_label(step: dict[str, Any]) -> str | None:
-    """A short status for a step's requests, counted over all of them."""
+    """A short status for a step's requests, excluding withdrawals from a task move."""
 
     requests = step["requests"]
     if not requests:
@@ -232,10 +245,15 @@ def review_label(step: dict[str, Any]) -> str | None:
         return "The person denied a request for this step"
     if step["unsuccessful_request_ids"]:
         return "A request needs attention; check each request's outcome"
+    live = [item for item in requests if item["outcome"] != OUTCOME_TASK_MOVED]
+    if not live:
+        if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
+            return None
+        return "The task moved to another agent; waiting to see if the new agent asks again"
     pending = len(step["pending_request_ids"])
-    approved = sum(item["outcome"] in SUCCESSFUL_OUTCOMES for item in requests)
+    approved = sum(item["outcome"] in SUCCESSFUL_OUTCOMES for item in live)
     if pending:
-        return f"Waiting for {pending} decision(s); {approved} of {len(requests)} approved"
+        return f"Waiting for {pending} decision(s); {approved} of {len(live)} approved"
     return "All requests approved; the agent still has to finish and check the work"
 
 
@@ -435,7 +453,7 @@ class AccessWorkflowService:
         if update.state == WorkflowStepState.OMITTED and not step.optional:
             raise ValueError("A required step cannot be left out.")
         if update.state == WorkflowStepState.COMPLETE and step.request_ids:
-            self._require_requests_done(step)
+            self._require_requests_done(record, step)
         if update.state == WorkflowStepState.COMPLETE and not setups_done(step):
             raise WorkflowConflict(
                 "A setup page this step expects is not finished yet; the step completes when the person has "
@@ -447,16 +465,22 @@ class AccessWorkflowService:
         if step.state == WorkflowStepState.OUTCOME_UNKNOWN and update.state == WorkflowStepState.RUNNING:
             raise WorkflowConflict("Check the previous result before trying this step again.")
 
-    def _require_requests_done(self, step: WorkflowStepV2) -> None:
+    def _require_requests_done(self, record: AccessWorkflowV2, step: WorkflowStepV2) -> None:
         store = self.access_store()
-        stored = [(request_id, store.get_request(request_id)) for request_id in step.request_ids]
+        stored: list[tuple[str, AccessRequestV1 | None]] = []
+        for request_id in step.request_ids:
+            request = store.get_request(request_id)
+            if request is None or request.team_id != record.team_id or request.person_id != record.owner_person_id:
+                stored.append((request_id, None))
+            else:
+                stored.append((request_id, request))
         outcomes = [
             (request_id, request.status.value if request else None, _outcome(request) if request else OUTCOME_UNAVAILABLE)
             for request_id, request in stored
         ]
         replaced = _replaced_refusals(outcomes)
         for (request_id, request), (_id, _status, outcome) in zip(stored, outcomes, strict=True):
-            if request_id in replaced:
+            if request_id in replaced or outcome == OUTCOME_TASK_MOVED:
                 continue
             if outcome == OUTCOME_APPROVED and request is not None and request.kind is AccessRequestKind.CHANGE:
                 raise WorkflowConflict(
@@ -777,7 +801,6 @@ class AccessWorkflowService:
         code, explanation = setup_explanation(step) or _step_explanation(
             step.state.value, blocked, outcomes, dependencies
         )
-        unsuccessful = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING}
         return {
             "step_id": step.step_id,
             "state": step.state.value,
@@ -793,7 +816,9 @@ class AccessWorkflowService:
             "requests": requests,
             "pending_request_ids": [i["request_id"] for i in requests if i["outcome"] == OUTCOME_PENDING],
             "unsuccessful_request_ids": [
-                i["request_id"] for i in requests if i["outcome"] not in unsuccessful and i["request_id"] not in replaced
+                i["request_id"]
+                for i in requests
+                if i["outcome"] not in NON_BLOCKING_OUTCOMES and i["request_id"] not in replaced
             ],
             "reason_code": code,
             "explanation": explanation,
@@ -932,6 +957,7 @@ __all__ = [
     "AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES",
     "AccessWorkflowService",
     "MCP_INSTALL_CHANGE_KINDS",
+    "OUTCOME_TASK_MOVED",
     "WorkflowRequestWatcher",
     "WORKFLOW_BATCH_TOOL_NAME",
     "WorkflowRequester",

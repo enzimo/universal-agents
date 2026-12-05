@@ -56,7 +56,8 @@ from access_control.authority_verifier import (
 )
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
-from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
+from custom_agents.task_custody import holds_task_custody
+from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED, add_task_custody_confirmed_callback
 from access_control.task_identity import (
     DEFAULT_RUN_LIFETIME,
     ScheduleRunLookup,
@@ -77,6 +78,7 @@ from custom_messages.enums import ProgressState
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
+from storage.team_custody_repository import STATE_CLAIMED
 
 logger = logging.getLogger(__name__)
 
@@ -841,19 +843,118 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
         logger.exception("Could not end the access of an ended task. event=task_grants_end_failed task_id=%s", task_id)
 
 
+def _rebind_confirmed_task_requests(agent: Any, task_id: str) -> None:
+    """Rebind an adopted task's waiting same-type requests to this agent on custody confirmation.
+
+    The custody-confirmed callback (``TaskManager.add_task_custody_confirmed_callback``).
+    Running this immediately on ``custody.confirmed`` (while the coordinator holds the
+    per-task lock) closes the window before the periodic recovery pass: resolution
+    notices route here at once, and a later ``custody.moved`` release callback finds
+    and withdraws them instead of leaving predecessor requests waiting on the step.
+    """
+
+    if not holds_task_custody(agent, task_id):
+        return
+    agent_type = getattr(agent, "named_agent_type", None)
+    if not agent_type:
+        return
+    try:
+        requests = runtime_requests(agent)
+        store = requests.service.store
+        waiting = store.waiting_for_task_and_type(agent.team_id, task_id, agent_type)
+    except AuthorizationOff:
+        return
+    except Exception:  # noqa: BLE001 - custody stays confirmed; periodic recovery retries
+        logger.exception(
+            "Could not look up adopted task's waiting access requests on custody confirmation. "
+            "event=access_request_confirm_rebind_failed task_id=%s agent_id=%s",
+            task_id,
+            agent.id,
+        )
+        return
+    stale_ids = [request.request_id for request in waiting if request.requester_agent_id != agent.id]
+    if not stale_ids:
+        return
+    try:
+        moved = store.rebind_requests(agent.team_id, stale_ids, agent_type=agent_type, to_agent_id=agent.id)
+    except Exception:  # noqa: BLE001 - custody stays confirmed; periodic recovery retries
+        logger.exception(
+            "Could not rebind adopted task's waiting access requests on custody confirmation. "
+            "event=access_request_confirm_rebind_failed task_id=%s agent_id=%s request_ids=%s",
+            task_id,
+            agent.id,
+            ",".join(stale_ids),
+        )
+        return
+    if moved:
+        logger.info(
+            "Rebound adopted task's waiting access requests on custody confirmation. "
+            "event=access_requests_rebound_on_confirm task_id=%s agent_id=%s request_ids=%s",
+            task_id,
+            agent.id,
+            ",".join(moved),
+        )
+
+
+def _stale_predecessor_waiting_requests(agent: Any, store: Any, task_id: str) -> list[Any]:
+    """Waiting same-type requests still bound to a dead predecessor, never the current custody holder.
+
+    Defense-in-depth when a task was confirmed and reassigned before the confirmation
+    callback could rebind them. Fails closed to an empty list when authoritative custody
+    is absent or cannot be read so a new holder's requests are never touched.
+    """
+
+    agent_type = getattr(agent, "named_agent_type", None)
+    team_id = str(getattr(agent, "team_id", "") or "")
+    waiting_by_type = getattr(store, "waiting_for_task_and_type", None)
+    runtime_store = getattr(getattr(agent, "task_manager", None), "runtime_state_store", None)
+    get_states = getattr(runtime_store, "get_team_custody_states", None)
+    if not agent_type or not team_id or not callable(waiting_by_type) or not callable(get_states):
+        return []
+    try:
+        row = get_states(team_id, [task_id]).get(task_id)
+    except Exception as exc:  # noqa: BLE001 - fail closed; never withdraw another holder's request
+        logger.warning(
+            "Could not read task custody during release cleanup; skipping predecessor request lookup. "
+            "event=task_release_custody_lookup_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            agent.id,
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return []
+    if row is None:
+        return []
+    state, holder_agent_id, _stop_requested = row
+    current_holder = holder_agent_id if state == STATE_CLAIMED else None
+    return [
+        request
+        for request in waiting_by_type(team_id, task_id, agent_type)
+        if request.requester_agent_id != agent.id and request.requester_agent_id != current_holder
+    ]
+
+
 def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None) -> None:
     """When a confirmed task is released: withdraw the access requests this agent's run of it waited on.
 
     The task-release callback (``TaskManager.add_task_release_callback``).
-    Only a real move to another agent (``custody.moved`` ``reassigned``, or an
-    unspecified direct release) records ``CUSTODY_MOVE_WITHDRAWAL_REASON`` so
-    access workflow steps treat it as non-blocking while the new holder asks
-    again. Task stops (``cancelled`` and ``withdrawn``) record a task-ended
-    note so their workflow steps keep blocking as withdrawn.
+    Only an explicit move to another agent (``custody.moved`` ``reassigned``)
+    records ``CUSTODY_MOVE_WITHDRAWAL_REASON`` so access workflow steps treat
+    it as non-blocking while the new holder asks again. Task stops
+    (``cancelled``, ``withdrawn``) and unspecified release reasons record a
+    task-ended note so their workflow steps keep blocking as withdrawn.
     """
 
-    if reason is None or reason == CUSTODY_MOVED_REASSIGNED:
+    if reason == CUSTODY_MOVED_REASSIGNED:
         why = CUSTODY_MOVE_WITHDRAWAL_REASON
+    elif reason is None or not str(reason).strip():
+        logger.warning(
+            "Task released without a custody reason; withdrawing waiting access requests as task-ended. "
+            "event=task_release_missing_reason task_id=%s agent_id=%s",
+            task_id,
+            agent.id,
+        )
+        why = "The task ended first."
     else:
         why = f"The task ended ({reason}) first."
     _withdraw_waiting_requests(
@@ -861,6 +962,7 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
         task_id,
         why=why,
         expected_requester_agent_id=agent.id,
+        include_stale_same_type=True,
     )
 
 
@@ -870,26 +972,46 @@ def _withdraw_waiting_requests(
     *,
     why: str,
     expected_requester_agent_id: str | None = None,
+    include_stale_same_type: bool = False,
 ) -> Any:
     """Withdraw this agent's access requests waiting for the task; the request service, or None without one."""
 
     try:
         requests = runtime_requests(agent)
-        waiting = requests.service.store.waiting_for_task(agent.team_id, agent.id, task_id)
+        store = requests.service.store
+        waiting = store.waiting_for_task(agent.team_id, agent.id, task_id)
     except AuthorizationOff:
         return None
     except Exception:  # noqa: BLE001 - the task still ends or moves; its reviews stay until decided
         logger.exception("Could not look up access requests of an ended task. event=access_request_lookup_failed task_id=%s", task_id)
         return None
-    for request in waiting:
+    targets: list[tuple[str, str | None]] = [
+        (request.request_id, expected_requester_agent_id) for request in waiting
+    ]
+    if include_stale_same_type:
+        seen_ids = {request_id for request_id, _expected in targets}
         try:
-            if expected_requester_agent_id is None:
-                requests.withdraw(request.request_id, why=why)
+            stale = _stale_predecessor_waiting_requests(agent, store, task_id)
+        except Exception:  # noqa: BLE001 - still withdraw this agent's own requests
+            logger.exception(
+                "Could not look up predecessor access requests of a released task. "
+                "event=access_request_lookup_failed task_id=%s",
+                task_id,
+            )
+            stale = []
+        for request in stale:
+            if request.request_id not in seen_ids:
+                seen_ids.add(request.request_id)
+                targets.append((request.request_id, request.requester_agent_id))
+    for request_id, expected in targets:
+        try:
+            if expected is None:
+                requests.withdraw(request_id, why=why)
             else:
                 requests.withdraw(
-                    request.request_id,
+                    request_id,
                     why=why,
-                    expected_requester_agent_id=expected_requester_agent_id,
+                    expected_requester_agent_id=expected,
                 )
         except HandDownRefused as exc:
             logger.info(
@@ -897,7 +1019,7 @@ def _withdraw_waiting_requests(
                 "event=access_request_withdraw_skipped task_id=%s agent_id=%s request_id=%s detail=%s",
                 task_id,
                 agent.id,
-                request.request_id,
+                request_id,
                 exc,
             )
             continue
@@ -905,7 +1027,7 @@ def _withdraw_waiting_requests(
             logger.exception(
                 "Could not withdraw the access request of an ended task. event=access_request_withdraw_failed "
                 "request_id=%s",
-                request.request_id,
+                request_id,
             )
     return requests
 
@@ -963,6 +1085,11 @@ def register_task_access_cleanup(agent: Any) -> None:
         released = partial(_clean_up_released_task, agent)
         agent._task_access_release_callback = released
     agent.task_manager.add_task_release_callback(released)
+    confirmed = getattr(agent, "_task_access_custody_confirmed_callback", None)
+    if confirmed is None:
+        confirmed = partial(_rebind_confirmed_task_requests, agent)
+        agent._task_access_custody_confirmed_callback = confirmed
+    add_task_custody_confirmed_callback(agent.task_manager, confirmed)
     if bool(getattr(agent, "is_team_lead", False)) and not getattr(agent, "_finished_task_grants_checked", False):
         agent._finished_task_grants_checked = True
         try:

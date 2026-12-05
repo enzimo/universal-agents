@@ -34,6 +34,14 @@ from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
 from access_control.requests import AccessRequests
 from custom_agents import access_request_runtime, access_runtime, tool_setup_run_runtime
+from custom_agents.access_workflows import (
+    OUTCOME_TASK_MOVED,
+    AccessWorkflowService,
+    WorkflowRequester,
+    WorkflowRequestWatcher,
+    review_label,
+    workflow_service_for,
+)
 from custom_agents.protocol1_custody_runtime import (
     CUSTODY_MOVED_ADOPTED_ELSEWHERE,
     CUSTODY_MOVED_CANCELLED,
@@ -41,7 +49,7 @@ from custom_agents.protocol1_custody_runtime import (
     CUSTODY_MOVED_WITHDRAWN,
     Protocol1CustodyCoordinator,
 )
-from custom_agents.protocol1_delegation import DecodedCustodyMoved
+from custom_agents.protocol1_delegation import DecodedCustodyConfirmed, DecodedCustodyMoved
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     SETUP_RUN_BLOCKER,
@@ -66,10 +74,19 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
+from custom_messages.contracts.access_workflow_v2 import (
+    WorkflowPhase,
+    WorkflowProgressV2,
+    WorkflowProposalV2,
+    WorkflowStepProposalV2,
+    WorkflowStepState,
+    WorkflowToolAccessV2,
+)
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from storage.access_repository import AccessRepository, AccessStoreConflict
+from storage.access_workflow_repository import AccessWorkflowRepository, WorkflowConflict
 from storage.config import resolve_storage_settings
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from storage.tool_setup_run_repository import ToolSetupRunRepository
@@ -679,3 +696,842 @@ async def test_tool_setup_run_recovery_skips_when_custody_not_held(tmp_path: Pat
     )
     assert await tool_setup_run_runtime.resume_ended_setup_runs(own_agent, now=200.0) == 1
     assert get_human_interaction_blocker(own_tm, own_task) is None
+
+
+@pytest.mark.asyncio
+async def test_adopted_task_confirmed_then_reassigned_withdraws_predecessor_request_before_periodic_pass(
+    tmp_path: Path,
+) -> None:
+    """C06: adopting from A, confirming custody, then receiving custody.moved 'reassigned' withdraws A's R1."""
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+
+    db_path = tmp_path / "c06_adopted_reassign.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    repo, requests, cedar = _make_requests(db_path)
+    try:
+        task_id = "task-adopted-reassign"
+        # Agent A waits on R1, then dies; agent B (same type) adopts the task while awaiting_custody=True.
+        agent_b, tm_b, token = _make_agent(
+            db_path,
+            agent_id="worker-b",
+            agent_type="WebResearchAgent",
+            task_id=task_id,
+            awaiting_custody=True,
+        )
+        info_b = tm_b.get_task_info(task_id)
+        assert info_b is not None
+        info_b.takeover_from_agent_id = "worker-a"
+
+        r1 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="predecessor request",
+            task_id=task_id,
+        ).request
+        assert r1 is not None
+
+        # Authoritative custody is now confirmed to worker-b.
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="worker-b")
+
+        async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        coord_b = Protocol1CustodyCoordinator(
+            agent_id=agent_b.id,
+            task_manager=tm_b,
+            on_timeout_handback=_noop_handback,
+            clock=lambda: NOW,
+        )
+        confirmed = await coord_b.handle_custody_confirmed(
+            DecodedCustodyConfirmed(
+                task_id=task_id,
+                custody_token=2,
+                sequence=2,
+                reason="takeover",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                authority_token=None,
+                authority_token_record=None,
+                authority_person_ref=None,
+                authority_root_task_id=None,
+                access_list=None,
+            ),
+            SimpleNamespace(authority=None),
+            host_connection_class="connected",
+        )
+        assert confirmed == "confirmed"
+
+        # Immediately rebound to worker-b on confirmation, before any 60s periodic pass.
+        after_confirm = repo.get_request(r1.request_id)
+        assert after_confirm is not None
+        assert after_confirm.status is AccessRequestStatus.WAITING
+        assert after_confirm.requester_agent_id == "worker-b"
+
+        # Now team_services reassigns the task to another target C before any periodic pass.
+        dropped = await coord_b.handle_custody_moved(
+            DecodedCustodyMoved(
+                task_id=task_id,
+                custody_token=2,
+                sequence=3,
+                reason=CUSTODY_MOVED_REASSIGNED,
+            )
+        )
+        assert dropped == "dropped"
+
+        after_move = repo.get_request(r1.request_id)
+        assert after_move is not None
+        assert after_move.status is AccessRequestStatus.WITHDRAWN
+        assert after_move.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+        assert is_custody_move_withdrawal(after_move) is True
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects_new_holder(
+    tmp_path: Path,
+) -> None:
+    """C06 defense-in-depth: even if custody moves to C before B processes confirm, A's R1 is withdrawn and C's stays live."""
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+
+    db_path = tmp_path / "c06_fast_race.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    repo, requests, cedar = _make_requests(db_path)
+    try:
+        # Case 1: Reassigned to a different type C before B processes custody.confirmed.
+        task_id = "task-fast-race-diff-type"
+        agent_b, tm_b, token = _make_agent(
+            db_path,
+            agent_id="worker-b",
+            agent_type="WebResearchAgent",
+            task_id=task_id,
+            awaiting_custody=True,
+        )
+        r1 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="predecessor request",
+            task_id=task_id,
+        ).request
+        assert r1 is not None
+
+        # Custody already belongs to coder-c (different type), which already submitted R2.
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="coder-c", agent_type="CoderAgent")
+        r2 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="coder-c",
+                agent_type="CoderAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="new holder request",
+            task_id=task_id,
+        ).request
+        assert r2 is not None
+
+        async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        coord_b = Protocol1CustodyCoordinator(
+            agent_id=agent_b.id,
+            task_manager=tm_b,
+            on_timeout_handback=_noop_handback,
+            clock=lambda: NOW,
+        )
+        # B sees confirm (holds_task_custody is False, so it must NOT steal R1), then moved 'reassigned'.
+        assert (
+            await coord_b.handle_custody_confirmed(
+                DecodedCustodyConfirmed(
+                    task_id=task_id,
+                    custody_token=2,
+                    sequence=2,
+                    reason="takeover",
+                    custody_window={"renewed_by": "host_record", "seconds": 300},
+                    authority_token=None,
+                    authority_token_record=None,
+                    authority_person_ref=None,
+                    authority_root_task_id=None,
+                    access_list=None,
+                ),
+                SimpleNamespace(authority=None),
+                host_connection_class="connected",
+            )
+            == "confirmed"
+        )
+        mid = repo.get_request(r1.request_id)
+        assert mid is not None and mid.requester_agent_id == "worker-a"
+
+        assert (
+            await coord_b.handle_custody_moved(
+                DecodedCustodyMoved(
+                    task_id=task_id,
+                    custody_token=2,
+                    sequence=3,
+                    reason=CUSTODY_MOVED_REASSIGNED,
+                )
+            )
+            == "dropped"
+        )
+        r1_after = repo.get_request(r1.request_id)
+        r2_after = repo.get_request(r2.request_id)
+        assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
+        assert r1_after.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+        assert is_custody_move_withdrawal(r1_after) is True
+        assert r2_after is not None and r2_after.status is AccessRequestStatus.WAITING
+
+        # Case 2: Same-type new holder worker-c already holds custody and owns R3 -> B must NOT withdraw R3.
+        task_same = "task-fast-race-same-type"
+        agent_b2, tm_b2, token2 = _make_agent(
+            db_path, agent_id="worker-b2", agent_type="WebResearchAgent", task_id=task_same
+        )
+        _seed_claimed_custody(custody_repo, task_id=task_same, holder_agent_id="worker-c")
+        r3 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-c",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token2.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="same-type new holder request",
+            task_id=task_same,
+        ).request
+        assert r3 is not None
+        coord_b2 = Protocol1CustodyCoordinator(
+            agent_id=agent_b2.id,
+            task_manager=tm_b2,
+            on_timeout_handback=_noop_handback,
+            clock=lambda: NOW,
+        )
+        assert (
+            await coord_b2.handle_custody_moved(
+                DecodedCustodyMoved(
+                    task_id=task_same,
+                    custody_token=1,
+                    sequence=3,
+                    reason=CUSTODY_MOVED_REASSIGNED,
+                )
+            )
+            == "dropped"
+        )
+        r3_after = repo.get_request(r3.request_id)
+        assert r3_after is not None and r3_after.status is AccessRequestStatus.WAITING
+        assert r3_after.requester_agent_id == "worker-c"
+    finally:
+        cedar.close()
+
+
+def test_released_task_without_reason_logs_warning_and_blocks_as_task_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C07: an unspecified release reason warns and withdraws as task-ended, never as task-moved."""
+    from access_control.requests import is_custody_move_withdrawal
+
+    db_path = tmp_path / "c07_missing_reason.db"
+    repo, requests, cedar = _make_requests(db_path)
+    try:
+        agent, _tm, token = _make_agent(db_path, agent_id="worker-missing-reason", task_id="task-missing-reason")
+        req = requests.submit(
+            requester=AgentPrincipal(
+                agent_id=agent.id,
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="missing reason test",
+            task_id="task-missing-reason",
+        ).request
+        assert req is not None
+        monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+
+        with caplog.at_level(logging.WARNING):
+            access_runtime._clean_up_released_task(agent, "task-missing-reason", None)
+
+        stored = repo.get_request(req.request_id)
+        assert stored is not None
+        assert stored.status is AccessRequestStatus.WITHDRAWN
+        assert stored.decision_note == "The task ended first."
+        assert is_custody_move_withdrawal(stored) is False
+        assert any(
+            "event=task_release_missing_reason" in rec.getMessage()
+            and "task_id=task-missing-reason" in rec.getMessage()
+            for rec in caplog.records
+        )
+    finally:
+        cedar.close()
+
+
+def _publish_tool_workflow(
+    wf_service: AccessWorkflowService,
+    *,
+    task_id: str,
+    context_id: str,
+    idempotency_key: str,
+) -> Any:
+    proposal = WorkflowProposalV2(
+        title="Publish post",
+        goal="Publish post after approval",
+        target_agent_type="WebResearchAgent",
+        steps=(
+            WorkflowStepProposalV2(
+                step_id="publish",
+                title="Publish post",
+                reason="Needs fn:publishing write",
+                kind="work",
+                success_criterion="Post published",
+                tool_access=(WorkflowToolAccessV2(tool_id="fn:publishing", level=AccessLevel.WRITE),),
+            ),
+        ),
+    )
+    record = wf_service.submit(
+        proposal,
+        requester=WorkflowRequester(
+            agent_id="lead-1",
+            agent_type="TeamArchitect",
+            team_id=TEAM,
+            person_id=PERSON.person_id,
+            context_id=context_id,
+        ),
+        task_id=task_id,
+        idempotency_key=idempotency_key,
+        catalog=load_catalog(None),
+    )
+    return wf_service.progress(
+        record,
+        WorkflowProgressV2(step_id="publish", state=WorkflowStepState.RUNNING, summary="Starting"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_workflow_step_custody_move_access_approve_and_deny(tmp_path: Path) -> None:
+    """A1: after custody.moved 'reassigned', R2 is the only live request; approving completes and denying closes."""
+    db_path = tmp_path / "wf_access_move.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    wf_service = AccessWorkflowService(AccessWorkflowRepository(storage))
+    repo = wf_service.access_store()
+    cedar = CedarAccessClient(binary=str(BINARY))
+    access_service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM, clock=lambda: NOW)
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    try:
+        for branch in ("approve", "deny"):
+            lead_task = f"task-lead-{branch}"
+            worker_task = f"task-worker-{branch}"
+            worker_old, tm_old, token = _make_agent(db_path, agent_id=f"worker-old-{branch}", task_id=worker_task)
+            ctx_id = token.bound_to.id
+            watcher = WorkflowRequestWatcher(lambda: wf_service, lambda _ctx=ctx_id: _ctx)
+            requests = AccessRequests(
+                access_service, inbox=_NullInbox(), lead_agent_type="TeamArchitect", watcher=watcher
+            )
+            record = _publish_tool_workflow(
+                wf_service, task_id=lead_task, context_id=ctx_id, idempotency_key=f"wf-{branch}"
+            )
+
+            # Old holder asks for R1 -> linked to step.
+            r1 = requests.submit(
+                requester=AgentPrincipal(
+                    agent_id=worker_old.id,
+                    agent_type="WebResearchAgent",
+                    role=AGENT_ROLE_WORKER,
+                    team_id=TEAM,
+                    work_id=ctx_id,
+                ),
+                person=PERSON,
+                target=TARGET,
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                reason="first holder asks",
+                task_id=worker_task,
+            ).request
+            assert r1 is not None
+
+            # Real custody.moved 'reassigned' withdraws R1.
+            coord = Protocol1CustodyCoordinator(
+                agent_id=worker_old.id,
+                task_manager=tm_old,
+                on_timeout_handback=_noop_handback,
+                clock=lambda: NOW,
+            )
+            assert (
+                await coord.handle_custody_moved(
+                    DecodedCustodyMoved(
+                        task_id=worker_task, custody_token=1, sequence=5, reason=CUSTODY_MOVED_REASSIGNED
+                    )
+                )
+                == "dropped"
+            )
+
+            # New holder asks again (R2).
+            r2 = requests.submit(
+                requester=AgentPrincipal(
+                    agent_id=f"worker-new-{branch}",
+                    agent_type="WebResearchAgent",
+                    role=AGENT_ROLE_WORKER,
+                    team_id=TEAM,
+                    work_id=ctx_id,
+                ),
+                person=PERSON,
+                target=TARGET,
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                reason="new holder asks",
+                task_id=worker_task,
+            ).request
+            assert r2 is not None
+
+            latest = wf_service.repository.get(record.workflow_id)
+            assert latest is not None
+            [ev] = wf_service.evidence(latest)
+            assert ev["pending_request_ids"] == [r2.request_id]
+            assert ev["unsuccessful_request_ids"] == []
+            assert {item["request_id"]: item["outcome"] for item in ev["requests"]} == {
+                r1.request_id: OUTCOME_TASK_MOVED,
+                r2.request_id: "pending",
+            }
+            assert ev["reason_code"] == "waiting_for_person"
+            assert review_label(ev) == "Waiting for 1 decision(s); 0 of 1 approved"
+
+            if branch == "approve":
+                requests.decide(r2.request_id, PERSON, AccessReviewChoice.APPROVE)
+                latest = wf_service.repository.get(record.workflow_id)
+                assert latest is not None
+                completed = wf_service.progress(
+                    latest,
+                    WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Done"),
+                )
+                assert completed.phase is WorkflowPhase.COMPLETE
+                [done_ev] = wf_service.evidence(completed)
+                assert done_ev["reason_code"] == "step_closed"
+            else:
+                requests.decide(r2.request_id, PERSON, AccessReviewChoice.DENY)
+                latest = wf_service.repository.get(record.workflow_id)
+                assert latest is not None
+                with pytest.raises(WorkflowConflict, match="denied"):
+                    wf_service.progress(
+                        latest,
+                        WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Should fail"),
+                    )
+                closed = wf_service.repository.get(record.workflow_id)
+                assert closed is not None
+                [closed_ev] = wf_service.evidence(closed)
+                assert closed_ev["blocked_by_person"] is True
+                assert closed_ev["state"] == WorkflowStepState.FAILED.value
+                assert closed_ev["reason_code"] == "blocked_by_person"
+                assert review_label(closed_ev) == "The person denied a request for this step"
+
+                # A third request for the denied step is refused.
+                with pytest.raises(HandDownRefused, match="denied"):
+                    requests.submit(
+                        requester=AgentPrincipal(
+                            agent_id="worker-third",
+                            agent_type="WebResearchAgent",
+                            role=AGENT_ROLE_WORKER,
+                            team_id=TEAM,
+                            work_id=ctx_id,
+                        ),
+                        person=PERSON,
+                        target=TARGET,
+                        level=AccessLevel.WRITE,
+                        lifetime=GrantLifetime.TASK,
+                        reason="should be refused",
+                        task_id=worker_task,
+                    )
+    finally:
+        cedar.close()
+
+
+def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1: request_access_workflow_approvals step survives custody move, completes on approve+apply, closes on deny."""
+    from strands.interrupt import InterruptException
+
+    from custom_tools.providers import access_workflows as wf_tools
+    from custom_tools.providers.changes import apply_change
+    from tests.access_workflow_support import (
+        OWNER,
+        StagedChanges,
+        ToolCall,
+        make_agent,
+        run_tool,
+        use_signed_contexts,
+        use_staged_changes,
+    )
+
+    use_signed_contexts(monkeypatch)
+    specialists = StagedChanges("agent_definition", "specialist_move_")
+    use_staged_changes(monkeypatch, specialists)
+    access_runtime._runtime_access.cache_clear()
+    try:
+        for branch in ("approve", "deny"):
+            sub_dir = tmp_path / branch
+            sub_dir.mkdir()
+            lead_old = make_agent(sub_dir, task_id=f"task-batch-{branch}")
+            lead_old.id = f"lead-old-{branch}"
+            access_runtime.register_task_access_cleanup(lead_old)
+
+            proposal = {
+                "title": "Add specialist",
+                "goal": "Stage and approve a specialist",
+                "target_agent_type": "TeamArchitect",
+                "steps": [
+                    {
+                        "step_id": "specialist",
+                        "title": "Add crawler specialist",
+                        "reason": "Need specialist definition",
+                        "kind": "capability",
+                        "success_criterion": "Specialist saved",
+                        "change_kinds": ["agent_definition"],
+                    }
+                ],
+            }
+            flow = run_tool(lead_old, wf_tools.submit_access_workflow, proposal, f"batch-{branch}")
+            workflow_id = flow["workflow_id"]
+            run_tool(
+                lead_old,
+                wf_tools.update_access_workflow,
+                workflow_id,
+                {"step_id": "specialist", "state": "running", "summary": "Staging"},
+            )
+            change_id = specialists.stage(f"crawler_{branch}")
+            call_old = ToolCall(tool_use_id=f"tu-old-{branch}")
+            with pytest.raises(InterruptException):
+                run_tool(
+                    lead_old,
+                    wf_tools.request_access_workflow_approvals,
+                    workflow_id,
+                    [change_id],
+                    "Create specialist",
+                    call_old,
+                )
+            [r1_id] = call_old.reasons[0]["access_request_ids"]
+
+            # Task moves to another lead holder: old holder withdraws R1 with custody-move reason.
+            access_runtime._clean_up_released_task(lead_old, f"task-batch-{branch}", CUSTODY_MOVED_REASSIGNED)
+
+            # New holder runs the same task and calls request_access_workflow_approvals again.
+            signed = lead_old.task_manager.get_task_info(f"task-batch-{branch}").meta.gateway_context.task_context
+            lead_new = make_agent(sub_dir, task_id=f"task-batch-{branch}", signed=signed)
+            lead_new.id = f"lead-new-{branch}"
+            call_new = ToolCall(tool_use_id=f"tu-new-{branch}")
+            with pytest.raises(InterruptException):
+                run_tool(
+                    lead_new,
+                    wf_tools.request_access_workflow_approvals,
+                    workflow_id,
+                    [change_id],
+                    "Create specialist",
+                    call_new,
+                )
+            [r2_id] = call_new.reasons[0]["access_request_ids"]
+            assert r2_id != r1_id
+
+            wf_svc = workflow_service_for(lead_new)
+            record = wf_svc.repository.get(workflow_id)
+            assert record is not None
+            [ev] = wf_svc.evidence(record)
+            assert ev["pending_request_ids"] == [r2_id]
+            assert ev["unsuccessful_request_ids"] == []
+            assert {item["request_id"]: item["outcome"] for item in ev["requests"]} == {
+                r1_id: OUTCOME_TASK_MOVED,
+                r2_id: "pending",
+            }
+            assert review_label(ev) == "Waiting for 1 decision(s); 0 of 1 approved"
+
+            people_requests = access_runtime.runtime_requests(lead_new)
+            if branch == "approve":
+                people_requests.decide(r2_id, OWNER, AccessReviewChoice.APPROVE)
+                # Approved change still cannot complete before apply_change runs.
+                not_applied = run_tool(
+                    lead_new,
+                    wf_tools.update_access_workflow,
+                    workflow_id,
+                    {"step_id": "specialist", "state": "complete", "summary": "Too early"},
+                )
+                assert not_applied["status"] == "refused"
+                assert "not applied yet" in not_applied["reason"]
+
+                applied = run_tool(
+                    lead_new,
+                    apply_change,
+                    change_id,
+                    "Apply approved specialist",
+                    ToolCall(f"tu-apply-{branch}", "apply_change"),
+                )
+                assert applied["status"] == "applied"
+
+                done = run_tool(
+                    lead_new,
+                    wf_tools.update_access_workflow,
+                    workflow_id,
+                    {"step_id": "specialist", "state": "complete", "summary": "Applied"},
+                )
+                assert done["phase"] == "complete"
+            else:
+                people_requests.decide(r2_id, OWNER, AccessReviewChoice.DENY)
+                call_new.response = {"status": "decided"}
+                resumed = run_tool(
+                    lead_new,
+                    wf_tools.request_access_workflow_approvals,
+                    workflow_id,
+                    [change_id],
+                    "Create specialist",
+                    call_new,
+                )
+                assert resumed["results"][0]["status"] == "denied"
+                closed = wf_svc.repository.get(workflow_id)
+                assert closed is not None
+                [closed_ev] = wf_svc.evidence(closed)
+                assert closed_ev["blocked_by_person"] is True
+                assert closed_ev["reason_code"] == "blocked_by_person"
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_workflow_step_unreplaced_task_moved_unrelated_withdrawals_and_guards(tmp_path: Path) -> None:
+    """A2: unreplaced move shows reason; unrelated withdrawals still block; cross-owner and refused guards hold."""
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+
+    db_path = tmp_path / "wf_a2_cases.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    wf_service = AccessWorkflowService(AccessWorkflowRepository(storage))
+    repo = wf_service.access_store()
+    cedar = CedarAccessClient(binary=str(BINARY))
+    access_service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM, clock=lambda: NOW)
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    try:
+        # 1. Unreplaced task-moved withdrawal shows task_moved_to_another_agent, and completes if already held.
+        worker1, tm1, tok1 = _make_agent(db_path, agent_id="worker-unreplaced", task_id="task-unreplaced")
+        watcher1 = WorkflowRequestWatcher(lambda: wf_service, lambda: tok1.bound_to.id)
+        reqs1 = AccessRequests(access_service, inbox=_NullInbox(), lead_agent_type="TeamArchitect", watcher=watcher1)
+        rec1 = _publish_tool_workflow(
+            wf_service, task_id="lead-unreplaced", context_id=tok1.bound_to.id, idempotency_key="unreplaced"
+        )
+        r1 = reqs1.submit(
+            requester=AgentPrincipal(
+                agent_id=worker1.id,
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=tok1.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="ask once",
+            task_id="task-unreplaced",
+        ).request
+        assert r1 is not None
+        coord1 = Protocol1CustodyCoordinator(
+            agent_id=worker1.id, task_manager=tm1, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord1.handle_custody_moved(
+                DecodedCustodyMoved(
+                    task_id="task-unreplaced", custody_token=1, sequence=5, reason=CUSTODY_MOVED_REASSIGNED
+                )
+            )
+            == "dropped"
+        )
+        latest1 = wf_service.repository.get(rec1.workflow_id)
+        assert latest1 is not None
+        [ev1] = wf_service.evidence(latest1)
+        assert ev1["reason_code"] == "task_moved_to_another_agent"
+        assert "moved to another agent" in ev1["explanation"]
+        assert ev1["pending_request_ids"] == []
+        assert ev1["unsuccessful_request_ids"] == []
+        assert review_label(ev1) == "The task moved to another agent; waiting to see if the new agent asks again"
+
+        # If the new holder already holds access and completes the step without asking again, it succeeds cleanly.
+        done1 = wf_service.progress(
+            latest1,
+            WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Already held"),
+        )
+        [done_ev1] = wf_service.evidence(done1)
+        assert done_ev1["reason_code"] == "step_closed"
+        assert review_label(done_ev1) is None
+
+        # 2. Unrelated withdrawals (cancelled, withdrawn, person-withdrawn) keep blocking even if R2 is approved.
+        for kind, withdraw_action in (
+            ("cancelled", CUSTODY_MOVED_CANCELLED),
+            ("withdrawn", CUSTODY_MOVED_WITHDRAWN),
+            ("person", None),
+        ):
+            tid = f"task-unrel-{kind}"
+            w_agent, w_tm, w_tok = _make_agent(db_path, agent_id=f"worker-unrel-{kind}", task_id=tid)
+            w_watcher = WorkflowRequestWatcher(lambda: wf_service, lambda _c=w_tok.bound_to.id: _c)
+            w_reqs = AccessRequests(
+                access_service, inbox=_NullInbox(), lead_agent_type="TeamArchitect", watcher=w_watcher
+            )
+            w_rec = _publish_tool_workflow(
+                wf_service, task_id=f"lead-unrel-{kind}", context_id=w_tok.bound_to.id, idempotency_key=f"unrel-{kind}"
+            )
+            req_first = w_reqs.submit(
+                requester=AgentPrincipal(
+                    agent_id=w_agent.id,
+                    agent_type="WebResearchAgent",
+                    role=AGENT_ROLE_WORKER,
+                    team_id=TEAM,
+                    work_id=w_tok.bound_to.id,
+                ),
+                person=PERSON,
+                target=TARGET,
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                reason=f"unrelated {kind}",
+                task_id=tid,
+            ).request
+            assert req_first is not None
+            if withdraw_action is not None:
+                c = Protocol1CustodyCoordinator(
+                    agent_id=w_agent.id, task_manager=w_tm, on_timeout_handback=_noop_handback, clock=lambda: NOW
+                )
+                assert (
+                    await c.handle_custody_moved(
+                        DecodedCustodyMoved(task_id=tid, custody_token=1, sequence=5, reason=withdraw_action)
+                    )
+                    == "dropped"
+                )
+            else:
+                w_reqs.withdraw(req_first.request_id, why="Withdrawn by the person.")
+
+            w_latest = wf_service.repository.get(w_rec.workflow_id)
+            assert w_latest is not None
+            [w_ev] = wf_service.evidence(w_latest)
+            assert w_ev["requests"][0]["outcome"] == "withdrawn"
+            assert w_ev["unsuccessful_request_ids"] == [req_first.request_id]
+            assert w_ev["reason_code"] == "request_not_approved"
+            assert review_label(w_ev) == "A request needs attention; check each request's outcome"
+            with pytest.raises(WorkflowConflict, match="withdrawn"):
+                wf_service.progress(
+                    w_latest,
+                    WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Blocked"),
+                )
+
+        # 3. Cross-owner custody-move withdrawal is treated as unavailable (still blocks).
+        other_person = PersonPrincipal(person_id="usr_bob", team_id=TEAM, roles=("admin",))
+        other_req = reqs1.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-bob",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id="ctx-bob",
+            ),
+            person=other_person,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="bob request",
+            task_id="task-bob",
+        ).request
+        assert other_req is not None
+        reqs1.withdraw(other_req.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+        tampered = done1.model_copy(
+            update={
+                "steps": (
+                    done1.steps[0].model_copy(
+                        update={"state": WorkflowStepState.WAITING, "request_ids": (other_req.request_id,)}
+                    ),
+                ),
+                "phase": WorkflowPhase.WAITING,
+            }
+        )
+        [tampered_ev] = wf_service.evidence(tampered)
+        assert tampered_ev["requests"][0]["outcome"] == "unavailable"
+        assert tampered_ev["unsuccessful_request_ids"] == [other_req.request_id]
+        with pytest.raises(WorkflowConflict, match="unavailable"):
+            wf_service.progress(
+                tampered,
+                WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Cross-owner blocked"),
+            )
+
+        # 4. A task_moved withdrawal after a REFUSED request does NOT replace the refusal.
+        refused_req = reqs1.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-ref",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id="ctx-ref",
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="refused request",
+            task_id="task-ref",
+        ).request
+        assert refused_req is not None
+        repo.finish_request(
+            refused_req.model_copy(
+                update={
+                    "status": AccessRequestStatus.REFUSED,
+                    "decision_note": "Target no longer exists",
+                    "decided_at_utc": NOW,
+                }
+            )
+        )
+        ref_record = done1.model_copy(
+            update={
+                "steps": (
+                    done1.steps[0].model_copy(
+                        update={
+                            "state": WorkflowStepState.WAITING,
+                            "request_ids": (refused_req.request_id, r1.request_id),
+                        }
+                    ),
+                ),
+                "phase": WorkflowPhase.WAITING,
+            }
+        )
+        [ref_ev] = wf_service.evidence(ref_record)
+        assert ref_ev["unsuccessful_request_ids"] == [refused_req.request_id]
+        assert ref_ev["reason_code"] == "request_not_approved"
+        with pytest.raises(WorkflowConflict, match="apply_failed"):
+            wf_service.progress(
+                ref_record,
+                WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Still refused"),
+            )
+    finally:
+        cedar.close()

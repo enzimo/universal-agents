@@ -864,3 +864,14 @@ def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_o
     assert final_race is not None
     assert final_race.status is AccessRequestStatus.WAITING
     assert final_race.requester_agent_id == "worker-new"
+
+    # 4. waiting_for_task_and_type returns only WAITING requests matching agent_type.
+    r_other_type = repo.create_request(
+        _make_req("req_pg_other_type", task_id="task_pg_race", tool_use_id="tu_other").model_copy(
+            update={"requester_agent_id": "coder-1", "requester_agent_type": "CoderAgent"}
+        )
+    )
+    by_type = repo.waiting_for_task_and_type(TEAM, "task_pg_race", "WebResearchAgent")
+    assert [item.request_id for item in by_type] == [r_race.request_id]
+    other_by_type = repo.waiting_for_task_and_type(TEAM, "task_pg_race", "CoderAgent")
+    assert [item.request_id for item in other_by_type] == [r_other_type.request_id]
