@@ -58,8 +58,8 @@ from typing import Any
 from access_control.identity import ISSUER_SCHEDULER, ContextSigner, IdentityRejected
 from access_control.people_directory import PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
-from custom_agents.local_schedule_policy import supports_local_worker
 from custom_agents.schedule_management import is_system_managed_schedule
+from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.schedule_permits import attach_run_permit
 from custom_agents.schedule_store import schedule_stopped_reason
 from custom_agents.task_context_runtime import (
@@ -74,8 +74,7 @@ from custom_agents.task_context_runtime import (
 from custom_messages.contracts.access_v2 import SignedTaskContextV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
-from custom_messages.contracts.schedule_worker_v1 import occurrence_identity
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.scheduled_run_context_v1 import (
     ScheduledRunContextRefusal,
     ScheduledRunContextReplyV1,
@@ -374,31 +373,6 @@ def _request_refusal(
     return None
 
 
-def expected_run_task_id(
-    schedule: ScheduledMessage, *, heartbeat_item_id: str | None = None
-) -> str | None:
-    """Deterministic task id for the currently claimed occurrence of ``schedule``.
-
-    Matches ``schedule_occurrences.prepare_occurrence`` (worker-claimed
-    schedules), ``scheduled_runtime._prepared_heartbeat_run`` (heartbeat items),
-    and ``scheduled_runtime._fired_task`` (fixed one-off/child timers). Returns
-    ``None`` when the schedule has no deterministic occurrence task id.
-    """
-
-    if heartbeat_item_id:
-        due_ref = schedule.next_fire_at or schedule.created_at
-        occ_id = occurrence_identity(f"{schedule.schedule_id}:{heartbeat_item_id}", due_ref)
-        return f"task_{occ_id}"
-    if supports_local_worker(schedule) and (
-        schedule.claim_named_agent_type or schedule.claim_agent_id
-    ):
-        occ_id = occurrence_identity(schedule.schedule_id, schedule.next_fire_at)
-        return f"task_{occ_id}"
-    if schedule.payload.parent_task_id is not None or not is_recurring_schedule(schedule):
-        return schedule.payload.task_id
-    return None
-
-
 def _signed_or_refusal(
     agent: Any, request: ScheduledRunContextRequestV1, sender: str | None, signer: ContextSigner | None
 ) -> SignedTaskContextV1 | ScheduledRunContextRefusal:
@@ -421,7 +395,7 @@ def _signed_or_refusal(
     if isinstance(target, ScheduledRunContextRefusal):
         return target
     scheduled_job_id, conversation_id = target
-    expected_task_id = expected_run_task_id(schedule, heartbeat_item_id=request.heartbeat_item_id)
+    expected_task_id = occurrence_task_id(schedule, heartbeat_item_id=request.heartbeat_item_id)
     if not expected_task_id or request.task_id != expected_task_id:
         return ScheduledRunContextRefusal.TASK_ID_MISMATCH
     # The owner comes from the authoritative schedule row (applied on load).

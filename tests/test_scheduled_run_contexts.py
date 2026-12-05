@@ -38,10 +38,10 @@ from access_control.identity import ENV_VERIFY_KEYS, ISSUER_SCHEDULER
 from access_control.ownership import scheduler_request_access
 from custom_agents import access_runtime, scheduled_run_contexts
 from custom_agents.heartbeat_store import HeartbeatStore
+from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.scheduled_run_contexts import (
     answer_run_context_request,
     asks_manager,
-    expected_run_task_id,
     subscribe_run_context_routes,
 )
 from custom_messages.contracts.access_v2 import PersonStanding
@@ -195,7 +195,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
     record_ann(world, PersonStanding.ACTIVE)
     saved = save_schedule(world)
     claimed = claim(world)
-    expected_task_id = expected_run_task_id(saved)
+    expected_task_id = occurrence_task_id(saved)
     assert expected_task_id is not None
     request = ScheduledRunContextRequestV1(
         request_id="run_context_1",
@@ -226,7 +226,7 @@ def test_the_manager_refuses_a_run_for_a_disabled_or_removed_owner(world, caplog
     claimed = claim(world)
     # Ann leaves after the worker checked her standing and before the manager signs.
     record_ann(world, standing, ())
-    expected_task_id = expected_run_task_id(saved)
+    expected_task_id = occurrence_task_id(saved)
     assert expected_task_id is not None
     request = ScheduledRunContextRequestV1(
         request_id="run_context_2",
@@ -284,7 +284,7 @@ def test_the_manager_refuses_a_task_id_that_is_not_the_claimed_occurrence(world,
     assert (refused.task_context, refused.refusal) == (None, ScheduledRunContextRefusal.TASK_ID_MISMATCH)
     assert "reason=task_id_mismatch" in caplog.text
     honest = forged.model_copy(
-        update={"request_id": "run_context_honest_tid", "task_id": expected_run_task_id(saved)}
+        update={"request_id": "run_context_honest_tid", "task_id": occurrence_task_id(saved)}
     )
     ok = asyncio.run(answer_run_context_request(world.manager, honest, sender=WORKER_ID, signer=world.signer))
     assert ok.task_context is not None and ok.refusal is None
@@ -319,7 +319,7 @@ def test_the_manager_refuses_a_task_id_that_is_not_the_claimed_occurrence(world,
     hb_honest = hb_forged.model_copy(
         update={
             "request_id": "run_context_hb_honest",
-            "task_id": expected_run_task_id(hb_sched, heartbeat_item_id=item.heartbeat_item_id),
+            "task_id": occurrence_task_id(hb_sched, heartbeat_item_id=item.heartbeat_item_id),
         }
     )
     hb_ok = asyncio.run(

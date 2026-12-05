@@ -751,16 +751,12 @@ async def _prepared_heartbeat_run(
         )
         return None
 
-    from custom_messages.contracts.schedule_worker_v1 import occurrence_identity
+    from custom_agents.schedule_occurrences import occurrence_task_id
 
-    # Persisted launchers always have a due time. A directly constructed
-    # launcher has only its creation time, which still identifies that fire.
-    occurrence_id = occurrence_identity(
-        f"{scheduled_message.schedule_id}:{item.heartbeat_item_id}",
-        scheduled_message.next_fire_at or scheduled_message.created_at,
-    )
+    task_id = occurrence_task_id(scheduled_message, heartbeat_item_id=item.heartbeat_item_id)
+    assert task_id is not None
     task = Task(
-        task_id=f"task_{occurrence_id}",
+        task_id=task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=item.instruction,
     )

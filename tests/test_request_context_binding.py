@@ -83,6 +83,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
 )
 from custom_messages.contracts.runtime_v1 import (
+    INTERNAL_IMPROVEMENT_AGENT_TYPE,
     MEM_REVIEW_AGENT_TYPE,
     TEAM_ARCHITECT_AGENT_TYPE,
 )
@@ -2261,6 +2262,61 @@ async def test_f3_worker_run_context_replayed_as_top_level_on_lead_is_refused(
     review_info = lead.task_manager.get_task_info(review_id)
     assert review_info is not None and review_info.owner_person_id == ADMIN
 
+    # C22: ownerless non-permit maintenance context without a worker_records row
+    # is refused on non-InternalImprovementAgent workers and admitted on InternalImprovementAgent.
+    maint_ctx = scheduler_signer().issue(
+        team_id=TEAM,
+        person_id=None,
+        person_roles=(),
+        schedule_id=maint_id,
+        root_task_id="task_maint_c22",
+        conversation_id="conv_maint_c22",
+    )
+    maint_task = Task(
+        task_id="task_maint_c22",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="FORGED maintenance replay",
+    )
+    maint_meta = MessageMeta(
+        conversation_id="conv_maint_c22",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        is_response_requested=False,
+        gateway_context=GatewayContext(task_context=maint_ctx),
+    )
+    other_worker = _shared_db_agent(
+        tmp_path,
+        db_path=str(tmp_path / "other_worker_c22.db"),
+        is_team_lead=False,
+        agent_id="worker_other_c22",
+        named_agent_type="WebResearchAgent",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await task_message_runtime._handle_task_request(
+            other_worker,
+            maint_task,
+            MessageHeader(from_agent_id="rogue", response_routing_key="rogue"),
+            maint_meta,
+        )
+    assert other_worker.task_manager.get_task_info("task_maint_c22") is None
+    assert "reason=unknown_scheduled_run" in caplog.text
+
+    maint_worker = _shared_db_agent(
+        tmp_path,
+        db_path=str(tmp_path / "maint_worker_c22.db"),
+        is_team_lead=False,
+        agent_id="worker_maint_c22",
+        named_agent_type=INTERNAL_IMPROVEMENT_AGENT_TYPE,
+    )
+    await task_message_runtime._handle_task_request(
+        maint_worker,
+        maint_task,
+        MessageHeader(from_agent_id=lead.id, response_routing_key=lead.id),
+        maint_meta,
+    )
+    maint_info = maint_worker.task_manager.get_task_info("task_maint_c22")
+    assert maint_info is not None and maint_info.owner_person_id is None
+
 
 @pytest.mark.asyncio
 async def test_f4_and_f10_memory_review_parented_task_stops_at_interruption_limit(
@@ -2877,13 +2933,24 @@ async def test_f9_scheduler_and_gateway_handler_binding_and_interruption_review_
 
 
 @pytest.mark.asyncio
-async def test_f10_escalate_interruptions_checks_context_before_cancelling_and_keeps_error_log(
-    tmp_path, caplog
+async def test_f10_escalate_interruptions_stops_work_even_when_review_context_rejected(
+    tmp_path, monkeypatch, caplog
 ) -> None:
-    """F10 (FA-3): when the handed-back context fails verification, escalate_interruptions
-    does not cancel the task or supersede its occurrence and still emits the error log."""
+    """F10 (FA-3 / C21): when the handed-back context fails verification, escalate_interruptions
+    still cancels the task (sending the cancel reply) or supersedes the schedule occurrence
+    receipt so the work never stays stuck, opens no review, and logs review_opened=False."""
 
     lead = _lead(tmp_path)
+    store = _schedule_store(tmp_path, storage_settings=lead.task_manager.storage_settings)
+    object.__setattr__(lead, "_schedule_store", store)
+    cancel_calls: list[tuple[str, str]] = []
+
+    async def _record_cancel(_agent, task, _header, _meta, cancel_reason):
+        cancel_calls.append((task.task_id, cancel_reason))
+
+    monkeypatch.setattr(escalation, "send_task_cancel_response", _record_cancel)
+
+    # 1. Task scope with expired gateway context: cancelled, cancel reply sent, no review opened.
     handed_task = Task(task_id="t_exp_esc", task_type=MessageMetaType.REQUEST, problem_statement="Work")
     expired_ctx = _gateway_ctx(
         handed_task,
@@ -2916,10 +2983,101 @@ async def test_f10_escalate_interruptions_checks_context_before_cancelling_and_k
     with caplog.at_level(logging.WARNING):
         await escalation.escalate_interruptions(lead, handback, streak)
 
-    assert not lead.task_manager.is_execution_cancelled("t_exp_esc")
+    assert lead.task_manager.is_execution_cancelled("t_exp_esc")
+    assert len(cancel_calls) == 1 and cancel_calls[0][0] == "t_exp_esc"
+    assert "investigate" not in cancel_calls[0][1]
+    assert not any(
+        tid.startswith(escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
+        for tid in lead.task_manager.task_state.tasks
+    )
     assert any(
         rec.levelno == logging.ERROR
         and "event=worker_interruption_escalated" in rec.getMessage()
+        and "scope=task" in rec.getMessage()
+        and "review_opened=False" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # 2. Schedule scope with expired scheduler context: occurrence receipt is superseded,
+    # no review opened, and error log emits scope=schedule review_opened=False.
+    sched_task_id = "task_sched_exp_esc"
+    occ = ScheduleOccurrenceV1(
+        occurrence_id="occ_sched_exp_esc",
+        schedule_id="sched_exp_esc",
+        due_at="2026-10-01T00:00:00+00:00",
+        task_id=sched_task_id,
+        team_id=TEAM,
+        owner_canonical_user_id=ANN,
+        named_agent_type="WebResearchAgent",
+        execution_digest="d_exp",
+        agent_id="w_sched_exp",
+        claim_token="claim_exp",
+    )
+    _insert_occurrence(store, occ)
+    expired_sched_ctx = scheduler_signer().issue(
+        team_id=TEAM,
+        person_id=ANN,
+        person_roles=("member",),
+        schedule_id="sched_exp_esc",
+        root_task_id=sched_task_id,
+        conversation_id="conv_sched_exp",
+        now=datetime.now(timezone.utc) - timedelta(days=8),
+    )
+    sched_handback = WorkerTaskHandbackV1(
+        handback_id=handback_identity(
+            worker_agent_id="w_sched_exp", launch_id="l_sched_exp", task_id=sched_task_id
+        ),
+        team_id=TEAM,
+        worker_agent_id="w_sched_exp",
+        worker_named_agent_type="WebResearchAgent",
+        evidence=WorkerLeaseLossEvidenceV1(
+            launch_id="l_sched_exp",
+            lease_lost_at_utc=datetime.now(timezone.utc),
+            reason="stale_launch_lease",
+        ),
+        handed_back=HandedBackTaskV1(
+            task_id=sched_task_id,
+            disposition="interrupted",
+            prior_state="in_progress",
+            schedule_id="sched_exp_esc",
+            task=Task(
+                task_id=sched_task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Scheduled work",
+            ),
+            header=MessageHeader(from_agent_id="w_sched_exp", response_routing_key="w_sched_exp"),
+            meta=MessageMeta(
+                conversation_id="conv_sched_exp",
+                requester_type=RequesterType.TIMER_REQUESTER,
+                is_response_requested=False,
+                gateway_context=GatewayContext(
+                    canonical_user_id=ANN,
+                    scheduled_job_id="sched_exp_esc",
+                    task_context=expired_sched_ctx,
+                ),
+            ),
+        ),
+    )
+    sched_streak = escalation.InterruptionStreak(
+        "schedule", "sched_exp_esc", 3, 3, (sched_handback,), occ
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await escalation.escalate_interruptions(lead, sched_handback, sched_streak)
+
+    closed_occ = store.worker_records.for_task(sched_task_id, TEAM)
+    assert closed_occ is not None
+    assert closed_occ.finished_at_utc is not None
+    assert closed_occ.outcome == "superseded"
+    assert closed_occ.reason == "interruption_limit_reached"
+    assert not any(
+        tid.startswith(escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
+        for tid in lead.task_manager.task_state.tasks
+    )
+    assert any(
+        rec.levelno == logging.ERROR
+        and "event=worker_interruption_escalated" in rec.getMessage()
+        and "scope=schedule" in rec.getMessage()
         and "review_opened=False" in rec.getMessage()
         for rec in caplog.records
     )

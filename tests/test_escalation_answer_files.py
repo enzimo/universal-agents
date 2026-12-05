@@ -79,6 +79,7 @@ from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
+from custom_messages.contracts.runtime_v1 import INTERNAL_IMPROVEMENT_AGENT_TYPE
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType
 from custom_messages.transport_codec import decode_envelope, encode_envelope
@@ -939,6 +940,7 @@ async def test_a_maintenance_run_keeps_none_of_the_files_its_escalations_answer_
     use_scheduler_key(monkeypatch)
     worker = _worker(tmp_path, layout)
     object.__setattr__(worker, "access_role", "system")  # a built-in system agent runs maintenance
+    object.__setattr__(worker, "named_agent_type", INTERNAL_IMPROVEMENT_AGENT_TYPE)
     await _admit_maintenance_run(worker, "task_maintenance_1")
     assert worker.task_manager.get_task_info("task_maintenance_1").owner_person_id is None
     await _turn(worker, "task_maintenance_1", [_escalate()])

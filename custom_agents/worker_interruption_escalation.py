@@ -116,26 +116,57 @@ async def escalate_interruptions(
 ) -> None:
     """Stop retrying the interrupted work and give the TeamLead an investigation."""
 
-    reason = (
-        f"The work was interrupted {streak.count} times in a row because the worker "
-        "running it lost its launch lease. The runtime stopped retrying it and asked "
-        "the TeamLead to investigate."
-    )
     review_id = _review_task_id(handback, streak)
     # Verify the handed-back task's signed context BEFORE cancelling or
-    # superseding the task so a rejected context does not cancel work while
-    # dropping its investigation, and so live task_manager parent state is
-    # still present for parented fire-and-forget tasks (e.g. memory reviews).
+    # superseding the task so live task_manager parent state is still present
+    # for parented fire-and-forget tasks (e.g. memory reviews). Regardless of
+    # whether the review is allowed, always supersede/cancel the work so it
+    # never stays stuck with an open receipt or an unanswered requester.
     allowed, verified_parent_context = await _verify_handed_back_parent_context(
         agent,
         handback.handed_back,
         review_id=review_id,
         streak=streak,
     )
-    if not allowed:
+    reason = (
+        f"The work was interrupted {streak.count} times in a row because the worker "
+        "running it lost its launch lease. The runtime stopped retrying it"
+        + (" and asked the TeamLead to investigate." if allowed else ".")
+    )
+    if streak.scope == "schedule":
+        records = agent._schedule_store.worker_records
+        await agent.task_manager.operations_runtime.run(
+            partial(records.supersede_run, handback.handed_back.task_id, agent.team_id),
+            reason="interruption_limit_reached",
+        )
+    else:
+        await _cancel_task(agent, handback, reason)
+    opened = (
+        await _open_investigation(
+            agent,
+            handback,
+            streak,
+            verified_check=(allowed, verified_parent_context),
+        )
+        if allowed
+        else False
+    )
+    if opened:
         agent._logger.error(
-            "Work interrupted too many times in a row; stopped redispatching without cancelling "
-            "because the handed-back task context did not verify for a TeamLead investigation. "
+            "Work interrupted too many times in a row; stopped retrying and opened a "
+            "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
+            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s review_opened=True",
+            agent.id,
+            streak.scope,
+            streak.scope_id,
+            streak.count,
+            streak.limit,
+            handback.handed_back.task_id,
+        )
+    else:
+        agent._logger.error(
+            "Work interrupted too many times in a row; stopped retrying without opening a "
+            "TeamLead investigation because the handed-back task context did not verify. "
             "event=worker_interruption_escalated agent_id=%s scope=%s scope_id=%s "
             "interruptions=%s limit=%s task_id=%s review_opened=False",
             agent.id,
@@ -145,33 +176,6 @@ async def escalate_interruptions(
             streak.limit,
             handback.handed_back.task_id,
         )
-        return
-    if streak.scope == "schedule":
-        records = agent._schedule_store.worker_records
-        await agent.task_manager.operations_runtime.run(
-            partial(records.supersede_run, handback.handed_back.task_id, agent.team_id),
-            reason="interruption_limit_reached",
-        )
-    else:
-        await _cancel_task(agent, handback, reason)
-    opened = await _open_investigation(
-        agent,
-        handback,
-        streak,
-        verified_check=(allowed, verified_parent_context),
-    )
-    agent._logger.error(
-        "Work interrupted too many times in a row; stopped retrying and opened a "
-        "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
-        "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s review_opened=%s",
-        agent.id,
-        streak.scope,
-        streak.scope_id,
-        streak.count,
-        streak.limit,
-        handback.handed_back.task_id,
-        opened,
-    )
 
 
 async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) -> None:

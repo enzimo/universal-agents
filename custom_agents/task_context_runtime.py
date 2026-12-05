@@ -53,6 +53,7 @@ from access_control.ownership import CONTEXT_NAMES_NO_TASK
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import PersonStanding, SignedTaskContextV1, TaskContextV1
 from custom_messages.contracts.routing_v1 import GatewayContext, PERSON_GATEWAY_FIELDS
+from custom_messages.contracts.runtime_v1 import INTERNAL_IMPROVEMENT_AGENT_TYPE
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 
@@ -359,8 +360,7 @@ def _lookup_system_schedule_owner(agent: Any, schedule_id: str | None) -> tuple[
     if store is None or not schedule_id:
         schedule = None
     else:
-        reader = getattr(store, "read_scheduled_message", store.get_scheduled_message)
-        schedule = reader(schedule_id)
+        schedule = store.read_scheduled_message(schedule_id)
     # The owner comes from the authoritative schedule row (applied on load).
     owner = owner_canonical_user_id_for_schedule(schedule) if schedule is not None else None
     if schedule is None:
@@ -718,7 +718,8 @@ async def matches_own_top_level_scheduled_run(
       - Workers admit only two documented NATS-dispatched paths that carry no
         ``worker_records`` row: (1) a heartbeat item targeting this worker's
         ``named_agent_type`` verified in ``HeartbeatStore``, or (2) an
-        ownerless (``person_id=None``) non-permit maintenance run.
+        ownerless (``person_id=None``) non-permit maintenance run dispatched to
+        ``InternalImprovementAgent``.
     """
 
     is_team_lead = bool(getattr(agent, "is_team_lead", False))
@@ -759,7 +760,10 @@ async def matches_own_top_level_scheduled_run(
         return False, "unknown_scheduled_run"
 
     if not from_permit:
-        if context.person_id is None:
+        if (
+            context.person_id is None
+            and getattr(agent, "named_agent_type", None) == INTERNAL_IMPROVEMENT_AGENT_TYPE
+        ):
             return True, None
         item = await _heartbeat_item(agent, context.schedule_id)
         if item is not None and item.target_agent_type == getattr(agent, "named_agent_type", None):

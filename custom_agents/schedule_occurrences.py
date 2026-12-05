@@ -15,11 +15,53 @@ from custom_messages.contracts.schedule_worker_v1 import (
 )
 
 
+def _task_id_for_occurrence(occurrence_id: str) -> str:
+    return f"task_{occurrence_id}"
+
+
+def worker_occurrence_id(schedule: Any) -> str | None:
+    """Deterministic occurrence id for a worker-claimed local schedule, or None."""
+
+    from custom_agents.local_schedule_policy import supports_local_worker
+
+    if not supports_local_worker(schedule) or not (
+        schedule.claim_named_agent_type or schedule.claim_agent_id
+    ):
+        return None
+    return occurrence_identity(schedule.schedule_id, schedule.next_fire_at)
+
+
+def occurrence_task_id(
+    schedule: Any, *, heartbeat_item_id: str | None = None
+) -> str | None:
+    """Deterministic task id for the currently claimed occurrence of ``schedule``.
+
+    Single source of truth shared by ``prepare_occurrence`` (worker-claimed
+    schedules), ``scheduled_runtime._prepared_heartbeat_run`` (heartbeat items),
+    ``scheduled_runtime._fired_task`` (fixed one-off/child timers), and
+    ``scheduled_run_contexts`` (manager signing check). Returns ``None`` when
+    the schedule has no deterministic occurrence task id.
+    """
+
+    from custom_messages.contracts.schedule_v1 import is_recurring_schedule
+
+    if heartbeat_item_id:
+        # Persisted launchers always have a due time. A directly constructed
+        # launcher has only its creation time, which still identifies that fire.
+        due_ref = schedule.next_fire_at or schedule.created_at
+        occ_id = occurrence_identity(f"{schedule.schedule_id}:{heartbeat_item_id}", due_ref)
+        return _task_id_for_occurrence(occ_id)
+    occ_id = worker_occurrence_id(schedule)
+    if occ_id is not None:
+        return _task_id_for_occurrence(occ_id)
+    if schedule.payload.parent_task_id is not None or not is_recurring_schedule(schedule):
+        return schedule.payload.task_id
+    return None
+
+
 def prepare_occurrence(
     agent: Any, schedule: Any, claim_token: str
 ) -> ScheduleOccurrenceV1 | None:
-    from custom_agents.local_schedule_policy import supports_local_worker
-
     # Receipts are for runs a worker claims: a person's schedules and the
     # system timers the table marks local_worker. Such a run proves whom it
     # works for with the schedule's permit, checked live against the row, so
@@ -31,9 +73,9 @@ def prepare_occurrence(
     # review). Child timers keep their existing correlation.
     # Exact-agent targets need the same final-run authority as type targets.
     # The admitted worker supplies its type under the durable custody guard.
-    if not supports_local_worker(schedule) or not (schedule.claim_named_agent_type or schedule.claim_agent_id):
+    occurrence_id = worker_occurrence_id(schedule)
+    if occurrence_id is None:
         return None
-    occurrence_id = occurrence_identity(schedule.schedule_id, schedule.next_fire_at)
     binding = agent._schedule_store.worker_records.get_binding(
         schedule.schedule_id, team_id=agent.team_id, active=True
     )
@@ -42,7 +84,7 @@ def prepare_occurrence(
         occurrence_id=occurrence_id,
         schedule_id=schedule.schedule_id,
         due_at=schedule.next_fire_at,
-        task_id="task_" + occurrence_id,
+        task_id=_task_id_for_occurrence(occurrence_id),
         team_id=agent.team_id,
         owner_canonical_user_id=owner_canonical_user_id_for_schedule(schedule) or "",
         named_agent_type=agent.named_agent_type,
