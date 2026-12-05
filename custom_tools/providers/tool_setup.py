@@ -37,6 +37,18 @@ closes leftover setup steps as superseded (``setup_superseded``), withdraws
 unreferenced ``WAITING`` requests, and marks the orphaned run ``stopped``
 (``STOP_REASON_SUPERSEDED``) last.
 
+Task custody moves: when a task moves to another agent while waiting on a
+setup run, the old holder withdraws its ``WAITING`` access requests with
+``CUSTODY_MOVE_WITHDRAWAL_REASON``. When the new holder calls ``set_up_tools``
+again, ``WorkflowRequestWatcher`` swaps each replacement request onto the
+existing open workflow step (or clears it when the access is already held),
+and ``_transfer_workflow_steps`` carries eligible open, unblocked step links
+onto the new run — both when the earlier run is still ``WAITING`` and when it
+already transitioned to ``RUN_STOPPED`` solely because of a store-confirmed
+custody-move withdrawal (runs stopped by a denial, a declined or failed setup
+page, a person withdrawal, task end, or superseding never donate their
+workflow or steps).
+
 The person is always the one in the task's signed context. Only the team
 lead holds the tool (``fn:tool_setup`` in ``team_lead_runtime``), because only
 it may ask the person; specialists escalate to it. Nothing here grants access.
@@ -616,18 +628,35 @@ class _Start:
             if piece.workflow_step_id
         )
 
-    @staticmethod
-    def _eligible_stopped_prior(prior: Any) -> bool:
-        """Whether a stopped prior run may donate open, unblocked workflow steps after a custody move."""
+    def _eligible_stopped_prior(self, prior: Any) -> bool:
+        """Whether a stopped prior run ended solely from a custody-move withdrawal and may donate open steps."""
 
-        from custom_agents.tool_setup_runs import DECLINED, DENIED, STOP_REASON_SUPERSEDED
+        from access_control.requests import is_custody_move_withdrawal
+        from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+        from custom_agents.tool_setup_runs import (
+            DECLINED,
+            DENIED,
+            FAILED,
+            PIECE_ACCESS,
+            STOP_REASON_SUPERSEDED,
+            STOP_REASON_TASK_ENDED,
+        )
 
-        if not prior.workflow_id or prior.stop_reason in {STOP_REASON_SUPERSEDED, "task_ended"}:
+        if not prior.workflow_id or prior.stop_reason in {STOP_REASON_SUPERSEDED, STOP_REASON_TASK_ENDED}:
             return False
-        return not any(piece.status in {DENIED, DECLINED} for piece in prior.pieces)
+        if any(piece.status in {DENIED, DECLINED} for piece in prior.pieces):
+            return False
+        failed_pieces = [piece for piece in prior.pieces if piece.status == FAILED]
+        if not failed_pieces or any(piece.kind != PIECE_ACCESS or not piece.request_id for piece in failed_pieces):
+            return False
+        try:
+            store = runtime_requests(self.agent).service.store
+        except AuthorizationOff:
+            return False
+        return all(is_custody_move_withdrawal(store.get_request(piece.request_id)) for piece in failed_pieces)
 
     def _prior_open_workflow_id(self, waiting_runs: list[Any], stopped_runs: list[Any]) -> str | None:
-        """Inherit an open workflow from a waiting run or an eligible stopped run (never a denied/closed one)."""
+        """Inherit an open workflow from a waiting run or a custody-move stopped run (never a denied/closed one)."""
 
         from_waiting = next((item.workflow_id for item in reversed(waiting_runs) if item.workflow_id), None)
         if from_waiting:
@@ -640,7 +669,7 @@ class _Start:
     def _attach_stopped_workflow_steps(
         self, repository: Any, active_run: Any, stopped_runs: list[Any]
     ) -> Any:
-        """Attach open, unblocked workflow steps from an eligible stopped prior run (e.g. after custody move)."""
+        """Attach open, unblocked workflow steps from a custody-move stopped prior run."""
 
         from custom_agents.tool_setup_run_runtime import reconcile_setup_run, start_pending_workflow_access_steps
 

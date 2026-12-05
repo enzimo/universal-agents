@@ -33,7 +33,7 @@ class AccessReviewDecider(Protocol):
         """Decide as the person and return the request's new status; PermissionError when refused."""
 
     async def request_status(self, request_id: str) -> str | None:
-        """The request's current status, or None when there is no such request."""
+        """The request's current status, ``task_moved`` for a custody-move withdrawal, or None if absent."""
 
 
 class GatewayAccessReviewControls:

@@ -2186,6 +2186,15 @@ async def test_c03_set_up_tools_step_transfer_never_relinks_denied_superseded_or
     wf_d_before = wf_d_svc.repository.get(run_d1.workflow_id)
     assert wf_d_before is not None and wf_d_before.step("access_github").blocked_by_person is True
 
+    # Direct check (C13): a stopped run with a DENIED piece is never eligible for workflow inheritance.
+    from custom_tools.providers import tool_setup as tool_setup_mod
+
+    starter_d = tool_setup_mod._Start(
+        lead_d, SimpleNamespace(tool_use={"toolUseId": "tu-denied-check"}), level="read", worker="", purpose="check"
+    )
+    assert starter_d._eligible_stopped_prior(refreshed_d1) is False
+    assert starter_d._prior_open_workflow_id([], [refreshed_d1]) is None
+
     # Calling set_up_tools again (even after sign-in finished) is refused by the denied-step guard AND the denied
     # prior run is never eligible for workflow inheritance or step re-linking.
     clear_human_interaction_blocker(lead_d.task_manager, "task-lead")
@@ -2308,6 +2317,159 @@ async def test_c03_set_up_tools_step_transfer_never_relinks_denied_superseded_or
         reserved_step_ids=frozenset({"access_github"}),
     )
     assert moved_reserved == set() and out_reserved.pieces[0].workflow_step_id is None
+
+    # End-to-end set_up_tools case (C13): a second live WAITING run holding access_github causes
+    # _live_waiting_step_ids to reserve that step so the new run never steals it from the live run.
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents.tool_setup_runs import FAILED
+
+    lead_live = lead_agent(tmp_path / "live_waiting_step")
+    lead_live.task_manager.get_next_task_to_process()
+    lead_live.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    _tc_l1, wait_l1 = start(lead_live, [GITHUB], purpose="check GitHub")
+    await pause_turn(lead_live, wait_l1)
+    run_l1 = the_run(lead_live)
+    access_runtime.withdraw_waiting_requests(
+        lead_live, task_id="task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
+    repo_live = run_repository(lead_live)
+    p_acc_l1 = next(p for p in run_l1.pieces if p.kind == PIECE_ACCESS)
+    repo_live.save(
+        run_l1.with_piece(p_acc_l1.model_copy(update={"status": FAILED})).model_copy(
+            update={"status": RUN_STOPPED, "stop_reason": p_acc_l1.piece_id}
+        )
+    )
+    clear_human_interaction_blocker(lead_live.task_manager, "task-lead")
+    lead_live.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"}},
+    )
+
+    live_holder_run = ToolSetupRunV1(
+        run_id="run-concurrent-live-holder",
+        team_id=TEAM,
+        person_id=run_l1.person_id,
+        person_roles=run_l1.person_roles,
+        task_id="task-lead",
+        agent_id="agent-concurrent-holder",
+        agent_type=lead_live.named_agent_type,
+        tool_ids=(GITHUB,),
+        level="read",
+        workflow_id=run_l1.workflow_id,
+        status=RUN_WAITING,
+        pieces=(
+            RunPieceV1(
+                piece_id="p-concurrent",
+                tool_id=GITHUB,
+                kind=PIECE_ACCESS,
+                status=RUN_WAITING,
+                request_id="req-concurrent-live",
+                workflow_step_id="access_github",
+            ),
+        ),
+    )
+    orig_ask = tool_setup_mod._Start._ask_for_access
+
+    def _insert_concurrent_live_run(self, run):
+        repo_live.create(live_holder_run)
+        return orig_ask(self, run)
+
+    monkeypatch.setattr(tool_setup_mod._Start, "_ask_for_access", _insert_concurrent_live_run)
+    lead_live.id = f"{lead_live.id}-new-holder"
+    _tc_l2, _wait_l2 = start(lead_live, [GITHUB], purpose="check GitHub")
+    runs_live = repo_live.for_task(team_id=TEAM, task_id="task-lead")
+    new_run = next(r for r in runs_live if r.run_id not in {run_l1.run_id, live_holder_run.run_id})
+    stored_live = repo_live.get(live_holder_run.run_id)
+    assert stored_live is not None and stored_live.status == RUN_WAITING
+    assert stored_live.pieces[0].workflow_step_id == "access_github"
+    assert all(p.workflow_step_id is None for p in new_run.pieces)
+
+
+@pytest.mark.asyncio
+async def test_c11_set_up_tools_non_custody_stopped_run_never_donates_workflow_or_steps(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C11: runs stopped by a failed setup page or a person-withdrawn access request never donate their workflow
+    or open steps to a later set_up_tools call; only custody-move stopped runs do."""
+
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import FAILED, PIECE_ACCESS, RUN_STOPPED
+    from custom_tools.providers import tool_setup as tool_setup_mod
+
+    # 1. Stopped by a failed setup page (access already approved -> only 1 sign_in piece remains on retry).
+    lead_page = lead_agent(tmp_path / "failed_page")
+    lead_page.task_manager.get_next_task_to_process()
+    lead_page.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    _tc1, wait1 = start(lead_page, [GITHUB], purpose="check GitHub")
+    await pause_turn(lead_page, wait1)
+    run_p1 = the_run(lead_page)
+    assert run_p1.workflow_id is not None
+    [r1_p] = store(lead_page).list_requests(TEAM)
+    await decide(lead_page, r1_p.request_id, AccessReviewChoice.APPROVE)
+    repo_p = run_repository(lead_page)
+    refreshed_p1 = repo_p.get(run_p1.run_id)
+    assert refreshed_p1 is not None
+    p_page = next(p for p in refreshed_p1.pieces if p.kind != PIECE_ACCESS)
+    stopped_page_run = refreshed_p1.with_piece(
+        p_page.model_copy(update={"status": FAILED, "note": "The sign-in page failed."})
+    ).model_copy(update={"status": RUN_STOPPED, "stop_reason": p_page.piece_id})
+    repo_p.save(stopped_page_run)
+    clear_human_interaction_blocker(lead_page.task_manager, "task-lead")
+    lead_page.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+
+    starter_p = tool_setup_mod._Start(
+        lead_page, SimpleNamespace(tool_use={"toolUseId": "tu-check-page"}), level="read", worker="", purpose="check"
+    )
+    assert starter_p._eligible_stopped_prior(stopped_page_run) is False
+    assert starter_p._prior_open_workflow_id([], [stopped_page_run]) is None
+
+    _tc2, _wait2 = start(lead_page, [GITHUB], purpose="check GitHub again")
+    runs_p = repo_p.for_task(team_id=TEAM, task_id="task-lead")
+    run_p2 = next(r for r in runs_p if r.run_id != run_p1.run_id)
+    assert run_p2.workflow_id is None
+    assert all(p.workflow_step_id is None for p in run_p2.pieces)
+
+    # 2. Stopped by a person-withdrawn access request (not a custody move).
+    lead_w = lead_agent(tmp_path / "person_withdrawn")
+    lead_w.task_manager.get_next_task_to_process()
+    lead_w.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    _tc3, wait3 = start(lead_w, [GITHUB], purpose="check GitHub")
+    await pause_turn(lead_w, wait3)
+    run_w1 = the_run(lead_w)
+    assert run_w1.workflow_id is not None
+    [r1_w] = store(lead_w).list_requests(TEAM)
+    access_runtime.runtime_requests(lead_w).withdraw(r1_w.request_id, why="Withdrawn by the person.")
+    repo_w = run_repository(lead_w)
+    p_acc_w = next(p for p in run_w1.pieces if p.kind == PIECE_ACCESS)
+    stopped_withdrawn_run = run_w1.with_piece(
+        p_acc_w.model_copy(update={"status": FAILED})
+    ).model_copy(update={"status": RUN_STOPPED, "stop_reason": p_acc_w.piece_id})
+    repo_w.save(stopped_withdrawn_run)
+    clear_human_interaction_blocker(lead_w.task_manager, "task-lead")
+    lead_w.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"}},
+    )
+
+    starter_w = tool_setup_mod._Start(
+        lead_w, SimpleNamespace(tool_use={"toolUseId": "tu-check-withdrawn"}), level="read", worker="", purpose="check"
+    )
+    assert starter_w._eligible_stopped_prior(stopped_withdrawn_run) is False
+    assert starter_w._prior_open_workflow_id([], [stopped_withdrawn_run]) is None
+
+    _tc4, _wait4 = start(lead_w, [GITHUB], purpose="check GitHub again")
+    runs_w = repo_w.for_task(team_id=TEAM, task_id="task-lead")
+    run_w2 = next(r for r in runs_w if r.run_id != run_w1.run_id)
+    assert run_w2.workflow_id is None
+    assert all(p.workflow_step_id is None for p in run_w2.pieces)
 
 
 @pytest.mark.asyncio

@@ -22,21 +22,22 @@ to steps that expect them the same way, and their results update the steps
 (``custom_agents.access_workflow_setups``). A request that is already decided
 when it is linked (such as a retry that rebinds it or setup-run recovery)
 closes its step if it was denied, and is recorded as a person's approval if a
-person granted it; withdrawn requests are not linked. When a retry or task custody move replaces a superseded or custody-moved
-withdrawn access or change request with a new one, linking the replacement
-swaps the withdrawn id out of its open step (or unassigned list) in the same
-save based on durable access-store state so a crash or transient store failure
-between withdrawal and linking self-heals when the new holder asks again. When
-a retry or new holder finds the access is already held and does not open a
-replacement, ``clear_superseded_access`` removes the matching withdrawn id from
-its open step. Even if a watcher call fails once with no later retry,
-completion checks skip owner-matched superseded and custody-move withdrawals
-(and completion strips them in the same save). While a custody-move withdrawal
-has not been replaced on an open step (for example, the new holder never asks
-again), step evidence keeps it visible as ``task_moved`` with a clear
-task-moved status and no Inbox link (hiding it on read if a matching live
-request already shares the step); unrelated withdrawals such as ended tasks or
-a person's withdrawal continue to block completion.
+person granted it; withdrawn requests are not linked. When a retry or task
+custody move replaces a superseded or custody-moved withdrawn access or change
+request with a new one, linking the replacement swaps the withdrawn id out of
+its open step (or unassigned list) in the same save based on durable
+access-store state so a crash or transient store failure between withdrawal and
+linking self-heals when the new holder asks again. When a retry or new holder
+finds the access is already held and does not open a replacement,
+``clear_superseded_access`` removes the matching withdrawn id from its open
+step. Even if a watcher call fails once with no later retry, completion checks
+skip owner-matched superseded and custody-move withdrawals (and completion
+strips them in the same save). While a custody-move withdrawal has not been
+replaced on an open step (for example, the new holder never asks again), step
+evidence keeps it visible as ``task_moved`` (``CUSTODY_MOVE_WITHDRAWAL_CODE``)
+with a clear task-moved label on open steps and no Inbox link (hiding it on
+read if a matching live request already shares the step); unrelated withdrawals
+such as ended tasks or a person's withdrawal continue to block completion.
 
 Denials. When a person denies a request linked to a step, the step is closed
 ("blocked by the person") the next time trusted code sees the decision: a new
@@ -61,6 +62,7 @@ from access_control.decisions import HandDownRefused
 from access_control.ownership import private_access
 from access_control.requests import (
     ACCESS_PROPOSAL_CHANGE,
+    CUSTODY_MOVE_WITHDRAWAL_CODE,
     LEVEL_WORDS,
     SupersededAccessKey,
     is_custody_move_withdrawal,
@@ -126,7 +128,7 @@ OUTCOME_APPLIED = "applied"  # an approved change that trusted code applied
 OUTCOME_APPLY_FAILED = "apply_failed"
 OUTCOME_DENIED = "denied"
 OUTCOME_WITHDRAWN = "withdrawn"
-OUTCOME_TASK_MOVED = "task_moved"
+OUTCOME_TASK_MOVED = CUSTODY_MOVE_WITHDRAWAL_CODE
 OUTCOME_UNAVAILABLE = "unavailable"
 SUCCESSFUL_OUTCOMES = frozenset({OUTCOME_APPROVED, OUTCOME_APPLIED})
 NON_BLOCKING_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING, OUTCOME_TASK_MOVED}

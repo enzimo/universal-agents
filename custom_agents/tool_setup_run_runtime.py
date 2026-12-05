@@ -106,6 +106,7 @@ from custom_agents.tool_setup_runs import (
     RUN_STOPPED,
     RUN_WAITING,
     SETTLED,
+    STOP_REASON_TASK_ENDED,
     TOOL_SETUP_RUN_KIND,
     WAITING,
     RunPieceV1,
@@ -778,7 +779,10 @@ async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
                 return False
             task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
             if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
-                await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": "task_ended"}))
+                await _save(
+                    agent,
+                    run.model_copy(update={"status": RUN_STOPPED, "stop_reason": STOP_REASON_TASK_ENDED}),
+                )
                 logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
                 return False
             is_executing = await manager.operations_runtime.run(manager.is_executing_state, task_info.state)

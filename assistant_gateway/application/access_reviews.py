@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_CODE
 from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
 
 # Chat buttons (no checkbox there): "keep" is its own button (ui/DESIGN.md,
@@ -71,7 +72,7 @@ CLOSED_TEXT = {
     AccessRequestStatus.GRANTED.value: "This request was already approved.",
     AccessRequestStatus.DENIED.value: "This request was already denied.",
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
-    "task_moved": (
+    CUSTODY_MOVE_WITHDRAWAL_CODE: (
         "This request is no longer waiting: the task moved to another agent, "
         "which asks again if it still needs this access."
     ),

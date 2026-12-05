@@ -176,6 +176,9 @@ SUPERSEDED_ACCESS_REQUEST_REASONS = frozenset(
 CUSTODY_MOVE_WITHDRAWAL_REASON = (
     "The task moved to another agent, which asks again if it needs to."
 )
+# Shared outcome / withdrawal-reason code identifying a custody-move withdrawal
+# across workflow views, gateway Inbox cards, and chat review buttons.
+CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
 
 
 def is_superseded_withdrawal(request: AccessRequestV1 | None) -> bool:
@@ -2262,6 +2265,7 @@ __all__ = [
     "AccessInbox",
     "AccessRequests",
     "AgentRevocation",
+    "CUSTODY_MOVE_WITHDRAWAL_CODE",
     "CUSTODY_MOVE_WITHDRAWAL_REASON",
     "ChangeApplier",
     "FILE_DELIVERY_CHANGE",

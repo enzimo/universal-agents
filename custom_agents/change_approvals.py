@@ -217,6 +217,16 @@ def change_adapter(change_id: str) -> ChangeAdapter:
     raise ValueError(f"{normalized or 'That id'} is not a staged change; use the change_id a plan tool returned.")
 
 
+def _standing_change_request(request: AccessRequestV1 | None) -> AccessRequestV1 | None:
+    """Return ``request`` when it still stands (waiting, unapplied grant, or denial), else ``None``."""
+
+    if request is None or request.status is AccessRequestStatus.WITHDRAWN:
+        return None
+    if request.status is AccessRequestStatus.GRANTED and request.applied_at_utc is not None:
+        return None
+    return request
+
+
 def latest_change_request_for_task(
     requests: Any,
     *,
@@ -250,10 +260,8 @@ def latest_change_request_for_task(
         )
         if request.change is not None and request.change.plan_digest == proposal.plan_digest
     ]
-    latest = candidates[-1] if candidates else None
-    if latest is None or latest.status is AccessRequestStatus.WITHDRAWN:
-        return None
-    if latest.status is AccessRequestStatus.GRANTED and latest.applied_at_utc is not None:
+    latest = _standing_change_request(candidates[-1] if candidates else None)
+    if latest is None:
         return None
     if latest.status is AccessRequestStatus.WAITING and agent_type and latest.requester_agent_id != agent_id:
         requests.service.store.rebind_requests(
@@ -262,12 +270,7 @@ def latest_change_request_for_task(
             agent_type=agent_type,
             to_agent_id=agent_id,
         )
-        current = requests.service.store.get_request(latest.request_id)
-        if current is None or current.status is AccessRequestStatus.WITHDRAWN:
-            return None
-        if current.status is AccessRequestStatus.GRANTED and current.applied_at_utc is not None:
-            return None
-        return current
+        return _standing_change_request(requests.service.store.get_request(latest.request_id))
     return latest
 
 
