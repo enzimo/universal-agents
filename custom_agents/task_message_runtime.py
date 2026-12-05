@@ -1895,7 +1895,11 @@ async def _handle_task_request(
         if from_protocol1_receiver:
             from custom_transport.protocol1.durable_receiver import DeliveryRefused
 
-            raise DeliveryRefused("edge_not_allowed", task_id=task_request.task_id)
+            raise DeliveryRefused(
+                "edge_not_allowed",
+                task_id=task_request.task_id,
+                notify_team_services=True,
+            )
         if (
             verified_identity is not None
             and verified_identity.issuer == GATEWAY_ISSUER_ROLE

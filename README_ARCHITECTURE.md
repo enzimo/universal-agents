@@ -5781,15 +5781,23 @@ so in-process permit runs are not bound to one run task id) for scheduler identi
 with `origin == "person_request"` additionally requiring a gateway issuer.
 Protocol 1 intake (`custom_agents.protocol1_work.decode_task_request_envelope`) and
 `team_services.custody` also reject top-level `task_id != root_task_id` and
-non-gateway `origin == "person_request"` (and non-`root_task` tokens). When an
-eligible target or current holder refuses a top-level `task.request` with
-`DeliveryRefused("edge_not_allowed")` (gateway submissions, gone-lead takeovers on
-`claimed` rows, or agent-sent top-level redispatches, which notify `team_services`
-alongside the sending agent), `team_services.custody` closes open custody (`queued`
-or `claimed`) to `rejected` — or stores an early refusal in
-`team_services_early_refusals` if the refusal arrives before the copy commits and
-applies it atomically when the copy arrives — and sends a failed `task.result` with
-a plain retry message when `requester_target == "edge"`. Handback redispatches
+non-gateway `origin == "person_request"` (and non-`root_task` tokens). Each
+`Protocol1DurableOutbox` `work.team` copy frame carries the primary frame's
+`message_id` in `causation_id`, which `team_services.custody` stores as
+`dispatch_message_id`. When an eligible target or current holder refuses a
+top-level `task.request` with `DeliveryRefused("edge_not_allowed")` (gateway
+submissions, gone-lead takeovers on `claimed` rows, or agent-sent top-level
+redispatches that passed decode and failed admission context verification, which
+set `notify_team_services=True` to notify `team_services` alongside the sending
+agent), `team_services.custody` closes open custody (`queued` from an eligible
+target, or `claimed` only from the current holder or a replacement lead taking
+over an edge-bound root task — never a peer worker on a claimed pool row) to
+`rejected` only when `refused_message_id == dispatch_message_id` — or stores an
+early refusal in `team_services_early_refusals` if the refusal arrives before
+the copy commits and applies it atomically only when the arriving copy matches
+both target eligibility and `refused_message_id == dispatch_message_id` — and
+sends a failed `task.result` with a plain retry message when
+`requester_target == "edge"`. Handback redispatches
 preserve `replied_message` and any dropped original `received_request_attachments`
 (omitted from serialized `TaskSnapshotRecord` JSON when `None`) so a second pool
 worker verifies the same gateway digest directly. Worker-interruption reviews

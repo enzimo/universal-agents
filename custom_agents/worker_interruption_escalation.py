@@ -104,16 +104,38 @@ def _lost_leases(handbacks: tuple[WorkerHandbackRecord, ...]) -> tuple[WorkerHan
     return tuple(item for item in handbacks if item.evidence.cause == WIND_DOWN_LEASE_LOST)
 
 
+def _review_task_id(handback: WorkerHandbackRecord, streak: InterruptionStreak) -> str:
+    return INTERRUPTION_REVIEW_TASK_PREFIX + hashlib.sha256(
+        f"{streak.scope}\x1f{streak.scope_id}\x1f{handback.handback_id}".encode("utf-8")
+    ).hexdigest()[:32]
+
+
 async def escalate_interruptions(
     agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
 ) -> str:
     """Stop retrying the interrupted work and give the TeamLead an investigation."""
 
-    reason = (
-        f"The work was interrupted {streak.count} times in a row because the worker "
-        "running it lost its launch lease. The runtime stopped retrying it and asked "
-        "the TeamLead to investigate."
+    # Verify the handed-back task's signed context BEFORE cancelling or superseding
+    # anything so a transient revocations_not_current DeferDelivery leaves the task
+    # uncancelled and the handback in RECEIVED for the next sweep (C18).
+    review_id = _review_task_id(handback, streak)
+    review_allowed, verified_identity = await _verify_handed_back_parent_context(
+        agent,
+        handback.handed_back,
+        review_id=review_id,
+        streak=streak,
     )
+    if review_allowed:
+        reason = (
+            f"The work was interrupted {streak.count} times in a row because the worker "
+            "running it lost its launch lease. The runtime stopped retrying it and asked "
+            "the TeamLead to investigate."
+        )
+    else:
+        reason = (
+            f"The work was interrupted {streak.count} times in a row because the worker "
+            "running it lost its launch lease. The runtime stopped retrying it."
+        )
     if streak.scope == "schedule":
         records = agent._schedule_store.worker_records
         await agent.task_manager.operations_runtime.run(
@@ -122,18 +144,41 @@ async def escalate_interruptions(
         )
     else:
         await _cancel_task(agent, handback, reason)
-    await _open_investigation(agent, handback, streak)
-    agent._logger.error(
-        "Work interrupted too many times in a row; stopped retrying and opened a "
-        "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
-        "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
-        agent.id,
-        streak.scope,
-        streak.scope_id,
-        streak.count,
-        streak.limit,
-        handback.handed_back.task_id,
+    review_opened = (
+        await _open_investigation(
+            agent,
+            handback,
+            streak,
+            preverified=(review_allowed, verified_identity),
+        )
+        if review_allowed
+        else False
     )
+    if review_opened:
+        agent._logger.error(
+            "Work interrupted too many times in a row; stopped retrying and opened a "
+            "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
+            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
+            agent.id,
+            streak.scope,
+            streak.scope_id,
+            streak.count,
+            streak.limit,
+            handback.handed_back.task_id,
+        )
+    else:
+        agent._logger.error(
+            "Work interrupted too many times in a row; stopped retrying without opening a "
+            "TeamLead investigation because the handed-back task context was rejected. "
+            "event=worker_interruption_escalated_without_review agent_id=%s "
+            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
+            agent.id,
+            streak.scope,
+            streak.scope_id,
+            streak.count,
+            streak.limit,
+            handback.handed_back.task_id,
+        )
     return reason
 
 
@@ -425,19 +470,24 @@ async def _verify_handed_back_parent_context(
 
 
 async def _open_investigation(
-    agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
+    agent: Any,
+    handback: WorkerHandbackRecord,
+    streak: InterruptionStreak,
+    *,
+    preverified: Optional[tuple[bool, Any]] = None,
 ) -> bool:
     handed_back = handback.handed_back
     evidence = _evidence(agent, handback, streak)
-    review_id = INTERRUPTION_REVIEW_TASK_PREFIX + hashlib.sha256(
-        f"{streak.scope}\x1f{streak.scope_id}\x1f{handback.handback_id}".encode("utf-8")
-    ).hexdigest()[:32]
-    allowed, verified_identity = await _verify_handed_back_parent_context(
-        agent,
-        handed_back,
-        review_id=review_id,
-        streak=streak,
-    )
+    review_id = _review_task_id(handback, streak)
+    if preverified is not None:
+        allowed, verified_identity = preverified
+    else:
+        allowed, verified_identity = await _verify_handed_back_parent_context(
+            agent,
+            handed_back,
+            review_id=review_id,
+            streak=streak,
+        )
     if not allowed:
         return False
     # Open the review as a child task of the handed-back task so a person's verified

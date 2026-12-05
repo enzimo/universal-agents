@@ -1694,8 +1694,8 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_unknown.refusal_code is None
     assert res_unknown.refusal_reason == "early_refusal_recorded"
 
-    # 2. Wrong sender leaves row queued
-    _seed_queued_custody(repo, task_id="task_q1", dispatch_message_id="msg_copy_1", now=clock.now)
+    # 2. Wrong sender or mismatched refused_message_id leaves row queued
+    _seed_queued_custody(repo, task_id="task_q1", dispatch_message_id="msg_primary_1", now=clock.now)
     res_wrong_sender = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_q1",
@@ -1711,7 +1711,22 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_wrong_sender.applied is False
     assert repo.get(TEAM, "task_q1").state == STATE_QUEUED
 
-    # 3. Eligible queued person_request with distinct copy vs primary message_id (F1) -> STATE_REJECTED + edge outbox
+    res_wrong_msg = repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_q1",
+        refused_message_id="msg_crafted_other",
+        sender_agent_id="lead-1",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now,
+        build_edge_failure_outbox=_edge_outbox,
+    )
+    assert res_wrong_msg.applied is False
+    assert repo.get(TEAM, "task_q1").state == STATE_QUEUED
+
+    # 3. Eligible queued person_request with matching primary message_id (F1 / C17) -> STATE_REJECTED + edge outbox
     res_ok = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_q1",
@@ -1731,8 +1746,9 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_ok.outbox_entry is not None
     assert res_ok.outbox_entry.kind == "task.result"
 
-    # 4. Row already claimed (F4): unauthorized worker is ignored, while holder or replacement lead closes + notifies edge
-    _seed_queued_custody(repo, task_id="task_claimed", dispatch_message_id="msg_c_copy", now=clock.now)
+    # 4. Row already claimed (F4 / C17): unauthorized worker OR mismatched refused_message_id from holder is ignored,
+    # while matching primary message_id from holder or replacement lead closes + notifies edge
+    _seed_queued_custody(repo, task_id="task_claimed", dispatch_message_id="msg_c_primary", now=clock.now)
     repo.process_claim(
         team_id=TEAM,
         task_id="task_claimed",
@@ -1761,6 +1777,24 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_claimed_unauth.applied is False
     assert repo.get(TEAM, "task_claimed").state == STATE_CLAIMED
 
+    # C17: even the current holder refusing a crafted/unrelated message_id cannot close claimed custody
+    res_claimed_wrong_msg = repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_claimed",
+        refused_message_id="msg_c_crafted",
+        sender_agent_id="lead-1",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now,
+        build_edge_failure_outbox=_edge_outbox,
+    )
+    assert res_claimed_wrong_msg.applied is False
+    assert res_claimed_wrong_msg.outbox_entry is None
+    assert repo.get(TEAM, "task_claimed").state == STATE_CLAIMED
+    assert repo.get(TEAM, "task_claimed").holder_agent_id == "lead-1"
+
     res_claimed_takeover = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_claimed",
@@ -1781,6 +1815,44 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_claimed_takeover.record.custody_token >= 2
     assert res_claimed_takeover.outbox_entry is not None
     assert res_claimed_takeover.outbox_entry.kind == "task.result"
+
+    # 4b. C17: Claimed pool row rejects refusal from a non-holder peer worker of the same agent type
+    _seed_queued_custody(
+        repo,
+        task_id="task_pool_claimed",
+        target_kind="pool",
+        target_id="ResearchAgent",
+        dispatch_message_id="msg_pool_primary",
+        now=clock.now,
+    )
+    repo.process_claim(
+        team_id=TEAM,
+        task_id="task_pool_claimed",
+        claimant_agent_id="worker-1",
+        claimant_runtime_id="worker-host-1",
+        claimant_agent_type="ResearchAgent",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"ResearchAgent"}),
+        claimant_session_role="worker",
+        custody_window={"started_at": format_timestamp(clock.now), "expires_at": format_timestamp(clock.now + timedelta(minutes=5))},
+        now=clock.now,
+    )
+    res_pool_peer = repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_pool_claimed",
+        refused_message_id="msg_pool_primary",
+        sender_agent_id="worker-2",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset({"ResearchAgent"}),
+        sender_agent_type="ResearchAgent",
+        sender_session_role="worker",
+        now=clock.now,
+        build_edge_failure_outbox=_edge_outbox,
+    )
+    assert res_pool_peer.applied is False
+    assert res_pool_peer.outbox_entry is None
+    pool_row = repo.get(TEAM, "task_pool_claimed")
+    assert pool_row is not None and pool_row.state == STATE_CLAIMED and pool_row.holder_agent_id == "worker-1"
 
     # 5. C12(b): queued delegation with requester_target="edge" closes and notifies edge
     _seed_queued_custody(
@@ -1920,7 +1992,7 @@ async def test_custody_service_unknown_task_defer_and_work_inbox_routing(tmp_pat
         task_id="task_unknown_1",
     )
     assert status_early is ReplayStatus.NEW
-    # Delayed copy arrives and is immediately rejected with edge failure reply
+    # Delayed copy arrives with matching primary dispatch_message_id (via causation_id) and is immediately rejected
     delayed_copy_status, delayed_row, delayed_changed, delayed_outbox = repo.record_task_request_copy_with_outbox(
         NewTaskCustodyRequest(
             team_id=TEAM,
@@ -1934,7 +2006,7 @@ async def test_custody_service_unknown_task_defer_and_work_inbox_routing(tmp_pat
             requester_target="edge",
             target_kind="agent",
             target_id="lead",
-            dispatch_message_id="01928f3a-7b2c-7213-8000-000000000199",
+            dispatch_message_id=msg_unknown,
             authority_token=None,
             person_ref=PERSON_REF_ANN,
             schedule_id=None,
@@ -2374,6 +2446,22 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
     monkeypatch.setattr(occ_mod, "expected_scheduled_run_task_id", lambda *_a, **_kw: None)
     with pytest.raises(ValueError, match="sched_c14"):
         prepare_occurrence(worker, worker_sched, "claim_1")
+
+    # C19: _fired_task must also raise ValueError without falling back to new_id("task_id")
+    rec_lead_sched = ScheduledMessage(
+        schedule_id="sched_c19_lead",
+        management_class=ScheduleManagementClass.USER,
+        interval_ms=60_000,
+        repeat_count=None,
+        payload=Task(task_id="tpl", task_type=MessageMetaType.REQUEST, problem_statement="Lead work"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ANN),
+        ),
+        next_fire_at=due,
+    )
+    with pytest.raises(ValueError, match="sched_c19_lead"):
+        scheduled_runtime._fired_task(rec_lead_sched, None)
 
 
 # ---------------------------------------------------------------------------
@@ -2990,6 +3078,9 @@ async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_fa
             stored_at=clock.now,
         )
     )
+    assert copy_verified.frame.causation_id == entry.message_id
+    recorded_row = custody_repo.get(TEAM, task_id)
+    assert recorded_row is not None and recorded_row.dispatch_message_id == entry.message_id
 
     lead = _make_lead(tmp_path, team_id=TEAM)
     lead.id = "lead"
@@ -3191,7 +3282,7 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
     )
     await receiver._handle_delivery_refused(
         delivery,
-        DeliveryRefused("edge_not_allowed", task_id="task_f4_redispatch"),
+        DeliveryRefused("edge_not_allowed", task_id="task_f4_redispatch", notify_team_services=True),
     )
     with sqlite3.connect(tmp_path / "f4_recv.db") as conn:
         rows = conn.execute(
@@ -3200,6 +3291,119 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
     subjects = {str(r[1]) for r in rows}
     assert any(s.endswith(".work.control.lead") for s in subjects), subjects
     assert any(s.endswith(".work.team") for s in subjects), subjects
+
+    # C17: pre-decode refusal (notify_team_services=False, as raised on TaskRequestBindingError for
+    # a crafted agent-sent origin="person_request" frame) must NOT forward to work.team, and even
+    # if a refusal for that crafted message_id reaches team_services signed by the holder, the
+    # existing claimed custody row stays CLAIMED.
+    crafted_body = {
+        "task_id": "task_c17_existing_claimed",
+        "instructions": "Crafted attack frame",
+        "work": {
+            "root_task_id": "task_c17_existing_claimed",
+            "origin": "person_request",
+            "delivery_mode": "interactive",
+            "delivery_ref": DREF_1,
+            "conversation_id": CONV,
+            "reply_to": {"target": "edge", "id": "web"},
+            "topology": "hub_and_spoke",
+        },
+        "target": {"kind": "agent", "id": "worker_1"},
+    }
+    crafted_signed = sign_durable_frame(
+        identity=lead_id,
+        kind="task.request",
+        team=TEAM,
+        body=crafted_body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        agent="lead",
+        authority=None,
+        issued_at=clock.now,
+    )
+    crafted_verified = verify_frame(
+        crafted_signed.frame_bytes,
+        trust=trust,
+        receiver=worker_receiver,
+        arrived_on=crafted_signed.subject,
+        headers=crafted_signed.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    crafted_delivery = DurableDelivery(
+        verified=crafted_verified,
+        admission=ReplayAdmission.from_verified(f"agent:worker_1:{TEAM}", crafted_verified, now=clock.now),
+        message=_FakeJetStreamMsg(subject=crafted_signed.subject, data=crafted_signed.frame_bytes),
+        arrived_on=crafted_signed.subject,
+        stored_at=clock.now,
+    )
+    # Verify real bridge raises DeliveryRefused with notify_team_services=False on TaskRequestBindingError
+    crafted_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        replay_ledger=replay,
+        outbox=outbox,
+        identity_provider=lambda: worker_id,
+        person_resolver=lambda ref: ANN if ref == PERSON_REF_ANN else None,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        clock=clock,
+    )
+    with pytest.raises(DeliveryRefused) as crafted_exc:
+        await crafted_bridge._handle_task_request(crafted_delivery, from_pool=False)
+    assert crafted_exc.value.reason == "edge_not_allowed"
+    assert crafted_exc.value.notify_team_services is False
+
+    await receiver._handle_delivery_refused(crafted_delivery, crafted_exc.value)
+    with sqlite3.connect(tmp_path / "f4_recv.db") as conn:
+        crafted_rows = conn.execute(
+            "SELECT primary_subject FROM protocol1_durable_outbox "
+            "WHERE kind = 'delivery.refused' AND primary_frame_text LIKE ?",
+            (f"%{crafted_signed.message_id}%",),
+        ).fetchall()
+    crafted_subjects = {str(r[0]) for r in crafted_rows}
+    assert any(s.endswith(".work.control.lead") for s in crafted_subjects), crafted_subjects
+    assert not any(s.endswith(".work.team") for s in crafted_subjects), crafted_subjects
+
+    # Even if a refusal for crafted_signed.message_id reached team_services signed by the current holder,
+    # custody stays STATE_CLAIMED because refused_message_id != row.dispatch_message_id.
+    ts_settings_c17 = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "ts_c17.db"))
+    ts_repo_c17 = TeamCustodyRepository(ts_settings_c17)
+    _seed_queued_custody(
+        ts_repo_c17,
+        task_id="task_c17_existing_claimed",
+        target_id="lead",
+        dispatch_message_id="01928f3a-7b2c-7213-8000-00000000c170",
+        now=clock.now,
+    )
+    ts_repo_c17.process_claim(
+        team_id=TEAM,
+        task_id="task_c17_existing_claimed",
+        claimant_agent_id="lead",
+        claimant_runtime_id="lead-host-1",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset(),
+        claimant_session_role="lead",
+        custody_window={
+            "started_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(minutes=5)),
+        },
+        now=clock.now,
+    )
+    res_crafted_ts = ts_repo_c17.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_c17_existing_claimed",
+        refused_message_id=crafted_signed.message_id,
+        sender_agent_id="lead",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now,
+    )
+    assert res_crafted_ts.applied is False
+    still_claimed = ts_repo_c17.get(TEAM, "task_c17_existing_claimed")
+    assert still_claimed is not None and still_claimed.state == STATE_CLAIMED and still_claimed.holder_agent_id == "lead"
 
     # Upgrade path: pre-upgrade deferred request carrying old-format digest (no text/conversation) is refused with plain reply
     lead = _make_lead(tmp_path / "f4_deferred")
@@ -3672,7 +3876,7 @@ async def test_f10_permit_backed_scheduled_run_identity_exception_pinned(tmp_pat
 
 
 def test_f11_early_refusal_unauthorized_sender_ignored_when_copy_arrives(tmp_path: Path) -> None:
-    """F11: early refusal from an ineligible worker does NOT reject a delayed gateway copy addressed to lead."""
+    """F11 / C17: unauthorized early refusals and wrong-message_id planted early refusals are ignored on copy arrival."""
     clock = _FakeClock()
     settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "f11.db"))
     repo = TeamCustodyRepository(settings)
@@ -3704,7 +3908,7 @@ def test_f11_early_refusal_unauthorized_sender_ignored_when_copy_arrives(tmp_pat
             requester_target="edge",
             target_kind="agent",
             target_id="lead",
-            dispatch_message_id="msg_f11_copy",
+            dispatch_message_id="msg_f11_1",
             authority_token=None,
             person_ref=PERSON_REF_ANN,
             schedule_id=None,
@@ -3719,6 +3923,286 @@ def test_f11_early_refusal_unauthorized_sender_ignored_when_copy_arrives(tmp_pat
     assert changed is True
     assert row is not None and row.state == STATE_QUEUED
     assert outbox_entry is None
+
+    # C17: Even from the authorized target (lead), a planted early refusal for a predictable
+    # task_id with a crafted refused_message_id must NOT reject the genuine copy arriving with
+    # a different primary dispatch_message_id.
+    planted = repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_predictable_sched_occ",
+        refused_message_id="msg_crafted_early",
+        sender_agent_id="lead",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now,
+    )
+    assert planted.applied is False and planted.refusal_reason == "early_refusal_recorded"
+    st_pred, row_pred, ch_pred, out_pred = repo.record_task_request_copy_with_outbox(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_predictable_sched_occ",
+            root_task_id="task_predictable_sched_occ",
+            parent_task_id=None,
+            request_id="req_pred",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead",
+            dispatch_message_id="msg_real_sched_primary",
+            authority_token=None,
+            person_ref=PERSON_REF_ANN,
+            schedule_id="sched_pred",
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(hours=1),
+            now=clock.now,
+            delivery_ref=DREF_1,
+            conversation_id=CONV,
+        ),
+    )
+    assert st_pred is ReplayStatus.NEW and ch_pred is True
+    assert row_pred is not None and row_pred.state == STATE_QUEUED
+    assert out_pred is None
+
+    # C17: A bogus early refusal from the same sender for another message_id cannot overwrite a
+    # genuine early refusal for the real primary message_id (PK includes refused_message_id).
+    repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_early_no_clobber",
+        refused_message_id="msg_real_early",
+        sender_agent_id="lead",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now,
+    )
+    repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_early_no_clobber",
+        refused_message_id="msg_bogus_clobber",
+        sender_agent_id="lead",
+        sender_roles=frozenset({"lead_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="TeamArchitect",
+        sender_session_role="lead",
+        now=clock.now,
+    )
+    st_nc, row_nc, ch_nc, _ = repo.record_task_request_copy_with_outbox(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_early_no_clobber",
+            root_task_id="task_early_no_clobber",
+            parent_task_id=None,
+            request_id="req_nc",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead",
+            dispatch_message_id="msg_real_early",
+            authority_token=None,
+            person_ref=PERSON_REF_ANN,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(hours=1),
+            now=clock.now,
+            delivery_ref=DREF_1,
+            conversation_id=CONV,
+        ),
+    )
+    assert st_nc is ReplayStatus.NEW and ch_nc is True
+    assert row_nc is not None and row_nc.state == STATE_REJECTED
+
+
+@pytest.mark.asyncio
+async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C18: transient revocations_not_current DeferDelivery during interruption escalation does not cancel before retry; refusal logs distinct event."""
+    import logging
+
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from custom_agents import worker_handback_runtime, worker_interruption_escalation
+    from custom_messages.contracts.worker_handback_v1 import (
+        HandedBackTaskV1,
+        WIND_DOWN_LEASE_LOST,
+        WorkerHandbackRecord,
+        WorkerLeaseLossEvidenceV1,
+    )
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+    from storage.worker_handback_repository import (
+        HANDBACK_STATUS_ESCALATED,
+        HANDBACK_STATUS_RECEIVED,
+        WorkerHandbackRepository,
+    )
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    people = broker_people_store()
+    people.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
+    verifier = AuthorityTokenVerifier(trust, people=people, installation=INSTALLATION, clock=clock)
+    set_process_verifier(verifier)
+
+    lead = _make_lead(tmp_path / "c18", team_id=TEAM)
+    lead.id = "lead"
+    lead.name = "TeamArchitect"
+    lead._logger = logging.getLogger("test.c18.escalation")
+    lead._schedule_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
+    async def _admit_review(**kw: Any) -> Any:
+        return await task_message_runtime._handle_task_request(lead, **kw)
+
+    lead._handle_task_request = AsyncMock(side_effect=_admit_review)
+    hb_repo = WorkerHandbackRepository(lead.task_manager.storage_settings)
+
+    task_id = "task_c18_defer"
+    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run report")
+    digest = request_context_id(task, conversation_id=CONV)
+    auth_raw = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=task_id,
+        request_id=digest,
+        issued=clock.now,
+    )
+    meta = MessageMeta(
+        requester_type=RequesterType.USER_REQUESTER,
+        conversation_id=CONV,
+        gateway_context=GatewayContext(
+            delivery_ref=DREF_1,
+            canonical_user_id=ANN,
+            task_context=AuthorityTokenRecord.model_validate(auth_raw),
+        ),
+    )
+
+    # Seed 3 lost-lease interruptions (default limit is 3 -> should_escalate=True on the 3rd)
+    latest_hb: WorkerHandbackRecord | None = None
+    for idx in range(1, 4):
+        hb = WorkerHandbackRecord(
+            handback_id=f"hb_c18_{idx}",
+            team_id=TEAM,
+            worker_agent_id=f"worker_{idx}",
+            worker_named_agent_type="ResearchAgent",
+            handed_back=HandedBackTaskV1(
+                task_id=task_id,
+                disposition="interrupted",
+                prior_state="in_progress",
+                task=task,
+                header=MessageHeader(
+                    from_agent_id="gateway",
+                    to_routing_path=f"worker_{idx}",
+                    response_routing_key="edge:web",
+                    stored_at=clock.now,
+                ),
+                meta=meta,
+                dispatched_actions=(),
+            ),
+            evidence=WorkerLeaseLossEvidenceV1(
+                cause=WIND_DOWN_LEASE_LOST,
+                launch_id=f"launch_{idx}",
+                lease_lost_at_utc=clock.now,
+                reason="lease lost",
+            ),
+        )
+        hb_repo.record(hb)
+        latest_hb = hb
+    assert latest_hb is not None
+
+    # Pass 1: stale revocations -> DeferDelivery BEFORE cancelling task
+    stale_clock = _FakeClock()
+    stale_clock.now = clock.now + timedelta(days=30)
+    stale_verifier = AuthorityTokenVerifier(trust, people=people, installation=INSTALLATION, clock=stale_clock)
+    set_process_verifier(stale_verifier)
+    with caplog.at_level(logging.WARNING, logger="test.c18.escalation"):
+        await worker_handback_runtime._process_safely(lead, hb_repo, latest_hb)
+
+    assert lead.task_manager.is_execution_cancelled(task_id) is False
+    assert hb_repo.status(latest_hb.handback_id, TEAM) == HANDBACK_STATUS_RECEIVED
+    assert lead._handle_task_request.await_count == 0
+    assert any("event=worker_handback_deferred" in r.getMessage() for r in caplog.records)
+
+    # Pass 2: revocations current again -> cancels once, opens review exactly once, settles as ESCALATED
+    set_process_verifier(verifier)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="test.c18.escalation"):
+        await worker_handback_runtime._process_safely(lead, hb_repo, latest_hb)
+
+    assert lead.task_manager.is_execution_cancelled(task_id) is True
+    assert hb_repo.status(latest_hb.handback_id, TEAM) == HANDBACK_STATUS_ESCALATED
+    assert lead._handle_task_request.await_count == 1
+    review_tasks = [
+        info for info in lead.task_manager.task_state.tasks.values()
+        if info.task.parent_task_id == task_id
+    ]
+    assert len(review_tasks) == 1 and review_tasks[0].owner_person_id == ANN
+    assert any("event=worker_interruption_escalated " in r.getMessage() for r in caplog.records)
+
+    # Separate refusal case: tampered text -> cancels without opening review and logs distinct event
+    tampered_task = Task(task_id="task_c18_tampered", task_type=MessageMetaType.REQUEST, problem_statement="Tampered text")
+    bad_meta = MessageMeta(
+        requester_type=RequesterType.USER_REQUESTER,
+        conversation_id=CONV,
+        gateway_context=GatewayContext(
+            delivery_ref=DREF_1,
+            canonical_user_id=ANN,
+            task_context=AuthorityTokenRecord.model_validate(
+                root_task_token(
+                    gw_id,
+                    team=TEAM,
+                    person_ref=PERSON_REF_ANN,
+                    root_task_id=tampered_task.task_id,
+                    request_id=request_context_id(
+                        Task(task_id=tampered_task.task_id, task_type=MessageMetaType.REQUEST, problem_statement="Original text"),
+                        conversation_id=CONV,
+                    ),
+                    issued=clock.now,
+                )
+            ),
+        ),
+    )
+    bad_hb = WorkerHandbackRecord(
+        handback_id="hb_c18_bad",
+        team_id=TEAM,
+        worker_agent_id="worker_bad",
+        worker_named_agent_type="ResearchAgent",
+        handed_back=HandedBackTaskV1(
+            task_id=tampered_task.task_id,
+            disposition="interrupted",
+            prior_state="in_progress",
+            task=tampered_task,
+            header=MessageHeader(
+                from_agent_id="gateway",
+                to_routing_path="worker_bad",
+                response_routing_key="edge:web",
+                stored_at=clock.now,
+            ),
+            meta=bad_meta,
+            dispatched_actions=(),
+        ),
+        evidence=WorkerLeaseLossEvidenceV1(
+            cause=WIND_DOWN_LEASE_LOST,
+            launch_id="launch_bad",
+            lease_lost_at_utc=clock.now,
+            reason="lease lost",
+        ),
+    )
+    bad_streak = worker_interruption_escalation.InterruptionStreak(
+        scope="task", scope_id=tampered_task.task_id, count=3, limit=3, handbacks=(bad_hb,)
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="test.c18.escalation"):
+        reason = await worker_interruption_escalation.escalate_interruptions(lead, bad_hb, bad_streak)
+
+    assert "asked the TeamLead to investigate" not in reason
+    assert lead.task_manager.is_execution_cancelled(tampered_task.task_id) is True
+    assert lead._handle_task_request.await_count == 1  # unchanged from Pass 2
+    assert any("event=worker_interruption_escalated_without_review" in r.getMessage() for r in caplog.records)
+    assert not any("event=worker_interruption_escalated " in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.postgres
@@ -3772,8 +4256,8 @@ def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_pa
                 correlation={"task_id": rec.task_id, "reason": reason},
             )
 
-        # 1. F1: queued row closed with distinct primary refused_message_id != copy dispatch_message_id
-        _seed_queued_custody(repo, task_id="pg_f1", dispatch_message_id="pg_copy_1", now=clock.now)
+        # 1. F1 / C17: queued row closed when primary dispatch_message_id matches refused_message_id
+        _seed_queued_custody(repo, task_id="pg_f1", dispatch_message_id="pg_primary_1", now=clock.now)
         res_f1 = repo.record_task_request_refused(
             team_id=TEAM,
             task_id="pg_f1",
@@ -3789,8 +4273,8 @@ def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_pa
         assert res_f1.applied is True and res_f1.record is not None
         assert res_f1.record.state == STATE_REJECTED and res_f1.outbox_entry is not None
 
-        # 2. F4: claimed row closed on gone-lead takeover refusal
-        _seed_queued_custody(repo, task_id="pg_f4", dispatch_message_id="pg_copy_4", now=clock.now)
+        # 2. F4 / C17: claimed row ignores mismatched refused_message_id from holder, closes on matching gone-lead takeover refusal
+        _seed_queued_custody(repo, task_id="pg_f4", dispatch_message_id="pg_primary_4", now=clock.now)
         repo.process_claim(
             team_id=TEAM,
             task_id="pg_f4",
@@ -3803,6 +4287,21 @@ def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_pa
             custody_window={"started_at": format_timestamp(clock.now), "expires_at": format_timestamp(clock.now + timedelta(minutes=5))},
             now=clock.now,
         )
+        res_f4_crafted = repo.record_task_request_refused(
+            team_id=TEAM,
+            task_id="pg_f4",
+            refused_message_id="pg_crafted_4",
+            sender_agent_id="lead-1",
+            sender_roles=frozenset({"lead_host"}),
+            sender_agent_types=frozenset(),
+            sender_agent_type="TeamArchitect",
+            sender_session_role="lead",
+            now=clock.now,
+            build_edge_failure_outbox=_edge_outbox,
+        )
+        assert res_f4_crafted.applied is False and res_f4_crafted.outbox_entry is None
+        assert repo.get(TEAM, "pg_f4").state == STATE_CLAIMED
+
         res_f4 = repo.record_task_request_refused(
             team_id=TEAM,
             task_id="pg_f4",
@@ -3819,7 +4318,7 @@ def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_pa
         assert res_f4.record.state == STATE_REJECTED and res_f4.record.holder_agent_id is None
         assert res_f4.record.custody_token >= 2 and res_f4.outbox_entry is not None
 
-        # 3. F11: concurrent copy vs early refusal across 6 tasks always ends rejected with 1 edge failure outbox entry
+        # 3. F11 / C17: concurrent copy vs early refusal across 6 tasks always ends rejected with 1 edge failure outbox entry
         for i in range(6):
             tid = f"pg_race_{i}"
             req = NewTaskCustodyRequest(
@@ -3834,7 +4333,7 @@ def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_pa
                 requester_target="edge",
                 target_kind="agent",
                 target_id="lead-1",
-                dispatch_message_id=f"copy_{tid}",
+                dispatch_message_id=f"primary_{tid}",
                 authority_token=None,
                 person_ref=PERSON_REF_ANN,
                 schedule_id=None,

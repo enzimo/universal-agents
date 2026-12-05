@@ -740,7 +740,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             refused_message_id TEXT NOT NULL,
             refused_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
-            PRIMARY KEY (team_id, task_id, sender_agent_id)
+            PRIMARY KEY (team_id, task_id, sender_agent_id, refused_message_id)
         )"""
     )
     conn.execute(
@@ -2384,12 +2384,19 @@ class TeamCustodyRepository:
     ) -> CustodyTransitionResult:
         """Close an open custody row (``queued`` or ``claimed``) to ``rejected`` on target refusal.
 
-        Copy-first outbox dispatches give the ``work.team`` copy frame and the target primary frame
-        distinct ``message_id`` values, so eligibility is authorized by verified target/holder
-        identity (``_claimant_matches_target`` or current ``holder_agent_id``) rather than comparing
-        ``dispatch_message_id`` against ``refused_message_id``. If the refusal arrives before the
-        ``task.request`` copy commits, an early-refusal record is stored and applied when the copy
-        arrives.
+        The ``work.team`` request copy carries the primary frame's ``message_id`` in
+        ``causation_id``, which ``team_services`` stores as ``dispatch_message_id``.
+        Closing custody therefore requires BOTH a matching ``refused_message_id ==
+        row.dispatch_message_id`` and an authorized refusing sender:
+
+        - On ``queued`` rows: an eligible target (``_claimant_matches_target``).
+        - On ``claimed`` rows: the current ``holder_agent_id``, or a replacement lead on
+          ``lead_host`` taking over an edge-bound agent-targeted root task (never a peer
+          worker on a claimed pool row).
+
+        If the refusal arrives before the ``task.request`` copy commits, an early-refusal
+        record is stored and applied only when the arriving copy matches both target
+        eligibility and ``refused_message_id == req.dispatch_message_id``.
         """
 
         p = self.dialect.bind
@@ -2443,6 +2450,7 @@ class TeamCustodyRepository:
                     refusal_reason="task_request_copy_not_recorded",
                 )
 
+            matches_dispatch = bool(refused_message_id and row.dispatch_message_id == refused_message_id)
             matches_target = bool(
                 sender_agent_id
                 and _claimant_matches_target(
@@ -2454,14 +2462,21 @@ class TeamCustodyRepository:
                     claimant_session_role=sender_session_role,
                 )
             )
+            is_gone_lead_takeover = bool(
+                row.target_kind == "agent"
+                and row.parent_task_id is None
+                and row.requester_target == "edge"
+                and sender_session_role == "lead"
+                and "lead_host" in sender_roles
+            )
             eligible = bool(
-                refused_message_id
+                matches_dispatch
                 and sender_agent_id
                 and (
                     (row.state == STATE_QUEUED and matches_target)
                     or (
                         row.state == STATE_CLAIMED
-                        and (sender_agent_id == row.holder_agent_id or matches_target)
+                        and (sender_agent_id == row.holder_agent_id or is_gone_lead_takeover)
                     )
                 )
             )
@@ -4037,13 +4052,12 @@ class TeamCustodyRepository:
                     sender_agent_type, sender_session_role, reason, refused_message_id,
                     refused_at, expires_at
                 ) VALUES ({", ".join([p] * 11)})
-                ON CONFLICT (team_id, task_id, sender_agent_id) DO UPDATE SET
+                ON CONFLICT (team_id, task_id, sender_agent_id, refused_message_id) DO UPDATE SET
                     sender_roles_json = excluded.sender_roles_json,
                     sender_agent_types_json = excluded.sender_agent_types_json,
                     sender_agent_type = excluded.sender_agent_type,
                     sender_session_role = excluded.sender_session_role,
                     reason = excluded.reason,
-                    refused_message_id = excluded.refused_message_id,
                     refused_at = excluded.refused_at,
                     expires_at = excluded.expires_at""",
             (
@@ -4075,10 +4089,17 @@ class TeamCustodyRepository:
             f"""SELECT sender_agent_id, sender_roles_json, sender_agent_types_json,
                        sender_agent_type, sender_session_role, reason
                 FROM {TEAM_EARLY_REFUSALS_TABLE}
-                WHERE team_id = {p} AND task_id = {p} AND expires_at >= {p}""",
-            (req.team_id, req.task_id, now_text),
+                WHERE team_id = {p}
+                  AND task_id = {p}
+                  AND refused_message_id = {p}
+                  AND expires_at >= {p}""",
+            (req.team_id, req.task_id, req.dispatch_message_id, now_text),
         ).fetchall()
         if not rows:
+            conn.execute(
+                f"DELETE FROM {TEAM_EARLY_REFUSALS_TABLE} WHERE team_id = {p} AND task_id = {p}",
+                (req.team_id, req.task_id),
+            )
             return None
         candidate = TeamTaskCustodyRecord(
             team_id=req.team_id,

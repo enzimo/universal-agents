@@ -479,6 +479,16 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         else None
     )
 
+    # Protocol1DurableOutbox signs the primary frame's message_id into the work.team
+    # copy's causation_id so delivery.refused (which names the primary message_id) can
+    # be bound strictly to the request team_services recorded (F1 / C17).
+    raw_causation = getattr(verified.frame, "causation_id", None)
+    dispatch_message_id = (
+        str(raw_causation).strip()
+        if isinstance(raw_causation, str) and raw_causation.strip()
+        else verified.frame.message_id
+    )
+
     return NewTaskCustodyRequest(
         team_id=team_id,
         task_id=task_id,
@@ -491,7 +501,7 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         requester_target=requester_target,
         target_kind=target_kind,
         target_id=target_id,
-        dispatch_message_id=verified.frame.message_id,
+        dispatch_message_id=dispatch_message_id,
         authority_token=auth_dict,
         person_ref=person_ref,
         schedule_id=schedule_id,

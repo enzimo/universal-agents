@@ -1275,12 +1275,17 @@ def _fired_task(
     task.problem_statement = _append_schedule_memory_context(
         task.problem_statement, scheduled_message
     )
-    if is_recurring_schedule(scheduled_message) and task.parent_task_id is None:
-        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
-
-        task.task_id = expected_scheduled_run_task_id(scheduled_message) or new_id("task_id")
     if schedule_admission is not None:
         task.task_id = schedule_admission.task_id
+    elif is_recurring_schedule(scheduled_message) and task.parent_task_id is None:
+        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
+        expected_task_id = expected_scheduled_run_task_id(scheduled_message)
+        if expected_task_id is None:
+            raise ValueError(
+                f"Could not derive scheduled run task_id for schedule {scheduled_message.schedule_id!r}"
+            )
+        task.task_id = expected_task_id
     return task
 
 

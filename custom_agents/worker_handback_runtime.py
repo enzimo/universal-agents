@@ -903,6 +903,8 @@ async def _process_safely(
     *,
     delegated_already_requeued: bool = False,
 ) -> None:
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
     async with _handback_lock(agent, handback.handback_id):
         try:
             await _process_handback(
@@ -910,6 +912,17 @@ async def _process_safely(
                 repository,
                 handback,
                 delegated_already_requeued=delegated_already_requeued,
+            )
+        except DeferDelivery as exc:
+            await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
+            agent._logger.warning(
+                "Deferred returned task handling while trust/revocations state catches up; "
+                "the lead will retry. event=worker_handback_deferred agent_id=%s "
+                "handback_id=%s task_id=%s reason=%s",
+                agent.id,
+                handback.handback_id,
+                handback.handed_back.task_id,
+                exc.reason or str(exc),
             )
         except Exception:
             await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
