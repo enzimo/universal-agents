@@ -19,6 +19,7 @@ from access_control.cedar import CedarAccessClient
 from access_control.changes import ChangeProposalV1
 from access_control.decisions import (
     AccessService,
+    FolderCheck,
     HandDownRefused,
     MissingEvaluatedGrantsError,
     OperationCheck,
@@ -1157,3 +1158,358 @@ def test_decide_and_claim_change_atomic_paths(world, monkeypatch):
         service.decide_and_claim_change(
             agent=BOA, person=ALICE, resolution=apply_res, task_id="task-claim-lasting", request_id=req2.request_id
         )
+
+
+def test_decide_operation_reusable_grant_ids_rechecks_cedar_and_constraints(world):
+    """reusable_grant_ids lets one tool call re-check Cedar on spent operation grants without re-consuming."""
+
+    service, clock = world
+    unconfined_target = TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined")
+    unconfined_res = OperationResolutionV1(
+        tool_id="code:unconfined", operation="run", level=FULL, source=ClassificationSource.TRUSTED
+    )
+    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    other_worker = AgentPrincipal("agent_other", "CodeAgent", "worker", TEAM)
+    other_worker_type = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/CodeAgent")
+
+    expires = clock.now + timedelta(minutes=10)
+    g_agent = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            unconfined_target,
+            FULL,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-reuse-op",
+            uses_remaining=1,
+            expires_at_utc=expires,
+        ),
+    )
+    g_person = service.grant_by_person(
+        ALICE,
+        spec(
+            bob_subject,
+            unconfined_target,
+            FULL,
+            for_agent_type=BOA.agent_type,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-reuse-op",
+            uses_remaining=1,
+            expires_at_utc=expires,
+        ),
+    )
+    first = service.decide(agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op")
+    assert first.allowed
+    reusable = frozenset(first.consumed_grant_ids)
+    assert reusable == {g_agent.grant_id, g_person.grant_id}
+    assert service.store.get(g_agent.grant_id).uses_remaining == 0
+    assert service.store.get(g_person.grant_id).uses_remaining == 0
+
+    # A second call without reusable_grant_ids is refused now that both grants are spent.
+    assert not service.decide(agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op").allowed
+
+    # Spare one-time grants added after consumption should stay untouched when reusable_grant_ids covers each side.
+    g_agent_spare = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            unconfined_target,
+            FULL,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-reuse-op",
+            uses_remaining=1,
+            expires_at_utc=expires,
+        ),
+    )
+    g_person_spare = service.grant_by_person(
+        ALICE,
+        spec(
+            bob_subject,
+            unconfined_target,
+            FULL,
+            for_agent_type=BOA.agent_type,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-reuse-op",
+            uses_remaining=1,
+            expires_at_utc=expires,
+        ),
+    )
+    assert g_agent_spare.grant_id != g_agent.grant_id
+    assert g_person_spare.grant_id != g_person.grant_id
+
+    # Re-evaluating with reusable_grant_ids allows and does not burn the spare grants.
+    events_before = len(service.store.events(TEAM))
+    reused = service.decide(
+        agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op", reusable_grant_ids=reusable
+    )
+    assert reused.allowed and reused.consumed_grant_ids == ()
+    assert service.store.get(g_agent_spare.grant_id).uses_remaining == 1
+    assert service.store.get(g_person_spare.grant_id).uses_remaining == 1
+    assert not [e for e in service.store.events(TEAM)[events_before:] if e.kind == "grant_consumed"]
+
+    # Wrong task refuses even when reusable_grant_ids is passed.
+    wrong_task = service.decide(
+        agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-other", reusable_grant_ids=reusable
+    )
+    assert not wrong_task.allowed
+
+    # Another agent type cannot reuse an agent-type-bound person grant.
+    service.grant_by_person(
+        ALICE,
+        spec(
+            other_worker_type,
+            unconfined_target,
+            FULL,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-reuse-op",
+        ),
+    )
+    wrong_agent = service.decide(
+        agent=other_worker,
+        person=BOB,
+        resolution=unconfined_res,
+        task_id="task-reuse-op",
+        reusable_grant_ids=reusable,
+    )
+    assert not wrong_agent.allowed
+
+    # A block added mid-call still denies even with reusable_grant_ids.
+    block = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            unconfined_target,
+            FULL,
+            kind=GrantKind.BLOCK,
+            for_person_id=BOB.person_id,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-reuse-op",
+        ),
+    )
+    blocked = service.decide(
+        agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op", reusable_grant_ids=reusable
+    )
+    assert not blocked.allowed and blocked.blocking_policy_ids
+
+    # Remove the block, then verify expiry and revocation still deny reuse.
+    service.revoke(block.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id))
+    assert service.decide(
+        agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op", reusable_grant_ids=reusable
+    ).allowed
+
+    clock.now = expires + timedelta(seconds=1)
+    assert not service.decide(
+        agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op", reusable_grant_ids=reusable
+    ).allowed
+
+    clock.now = expires - timedelta(seconds=1)
+    service.revoke(g_agent.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id))
+    service.revoke(g_agent_spare.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id))
+    assert not service.decide(
+        agent=BOA, person=BOB, resolution=unconfined_res, task_id="task-reuse-op", reusable_grant_ids=reusable
+    ).allowed
+
+
+def test_decide_all_mixed_operation_and_folder_checks_atomic(world, monkeypatch):
+    """decide_all evaluates mixed OperationCheck and FolderCheck atomically in one consume_all transaction."""
+
+    service, _clock = world
+    shell_target = TargetRefV1(kind=TargetKind.TOOL, id="code:shell")
+    shell_res = service.catalog.resolve_function("shell")
+    folder_target = TargetRefV1(kind=TargetKind.FOLDER, id="data/reports")
+    folder_check = FolderCheck(target_id="data/reports/q1.txt", is_file=True, level=WRITE)
+
+    # 1. Operation allowed (one-time) + folder denied -> consumes nothing.
+    g_shell = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            shell_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-mixed",
+            uses_remaining=1,
+        ),
+    )
+    denied = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(shell_res), folder_check),
+        task_id="task-mixed",
+    )
+    assert len(denied) == 1 and not denied[0].allowed and denied[0].folder_id == "data/reports/q1.txt"
+    assert service.store.get(g_shell.grant_id).uses_remaining == 1
+
+    # 2. Race conflict on folder grant during consume_all rolls back the operation grant too.
+    g_folder = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            folder_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-mixed",
+            uses_remaining=1,
+        ),
+    )
+    real_consume_all = service.store.consume_all
+
+    def spend_folder_first(grant_ids, *, at):
+        ids = tuple(grant_ids)
+        assert set(ids) == {g_shell.grant_id, g_folder.grant_id}
+        real_consume_all((g_folder.grant_id,), at=at)
+        return real_consume_all(ids, at=at)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.store, "consume_all", spend_folder_first)
+        raced = service.decide_all(
+            agent=BOA,
+            person=ALICE,
+            checks=(OperationCheck(shell_res), folder_check),
+            task_id="task-mixed",
+        )
+    assert len(raced) == 1 and not raced[0].allowed
+    assert service.store.get(g_shell.grant_id).uses_remaining == 1
+    assert service.store.get(g_folder.grant_id).uses_remaining == 0
+
+    # 3. With both unspent, decide_all consumes both together and returns both allowed decisions.
+    g_folder_2 = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            folder_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-mixed",
+            uses_remaining=1,
+        ),
+    )
+    allowed_pair = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(shell_res), folder_check),
+        task_id="task-mixed",
+    )
+    assert len(allowed_pair) == 2 and all(d.allowed for d in allowed_pair)
+    assert allowed_pair[0].consumed_grant_ids == (g_shell.grant_id,)
+    assert allowed_pair[1].consumed_grant_ids == (g_folder_2.grant_id,)
+    assert service.store.get(g_shell.grant_id).uses_remaining == 0
+    assert service.store.get(g_folder_2.grant_id).uses_remaining == 0
+
+
+def test_decide_all_extra_checks_if_consuming(world):
+    """extra_checks_if_consuming runs only when consume=True and primary checks would spend a one-time grant."""
+
+    service, _clock = world
+    publish_target = TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing")
+    publish_res = service.catalog.resolve_function("publish_single_page_site")
+    folder_target = TargetRefV1(kind=TargetKind.FOLDER, id="data/specs")
+    folder_check = FolderCheck(target_id="data/specs/report.json", is_file=True, level=READ)
+
+    calls = 0
+
+    def extra_folder():
+        nonlocal calls
+        calls += 1
+        return (folder_check,)
+
+    # 1. Primary one-time grant with consume=False -> callback not invoked, nothing consumed.
+    g_pub = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            publish_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-extra",
+            uses_remaining=1,
+        ),
+    )
+    dry = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(publish_res),),
+        task_id="task-extra",
+        consume=False,
+        extra_checks_if_consuming=extra_folder,
+    )
+    assert len(dry) == 1 and dry[0].allowed and calls == 0
+    assert service.store.get(g_pub.grant_id).uses_remaining == 1
+
+    # 2. Primary one-time grant with consume=True and extra folder denied -> callback invoked, grant unspent.
+    denied = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(publish_res),),
+        task_id="task-extra",
+        extra_checks_if_consuming=extra_folder,
+    )
+    assert len(denied) == 1 and not denied[0].allowed and denied[0].folder_id == "data/specs/report.json"
+    assert calls == 1
+    assert service.store.get(g_pub.grant_id).uses_remaining == 1
+
+    # 3. Grant one-time folder access -> both consumed atomically and reusable in the same call.
+    g_folder = service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            folder_target,
+            READ,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-extra",
+            uses_remaining=1,
+        ),
+    )
+    allowed = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(publish_res),),
+        task_id="task-extra",
+        extra_checks_if_consuming=extra_folder,
+    )
+    assert len(allowed) == 2 and all(d.allowed for d in allowed) and calls == 2
+    consumed = frozenset(gid for d in allowed for gid in d.consumed_grant_ids)
+    assert consumed == {g_pub.grant_id, g_folder.grant_id}
+    assert service.store.get(g_pub.grant_id).uses_remaining == 0
+    assert service.store.get(g_folder.grant_id).uses_remaining == 0
+
+    # Follow-up folder check inside the same call reuses the already-spent folder grant.
+    rechecked = service.decide_folders(
+        agent=BOA,
+        person=ALICE,
+        checks=(folder_check,),
+        task_id="task-extra",
+        reusable_grant_ids=consumed,
+    )
+    assert len(rechecked) == 1 and rechecked[0].allowed and rechecked[0].consumed_grant_ids == ()
+
+    # 4. Primary covered by a lasting/task grant -> callback is skipped so normal caching stays intact.
+    service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            publish_target,
+            WRITE,
+            for_person_id=ALICE.person_id,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-lasting",
+        ),
+    )
+    calls_before = calls
+    lasting = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(publish_res),),
+        task_id="task-lasting",
+        extra_checks_if_consuming=extra_folder,
+    )
+    assert len(lasting) == 1 and lasting[0].allowed and lasting[0].consumed_grant_ids == ()
+    assert calls == calls_before
