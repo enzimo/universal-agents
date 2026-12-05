@@ -105,6 +105,12 @@ def interruption_streak(
     )
 
 
+def _review_task_id(handback: WorkerTaskHandbackV1, streak: InterruptionStreak) -> str:
+    return INTERRUPTION_REVIEW_TASK_PREFIX + hashlib.sha256(
+        f"{streak.scope}\x1f{streak.scope_id}\x1f{handback.handback_id}".encode("utf-8")
+    ).hexdigest()[:32]
+
+
 async def escalate_interruptions(
     agent: Any, handback: WorkerTaskHandbackV1, streak: InterruptionStreak
 ) -> None:
@@ -115,12 +121,31 @@ async def escalate_interruptions(
         "running it lost its launch lease. The runtime stopped retrying it and asked "
         "the TeamLead to investigate."
     )
-    pre_cancel_record = (
-        await _lookup_handed_back_subtask_record(agent, handback.handed_back)
-        if streak.scope != "schedule"
-        and handback.handed_back.task.parent_task_id is not None
-        else None
+    review_id = _review_task_id(handback, streak)
+    # Verify the handed-back task's signed context BEFORE cancelling or
+    # superseding the task so a rejected context does not cancel work while
+    # dropping its investigation, and so live task_manager parent state is
+    # still present for parented fire-and-forget tasks (e.g. memory reviews).
+    allowed, verified_parent_context = await _verify_handed_back_parent_context(
+        agent,
+        handback.handed_back,
+        review_id=review_id,
+        streak=streak,
     )
+    if not allowed:
+        agent._logger.error(
+            "Work interrupted too many times in a row; stopped redispatching without cancelling "
+            "because the handed-back task context did not verify for a TeamLead investigation. "
+            "event=worker_interruption_escalated agent_id=%s scope=%s scope_id=%s "
+            "interruptions=%s limit=%s task_id=%s review_opened=False",
+            agent.id,
+            streak.scope,
+            streak.scope_id,
+            streak.count,
+            streak.limit,
+            handback.handed_back.task_id,
+        )
+        return
     if streak.scope == "schedule":
         records = agent._schedule_store.worker_records
         await agent.task_manager.operations_runtime.run(
@@ -130,20 +155,23 @@ async def escalate_interruptions(
     else:
         await _cancel_task(agent, handback, reason)
     opened = await _open_investigation(
-        agent, handback, streak, pre_cancel_record=pre_cancel_record
+        agent,
+        handback,
+        streak,
+        verified_check=(allowed, verified_parent_context),
     )
-    if opened:
-        agent._logger.error(
-            "Work interrupted too many times in a row; stopped retrying and opened a "
-            "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
-            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
-            agent.id,
-            streak.scope,
-            streak.scope_id,
-            streak.count,
-            streak.limit,
-            handback.handed_back.task_id,
-        )
+    agent._logger.error(
+        "Work interrupted too many times in a row; stopped retrying and opened a "
+        "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
+        "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s review_opened=%s",
+        agent.id,
+        streak.scope,
+        streak.scope_id,
+        streak.count,
+        streak.limit,
+        handback.handed_back.task_id,
+        opened,
+    )
 
 
 async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) -> None:
@@ -173,9 +201,12 @@ async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) 
         reason=reason,
         cancelled_at=now,
     )
-    await send_task_cancel_response(
-        agent, handed_back.task, handed_back.header, handed_back.meta, reason
-    )
+    if handed_back.task.parent_task_id is None or getattr(
+        handed_back.meta, "is_response_requested", False
+    ):
+        await send_task_cancel_response(
+            agent, handed_back.task, handed_back.header, handed_back.meta, reason
+        )
 
 
 async def _handed_back_subtask_candidates(agent: Any, handed_back: Any) -> list[str]:
@@ -224,16 +255,15 @@ async def _verify_handed_back_parent_context(
     *,
     review_id: str,
     streak: InterruptionStreak,
-    pre_cancel_record: tuple[bool, TaskContextV1 | None] | None = None,
 ) -> tuple[bool, TaskContextV1 | None]:
     """Strictly verify a handed-back worker task's context before opening a review.
 
     Top-level handed-back tasks are verified against that task's own binding
-    (``task_request_access`` / ``scheduler_request_access``). Delegated subtasks
-    carry their root request's context unchanged, so after strict verification
-    they are matched against the lead's own record of that subtask or its root
-    task (captured before ``_cancel_task`` when available, else read from the
-    task manager, conversation store, or worker schedule records).
+    (``task_request_access`` / ``scheduler_request_access``). Parented tasks
+    that reach handback streaks (such as fire-and-forget memory reviews) carry
+    their source request's context unchanged, so after strict verification they
+    are matched against the lead's own record of that task or its parent/root
+    task (in the task manager, conversation store, or worker schedule records).
 
     Returns ``(True, verified_context)`` when the review may proceed (with
     ``verified_context=None`` only for unsigned tasks carrying neither
@@ -263,19 +293,10 @@ async def _verify_handed_back_parent_context(
         return True, None
     context = resolved.context
     if handed_back.task.parent_task_id is not None:
-        found = False
-        stored_ctx: TaskContextV1 | None = None
-        if pre_cancel_record is not None:
-            found, stored_ctx = pre_cancel_record
-        if stored_ctx is None:
-            live_found, live_ctx = await _lookup_handed_back_subtask_record(agent, handed_back)
-            found = found or live_found
-            stored_ctx = live_ctx
-        if stored_ctx is not None:
-            if parent_context_matches(context, stored_ctx):
-                return True, context
-            decision = OwnershipDecision(False, "parent_context_mismatch")
-        elif context.issuer == ISSUER_SCHEDULER:
+        found, stored_ctx = await _lookup_handed_back_subtask_record(agent, handed_back)
+        if stored_ctx is not None and parent_context_matches(context, stored_ctx):
+            return True, context
+        if context.issuer == ISSUER_SCHEDULER:
             matched_scheduled = False
             for candidate_id in await _handed_back_subtask_candidates(agent, handed_back):
                 if candidate_id == handed_back.task.task_id:
@@ -287,13 +308,9 @@ async def _verify_handed_back_parent_context(
                     break
             if matched_scheduled:
                 return True, context
-            decision = OwnershipDecision(
-                False, "parent_context_mismatch" if found else "unknown_parent_task"
-            )
-        else:
-            decision = OwnershipDecision(
-                False, "parent_context_mismatch" if found else "unknown_parent_task"
-            )
+        decision = OwnershipDecision(
+            False, "parent_context_mismatch" if found else "unknown_parent_task"
+        )
     else:
         conversation_id = getattr(handed_back.meta, "conversation_id", None)
         if context.issuer == ISSUER_GATEWAY:
@@ -334,20 +351,20 @@ async def _open_investigation(
     handback: WorkerTaskHandbackV1,
     streak: InterruptionStreak,
     *,
-    pre_cancel_record: tuple[bool, TaskContextV1 | None] | None = None,
+    verified_check: tuple[bool, TaskContextV1 | None] | None = None,
 ) -> bool:
     handed_back = handback.handed_back
     evidence = _evidence(agent, handback, streak)
-    review_id = INTERRUPTION_REVIEW_TASK_PREFIX + hashlib.sha256(
-        f"{streak.scope}\x1f{streak.scope_id}\x1f{handback.handback_id}".encode("utf-8")
-    ).hexdigest()[:32]
-    allowed, verified_parent_context = await _verify_handed_back_parent_context(
-        agent,
-        handed_back,
-        review_id=review_id,
-        streak=streak,
-        pre_cancel_record=pre_cancel_record,
-    )
+    review_id = _review_task_id(handback, streak)
+    if verified_check is not None:
+        allowed, verified_parent_context = verified_check
+    else:
+        allowed, verified_parent_context = await _verify_handed_back_parent_context(
+            agent,
+            handed_back,
+            review_id=review_id,
+            streak=streak,
+        )
     if not allowed:
         return False
     task = Task(

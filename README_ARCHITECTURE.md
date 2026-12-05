@@ -149,15 +149,30 @@ sides of every action: **the agent side and the person the task works for.**
   message, and files, with no runtime-only fields (`task_plan`,
   `execution_digest`, etc.) populated (`task_request_access`). Manager-signed
   scheduler contexts must bind `root_task_id == task.task_id` and
-  `conversation_id` (`scheduler_request_access`); 30-day schedule permits
-  (`ScheduleRunIdentityV1`) remain the documented exception and are checked live
-  against the schedule row and active owner. On TeamLead, parented tasks must
-  match TeamLead's held or recorded parent context (or a recorded worker
-  scheduled run, or a recorded maintenance run validated without permits before
-  `sign_system_escalation`); memory reviews and worker interruption reviews link
-  to their source task and verify its context rather than minting a new
-  scheduler context. Any carried signed context or permit that fails
-  verification or binding is refused at admission with structured logging
+  `conversation_id` (`scheduler_request_access`), and the manager verifies that
+  a worker's `ScheduledRunContextRequestV1.task_id` matches the claimed
+  occurrence's deterministic task id. Top-level scheduler runs arriving via
+  `_handle_task_request` are admitted only when this agent owns the matching
+  occurrence in `worker_records` (or the prior worker's occurrence on a
+  worker's redispatched run); the documented exceptions without a
+  `worker_records` row are in-process TeamLead worker-pool reviews,
+  worker-targeted heartbeat items verified in `HeartbeatStore`, and ownerless
+  (`person_id=None`) maintenance runs dispatched to `InternalImprovementAgent`.
+  30-day schedule permits (`ScheduleRunIdentityV1`) remain the documented
+  exception to per-task `root_task_id` binding and are checked live against the
+  schedule row, active owner, and occurrence ownership. On TeamLead, parented
+  tasks must match TeamLead's held or recorded parent context (or a recorded
+  worker scheduled run / heartbeat item, or a recorded maintenance run
+  validated without permits before `sign_system_escalation`; top-level
+  system-work escalations are refused). Parented admission on TeamLead proves
+  that the carried context matches TeamLead's admitted parent record—not which
+  agent process sent the message—and remains valid for the context's 7-day
+  lifetime including after the parent completes; late `worker_result` reports
+  naming an already-archived delegated subtask are refused as
+  `unknown_parent_task`. Memory reviews and worker interruption reviews link to
+  their source task and verify its context rather than minting a new scheduler
+  context. Any carried signed context or permit that fails verification or
+  binding is refused at admission with structured logging
   (`event=task_request_context_rejected`) and is never silently downgraded to
   ownerless work. Proactive guidance sent to a person's top-level task—with or
   without attachments—likewise requires a gateway-signed context bound to that

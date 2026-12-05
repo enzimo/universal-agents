@@ -345,13 +345,22 @@ def _refuse_escalation(reason: str, schedule_id: str | None, task_id: str) -> No
 
 
 def _lookup_system_schedule_owner(agent: Any, schedule_id: str | None) -> tuple[Any, str] | str:
-    """Return ``(schedule, owner)`` for a system-managed schedule with an owner, else a refusal reason."""
+    """Return ``(schedule, owner)`` for a system-managed schedule with an owner, else a refusal reason.
+
+    Reads through ``read_scheduled_message`` so storage errors propagate to
+    transport redelivery rather than turning a transient failure into
+    ``schedule_not_found``.
+    """
 
     from custom_agents.schedule_management import is_system_managed_schedule
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
     store = getattr(agent, "_schedule_store", None)
-    schedule = store.get_scheduled_message(schedule_id) if store is not None and schedule_id else None
+    if store is None or not schedule_id:
+        schedule = None
+    else:
+        reader = getattr(store, "read_scheduled_message", store.get_scheduled_message)
+        schedule = reader(schedule_id)
     # The owner comes from the authoritative schedule row (applied on load).
     owner = owner_canonical_user_id_for_schedule(schedule) if schedule is not None else None
     if schedule is None:
@@ -400,10 +409,11 @@ def validate_system_escalation_source(
         return "system_work_required"
     if not (context.schedule_id and context.schedule_id.strip()):
         return "schedule_id_required"
-    expected_root_task_id = parent_task_id if parent_task_id is not None else task_id
+    if not (parent_task_id and parent_task_id.strip()):
+        return "system_escalation_requires_parent"
     if not (context.root_task_id and context.root_task_id.strip()):
         return CONTEXT_NAMES_NO_TASK
-    if not expected_root_task_id or context.root_task_id != expected_root_task_id:
+    if context.root_task_id != parent_task_id:
         return "another_task"
     return _lookup_system_schedule_owner(agent, context.schedule_id)
 
@@ -428,9 +438,9 @@ def sign_system_escalation(
     schedule (``scheduled_owner_roles``). Nothing the escalation itself says about a
     person is used. Runs only in the manager, which holds the scheduler key.
 
-    Permit-only escalations (``ScheduleRunIdentityV1``) and contexts whose
-    ``root_task_id`` does not match ``parent_task_id`` (or ``task_id`` when
-    parentless) are refused before copying or re-signing anything.
+    Permit-only escalations (``ScheduleRunIdentityV1``), parentless escalations,
+    and contexts whose ``root_task_id`` does not match ``parent_task_id`` are
+    refused before copying or re-signing anything.
 
     Returns a re-signed copy of ``meta``, or ``meta`` unchanged when this does
     not apply or is refused (logged): the incoming context is a permit, lacks
@@ -654,12 +664,107 @@ async def lookup_team_lead_parent_context(
     return False, None
 
 
-async def _heartbeat_item_exists(agent: Any, item_id: str | None) -> bool:
+def _heartbeat_store(agent: Any) -> Any | None:
     store = getattr(agent, "_heartbeat_store", None)
-    if store is None or not item_id:
-        return False
-    item = await agent.task_manager.operations_runtime.run(store.get_item, item_id)
-    return item is not None
+    if store is not None:
+        return store
+    task_manager = getattr(agent, "task_manager", None)
+    storage_settings = getattr(task_manager, "storage_settings", None)
+    db_path = getattr(task_manager, "_db_path", None)
+    if storage_settings is None and not db_path:
+        return None
+    from custom_agents.heartbeat_store import HeartbeatStore
+
+    return HeartbeatStore(
+        db_path=db_path,
+        logger_=logger,
+        storage_settings=storage_settings,
+    )
+
+
+async def _heartbeat_item(agent: Any, item_id: str | None) -> Any | None:
+    if not item_id:
+        return None
+    store = _heartbeat_store(agent)
+    if store is None:
+        return None
+    return await agent.task_manager.operations_runtime.run(store.get_item, item_id)
+
+
+async def _heartbeat_item_exists(agent: Any, item_id: str | None) -> bool:
+    return await _heartbeat_item(agent, item_id) is not None
+
+
+async def matches_own_top_level_scheduled_run(
+    agent: Any,
+    task_id: str,
+    context: TaskContextV1,
+    *,
+    from_permit: bool,
+    redispatch_notice: Any | None = None,
+) -> tuple[bool, str | None]:
+    """Whether this agent owns a top-level scheduler-signed run arriving via ``_handle_task_request``.
+
+    Prevents replaying a worker's scheduled-run context (or schedule permit) as
+    a new top-level task with forged text on TeamLead or another worker.
+
+    - When ``worker_records`` holds an occurrence for ``task_id``: its owner
+      must be ``agent.id`` (or ``redispatch_notice.prior_worker_agent_id`` for
+      a redispatched worker run), and its schedule must match ``context.schedule_id``
+      (or a recorded heartbeat item for non-permit runs).
+    - Without a ``worker_records`` row:
+      - TeamLead refuses (in-process worker-pool reviews use the explicit
+        in-process parameter; TeamLead's own schedules use ``add_task``).
+      - Workers admit only two documented NATS-dispatched paths that carry no
+        ``worker_records`` row: (1) a heartbeat item targeting this worker's
+        ``named_agent_type`` verified in ``HeartbeatStore``, or (2) an
+        ownerless (``person_id=None``) non-permit maintenance run.
+    """
+
+    is_team_lead = bool(getattr(agent, "is_team_lead", False))
+    records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
+    occurrence = (
+        await agent.task_manager.operations_runtime.run(
+            records.for_task, task_id, agent.team_id
+        )
+        if records is not None
+        else None
+    )
+    if occurrence is not None:
+        prior_worker = (
+            getattr(redispatch_notice, "prior_worker_agent_id", None)
+            if not is_team_lead and redispatch_notice is not None
+            else None
+        )
+        allowed_owners = {agent.id}
+        if prior_worker:
+            allowed_owners.add(prior_worker)
+        if occurrence.agent_id not in allowed_owners:
+            return False, "scheduled_run_other_agent"
+        if (
+            prior_worker
+            and occurrence.agent_id == prior_worker
+            and occurrence.named_agent_type
+            and getattr(agent, "named_agent_type", None)
+            and occurrence.named_agent_type != agent.named_agent_type
+        ):
+            return False, "scheduled_run_other_agent"
+        if context.schedule_id and occurrence.schedule_id == context.schedule_id:
+            return True, None
+        if not from_permit and await _heartbeat_item_exists(agent, context.schedule_id):
+            return True, None
+        return False, "scheduled_run_schedule_mismatch"
+
+    if is_team_lead:
+        return False, "unknown_scheduled_run"
+
+    if not from_permit:
+        if context.person_id is None:
+            return True, None
+        item = await _heartbeat_item(agent, context.schedule_id)
+        if item is not None and item.target_agent_type == getattr(agent, "named_agent_type", None):
+            return True, None
+    return False, "unknown_scheduled_run"
 
 
 async def matches_worker_scheduled_parent(
@@ -707,6 +812,7 @@ __all__ = [
     "inactive_owner",
     "issue_scheduled_context",
     "lookup_team_lead_parent_context",
+    "matches_own_top_level_scheduled_run",
     "matches_worker_scheduled_parent",
     "parent_context_matches",
     "people_directory",

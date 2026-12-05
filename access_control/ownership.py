@@ -277,6 +277,7 @@ def _gateway_vouched_message_access(
     message_context_id: str,
     resource_type: str,
     resource_id: str,
+    allow_no_conversation: bool = False,
 ) -> OwnershipDecision:
     if sender is None:
         reason = "gateway_context_required"
@@ -288,7 +289,11 @@ def _gateway_vouched_message_access(
         reason = CONTEXT_NAMES_NO_TASK
     elif not task_id or sender.root_task_id != task_id:
         reason = "another_task"
-    elif not conversation_id or sender.conversation_id != conversation_id:
+    elif (
+        _optional_id(sender.conversation_id) != _optional_id(conversation_id)
+        if allow_no_conversation
+        else (not _optional_id(conversation_id) or sender.conversation_id != conversation_id)
+    ):
         reason = "another_conversation"
     elif sender.context_id != message_context_id:
         reason = "context_not_for_message"
@@ -304,6 +309,7 @@ def sent_files_access(
     conversation_id: str | None,
     person_id: str | None,
     message_context_id: str,
+    allow_no_conversation: bool = False,
 ) -> OwnershipDecision:
     """Whether the gateway vouches for the files on a message a person sent to one task.
 
@@ -359,6 +365,7 @@ def sent_files_access(
         message_context_id=message_context_id,
         resource_type=RESOURCE_CONVERSATION,
         resource_id=conversation_id or "",
+        allow_no_conversation=allow_no_conversation,
     )
 
 
@@ -415,6 +422,16 @@ def task_request_access(
     Non-user-input ``Task`` fields (such as ``task_plan`` or
     ``execution_digest``) are refused separately at top-level admission so a
     replayed context with identical text cannot smuggle model-visible state.
+
+    Scope note for parented tasks on TeamLead: parented admission verifies
+    that the carried context matches TeamLead's admitted parent record (task
+    manager, conversation store, or worker schedule record), not which agent
+    process sent the message. Any process holding a request's signed context
+    can therefore open parented tasks under that parent for the context's
+    lifetime (7 days, including after the parent completes). Late
+    ``worker_result`` reports naming an already-archived delegated subtask are
+    refused as ``unknown_parent_task`` rather than widening archived-subtask
+    lookup.
     """
 
     if sender is None:
@@ -452,17 +469,26 @@ def scheduler_request_access(
     Every manager-signed scheduler ``SignedTaskContextV1`` (``from_permit=False``)
     must name ``task_id`` as a non-empty ``root_task_id`` and match
     ``conversation_id`` (both ``None`` is allowed when the task has no
-    conversation). Permit-backed scheduled runs (``ScheduleRunIdentityV1``,
-    ``from_permit=True``) are the one documented exception to per-task
-    ``root_task_id`` binding: a schedule permit is signed once per schedule for
-    30 days (owner's decision 2026-09-27) and cannot bind per-task ids. A
-    permit run's ``conversation_id`` sits outside the permit signature, so the
-    comparison with ``conversation_id`` only checks consistency between the run
-    payload and message metadata; a permit's real limits are the live schedule
-    check, the active owner check in ``resolve_task_identity``, and the
-    person-ownership check on the conversation (``conversation_continuation``).
-    The permit must still name its ``schedule_id``, and if a ``root_task_id``
-    is present it must still match ``task_id``.
+    conversation). Top-level admission additionally requires the receiving
+    agent to own that scheduled occurrence in ``worker_records`` (matching
+    ``task_id``, ``schedule_id``, and ``agent_id``, or ``prior_worker_agent_id``
+    for a worker's redispatched run); the documented exceptions that arrive
+    without a ``worker_records`` row are in-process TeamLead worker-pool
+    reviews, worker-targeted heartbeat items checked against ``HeartbeatStore``,
+    and ownerless (``person_id=None``) maintenance runs dispatched to
+    ``InternalImprovementAgent``. Permit-backed scheduled runs
+    (``ScheduleRunIdentityV1``, ``from_permit=True``) remain the one documented
+    exception to per-task ``root_task_id`` binding: a schedule permit is signed
+    once per schedule for 30 days (owner's decision 2026-09-27) and cannot bind
+    per-task ids. A permit run's ``conversation_id`` sits outside the permit
+    signature, so the comparison with ``conversation_id`` only checks
+    consistency between the run payload and message metadata; a permit's real
+    limits are the live schedule check, the active owner check in
+    ``resolve_task_identity``, the occurrence-ownership check at top-level
+    admission, and the person-ownership check on the conversation
+    (``conversation_continuation``). The permit must still name its
+    ``schedule_id``, and if a ``root_task_id`` is present it must still match
+    ``task_id``.
     """
 
     if sender is None:

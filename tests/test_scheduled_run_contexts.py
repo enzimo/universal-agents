@@ -41,6 +41,7 @@ from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.scheduled_run_contexts import (
     answer_run_context_request,
     asks_manager,
+    expected_run_task_id,
     subscribe_run_context_routes,
 )
 from custom_messages.contracts.access_v2 import PersonStanding
@@ -192,8 +193,10 @@ def test_a_claim_held_by_another_agent_is_refused(world, caplog) -> None:
 
 def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world, caplog) -> None:
     record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
+    saved = save_schedule(world)
     claimed = claim(world)
+    expected_task_id = expected_run_task_id(saved)
+    assert expected_task_id is not None
     request = ScheduledRunContextRequestV1(
         request_id="run_context_1",
         team_id=TEAM,
@@ -201,7 +204,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id=SCHEDULE_ID,
-        task_id="task_run_1",
+        task_id=expected_task_id,
     )
 
     with caplog.at_level(logging.WARNING, logger="custom_agents.scheduled_run_contexts"):
@@ -211,7 +214,7 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
 
     assert (reply.task_context, reply.refusal) == (None, ScheduledRunContextRefusal.SENDER_MISMATCH)
     assert honest.task_context is not None and honest.refusal is None
-    assert honest.task_context.context.root_task_id == "task_run_1"
+    assert honest.task_context.context.root_task_id == expected_task_id
     assert keyless.refusal is ScheduledRunContextRefusal.SIGNER_MISSING, "a manager without the key says so"
     assert "reason=sender_mismatch" in caplog.text and "sender=worker_2" in caplog.text
 
@@ -219,10 +222,12 @@ def test_the_manager_refuses_a_sender_that_is_not_the_agent_in_the_request(world
 @pytest.mark.parametrize("standing", [PersonStanding.DISABLED, PersonStanding.REMOVED])
 def test_the_manager_refuses_a_run_for_a_disabled_or_removed_owner(world, caplog, standing) -> None:
     record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
+    saved = save_schedule(world)
     claimed = claim(world)
     # Ann leaves after the worker checked her standing and before the manager signs.
     record_ann(world, standing, ())
+    expected_task_id = expected_run_task_id(saved)
+    assert expected_task_id is not None
     request = ScheduledRunContextRequestV1(
         request_id="run_context_2",
         team_id=TEAM,
@@ -230,7 +235,7 @@ def test_the_manager_refuses_a_run_for_a_disabled_or_removed_owner(world, caplog
         schedule_id=SCHEDULE_ID,
         claim_token=claimed["claim_token"],
         scheduled_job_id=SCHEDULE_ID,
-        task_id="task_run_2",
+        task_id=expected_task_id,
     )
 
     with caplog.at_level(logging.INFO):
@@ -257,6 +262,71 @@ def test_the_manager_refuses_a_context_that_names_another_schedule(world) -> Non
     reply = asyncio.run(answer_run_context_request(world.manager, request, sender=WORKER_ID, signer=world.signer))
 
     assert reply.refusal is ScheduledRunContextRefusal.SCHEDULED_JOB_MISMATCH
+
+
+def test_the_manager_refuses_a_task_id_that_is_not_the_claimed_occurrence(world, caplog) -> None:
+    """F3: a claim holder cannot ask the manager to sign contexts for arbitrary task ids."""
+
+    record_ann(world, PersonStanding.ACTIVE, ("member",))
+    saved = save_schedule(world)
+    claimed = claim(world)
+    forged = ScheduledRunContextRequestV1(
+        request_id="run_context_forged_tid",
+        team_id=TEAM,
+        agent_id=WORKER_ID,
+        schedule_id=SCHEDULE_ID,
+        claim_token=claimed["claim_token"],
+        scheduled_job_id=SCHEDULE_ID,
+        task_id="task_arbitrary_forged_1",
+    )
+    with caplog.at_level(logging.WARNING, logger="custom_agents.scheduled_run_contexts"):
+        refused = asyncio.run(answer_run_context_request(world.manager, forged, sender=WORKER_ID, signer=world.signer))
+    assert (refused.task_context, refused.refusal) == (None, ScheduledRunContextRefusal.TASK_ID_MISMATCH)
+    assert "reason=task_id_mismatch" in caplog.text
+    honest = forged.model_copy(
+        update={"request_id": "run_context_honest_tid", "task_id": expected_run_task_id(saved)}
+    )
+    ok = asyncio.run(answer_run_context_request(world.manager, honest, sender=WORKER_ID, signer=world.signer))
+    assert ok.task_context is not None and ok.refusal is None
+    assert ok.task_context.context.root_task_id == honest.task_id
+
+    # Heartbeat items enforce the same deterministic occurrence task_id check.
+    heartbeats = HeartbeatStore(db_path=world.db_path, storage_settings=world.tasks.storage_settings)
+    heartbeats.upsert_source(source_id="hb_check", title="Checks")
+    item = heartbeats.add_item(source_id="hb_check", title="Check", instruction="Check", conversation_id="conv_hb")
+    hb_sched = save_schedule(world, schedule_id="sched_hb_check", heartbeat_source_id="hb_check")
+    hb_claim = world.store.claim_next_due(
+        claimer_agent_id=WORKER_ID,
+        claimer_named_agent_type="WebResearchAgent",
+        claimer_team_id=TEAM,
+        exclude_schedule_ids=(SCHEDULE_ID,),
+    )
+    assert hb_claim is not None
+    hb_forged = ScheduledRunContextRequestV1(
+        request_id="run_context_hb_forged",
+        team_id=TEAM,
+        agent_id=WORKER_ID,
+        schedule_id=hb_sched.schedule_id,
+        claim_token=hb_claim["claim_token"],
+        scheduled_job_id=item.heartbeat_item_id,
+        task_id="task_hb_forged",
+        heartbeat_item_id=item.heartbeat_item_id,
+    )
+    hb_refused = asyncio.run(
+        answer_run_context_request(world.manager, hb_forged, sender=WORKER_ID, signer=world.signer)
+    )
+    assert (hb_refused.task_context, hb_refused.refusal) == (None, ScheduledRunContextRefusal.TASK_ID_MISMATCH)
+    hb_honest = hb_forged.model_copy(
+        update={
+            "request_id": "run_context_hb_honest",
+            "task_id": expected_run_task_id(hb_sched, heartbeat_item_id=item.heartbeat_item_id),
+        }
+    )
+    hb_ok = asyncio.run(
+        answer_run_context_request(world.manager, hb_honest, sender=WORKER_ID, signer=world.signer)
+    )
+    assert hb_ok.task_context is not None and hb_ok.refusal is None
+    assert hb_ok.task_context.context.root_task_id == hb_honest.task_id
 
 
 def test_a_refusal_releases_the_claim_so_the_schedule_is_retried(world, caplog) -> None:

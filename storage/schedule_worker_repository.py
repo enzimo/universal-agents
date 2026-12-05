@@ -864,6 +864,8 @@ class ScheduleWorkerRepository:
         *,
         reason: str,
         expected_agent_id: str | None = None,
+        expected_schedule_id: str | None = None,
+        expected_named_agent_type: str | None = None,
     ) -> bool:
         """Close an interrupted run and the occurrences merged into it together."""
         p = self.dialect.bind
@@ -879,6 +881,13 @@ class ScheduleWorkerRepository:
             if record.finished_at_utc is not None:
                 return False
             if expected_agent_id is not None and record.agent_id != expected_agent_id:
+                return False
+            if expected_schedule_id is not None and record.schedule_id != expected_schedule_id:
+                return False
+            if (
+                expected_named_agent_type is not None
+                and record.named_agent_type != expected_named_agent_type
+            ):
                 return False
             # A coalesced fire depends on this run even though it never ran
             # itself. Use the terminal-snapshot path so neither receipt can

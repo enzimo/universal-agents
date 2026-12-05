@@ -1543,6 +1543,30 @@ async def _enqueue_owner_run(
         ScheduledRun(scheduled_message, claim_token, scheduled_job_id, owner, task.task_id),
     ):
         return False
+    # Persist the newly signed gateway_context onto the turn that
+    # _with_conversation recorded before signing, so parented lookups from
+    # workers and after TeamLead completes the run see the real run context.
+    signed_gateway_context = getattr(internal_meta, "gateway_context", None)
+    conversation_store = getattr(agent, "_conversation_store", None)
+    if (
+        task.parent_task_id is None
+        and not is_aar_review_schedule
+        and conversation_store is not None
+        and signed_gateway_context is not None
+        and hasattr(conversation_store, "update_turn_gateway_context")
+    ):
+        payload = (
+            signed_gateway_context.model_dump(mode="json")
+            if hasattr(signed_gateway_context, "model_dump")
+            else dict(signed_gateway_context)
+        )
+        await agent.task_manager.operations_runtime.run(
+            partial(
+                conversation_store.update_turn_gateway_context,
+                task_id=task.task_id,
+                gateway_context=payload,
+            )
+        )
     if await _coalesce_scheduled_fire_if_active(
         agent,
         scheduled_job_id,

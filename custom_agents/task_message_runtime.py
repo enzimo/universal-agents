@@ -66,6 +66,7 @@ from custom_agents.access_runtime import (
 from custom_agents.task_context_runtime import (
     context_verifier,
     lookup_team_lead_parent_context,
+    matches_own_top_level_scheduled_run,
     matches_worker_scheduled_parent,
     parent_context_matches,
     sign_system_escalation,
@@ -1416,15 +1417,21 @@ _AGENT_CONTEXT_REJECTED_MESSAGE = (
 _GATEWAY_REPLYABLE_REASONS = frozenset(
     {"context_not_for_message", "unexpected_request_fields"}
 )
-_DISALLOWED_GATEWAY_REQUEST_FIELDS = (
-    "task_plan",
-    "execution_digest",
-    "thoughts_info",
-    "answer",
-    "errors",
-    "failure",
-    "task_state",
-    "task_queries",
+_ALLOWED_GATEWAY_REQUEST_FIELDS = frozenset(
+    {
+        "message_class",
+        "task_id",
+        "parent_task_id",
+        "task_type",
+        "problem_statement",
+        "attachments",
+        "replied_message",
+        # Dropped at admission by _drop_incoming_task_history before identity checks.
+        "execution_history",
+    }
+)
+_DISALLOWED_GATEWAY_REQUEST_FIELDS = tuple(
+    name for name in Task.model_fields if name not in _ALLOWED_GATEWAY_REQUEST_FIELDS
 )
 
 
@@ -1513,54 +1520,80 @@ def _should_send_agent_context_error_reply(
 
 def _scheduler_signature_verified_ignoring_expiry(
     agent: Any, msg_meta: MessageMeta
-) -> bool:
+) -> tuple[bool, str | None]:
     """Whether ``msg_meta`` carries a scheduler context or permit signed by a trusted key.
 
-    Used on verification failures so a live-check refusal (disabled schedule,
-    inactive owner, expired run) can still supersede this agent's own claimed
-    occurrence, while a forged or unknown signature never alters stored state.
+    Returns ``(verified, schedule_id)``. Used on verification failures so a
+    live-check refusal (disabled schedule, inactive owner, expired run) can
+    still supersede the run's occurrence, while a forged or unknown signature
+    never alters stored state.
     """
 
     gateway_context = getattr(msg_meta, "gateway_context", None)
     if gateway_context is None:
-        return False
+        return False, None
     team_id = str(getattr(agent, "team_id", "") or "")
     schedule_run = getattr(gateway_context, "schedule_run", None)
     signed = getattr(gateway_context, "task_context", None)
     if schedule_run is not None and signed is not None:
-        return False
+        return False, None
     if schedule_run is not None:
         try:
-            context_verifier().verify_permit(
+            permit = context_verifier().verify_permit(
                 schedule_run.permit, team_id=team_id, check_expiry=False
             )
-            return True
+            return True, permit.schedule_id
         except (IdentityRejected, ValueError):
-            return False
+            return False, None
     if signed is not None:
         try:
             ctx = context_verifier().verify(
                 signed, team_id=team_id or None, check_expiry=False
             )
-            return ctx.issuer == ISSUER_SCHEDULER
+            return (ctx.issuer == ISSUER_SCHEDULER), (
+                ctx.schedule_id if ctx.issuer == ISSUER_SCHEDULER else None
+            )
         except (IdentityRejected, ValueError):
-            return False
-    return False
+            return False, None
+    return False, None
 
 
-async def _supersede_rejected_scheduled_run(agent: Any, task_id: str, reason: str) -> None:
-    """Close this agent's own open worker_records occurrence for a refused scheduled run."""
+async def _supersede_rejected_scheduled_run(
+    agent: Any,
+    task_id: str,
+    reason: str,
+    *,
+    msg_meta: MessageMeta,
+    schedule_id: str | None = None,
+) -> None:
+    """Close the open worker_records occurrence for a refused scheduled run.
+
+    On a redispatched worker run (``msg_meta.redispatch_notice``), custody has
+    not yet transferred to this worker at admission time, so the fence matches
+    ``notice.prior_worker_agent_id`` (the same fence ``reassign_run`` uses)
+    plus this worker's ``named_agent_type`` and the verified ``schedule_id``.
+    """
 
     records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
     if records is None:
         return
+    notice = getattr(msg_meta, "redispatch_notice", None)
+    prior_worker = getattr(notice, "prior_worker_agent_id", None)
+    if prior_worker and not getattr(agent, "is_team_lead", False):
+        expected_agent_id = prior_worker
+        expected_named_agent_type = getattr(agent, "named_agent_type", None)
+    else:
+        expected_agent_id = agent.id
+        expected_named_agent_type = None
     try:
         await agent.task_manager.operations_runtime.run(
             partial(
                 records.supersede_run,
                 task_id,
                 agent.team_id,
-                expected_agent_id=agent.id,
+                expected_agent_id=expected_agent_id,
+                expected_schedule_id=schedule_id,
+                expected_named_agent_type=expected_named_agent_type,
             ),
             reason=f"admission_context_rejected:{reason}",
         )
@@ -1611,6 +1644,7 @@ async def _reject_task_request_context(
     *,
     reason: str,
     can_supersede_scheduled_run: bool,
+    verified_scheduler_schedule_id: str | None = None,
     verified_gateway_context: Optional[TaskContextV1] = None,
     expected_task_id: Optional[str] = None,
     issuer: str | None = None,
@@ -1644,7 +1678,13 @@ async def _reject_task_request_context(
         error or "-",
     )
     if can_supersede_scheduled_run and task_request.parent_task_id is None:
-        await _supersede_rejected_scheduled_run(agent, task_request.task_id, reason)
+        await _supersede_rejected_scheduled_run(
+            agent,
+            task_request.task_id,
+            reason,
+            msg_meta=msg_meta,
+            schedule_id=verified_scheduler_schedule_id,
+        )
     if _should_send_agent_context_error_reply(agent, task_request, msg_header, msg_meta):
         await agent._send_task_error_response(
             task_request,
@@ -1677,6 +1717,7 @@ async def _check_top_level_identity(
     resolved: ResolvedMetaIdentity,
     *,
     expected_request_binding: Optional[tuple[str, str]],
+    allow_in_process_scheduler_task: bool = False,
 ) -> tuple[bool, str | None, tuple[str, ...], bool]:
     """Validate a verified identity for a top-level task.
 
@@ -1704,22 +1745,14 @@ async def _check_top_level_identity(
             return False, "unexpected_request_fields", unexpected, False
         return True, None, (), False
     if context.issuer == ISSUER_SCHEDULER:
-        is_system_escalation = (
+        if (
             getattr(agent, "is_team_lead", False)
             and context.person_id is None
             and getattr(msg_meta, "manager_escalation", None) is not None
-        )
-        if is_system_escalation:
-            validated = await asyncio.to_thread(
-                validate_system_escalation_source,
-                agent,
-                context,
-                from_permit=resolved.from_permit,
-                task_id=task_request.task_id,
-                parent_task_id=None,
-            )
-            if isinstance(validated, str):
-                return False, validated, (), False
+        ):
+            # Legitimate system-work escalations (needs_user_input, worker_result,
+            # interruption reviews) are always parented to their maintenance run.
+            return False, "system_escalation_requires_parent", (), False
         decision = scheduler_request_access(
             sender=context,
             task_id=task_request.task_id,
@@ -1728,7 +1761,18 @@ async def _check_top_level_identity(
         )
         if not decision.allowed:
             return False, decision.reason, (), False
-        return True, None, (), is_system_escalation
+        if allow_in_process_scheduler_task:
+            return True, None, (), False
+        owned, owned_reason = await matches_own_top_level_scheduled_run(
+            agent,
+            task_request.task_id,
+            context,
+            from_permit=resolved.from_permit,
+            redispatch_notice=getattr(msg_meta, "redispatch_notice", None),
+        )
+        if not owned:
+            return False, owned_reason, (), False
+        return True, None, (), False
     return False, "unknown_issuer", (), False
 
 
@@ -1749,16 +1793,30 @@ async def _check_team_lead_parented_identity(
     parent_task_id = task_request.parent_task_id
     assert parent_task_id is not None
 
-    if verified_parent_context is not None:
-        if parent_context_matches(context, verified_parent_context):
-            return True, None, False
-        return False, "parent_context_mismatch", False
-
-    if (
+    is_system_escalation = (
         context.issuer == ISSUER_SCHEDULER
         and context.person_id is None
         and getattr(msg_meta, "manager_escalation", None) is not None
-    ):
+    )
+
+    if verified_parent_context is not None:
+        if not parent_context_matches(context, verified_parent_context):
+            return False, "parent_context_mismatch", False
+        if is_system_escalation:
+            validated = await asyncio.to_thread(
+                validate_system_escalation_source,
+                agent,
+                context,
+                from_permit=resolved.from_permit,
+                task_id=task_request.task_id,
+                parent_task_id=parent_task_id,
+            )
+            if isinstance(validated, str):
+                return False, validated, False
+            return True, None, True
+        return True, None, False
+
+    if is_system_escalation:
         validated = await asyncio.to_thread(
             validate_system_escalation_source,
             agent,
@@ -1770,28 +1828,27 @@ async def _check_team_lead_parented_identity(
         if isinstance(validated, str):
             return False, validated, False
         found_parent, parent_ctx = await lookup_team_lead_parent_context(agent, parent_task_id)
-        if found_parent:
-            if parent_ctx is not None and parent_context_matches(context, parent_ctx):
-                return True, None, True
-            return False, "parent_context_mismatch", False
+        if found_parent and parent_ctx is not None and parent_context_matches(context, parent_ctx):
+            return True, None, True
         if await matches_worker_scheduled_parent(
             agent, parent_task_id, context, from_permit=False, allow_heartbeat=False
         ):
             return True, None, True
-        return False, "unknown_parent_task", False
+        return False, ("parent_context_mismatch" if found_parent else "unknown_parent_task"), False
 
     found_parent, parent_ctx = await lookup_team_lead_parent_context(agent, parent_task_id)
-    if found_parent:
-        if parent_ctx is not None and parent_context_matches(context, parent_ctx):
-            return True, None, False
-        return False, "parent_context_mismatch", False
+    if found_parent and parent_ctx is not None and parent_context_matches(context, parent_ctx):
+        return True, None, False
 
     if context.issuer == ISSUER_SCHEDULER:
         if await matches_worker_scheduled_parent(
             agent, parent_task_id, context, from_permit=resolved.from_permit
         ):
             return True, None, False
-        return False, "unknown_parent_task", False
+        return False, ("parent_context_mismatch" if found_parent else "unknown_parent_task"), False
+
+    if found_parent:
+        return False, "parent_context_mismatch", False
 
     if context.issuer == ISSUER_GATEWAY:
         return False, "unknown_parent_task", False
@@ -1807,6 +1864,7 @@ async def _admit_task_identity(
     *,
     expected_request_binding: Optional[tuple[str, str]],
     verified_parent_context: Optional[TaskContextV1],
+    allow_in_process_scheduler_task: bool = False,
 ) -> Optional[tuple[MessageMeta, Optional[str]]]:
     """Verify and bind a task's identity at admission before any turn or task record is created.
 
@@ -1837,13 +1895,12 @@ async def _admit_task_identity(
             raw_schedule_id,
             raw_from_permit,
         ) = _raw_context_origin(msg_meta)
-        can_supersede = (
-            is_scheduler_origin
-            and task_request.parent_task_id is None
-            and await asyncio.to_thread(
+        can_supersede = False
+        verified_sched_id: str | None = None
+        if is_scheduler_origin and task_request.parent_task_id is None:
+            can_supersede, verified_sched_id = await asyncio.to_thread(
                 _scheduler_signature_verified_ignoring_expiry, agent, msg_meta
             )
-        )
         await _reject_task_request_context(
             agent,
             task_request,
@@ -1851,6 +1908,7 @@ async def _admit_task_identity(
             msg_meta,
             reason="context_verification_failed",
             can_supersede_scheduled_run=can_supersede,
+            verified_scheduler_schedule_id=verified_sched_id,
             issuer=raw_issuer,
             context_root_task_id=raw_root_task_id,
             context_conversation_id=raw_conversation_id,
@@ -1872,6 +1930,7 @@ async def _admit_task_identity(
                 msg_meta,
                 resolved,
                 expected_request_binding=expected_request_binding,
+                allow_in_process_scheduler_task=allow_in_process_scheduler_task,
             )
         )
     elif getattr(agent, "is_team_lead", False):
@@ -1898,6 +1957,11 @@ async def _admit_task_identity(
             reason=refusal_reason or "context_rejected",
             can_supersede_scheduled_run=(
                 context.issuer == ISSUER_SCHEDULER or resolved.from_permit
+            ),
+            verified_scheduler_schedule_id=(
+                context.schedule_id
+                if context.issuer == ISSUER_SCHEDULER or resolved.from_permit
+                else None
             ),
             verified_gateway_context=(
                 context if context.issuer == ISSUER_GATEWAY else None
@@ -1948,6 +2012,7 @@ async def _handle_task_request(
     source_queue_name: Optional[str] = None,
     expected_request_binding: Optional[tuple[str, str]] = None,
     verified_parent_context: Optional[TaskContextV1] = None,
+    allow_in_process_scheduler_task: bool = False,
 ) -> None:
     """
     Handles a new incoming task request using the TaskManager.
@@ -1997,6 +2062,7 @@ async def _handle_task_request(
         msg_meta,
         expected_request_binding=expected_request_binding,
         verified_parent_context=verified_parent_context,
+        allow_in_process_scheduler_task=allow_in_process_scheduler_task,
     )
     if admitted_identity is None:
         return

@@ -1064,6 +1064,7 @@ def _vouched_request_files(
         conversation_id=conversation_id,
         person_id=person_id,
         message_context_id=request_context_id(task),
+        allow_no_conversation=True,
     )
     if decision.allowed:
         return list(task.attachments)

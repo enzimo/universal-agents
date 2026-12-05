@@ -550,9 +550,13 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
             MessageHeader(from_agent_id="worker_1", response_routing_key="worker_1"),
             escalation,
         )
-        stored = tasks.get_task_info("escalation_1").meta.gateway_context
-        context = ContextVerifier.from_env().verify(stored.task_context, team_id="test_team")
-        assert (stored.canonical_user_id, context.person_id) == (FIRST_USER, FIRST_USER)
+        if parent_task_id is None:
+            # F2: top-level system-work escalations have no legitimate sender and are refused.
+            assert tasks.get_task_info("escalation_1") is None
+        else:
+            stored = tasks.get_task_info("escalation_1").meta.gateway_context
+            context = ContextVerifier.from_env().verify(stored.task_context, team_id="test_team")
+            assert (stored.canonical_user_id, context.person_id) == (FIRST_USER, FIRST_USER)
     finally:
         forget_task_context_keys()
 

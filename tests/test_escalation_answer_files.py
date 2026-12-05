@@ -494,6 +494,7 @@ async def _admit_worker_job_run(
             ensure_occurrence_schema(conn)
             conn.commit()
         object.__setattr__(lead, "_schedule_store", store)
+    object.__setattr__(worker, "_schedule_store", store)
     occ = ScheduleOccurrenceV1(
         occurrence_id=f"occ_{task_id}",
         schedule_id="sched_dinners",

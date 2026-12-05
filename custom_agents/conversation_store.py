@@ -245,6 +245,17 @@ class ConversationStore:
             summary_generator=summary_generator,
         )
 
+    def update_turn_gateway_context(
+        self,
+        *,
+        task_id: str,
+        gateway_context: dict[str, Any],
+    ) -> bool:
+        return self._repository.update_turn_gateway_context(
+            task_id=task_id,
+            gateway_context=gateway_context,
+        )
+
     def update_turn_delivery(
         self,
         *,

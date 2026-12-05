@@ -1,4 +1,11 @@
-"""Automation-message normalization helpers for UniversalAgent."""
+"""Automation-message normalization helpers for UniversalAgent.
+
+Each ``AutomationMessage`` must carry a unique per-event ``automation_id``
+(see ``custom_messages.contracts.schedule_v1.AutomationMessage``): admission
+derives the deterministic task id ``automation_<automation_id>`` so transport
+redeliveries of the same event are deduplicated cleanly without collapsing
+distinct events.
+"""
 
 from __future__ import annotations
 
