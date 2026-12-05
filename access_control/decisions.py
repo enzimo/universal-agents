@@ -111,10 +111,21 @@ class FolderCheck:
 
 @dataclass(frozen=True)
 class OperationCheck:
-    """One operation access check inside a multi-operation ``decide_all`` call."""
+    """One operation access check inside a multi-operation ``decide_all`` call.
+
+    ``lasting_only`` checks that access outlives the current task
+    (``task_id=None``, ignoring task-bound and one-time grants, never consuming
+    any grant) — used for execution jobs that run later outside this task.
+    ``allow_one_time=False`` checks non-one-time access (lasting or task-bound,
+    never consuming any grant) — used for SSH session checks that re-decide held
+    access inside the tool after the hook runs.
+    """
 
     resolution: OperationResolutionV1
     hand_on_for_task: bool = False
+    lasting_only: bool = False
+    allow_one_time: bool = True
+    task_id_override: str | None = None
 
 
 class MissingEvaluatedGrantsError(RuntimeError):
@@ -147,10 +158,22 @@ class _SideResult:
     error: str = ""
 
 
+_GrantPriority = tuple[int, int, int, datetime, datetime, str]
+
+
+@dataclass(frozen=True)
+class _SideRequirement:
+    """One allowed side that must consume one of ``grant_priorities`` one-time grants."""
+
+    default_grant_id: str
+    grant_priorities: tuple[tuple[str, _GrantPriority], ...]
+
+
 @dataclass(frozen=True)
 class _EvaluatedDecision:
     decision: AccessDecisionV1
     to_consume: tuple[str, ...] = ()
+    side_requirements: tuple[_SideRequirement, ...] = ()
 
 
 def _now() -> datetime:
@@ -185,8 +208,11 @@ class AccessService:
         agent_type: str | None = None,
         depth: int = 0,
         reusable_grant_ids: frozenset[str] = frozenset(),
+        allow_one_time: bool = True,
     ) -> bool:
         if depth > 8 or grant.status is not GrantStatus.ACTIVE:
+            return False
+        if not allow_one_time and grant.kind is GrantKind.ACCESS and grant.lifetime is GrantLifetime.ONE_TIME:
             return False
         # Decision D13: a grant for one person's work is valid only while the
         # task works for that person.
@@ -220,6 +246,7 @@ class AccessService:
             agent_type=agent_type,
             depth=depth + 1,
             reusable_grant_ids=reusable_grant_ids,
+            allow_one_time=allow_one_time,
         )
 
     def valid_grants(
@@ -231,6 +258,7 @@ class AccessService:
         agent_type: str | None = None,
         now: datetime | None = None,
         reusable_grant_ids: frozenset[str] = frozenset(),
+        allow_one_time: bool = True,
     ) -> list[GrantV1]:
         """Grants valid now for the subjects, on a task working for ``person_id``.
 
@@ -261,6 +289,7 @@ class AccessService:
                 person_id=person_id,
                 agent_type=agent_type,
                 reusable_grant_ids=reusable_grant_ids,
+                allow_one_time=allow_one_time,
             )
         ]
 
@@ -272,18 +301,24 @@ class AccessService:
         person_id: str | None,
         agent_type: str | None = None,
         reusable_grant_ids: frozenset[str] = frozenset(),
+        allow_one_time: bool = True,
     ) -> list[GrantV1]:
         """Valid grants of an agent (on work for ``person_id``) or of a person."""
 
         if isinstance(principal, AgentPrincipal):
             return self.agent_grants(
-                principal, task_id=task_id, person_id=person_id, reusable_grant_ids=reusable_grant_ids
+                principal,
+                task_id=task_id,
+                person_id=person_id,
+                reusable_grant_ids=reusable_grant_ids,
+                allow_one_time=allow_one_time,
             )
         return self.valid_grants(
             principal.subjects(),
             task_id=task_id,
             agent_type=agent_type,
             reusable_grant_ids=reusable_grant_ids,
+            allow_one_time=allow_one_time,
         )
 
     def agent_grants(
@@ -294,6 +329,7 @@ class AccessService:
         person_id: str | None,
         now: datetime | None = None,
         reusable_grant_ids: frozenset[str] = frozenset(),
+        allow_one_time: bool = True,
     ) -> list[GrantV1]:
         """The grants an agent's current work counts ("access follows the work", owner's decision 2026-09-30).
 
@@ -318,6 +354,7 @@ class AccessService:
                 person_id=person_id,
                 now=now,
                 reusable_grant_ids=reusable_grant_ids,
+                allow_one_time=allow_one_time,
             )
             if lead or not _lasting_consent(grant)
         ]
@@ -411,8 +448,17 @@ class AccessService:
         resolution: OperationResolutionV1,
         task_id: str | None,
         person_id: str | None,
+        *,
+        reusable_grant_ids: frozenset[str] = frozenset(),
+        allow_one_time: bool = True,
     ) -> tuple[_SideResult, list[GrantV1]]:
-        grants = self._principal_grants(agent, task_id=task_id, person_id=person_id)
+        grants = self._principal_grants(
+            agent,
+            task_id=task_id,
+            person_id=person_id,
+            reusable_grant_ids=reusable_grant_ids,
+            allow_one_time=allow_one_time,
+        )
         resource, entities = target_entities(self.catalog, self.team_id, resolution)
         result = self._evaluate(
             principal=agent.uid(),
@@ -432,10 +478,18 @@ class AccessService:
         task_id: str | None,
         *,
         agent_type: str | None = None,
+        reusable_grant_ids: frozenset[str] = frozenset(),
+        allow_one_time: bool = True,
     ) -> tuple[_SideResult, list[GrantV1]]:
         tool = self.catalog.tools.get(resolution.tool_id)
         personal = tool is not None and tool.account is AccountMode.PERSONAL_LOGIN
-        grants = self.valid_grants(person.subjects(), task_id=task_id, agent_type=agent_type)
+        grants = self.valid_grants(
+            person.subjects(),
+            task_id=task_id,
+            agent_type=agent_type,
+            reusable_grant_ids=reusable_grant_ids,
+            allow_one_time=allow_one_time,
+        )
         resource, entities = target_entities(
             self.catalog, self.team_id, resolution, owner=person.person_id if personal else None
         )
@@ -458,9 +512,16 @@ class AccessService:
         resolution: OperationResolutionV1,
         task_id: str | None,
         hand_on_for_task: bool = False,
+        reusable_grant_ids: frozenset[str] = frozenset(),
+        lasting_only: bool = False,
+        allow_one_time: bool = True,
     ) -> _EvaluatedDecision:
         """Evaluate one operation on both sides without consuming grants or recording yet."""
 
+        effective_allow_one_time = False if lasting_only else allow_one_time
+        effective_task_id = None if lasting_only else task_id
+        effective_hand_on = False if not effective_allow_one_time else hand_on_for_task
+        effective_reusable = frozenset() if not effective_allow_one_time else reusable_grant_ids
         tool = self.catalog.tools.get(resolution.tool_id)
         tool_name = tool.display_name if tool is not None else resolution.tool_id
         base = {"tool_id": resolution.tool_id, "operation": resolution.operation, "level": resolution.level}
@@ -485,20 +546,39 @@ class AccessService:
                     next_step="Run it for a person; only built-in system agents work without one.",
                 )
             )
+        lifetime_note = (
+            " that lasts beyond this task"
+            if lasting_only
+            else (" that lasts beyond one use" if not effective_allow_one_time else "")
+        )
         agent_result: _SideResult | None = None
         agent_grants: list[GrantV1] = []
         if agent is not None:
-            agent_result, agent_grants = self._agent_side(agent, resolution, task_id, _person_id(person))
+            agent_result, agent_grants = self._agent_side(
+                agent,
+                resolution,
+                effective_task_id,
+                _person_id(person),
+                reusable_grant_ids=effective_reusable,
+                allow_one_time=effective_allow_one_time,
+            )
             if (
-                hand_on_for_task
+                effective_hand_on
                 and not agent_result.allowed
                 and not agent_result.blocking
                 and self.hand_on_for_task(
-                    agent, person, TargetRefV1(kind=TargetKind.TOOL, id=resolution.tool_id), resolution.level, task_id
+                    agent, person, TargetRefV1(kind=TargetKind.TOOL, id=resolution.tool_id), resolution.level, effective_task_id
                 )
                 is not None
             ):
-                agent_result, agent_grants = self._agent_side(agent, resolution, task_id, _person_id(person))
+                agent_result, agent_grants = self._agent_side(
+                    agent,
+                    resolution,
+                    effective_task_id,
+                    _person_id(person),
+                    reusable_grant_ids=effective_reusable,
+                    allow_one_time=effective_allow_one_time,
+                )
             if not agent_result.allowed:
                 blocked = _blocks(agent_result.blocking)
                 return _EvaluatedDecision(
@@ -507,7 +587,7 @@ class AccessService:
                         **base,
                         reason=(
                             f"{agent.agent_type} needs {resolution.level.value} access to {tool_name} "
-                            f"for {resolution.operation}."
+                            f"for {resolution.operation}{lifetime_note}."
                             + (" It is blocked." if agent_result.blocking else "")
                             + (" The access check could not run." if agent_result.error else "")
                         ),
@@ -517,9 +597,16 @@ class AccessService:
                             "will not change that. Tell the person you work for; only a person can "
                             "remove the block."
                             if blocked
-                            else f"Call request_access with tool_id={resolution.tool_id!r} and "
-                            f"level={resolution.level.value!r}, saying why you need it; TeamLead or a "
-                            f"person who can give {resolution.level.value} access to {tool_name} decides."
+                            else (
+                                f"Call request_access with tool_id={resolution.tool_id!r}, "
+                                f"level={resolution.level.value!r}, and lifetime='until_revoked' (or 'until'), "
+                                f"saying why you need it; TeamLead or a person who can give {resolution.level.value} "
+                                f"access to {tool_name} decides."
+                                if lasting_only
+                                else f"Call request_access with tool_id={resolution.tool_id!r} and "
+                                f"level={resolution.level.value!r}, saying why you need it; TeamLead or a "
+                                f"person who can give {resolution.level.value} access to {tool_name} decides."
+                            )
                         ),
                         blocking_policy_ids=agent_result.blocking,
                     )
@@ -528,7 +615,12 @@ class AccessService:
         person_grants: list[GrantV1] = []
         if person is not None:
             person_result, person_grants = self._person_side(
-                person, resolution, task_id, agent_type=agent.agent_type if agent is not None else None
+                person,
+                resolution,
+                effective_task_id,
+                agent_type=agent.agent_type if agent is not None else None,
+                reusable_grant_ids=effective_reusable,
+                allow_one_time=effective_allow_one_time,
             )
             if not person_result.allowed:
                 person_blocked = bool(_blocks(person_result.blocking))
@@ -541,7 +633,7 @@ class AccessService:
                             "exceed their person."
                             if person_blocked
                             else f"The person this task works for does not have {resolution.level.value} access to "
-                            f"{tool_name}, and agents never exceed their person."
+                            f"{tool_name}{lifetime_note}, and agents never exceed their person."
                         ),
                         next_step=(
                             f"Ask a team administrator to remove the block on {tool_name} for them."
@@ -552,7 +644,15 @@ class AccessService:
                         blocking_policy_ids=person_result.blocking,
                     )
                 )
-        return _build_allowed_evaluation(base, agent_result, agent_grants, person_result, person_grants)
+        return _build_allowed_evaluation(
+            base,
+            agent_result,
+            agent_grants,
+            person_result,
+            person_grants,
+            reusable_grant_ids=effective_reusable,
+            allow_one_time=effective_allow_one_time,
+        )
 
     def _already_used_decision(self, decision: AccessDecisionV1, exc: AccessStoreConflict) -> AccessDecisionV1:
         return AccessDecisionV1(
@@ -632,25 +732,130 @@ class AccessService:
         denied_item = next((item for item in evaluated if not item.decision.allowed), None)
         if denied_item is not None:
             return (self._finish(denied_item.decision, agent, person, task_id),), None
+        minimized = _minimize_batch_consumption(evaluated) if consume and len(evaluated) > 1 else evaluated
         to_consume = (
-            tuple(dict.fromkeys(grant_id for item in evaluated for grant_id in item.to_consume))
+            tuple(dict.fromkeys(grant_id for item in minimized for grant_id in item.to_consume))
             if consume
             else ()
         )
         try:
             claimed = self._apply_commit_write(to_consume, claim_request_id)
         except ChangeClaimConflict as exc:
-            refusal = self._claim_conflict_decision(evaluated[0].decision, exc)
+            refusal = self._claim_conflict_decision(minimized[0].decision, exc)
             self._finish(refusal, agent, person, task_id)
             raise HandDownRefused(str(exc)) from exc
         except AccessStoreConflict as exc:
-            conflict_item = next((item for item in evaluated if item.to_consume), evaluated[0])
+            conflict_item = (
+                next((item for item in minimized if exc.grant_id and exc.grant_id in item.to_consume), None)
+                or next((item for item in minimized if item.to_consume), minimized[0])
+            )
             refusal = self._already_used_decision(conflict_item.decision, exc)
             return (self._finish(refusal, agent, person, task_id),), None
         recorded = self._record_allowed(
-            evaluated, frozenset(to_consume), agent=agent, person=person, task_id=task_id
+            minimized, frozenset(to_consume), agent=agent, person=person, task_id=task_id
         )
         return recorded, claimed
+
+    def _evaluate_check(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        check: OperationCheck | FolderCheck,
+        task_id: str | None,
+        reusable_grant_ids: frozenset[str] = frozenset(),
+    ) -> _EvaluatedDecision:
+        if isinstance(check, FolderCheck):
+            return self._evaluate_folder(
+                agent=agent,
+                person=person,
+                check=check,
+                task_id=task_id,
+                reusable_grant_ids=reusable_grant_ids,
+            )
+        effective_task_id = check.task_id_override if check.task_id_override is not None else task_id
+        return self._evaluate_operation(
+            agent=agent,
+            person=person,
+            resolution=check.resolution,
+            task_id=effective_task_id,
+            hand_on_for_task=check.hand_on_for_task,
+            reusable_grant_ids=reusable_grant_ids,
+            lasting_only=check.lasting_only,
+            allow_one_time=check.allow_one_time,
+        )
+
+    def _evaluate_checks(
+        self,
+        checks: Sequence[OperationCheck | FolderCheck],
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+        reusable_grant_ids: frozenset[str],
+        evaluated: list[_EvaluatedDecision],
+    ) -> _EvaluatedDecision | None:
+        """Evaluate ``checks`` in order against external ``reusable_grant_ids`` only.
+
+        Batch-internal picks are NOT added to ``reusable_grant_ids`` so every
+        allowed side that depends on unspent one-time grants records its full
+        matched grant set on ``_EvaluatedDecision.side_requirements`` for
+        ``_minimize_batch_consumption`` to solve as a verified cover.
+        """
+
+        for check in checks:
+            item = self._evaluate_check(
+                agent=agent,
+                person=person,
+                check=check,
+                task_id=task_id,
+                reusable_grant_ids=reusable_grant_ids,
+            )
+            evaluated.append(item)
+            if not item.decision.allowed:
+                return item
+        return None
+
+    def _has_active_one_time_folder_grant(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+        reusable_grant_ids: frozenset[str],
+    ) -> bool:
+        """Whether either side currently holds an unspent one-time folder or file grant for this task."""
+
+        def _is_unspent_folder_one_time(grant: GrantV1) -> bool:
+            return (
+                grant.kind is GrantKind.ACCESS
+                and grant.lifetime is GrantLifetime.ONE_TIME
+                and grant.uses_remaining is not None
+                and grant.uses_remaining > 0
+                and grant.target.kind in {TargetKind.FOLDER, TargetKind.FILE}
+                and underlying_grant_id(grant.grant_id) not in reusable_grant_ids
+            )
+
+        person_id = _person_id(person)
+        if agent is not None:
+            agent_grants = self._principal_grants(
+                agent, task_id=task_id, person_id=person_id, reusable_grant_ids=reusable_grant_ids
+            )
+            if any(_is_unspent_folder_one_time(grant) for grant in agent_grants):
+                return True
+            shared = self.shared_with(agent, person, task_id, reusable_grant_ids=reusable_grant_ids)
+            if any(_is_unspent_folder_one_time(grant) for grant in shared):
+                return True
+        if person is not None:
+            person_grants = self.valid_grants(
+                person.subjects(),
+                task_id=task_id,
+                agent_type=agent.agent_type if agent is not None else None,
+                reusable_grant_ids=reusable_grant_ids,
+            )
+            if any(_is_unspent_folder_one_time(grant) for grant in person_grants):
+                return True
+        return False
 
     def decide(
         self,
@@ -661,6 +866,7 @@ class AccessService:
         task_id: str | None,
         consume: bool = True,
         hand_on_for_task: bool = False,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> AccessDecisionV1:
         """Decide one operation for an agent working for a person (or a person alone).
 
@@ -675,6 +881,10 @@ class AccessService:
         consuming (for example on an ``apply_change`` call that may only
         request Inbox approval and pause; ``apply_change`` then consumes
         immediately before applying).
+
+        ``reusable_grant_ids`` names one-time grants already spent by the
+        active tool call so Cedar still evaluates blocks, revocations, expiry,
+        levels, and targets fresh without consuming those grants again.
         """
 
         evaluated = self._evaluate_operation(
@@ -683,6 +893,7 @@ class AccessService:
             resolution=resolution,
             task_id=task_id,
             hand_on_for_task=hand_on_for_task,
+            reusable_grant_ids=reusable_grant_ids,
         )
         decisions, _claimed = self._commit_evaluated(
             (evaluated,), agent=agent, person=person, task_id=task_id, consume=consume
@@ -694,36 +905,74 @@ class AccessService:
         *,
         agent: AgentPrincipal | None,
         person: PersonPrincipal | None,
-        checks: Sequence[OperationCheck],
+        checks: Sequence[OperationCheck | FolderCheck],
         task_id: str | None,
         consume: bool = True,
+        reusable_grant_ids: frozenset[str] = frozenset(),
+        extra_checks_if_consuming: Callable[[], Sequence[OperationCheck | FolderCheck]] | None = None,
     ) -> tuple[AccessDecisionV1, ...]:
-        """Decide one or more operations together in one all-or-nothing write.
+        """Decide one or more operation/folder checks together with all-or-nothing one-time consumption.
 
         Every check is evaluated on both sides before any one-time grant is
-        used. Returns one allowed decision per check when every check passes
-        and the deduplicated union of selected one-time grants is consumed
-        together, or a single-element tuple holding the refusal when any check
-        is denied or a one-time grant was already used.
+        spent: one-time grant consumption is all-or-nothing (no one-time use is
+        consumed if any check refuses or a store conflict occurs). Automatic
+        task hand-on grants (``hand_on_for_task=True``) may already be stored
+        while evaluating earlier checks if a later check refuses. When
+        ``consume`` is True and ``extra_checks_if_consuming`` is provided, if
+        the primary ``checks`` all pass and would spend at least one one-time
+        grant, the callback's extra checks (such as folder checks for a
+        file-using tool) are evaluated and committed in the same atomic
+        ``consume_all`` transaction so a secondary refusal never wastes a
+        primary one-time grant.
+
+        ``reusable_grant_ids`` names one-time grants already spent by the
+        active tool call so Cedar still evaluates blocks, revocations, expiry,
+        levels, and targets fresh without consuming those grants again.
+
+        Returns one allowed decision per evaluated check when every check
+        passes and the deduplicated union of newly selected one-time grants is
+        consumed together, or a single-element tuple holding the refusal when
+        any check is denied or a one-time grant was already used.
         """
 
         if not checks:
             return ()
         evaluated: list[_EvaluatedDecision] = []
-        for check in checks:
-            item = self._evaluate_operation(
+        denied = self._evaluate_checks(
+            checks,
+            agent=agent,
+            person=person,
+            task_id=task_id,
+            reusable_grant_ids=reusable_grant_ids,
+            evaluated=evaluated,
+        )
+        if (
+            denied is None
+            and consume
+            and extra_checks_if_consuming is not None
+            and (
+                any(item.to_consume for item in evaluated)
+                or self._has_active_one_time_folder_grant(
+                    agent=agent,
+                    person=person,
+                    task_id=task_id,
+                    reusable_grant_ids=reusable_grant_ids,
+                )
+            )
+        ):
+            denied = self._evaluate_checks(
+                extra_checks_if_consuming(),
                 agent=agent,
                 person=person,
-                resolution=check.resolution,
                 task_id=task_id,
-                hand_on_for_task=check.hand_on_for_task,
+                reusable_grant_ids=reusable_grant_ids,
+                evaluated=evaluated,
             )
-            evaluated.append(item)
-            if not item.decision.allowed:
-                decisions, _claimed = self._commit_evaluated(
-                    (item,), agent=agent, person=person, task_id=task_id, consume=False
-                )
-                return decisions
+        if denied is not None:
+            decisions, _claimed = self._commit_evaluated(
+                (denied,), agent=agent, person=person, task_id=task_id, consume=False
+            )
+            return decisions
         decisions, _claimed = self._commit_evaluated(
             tuple(evaluated), agent=agent, person=person, task_id=task_id, consume=consume
         )
@@ -1048,39 +1297,21 @@ class AccessService:
         consume: bool = True,
         reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> tuple[AccessDecisionV1, ...]:
-        """Decide one or more file/folder checks for one tool call in one all-or-nothing write.
+        """Decide one or more file/folder checks for one tool call with all-or-nothing one-time consumption.
 
-        Every check is evaluated on both sides before any one-time grant is
-        used. ``reusable_grant_ids`` names one-time grants already spent by
-        this tool call so Cedar still evaluates blocks, revocations, levels,
-        and targets fresh without consuming those grants again. Returns one
-        allowed decision per check when every check passes and the deduplicated
-        union of newly selected one-time grants is consumed together, or a
-        single-element tuple holding the refusal when any check is denied or a
-        one-time grant was already used.
+        Delegates to ``decide_all`` so mixed and folder-only batches share the
+        exact same evaluation and atomic one-time consumption path (automatic
+        task hand-on grants may still be stored during evaluation).
         """
 
-        if not checks:
-            return ()
-        evaluated: list[_EvaluatedDecision] = []
-        for check in checks:
-            item = self._evaluate_folder(
-                agent=agent,
-                person=person,
-                check=check,
-                task_id=task_id,
-                reusable_grant_ids=reusable_grant_ids,
-            )
-            evaluated.append(item)
-            if not item.decision.allowed:
-                decisions, _claimed = self._commit_evaluated(
-                    (item,), agent=agent, person=person, task_id=task_id, consume=False
-                )
-                return decisions
-        decisions, _claimed = self._commit_evaluated(
-            tuple(evaluated), agent=agent, person=person, task_id=task_id, consume=consume
+        return self.decide_all(
+            agent=agent,
+            person=person,
+            checks=checks,
+            task_id=task_id,
+            consume=consume,
+            reusable_grant_ids=reusable_grant_ids,
         )
-        return decisions
 
     def decide_folder(
         self,
@@ -1093,6 +1324,7 @@ class AccessService:
         task_id: str | None,
         consume: bool = True,
         hand_on_for_task: bool = False,
+        reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> AccessDecisionV1:
         """Decide one file or folder use (``target_id`` from ``access_control.folders``).
 
@@ -1110,6 +1342,7 @@ class AccessService:
             ),
             task_id=task_id,
             consume=consume,
+            reusable_grant_ids=reusable_grant_ids,
         )
         return decisions[0]
 
@@ -1785,12 +2018,12 @@ class AccessService:
         return self.store.revoke_all(self.team_id, [held.grant_id for held in entry], actor=actor, at=self.clock())
 
 
-def _one_time_grant_priority(grant: GrantV1) -> tuple[int, int, int, datetime, datetime, str]:
+def _one_time_grant_priority(grant: GrantV1) -> _GrantPriority:
     """Deterministic preference order when multiple one-time grants allow one side.
 
     Lower tuple wins: lowest access level first (preserving higher-privilege
     one-time grants), then narrowest target (deepest folder first), then
-    soonest-expiring, then oldest (FIFO), then grant id.
+    soonest-expiring, then oldest (FIFO), then underlying grant id.
     """
 
     folder_depth = -grant.target.id.count("/") if grant.target.kind is TargetKind.FOLDER else 0
@@ -1800,7 +2033,7 @@ def _one_time_grant_priority(grant: GrantV1) -> tuple[int, int, int, datetime, d
         folder_depth,
         grant.expires_at_utc or _FAR_FUTURE,
         grant.created_at_utc,
-        grant.grant_id,
+        underlying_grant_id(grant.grant_id),
     )
 
 
@@ -1812,13 +2045,26 @@ def underlying_grant_id(grant_id: str) -> str:
     return grant_id
 
 
+def _deduplicated_grant_priorities(
+    matched: Sequence[GrantV1],
+) -> tuple[tuple[str, _GrantPriority], ...]:
+    priorities: dict[str, _GrantPriority] = {}
+    for grant in matched:
+        uid = underlying_grant_id(grant.grant_id)
+        prio = _one_time_grant_priority(grant)
+        existing = priorities.get(uid)
+        if existing is None or prio < existing:
+            priorities[uid] = prio
+    return tuple(sorted(priorities.items(), key=lambda pair: pair[1]))
+
+
 def _select_side_grant(
     result: _SideResult,
     grants: list[GrantV1],
     *,
     reusable_grant_ids: frozenset[str] = frozenset(),
-) -> tuple[str, ...]:
-    """Select the one-time grant id to consume for one allowed side, or () when unlimited/reused access suffices.
+) -> _SideRequirement | None:
+    """Return the one-time grant requirement for one allowed side, or ``None`` if no new use is needed.
 
     Applied identically on the agent side and the person side:
     - Any grant id in ``result.grant_ids`` missing from ``grants`` fails closed:
@@ -1828,13 +2074,14 @@ def _select_side_grant(
       ``std:task-person-folder``, ``std:owner-credential``) means consume nothing.
     - Any matched grant without a use limit (``uses_remaining is None``,
       including standard role grants and lasting/task grants) or already spent
-      by the active tool call (in ``reusable_grant_ids``) means consume nothing.
-    - Otherwise every matched permit is an unspent one-time grant; consume
-      exactly one, selected deterministically by ``_one_time_grant_priority``.
+      by the active tool call (in external ``reusable_grant_ids``) means consume nothing.
+    - Otherwise every matched permit is an unspent one-time grant; record the
+      full matched set with priorities (and default pick by ``_one_time_grant_priority``)
+      so batch minimization can choose a minimal cover without ever leaving a side uncovered.
     """
 
     if not result.allowed:
-        return ()
+        return None
     unique_ids = tuple(dict.fromkeys(result.grant_ids))
     by_id = {grant.grant_id: grant for grant in grants}
     missing = tuple(grant_id for grant_id in unique_ids if grant_id not in by_id)
@@ -1846,7 +2093,7 @@ def _select_side_grant(
         )
         raise MissingEvaluatedGrantsError(missing)
     if any(not policy_id.startswith(_GRANT_POLICY_PREFIXES) for policy_id in result.policy_ids):
-        return ()
+        return None
     matched = [by_id[grant_id] for grant_id in unique_ids]
     if not matched:
         logger.error(
@@ -1859,9 +2106,12 @@ def _select_side_grant(
         grant.uses_remaining is None or underlying_grant_id(grant.grant_id) in reusable_grant_ids
         for grant in matched
     ):
-        return ()
-    chosen = min(matched, key=_one_time_grant_priority)
-    return (underlying_grant_id(chosen.grant_id),)
+        return None
+    ordered = _deduplicated_grant_priorities(matched)
+    return _SideRequirement(
+        default_grant_id=ordered[0][0],
+        grant_priorities=ordered,
+    )
 
 
 def _build_allowed_evaluation(
@@ -1872,9 +2122,22 @@ def _build_allowed_evaluation(
     person_grants: list[GrantV1],
     *,
     reusable_grant_ids: frozenset[str] = frozenset(),
+    allow_one_time: bool = True,
 ) -> _EvaluatedDecision:
+    if not allow_one_time:
+        return _EvaluatedDecision(
+            AccessDecisionV1(
+                allowed=True,
+                **base,
+                reason="allowed",
+                agent_grant_ids=agent_result.grant_ids if agent_result else (),
+                person_grant_ids=person_result.grant_ids if person_result else (),
+            ),
+            to_consume=(),
+            side_requirements=(),
+        )
     try:
-        to_consume = _combine_side_grants(
+        to_consume, side_requirements = _combine_side_grants(
             agent_result,
             agent_grants,
             person_result,
@@ -1899,6 +2162,7 @@ def _build_allowed_evaluation(
             person_grant_ids=person_result.grant_ids if person_result else (),
         ),
         to_consume=to_consume,
+        side_requirements=side_requirements,
     )
 
 
@@ -1909,18 +2173,134 @@ def _combine_side_grants(
     person_grants: list[GrantV1],
     *,
     reusable_grant_ids: frozenset[str] = frozenset(),
-) -> tuple[str, ...]:
-    agent_selected = (
+) -> tuple[tuple[str, ...], tuple[_SideRequirement, ...]]:
+    agent_req = (
         _select_side_grant(agent_result, agent_grants, reusable_grant_ids=reusable_grant_ids)
         if agent_result is not None
-        else ()
+        else None
     )
-    person_selected = (
+    person_req = (
         _select_side_grant(person_result, person_grants, reusable_grant_ids=reusable_grant_ids)
         if person_result is not None
-        else ()
+        else None
     )
-    return tuple(dict.fromkeys((*agent_selected, *person_selected)))
+    reqs = tuple(req for req in (agent_req, person_req) if req is not None)
+    return tuple(dict.fromkeys(req.default_grant_id for req in reqs)), reqs
+
+
+def _collect_batch_requirements(
+    evaluated: tuple[_EvaluatedDecision, ...],
+) -> tuple[list[frozenset[str]], dict[str, _GrantPriority]]:
+    requirements: list[frozenset[str]] = []
+    priorities: dict[str, _GrantPriority] = {}
+    all_reqs = [req for item in evaluated for req in item.side_requirements if req.grant_priorities]
+    for req in all_reqs:
+        requirements.append(frozenset(gid for gid, _ in req.grant_priorities))
+        for gid, prio in req.grant_priorities:
+            if gid not in priorities or prio < priorities[gid]:
+                priorities[gid] = prio
+    return requirements, priorities
+
+
+def _greedy_best_grant(
+    uncovered: Sequence[frozenset[str]],
+    priorities: dict[str, _GrantPriority],
+) -> str:
+    counts: dict[str, int] = {}
+    for req in uncovered:
+        for gid in req:
+            counts[gid] = counts.get(gid, 0) + 1
+    return min(counts, key=lambda gid: (-counts[gid], priorities[gid]))
+
+
+def _solve_grant_cover(
+    requirements: Sequence[frozenset[str]],
+    priorities: dict[str, _GrantPriority],
+) -> frozenset[str]:
+    # 1. Forced grants: any side covered by only one one-time grant must spend it.
+    selected: list[str] = sorted(
+        {next(iter(req)) for req in requirements if len(req) == 1},
+        key=priorities.__getitem__,
+    )
+    selected_set = set(selected)
+
+    # 2. Greedy set cover on remaining uncovered requirements (ties broken by priority).
+    uncovered = [req for req in requirements if req.isdisjoint(selected_set)]
+    while uncovered:
+        best = _greedy_best_grant(uncovered, priorities)
+        selected.append(best)
+        selected_set.add(best)
+        uncovered = [req for req in uncovered if best not in req]
+
+    # 3. Redundancy prune: drop a grant only if the remaining set still covers every requirement.
+    for gid in sorted(selected, key=priorities.__getitem__, reverse=True):
+        without = selected_set - {gid}
+        if all(not req.isdisjoint(without) for req in requirements):
+            selected_set = without
+    return frozenset(selected_set)
+
+
+def _assign_item_cover(
+    item: _EvaluatedDecision,
+    selected_set: frozenset[str],
+) -> _EvaluatedDecision | None:
+    if not item.side_requirements:
+        return item
+    picks: list[str] = []
+    for req in item.side_requirements:
+        # req.grant_priorities is already sorted by priority ascending.
+        chosen = next((gid for gid, _ in req.grant_priorities if gid in selected_set), None)
+        if chosen is None:
+            return None
+        picks.append(chosen)
+    new_consume = tuple(dict.fromkeys(picks))
+    if new_consume == item.to_consume:
+        return item
+    return _EvaluatedDecision(
+        decision=item.decision,
+        to_consume=new_consume,
+        side_requirements=item.side_requirements,
+    )
+
+
+def _minimize_batch_consumption(
+    evaluated: tuple[_EvaluatedDecision, ...],
+) -> tuple[_EvaluatedDecision, ...]:
+    """Solve a verified set cover over every side's matched one-time grants in the batch.
+
+    Every allowed side not satisfied by unlimited grants, built-in policy, or
+    external ``reusable_grant_ids`` contributes a non-empty requirement set.
+    Forced singletons are picked first, then grants covering the most remaining
+    requirements (ties broken by ``_one_time_grant_priority``), followed by a
+    redundancy prune against all original requirements and a final cover check
+    that falls back to unminimized picks if any requirement were ever missed.
+    """
+
+    requirements, priorities = _collect_batch_requirements(evaluated)
+    if len(requirements) <= 1:
+        return evaluated
+
+    selected_set = _solve_grant_cover(requirements, priorities)
+    result: list[_EvaluatedDecision] = []
+    final_consumed: set[str] = set()
+    for item in evaluated:
+        updated = _assign_item_cover(item, selected_set)
+        if updated is None:
+            logger.error(
+                "Batch one-time grant minimization missed a side requirement; falling back to unminimized picks. "
+                "event=batch_minimization_cover_failed"
+            )
+            return evaluated
+        final_consumed.update(updated.to_consume)
+        result.append(updated)
+
+    if not all(not req.isdisjoint(final_consumed) for req in requirements):
+        logger.error(
+            "Batch one-time grant minimization failed final cover check; falling back to unminimized picks. "
+            "event=batch_minimization_cover_failed"
+        )
+        return evaluated
+    return tuple(result)
 
 
 def _person_id(person: PersonPrincipal | None) -> str | None:

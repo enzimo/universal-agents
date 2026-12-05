@@ -269,17 +269,24 @@ words. On an access request:
   during this request. When the person the task works for did not already hold
   that access, the approval gives that person one use for that agent in the
   same request too. The first allowed call uses up one one-time grant on each
-  side that needs one, in one step; a refused call, a read-only check, or a
-  staged change waiting in the Inbox uses nothing, and a side that already
-  holds lasting or standard access for the call keeps any one-time grant
-  untouched. For a
-  folder, one use is one tool call: that call may check or open several files
-  in the folder (for example, reading and then writing with a write grant), and
-  the next tool call is refused. One-time access to a single shared file covers
-  only that file. A block or a removal still takes effect at once, even inside
-  that call. For changes that can apply without an Inbox review
-  (`fn:model_choice` and `fn:team_skills`), a one-time grant covers one applied
-  change; the next change in the same request waits in the Inbox.
+  side that needs one, in one all-or-nothing step (including when one tool call
+  needs a second decision such as `code:unconfined`, saving a review lesson to
+  `fn:knowledge`, execution or SSH checks, or opening folders); a refused call,
+  a read-only check, or a staged change waiting in the Inbox uses nothing, and
+  a side that already holds lasting or standard access for the call keeps any
+  one-time grant untouched. Once a call's access checks pass, the one-time
+  grants for that call are used even if the tool fails later for a non-access
+  reason (such as a command exiting with an error or the task being stopped).
+  One use covers one tool call: a one-time `code:unconfined` grant
+  covers one `shell` or `python_env` call (including all commands in that
+  call), and a one-time folder grant covers one tool call that may check or
+  open several files in the folder (for example, reading and then writing with
+  a write grant), after which the next tool call is refused. One-time access to
+  a single shared file covers only that file. A block or a removal still takes
+  effect at once, even inside that call. For changes that can apply without an
+  Inbox review (`fn:model_choice` and `fn:team_skills`), a one-time grant
+  covers one applied change; the next change in the same request waits in the
+  Inbox.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
@@ -772,10 +779,11 @@ everything the runtime can, including control files and the access store.
 Full access to shell commands never includes it, and no tool set or starter
 profile contains it. The agent asks with
 `request_access(tool_id='code:unconfined', level='full', reason=...)`,
-preferably with `lifetime='task'`, and says exactly what the command needs. Once
+preferably with `lifetime='task'`, and says exactly what the call needs. Once
 a person approves it in the Inbox, the agent passes `unconfined=true` to
-`shell` (or to `python_env` for `install` and `run`), and that command runs
-outside the sandbox. Every such command is logged
+`shell` (or to `python_env` for `install` and `run`), and that call runs
+outside the sandbox (a one-time `code:unconfined` grant covers one `shell` or
+`python_env` call, including all commands in it). Every such command is logged
 (`event=code_unconfined_run`) with the agent, person, task and grant.
 
 Deterministic execution jobs whose profile runs code on the controller host

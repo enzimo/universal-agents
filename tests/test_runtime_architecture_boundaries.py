@@ -1195,13 +1195,15 @@ def test_strands_interrupt_boundary_checker_catches_planted_violations() -> None
 _REUSABLE_GRANT_IDS_ALLOWED = frozenset(
     {
         "access_control/decisions.py",
+        "custom_agents/access_runtime.py",
+        "custom_agents/code_access.py",
         "custom_agents/folder_access.py",
     }
 )
 
 
-def test_reusable_grant_ids_is_confined_to_decisions_and_folder_access() -> None:
-    """C17: only trusted per-call folder reuse passes reusable_grant_ids into AccessService."""
+def test_reusable_grant_ids_is_confined_to_trusted_enforcement_points() -> None:
+    """Only trusted per-call enforcement points pass reusable_grant_ids into AccessService."""
 
     offenders: list[str] = []
     for path in _production_python_files():
