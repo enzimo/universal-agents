@@ -309,8 +309,10 @@ async def test_custody_moved_reasons_through_protocol1_custody_runtime(tmp_path:
         cedar.close()
 
 
-def test_rebind_requests_skips_non_waiting_and_updates_waiting_tool_use_key(tmp_path: Path) -> None:
-    """rebind_requests only updates WAITING rows and keeps tool_use_key aligned with the new holder."""
+def test_rebind_requests_moves_unapplied_skips_withdrawn_applied_and_wrong_task(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F1 & F13: rebind_requests moves unapplied non-WITHDRAWN rows for task_id, skips WITHDRAWN, applied, and other tasks."""
     db_path = tmp_path / "rebind_guard.db"
     repo, requests, cedar = _make_requests(db_path)
     try:
@@ -328,18 +330,8 @@ def test_rebind_requests_skips_non_waiting_and_updates_waiting_tool_use_key(tmp_
             level=AccessLevel.WRITE,
             lifetime=GrantLifetime.TASK,
             reason="wait",
-            task_id="task-wait",
+            task_id="task-same",
             tool_use_id="tu-wait-1",
-        ).request
-        r_withdrawn = requests.submit(
-            requester=principal,
-            person=PERSON,
-            target=TARGET,
-            level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.TASK,
-            reason="withdraw",
-            task_id="task-withdrawn",
-            tool_use_id="tu-withdrawn-1",
         ).request
         r_granted = requests.submit(
             requester=principal,
@@ -348,36 +340,92 @@ def test_rebind_requests_skips_non_waiting_and_updates_waiting_tool_use_key(tmp_
             level=AccessLevel.WRITE,
             lifetime=GrantLifetime.TASK,
             reason="grant",
-            task_id="task-granted",
+            task_id="task-same",
             tool_use_id="tu-granted-1",
         ).request
-        assert r_wait and r_withdrawn and r_granted
-        requests.withdraw(r_withdrawn.request_id, why="The task ended (cancelled) first.")
+        r_applied = requests.submit(
+            requester=principal,
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="applied",
+            task_id="task-same",
+            tool_use_id="tu-applied-1",
+        ).request
+        r_denied = requests.submit(
+            requester=principal,
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="deny",
+            task_id="task-same",
+            tool_use_id="tu-denied-1",
+        ).request
+        r_withdrawn = requests.submit(
+            requester=principal,
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="withdraw",
+            task_id="task-same",
+            tool_use_id="tu-withdrawn-1",
+        ).request
+        r_other_task = requests.submit(
+            requester=principal,
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="other task",
+            task_id="task-other",
+            tool_use_id="tu-other-1",
+        ).request
+        assert r_wait and r_granted and r_applied and r_denied and r_withdrawn and r_other_task
         requests.decide(r_granted.request_id, PERSON, AccessReviewChoice.APPROVE)
+        requests.decide(r_applied.request_id, PERSON, AccessReviewChoice.APPROVE)
+        repo.claim_change(r_applied.request_id, at=NOW)
+        requests.decide(r_denied.request_id, PERSON, AccessReviewChoice.DENY)
+        requests.withdraw(r_withdrawn.request_id, why="The task ended (cancelled) first.")
 
-        moved = repo.rebind_requests(
-            TEAM,
-            [r_wait.request_id, r_withdrawn.request_id, r_granted.request_id],
-            agent_type="WebResearchAgent",
-            to_agent_id="worker-new",
+        with caplog.at_level(logging.WARNING):
+            moved = repo.rebind_requests(
+                TEAM,
+                [
+                    r_wait.request_id,
+                    r_granted.request_id,
+                    r_applied.request_id,
+                    r_denied.request_id,
+                    r_withdrawn.request_id,
+                    r_other_task.request_id,
+                ],
+                agent_type="WebResearchAgent",
+                to_agent_id="worker-new",
+                task_id="task-same",
+            )
+        assert moved == [r_wait.request_id, r_granted.request_id, r_denied.request_id]
+        assert any(
+            "event=access_request_rebind_task_mismatch" in rec.getMessage() and r_other_task.request_id in rec.getMessage()
+            for rec in caplog.records
         )
-        assert moved == [r_wait.request_id]
 
-        reloaded_wait = repo.get_request(r_wait.request_id)
-        reloaded_withdrawn = repo.get_request(r_withdrawn.request_id)
-        reloaded_granted = repo.get_request(r_granted.request_id)
-        assert reloaded_wait is not None and reloaded_wait.requester_agent_id == "worker-new"
-        assert reloaded_withdrawn is not None and reloaded_withdrawn.requester_agent_id == "worker-old"
-        assert reloaded_granted is not None and reloaded_granted.requester_agent_id == "worker-old"
+        for moved_id in (r_wait.request_id, r_granted.request_id, r_denied.request_id):
+            reloaded = repo.get_request(moved_id)
+            assert reloaded is not None and reloaded.requester_agent_id == "worker-new"
+        for kept_id in (r_applied.request_id, r_withdrawn.request_id, r_other_task.request_id):
+            reloaded = repo.get_request(kept_id)
+            assert reloaded is not None and reloaded.requester_agent_id == "worker-old"
 
-        # tool_use_key moved to worker-new for the waiting request
+        # tool_use_key moved to worker-new for rebound requests
         found = repo.request_for_tool_use(
-            team_id=TEAM, agent_id="worker-new", task_id="task-wait", tool_use_id="tu-wait-1"
+            team_id=TEAM, agent_id="worker-new", task_id="task-same", tool_use_id="tu-wait-1"
         )
         assert found is not None and found.request_id == r_wait.request_id
         assert (
             repo.request_for_tool_use(
-                team_id=TEAM, agent_id="worker-old", task_id="task-wait", tool_use_id="tu-wait-1"
+                team_id=TEAM, agent_id="worker-old", task_id="task-same", tool_use_id="tu-wait-1"
             )
             is None
         )
@@ -407,7 +455,13 @@ def test_withdraw_expected_requester_agent_id_rejects_rebound_request(tmp_path: 
         ).request
         assert req is not None
         assert (
-            repo.rebind_requests(TEAM, [req.request_id], agent_type="WebResearchAgent", to_agent_id="worker-new")
+            repo.rebind_requests(
+                TEAM,
+                [req.request_id],
+                agent_type="WebResearchAgent",
+                to_agent_id="worker-new",
+                task_id="task-guard",
+            )
             == [req.request_id]
         )
 
@@ -464,7 +518,13 @@ def test_released_task_cleanup_skips_rebound_request_and_logs(
         def _racing_waiting_for_task(team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
             found = real_waiting_for_task(team_id, agent_id, task_id)
             # Simulate concurrent replacement rebind before withdraw runs.
-            repo.rebind_requests(team_id, [req.request_id], agent_type="WebResearchAgent", to_agent_id="worker-new")
+            repo.rebind_requests(
+                team_id,
+                [req.request_id],
+                agent_type="WebResearchAgent",
+                to_agent_id="worker-new",
+                task_id=task_id,
+            )
             return found
 
         monkeypatch.setattr(repo, "waiting_for_task", _racing_waiting_for_task)
@@ -810,7 +870,7 @@ async def test_adopted_task_confirmed_then_reassigned_withdraws_predecessor_requ
 async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects_new_holder(
     tmp_path: Path,
 ) -> None:
-    """C06 defense-in-depth: even if custody moves to C before B processes confirm, A's R1 is withdrawn and C's stays live."""
+    """F2 & F3: departing holder B never withdraws another holder's requests; verified current holder C withdraws stale predecessor R1 on confirm."""
     from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
 
     db_path = tmp_path / "c06_fast_race.db"
@@ -824,6 +884,13 @@ async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects
             db_path,
             agent_id="worker-b",
             agent_type="WebResearchAgent",
+            task_id=task_id,
+            awaiting_custody=True,
+        )
+        agent_c, tm_c, _ = _make_agent(
+            db_path,
+            agent_id="coder-c",
+            agent_type="CoderAgent",
             task_id=task_id,
             awaiting_custody=True,
         )
@@ -854,24 +921,8 @@ async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects
             },
         )
 
-        # Custody already belongs to coder-c (different type), which already submitted R2.
+        # Custody already belongs to coder-c (different type).
         _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="coder-c", agent_type="CoderAgent")
-        r2 = requests.submit(
-            requester=AgentPrincipal(
-                agent_id="coder-c",
-                agent_type="CoderAgent",
-                role=AGENT_ROLE_WORKER,
-                team_id=TEAM,
-                work_id=token.bound_to.id,
-            ),
-            person=PERSON,
-            target=TARGET,
-            level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.TASK,
-            reason="new holder request",
-            task_id=task_id,
-        ).request
-        assert r2 is not None
 
         async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
             return True
@@ -882,7 +933,7 @@ async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects
             on_timeout_handback=_noop_handback,
             clock=lambda: NOW,
         )
-        # B sees confirm (holds_task_custody is False, so it must NOT steal R1), then moved 'reassigned'.
+        # B sees confirm (not holder -> does not steal R1), then moved 'reassigned' (does not withdraw A's R1).
         assert (
             await coord_b.handle_custody_confirmed(
                 DecodedCustodyConfirmed(
@@ -916,6 +967,48 @@ async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects
             )
             == "dropped"
         )
+        # Verified current holder coder-c confirms custody -> withdraws predecessor A's R1 as task_moved.
+        coord_c = Protocol1CustodyCoordinator(
+            agent_id=agent_c.id,
+            task_manager=tm_c,
+            on_timeout_handback=_noop_handback,
+            clock=lambda: NOW,
+        )
+        assert (
+            await coord_c.handle_custody_confirmed(
+                DecodedCustodyConfirmed(
+                    task_id=task_id,
+                    custody_token=3,
+                    sequence=4,
+                    reason="reassigned",
+                    custody_window={"renewed_by": "host_record", "seconds": 300},
+                    authority_token=None,
+                    authority_token_record=None,
+                    authority_person_ref=None,
+                    authority_root_task_id=None,
+                    access_list=None,
+                ),
+                SimpleNamespace(authority=None),
+                host_connection_class="connected",
+            )
+            == "confirmed"
+        )
+        r2 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="coder-c",
+                agent_type="CoderAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="new holder request",
+            task_id=task_id,
+        ).request
+        assert r2 is not None
         r1_after = repo.get_request(r1.request_id)
         r2_after = repo.get_request(r2.request_id)
         assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
@@ -1195,10 +1288,11 @@ async def test_workflow_step_custody_move_access_approve_and_deny(tmp_path: Path
         cedar.close()
 
 
-def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
+@pytest.mark.asyncio
+async def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A1: request_access_workflow_approvals step survives custody move, completes on approve+apply, closes on deny."""
+    """A1 & F14: request_access_workflow_approvals step survives custody.moved through Protocol1CustodyCoordinator, completes on approve+apply, closes on deny."""
     from strands.interrupt import InterruptException
 
     from custom_tools.providers import access_workflows as wf_tools
@@ -1213,6 +1307,9 @@ def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
         use_staged_changes,
     )
 
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
     use_signed_contexts(monkeypatch)
     specialists = StagedChanges("agent_definition", "specialist_move_")
     use_staged_changes(monkeypatch, specialists)
@@ -1221,8 +1318,15 @@ def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
         for branch in ("approve", "deny"):
             sub_dir = tmp_path / branch
             sub_dir.mkdir()
-            lead_old = make_agent(sub_dir, task_id=f"task-batch-{branch}")
+            task_id = f"task-batch-{branch}"
+            lead_old = make_agent(sub_dir, task_id=task_id)
             lead_old.id = f"lead-old-{branch}"
+            info_old = lead_old.task_manager.get_task_info(task_id)
+            assert info_old is not None
+            info_old.protocol1_custody = True
+            info_old.awaiting_custody = False
+            info_old.custody_token = 1
+            info_old.custody_sequence = 1
             access_runtime.register_task_access_cleanup(lead_old)
 
             proposal = {
@@ -1260,13 +1364,26 @@ def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
                     call_old,
                 )
             [r1_id] = call_old.reasons[0]["access_request_ids"]
+            signed = info_old.meta.gateway_context.task_context
 
-            # Task moves to another lead holder: old holder withdraws R1 with custody-move reason.
-            access_runtime._clean_up_released_task(lead_old, f"task-batch-{branch}", CUSTODY_MOVED_REASSIGNED)
+            # F14: Drive the custody move through real Protocol1CustodyCoordinator.handle_custody_moved.
+            coord_old = Protocol1CustodyCoordinator(
+                agent_id=lead_old.id,
+                task_manager=lead_old.task_manager,
+                on_timeout_handback=_noop_handback,
+                clock=lambda: NOW,
+            )
+            assert (
+                await coord_old.handle_custody_moved(
+                    DecodedCustodyMoved(
+                        task_id=task_id, custody_token=1, sequence=2, reason=CUSTODY_MOVED_REASSIGNED
+                    )
+                )
+                == "dropped"
+            )
 
             # New holder runs the same task and calls request_access_workflow_approvals again.
-            signed = lead_old.task_manager.get_task_info(f"task-batch-{branch}").meta.gateway_context.task_context
-            lead_new = make_agent(sub_dir, task_id=f"task-batch-{branch}", signed=signed)
+            lead_new = make_agent(sub_dir, task_id=task_id, signed=signed)
             lead_new.id = f"lead-new-{branch}"
             call_new = ToolCall(tool_use_id=f"tu-new-{branch}")
             with pytest.raises(InterruptException):
@@ -1304,7 +1421,7 @@ def test_workflow_step_custody_move_batch_approvals_approve_and_deny(
                     {"step_id": "specialist", "state": "complete", "summary": "Too early"},
                 )
                 assert not_applied["status"] == "refused"
-                assert "not applied yet" in not_applied["reason"]
+                assert "applied" in not_applied["reason"]
 
                 applied = run_tool(
                     lead_new,
@@ -1402,14 +1519,12 @@ async def test_workflow_step_unreplaced_task_moved_unrelated_withdrawals_and_gua
         assert ev1["unsuccessful_request_ids"] == []
         assert review_label(ev1) == "The task moved to another agent; waiting to see if the new agent asks again"
 
-        # If the new holder already holds access and completes the step without asking again, it succeeds cleanly.
-        done1 = wf_service.progress(
-            latest1,
-            WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Already held"),
-        )
-        [done_ev1] = wf_service.evidence(done1)
-        assert done_ev1["reason_code"] == "step_closed"
-        assert review_label(done_ev1) is None
+        # F8: Completing a step whose only request is task_moved (no approval) is refused.
+        with pytest.raises(WorkflowConflict, match="no approved replacement"):
+            wf_service.progress(
+                latest1,
+                WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="Unapproved"),
+            )
 
         # 2. Unrelated withdrawals (cancelled, withdrawn, person-withdrawn) keep blocking even if R2 is approved.
         for kind, withdraw_action in (
@@ -1487,10 +1602,10 @@ async def test_workflow_step_unreplaced_task_moved_unrelated_withdrawals_and_gua
         ).request
         assert other_req is not None
         reqs1.withdraw(other_req.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
-        tampered = done1.model_copy(
+        tampered = latest1.model_copy(
             update={
                 "steps": (
-                    done1.steps[0].model_copy(
+                    latest1.steps[0].model_copy(
                         update={"state": WorkflowStepState.WAITING, "request_ids": (other_req.request_id,)}
                     ),
                 ),
@@ -1532,10 +1647,10 @@ async def test_workflow_step_unreplaced_task_moved_unrelated_withdrawals_and_gua
                 }
             )
         )
-        ref_record = done1.model_copy(
+        ref_record = latest1.model_copy(
             update={
                 "steps": (
-                    done1.steps[0].model_copy(
+                    latest1.steps[0].model_copy(
                         update={
                             "state": WorkflowStepState.WAITING,
                             "request_ids": (refused_req.request_id, r1.request_id),
@@ -1640,13 +1755,16 @@ async def test_same_type_fresh_delivery_confirm_does_not_steal_old_holders_reque
         )
         assert confirmed == "confirmed"
 
-        # D's fresh delivery must NOT steal R1 from B.
+        # C08 & F3: D's fresh delivery must NOT steal/rebind R1 to D; because team_services_task_custody
+        # authoritatively names D as holder and D has no adopted blocker for R1, D withdraws stale R1 as task_moved.
         after_confirm = repo.get_request(r1.request_id)
         assert after_confirm is not None
-        assert after_confirm.status is AccessRequestStatus.WAITING
         assert after_confirm.requester_agent_id == "worker-b"
+        assert after_confirm.status is AccessRequestStatus.WITHDRAWN
+        assert after_confirm.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+        assert is_custody_move_withdrawal(after_confirm) is True
 
-        # Now B processes custody.moved 'reassigned': R1 ends WITHDRAWN with CUSTODY_MOVE_WITHDRAWAL_REASON.
+        # Now B processes custody.moved 'reassigned': cleanly drops the task without touching anything else.
         coord_b = Protocol1CustodyCoordinator(
             agent_id=worker_b.id,
             task_manager=tm_b,
@@ -1706,16 +1824,19 @@ async def test_same_type_fresh_delivery_confirm_does_not_steal_old_holders_reque
 def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C03 & A1: gateway custody.decide on a TeamLead task emits custody.moved 'reassigned'; new lead's set_up_tools re-attaches."""
+    """C03, A1, F11, F14: real CustodyOperations custody.moved wire frame decoded and delivered to coordinator; set_up_tools re-attaches without duplicate announcement."""
     import asyncio
     import json
 
     from strands.interrupt import InterruptException
 
     from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents.protocol1_delegation import decode_custody_moved
     from custom_tools.providers.tool_setup import set_up_tools
+    from custom_messages.wire.frame import Receiver, verify_frame
     from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
     from tests.test_step7b_team_services_withdrawal_and_custody_decide import (
+        INSTALLATION as P1_INSTALLATION,
         TEAM as P1_TEAM,
         _FakeClock,
         _make_full_trust_env,
@@ -1724,8 +1845,6 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
     )
     from tests.tool_setup_run_support import OWNER, broker_states, decide, lead_agent, pause_turn, the_run
 
-    # Part 1 (C03 proof): real CustodyOperations.handle emits custody.moved 'reassigned' (notify_released=True)
-    # when the gateway reassigns a TeamArchitect task to the TeamArchitect pool.
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "p1_custody_ops", clock)
 
@@ -1733,75 +1852,12 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
         await env["place_and_open_session"](
             "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead-1"
         )
-        auth = root_task_token(
-            env["ts_id"],
-            team=P1_TEAM,
-            root_task_id="task_setup_move",
-            request_id="req_setup_move",
-            person_ref=env["alice_ref"],
-            issued=clock.now,
-        )
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["gw_id"],
-                kind="task.request",
-                body={
-                    "task_id": "task_setup_move",
-                    "target": {"kind": "pool", "id": "TeamArchitect"},
-                    "work": {
-                        "origin": "person_request",
-                        "root_task_id": "task_setup_move",
-                        "reply_to": {"target": "edge", "id": "gateway-1"},
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "Set up GitHub and list repos",
-                },
-                authority=auth,
-            )
-        )
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["lead_id"],
-                kind="task.claimed",
-                body={"claim_id": "clm_lead_1", "task_id": "task_setup_move", "recovered": False},
-                agent="lead_1",
-                session="s-lead-1",
-            )
-        )
-        env["js"].published.clear()
-        cmd_tok = command_token(
-            env["gw_id"], team=P1_TEAM, person_ref=env["alice_ref"], command_id="dec_move_lead", issued=clock.now
-        )
-        reply = await env["custody_ops"].handle(
-            env["verify_svc_team_frame"](
-                env["gw_id"],
-                kind="custody.decide",
-                body={
-                    "request_id": "dec_move_lead",
-                    "task_id": "task_setup_move",
-                    "seen_custody_token": 1,
-                    "decision": {"type": "reassign", "to": {"target": "pool", "pool": "TeamArchitect"}},
-                    "override": {"warning_shown": "both_holders_may_act"},
-                },
-                authority=cmd_tok,
-            )
-        )
-        assert reply["outcome"] == "ok"
-        moved_frames = [
-            json.loads(data.decode("utf-8"))
-            for _, data, _ in env["js"].published
-            if json.loads(data.decode("utf-8"))["kind"] == "custody.moved"
-        ]
-        assert len(moved_frames) == 1
-        assert moved_frames[0]["audience"]["id"] == "lead_1"
-        assert moved_frames[0]["body"]["reason"] == CUSTODY_MOVED_REASSIGNED
 
-        # Part 2 (A1 set_up_tools approve, deny, and single-remaining-piece re-attachment):
         use_signed_contexts(monkeypatch)
         access_runtime._runtime_access.cache_clear()
         github = "cli:github"
         signed_out = {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}
-        signed_in = {"sign_in": {"state": "ready", "account": "alice"}, "team_sign_in_app": "not_needed"}
+        signed_in = {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}
 
         async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
             return True
@@ -1830,11 +1886,11 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
             return lead
 
         try:
-            for branch in ("approve", "deny", "single_piece"):
+            for idx, branch in enumerate(("approve", "deny", "single_piece"), start=1):
                 case_dir = tmp_path / f"setup_{branch}"
                 case_dir.mkdir()
-                task_id = f"task-setup-{branch}"
-                lead1 = _make_lead(case_dir, agent_id=f"lead-1-{branch}", task_id=task_id)
+                task_id = f"task_setup_{branch}"
+                lead1 = _make_lead(case_dir, agent_id="lead_1", task_id=task_id)
 
                 broker_states(monkeypatch, {github: signed_out})
                 tc1 = ToolCall(f"tu-lead1-{branch}", "set_up_tools")
@@ -1849,21 +1905,93 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
                 r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
                 assert r1_id is not None
 
-                # Real Protocol1CustodyCoordinator receives custody.moved 'reassigned' -> withdraws R1.
+                # F14: Real CustodyOperations.handle emits a signed custody.moved 'reassigned' wire frame
+                # for this exact task_id and lead_1; verify, decode via decode_custody_moved, and deliver it.
+                auth = root_task_token(
+                    env["ts_id"],
+                    team=P1_TEAM,
+                    root_task_id=task_id,
+                    request_id=f"req_setup_{branch}",
+                    person_ref=env["alice_ref"],
+                    issued=clock.now,
+                )
+                await env["work_inbox"].handle_delivery(
+                    env["verify_to_team_work"](
+                        env["gw_id"],
+                        kind="task.request",
+                        body={
+                            "task_id": task_id,
+                            "target": {"kind": "pool", "id": "TeamArchitect"},
+                            "work": {
+                                "origin": "person_request",
+                                "root_task_id": task_id,
+                                "reply_to": {"target": "edge", "id": "gateway-1"},
+                                "topology": "hub_and_spoke",
+                            },
+                            "instructions": "Set up GitHub and list repos",
+                        },
+                        authority=auth,
+                    )
+                )
+                await env["work_inbox"].handle_delivery(
+                    env["verify_to_team_work"](
+                        env["lead_id"],
+                        kind="task.claimed",
+                        body={"claim_id": f"clm_lead_{idx}", "task_id": task_id, "recovered": False},
+                        agent="lead_1",
+                        session="s-lead-1",
+                    )
+                )
+                env["js"].published.clear()
+                cmd_tok = command_token(
+                    env["gw_id"],
+                    team=P1_TEAM,
+                    person_ref=env["alice_ref"],
+                    command_id=f"dec_move_lead_{idx}",
+                    issued=clock.now,
+                )
+                reply = await env["custody_ops"].handle(
+                    env["verify_svc_team_frame"](
+                        env["gw_id"],
+                        kind="custody.decide",
+                        body={
+                            "request_id": f"dec_move_lead_{idx}",
+                            "task_id": task_id,
+                            "seen_custody_token": 1,
+                            "decision": {"type": "reassign", "to": {"target": "pool", "pool": "TeamArchitect"}},
+                            "override": {"warning_shown": "both_holders_may_act"},
+                        },
+                        authority=cmd_tok,
+                    )
+                )
+                assert reply["outcome"] == "ok"
+                published_moved = [
+                    (subj, raw)
+                    for subj, raw, _ in env["js"].published
+                    if json.loads(raw.decode("utf-8"))["kind"] == "custody.moved"
+                ]
+                assert len(published_moved) == 1
+                moved_subject, moved_raw = published_moved[0]
+                verified_moved = verify_frame(
+                    moved_raw,
+                    arrived_on=moved_subject,
+                    receiver=Receiver(P1_INSTALLATION, P1_TEAM, "agent", "lead_1", env["lead_id"].runtime),
+                    trust=env["store"],
+                    now=clock.now,
+                    replay=lambda _k: None,
+                    stored_at=clock.now,
+                )
+                decoded_moved = decode_custody_moved(verified_moved)
+                assert decoded_moved.task_id == task_id
+                assert decoded_moved.reason == CUSTODY_MOVED_REASSIGNED
+
                 coord1 = Protocol1CustodyCoordinator(
                     agent_id=lead1.id,
                     task_manager=lead1.task_manager,
                     on_timeout_handback=_noop_handback,
                     clock=lambda: NOW,
                 )
-                assert (
-                    await coord1.handle_custody_moved(
-                        DecodedCustodyMoved(
-                            task_id=task_id, custody_token=1, sequence=2, reason=CUSTODY_MOVED_REASSIGNED
-                        )
-                    )
-                    == "dropped"
-                )
+                assert await coord1.handle_custody_moved(decoded_moved) == "dropped"
                 r1_stored = access_runtime.runtime_access(lead1).service.store.get_request(r1_id)
                 assert r1_stored is not None
                 assert r1_stored.status is AccessRequestStatus.WITHDRAWN
@@ -1887,6 +2015,11 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
                 assert len(runs) == 1
                 run2 = runs[0]
                 assert run2.workflow_id == wf_id
+                # F11: single-piece re-attached run has 1 piece and marks workflow_announced=True
+                # so chat does not repeat the workflow notice.
+                if branch == "single_piece":
+                    assert len(run2.pieces) == 1
+                    assert run2.workflow_announced is True
                 access_piece2 = next(p for p in run2.pieces if p.kind == PIECE_ACCESS)
                 assert access_piece2.workflow_step_id == "access_github"
                 r2_id = access_piece2.request_id
@@ -1912,12 +2045,13 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
                     assert wf_after is not None
                     assert wf_after.step("access_github").blocked_by_person is True
 
-            # Guard: a manual kind="work" workflow step named access_github is never auto-attached/completed.
+            # Guard (F11): a single-piece run whose piece matches no capability step (manual kind="work" step)
+            # stays unattached (workflow_id is None) and never auto-completes the manual step or sends a workflow notice.
             manual_dir = tmp_path / "setup_manual_work"
             manual_dir.mkdir()
             manual_lead = lead_agent(manual_dir, task_id="task-manual-work")
             manual_wf_svc = workflow_service_for(manual_lead)
-            manual_record = manual_wf_svc.submit(
+            manual_wf_svc.submit(
                 WorkflowProposalV2(
                     title="Manual work workflow",
                     goal="Do manual work",
@@ -1949,9 +2083,1161 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
             with pytest.raises(InterruptException):
                 run_tool(manual_lead, set_up_tools, [github], tc_manual, purpose="list repos")
             manual_run = the_run(manual_lead, task_id="task-manual-work")
-            assert manual_run.workflow_id == manual_record.workflow_id
+            assert len(manual_run.pieces) == 1
+            assert manual_run.workflow_id is None
             assert next(p for p in manual_run.pieces if p.kind == PIECE_ACCESS).workflow_step_id is None
         finally:
             access_runtime._runtime_access.cache_clear()
 
     asyncio.run(_run_all())
+
+
+# ---------------------------------------------------------------------------
+# Project-review fix-round regression tests (F1-F14)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: a change approved (or denied) while TeamLead restarted rebinds on confirm so apply_change finds it."""
+    from unittest.mock import AsyncMock
+
+    from strands.interrupt import InterruptException
+
+    from access_control.inbox import StoredAccessInbox
+    from custom_agents import access_request_runtime, task_steering_runtime
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_tools.providers import access_workflows as wf_tools
+    from custom_tools.providers.changes import apply_change
+    from tests.access_workflow_support import (
+        OWNER,
+        TEAM as WF_TEAM,
+        StagedChanges,
+        ToolCall,
+        make_agent,
+        proposal,
+        run_tool,
+        use_signed_contexts,
+        use_staged_changes,
+    )
+    from tests.task_work_support import bind_turn
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    use_signed_contexts(monkeypatch)
+    specialists = StagedChanges("agent_definition", "specialist_f1_")
+    restarts = StagedChanges("runtime_restart", "runtime_restart_f1_")
+    use_staged_changes(monkeypatch, specialists, restarts)
+    access_runtime._runtime_access.cache_clear()
+    try:
+        for branch in ("approve", "deny"):
+            sub_dir = tmp_path / branch
+            sub_dir.mkdir()
+            lead1 = make_agent(sub_dir)
+            lead1.id = f"teamlead-1-{branch}"
+            lead1.mid_turn_steering = {}
+            lead1._agent_id_by_name = {}
+            lead1.named_agent_type_queue_map = {}
+            lead1._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+            lead1.team_comms = SimpleNamespace(send_message=AsyncMock())
+
+            flow = run_tool(lead1, wf_tools.submit_access_workflow, proposal(), f"f1-{branch}")
+            wf_id = flow["workflow_id"]
+            run_tool(
+                lead1,
+                wf_tools.update_access_workflow,
+                wf_id,
+                {"step_id": "account", "state": "complete", "summary": "ok"},
+            )
+            run_tool(
+                lead1,
+                wf_tools.update_access_workflow,
+                wf_id,
+                {"step_id": "specialist", "state": "running", "summary": "ok"},
+            )
+
+            change_id = specialists.stage(f"crawler_{branch}")
+            call1 = ToolCall(f"tu-batch-{branch}", "request_access_workflow_approvals")
+            with pytest.raises(InterruptException) as raised:
+                run_tool(
+                    lead1,
+                    wf_tools.request_access_workflow_approvals,
+                    wf_id,
+                    [change_id],
+                    "Create crawler",
+                    call1,
+                )
+            interrupt1 = raised.value.interrupt
+            info1 = lead1.task_manager.get_task_info("task-lead")
+            assert info1 is not None
+            bind_turn("task-lead")
+            await task_steering_runtime.send_interrupt_request_for_result(
+                lead1,
+                result=SimpleNamespace(interrupts=[interrupt1]),
+                task=info1.task,
+                msg_header=info1.header,
+                msg_meta=info1.meta,
+                invoke_kwargs={},
+                callback_handler=lambda **_: None,
+                full_prompt="",
+            )
+            [r1_id] = call1.reasons[0]["access_request_ids"]
+
+            # Person decides R1 while TeamLead-1 is down (before TeamLead-2 confirms/rebinds).
+            service = access_runtime.runtime_access(lead1).service
+            people = AccessRequests(
+                service=service, inbox=StoredAccessInbox(service.store), lead_agent_type="TeamArchitect"
+            )
+            choice = AccessReviewChoice.APPROVE if branch == "approve" else AccessReviewChoice.DENY
+            people.decide(r1_id, OWNER, choice)
+
+            # TeamLead-2 adopts task-lead with ACCESS_REQUEST_BLOCKER([r1_id]) and confirms custody.
+            lead2 = make_agent(sub_dir)
+            lead2.id = f"teamlead-2-{branch}"
+            lead2.mid_turn_steering = {}
+            lead2._agent_id_by_name = {}
+            lead2.named_agent_type_queue_map = {}
+            lead2._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+            lead2.team_comms = SimpleNamespace(send_message=AsyncMock())
+            access_runtime.register_task_access_cleanup(lead2)
+
+            info2 = lead2.task_manager.get_task_info("task-lead")
+            assert info2 is not None
+            info2.protocol1_custody = True
+            info2.awaiting_custody = True
+            info2.custody_sequence = 1
+            info2.meta.gateway_context = GatewayContext(
+                task_context=info2.meta.gateway_context.task_context,
+                session_key="s-owner",
+            )
+            record_human_interaction_blocker(
+                lead2.task_manager,
+                "task-lead",
+                {
+                    "kind": ACCESS_REQUEST_BLOCKER,
+                    "interrupt_id": interrupt1.id,
+                    "access_request_id": r1_id,
+                    "access_request_ids": [r1_id],
+                },
+            )
+            custody_repo = TeamCustodyRepository(lead2.task_manager.storage_settings)
+            _seed_claimed_custody(
+                custody_repo,
+                task_id="task-lead",
+                holder_agent_id=lead2.id,
+                agent_type="TeamArchitect",
+            )
+            with custody_repo._connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    "UPDATE team_services_task_custody SET team_id=? WHERE team_id=? AND task_id=?",
+                    (WF_TEAM, TEAM, "task-lead"),
+                )
+                conn.commit()
+
+            coord2 = Protocol1CustodyCoordinator(
+                agent_id=lead2.id,
+                task_manager=lead2.task_manager,
+                on_timeout_handback=_noop_handback,
+                clock=lambda: NOW,
+            )
+            assert (
+                await coord2.handle_custody_confirmed(
+                    DecodedCustodyConfirmed(
+                        task_id="task-lead",
+                        custody_token=2,
+                        sequence=2,
+                        reason="reassigned",
+                        custody_window={"renewed_by": "host_record", "seconds": 300},
+                        authority_token=None,
+                        authority_token_record=None,
+                        authority_person_ref=None,
+                        authority_root_task_id=None,
+                        access_list=None,
+                    ),
+                    SimpleNamespace(authority=None),
+                    host_connection_class="connected",
+                )
+                == "confirmed"
+            )
+            r1_after_confirm = service.store.get_request(r1_id)
+            assert r1_after_confirm is not None
+            assert r1_after_confirm.requester_agent_id == lead2.id
+
+            await access_request_runtime.resume_decided_access_waits(lead2, now=999.0)
+
+            apply_res = run_tool(
+                lead2,
+                apply_change,
+                change_id,
+                "Apply crawler",
+                ToolCall(f"tu-apply-{branch}", "apply_change"),
+            )
+            wf_svc = workflow_service_for(lead2)
+            wf_now = wf_svc.repository.get(wf_id)
+            assert wf_now is not None
+            assert list(wf_now.step("specialist").request_ids) == [r1_id]
+            if branch == "approve":
+                assert apply_res["status"] == "applied"
+                done = wf_svc.progress(
+                    wf_now,
+                    WorkflowProgressV2(step_id="specialist", state=WorkflowStepState.COMPLETE, summary="Applied"),
+                )
+                assert done.step("specialist").state is WorkflowStepState.COMPLETE
+            else:
+                assert apply_res["status"] == "denied"
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_f2_delayed_reassigned_from_former_holder_never_touches_successors_requests(
+    tmp_path: Path,
+) -> None:
+    """F2: delayed custody.moved(reassigned) at former holder A never withdraws B's request on cancel or takeover."""
+    from access_control.requests import is_custody_move_withdrawal
+    from storage.team_custody_repository import STATE_CANCELLED
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    db_path = tmp_path / "f2_delayed.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    repo, requests, cedar = _make_requests(db_path)
+    try:
+        # Case A (FA-2a): A -> B, B submits R2, task cancelled; delayed custody.moved(reassigned) hits A before B's cancelled.
+        task_a = "task-f2a"
+        agent_a, tm_a, token_a = _make_agent(db_path, agent_id="worker-a", task_id=task_a)
+        agent_b, tm_b, _ = _make_agent(db_path, agent_id="worker-b", task_id=task_a)
+        r1 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token_a.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="A asks",
+            task_id=task_a,
+        ).request
+        r2 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-b",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token_a.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="B asks",
+            task_id=task_a,
+        ).request
+        assert r1 is not None and r2 is not None
+        _seed_claimed_custody(custody_repo, task_id=task_a, holder_agent_id="worker-b")
+        with custody_repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "UPDATE team_services_task_custody SET state=?, holder_agent_id=NULL, prior_holder_agent_id=?, "
+                "stop_requested_at=? WHERE team_id=? AND task_id=?",
+                (STATE_CANCELLED, "worker-b", NOW.isoformat(), TEAM, task_a),
+            )
+            conn.commit()
+
+        coord_a = Protocol1CustodyCoordinator(
+            agent_id=agent_a.id, task_manager=tm_a, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord_a.handle_custody_moved(
+                DecodedCustodyMoved(task_id=task_a, custody_token=1, sequence=2, reason=CUSTODY_MOVED_REASSIGNED)
+            )
+            == "dropped"
+        )
+        # B's R2 must STILL be WAITING after A's delayed release!
+        r2_mid = repo.get_request(r2.request_id)
+        assert r2_mid is not None and r2_mid.status is AccessRequestStatus.WAITING
+
+        # Then B processes custody.moved(cancelled) -> withdraws R2 as blocking task-ended (NOT task_moved).
+        coord_b = Protocol1CustodyCoordinator(
+            agent_id=agent_b.id, task_manager=tm_b, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord_b.handle_custody_moved(
+                DecodedCustodyMoved(task_id=task_a, custody_token=2, sequence=3, reason=CUSTODY_MOVED_CANCELLED)
+            )
+            == "dropped"
+        )
+        r2_after = repo.get_request(r2.request_id)
+        assert r2_after is not None and r2_after.status is AccessRequestStatus.WITHDRAWN
+        assert is_custody_move_withdrawal(r2_after) is False
+        assert "cancelled" in (r2_after.decision_note or "")
+
+        # Case B (FA-2b): A -> B -> C adopting B's R2; delayed custody.moved(reassigned) on A arrives before C confirms.
+        task_b = "task-f2b"
+        agent_a2, tm_a2, token_b = _make_agent(db_path, agent_id="worker-a2", task_id=task_b)
+        agent_c2, tm_c2, _ = _make_agent(
+            db_path, agent_id="worker-c2", task_id=task_b, awaiting_custody=True
+        )
+        r_a2 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a2",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token_b.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="A2 asks",
+            task_id=task_b,
+        ).request
+        r_b2 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-b2",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token_b.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="B2 asks",
+            task_id=task_b,
+        ).request
+        assert r_a2 is not None and r_b2 is not None
+        record_human_interaction_blocker(
+            tm_c2,
+            task_b,
+            {
+                "kind": ACCESS_REQUEST_BLOCKER,
+                "access_request_id": r_b2.request_id,
+                "access_request_ids": [r_b2.request_id],
+            },
+        )
+        _seed_claimed_custody(custody_repo, task_id=task_b, holder_agent_id="worker-c2")
+
+        coord_a2 = Protocol1CustodyCoordinator(
+            agent_id=agent_a2.id, task_manager=tm_a2, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord_a2.handle_custody_moved(
+                DecodedCustodyMoved(task_id=task_b, custody_token=1, sequence=2, reason=CUSTODY_MOVED_REASSIGNED)
+            )
+            == "dropped"
+        )
+        # B2's adopted request R_b2 must stay WAITING for C2 to confirm and rebind.
+        rb2_mid = repo.get_request(r_b2.request_id)
+        assert rb2_mid is not None and rb2_mid.status is AccessRequestStatus.WAITING
+
+        coord_c2 = Protocol1CustodyCoordinator(
+            agent_id=agent_c2.id, task_manager=tm_c2, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord_c2.handle_custody_confirmed(
+                DecodedCustodyConfirmed(
+                    task_id=task_b,
+                    custody_token=3,
+                    sequence=3,
+                    reason="reassigned",
+                    custody_window={"renewed_by": "host_record", "seconds": 300},
+                    authority_token=None,
+                    authority_token_record=None,
+                    authority_person_ref=None,
+                    authority_root_task_id=None,
+                    access_list=None,
+                ),
+                SimpleNamespace(authority=None),
+                host_connection_class="connected",
+            )
+            == "confirmed"
+        )
+        rb2_after = repo.get_request(r_b2.request_id)
+        assert rb2_after is not None
+        assert rb2_after.status is AccessRequestStatus.WAITING
+        assert rb2_after.requester_agent_id == "worker-c2"
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_f3_dead_old_holder_predecessor_request_withdrawn_on_new_holder_confirm(
+    tmp_path: Path,
+) -> None:
+    """F3: when dead old holder A never processes custody.moved, verified new holder B withdraws A's R1 on confirm."""
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    db_path = tmp_path / "f3_dead_holder.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    wf_service = AccessWorkflowService(AccessWorkflowRepository(storage))
+    repo = wf_service.access_store()
+    cedar = CedarAccessClient(binary=str(BINARY))
+    access_service = AccessService(
+        store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM, clock=lambda: NOW
+    )
+    try:
+        task_id = "task-f3-dead"
+        _worker_a, _tm_a, token = _make_agent(db_path, agent_id="worker-a", task_id=task_id)
+        ctx = token.bound_to.id
+        reqs = AccessRequests(
+            access_service,
+            inbox=_NullInbox(),
+            lead_agent_type="TeamArchitect",
+            watcher=WorkflowRequestWatcher(lambda: wf_service, lambda: ctx),
+        )
+        record = _publish_tool_workflow(wf_service, task_id="lead-f3", context_id=ctx, idempotency_key="wf-f3")
+        r1 = reqs.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=ctx,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="dead old holder asks",
+            task_id=task_id,
+        ).request
+        assert r1 is not None
+
+        # worker-a dies and NEVER processes custody.moved. worker-b claims fresh delivery (no blocker) and confirms.
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="worker-b")
+        worker_b, tm_b, _ = _make_agent(db_path, agent_id="worker-b", task_id=task_id, awaiting_custody=True)
+        coord_b = Protocol1CustodyCoordinator(
+            agent_id=worker_b.id, task_manager=tm_b, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord_b.handle_custody_confirmed(
+                DecodedCustodyConfirmed(
+                    task_id=task_id,
+                    custody_token=2,
+                    sequence=2,
+                    reason="reassigned",
+                    custody_window={"renewed_by": "host_record", "seconds": 300},
+                    authority_token=None,
+                    authority_token_record=None,
+                    authority_person_ref=None,
+                    authority_root_task_id=None,
+                    access_list=None,
+                ),
+                SimpleNamespace(authority=None),
+                host_connection_class="connected",
+            )
+            == "confirmed"
+        )
+        r1_after = repo.get_request(r1.request_id)
+        assert r1_after is not None and r1_after.status is AccessRequestStatus.WITHDRAWN
+        assert r1_after.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+        assert is_custody_move_withdrawal(r1_after) is True
+
+        # worker-b asks R2, person approves -> step completes cleanly (and stale R1 can no longer be denied).
+        r2 = reqs.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-b",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=ctx,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="new holder asks",
+            task_id=task_id,
+        ).request
+        assert r2 is not None
+        reqs.decide(r2.request_id, PERSON, AccessReviewChoice.APPROVE)
+        done = wf_service.progress(
+            wf_service.repository.get(record.workflow_id) or record,
+            WorkflowProgressV2(step_id="publish", state=WorkflowStepState.COMPLETE, summary="done"),
+        )
+        assert done.step("publish").state is WorkflowStepState.COMPLETE
+
+        # Guard: without an authoritative custody row naming this agent, confirm must NOT withdraw another agent's request.
+        task_no_row = "task-f3-norow"
+        _a3, _tm_a3, tok3 = _make_agent(db_path, agent_id="worker-a3", task_id=task_no_row)
+        r3 = reqs.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a3",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=tok3.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="no custody row",
+            task_id=task_no_row,
+        ).request
+        assert r3 is not None
+        worker_b3, tm_b3, _ = _make_agent(
+            db_path, agent_id="worker-b3", task_id=task_no_row, awaiting_custody=True
+        )
+        coord_b3 = Protocol1CustodyCoordinator(
+            agent_id=worker_b3.id, task_manager=tm_b3, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        await coord_b3.handle_custody_confirmed(
+            DecodedCustodyConfirmed(
+                task_id=task_no_row,
+                custody_token=2,
+                sequence=2,
+                reason="reassigned",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                authority_token=None,
+                authority_token_record=None,
+                authority_person_ref=None,
+                authority_root_task_id=None,
+                access_list=None,
+            ),
+            SimpleNamespace(authority=None),
+            host_connection_class="connected",
+        )
+        r3_after = repo.get_request(r3.request_id)
+        assert r3_after is not None and r3_after.status is AccessRequestStatus.WAITING
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_completes_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: when replacement R2 is approved before old holder withdraws R1, late task_moved withdrawal retries and completes the step."""
+    from strands.interrupt import InterruptException
+
+    from custom_tools.providers.tool_setup import set_up_tools
+    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import OWNER, broker_states, decide, lead_agent, pause_turn, the_run
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    use_signed_contexts(monkeypatch)
+    access_runtime._runtime_access.cache_clear()
+    github = "cli:github"
+    signed_out = {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}
+    signed_in = {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}
+
+    def _make_lead(root_dir: Path, *, agent_id: str, task_id: str) -> Any:
+        lead = lead_agent(root_dir, task_id=task_id)
+        old_info = lead.task_manager.get_task_info(task_id)
+        assert old_info is not None
+        tm = TaskManager(db_path=str(root_dir / "manager.db"))
+        tm.set_owner_identity(agent_id, "TeamArchitect", WF_TEAM, "TeamArchitect")
+        tm.add_task(
+            old_info.task,
+            old_info.header,
+            old_info.meta,
+            owner_person_id=OWNER.person_id,
+            protocol1_custody=True,
+            protocol1_root_task_id=task_id,
+            protocol1_origin="person_request",
+            awaiting_custody=False,
+            custody_token=1,
+            custody_sequence=1,
+        )
+        lead.id = agent_id
+        lead.task_manager = tm
+        access_runtime.register_task_access_cleanup(lead)
+        return lead
+
+    try:
+        task_id = "task-f4-order"
+        lead1 = _make_lead(tmp_path, agent_id="lead-1-f4", task_id=task_id)
+        broker_states(monkeypatch, {github: signed_out})
+        with pytest.raises(InterruptException) as raised1:
+            run_tool(lead1, set_up_tools, [github], ToolCall("tu-f4-1", "set_up_tools"), purpose="list repos")
+        await pause_turn(lead1, raised1.value.interrupt, task_id=task_id)
+        run1 = the_run(lead1, task_id=task_id)
+        wf_id = run1.workflow_id
+        assert wf_id is not None
+        r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
+        assert r1_id is not None
+
+        # Before lead-1 processes custody.moved, lead-2 runs set_up_tools (R2) and person approves R2 first!
+        broker_states(monkeypatch, {github: signed_in})
+        lead2 = _make_lead(tmp_path, agent_id="lead-2-f4", task_id=task_id)
+        with pytest.raises(InterruptException) as raised2:
+            run_tool(lead2, set_up_tools, [github], ToolCall("tu-f4-2", "set_up_tools"), purpose="list repos")
+        await pause_turn(lead2, raised2.value.interrupt, task_id=task_id)
+        run2 = next(
+            r
+            for r in tool_setup_run_runtime.run_repository(lead2).for_task(team_id=WF_TEAM, task_id=task_id)
+            if r.run_id != run1.run_id
+        )
+        r2_id = next(p.request_id for p in run2.pieces if p.kind == PIECE_ACCESS)
+        assert r2_id is not None
+
+        await decide(lead2, r2_id, AccessReviewChoice.APPROVE, person=OWNER)
+        wf_svc = workflow_service_for(lead2)
+        wf_mid = wf_svc.repository.get(wf_id)
+        assert wf_mid is not None
+        # While R1 is still pending, access_github could not complete yet.
+        assert wf_mid.step("access_github").state is not WorkflowStepState.COMPLETE
+
+        # Now lead-1 finally processes late custody.moved(reassigned) -> withdraws R1 as task_moved and retries completion!
+        coord1 = Protocol1CustodyCoordinator(
+            agent_id=lead1.id, task_manager=lead1.task_manager, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord1.handle_custody_moved(
+                DecodedCustodyMoved(task_id=task_id, custody_token=1, sequence=2, reason=CUSTODY_MOVED_REASSIGNED)
+            )
+            == "dropped"
+        )
+        wf_after = wf_svc.repository.get(wf_id)
+        assert wf_after is not None
+        assert wf_after.step("access_github").state is WorkflowStepState.COMPLETE
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_f5_adopted_setup_run_blocker_rebinds_waiting_access_requests_on_confirm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: an adopted set_up_tools task (SETUP_RUN_BLOCKER) rebinds its waiting PIECE_ACCESS request on confirm so task end withdraws it."""
+    from strands.interrupt import InterruptException
+
+    from custom_agents.task_human_interaction_blockers import SETUP_RUN_BLOCKER
+    from custom_messages.enums import ProgressState
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_tools.providers.tool_setup import set_up_tools
+    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent, pause_turn, the_run
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    use_signed_contexts(monkeypatch)
+    access_runtime._runtime_access.cache_clear()
+    github = "cli:github"
+    signed_out = {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}
+    broker_states(monkeypatch, {github: signed_out})
+    try:
+        task_id = "task-f5-setup-takeover"
+        lead1 = lead_agent(tmp_path, task_id=task_id)
+        lead1.id = "lead-1-f5"
+        old_info = lead1.task_manager.get_task_info(task_id)
+        assert old_info is not None
+        tm1 = TaskManager(db_path=str(tmp_path / "manager.db"))
+        tm1.set_owner_identity(lead1.id, "TeamArchitect", WF_TEAM, "TeamArchitect")
+        tm1.add_task(
+            old_info.task,
+            old_info.header,
+            old_info.meta,
+            owner_person_id=OWNER.person_id,
+            protocol1_custody=True,
+            protocol1_root_task_id=task_id,
+            protocol1_origin="person_request",
+            awaiting_custody=False,
+            custody_token=1,
+            custody_sequence=1,
+        )
+        lead1.task_manager = tm1
+        access_runtime.register_task_access_cleanup(lead1)
+
+        with pytest.raises(InterruptException) as raised1:
+            run_tool(lead1, set_up_tools, [github], ToolCall("tu-f5-1", "set_up_tools"), purpose="list repos")
+        await pause_turn(lead1, raised1.value.interrupt, task_id=task_id)
+        run1 = the_run(lead1, task_id=task_id)
+        r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
+        assert r1_id is not None
+
+        # lead-1 crashes; lead-2 adopts the task carrying SETUP_RUN_BLOCKER and confirms custody.
+        lead2 = lead_agent(tmp_path, task_id=task_id)
+        lead2.id = "lead-2-f5"
+        tm2 = TaskManager(db_path=str(tmp_path / "manager.db"))
+        tm2.set_owner_identity(lead2.id, "TeamArchitect", WF_TEAM, "TeamArchitect")
+        meta2 = old_info.meta.model_copy(
+            update={
+                "gateway_context": GatewayContext(
+                    task_context=old_info.meta.gateway_context.task_context,
+                    session_key="s-owner",
+                )
+            }
+        )
+        tm2.add_task(
+            old_info.task,
+            old_info.header,
+            meta2,
+            owner_person_id=OWNER.person_id,
+            protocol1_custody=True,
+            protocol1_root_task_id=task_id,
+            protocol1_origin="person_request",
+            awaiting_custody=True,
+            custody_token=1,
+            custody_sequence=1,
+        )
+        record_human_interaction_blocker(
+            tm2,
+            task_id,
+            {"kind": SETUP_RUN_BLOCKER, "run_id": run1.run_id, "interrupt_id": raised1.value.interrupt.id},
+        )
+        lead2.task_manager = tm2
+        access_runtime.register_task_access_cleanup(lead2)
+
+        custody_repo = TeamCustodyRepository(tm2.storage_settings)
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id=lead2.id, agent_type="TeamArchitect")
+        with custody_repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "UPDATE team_services_task_custody SET team_id=? WHERE team_id=? AND task_id=?",
+                (WF_TEAM, TEAM, task_id),
+            )
+            conn.commit()
+
+        coord2 = Protocol1CustodyCoordinator(
+            agent_id=lead2.id, task_manager=tm2, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord2.handle_custody_confirmed(
+                DecodedCustodyConfirmed(
+                    task_id=task_id,
+                    custody_token=2,
+                    sequence=2,
+                    reason="reassigned",
+                    custody_window={"renewed_by": "host_record", "seconds": 300},
+                    authority_token=None,
+                    authority_token_record=None,
+                    authority_person_ref=None,
+                    authority_root_task_id=None,
+                    access_list=None,
+                ),
+                SimpleNamespace(authority=None),
+                host_connection_class="connected",
+            )
+            == "confirmed"
+        )
+        store = access_runtime.runtime_access(lead2).service.store
+        r1_after_confirm = store.get_request(r1_id)
+        assert r1_after_confirm is not None
+        assert r1_after_confirm.status is AccessRequestStatus.WAITING
+        assert r1_after_confirm.requester_agent_id == lead2.id
+
+        # When lead-2 ends the task locally, R1 is withdrawn (not leaked WAITING in Inbox).
+        assert tm2.update_main_task_state(task_id, ProgressState.FAILED, NOW.isoformat()) is True
+        r1_after_end = store.get_request(r1_id)
+        assert r1_after_end is not None and r1_after_end.status is AccessRequestStatus.WITHDRAWN
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+def test_f6_ended_task_cleanup_guards_requester_against_rebind_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F6: _clean_up_ended_task passes expected_requester_agent_id=agent.id so a racing rebind is never withdrawn."""
+    from custom_messages.enums import ProgressState
+    db_path = tmp_path / "f6_ended_race.db"
+    repo, requests, cedar = _make_requests(db_path)
+    try:
+        task_id = "task-f6-race"
+        agent_old, _tm_old, token = _make_agent(db_path, agent_id="worker-old", task_id=task_id)
+        r1 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-old",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="old asks",
+            task_id=task_id,
+        ).request
+        assert r1 is not None
+
+        real_waiting = repo.waiting_for_task
+
+        def _racing_waiting(team_id: str, agent_id: str, tid: str) -> list[AccessRequestV1]:
+            found = real_waiting(team_id, agent_id, tid)
+            repo.rebind_requests(
+                team_id,
+                [r1.request_id],
+                agent_type="WebResearchAgent",
+                to_agent_id="worker-new",
+                task_id=tid,
+            )
+            return found
+
+        monkeypatch.setattr(repo, "waiting_for_task", _racing_waiting)
+        monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+
+        with caplog.at_level(logging.INFO):
+            access_runtime._clean_up_ended_task(agent_old, task_id, ProgressState.CANCELLED)
+
+        after = repo.get_request(r1.request_id)
+        assert after is not None
+        assert after.status is AccessRequestStatus.WAITING
+        assert after.requester_agent_id == "worker-new"
+        assert any("event=access_request_withdraw_skipped" in rec.getMessage() for rec in caplog.records)
+    finally:
+        cedar.close()
+
+
+def test_f8_workflow_step_refuses_complete_without_approved_or_applied_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F8: moved ACCESS needs approved replacement and moved CHANGE needs 1-for-1 applied replacement before COMPLETE."""
+    from strands.interrupt import InterruptException
+
+    from custom_tools.providers import access_workflows as wf_tools
+    from custom_tools.providers.changes import apply_change
+    from tests.access_workflow_support import (
+        OWNER,
+        StagedChanges,
+        ToolCall,
+        make_agent,
+        run_tool,
+        use_signed_contexts,
+        use_staged_changes,
+    )
+
+    use_signed_contexts(monkeypatch)
+    specialists = StagedChanges("agent_definition", "specialist_f8_")
+    use_staged_changes(monkeypatch, specialists)
+    access_runtime._runtime_access.cache_clear()
+    try:
+        lead = make_agent(tmp_path, task_id="task-f8")
+        lead.id = "lead-f8-old"
+        access_runtime.register_task_access_cleanup(lead)
+
+        proposal = {
+            "title": "Add two specialists",
+            "goal": "Stage and apply two specialists",
+            "target_agent_type": "TeamArchitect",
+            "steps": [
+                {
+                    "step_id": "specialist",
+                    "title": "Add specialists",
+                    "reason": "Need specialist definitions",
+                    "kind": "capability",
+                    "success_criterion": "Specialists saved",
+                    "change_kinds": ["agent_definition"],
+                }
+            ],
+        }
+        flow = run_tool(lead, wf_tools.submit_access_workflow, proposal, "f8-wf")
+        wf_id = flow["workflow_id"]
+        run_tool(
+            lead,
+            wf_tools.update_access_workflow,
+            wf_id,
+            {"step_id": "specialist", "state": "running", "summary": "Staging"},
+        )
+        c1 = specialists.stage("crawler_1")
+        c2 = specialists.stage("crawler_2")
+        call_old = ToolCall(tool_use_id="tu-f8-old")
+        with pytest.raises(InterruptException):
+            run_tool(lead, wf_tools.request_access_workflow_approvals, wf_id, [c1, c2], "Two changes", call_old)
+
+        # Withdraw both change requests as task_moved.
+        access_runtime._clean_up_released_task(lead, "task-f8", CUSTODY_MOVED_REASSIGNED)
+
+        # 1. With no replacement at all, reporting the change step COMPLETE is refused.
+        refused_none = run_tool(
+            lead,
+            wf_tools.update_access_workflow,
+            wf_id,
+            {"step_id": "specialist", "state": "complete", "summary": "Nothing applied"},
+        )
+        assert refused_none["status"] == "refused"
+        assert "no applied replacement" in refused_none["reason"]
+
+        # 2. Replacing and applying only ONE of the two moved changes still refuses COMPLETE (1-for-1).
+        signed = lead.task_manager.get_task_info("task-f8").meta.gateway_context.task_context
+        lead_new = make_agent(tmp_path, task_id="task-f8", signed=signed)
+        lead_new.id = "lead-f8-new"
+        call_one = ToolCall(tool_use_id="tu-f8-one")
+        with pytest.raises(InterruptException):
+            run_tool(lead_new, wf_tools.request_access_workflow_approvals, wf_id, [c1], "Only c1", call_one)
+        [r_c1] = call_one.reasons[0]["access_request_ids"]
+        people = access_runtime.runtime_requests(lead_new)
+        people.decide(r_c1, OWNER, AccessReviewChoice.APPROVE)
+        applied_c1 = run_tool(
+            lead_new, apply_change, c1, "Apply c1", ToolCall("tu-apply-c1", "apply_change")
+        )
+        assert applied_c1["status"] == "applied"
+        refused_partial = run_tool(
+            lead_new,
+            wf_tools.update_access_workflow,
+            wf_id,
+            {"step_id": "specialist", "state": "complete", "summary": "Only c1 applied"},
+        )
+        assert refused_partial["status"] == "refused"
+        assert "no applied replacement" in refused_partial["reason"]
+
+        # 3. Replacing and applying the second moved change lets the step complete.
+        call_two = ToolCall(tool_use_id="tu-f8-two")
+        with pytest.raises(InterruptException):
+            run_tool(lead_new, wf_tools.request_access_workflow_approvals, wf_id, [c2], "Now c2", call_two)
+        [r_c2] = call_two.reasons[0]["access_request_ids"]
+        people.decide(r_c2, OWNER, AccessReviewChoice.APPROVE)
+        applied_c2 = run_tool(
+            lead_new, apply_change, c2, "Apply c2", ToolCall("tu-apply-c2", "apply_change")
+        )
+        assert applied_c2["status"] == "applied"
+        done = run_tool(
+            lead_new,
+            wf_tools.update_access_workflow,
+            wf_id,
+            {"step_id": "specialist", "state": "complete", "summary": "Both applied"},
+        )
+        assert done["phase"] == "complete"
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+def test_f9_pre_upgrade_base_stop_note_stays_blocking_withdrawn() -> None:
+    """F9: legacy base release note stored for stopped tasks does NOT classify as non-blocking task_moved."""
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from custom_agents.access_workflows import OUTCOME_WITHDRAWN, _outcome
+    from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1
+
+    legacy_base_note = "The task moved to another agent, which asks again if it needs to."
+    assert CUSTODY_MOVE_WITHDRAWAL_REASON != legacy_base_note
+
+    req = AccessRequestV1(
+        request_id="req_legacy_stop",
+        team_id=TEAM,
+        requester_agent_id="worker-old",
+        requester_agent_type="WebResearchAgent",
+        person_id=PERSON.person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+        target=TARGET,
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.TASK,
+        reason="legacy stop",
+        task_id="task-legacy",
+        work_id="task-legacy",
+        tool_use_id="tu-legacy",
+        created_at_utc=NOW,
+        status=AccessRequestStatus.WITHDRAWN,
+        decision_note=legacy_base_note,
+        decided_at_utc=NOW,
+    )
+    assert is_custody_move_withdrawal(req) is False
+    assert _outcome(req) == OUTCOME_WITHDRAWN
+
+    moved_req = req.model_copy(update={"decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON})
+    assert is_custody_move_withdrawal(moved_req) is True
+    assert _outcome(moved_req) == OUTCOME_TASK_MOVED
+
+
+def test_f10_multi_request_step_reports_task_moved_until_each_target_replaced(tmp_path: Path) -> None:
+    """F10: a multi-tool step keeps task_moved_to_another_agent until every moved target/level has a replacement."""
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+
+    db_path = tmp_path / "f10_multi_tool.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    wf_service = AccessWorkflowService(AccessWorkflowRepository(storage))
+    repo = wf_service.access_store()
+    cedar = CedarAccessClient(binary=str(BINARY))
+    service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM, clock=lambda: NOW)
+    try:
+        token = signed_task_token(PERSON.person_id, team_id=TEAM, roles=("admin",), root_task_id="task-f10")
+        ctx = token.bound_to.id
+        reqs = AccessRequests(
+            service,
+            inbox=_NullInbox(),
+            lead_agent_type="TeamArchitect",
+            watcher=WorkflowRequestWatcher(lambda: wf_service, lambda: ctx),
+        )
+        record = wf_service.submit(
+            WorkflowProposalV2(
+                title="Two tools",
+                goal="Use two tools",
+                target_agent_type="WebResearchAgent",
+                steps=(
+                    WorkflowStepProposalV2(
+                        step_id="both",
+                        title="Use both",
+                        reason="two tools",
+                        kind="work",
+                        success_criterion="done",
+                        tool_access=(
+                            WorkflowToolAccessV2(tool_id="fn:publishing", level=AccessLevel.WRITE),
+                            WorkflowToolAccessV2(tool_id="fn:schedules", level=AccessLevel.READ),
+                        ),
+                    ),
+                ),
+            ),
+            requester=WorkflowRequester(
+                agent_id="lead-1",
+                agent_type="TeamArchitect",
+                team_id=TEAM,
+                person_id=PERSON.person_id,
+                context_id=ctx,
+            ),
+            task_id="task-lead-f10",
+            idempotency_key="wf-f10",
+            catalog=load_catalog(None),
+        )
+        record = wf_service.progress(
+            record, WorkflowProgressV2(step_id="both", state=WorkflowStepState.RUNNING, summary="go")
+        )
+        who_old = AgentPrincipal(
+            agent_id="worker-old",
+            agent_type="WebResearchAgent",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id=ctx,
+        )
+        ra = reqs.submit(
+            requester=who_old,
+            person=PERSON,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.TASK,
+            reason="a",
+            task_id="task-f10",
+        ).request
+        rb = reqs.submit(
+            requester=who_old,
+            person=PERSON,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="b",
+            task_id="task-f10",
+        ).request
+        assert ra is not None and rb is not None
+        reqs.decide(ra.request_id, PERSON, AccessReviewChoice.APPROVE)
+        reqs.withdraw(rb.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON, expected_requester_agent_id="worker-old")
+
+        mid = wf_service.repository.get(record.workflow_id)
+        assert mid is not None
+        [ev_mid] = wf_service.evidence(mid)
+        assert ev_mid["reason_code"] == "task_moved_to_another_agent"
+        label_mid = review_label(ev_mid)
+        assert label_mid is not None and "All requests approved" not in label_mid
+        assert "task moved" in label_mid
+        with pytest.raises(WorkflowConflict, match="no approved replacement"):
+            wf_service.progress(
+                mid, WorkflowProgressV2(step_id="both", state=WorkflowStepState.COMPLETE, summary="missing b")
+            )
+
+        # New holder asks for fn:publishing WRITE and person approves -> now all targets are covered.
+        who_new = AgentPrincipal(
+            agent_id="worker-new",
+            agent_type="WebResearchAgent",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id=ctx,
+        )
+        rb2 = reqs.submit(
+            requester=who_new,
+            person=PERSON,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="b replacement",
+            task_id="task-f10",
+        ).request
+        assert rb2 is not None
+        reqs.decide(rb2.request_id, PERSON, AccessReviewChoice.APPROVE)
+
+        ready = wf_service.repository.get(record.workflow_id)
+        assert ready is not None
+        [ev_ready] = wf_service.evidence(ready)
+        assert ev_ready["reason_code"] == "agent_work_remaining"
+        assert review_label(ev_ready) == "All requests approved; the agent still has to finish and check the work"
+        done = wf_service.progress(
+            ready, WorkflowProgressV2(step_id="both", state=WorkflowStepState.COMPLETE, summary="done both")
+        )
+        assert done.step("both").state is WorkflowStepState.COMPLETE
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_only_once(
+    tmp_path: Path,
+) -> None:
+    """F12: _task_custody_confirmed_callbacks is declared on TaskManager and fires only when awaiting_custody first clears."""
+    from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    db_path = tmp_path / "f12_confirm_once.db"
+    agent, tm, _tok = _make_agent(db_path, agent_id="worker-f12", task_id="task-f12", awaiting_custody=True)
+    # Declared directly in TaskManager.__init__ (present before any registration).
+    fresh_tm = TaskManager(db_path=str(tmp_path / "fresh.db"))
+    assert hasattr(fresh_tm, "_task_custody_confirmed_callbacks")
+    assert fresh_tm._task_custody_confirmed_callbacks == []
+
+    calls: list[str] = []
+    add_task_custody_confirmed_callback(tm, calls.append)
+    coord = Protocol1CustodyCoordinator(
+        agent_id=agent.id, task_manager=tm, on_timeout_handback=_noop_handback, clock=lambda: NOW
+    )
+    # First custody.confirmed clears awaiting_custody -> callback fires once.
+    assert (
+        await coord.handle_custody_confirmed(
+            DecodedCustodyConfirmed(
+                task_id="task-f12",
+                custody_token=2,
+                sequence=2,
+                reason="claimed",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                authority_token=None,
+                authority_token_record=None,
+                authority_person_ref=None,
+                authority_root_task_id=None,
+                access_list=None,
+            ),
+            SimpleNamespace(authority=None),
+            host_connection_class="connected",
+        )
+        == "confirmed"
+    )
+    assert calls == ["task-f12"]
+
+    # Window renewal custody.confirmed (awaiting_custody already False) -> callback must NOT fire again.
+    assert (
+        await coord.handle_custody_confirmed(
+            DecodedCustodyConfirmed(
+                task_id="task-f12",
+                custody_token=2,
+                sequence=3,
+                reason="renewed",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                authority_token=None,
+                authority_token_record=None,
+                authority_person_ref=None,
+                authority_root_task_id=None,
+                access_list=None,
+            ),
+            SimpleNamespace(authority=None),
+            host_connection_class="connected",
+        )
+        == "confirmed"
+    )
+    assert calls == ["task-f12"]

@@ -99,8 +99,14 @@ logger = logging.getLogger(__name__)
 LEVEL_WORDS = {AccessLevel.READ: "read", AccessLevel.WRITE: "read-and-change", AccessLevel.FULL: "full"}
 REQUESTABLE_LIFETIMES = (GrantLifetime.ONE_TIME, GrantLifetime.TASK, GrantLifetime.UNTIL, GrantLifetime.UNTIL_REVOKED)
 MAX_REQUEST_HOURS = 24 * 90
-# Stored as decision_note when a task moves to another agent (custody.moved 'reassigned').
-CUSTODY_MOVE_WITHDRAWAL_REASON = "The task moved to another agent, which asks again if it needs to."
+# Stored as decision_note when a task moves to another agent (custody.moved 'reassigned'
+# or verified new-holder predecessor cleanup on custody.confirmed). Wording is intentionally
+# distinct from the pre-fix release note ("The task moved to another agent, which asks again
+# if it needs to.") that earlier releases wrote for every release reason including task stops,
+# so pre-upgrade stopped-task withdrawals are never misclassified as non-blocking task_moved.
+CUSTODY_MOVE_WITHDRAWAL_REASON = (
+    "Withdrawn because the task moved to another agent; the new agent asks again if it needs this access."
+)
 CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
 
 

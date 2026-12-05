@@ -194,6 +194,9 @@ class TaskManager(
         # Called for a task another agent took over, before it is dropped
         # (``add_task_release_callback``).
         self._task_release_callbacks: list[Callable[[str, Optional[str]], None]] = []
+        # Called once when protocol 1 custody first confirms for a task
+        # (``add_task_custody_confirmed_callback``).
+        self._task_custody_confirmed_callbacks: list[Callable[[str], None]] = []
         self._db_path = (
             storage_settings.sqlite_path
             if storage_settings and storage_settings.sqlite_path
@@ -4252,6 +4255,7 @@ def confirm_protocol1_custody(
         info.owner_person_id,
         info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
     )
+    was_awaiting = bool(info.awaiting_custody)
     if clear_awaiting:
         info.awaiting_custody = False
         info.awaiting_custody_since = None
@@ -4296,7 +4300,7 @@ def confirm_protocol1_custody(
             info.meta.gateway_context,
         ) = prev_state
         raise
-    if clear_awaiting:
+    if clear_awaiting and was_awaiting:
         run_task_custody_confirmed_callbacks(task_manager, task_id)
     return True
 

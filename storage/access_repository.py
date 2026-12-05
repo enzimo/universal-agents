@@ -2029,35 +2029,60 @@ class AccessRepository:
             conn.commit()
 
     def rebind_requests(
-        self, team_id: str, request_ids: list[str], *, agent_type: str, to_agent_id: str
+        self,
+        team_id: str,
+        request_ids: list[str],
+        *,
+        agent_type: str,
+        to_agent_id: str,
+        task_id: str,
     ) -> list[str]:
-        """Point waiting requests at the agent that now holds their task; the ids changed.
+        """Point unapplied requests of one task at the agent that now holds it; the ids changed.
 
         An agent's id is new after every restart, and a restarted agent of the
         same type takes over its predecessor's tasks (``runtime_recovery``).
         ``team_services`` prefers the claimed custody holder in
         ``team_services_task_custody`` and falls back to ``requester_agent_id``
-        when no custody row exists, so rebinding keeps fallback routing aligned
-        with the new holder. Only ``WAITING`` requests made by the same agent
-        type move, and each row is compare-and-set on its status and stored
-        payload so a concurrent decision or withdrawal is never overwritten or
-        rebound. Returns the ids that moved.
+        when no custody row exists, so rebinding keeps fallback routing and
+        ``apply_change`` lookups (which match ``requester_agent_id`` for
+        decided-but-unapplied change requests) aligned with the new holder.
+
+        ``WITHDRAWN`` rows and already-applied change rows (``applied != 0``)
+        never move, requests belonging to another ``task_id`` are skipped and
+        logged, and each update compare-and-sets on status, ``applied=0``,
+        ``task_id``, and stored payload so a concurrent decision, claim, or
+        withdrawal is never overwritten. Returns the ids that moved.
         """
 
         p = self.dialect.bind
         moved: list[str] = []
+        skipped_wrong_task: list[str] = []
         with self._connect() as conn:
             conn.begin_write()
             for request_id in request_ids:
                 row = conn.execute(
-                    f"SELECT status, payload_json FROM access_requests WHERE request_id={p} AND team_id={p}",
+                    f"SELECT status, applied, task_id, payload_json FROM access_requests "
+                    f"WHERE request_id={p} AND team_id={p}",
                     (request_id, team_id),
                 ).fetchone()
-                if row is None or row[0] != AccessRequestStatus.WAITING.value:
+                if row is None:
                     continue
-                request = AccessRequestV1.model_validate_json(row[1])
+                status_val = row[0]
+                applied_val = row[1]
+                row_task_id = row[2]
+                payload_json = row[3]
+                if row_task_id != task_id:
+                    skipped_wrong_task.append(request_id)
+                    continue
+                if status_val == AccessRequestStatus.WITHDRAWN.value or int(applied_val or 0) != 0:
+                    continue
+                request = AccessRequestV1.model_validate_json(payload_json)
+                if request.task_id != task_id:
+                    skipped_wrong_task.append(request_id)
+                    continue
                 if (
-                    request.status is not AccessRequestStatus.WAITING
+                    request.status is AccessRequestStatus.WITHDRAWN
+                    or request.applied_at_utc is not None
                     or request.requester_agent_type != agent_type
                     or not request.requester_agent_id
                     or request.requester_agent_id == to_agent_id
@@ -2066,18 +2091,29 @@ class AccessRepository:
                 updated = request.model_copy(update={"requester_agent_id": to_agent_id})
                 cursor = conn.execute(
                     f"UPDATE access_requests SET payload_json={p}, tool_use_key={p} "
-                    f"WHERE request_id={p} AND status={p} AND payload_json={p}",
+                    f"WHERE request_id={p} AND team_id={p} AND task_id={p} "
+                    f"AND status<>{p} AND applied=0 AND payload_json={p}",
                     (
                         updated.model_dump_json(),
                         self.tool_use_key(updated),
                         request_id,
-                        AccessRequestStatus.WAITING.value,
-                        row[1],
+                        team_id,
+                        task_id,
+                        AccessRequestStatus.WITHDRAWN.value,
+                        payload_json,
                     ),
                 )
                 if cursor.rowcount == 1:
                     moved.append(request_id)
             conn.commit()
+        if skipped_wrong_task:
+            logger.warning(
+                "Skipped rebinding access requests belonging to another task. "
+                "event=access_request_rebind_task_mismatch task_id=%s to_agent_id=%s skipped_request_ids=%s",
+                task_id,
+                to_agent_id,
+                ",".join(skipped_wrong_task),
+            )
         return moved
 
     def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
@@ -2090,8 +2126,8 @@ class AccessRepository:
         requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
         return [request for request in requests if request.requester_agent_id == agent_id]
 
-    def waiting_for_task_and_type(self, team_id: str, task_id: str, agent_type: str) -> list[AccessRequestV1]:
-        """Waiting requests for one task made by any instance of ``agent_type``."""
+    def waiting_for_task_id(self, team_id: str, task_id: str) -> list[AccessRequestV1]:
+        """All waiting requests for one task across any requester agent."""
 
         p = self.dialect.bind
         with self._connect() as conn:
@@ -2099,8 +2135,7 @@ class AccessRepository:
                 f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
                 (team_id, task_id, AccessRequestStatus.WAITING.value),
             ).fetchall()
-        requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
-        return [request for request in requests if request.requester_agent_type == agent_type]
+        return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
     def change_requests_for_task(
         self, *, team_id: str, agent_id: str, task_id: str, change_id: str

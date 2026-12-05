@@ -766,10 +766,10 @@ def test_postgres_dlq_reported_notices_and_scan_cursors(settings: StorageSetting
     assert repo.get_dlq_scan_cursor(TEAM, dlq_stream) == (big_seq + 42, "2026-11-25T11:00:00Z")
 
 
-def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_on_postgres(
+def test_rebind_requests_and_finish_request_guards_on_postgres(
     settings: StorageSettings,
 ) -> None:
-    """PostgreSQL store guards: rebind_requests only updates WAITING rows, and finish_request checks requester."""
+    """PostgreSQL store guards: rebind_requests task_id/status/applied CAS, finish_request requester guard, and waiting_for_task_id."""
     repo = AccessRepository(settings)
     second = AccessRepository(settings)
 
@@ -792,9 +792,21 @@ def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_o
         )
 
     r_wait = repo.create_request(_make_req("req_pg_wait", task_id="task_pg_wait", tool_use_id="tu_wait"))
+    r_granted = repo.create_request(_make_req("req_pg_granted", task_id="task_pg_wait", tool_use_id="tu_granted"))
+    r_applied = repo.create_request(_make_req("req_pg_applied", task_id="task_pg_wait", tool_use_id="tu_applied"))
     r_withdrawn = repo.create_request(
-        _make_req("req_pg_withdrawn", task_id="task_pg_withdrawn", tool_use_id="tu_withdrawn")
+        _make_req("req_pg_withdrawn", task_id="task_pg_wait", tool_use_id="tu_withdrawn")
     )
+    r_other_task = repo.create_request(
+        _make_req("req_pg_other_task", task_id="task_pg_other", tool_use_id="tu_other_task")
+    )
+    repo.finish_request(
+        r_granted.model_copy(update={"status": AccessRequestStatus.GRANTED, "decided_at_utc": NOW})
+    )
+    repo.finish_request(
+        r_applied.model_copy(update={"status": AccessRequestStatus.GRANTED, "decided_at_utc": NOW})
+    )
+    repo.claim_change(r_applied.request_id, at=NOW)
     repo.finish_request(
         r_withdrawn.model_copy(
             update={
@@ -805,21 +817,40 @@ def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_o
         )
     )
 
-    # 1. rebind_requests moves only the WAITING row and updates its tool_use_key.
+    # 1. rebind_requests moves WAITING and unapplied GRANTED rows for task_id, skips WITHDRAWN, applied, and other-task rows.
     moved = repo.rebind_requests(
         TEAM,
-        [r_wait.request_id, r_withdrawn.request_id],
+        [
+            r_wait.request_id,
+            r_granted.request_id,
+            r_applied.request_id,
+            r_withdrawn.request_id,
+            r_other_task.request_id,
+        ],
         agent_type="WebResearchAgent",
         to_agent_id="worker-new",
+        task_id="task_pg_wait",
     )
-    assert moved == [r_wait.request_id]
+    assert moved == [r_wait.request_id, r_granted.request_id]
     loaded_wait = repo.get_request(r_wait.request_id)
+    loaded_granted = repo.get_request(r_granted.request_id)
+    loaded_applied = repo.get_request(r_applied.request_id)
     loaded_withdrawn = repo.get_request(r_withdrawn.request_id)
+    loaded_other_task = repo.get_request(r_other_task.request_id)
     assert loaded_wait is not None and loaded_wait.requester_agent_id == "worker-new"
+    assert loaded_granted is not None and loaded_granted.requester_agent_id == "worker-new"
+    assert loaded_applied is not None and loaded_applied.requester_agent_id == "worker-old"
     assert loaded_withdrawn is not None and loaded_withdrawn.requester_agent_id == "worker-old"
+    assert loaded_other_task is not None and loaded_other_task.requester_agent_id == "worker-old"
     assert (
         repo.request_for_tool_use(
             team_id=TEAM, agent_id="worker-new", task_id="task_pg_wait", tool_use_id="tu_wait"
+        )
+        is not None
+    )
+    assert (
+        repo.request_for_tool_use(
+            team_id=TEAM, agent_id="worker-new", task_id="task_pg_wait", tool_use_id="tu_granted"
         )
         is not None
     )
@@ -841,9 +872,13 @@ def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_o
     r_race = repo.create_request(_make_req("req_pg_race", task_id="task_pg_race", tool_use_id="tu_race"))
     results = _race(
         repo,
-        "SELECT status, payload_json FROM access_requests",
+        "SELECT status, applied, task_id, payload_json FROM access_requests",
         lambda: repo.rebind_requests(
-            TEAM, [r_race.request_id], agent_type="WebResearchAgent", to_agent_id="worker-new"
+            TEAM,
+            [r_race.request_id],
+            agent_type="WebResearchAgent",
+            to_agent_id="worker-new",
+            task_id="task_pg_race",
         ),
         lambda: second.finish_request(
             r_race.model_copy(
@@ -865,13 +900,11 @@ def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_o
     assert final_race.status is AccessRequestStatus.WAITING
     assert final_race.requester_agent_id == "worker-new"
 
-    # 4. waiting_for_task_and_type returns only WAITING requests matching agent_type.
+    # 4. waiting_for_task_id returns all WAITING requests for the task across agent types.
     r_other_type = repo.create_request(
         _make_req("req_pg_other_type", task_id="task_pg_race", tool_use_id="tu_other").model_copy(
             update={"requester_agent_id": "coder-1", "requester_agent_type": "CoderAgent"}
         )
     )
-    by_type = repo.waiting_for_task_and_type(TEAM, "task_pg_race", "WebResearchAgent")
-    assert [item.request_id for item in by_type] == [r_race.request_id]
-    other_by_type = repo.waiting_for_task_and_type(TEAM, "task_pg_race", "CoderAgent")
-    assert [item.request_id for item in other_by_type] == [r_other_type.request_id]
+    all_waiting = repo.waiting_for_task_id(TEAM, "task_pg_race")
+    assert {item.request_id for item in all_waiting} == {r_race.request_id, r_other_type.request_id}

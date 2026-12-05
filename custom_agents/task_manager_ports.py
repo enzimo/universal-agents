@@ -434,18 +434,17 @@ class SolutionVariationCoordinatorOperations:
 
 
 def add_task_custody_confirmed_callback(task_manager: Any, callback: Callable[[str], None]) -> None:
-    """Register one in-process callback run on the task lane when protocol 1 custody is confirmed."""
+    """Register one in-process callback on ``TaskManager._task_custody_confirmed_callbacks``."""
 
     callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None)
     if callbacks is None:
-        callbacks = []
-        setattr(task_manager, "_task_custody_confirmed_callbacks", callbacks)
+        return
     if callback not in callbacks:
         callbacks.append(callback)
 
 
 def run_task_custody_confirmed_callbacks(task_manager: Any, task_id: str) -> None:
-    """Run registered custody-confirmed callbacks for ``task_id`` without aborting confirmation."""
+    """Run ``TaskManager._task_custody_confirmed_callbacks`` without aborting confirmation."""
 
     callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None) or ()
     for callback in tuple(callbacks):

@@ -28,21 +28,23 @@ only a blocked step covers is refused, so an agent cannot ask again
 automatically. The access store stays the source of every request's status.
 
 Custody moves. When a task waiting on a request is reassigned to another agent
-(``custody.moved`` with reason ``reassigned``), the old holder withdraws its
-waiting request with ``CUSTODY_MOVE_WITHDRAWAL_REASON``
+(``custody.moved`` with reason ``reassigned``, or when a verified new holder
+confirms custody and withdraws stale predecessor requests), the old request is
+withdrawn with ``CUSTODY_MOVE_WITHDRAWAL_REASON``
 (``access_control.requests.is_custody_move_withdrawal``). On the workflow step,
 that owned withdrawal reads as ``OUTCOME_TASK_MOVED`` and is non-blocking: the
 new holder's replacement request links onto the same open step and is the only
-live request, the step completes once that replacement is approved (and any
-change applied) and closes if it is denied, and a step whose new holder never
-asks again shows ``task_moved_to_another_agent`` instead of staying stuck on a
-stale withdrawal. After a full takeover (``RuntimeCustodyLost`` / adopted work),
-the predecessor's requests are not withdrawn; the adopting holder rebinds its
-access-wait blocker requests to itself on ``custody.confirmed``
-(``rebind_waiting_task_requests``), so they keep their place on the step.
-Unrelated withdrawals (task ended, ``custody.moved`` ``cancelled`` or
-``withdrawn``, missing release reason, or withdrawn by a person) stay
-``OUTCOME_WITHDRAWN`` and keep blocking the step.
+live request, the step can complete once each moved request has a later
+approved access replacement (or applied change replacement), closes if the
+replacement is denied, and reports ``task_moved_to_another_agent`` per
+target/level while any moved request has no later live or successful
+replacement. After a full takeover (``RuntimeCustodyLost`` / adopted work), the
+predecessor's adopted requests are not withdrawn; the adopting holder rebinds
+its ``ACCESS_REQUEST_BLOCKER`` and ``SETUP_RUN_BLOCKER`` requests to itself on
+``custody.confirmed`` (``rebind_waiting_task_requests``), so they keep their
+place on the step. Unrelated withdrawals (task ended, ``custody.moved``
+``cancelled`` or ``withdrawn``, missing release reason, pre-fix base stop rows,
+or withdrawn by a person) stay ``OUTCOME_WITHDRAWN`` and keep blocking the step.
 
 This module grants nothing and decides no access; every request is decided
 by a person or the access service, and every call is decided again when made.
@@ -52,7 +54,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from access_catalog.catalog import ToolCatalog
 from access_control.account_sharing import TeamAccountSharing
@@ -72,6 +74,7 @@ from custom_agents.access_workflow_setups import (
     setups_done,
 )
 from custom_messages.contracts.access_v2 import (
+    AccessLevel,
     AccessRequestKind,
     AccessRequestStatus,
     AccessRequestV1,
@@ -126,8 +129,10 @@ OUTCOME_WITHDRAWN = "withdrawn"
 OUTCOME_TASK_MOVED = CUSTODY_MOVE_WITHDRAWAL_CODE
 OUTCOME_UNAVAILABLE = "unavailable"
 SUCCESSFUL_OUTCOMES = frozenset({OUTCOME_APPROVED, OUTCOME_APPLIED})
+LIVE_OR_SUCCESSFUL_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING}
 NON_BLOCKING_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING, OUTCOME_TASK_MOVED}
 ENDED_TASK_STATES = frozenset({"completed", "failed", "cancelled", "abandoned"})
+_LEVEL_RANK = {AccessLevel.READ.value: 1, AccessLevel.WRITE.value: 2, AccessLevel.FULL.value: 3}
 
 
 @dataclass(frozen=True)
@@ -224,7 +229,82 @@ def _replaced_refusals(requests: list[tuple[str, str | None, str]]) -> frozenset
     return frozenset(replaced)
 
 
-def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependencies: list[str]) -> tuple[str, str]:
+def _covers_moved_request(candidate: Mapping[str, Any], moved: Mapping[str, Any]) -> bool:
+    """Whether ``candidate`` matches ``moved`` on kind, target, and at least the same access level."""
+
+    if candidate.get("kind") != moved.get("kind"):
+        return False
+    if candidate.get("target") != moved.get("target"):
+        return False
+    moved_rank = _LEVEL_RANK.get(str(moved.get("level") or ""), 0)
+    cand_rank = _LEVEL_RANK.get(str(candidate.get("level") or ""), 0)
+    return moved_rank > 0 and cand_rank >= moved_rank
+
+
+def _unreplaced_task_moved_ids(
+    requests: Sequence[Mapping[str, Any]], *, for_completion: bool = False
+) -> frozenset[str]:
+    """Ids of ``OUTCOME_TASK_MOVED`` requests with no later 1-for-1 matching replacement.
+
+    For display (``for_completion=False``), any later live (``pending``) or
+    successful (``approved`` / ``applied``) request for the same kind, target,
+    and level (or higher) replaces the moved request. For step completion
+    (``for_completion=True``), a moved ``ACCESS`` request needs a later
+    successful request and a moved ``CHANGE`` request needs a later ``applied``
+    request, so an agent cannot report a step complete without an approval or
+    an applied change.
+    """
+
+    used_replacements: set[int] = set()
+    unreplaced: set[str] = set()
+    for index, item in enumerate(requests):
+        if item.get("outcome") != OUTCOME_TASK_MOVED:
+            continue
+        if for_completion:
+            required = (
+                frozenset({OUTCOME_APPLIED})
+                if item.get("kind") == AccessRequestKind.CHANGE.value
+                else SUCCESSFUL_OUTCOMES
+            )
+        else:
+            required = LIVE_OR_SUCCESSFUL_OUTCOMES
+        moved_change_id = item.get("change_id")
+        matched: int | None = None
+        if moved_change_id:
+            for later_index in range(index + 1, len(requests)):
+                if later_index in used_replacements:
+                    continue
+                later = requests[later_index]
+                if (
+                    later.get("outcome") in required
+                    and later.get("change_id") == moved_change_id
+                    and _covers_moved_request(later, item)
+                ):
+                    matched = later_index
+                    break
+        if matched is None:
+            for later_index in range(index + 1, len(requests)):
+                if later_index in used_replacements:
+                    continue
+                later = requests[later_index]
+                if later.get("outcome") in required and _covers_moved_request(later, item):
+                    matched = later_index
+                    break
+        if matched is not None:
+            used_replacements.add(matched)
+        else:
+            unreplaced.add(str(item["request_id"]))
+    return frozenset(unreplaced)
+
+
+def _step_explanation(
+    state: str,
+    blocked: bool,
+    outcomes: list[str],
+    dependencies: list[str],
+    *,
+    has_unreplaced_moved: bool = False,
+) -> tuple[str, str]:
     """A trusted code and plain explanation for one step (shown on the page and to the agent)."""
 
     if blocked:
@@ -248,10 +328,10 @@ def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependenci
             "execution_needs_attention",
             "The step failed or its result is uncertain. Check existing results before trying again.",
         )
-    if OUTCOME_TASK_MOVED in outcomes and not any(outcome in SUCCESSFUL_OUTCOMES for outcome in outcomes):
+    if has_unreplaced_moved:
         return (
             "task_moved_to_another_agent",
-            "The task moved to another agent, so the earlier request was withdrawn. "
+            "The task moved to another agent, so an earlier request was withdrawn. "
             "If the new agent still needs access, it will ask again.",
         )
     return (
@@ -261,7 +341,7 @@ def _step_explanation(state: str, blocked: bool, outcomes: list[str], dependenci
 
 
 def review_label(step: dict[str, Any]) -> str | None:
-    """A short status for a step's requests, excluding withdrawals from a task move."""
+    """A short status for a step's requests, accounting for unreplaced task-move withdrawals."""
 
     requests = step["requests"]
     if not requests:
@@ -271,6 +351,7 @@ def review_label(step: dict[str, Any]) -> str | None:
     if step["unsuccessful_request_ids"]:
         return "A request needs attention; check each request's outcome"
     live = [item for item in requests if item["outcome"] != OUTCOME_TASK_MOVED]
+    unreplaced_moved = _unreplaced_task_moved_ids(requests, for_completion=False)
     if not live:
         if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
             return None
@@ -279,6 +360,13 @@ def review_label(step: dict[str, Any]) -> str | None:
     approved = sum(item["outcome"] in SUCCESSFUL_OUTCOMES for item in live)
     if pending:
         return f"Waiting for {pending} decision(s); {approved} of {len(live)} approved"
+    if unreplaced_moved:
+        if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
+            return None
+        return (
+            f"{approved} of {len(live)} approved; "
+            "waiting to see if the new agent asks again after the task moved"
+        )
     return "All requests approved; the agent still has to finish and check the work"
 
 
@@ -493,10 +581,12 @@ class AccessWorkflowService:
     def _require_requests_done(self, record: AccessWorkflowV2, step: WorkflowStepV2) -> None:
         """Require every linked request to have succeeded before completing a step.
 
-        Replaced refused requests and owned custody-move withdrawals
-        (``OUTCOME_TASK_MOVED``) are skipped because they represent superseded
-        attempts; unowned/missing records stay ``OUTCOME_UNAVAILABLE`` and still
-        block completion.
+        Replaced refused requests are skipped. Owned custody-move withdrawals
+        (``OUTCOME_TASK_MOVED``) are skipped only when a later 1-for-1 matching
+        request on the step succeeded (approved for access; applied for a
+        change), so an agent cannot report a step complete without approval or
+        without applying a change. Unowned/missing records stay
+        ``OUTCOME_UNAVAILABLE`` and still block completion.
         """
 
         store = self.access_store()
@@ -511,10 +601,36 @@ class AccessWorkflowService:
             (request_id, request.status.value if request else None, _outcome(request) if request else OUTCOME_UNAVAILABLE)
             for request_id, request in stored
         ]
+        items = [
+            {
+                "request_id": request_id,
+                "kind": request.kind.value if request is not None else None,
+                "target": request.target.id if request is not None else None,
+                "level": request.level.value if request is not None else None,
+                "change_id": request.change.change_id if request is not None and request.change is not None else None,
+                "outcome": outcome,
+            }
+            for (request_id, request), (_id, _status, outcome) in zip(stored, outcomes, strict=True)
+        ]
         replaced = _replaced_refusals(outcomes)
+        unreplaced_moved = _unreplaced_task_moved_ids(items, for_completion=True)
         for (request_id, request), (_id, _status, outcome) in zip(stored, outcomes, strict=True):
-            if request_id in replaced or outcome == OUTCOME_TASK_MOVED:
+            if request_id in replaced:
                 continue
+            if outcome == OUTCOME_TASK_MOVED:
+                if request_id not in unreplaced_moved:
+                    continue
+                if request is not None and request.kind is AccessRequestKind.CHANGE:
+                    raise WorkflowConflict(
+                        f"Request {request_id} was withdrawn when the task moved to another agent and has no "
+                        "applied replacement yet. Request approval and apply the change before reporting the "
+                        "step complete."
+                    )
+                raise WorkflowConflict(
+                    f"Request {request_id} was withdrawn when the task moved to another agent and has no "
+                    "approved replacement yet. The new agent must ask again and get approval before the step "
+                    "is complete."
+                )
             if outcome == OUTCOME_APPROVED and request is not None and request.kind is AccessRequestKind.CHANGE:
                 raise WorkflowConflict(
                     f"The approved change {request.change.change_id if request.change else ''} is not applied yet; "
@@ -829,10 +945,15 @@ class AccessWorkflowService:
         # A refused request a later successful one replaced is listed, but no
         # longer counts toward the step's explanation and status.
         outcomes = [item["outcome"] for item in requests if item["request_id"] not in replaced]
+        unreplaced_moved = _unreplaced_task_moved_ids(requests, for_completion=False)
         dependencies = record.incomplete_dependencies(step)
         blocked = step.blocked_by_person or OUTCOME_DENIED in outcomes
         code, explanation = setup_explanation(step) or _step_explanation(
-            step.state.value, blocked, outcomes, dependencies
+            step.state.value,
+            blocked,
+            outcomes,
+            dependencies,
+            has_unreplaced_moved=bool(unreplaced_moved),
         )
         return {
             "step_id": step.step_id,

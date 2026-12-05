@@ -307,6 +307,17 @@ def plan_run(reports: Iterable[dict[str, Any]], catalog: Any, *, is_admin: bool)
 # -- 3. the workflow -----------------------------------------------------------------
 
 
+def settled_access_steps(run: ToolSetupRunV1) -> list[str]:
+    """The workflow access steps whose pieces are all done or skipped."""
+
+    steps = {piece.workflow_step_id for piece in run.pieces if piece.kind == PIECE_ACCESS}
+    return [
+        step_id
+        for step_id in sorted(item for item in steps if item)
+        if all(item.status in SETTLED for item in run.pieces if item.workflow_step_id == step_id)
+    ]
+
+
 def _slug(text: str) -> str:
     return "".join(char if char.isalnum() else "_" for char in text.lower())[:40].strip("_") or "tool"
 
@@ -626,6 +637,7 @@ __all__ = [
     "run_id_for",
     "service_name",
     "settle",
+    "settled_access_steps",
     "still_waits",
     "workflow_notice",
     "workflow_proposal",
