@@ -71,6 +71,10 @@ CLOSED_TEXT = {
     AccessRequestStatus.GRANTED.value: "This request was already approved.",
     AccessRequestStatus.DENIED.value: "This request was already denied.",
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
+    "task_moved": (
+        "This request is no longer waiting: the task moved to another agent, "
+        "which asks again if it still needs this access."
+    ),
 }
 NOT_LINKED_TEXT = (
     "This chat account is not linked to a gateway user, so it cannot decide requests. "

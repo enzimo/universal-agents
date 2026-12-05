@@ -256,6 +256,10 @@ test("stored outcomes name the decision; a waiting request has none", () => {
   assert.deepEqual(storedDecisionOutcome(changeReview({ status: "granted", decision: "approve_read" }), formatTime),
     { label: "Approved reading only", tone: "granted", explanation: "Decided." });
   assert.equal(storedDecisionOutcome(changeReview({ status: "withdrawn" })).label, "Withdrawn");
+  assert.match(storedDecisionOutcome(changeReview({ status: "withdrawn" })).explanation, /ended first/);
+  const moved = storedDecisionOutcome(changeReview({ status: "withdrawn", withdrawal_reason: "task_moved" }));
+  assert.equal(moved.label, "Withdrawn");
+  assert.match(moved.explanation, /moved to another agent/);
   assert.match(storedDecisionOutcome(changeReview({ status: "denied", decided_by_name: "Ana" })).explanation,
     /^Decided by Ana\. No access was given\.$/);
 });

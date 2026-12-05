@@ -71,6 +71,7 @@ from access_control.requests import (
     AccessRequests,
     ChangeApplier,
     before_work_ids,
+    is_custody_move_withdrawal,
 )
 from assistant_gateway.tool_setup_guide import GatewaySetupGuide
 from access_control.grant_entries import lasting_order
@@ -702,6 +703,7 @@ class GatewayAccessInbox:
             "decision": request.decision.value if request.decision is not None else None,
             "decided_by_name": self._decided_by_name(request),
             "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
+            "withdrawal_reason": "task_moved" if is_custody_move_withdrawal(request) else None,
             "can_decide": can_decide,
             "choices": [{"choice": c.value, "label": labels[c.value]} for c in choices] if can_decide else [],
             "follow_up_links": follow_ups.links,
@@ -1015,6 +1017,8 @@ class GatewayAccessInbox:
             request = self.requests().service.store.get_request(request_id)
             if request is None or request.team_id != self._settings.team_id:
                 return None
+            if is_custody_move_withdrawal(request):
+                return "task_moved"
             return request.status.value
 
         return await asyncio.to_thread(read)

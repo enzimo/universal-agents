@@ -21,12 +21,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.inbox import StoredAccessInbox
-from access_control.requests import AccessRequests
+from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from custom_agents import access_request_runtime, access_runtime, durable_wait_runtime
 from custom_agents.access_workflow_runtime import WorkflowCompletionRefused, defer_workflow_completion
 from custom_agents.access_workflows import workflow_service_for
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
+    clear_human_interaction_blocker,
     get_human_interaction_blocker,
 )
 from custom_messages.contracts.access_v2 import (
@@ -343,3 +344,111 @@ async def test_c16_deferred_workflow_completion_while_holding_batch_blocker_resu
     assert first in directive and second in directive and "apply_change" in directive
     await asyncio.wait_for(lead._pending_work_task, 2)
     lead._continue_pending_work.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_custody_move_request_access_workflow_approvals_swaps_completes_and_closes_on_deny(
+    lead, changes
+) -> None:
+    """A1 (request_access_workflow_approvals): custody move withdraws R1a/R1b; new holder re-calls the batch tool,
+    R2a/R2b replace R1a/R1b on their steps (Inbox shows only R2a/R2b), step 1 completes after R2a approve+apply,
+    and step 2 closes after R2b deny."""
+
+    workflow_id, ids, call1, wait1 = start_batch(lead, changes)
+    manager = lead.task_manager
+    info = manager.get_task_info("task-lead")
+    await durable_wait_runtime.pause_for_durable_wait(
+        lead, wait_request=wait1, task=info.task, msg_meta=info.meta
+    )
+    r1_by_change = {item.change.change_id: item.request_id for item in store(lead).list_requests(TEAM)}
+    assert set(r1_by_change) == set(ids)
+
+    # Custody moves to a new TeamLead instance: old holder withdraws waiting batch requests.
+    old_id = lead.id
+    access_runtime.withdraw_waiting_requests(
+        lead, task_id="task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
+    assert all(
+        store(lead).get_request(req_id).status is AccessRequestStatus.WITHDRAWN
+        for req_id in r1_by_change.values()
+    )
+    clear_human_interaction_blocker(manager, "task-lead")
+    manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, "2026-12-05T00:00:00Z")
+
+    # New holder calls request_access_workflow_approvals again.
+    lead.id = f"{old_id}-new-holder"
+    call2 = ToolCall("tooluse-batch-new-holder")
+    waiting2 = batch(lead, workflow_id, ids, call2)
+    assert waiting2["status"] == "waiting", waiting2
+    assert len(call2.waits) == 1
+
+    # Inbox shows only R2a and R2b as waiting; workflow steps list only R2a and R2b (R1a/R1b swapped out).
+    waiting_reqs = store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert len(waiting_reqs) == 2
+    r2_by_change = {item.change.change_id: item.request_id for item in waiting_reqs}
+    assert r2_by_change[ids[0]] != r1_by_change[ids[0]]
+    assert r2_by_change[ids[1]] != r1_by_change[ids[1]]
+
+    wf_svc = workflow_service_for(lead)
+    rec_mid = wf_svc.repository.get(workflow_id)
+    assert rec_mid is not None
+    assert rec_mid.step("specialist").request_ids == (r2_by_change[ids[0]],)
+    assert rec_mid.step("restart").request_ids == (r2_by_change[ids[1]],)
+
+    # Approve R2a and deny R2b.
+    people_side(lead).decide(r2_by_change[ids[0]], OWNER, AccessReviewChoice.APPROVE)
+    people_side(lead).decide(r2_by_change[ids[1]], OWNER, AccessReviewChoice.DENY)
+
+    resumed = batch(lead, workflow_id, ids, ToolCall("tooluse-batch-resumed-new"))
+    statuses = {entry["change_id"]: entry["status"] for entry in resumed["results"]}
+    assert statuses == {ids[0]: "granted", ids[1]: "denied"}
+
+    # Step 2 (restart) is closed as blocked_by_person / failed after R2b denial.
+    rec_after_deny = wf_svc.repository.get(workflow_id)
+    assert rec_after_deny is not None
+    assert rec_after_deny.step("restart").blocked_by_person is True
+    assert rec_after_deny.step("restart").state.value == "failed"
+
+    # Step 1 (specialist) applies R2a and completes cleanly without being blocked by withdrawn R1a.
+    applied = apply(lead, ids[0], "tooluse-apply-new-holder")
+    assert applied["status"] == "applied"
+    completed = run_tool(
+        lead,
+        tools.update_access_workflow,
+        workflow_id,
+        {"step_id": "specialist", "state": "complete", "summary": "Applied after custody move"},
+    )
+    assert "phase" in completed, completed
+    rec_done = wf_svc.repository.get(workflow_id)
+    assert rec_done is not None
+    assert rec_done.step("specialist").state.value == "complete"
+    assert rec_done.step("specialist").request_ids == (r2_by_change[ids[0]],)
+
+
+def test_custody_move_request_access_workflow_approvals_reverse_race_rebinds_and_skips_late_withdraw(
+    lead, changes
+) -> None:
+    """Reverse race on request_access_workflow_approvals: new holder calls the batch tool before the old holder's
+    release cleanup runs -> R1a/R1b rebind to the new holder and the old holder's late withdrawal skips them."""
+
+    workflow_id, ids, _call1, _wait1 = start_batch(lead, changes)
+    r1_ids = {item.request_id for item in store(lead).list_requests(TEAM)}
+    assert len(r1_ids) == 2
+
+    old_agent = SimpleNamespace(**vars(lead))
+    lead.id = f"{lead.id}-new-holder"
+
+    # New holder calls batch tool BEFORE old holder withdraws -> rebinds existing WAITING change requests.
+    call2 = ToolCall("tooluse-batch-rebind")
+    waiting2 = batch(lead, workflow_id, ids, call2)
+    assert waiting2["status"] == "waiting"
+    rebound = store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert {item.request_id for item in rebound} == r1_ids
+    assert all(item.requester_agent_id == lead.id for item in rebound)
+
+    # Old holder's late custody-release cleanup skips both rebound requests.
+    access_runtime.withdraw_waiting_requests(
+        old_agent, task_id="task-lead", why=CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
+    still_waiting = store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert {item.request_id for item in still_waiting} == r1_ids

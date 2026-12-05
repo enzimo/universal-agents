@@ -2045,3 +2045,50 @@ def test_unreplaced_custody_move_shows_task_moved_hides_beside_live_match_and_al
     )
     with pytest.raises(WorkflowConflict):
         svc_for._require_requests_done(rec_for_linked, bad_step)
+
+
+def test_c10_review_label_hides_task_moved_line_on_failed_unknown_and_omitted_steps() -> None:
+    """C10: the 'new agent will ask again' review label appears only on open steps."""
+
+    from custom_agents.access_workflows import OUTCOME_TASK_MOVED, review_label
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+
+    task_moved_only = [{"request_id": "r1", "outcome": OUTCOME_TASK_MOVED}]
+    task_moved_and_approved = [
+        {"request_id": "r1", "outcome": OUTCOME_TASK_MOVED},
+        {"request_id": "r2", "outcome": "approved"},
+    ]
+
+    for open_state in (WorkflowStepState.RUNNING.value, WorkflowStepState.WAITING.value):
+        step = {
+            "state": open_state,
+            "blocked_by_person": False,
+            "unsuccessful_request_ids": [],
+            "pending_request_ids": [],
+            "requests": task_moved_only,
+        }
+        assert review_label(step) == "Task moved to another agent; the new agent will ask again if needed"
+
+    for closed_or_failed in (
+        WorkflowStepState.FAILED.value,
+        WorkflowStepState.OUTCOME_UNKNOWN.value,
+        WorkflowStepState.OMITTED.value,
+        WorkflowStepState.COMPLETE.value,
+    ):
+        only_moved = {
+            "state": closed_or_failed,
+            "blocked_by_person": False,
+            "unsuccessful_request_ids": [],
+            "pending_request_ids": [],
+            "requests": task_moved_only,
+        }
+        assert review_label(only_moved) is None
+
+        with_approved = {
+            "state": closed_or_failed,
+            "blocked_by_person": False,
+            "unsuccessful_request_ids": [],
+            "pending_request_ids": [],
+            "requests": task_moved_and_approved,
+        }
+        assert review_label(with_approved) == "All requests approved; the agent still has to finish and check the work"

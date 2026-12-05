@@ -280,6 +280,15 @@ export function reviewCardModel(review, formatTime = localTime) {
   };
 }
 
+const TASK_MOVED_WITHDRAWAL_EXPLANATION =
+  "The task moved to another agent, which asks again if it still needs this access. No access was given.";
+
+function withdrawnExplanation(review, fallback) {
+  return text(review && review.withdrawal_reason) === "task_moved"
+    ? TASK_MOVED_WITHDRAWAL_EXPLANATION
+    : fallback;
+}
+
 /** What a saved decision did, from the review the server returned. `kept` is the Keep box. */
 export function decisionOutcome(choice, review, kept) {
   const status = text(review && review.status);
@@ -294,7 +303,11 @@ export function decisionOutcome(choice, review, kept) {
     return { label: approved, tone: "granted", explanation: "Your decision was saved, and the agent will be told." };
   }
   if (status === "withdrawn") {
-    return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this access ended first, so no access was given." };
+    return {
+      label: "Withdrawn",
+      tone: "waiting",
+      explanation: withdrawnExplanation(review, "The task that asked for this access ended first, so no access was given."),
+    };
   }
   return { label: "Decision saved", tone: "waiting", explanation: "Refresh the Inbox to see the current state of this request." };
 }
@@ -323,7 +336,11 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
   }
   if (status === "denied") return { label: "Denied", tone: "denied", explanation: `${decided} No access was given.` };
   if (status === "withdrawn") {
-    return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this ended first, so nothing was given." };
+    return {
+      label: "Withdrawn",
+      tone: "waiting",
+      explanation: withdrawnExplanation(review, "The task that asked for this ended first, so nothing was given."),
+    };
   }
   return { label: "Decided", tone: "waiting", explanation: decided };
 }

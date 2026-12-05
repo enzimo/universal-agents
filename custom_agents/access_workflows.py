@@ -389,9 +389,10 @@ def review_label(step: dict[str, Any]) -> str | None:
     if pending:
         return f"Waiting for {pending} decision(s); {approved} of {len(live)} approved"
     if len(live) != len(requests):
-        if not live and step.get("state") in {item.value for item in CLOSED_STEP_STATES}:
+        if step.get("state") in {item.value for item in OPEN_STEP_STATES}:
+            return "Task moved to another agent; the new agent will ask again if needed"
+        if not live:
             return None
-        return "Task moved to another agent; the new agent will ask again if needed"
     return "All requests approved; the agent still has to finish and check the work"
 
 
