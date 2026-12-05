@@ -100,7 +100,10 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    encode_replied_message,
+)
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
@@ -316,24 +319,6 @@ def default_origin_for_delivery_mode(delivery_mode: str) -> str:
     return "system_work"
 
 
-def _encode_replied_message(replied: RepliedMessage) -> dict[str, Any]:
-    encoded: dict[str, Any] = {
-        "author": replied.author,
-        "text": replied.text,
-        "shortened": bool(replied.shortened),
-    }
-    if replied.author_name:
-        encoded["author_name"] = replied.author_name
-    if replied.quoted_text:
-        encoded["quoted_text"] = replied.quoted_text
-    if replied.sent_at:
-        parsed = datetime.fromisoformat(replied.sent_at.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        encoded["sent_at"] = format_timestamp(parsed.astimezone(timezone.utc))
-    return encoded
-
-
 def _validate_task_request_inputs(
     *,
     delivery_ref: str,
@@ -410,8 +395,9 @@ def build_task_request_body(
     }
     if target_agent_id:
         body["target"] = {"kind": "agent", "id": target_agent_id}
-    if replied_message is not None:
-        body["replied_message"] = _encode_replied_message(replied_message)
+    encoded_replied = encode_replied_message(replied_message)
+    if encoded_replied is not None:
+        body["replied_message"] = encoded_replied
     if attachments:
         body["attachments"] = [dict(item) for item in attachments]
     return body
@@ -914,8 +900,9 @@ def build_task_answer_body(
         body["decision"] = valid_decision
     if not any(key in body for key in ("text", "text_file", "selected_choice_ids", "decision", "attachments")):
         raise ValueError("task.answer requires text, text_file, selected_choice_ids, decision, or attachments")
-    if replied_message is not None:
-        body["replied_message"] = _encode_replied_message(replied_message)
+    encoded_replied = encode_replied_message(replied_message)
+    if encoded_replied is not None:
+        body["replied_message"] = encoded_replied
     return body
 
 

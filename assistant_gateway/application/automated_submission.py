@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 
+from access_control.ownership import request_context_id
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayIdGenerator
 from assistant_gateway.domain.protocol1_ports import (
@@ -96,6 +97,7 @@ class GatewayAutomatedSubmissionApplication:
             task_type=MessageMetaType.REQUEST,
             problem_statement=request.instruction.strip(),
         )
+        context_id = request_context_id(task)
         try:
             gateway_context = self._request_context.build_gateway_context(
                 session_key=session.session_key,
@@ -103,6 +105,8 @@ class GatewayAutomatedSubmissionApplication:
                 route=route,
                 manager_agent_id=manager_id,
                 root_task_id=task.task_id,
+                conversation_id=session.conversation_id,
+                context_id=context_id,
             )
         except GatewayAuthorityTokenUnavailable:
             self._logger.warning(
@@ -131,7 +135,7 @@ class GatewayAutomatedSubmissionApplication:
         delivery_ref = getattr(gateway_context, "delivery_ref", None)
         token = getattr(gateway_context, "task_context", None)
         person_ref = getattr(token, "person", None)
-        request_id = getattr(getattr(token, "bound_to", None), "request_id", None) or task.task_id
+        request_id = getattr(getattr(token, "bound_to", None), "request_id", None) or context_id
         if not delivery_ref or not person_ref:
             raise RuntimeError(
                 "Autonomous protocol 1 task.request requires a delivery reference and signed person token."

@@ -74,8 +74,16 @@ from access_control.entities import AGENT_ROLE_SYSTEM
 from access_control.people import is_administrator, normalized_roles
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    decode_replied_message,
+    encode_replied_message,
+)
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.wire.authority_bindings import GATEWAY_ISSUER_ROLE
+from custom_messages.wire.authority_bindings import (
+    GATEWAY_ISSUER_ROLE,
+    SCHEDULER_ISSUER_ROLE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,11 +115,32 @@ WORKSPACE_FILE_READ = "tool.file.read"  # the gateway's workspace browser
 _CREATABLE = frozenset(
     {RESOURCE_USER_MEMORY, RESOURCE_TEAM_MEMORY, RESOURCE_KNOWLEDGE_PERSONAL_PAGE, RESOURCE_KNOWLEDGE_TEAM_PAGE}
 )
-# The kinds of message a signed context can be bound to (``sent_files_access``);
-# an id of one kind never equals an id of another.
+# The kinds of message a signed context can be bound to (``task_request_access``,
+# ``sent_files_access``); an id of one kind never equals an id of another.
 _REQUEST_MESSAGE = "request"
 _STEERING_MESSAGE = "steering"
 _ANSWER_MESSAGE = "question_answer"
+# Reason when a non-permit signed context names no ``root_task_id``
+# (``task_request_access``, ``scheduler_request_access``).
+CONTEXT_NAMES_NO_TASK = "context_names_no_task"
+# Top-level gateway ``Task`` fields covered by ``request_context_id`` or structural
+# identity; every other field on ``Task`` is runtime-only and refused at top-level
+# gateway admission so a replayed context with identical text cannot smuggle
+# model-visible state such as ``task_plan`` or ``execution_digest``.
+_ALLOWED_REQUEST_FIELDS = frozenset(
+    {
+        "message_class",
+        "task_id",
+        "parent_task_id",
+        "task_type",
+        "problem_statement",
+        "attachments",
+        "replied_message",
+    }
+)
+REQUEST_RUNTIME_ONLY_FIELDS: tuple[str, ...] = tuple(
+    name for name in Task.model_fields if name not in _ALLOWED_REQUEST_FIELDS
+)
 # ``escalation_result_files_access``'s reason for work for no person; the
 # worker's log explains it (``custom_agents.sent_files_runtime``).
 WORK_FOR_A_PERSON_REQUIRED = "work_for_a_person_required"
@@ -273,6 +302,129 @@ def sent_files_access(
     return _denied(reason, person_id, RESOURCE_CONVERSATION, conversation_id or "", PRIVATE_UPDATE)
 
 
+def _unexpected_request_fields(task: Task) -> tuple[str, ...]:
+    """Return runtime-only ``Task`` fields populated on a top-level gateway request."""
+
+    found: list[str] = []
+    for name in REQUEST_RUNTIME_ONLY_FIELDS:
+        value = getattr(task, name, None)
+        if isinstance(value, (list, tuple, dict, set)):
+            if value:
+                found.append(name)
+        elif value is not None:
+            found.append(name)
+    return tuple(found)
+
+
+def task_request_access(
+    *,
+    sender: TaskContextV1 | None,
+    task: Task,
+    conversation_id: str | None,
+    message_context_id: str | None = None,
+) -> OwnershipDecision:
+    """Whether the gateway vouches for a new top-level request ``task``.
+
+    ``sender`` is the request's verified protocol 1 authority token
+    (``resolve_task_identity``). It must be signed by a gateway host
+    certificate (never a scheduler certificate, and with no ``schedule_id``),
+    bind ``root_task_id`` to ``task.task_id``, carry ``context_id`` equal to
+    ``message_context_id`` (default ``request_context_id(task)``), and carry no
+    populated runtime-only ``Task`` fields (``REQUEST_RUNTIME_ONLY_FIELDS``).
+    Protocol 1 authority tokens carry no ``conversation_id`` field, so
+    ``conversation_id`` is checked whenever ``sender.conversation_id`` is set;
+    conversation ownership is additionally checked by
+    ``conversation_continuation``.
+    """
+
+    sender_is_gateway = (
+        sender is not None
+        and sender.issuer == GATEWAY_ISSUER_ROLE
+        and (not sender.issuer_roles or GATEWAY_ISSUER_ROLE in sender.issuer_roles)
+        and sender.schedule_id is None
+    )
+    expected_context_id = (
+        message_context_id if message_context_id is not None else request_context_id(task)
+    )
+    if sender is None:
+        reason = "gateway_context_required"
+    elif not sender_is_gateway:
+        reason = "sender_not_gateway"
+    elif not _optional_id(sender.root_task_id):
+        reason = CONTEXT_NAMES_NO_TASK
+    elif not _optional_id(task.task_id) or sender.root_task_id != task.task_id:
+        reason = "another_task"
+    elif sender.conversation_id is not None and _optional_id(sender.conversation_id) != _optional_id(conversation_id):
+        reason = "another_conversation"
+    elif not _optional_id(expected_context_id) or sender.context_id != expected_context_id:
+        reason = "context_not_for_message"
+    elif _unexpected_request_fields(task):
+        reason = "unexpected_request_fields"
+    else:
+        return OwnershipDecision(True, "sent_by_gateway_for_task")
+    return _denied(
+        reason,
+        _person(sender.person_id) if sender is not None else None,
+        RESOURCE_TASK,
+        task.task_id,
+        PRIVATE_UPDATE,
+    )
+
+
+def scheduler_request_access(
+    *,
+    sender: TaskContextV1 | None,
+    task_id: str,
+    conversation_id: str | None,
+    from_permit: bool = False,
+) -> OwnershipDecision:
+    """Whether a scheduler-issued identity may start a new top-level task.
+
+    Every ``svc.scheduler``-signed per-run token (``from_permit=False``) must
+    be signed by a scheduler host certificate and bind ``root_task_id`` to
+    ``task_id`` (matching ``team_services.scheduler``'s claimed occurrence
+    binding). Permit-backed scheduled runs (``ScheduleRunIdentityV1``,
+    ``from_permit=True``) are in-process only on release/0.10 (``verify_frame``
+    refuses bare schedule permits on the wire) and cannot bind per-task ids;
+    they must still carry a ``schedule_id``, match ``conversation_id`` with the
+    run payload, and match ``task_id`` if ``root_task_id`` is populated.
+    """
+
+    sender_is_scheduler = (
+        sender is not None
+        and sender.issuer == SCHEDULER_ISSUER_ROLE
+        and (not sender.issuer_roles or SCHEDULER_ISSUER_ROLE in sender.issuer_roles)
+    )
+    if sender is None:
+        reason = "scheduler_context_required"
+    elif not sender_is_scheduler:
+        reason = "sender_not_scheduler"
+    elif not _optional_id(task_id):
+        reason = "another_task"
+    elif from_permit and not _optional_id(sender.schedule_id):
+        reason = "schedule_id_required"
+    elif not from_permit and not _optional_id(sender.root_task_id):
+        reason = CONTEXT_NAMES_NO_TASK
+    elif sender.root_task_id is not None and sender.root_task_id != task_id:
+        reason = "another_task"
+    elif (from_permit or sender.conversation_id is not None) and _optional_id(
+        sender.conversation_id
+    ) != _optional_id(conversation_id):
+        reason = "another_conversation"
+    else:
+        return OwnershipDecision(
+            True,
+            "scheduled_run_permit" if from_permit else "signed_by_scheduler_for_task",
+        )
+    return _denied(
+        reason,
+        _person(sender.person_id) if sender is not None else None,
+        RESOURCE_TASK,
+        task_id,
+        PRIVATE_UPDATE,
+    )
+
+
 def request_files_access(
     *, person_id: str | None, request_person_id: str | None, request_task_id: str
 ) -> OwnershipDecision:
@@ -317,10 +469,32 @@ def escalation_result_files_access(*, person_id: str | None, task_id: str) -> Ow
     return _denied(WORK_FOR_A_PERSON_REQUIRED, None, RESOURCE_TASK, task_id, PRIVATE_UPDATE)
 
 
-def request_context_id(task: Task) -> str:
-    """The id of the signed context the gateway issues for the new request ``task`` (``sent_files_access``)."""
+def _vouched_replied_message(replied: RepliedMessage | None) -> dict[str, Any] | None:
+    """Canonical JSON of ``replied`` via the shared wire encode/decode pair."""
 
-    return _message_context_id(_REQUEST_MESSAGE, task.task_id, task.attachments)
+    decoded = decode_replied_message(encode_replied_message(replied))
+    return decoded.model_dump(mode="json") if decoded is not None else None
+
+
+def request_context_id(task: Task) -> str:
+    """The id of the signed context the gateway issues for the new request ``task`` (``task_request_access``, ``sent_files_access``).
+
+    Names the request by ``task.task_id`` and digests its text
+    (``problem_statement``), canonical ``replied_message`` (via the shared wire
+    encode/decode pair), and file records as the gateway sent them. A context
+    reused on another task id, or on the same task id with altered text,
+    replied message, or files, never matches.
+    """
+
+    return _message_context_id(
+        _REQUEST_MESSAGE,
+        task.task_id,
+        task.attachments,
+        extra={
+            "text": str(task.problem_statement or ""),
+            "replied_message": _vouched_replied_message(task.replied_message),
+        },
+    )
 
 
 def steering_context_id(steering: TaskSteering) -> str:
@@ -370,11 +544,24 @@ def _vouched_attachment_fields(attachment: UserTaskAttachment) -> dict[str, Any]
     }
 
 
-def _message_context_id(kind: str, message_key: str, attachments: Sequence[UserTaskAttachment]) -> str:
+def _message_context_id(
+    kind: str,
+    message_key: str,
+    attachments: Sequence[UserTaskAttachment],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> str:
     # Canonical JSON of what the message is and every wire-preserved identifying
     # field of each file record, in order; 80 characters, inside TaskContextV1.context_id's 120.
+    payload: dict[str, Any] = {
+        "kind": kind,
+        "key": message_key,
+        "files": [_vouched_attachment_fields(a) for a in attachments],
+    }
+    if extra is not None:
+        payload.update(extra)
     material = json.dumps(
-        {"kind": kind, "key": message_key, "files": [_vouched_attachment_fields(a) for a in attachments]},
+        payload,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -383,6 +570,10 @@ def _message_context_id(kind: str, message_key: str, attachments: Sequence[UserT
 
 def _person(person_id: str | None) -> str | None:
     return str(person_id or "").strip() or None
+
+
+def _optional_id(value: str | None) -> str | None:
+    return value if value and value.strip() else None
 
 
 def _conversation_person(
@@ -529,12 +720,14 @@ def _denied(reason: str, person_id: str | None, resource_type: str, resource_id:
 
 
 __all__ = [
+    "CONTEXT_NAMES_NO_TASK",
     "OwnershipDecision",
     "PRIVATE_ACTIONS",
     "PRIVATE_CREATE",
     "PRIVATE_DELETE",
     "PRIVATE_READ",
     "PRIVATE_UPDATE",
+    "REQUEST_RUNTIME_ONLY_FIELDS",
     "RESOURCE_CONVERSATION",
     "RESOURCE_FILE_PATH",
     "RESOURCE_KNOWLEDGE_CONTRIBUTION",
@@ -557,7 +750,9 @@ __all__ = [
     "private_access",
     "request_context_id",
     "request_files_access",
+    "scheduler_request_access",
     "sent_files_access",
     "steering_context_id",
     "system_work_schedule_access",
+    "task_request_access",
 ]

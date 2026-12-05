@@ -57,7 +57,10 @@ from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.redispatch_v1 import TaskRedispatchNoticeV1
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    decode_replied_message,
+)
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
@@ -311,23 +314,6 @@ class DecodedProtocol1ToolSetupResult:
     stored_at: Optional[datetime] = None
 
 
-def _decode_replied_message(raw: Any) -> Optional[RepliedMessage]:
-    if not isinstance(raw, Mapping):
-        return None
-    author = str(raw.get("author") or "")
-    text = str(raw.get("text") or "")
-    if not author or not text:
-        return None
-    return RepliedMessage(
-        author=author,
-        author_name=str(raw["author_name"]) if raw.get("author_name") else None,
-        text=text,
-        quoted_text=str(raw["quoted_text"]) if raw.get("quoted_text") else None,
-        sent_at=str(raw["sent_at"]) if raw.get("sent_at") else None,
-        shortened=bool(raw.get("shortened", False)),
-    )
-
-
 def _requester_type_for_work(origin: str, delivery_mode: str) -> RequesterType:
     """Derive ``RequesterType`` from protocol 1 ``work.origin`` and ``work.delivery_mode`` (C29).
 
@@ -460,7 +446,7 @@ def decode_task_request_envelope(
         parent_task_id=parent_task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=instructions,
-        replied_message=_decode_replied_message(raw_replied),
+        replied_message=decode_replied_message(raw_replied),
         attachments=decoded_attachments,
     )
     raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
@@ -887,7 +873,7 @@ def decode_task_answer_envelope(
         task_query_id=question_id,
         query_type=MessageMetaType.RESPONSE,
         message=answer_text,
-        replied_message=_decode_replied_message(body.get("replied_message")),
+        replied_message=decode_replied_message(body.get("replied_message")),
         attachments=decoded_attachments,
         parent_task_id=task_id,
         selected_choice_ids=list(selected_choices),
