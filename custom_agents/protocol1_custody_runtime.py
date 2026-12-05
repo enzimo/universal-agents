@@ -337,6 +337,7 @@ class Protocol1CustodyCoordinator:
         on_takeover_settled: Optional[Callable[[PendingCustodyTakeover, str], Any]] = None,
         on_adopted_task_gone: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
         on_adopted_task_draining: Optional[Callable[[PendingCustodyTakeover, int], Any]] = None,
+        on_terminal_custody_lost: Optional[Callable[[str, str], Any]] = None,
         ack_wait_seconds: float = DEFAULT_CUSTODY_ACK_WAIT_SECONDS,
         takeover_stuck_warning_after_seconds: float = DEFAULT_TAKEOVER_STUCK_WARNING_AFTER_SECONDS,
         max_buffered_events: int = DEFAULT_MAX_BUFFERED_CUSTODY_EVENTS,
@@ -356,6 +357,7 @@ class Protocol1CustodyCoordinator:
         self._on_takeover_settled = on_takeover_settled
         self._on_adopted_task_gone = on_adopted_task_gone
         self._on_adopted_task_draining = on_adopted_task_draining
+        self._on_terminal_custody_lost = on_terminal_custody_lost
         self._ack_wait_seconds = max(0.01, float(ack_wait_seconds))
         self._takeover_stuck_warning_after_seconds = max(0.0, float(takeover_stuck_warning_after_seconds))
         self._max_buffered_events = max(16, int(max_buffered_events))
@@ -906,6 +908,36 @@ class Protocol1CustodyCoordinator:
                 )
                 raise DeliveryRefused("not_holder", task_id=info.task.task_id)
 
+    def _has_terminalization_record(self, task_id: str) -> bool:
+        execution_state = getattr(self._task_manager, "execution_state", None)
+        records = getattr(execution_state, "terminalization_records", None)
+        return isinstance(records, dict) and task_id in records
+
+    async def _finish_terminal_task_on_custody_loss(self, task_id: str, *, outcome: str) -> bool:
+        """Finish local effects and archive a pending terminal task without replying (C02)."""
+        has_record = await run_tm_op(self._task_manager, self._has_terminalization_record, task_id)
+        if not has_record:
+            return False
+        if self._on_terminal_custody_lost is not None:
+            return bool(await self._invoke_callback(self._on_terminal_custody_lost, task_id, outcome))
+        self._logger.info(
+            "Finishing remaining local effects and archiving terminal task without sending a reply. "
+            "event=protocol1_terminal_custody_outcome agent_id=%s task_id=%s outcome=%s",
+            self._agent_id,
+            task_id,
+            outcome,
+        )
+        mark = getattr(self._task_manager, "mark_terminal_requester_notified", None)
+        if callable(mark):
+            await run_tm_op(self._task_manager, partial(mark, task_id, clear_awaiting_custody=True))
+        finish = getattr(self._task_manager, "finish_task_terminalization", None)
+        if callable(finish):
+            await run_tm_op(
+                self._task_manager,
+                partial(finish, task_id, spaced_pass=False, defer_archive_until_notified=False),
+            )
+        return True
+
     async def _apply_confirmed_custody(
         self,
         *,
@@ -1149,13 +1181,20 @@ class Protocol1CustodyCoordinator:
 
         if buffered is not None:
             if buffered.kind == "moved":
-                dropped = await run_tm_op(
-                    self._task_manager,
-                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
-                    task_id,
-                    sequence=buffered.sequence,
-                    require_unconfirmed=False,
-                    notify_released=False,
+                handled_terminal = await self._finish_terminal_task_on_custody_loss(
+                    task_id, outcome=f"custody_moved:{buffered.reason}"
+                )
+                dropped = (
+                    True
+                    if handled_terminal
+                    else await run_tm_op(
+                        self._task_manager,
+                        partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                        task_id,
+                        sequence=buffered.sequence,
+                        require_unconfirmed=False,
+                        notify_released=False,
+                    )
                 )
                 self._cancel_timer(task_id)
                 self._awaiting_meta.pop(task_id, None)
@@ -1291,6 +1330,19 @@ class Protocol1CustodyCoordinator:
                 reply_target, reply_id = meta.reply_target, meta.reply_id
             else:
                 reply_target, reply_id = _reply_target_from_task_info(info)
+
+            if await self._finish_terminal_task_on_custody_loss(
+                task_id, outcome=CONFIRMATION_TIMEOUT_REASON
+            ):
+                self._cancel_timer(task_id)
+                self._awaiting_meta.pop(task_id, None)
+                self._record_dropped(
+                    task_id,
+                    sequence=info_seq if info_seq > 0 else None,
+                    min_custody_token=max(2, info_token + 1),
+                )
+                await self._invoke_callback(self._on_dropped, task_id, CONFIRMATION_TIMEOUT_REASON)
+                return True
 
             self._logger.warning(
                 "Protocol 1 task confirmation timed out before custody.confirmed; handing back not_started and dropping. "
@@ -1512,13 +1564,20 @@ class Protocol1CustodyCoordinator:
 
             was_confirmed = not bool(getattr(info, "awaiting_custody", False))
             should_notify_released = decoded.reason in CUSTODY_MOVED_STOP_DELEGATED_REASONS
-            dropped = await run_tm_op(
-                self._task_manager,
-                partial(drop_unconfirmed_protocol1_task, self._task_manager),
-                decoded.task_id,
-                sequence=decoded.sequence,
-                require_unconfirmed=False,
-                notify_released=should_notify_released,
+            handled_terminal = await self._finish_terminal_task_on_custody_loss(
+                decoded.task_id, outcome=f"custody_moved:{decoded.reason}"
+            )
+            dropped = (
+                True
+                if handled_terminal
+                else await run_tm_op(
+                    self._task_manager,
+                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                    decoded.task_id,
+                    sequence=decoded.sequence,
+                    require_unconfirmed=False,
+                    notify_released=should_notify_released,
+                )
             )
             if not dropped:
                 return "stale"
@@ -1553,13 +1612,20 @@ class Protocol1CustodyCoordinator:
             settled_takeover = self._pop_pending_takeover_for_settlement(task_id, outcome="dropped")
             self._cancel_timer(task_id)
             self._awaiting_meta.pop(task_id, None)
-            dropped = await run_tm_op(
-                self._task_manager,
-                partial(drop_unconfirmed_protocol1_task, self._task_manager),
-                task_id,
-                sequence=None,
-                require_unconfirmed=True,
-                notify_released=False,
+            handled_terminal = await self._finish_terminal_task_on_custody_loss(
+                task_id, outcome=reason
+            )
+            dropped = (
+                True
+                if handled_terminal
+                else await run_tm_op(
+                    self._task_manager,
+                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                    task_id,
+                    sequence=None,
+                    require_unconfirmed=True,
+                    notify_released=False,
+                )
             )
             if dropped:
                 self._record_dropped(task_id)

@@ -17,7 +17,10 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_terminalization_runtime import (
     failure_reply_in_flight,
+    finish_terminal_task_without_reply,
     finish_unarchived_terminal_tasks,
+    has_terminalization_record,
+    is_terminal_requester_notified,
     mark_requester_notified_best_effort,
     run_fail_task,
     valid_custody_token,
@@ -573,6 +576,19 @@ async def _owner_snapshot_has_task(agent: Any, owner_id: str, task_id: str, by_o
     )
 
 
+def _needs_protocol1_terminal_notification(item: Any, snap: Any) -> bool:
+    """Whether a snapshot ``FAILED`` task still needs Protocol 1 custody to notify its requester."""
+    if item.state != ProgressState.FAILED:
+        return False
+    record = getattr(snap, "terminalization_records", {}).get(item.task_id)
+    return bool(
+        record is not None
+        and record.terminal_state == ProgressState.FAILED
+        and not record.requester_notified
+        and getattr(getattr(item, "meta", None), "is_response_requested", False)
+    )
+
+
 async def _queue_protocol1_pre_adoption_takeovers(
     agent: Any,
     candidates: Sequence[Any],
@@ -622,7 +638,10 @@ async def _queue_protocol1_pre_adoption_takeovers(
             item.task_id
             for item in snap.tasks
             if item.task_id not in snap.subtask_to_parent_map
-            and item.state not in _TERMINAL_PROGRESS_STATES
+            and (
+                item.state not in _TERMINAL_PROGRESS_STATES
+                or _needs_protocol1_terminal_notification(item, snap)
+            )
         ]
         pending_for_owner: list[tuple[str, str, int]] = []
         live_holder_conflict = False
@@ -821,6 +840,7 @@ async def _adopt_remaining_untracked_owner_tasks(
                 await agent.task_manager.operations_runtime.run(
                     partial(_clear_needs_takeover_transition, agent.task_manager), tid
                 )
+            await _finish_unarchived_terminal_tasks(agent, _recovery_now(agent).isoformat())
         bridge = getattr(agent, "_protocol1_work_bridge", None)
         rearm = getattr(bridge, "rearm_awaiting_tasks_if_ready", None)
         if callable(rearm):
@@ -1508,10 +1528,25 @@ async def prepare_protocol1_takeover_tasks(
         info = await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task_id
         )
-        if info is None or await agent.task_manager.operations_runtime.run(
+        if info is None:
+            continue
+        has_terminal_record = await agent.task_manager.operations_runtime.run(
+            partial(has_terminalization_record, agent.task_manager), task_id
+        )
+        if await agent.task_manager.operations_runtime.run(
             agent.task_manager.is_terminal_state, info.state
         ):
-            continue
+            if not has_terminal_record:
+                continue
+            needs_notify = (
+                info.state == ProgressState.FAILED
+                and not await agent.task_manager.operations_runtime.run(
+                    partial(is_terminal_requester_notified, agent.task_manager), task_id
+                )
+                and bool(getattr(getattr(info, "meta", None), "is_response_requested", False))
+            )
+            if not needs_notify:
+                continue
         custody_row = (
             await asyncio.to_thread(custody_repo.get, team_id, task_id)
             if custody_repo is not None
@@ -1551,6 +1586,14 @@ async def prepare_protocol1_takeover_tasks(
             or custody_row.stop_requested
             or custody_row.state == STATE_HANDED_BACK
         ):
+            if has_terminal_record:
+                outcome = (
+                    f"custody_{custody_row.state}"
+                    if (custody_row.is_terminal or custody_row.state == STATE_HANDED_BACK)
+                    else "custody_stop_requested"
+                )
+                await finish_terminal_task_without_reply(agent, task_id, outcome=outcome)
+                continue
             await agent.task_manager.operations_runtime.run(
                 agent.task_manager.remove_task, task_id
             )

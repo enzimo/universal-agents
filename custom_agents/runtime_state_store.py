@@ -18,6 +18,7 @@ from storage.runtime_state_repository import (
     DeferredMessageSnapshotRow,
     RuntimeTaskCancellationRow,
     TaskRuntimeSnapshotRow,
+    TeamCustodyGuardState,
     create_runtime_state_repository,
 )
 from storage.task_custody_repository import TaskCustodyRow
@@ -110,7 +111,7 @@ class RuntimeStateStore:
 
     def get_team_custody_states(
         self, team_id: str, task_ids: Sequence[str]
-    ) -> dict[str, tuple[str, Optional[str], bool]]:
+    ) -> dict[str, TeamCustodyGuardState]:
         return self._repository.get_team_custody_states(team_id, task_ids)
 
     def holds_local_scheduled_run(

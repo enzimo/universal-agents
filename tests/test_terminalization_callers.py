@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
@@ -795,3 +796,121 @@ async def test_idle_sleep_seconds_caps_to_pending_terminalization_retry_delay(
 
     sleep_secs = await scheduled_runtime._idle_sleep_seconds(agent, can_claim_scheduled_work=False)
     assert sleep_secs <= MIN_SPACED_RETRY_INTERVAL_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_c11_concurrent_sweeps_send_failure_reply_once_and_archive(
+    tmp_path: Path,
+) -> None:
+    """C11: two finish_unarchived_terminal_tasks sweeps racing with a slow send reply once and archive."""
+    mgr = _manager(tmp_path, "c11_concurrent_sweeps")
+    _add_requested_task(mgr, "t-race", response_requested=True, custody_token=4)
+    mgr.get_next_task_to_process()
+    assert mgr.fail_task(
+        "t-race",
+        "boom during drain",
+        _utc(0),
+        defer_archive_until_notified=True,
+    ) is True
+    assert mgr.get_task_info("t-race") is not None
+
+    sends: list[tuple[str, int | None]] = []
+
+    async def _slow_send(
+        task: Any,
+        _header: Any,
+        _meta: Any,
+        _reason: str,
+        *,
+        custody_token: int | None = None,
+    ) -> None:
+        await asyncio.sleep(0.05)
+        sends.append((task.task_id, custody_token))
+
+    agent = _fake_agent(mgr)
+    agent._send_task_error_response = AsyncMock(side_effect=_slow_send)
+
+    await asyncio.gather(
+        task_terminalization_runtime.finish_unarchived_terminal_tasks(
+            agent,
+            _utc(40),
+            spaced_pass=True,
+            notify_failed_requesters=True,
+        ),
+        task_terminalization_runtime.finish_unarchived_terminal_tasks(
+            agent,
+            _utc(40),
+            spaced_pass=False,
+            notify_failed_requesters=True,
+        ),
+    )
+
+    assert sends == [("t-race", 4)]
+    assert mgr.get_task_info("t-race") is None
+    assert "t-race" not in mgr.execution_state.terminalization_records
+    archived = mgr.get_task_from_db("t-race")
+    assert archived is not None
+    assert archived["status"] == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_c11_second_sweep_skips_candidate_already_notified_after_collection(
+    tmp_path: Path,
+) -> None:
+    """C11: if sweep 1 finishes notifying t2 while sweep 2 awaits t1, sweep 2 skips t2 on re-check."""
+    mgr = _manager(tmp_path, "c11_post_collection_recheck")
+    _add_requested_task(mgr, "t-first", response_requested=True, custody_token=1)
+    _add_requested_task(mgr, "t-second", response_requested=True, custody_token=2)
+    assert mgr.fail_task("t-first", "err 1", _utc(0), defer_archive_until_notified=True) is True
+    assert mgr.fail_task("t-second", "err 2", _utc(0), defer_archive_until_notified=True) is True
+
+    sends: list[str] = []
+    t1_started = asyncio.Event()
+    allow_t1_finish = asyncio.Event()
+
+    async def _staged_send(
+        task: Any,
+        _header: Any,
+        _meta: Any,
+        _reason: str,
+        *,
+        custody_token: int | None = None,
+    ) -> None:
+        _ = custody_token
+        if task.task_id == "t-first":
+            t1_started.set()
+            await allow_t1_finish.wait()
+        sends.append(task.task_id)
+
+    agent = _fake_agent(mgr)
+    agent._send_task_error_response = AsyncMock(side_effect=_staged_send)
+
+    sweep1 = asyncio.create_task(
+        task_terminalization_runtime.finish_unarchived_terminal_tasks(
+            agent,
+            _utc(40),
+            spaced_pass=True,
+            notify_failed_requesters=True,
+        )
+    )
+    await t1_started.wait()
+    # While sweep1 is blocked on t-first (after collecting both t-first and t-second),
+    # sweep2 runs: it skips in-flight t-first, sends and archives t-second cleanly.
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent,
+        _utc(40),
+        spaced_pass=False,
+        notify_failed_requesters=True,
+    )
+    assert sends == ["t-second"]
+    assert mgr.get_task_info("t-second") is None
+
+    # Now sweep1 finishes t-first and moves on to t-second in its already-collected list:
+    # it must re-check state and NOT notify t-second a second time.
+    allow_t1_finish.set()
+    await sweep1
+
+    assert sends == ["t-second", "t-first"]
+    assert mgr.get_task_info("t-first") is None
+    assert mgr.get_task_info("t-second") is None
+    assert mgr.execution_state.terminalization_records == {}

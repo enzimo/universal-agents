@@ -33,7 +33,11 @@ import logging
 from custom_agents.deferred_message_runtime import DeferredHandoff, pending_deferred_handoff
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost, RuntimeRecoveryConflict
-from storage.runtime_state_repository import RuntimeStateRepository
+from storage.runtime_state_repository import (
+    RuntimeStateRepository,
+    allows_unarchived_terminal_recovery,
+)
+from custom_messages.enums import ProgressState, TaskActivityStage, TaskActivityType
 
 import json
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
@@ -45,7 +49,21 @@ from storage.team_custody_repository import (
     STATE_HANDED_BACK,
     TERMINAL_CUSTODY_STATES,
 )
-from custom_messages.enums import TaskActivityStage, TaskActivityType
+
+
+def _needs_unnotified_failed_custody(info: Any, terminalization_records: Any) -> bool:
+    """Whether a restored ``FAILED`` task still needs Protocol 1 custody to notify its requester."""
+    if getattr(info, "state", None) != ProgressState.FAILED:
+        return False
+    if not isinstance(terminalization_records, dict):
+        return False
+    record = terminalization_records.get(info.task.task_id)
+    return bool(
+        record is not None
+        and record.terminal_state == ProgressState.FAILED
+        and not record.requester_notified
+        and getattr(getattr(info, "meta", None), "is_response_requested", False)
+    )
 
 
 
@@ -419,7 +437,12 @@ class RuntimeSnapshotCoordinator:
                 if task_id not in restored.task_state.subtask_to_parent_map
                 and task_id in source_owner_by_task
                 and source_owner_by_task[task_id] != self.identity.owner_agent_id
-                and info.state.value not in {"completed", "failed", "cancelled", "abandoned"}
+                and (
+                    info.state.value not in {"completed", "failed", "cancelled", "abandoned"}
+                    or _needs_unnotified_failed_custody(
+                        info, restored.execution_state.terminalization_records
+                    )
+                )
             }
             return {
                 "stored_team_id": rows[0].team_id,
@@ -460,28 +483,44 @@ class RuntimeSnapshotCoordinator:
             if item.task_id not in source.snapshot.subtask_to_parent_map
         })
         pending_takeover_holder: dict[str, str] = {}
+        snapshot_terminal_states: dict[str, tuple[ProgressState, Optional[ProgressState]]] = {}
         for source in sources:
+            records_map = source.snapshot.terminalization_records
             for item in source.snapshot.tasks:
-                if (
-                    item.task_id not in source.snapshot.subtask_to_parent_map
-                    and item.awaiting_custody
-                    and item.takeover_from_agent_id
-                ):
+                if item.task_id in source.snapshot.subtask_to_parent_map:
+                    continue
+                rec = records_map.get(item.task_id)
+                snapshot_terminal_states[item.task_id] = (
+                    item.state,
+                    rec.terminal_state if rec is not None else None,
+                )
+                if item.awaiting_custody and item.takeover_from_agent_id:
                     pending_takeover_holder[item.task_id] = item.takeover_from_agent_id
         allowed = source_owner_ids | {self.identity.owner_agent_id}
         taken: dict[str, str] = {}
-        for task_id, (state, holder, stop_requested) in self.runtime_state_store.get_team_custody_states(
+        for task_id, custody_state in self.runtime_state_store.get_team_custody_states(
             team_id, executed
         ).items():
             task_allowed = allowed | (
                 {pending_takeover_holder[task_id]} if task_id in pending_takeover_holder else set()
             )
-            if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
+            if (
+                custody_state.state == STATE_CLAIMED
+                and custody_state.holder_agent_id is not None
+                and custody_state.holder_agent_id not in task_allowed
+            ):
                 taken[task_id] = HELD_BY_ANOTHER_AGENT
-            elif state == STATE_HANDED_BACK:
+            elif custody_state.state == STATE_HANDED_BACK:
                 taken[task_id] = HELD_BY_ANOTHER_AGENT
-            elif stop_requested or state in TERMINAL_CUSTODY_STATES:
-                taken[task_id] = ALREADY_FINISHED
+            elif custody_state.stop_requested or custody_state.state in TERMINAL_CUSTODY_STATES:
+                task_prog_state, rec_term_state = snapshot_terminal_states.get(task_id, (None, None))
+                if not allows_unarchived_terminal_recovery(
+                    custody_state,
+                    allowed_holders=task_allowed,
+                    task_progress_state=task_prog_state,
+                    record_terminal_state=rec_term_state,
+                ):
+                    taken[task_id] = ALREADY_FINISHED
         for task_id in executed:
             if task_id in taken:
                 continue
@@ -635,7 +674,12 @@ class RuntimeSnapshotCoordinator:
                 continue
             info.needs_takeover_transition = True
             if protocol1_awaiting_custody:
-                if info.state.value in {"completed", "failed", "cancelled", "abandoned"}:
+                if (
+                    info.state.value in {"completed", "failed", "cancelled", "abandoned"}
+                    and not _needs_unnotified_failed_custody(
+                        info, adopted_workflow.execution_state.terminalization_records
+                    )
+                ):
                     continue
                 info.protocol1_custody = True
                 info.awaiting_custody = True

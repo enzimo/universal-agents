@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, Collection, List, Optional, Sequence
 
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_state_transitions import entry_written_by_this_task
@@ -929,6 +929,45 @@ class TaskManagerTerminalizationMixin:
             )
             return exc
 
+    def _can_archive_while_awaiting_custody(
+        self,
+        task_info: TaskInfo,
+        record: TaskTerminalizationRecord,
+        *,
+        now_ts: str,
+        spaced_pass: bool,
+    ) -> bool:
+        """Bound ``awaiting_custody`` deferral from ``awaiting_custody_since`` (C02)."""
+        if not getattr(task_info, "awaiting_custody", False):
+            return True
+        awaiting_since = getattr(task_info, "awaiting_custody_since", None)
+        if isinstance(awaiting_since, str) and awaiting_since.strip():
+            if (
+                record.first_failed_at is None
+                or _elapsed_seconds(awaiting_since, record.first_failed_at) > 0
+            ):
+                record.first_failed_at = awaiting_since
+        if not self._record_retry_attempt_and_check_force_bound(
+            record, now_ts=now_ts, spaced_pass=spaced_pass
+        ):
+            self._persist_terminalization_record(record, context="awaiting_custody")
+            return False
+        self._logger.warning(
+            "Forcing task archive after awaiting_custody confirmation never arrived; "
+            "archiving without sending a reply. "
+            "event=protocol1_terminal_custody_outcome task_id=%s terminal_state=%s "
+            "outcome=awaiting_custody_timeout failed_attempts=%d first_failed_at=%s",
+            record.task_id,
+            record.terminal_state.value,
+            record.failed_attempts,
+            record.first_failed_at,
+        )
+        task_info.awaiting_custody = False
+        task_info.awaiting_custody_since = None
+        task_info.takeover_from_agent_id = None
+        record.requester_notified = True
+        return True
+
     def _can_proceed_to_archive(
         self,
         task_info: TaskInfo,
@@ -972,6 +1011,11 @@ class TaskManagerTerminalizationMixin:
                 record.task_id, record.terminal_state, failed_effects, now_ts
             )
             return True
+
+        if not self._can_archive_while_awaiting_custody(
+            task_info, record, now_ts=now_ts, spaced_pass=spaced_pass
+        ):
+            return False
 
         if defer_archive_until_notified and self._needs_requester_notification(task_info, record):
             if not self._record_retry_attempt_and_check_force_bound(
@@ -1305,6 +1349,7 @@ class TaskManagerTerminalizationMixin:
         now_ts: Optional[str] = None,
         spaced_pass: bool = False,
         defer_archive_until_notified: bool = False,
+        exclude_task_ids: Collection[str] = (),
     ) -> List[TerminalizationResult]:
         """Advance all tasks with a persisted ``TaskTerminalizationRecord``.
 
@@ -1314,8 +1359,11 @@ class TaskManagerTerminalizationMixin:
         current state.
         """
         ts = now_ts or datetime.now(timezone.utc).isoformat()
+        excluded = set(exclude_task_ids)
         results: List[TerminalizationResult] = []
         for task_id, record in list(self.execution_state.terminalization_records.items()):
+            if task_id in excluded:
+                continue
             task_info = self.get_task_info(task_id)
             if task_info is None:
                 self.execution_state.terminalization_records.pop(task_id, None)
@@ -1362,14 +1410,29 @@ class TaskManagerTerminalizationMixin:
         record.turn_finalized = True
         self._persist_terminalization_record(record, context="turn_finalized")
 
-    def mark_terminal_requester_notified(self, task_id: str) -> None:
+    def mark_terminal_requester_notified(
+        self,
+        task_id: str,
+        *,
+        clear_awaiting_custody: bool = False,
+    ) -> None:
         """Record that the requester was notified for an unarchived terminal task.
 
         No-op on the happy path where the task and its record are already
         archived and removed from memory.
         """
         record = self.execution_state.terminalization_records.get(task_id)
-        if record is None or record.requester_notified:
+        if record is None:
+            return
+        cleared_awaiting = False
+        if clear_awaiting_custody:
+            task_info = self.get_task_info(task_id)
+            if task_info is not None and getattr(task_info, "awaiting_custody", False):
+                task_info.awaiting_custody = False
+                task_info.awaiting_custody_since = None
+                task_info.takeover_from_agent_id = None
+                cleared_awaiting = True
+        if record.requester_notified and not cleared_awaiting:
             return
         record.requester_notified = True
         self._persist_terminalization_record(record, context="requester_notified")
