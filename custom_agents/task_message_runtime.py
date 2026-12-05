@@ -926,7 +926,7 @@ async def _handle_secure_credential_collection_result(
                 defer_archive_until_notified=False,
                 requester_notified=True,
             )
-            if not outcome.custody_lost:
+            if outcome.terminalized and not outcome.custody_lost:
                 # Response was already sent above; record notification if task stays unarchived.
                 await mark_requester_notified_best_effort(
                     self,
@@ -952,7 +952,7 @@ async def _handle_secure_credential_collection_result(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
-            if not outcome.custody_lost:
+            if outcome.terminalized and not outcome.custody_lost:
                 await mark_turn_finalized_best_effort(
                     self,
                     self.task_manager,

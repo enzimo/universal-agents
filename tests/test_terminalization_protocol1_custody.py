@@ -351,7 +351,8 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
         prior_holder_agent_id=owner_a,
         stop_requested=True,
     )
-    # 2. Custody already closed as terminal STATE_CANCELLED while A had FAILED -> refused (inconsistent terminal state).
+    # 2. F1 (FAO-01): Custody closed as terminal STATE_CANCELLED while this lineage (A) was
+    # holder and A had FAILED -> allowed so restart keeps the task and finishes archiving without reply.
     _seed_custody_row(
         custody_repo,
         team_id=team_id,
@@ -385,11 +386,11 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
     source = SnapshotSource(rows[0].owner_agent_id, rows[0].updated_at, decode_runtime_snapshot(rows[0].runtime_state_json))
     taken = mgr_restart.runtime_snapshot_coordinator._taken_by_other_agents([source], {owner_a})
     assert taken[task_other_closed] == ALREADY_FINISHED
-    assert taken[task_cancelled_vs_failed] == ALREADY_FINISHED
+    assert task_cancelled_vs_failed not in taken
     assert task_claimed_stop_failed not in taken
     assert task_own_cancel not in taken
 
-    # Direct commit of the unfiltered snapshot is rejected by _transfer_task_custody.
+    # Direct commit of the unfiltered snapshot is rejected by _transfer_task_custody (because of task_other_closed).
     with pytest.raises(RuntimeRecoveryConflict, match="no longer claimable in team custody"):
         mgr_restart.runtime_state_store.commit_task_runtime_recovery(
             sources=rows,
@@ -403,11 +404,12 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
             ),
         )
 
-    # Full restore keeps task_claimed_stop_failed and task_own_cancel while filtering out the refused tasks.
+    # Full restore keeps this lineage's tasks (including task_cancelled_vs_failed) while filtering out task_other_closed.
     restored = mgr_restart.restore_runtime_state()
     assert restored is not None
     assert mgr_restart.get_task_info(task_other_closed) is None
-    assert mgr_restart.get_task_info(task_cancelled_vs_failed) is None
+    assert mgr_restart.get_task_info(task_cancelled_vs_failed) is not None
+    assert mgr_restart.get_task_info(task_cancelled_vs_failed).state == ProgressState.FAILED
     assert mgr_restart.get_task_info(task_claimed_stop_failed) is not None
     assert mgr_restart.get_task_info(task_claimed_stop_failed).state == ProgressState.FAILED
     assert mgr_restart.get_task_info(task_own_cancel) is not None
@@ -867,7 +869,8 @@ async def test_c02_awaiting_custody_forced_archive_clock_starts_from_awaiting_cu
         assert agent._send_task_error_response.await_count == 0
 
     rec = mgr.execution_state.terminalization_records["t-bound"]
-    assert rec.first_failed_at == _utc(0)
+    assert rec.awaiting_custody_attempts == MAX_SPACED_TERMINALIZATION_ATTEMPTS - 1
+    assert rec.first_failed_at is None
 
     # 5th spaced pass at >= 300s elapsed from awaiting_custody_since forces archive without replying.
     with caplog.at_level(logging.WARNING):
@@ -1002,6 +1005,7 @@ async def test_c03_crash_between_outbox_send_and_custody_update_never_sends_seco
     )
 
     # Zero duplicate frames published to work.team or work.edge!
+    assert agent2._send_task_error_response.await_count == 1
     assert len(js.published) == 2
     assert mgr2.get_task_info("t-c03") is None
     assert mgr2.get_task_from_db("t-c03")["status"] == ProgressState.FAILED

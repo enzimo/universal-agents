@@ -25,6 +25,7 @@ from custom_agents.task_runtime_state import (
     WorkflowRuntimeState,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import (
+    TERMINALIZED_TASK_STATES,
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
     TaskTerminalizationRecord,
@@ -174,6 +175,20 @@ def _restore_tasks(
                         extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
                                "reason": reason},
                     )
+                elif item.state in TERMINALIZED_TASK_STATES or item.task_id in source.snapshot.terminalization_records:
+                    logger.warning(
+                        "Unarchived terminal snapshot task excluded by recovery policy. "
+                        "event=unarchived_terminal_task_excluded_on_restore task_id=%s "
+                        "source_owner_agent_id=%s state=%s has_record=%s reason=%s",
+                        item.task_id,
+                        source.owner_agent_id,
+                        item.state.value,
+                        item.task_id in source.snapshot.terminalization_records,
+                        reason,
+                        extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": reason, "state": item.state.value,
+                               "has_record": item.task_id in source.snapshot.terminalization_records},
+                    )
                 else:
                     logger.warning(
                         "Snapshot task excluded by recovery policy",
@@ -223,11 +238,23 @@ def _leave_out_orphaned_delegations(
                 left_out.append(LeftOutDelegation(parent_task_id=parent, task_info=tasks.pop(child)))
                 del kept_from[child]
                 changed = True
-                logger.warning(
-                    "Snapshot task excluded by recovery policy",
-                    extra={"task_id": child, "source_owner_agent_id": source.owner_agent_id,
-                           "reason": PARENT_LEFT_OUT, "parent_task_id": parent},
-                )
+                if child in source.snapshot.terminalization_records:
+                    logger.warning(
+                        "Delegated subtask with pending terminalization record left out with excluded parent. "
+                        "event=terminalization_record_dropped_parent_left_out task_id=%s "
+                        "source_owner_agent_id=%s parent_task_id=%s",
+                        child,
+                        source.owner_agent_id,
+                        parent,
+                        extra={"task_id": child, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": PARENT_LEFT_OUT, "parent_task_id": parent},
+                    )
+                else:
+                    logger.warning(
+                        "Snapshot task excluded by recovery policy",
+                        extra={"task_id": child, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": PARENT_LEFT_OUT, "parent_task_id": parent},
+                    )
 
 
 def _from_source(kept_from: dict[str, int], index: int) -> set[str]:

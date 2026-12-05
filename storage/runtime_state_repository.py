@@ -30,13 +30,8 @@ from storage.protocol1_replay_ledger import (
 from storage import task_custody_repository as custody
 from storage.task_custody_repository import TaskCustodyFinished, TaskCustodyRow
 from storage.team_custody_repository import (
-    STATE_CANCELLED,
     STATE_CLAIMED,
-    STATE_COMPLETED,
-    STATE_FAILED,
     STATE_HANDED_BACK,
-    STATE_PARTIAL,
-    STATE_WITHDRAWN,
     TERMINAL_CUSTODY_STATES,
 )
 from storage.runtime_snapshot_layout import (
@@ -68,12 +63,6 @@ from .table_columns import ensure_column
 
 _CLOSED_TEAM_CUSTODY_STATES = TERMINAL_CUSTODY_STATES | frozenset({STATE_HANDED_BACK})
 
-_CONSISTENT_TERMINAL_CUSTODY_STATES: dict[ProgressState, frozenset[str]] = {
-    ProgressState.COMPLETED: frozenset({STATE_COMPLETED, STATE_PARTIAL}),
-    ProgressState.FAILED: frozenset({STATE_FAILED}),
-    ProgressState.CANCELLED: frozenset({STATE_CANCELLED, STATE_WITHDRAWN}),
-}
-
 
 @dataclass(frozen=True)
 class TeamCustodyGuardState:
@@ -94,26 +83,30 @@ def allows_unarchived_terminal_recovery(
 ) -> bool:
     """Whether recovery may keep an unarchived terminal task whose team custody row closed or stopped.
 
-    Shared by ``_transfer_task_custody`` and ``_taken_by_other_agents`` (C01, C13):
-    - The snapshot must carry a terminal ``TaskProgressState`` matching ``TaskTerminalizationRecord.terminal_state``.
+    Shared by ``_transfer_task_custody``, ``_tasks_not_held_by_owner``, and
+    ``_taken_by_other_agents`` (C01, C13, F1):
+    - The snapshot must carry a terminal ``TaskProgressState``. When a
+      ``TaskTerminalizationRecord`` is present, its ``terminal_state`` must match
+      (legacy unarchived terminal tasks without a record are also allowed so neither
+      restart nor ``--fail-runtime-task`` destroys them without archiving).
     - The effective custody holder (``holder_agent_id`` when set, else ``prior_holder_agent_id``)
       must belong to ``allowed_holders`` so another agent's subsequent claim or completion is never overridden.
-    - For terminal custody rows, the custody state must be consistent with ``record_terminal_state``
-      (``failed`` with ``FAILED``, ``completed``/``partial`` with ``COMPLETED``, ``cancelled``/``withdrawn``
-      with ``CANCELLED``).
-    - For an open ``STATE_CLAIMED`` row with ``stop_requested`` held by an allowed holder, ``team_services``
-      still expects the holder's ``task.result`` (including ``FAILED``) to close the row, so any consistent
-      unarchived terminal record is allowed. ``STATE_HANDED_BACK`` and all other mismatches stay refused.
+    - Any terminal custody state (``TERMINAL_CUSTODY_STATES``) is allowed when this lineage
+      was the effective holder (for example a ``FAILED`` task whose row was closed as ``cancelled``
+      by dead-holder stop cleanup), so recovery keeps the task and finishes archiving without a reply.
+    - An open ``STATE_CLAIMED`` row with ``stop_requested`` held by an allowed holder is also
+      allowed because ``team_services`` still expects the holder's ``task.result`` to close the row.
+    - ``STATE_HANDED_BACK``, ``STATE_QUEUED``, and rows held or closed by another agent stay refused.
     """
-    if record_terminal_state not in TERMINALIZED_TASK_STATES:
+    if task_progress_state not in TERMINALIZED_TASK_STATES:
         return False
-    if task_progress_state != record_terminal_state:
+    if record_terminal_state is not None and record_terminal_state != task_progress_state:
         return False
     effective_holder = custody_state.holder_agent_id or custody_state.prior_holder_agent_id
     if not effective_holder or effective_holder not in allowed_holders:
         return False
     if custody_state.state in TERMINAL_CUSTODY_STATES:
-        return custody_state.state in _CONSISTENT_TERMINAL_CUSTODY_STATES[record_terminal_state]
+        return True
     if custody_state.state == STATE_CLAIMED and custody_state.stop_requested:
         return True
     return False
@@ -135,20 +128,25 @@ def _snapshot_terminal_states_from_records(
     task_id: str,
 ) -> tuple[Optional[ProgressState], Optional[ProgressState]]:
     raw_task_json = records.get(("tasks", task_id))
-    raw_rec_json = records.get(("terminalization_records", task_id))
-    if not raw_task_json or not raw_rec_json:
+    if not raw_task_json:
         return None, None
     try:
         task_payload = json.loads(raw_task_json)
-        rec_payload = json.loads(raw_rec_json)
     except (ValueError, TypeError):
         return None, None
-    if not isinstance(task_payload, dict) or not isinstance(rec_payload, dict):
+    if not isinstance(task_payload, dict):
         return None, None
-    return (
-        _parse_progress_state(task_payload.get("state")),
-        _parse_progress_state(rec_payload.get("terminal_state")),
-    )
+    task_state = _parse_progress_state(task_payload.get("state"))
+    raw_rec_json = records.get(("terminalization_records", task_id))
+    if not raw_rec_json:
+        return task_state, None
+    try:
+        rec_payload = json.loads(raw_rec_json)
+    except (ValueError, TypeError):
+        return task_state, None
+    if not isinstance(rec_payload, dict):
+        return task_state, None
+    return task_state, _parse_progress_state(rec_payload.get("terminal_state"))
 
 
 @dataclass

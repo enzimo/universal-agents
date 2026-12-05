@@ -1360,7 +1360,7 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
     ]
     assert len(failed_hist) == 1
     assert len(emitted_events) == 1
-    assert emitted_events[0].get("activity_event_id") == f"activity_terminal_{step1}_failed"
+    assert emitted_events[0].get("activity_event_id") == f"activity_terminal_agent-1::{step1}_failed"
 
     retry_links = [tid for tid in mgr2.plan_state.plan_step_task_links if tid != step1]
     assert len(retry_links) == 1
@@ -1375,7 +1375,7 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
         if e.event_type == ObjectiveEventType.REVIEW_COMPLETED
         and (e.task_id == step1 or (e.details or {}).get("terminal_task_id") == step1)
     ]
-    assert len(reviews) <= 1
+    assert len(reviews) == 1
 
 
 def test_forced_archive_bound_pins_attempt_count_and_spaced_pass_flag(

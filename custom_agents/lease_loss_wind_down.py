@@ -374,6 +374,19 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 for group in (remaining_custody.running, remaining_custody.not_started, remaining_custody.resumable)
                 for info in group
             ]
+            pending_terminal_ids = await agent.task_manager.operations_runtime.run(
+                lambda: [
+                    tid
+                    for tid in getattr(
+                        getattr(agent.task_manager, "execution_state", None),
+                        "terminalization_records",
+                        {},
+                    )
+                    if tid not in agent.task_manager.task_state.subtask_to_parent_map
+                    and tid not in remaining_ids
+                ]
+            )
+            remaining_ids.extend(pending_terminal_ids)
             state.last_remaining_ids = frozenset(remaining_ids)
             inbox = getattr(agent, "deferred_inbox", None)
             remaining_deferred_req_ids = [

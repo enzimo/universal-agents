@@ -2914,6 +2914,12 @@
           "default": null,
           "title": "Archive Id"
         },
+        "awaiting_custody_attempts": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Awaiting Custody Attempts",
+          "type": "integer"
+        },
         "completed_effects": {
           "items": {
             "$ref": "#/$defs/TerminalEffect"
@@ -2938,6 +2944,18 @@
           ],
           "default": null,
           "title": "First Failed At"
+        },
+        "last_awaiting_custody_attempt_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Awaiting Custody Attempt At"
         },
         "last_error": {
           "anyOf": [

@@ -17,7 +17,11 @@ from custom_agents.runtime_snapshot_codec import (
     restore_snapshot_state,
     shallow_clone_workflow_state,
 )
-from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TERMINALIZED_TASK_STATES,
+    TaskSnapshotRecord,
+    decode_runtime_snapshot,
+)
 
 from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
 from custom_agents.task_runtime_state import (
@@ -49,6 +53,18 @@ from storage.team_custody_repository import (
     STATE_HANDED_BACK,
     TERMINAL_CUSTODY_STATES,
 )
+
+
+def _keep_terminal_despite_cancellation_tombstone(
+    item: TaskSnapshotRecord, source: SnapshotSource
+) -> bool:
+    """Keep unarchived terminal tasks across restore/adoption even when a cancellation tombstone exists (F1)."""
+    if item.state not in TERMINALIZED_TASK_STATES:
+        return False
+    rec = source.snapshot.terminalization_records.get(item.task_id)
+    if rec is not None and rec.terminal_state == item.state:
+        return True
+    return item.task_id not in source.snapshot.subtask_to_parent_map
 
 
 def _needs_unnotified_failed_custody(info: Any, terminalization_records: Any) -> bool:
@@ -407,6 +423,7 @@ class RuntimeSnapshotCoordinator:
             cancelled = {
                 item.task_id for source in sources for item in source.snapshot.tasks
                 if self.operations.is_execution_cancelled(item.task_id)
+                and not _keep_terminal_despite_cancellation_tombstone(item, source)
             }
             restored = restore_snapshot_state(
                 sources, cancelled=cancelled, plans_enabled=self.operations.plans_enabled(),
@@ -607,7 +624,9 @@ class RuntimeSnapshotCoordinator:
         cancelled = {
             item.task_id
             for item in source_snapshot.tasks
-            if item.task_id in adopt_tree and self.operations.is_execution_cancelled(item.task_id)
+            if item.task_id in adopt_tree
+            and self.operations.is_execution_cancelled(item.task_id)
+            and not _keep_terminal_despite_cancellation_tombstone(item, source)
         }
         taken_elsewhere = self._taken_by_other_agents([source], {source_row.owner_agent_id})
         excluded: dict[str, str] = {
@@ -687,6 +706,10 @@ class RuntimeSnapshotCoordinator:
                 if custody_token is not None and custody_token >= 1:
                     info.custody_token = int(custody_token)
                 info.takeover_from_agent_id = takeover_from_agent_id
+                adopted_rec = adopted_workflow.execution_state.terminalization_records.get(tid)
+                if adopted_rec is not None:
+                    adopted_rec.awaiting_custody_attempts = 0
+                    adopted_rec.last_awaiting_custody_attempt_at = None
 
         adopted_ids = sorted(adopted_workflow.task_state.tasks)
         adopted_executed_ids = sorted(

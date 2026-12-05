@@ -6451,6 +6451,32 @@ def build_agent_protocol1_work_bridge(
 
         return await finish_terminal_task_without_reply(agent, tid, outcome=outcome)
 
+    async def _on_late_terminal_custody_confirmed(
+        task: Any,
+        header: Any,
+        meta: Any,
+        reason: str,
+        terminal_state: Any,
+        custody_token: int,
+    ) -> None:
+        from custom_messages.enums import ProgressState
+
+        if terminal_state == ProgressState.FAILED and callable(
+            getattr(agent, "_send_task_error_response", None)
+        ):
+            await agent._send_task_error_response(
+                task, header, meta, reason, custody_token=custody_token
+            )
+            return
+        from types import SimpleNamespace
+        from custom_agents.protocol1_custody_runtime import _reply_target_from_task_info
+
+        reply_target, reply_id = _reply_target_from_task_info(
+            SimpleNamespace(task=task, header=header, meta=meta)
+        )
+        if reply_target:
+            await _send_compensating_handback(task.task_id, reply_target, reply_id, custody_token)
+
     async def _on_terminal_result_task_closed(tid: str, refused_message_id: Optional[str]) -> bool:
         from custom_agents.task_terminalization_runtime import handle_terminal_reply_task_closed
 
@@ -6516,6 +6542,7 @@ def build_agent_protocol1_work_bridge(
         on_adopted_task_gone=_on_adopted_task_gone_cb,
         on_adopted_task_draining=_on_adopted_task_draining_cb,
         on_terminal_custody_lost=_on_terminal_custody_lost,
+        on_late_terminal_custody_confirmed=_on_late_terminal_custody_confirmed,
         custody_row_lookup=_lookup_custody_row,
         ack_wait_seconds=ack_wait,
         clock=clock,

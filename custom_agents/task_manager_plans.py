@@ -1658,14 +1658,41 @@ class PlanCoordinator:
         step_task_id: str,
         root_task_id: str,
         timestamp: str,
+        link_completed: bool = False,
     ) -> None:
-        """Finish syncing a follow-up step task created in snapshot state before plan save."""
+        """Finish syncing a follow-up step task created in snapshot state before plan save.
+
+        Never reverts a step from a terminal state (``COMPLETED`` / ``DROPPED``) or points
+        ``current_step_task_id`` at a follow-up task that is already finished or archived (F3).
+        """
         if step_task_id not in step.step_task_ids:
-            step.status = ExecutionPlanItemStatus.IN_PROGRESS
-            step.status_detail = "Internal manager step task is queued."
-            step.current_step_task_id = step_task_id
+            followup_info = self.operations.get_task_info(step_task_id)
+            followup_still_active = (
+                followup_info is not None
+                and followup_info.state
+                not in {
+                    ProgressState.COMPLETED,
+                    ProgressState.FAILED,
+                    ProgressState.CANCELLED,
+                    ProgressState.ABANDONED,
+                }
+                and not link_completed
+            )
+            step_already_terminal = step.status in {
+                ExecutionPlanItemStatus.COMPLETED,
+                ExecutionPlanItemStatus.DROPPED,
+            }
+            step_has_newer_task = (
+                step.current_step_task_id is not None
+                and step.current_step_task_id != step_task_id
+                and step.current_step_task_id in step.step_task_ids
+            )
             step.step_task_ids.append(step_task_id)
-            step.attempt_count = max(int(step.attempt_count or 0), 0) + 1
+            step.attempt_count = max(int(step.attempt_count or 0), len(step.step_task_ids))
+            if followup_still_active and not step_already_terminal and not step_has_newer_task:
+                step.status = ExecutionPlanItemStatus.IN_PROGRESS
+                step.status_detail = "Internal manager step task is queued."
+                step.current_step_task_id = step_task_id
             step.updated_at = timestamp
             plan.updated_at = timestamp
             plan.related_task_ids = self._related_task_ids_for_plan(plan.plan_id, plan)
@@ -1745,6 +1772,7 @@ class PlanCoordinator:
                 step_task_id=other.step_task_id,
                 root_task_id=link.root_task_id,
                 timestamp=timestamp,
+                link_completed=other.completed_at is not None,
             )
             return other.step_task_id
 
@@ -1794,6 +1822,7 @@ class PlanCoordinator:
                 step_task_id=other.step_task_id,
                 root_task_id=link.root_task_id,
                 timestamp=timestamp,
+                link_completed=other.completed_at is not None,
             )
             return other.step_task_id
 
@@ -1887,7 +1916,13 @@ class PlanCoordinator:
             target_step.status != ExecutionPlanItemStatus.COMPLETED
             or target_step.current_step_task_id == step_task_id
             or target_step.result_summary != result_summary
+            or step_task_id not in target_step.step_task_ids
         ):
+            if step_task_id not in target_step.step_task_ids:
+                target_step.step_task_ids.append(step_task_id)
+                target_step.attempt_count = max(
+                    int(target_step.attempt_count or 0), len(target_step.step_task_ids)
+                )
             target_step.status = ExecutionPlanItemStatus.COMPLETED
             target_step.status_detail = "Internal step task completed."
             target_step.result_summary = result_summary
@@ -2052,17 +2087,28 @@ class PlanCoordinator:
             target_step.current_step_task_id is not None
             and target_step.current_step_task_id != step_task_id
         )
+        step_already_terminal = target_step.status in {
+            ExecutionPlanItemStatus.COMPLETED,
+            ExecutionPlanItemStatus.DROPPED,
+        }
         if (
             existing_retry_id is None
             and existing_recovery_id is None
             and existing_resume is None
             and not step_moved_on
+            and not step_already_terminal
             and (
                 target_step.status != ExecutionPlanItemStatus.BLOCKED
                 or target_step.current_step_task_id == step_task_id
                 or target_step.last_failure_policy != selected_policy
+                or step_task_id not in target_step.step_task_ids
             )
         ):
+            if step_task_id not in target_step.step_task_ids:
+                target_step.step_task_ids.append(step_task_id)
+                target_step.attempt_count = max(
+                    int(target_step.attempt_count or 0), len(target_step.step_task_ids)
+                )
             target_step.status = ExecutionPlanItemStatus.BLOCKED
             target_step.status_detail = f"Internal step task ended in {terminal_state.value}."
             target_step.result_summary = result_summary

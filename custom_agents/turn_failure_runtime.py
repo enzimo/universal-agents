@@ -172,6 +172,16 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     now_ts = datetime.now(timezone.utc).isoformat()
     runtime_error = task_runtime_error_message(error)
     resolved_token = valid_custody_token(task_info)
+    if isinstance(error, ProviderLimitExhausted):
+        # Record the typed failure on the stored task before run_fail_task so the
+        # persisted snapshot, archive row, and any retried failure reply all carry it (F14).
+        def _record_provider_failure() -> None:
+            current = agent.task_manager.get_task_info(task_id)
+            if current is not None:
+                current.task = current.task.model_copy(update={"failure": error.failure})
+            task_info.task = task_info.task.model_copy(update={"failure": error.failure})
+
+        await agent.task_manager.operations_runtime.run(_record_provider_failure)
     with failure_reply_in_flight(agent, task_id):
         outcome = await run_fail_task(
             agent,
@@ -181,9 +191,9 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             post_write_event="turn_failure_post_write_error",
             custody_moved_event="turn_ended_after_custody_moved",
         )
-        if outcome.custody_lost:
-            # Recording the failure was the first save since another agent took the
-            # task over: that agent runs it and answers.
+        if outcome.custody_lost or not outcome.terminalized:
+            # Either another agent took the task over or it was already terminalized
+            # concurrently (e.g. cancelled/completed): do not finalize or reply twice.
             return
         await finalize_conversation_turn(
             conversation_store=agent._conversation_store,
@@ -207,9 +217,6 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             custody_moved_event="turn_ended_after_custody_moved",
         )
         failed_task = task_info.task
-        if isinstance(error, ProviderLimitExhausted):
-            # The typed reason travels with the failure, for the requester's trusted code.
-            failed_task = failed_task.model_copy(update={"failure": error.failure})
         await agent._send_task_error_response(
             failed_task, task_info.header, task_info.meta, runtime_error, custody_token=resolved_token
         )

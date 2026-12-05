@@ -3963,7 +3963,16 @@ class TaskManager(
             for sub_id, parent_id in self.task_state.subtask_to_parent_map.items()
             if parent_id == task_id
         ]
+        pending_records = self.execution_state.terminalization_records
         for sub_id in subtasks_to_remove:
+            if sub_id in pending_records:
+                self._logger.warning(
+                    "Forgetting subtask that still holds a pending terminalization record. "
+                    "event=subtask_terminalization_record_dropped_on_parent_forget "
+                    "parent_task_id=%s subtask_id=%s",
+                    task_id,
+                    sub_id,
+                )
             self._forget_task(sub_id)
 
         if task_id in self.task_state.task_to_subtask_list:
@@ -4304,6 +4313,35 @@ def advance_protocol1_custody_sequence(
     return True
 
 
+def can_drop_protocol1_task(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: Optional[int] = None,
+    require_unconfirmed: bool = True,
+    custody_token: Optional[int] = None,
+) -> bool:
+    """Whether ``task_id`` passes Protocol 1 drop guards (unconfirmed, sequence, and token checks)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    if (require_unconfirmed or sequence is None) and not info.awaiting_custody:
+        return False
+    if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
+        return False
+    if custody_token is not None:
+        task_token = getattr(info, "custody_token", None)
+        if (
+            isinstance(task_token, int)
+            and not isinstance(task_token, bool)
+            and task_token >= 1
+            and int(custody_token) < task_token
+        ):
+            return False
+    return True
+
+
 def drop_unconfirmed_protocol1_task(
     task_manager: TaskManager,
     task_id: str,
@@ -4311,6 +4349,7 @@ def drop_unconfirmed_protocol1_task(
     sequence: Optional[int] = None,
     require_unconfirmed: bool = True,
     notify_released: bool = True,
+    custody_token: Optional[int] = None,
 ) -> bool:
     """Drop a local protocol 1 task on ``custody.moved`` or confirmation timeout without archiving it.
 
@@ -4322,12 +4361,16 @@ def drop_unconfirmed_protocol1_task(
     over the delegation records with the saved work (C28).
     """
 
+    if not can_drop_protocol1_task(
+        task_manager,
+        task_id,
+        sequence=sequence,
+        require_unconfirmed=require_unconfirmed,
+        custody_token=custody_token,
+    ):
+        return False
     info = task_manager.task_state.tasks.get(task_id)
-    if info is None or not info.protocol1_custody:
-        return False
-    if (require_unconfirmed or sequence is None) and not info.awaiting_custody:
-        return False
-    if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
+    if info is None:
         return False
     if not require_unconfirmed and not info.awaiting_custody and notify_released:
         notify_task_released(task_manager, task_id)
@@ -4377,6 +4420,12 @@ def mark_protocol1_awaiting_custody(
     info = task_manager.task_state.tasks.get(task_id)
     if info is None:
         return False
+    record = task_manager.execution_state.terminalization_records.get(task_id)
+    prev_record_awaiting = (
+        (record.awaiting_custody_attempts, record.last_awaiting_custody_attempt_at)
+        if record is not None
+        else None
+    )
     prev = (
         info.protocol1_custody,
         info.awaiting_custody,
@@ -4391,6 +4440,9 @@ def mark_protocol1_awaiting_custody(
         info.custody_token = int(custody_token)
     if takeover_from_agent_id is not None:
         info.takeover_from_agent_id = str(takeover_from_agent_id).strip() or None
+    if record is not None:
+        record.awaiting_custody_attempts = 0
+        record.last_awaiting_custody_attempt_at = None
     try:
         task_manager._persist_runtime_state(task_id=task_id)
     except Exception:
@@ -4401,6 +4453,10 @@ def mark_protocol1_awaiting_custody(
             info.custody_token,
             info.takeover_from_agent_id,
         ) = prev
+        if record is not None and prev_record_awaiting is not None:
+            record.awaiting_custody_attempts, record.last_awaiting_custody_attempt_at = (
+                prev_record_awaiting
+            )
         raise
     return True
 

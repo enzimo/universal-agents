@@ -362,7 +362,7 @@ async def _fail_subtask_and_reconcile_parent(
             custody_moved_event="subtask_failure_parent_custody_moved",
             turn_finalized=True,
         )
-        if outcome.custody_lost:
+        if outcome.custody_lost or not outcome.terminalized:
             return
         await self._send_task_error_response(
             parent_task_info.task,
@@ -1259,7 +1259,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 post_write_event="task_query_timeout_fail_post_write_error",
                 custody_moved_event="task_query_timeout_custody_moved",
             )
-            if outcome.custody_lost:
+            if outcome.custody_lost or not outcome.terminalized:
                 continue
             await finalize_conversation_turn(
                 conversation_store=self._conversation_store,

@@ -288,8 +288,18 @@ async def holds_work(agent: Any) -> bool:
 
 
 def _unfinished_task_ids(task_manager: Any) -> list[str]:
-    """Tasks this agent runs and has not finished; the records of subtasks it delegated are not its own work."""
+    """Tasks this agent runs and has not finished; pending terminalization records also count as held work (F6)."""
 
     delegated_out = set(task_manager.task_state.subtask_to_parent_map)
-    return [info.task.task_id for info in task_manager.list_task_infos()
-            if info.task.task_id not in delegated_out and not task_manager.is_terminal_state(info.state)]
+    execution_state = getattr(task_manager, "execution_state", None)
+    pending_records = getattr(execution_state, "terminalization_records", None)
+    pending_record_ids = set(pending_records) if isinstance(pending_records, dict) else set()
+    return [
+        info.task.task_id
+        for info in task_manager.list_task_infos()
+        if info.task.task_id not in delegated_out
+        and (
+            not task_manager.is_terminal_state(info.state)
+            or info.task.task_id in pending_record_ids
+        )
+    ]

@@ -49,29 +49,39 @@ def valid_custody_token(task_info: Any) -> int | None:
     return None
 
 
-def _in_flight_failure_replies(agent: Any) -> set[str]:
+def _in_flight_failure_replies(agent: Any) -> frozenset[str]:
     in_flight = getattr(agent, "_in_flight_failure_reply_task_ids", None)
+    if isinstance(in_flight, dict):
+        return frozenset(tid for tid, count in in_flight.items() if count > 0)
     if isinstance(in_flight, set):
-        return in_flight
-    return set()
+        return frozenset(in_flight)
+    return frozenset()
 
 
 @contextmanager
 def failure_reply_in_flight(agent: Any, task_id: str) -> Iterator[None]:
-    """Mark ``task_id`` as currently sending a failure reply so periodic sweeps do not race it."""
+    """Mark ``task_id`` as currently sending a failure reply so periodic sweeps do not race it.
+
+    Reference-counted per ``task_id`` so an overlapping caller exiting the guard
+    never clears another in-flight caller's protection (F7).
+    """
     in_flight = getattr(agent, "_in_flight_failure_reply_task_ids", None)
-    if not isinstance(in_flight, set):
-        in_flight = set()
+    if not isinstance(in_flight, dict):
+        in_flight = {tid: 1 for tid in in_flight} if isinstance(in_flight, set) else {}
         try:
             setattr(agent, "_in_flight_failure_reply_task_ids", in_flight)
         except Exception:
             yield
             return
-    in_flight.add(task_id)
+    in_flight[task_id] = in_flight.get(task_id, 0) + 1
     try:
         yield
     finally:
-        in_flight.discard(task_id)
+        remaining = in_flight.get(task_id, 0) - 1
+        if remaining > 0:
+            in_flight[task_id] = remaining
+        else:
+            in_flight.pop(task_id, None)
 
 
 def _task_left_without_transition(manager: Any, task_id: str) -> bool:
@@ -707,8 +717,14 @@ def _next_terminalization_retry_delay(manager: Any, now_dt: datetime) -> float |
     if not isinstance(records, dict) or not records:
         return None
     earliest_remaining: float | None = None
-    for record in records.values():
-        anchor = record.last_spaced_attempt_at or record.first_failed_at
+    for task_id, record in records.items():
+        task_info = manager.get_task_info(task_id)
+        if task_info is not None and getattr(task_info, "awaiting_custody", False):
+            anchor = record.last_awaiting_custody_attempt_at or getattr(
+                task_info, "awaiting_custody_since", None
+            )
+        else:
+            anchor = record.last_spaced_attempt_at or record.first_failed_at
         if not anchor:
             return 1.0
         try:
@@ -860,6 +876,23 @@ async def _notify_single_failed_candidate(
             finish_archive=False,
         )
         return
+    is_cancelled_fn = getattr(manager, "is_execution_cancelled", None)
+    if callable(is_cancelled_fn) and await manager.operations_runtime.run(
+        is_cancelled_fn, task_id
+    ):
+        logger.info(
+            "Skipping recovered failure reply because task has a durable cancellation tombstone. "
+            "event=recovered_failed_already_cancelled task_id=%s agent_id=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+        )
+        await mark_requester_notified_best_effort(
+            agent,
+            manager,
+            task_id,
+            finish_archive=False,
+        )
+        return
     if not turn_finalized:
         await _finalize_recovered_failed_turn(agent, manager, task_info)
     if not callable(send_error):
@@ -985,6 +1018,27 @@ async def finish_unarchived_terminal_tasks(
             send_error=send_error,
         )
 
+    def _snapshot_awaiting_terminal_meta() -> dict[str, tuple[Any, Any, Any, str, Any, int, int]]:
+        execution_state = getattr(manager, "execution_state", None)
+        records = getattr(execution_state, "terminalization_records", None)
+        if not isinstance(records, dict):
+            return {}
+        captured: dict[str, tuple[Any, Any, Any, str, Any, int, int]] = {}
+        for tid, rec in records.items():
+            info = manager.get_task_info(tid)
+            if info is not None and getattr(info, "awaiting_custody", False):
+                captured[tid] = (
+                    info.task,
+                    info.header,
+                    info.meta,
+                    rec.reason or "Task failed before custody confirmation arrived.",
+                    rec.terminal_state,
+                    int(getattr(info, "custody_sequence", 0) or 0),
+                    int(getattr(info, "custody_token", 0) or 0),
+                )
+        return captured
+
+    awaiting_snapshot = await run_ops(_snapshot_awaiting_terminal_meta)
     results = list(
         await run_ops(
             partial(
@@ -996,6 +1050,40 @@ async def finish_unarchived_terminal_tasks(
             )
         )
     )
+    if awaiting_snapshot:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
+            agent, "_protocol1_custody_coordinator", None
+        )
+        record_archived_fn = getattr(
+            custody_coord, "record_terminal_awaiting_custody_archived", None
+        )
+        if callable(record_archived_fn):
+            for res in results:
+                if getattr(res, "archived", False) and getattr(
+                    res, "awaiting_custody_timed_out", False
+                ):
+                    meta_tuple = awaiting_snapshot.get(res.task_id)
+                    if meta_tuple is not None:
+                        (
+                            t_obj,
+                            t_hdr,
+                            t_meta,
+                            t_reason,
+                            t_state,
+                            t_seq,
+                            t_tok,
+                        ) = meta_tuple
+                        record_archived_fn(
+                            res.task_id,
+                            task=t_obj,
+                            header=t_hdr,
+                            meta=t_meta,
+                            reason=t_reason,
+                            terminal_state=t_state,
+                            sequence=t_seq if t_seq > 0 else None,
+                            custody_token=t_tok,
+                        )
     await _schedule_terminal_aar_batches(agent, results)
 
     if wake and results:

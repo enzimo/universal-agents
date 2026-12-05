@@ -100,7 +100,7 @@ async def fail_recovered_executing_task(
             custody_moved_event="stale_recovery_custody_moved",
             turn_finalized=True,
         )
-        if outcome.custody_lost:
+        if outcome.custody_lost or not outcome.terminalized:
             return
         try:
             error_kwargs: dict[str, Any] = {}
@@ -274,7 +274,7 @@ async def discard_runtime_state_for_team_change(
                 custody_moved_event="team_change_discard_custody_moved",
                 turn_finalized=True,
             )
-            if outcome.custody_lost:
+            if outcome.custody_lost or not outcome.terminalized:
                 continue
             try:
                 await agent._send_task_error_response(
@@ -1583,6 +1583,13 @@ async def prepare_protocol1_takeover_tasks(
                 )
                 continue
             continue
+
+        if has_terminal_record and callable(getattr(agent.task_manager, "is_execution_cancelled", None)):
+            if await agent.task_manager.operations_runtime.run(
+                agent.task_manager.is_execution_cancelled, task_id
+            ):
+                await finish_terminal_task_without_reply(agent, task_id, outcome="execution_cancelled")
+                continue
 
         held_by_self = bool(
             custody_row is not None
