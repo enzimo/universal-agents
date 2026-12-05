@@ -1012,9 +1012,13 @@ def _retry_setup_access_steps(agent: Any, task_id: str, *, work_ids: Sequence[st
 
 
 def _withdraw_predecessor_waiting_requests(
-    agent: Any, task_id: str, *, keep_request_ids: frozenset[str]
-) -> None:
-    """Withdraw waiting requests still owned by a previous holder once custody confirms here.
+    agent: Any,
+    task_id: str,
+    *,
+    keep_request_ids: frozenset[str],
+    trigger: str = "confirm",
+) -> int:
+    """Withdraw waiting requests still owned by a previous holder while ``agent`` holds custody.
 
     Runs only when ``team_services_task_custody`` explicitly names ``agent`` as
     the active ``STATE_CLAIMED`` holder. Never touches this agent's own
@@ -1023,24 +1027,33 @@ def _withdraw_predecessor_waiting_requests(
     """
 
     if not authoritatively_holds_custody(agent, task_id):
-        return
+        return 0
     try:
         requests = runtime_requests(agent)
         store = requests.service.store
         waiting_by_task = getattr(store, "waiting_for_task_id", None)
         if not callable(waiting_by_task):
-            return
+            logger.warning(
+                "Access store does not implement waiting_for_task_id; skipping predecessor request cleanup. "
+                "event=access_request_predecessor_lookup_unsupported task_id=%s agent_id=%s store_type=%s",
+                task_id,
+                agent.id,
+                type(store).__name__,
+            )
+            return 0
         waiting = waiting_by_task(agent.team_id, task_id)
     except AuthorizationOff:
-        return
+        return 0
     except Exception:  # noqa: BLE001 - custody stays confirmed
         logger.exception(
-            "Could not look up predecessor access requests on custody confirmation. "
-            "event=access_request_lookup_failed task_id=%s agent_id=%s",
+            "Could not look up predecessor access requests during %s cleanup. "
+            "event=access_request_lookup_failed task_id=%s agent_id=%s trigger=%s",
+            trigger,
             task_id,
             agent.id,
+            trigger,
         )
-        return
+        return 0
     stale = [
         request
         for request in waiting
@@ -1072,20 +1085,47 @@ def _withdraw_predecessor_waiting_requests(
             )
         except Exception:  # noqa: BLE001 - continue cleaning up remaining predecessor requests
             logger.exception(
-                "Could not withdraw a predecessor access request on custody confirmation. "
-                "event=access_request_withdraw_failed task_id=%s request_id=%s",
+                "Could not withdraw a predecessor access request during %s cleanup. "
+                "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=%s",
+                trigger,
                 task_id,
                 request.request_id,
+                trigger,
             )
     if withdrawn_count:
         logger.info(
-            "Withdrew stale predecessor access requests after custody confirmation. "
-            "event=access_requests_predecessor_withdrawn_on_confirm task_id=%s agent_id=%s count=%s",
+            "Withdrew stale predecessor access requests for an authoritatively held task. "
+            "event=access_requests_predecessor_withdrawn trigger=%s task_id=%s agent_id=%s count=%s",
+            trigger,
             task_id,
             agent.id,
             withdrawn_count,
         )
         _retry_setup_access_steps(agent, task_id, work_ids=withdrawn_work_ids)
+    return withdrawn_count
+
+
+def withdraw_predecessor_waiting_requests_for_task(
+    agent: Any, task_id: str, *, trigger: str = "recovery"
+) -> int:
+    """Withdraw waiting requests still owned by another holder on ``task_id`` while ``agent`` holds custody.
+
+    Fails closed when ``agent`` does not authoritatively hold custody or when an
+    adopted blocker or setup run cannot be resolved cleanly, so live adopted
+    waits are never withdrawn. Called both on first custody confirmation and
+    from periodic access-wait recovery so a late request submitted by a stale
+    holder after confirmation is still withdrawn.
+    """
+
+    adopted_ids, blocker_ok = _adopted_task_request_ids(agent, task_id)
+    if not blocker_ok:
+        return 0
+    return _withdraw_predecessor_waiting_requests(
+        agent,
+        task_id,
+        keep_request_ids=frozenset(adopted_ids),
+        trigger=trigger,
+    )
 
 
 def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
@@ -1123,7 +1163,12 @@ def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
                     ",".join(moved),
                 )
     if blocker_ok:
-        _withdraw_predecessor_waiting_requests(agent, task_id, keep_request_ids=frozenset(adopted_ids))
+        _withdraw_predecessor_waiting_requests(
+            agent,
+            task_id,
+            keep_request_ids=frozenset(adopted_ids),
+            trigger="confirm",
+        )
 
 
 def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None) -> None:
@@ -1374,4 +1419,5 @@ __all__ = [
     "verified_context_id",
     "verified_meta_person_id",
     "verified_task_context",
+    "withdraw_predecessor_waiting_requests_for_task",
 ]

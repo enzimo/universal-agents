@@ -8966,10 +8966,14 @@ apply on `release/0.10`:
   `apply_change`, while periodic recovery also rebinds and checks fail-closed
   `holds_task_custody`). When a verified current holder
   (`authoritatively_holds_custody`) confirms custody with no adopted blocker
-  for a predecessor's waiting request, it withdraws stale predecessor waiting
-  requests on that task with `CUSTODY_MOVE_WITHDRAWAL_REASON` (guarded per
-  target on `expected_requester_agent_id`), so a dead or unresponsive old
-  holder cannot strand an Inbox card.
+  for a predecessor's waiting request — and again on each periodic
+  `access_request_runtime.resume_decided_access_waits` pass via
+  `withdraw_predecessor_waiting_requests_for_task` — it withdraws stale
+  predecessor waiting requests on that task with
+  `CUSTODY_MOVE_WITHDRAWAL_REASON` (guarded per target on
+  `expected_requester_agent_id`), so a dead or unresponsive old holder (even
+  one that submits a request mid-turn after confirmation before dying) cannot
+  strand an Inbox card.
 - **Explicit reassignment (`custody.moved` with reason `reassigned`, emitted by
   `team_services.custody_operations.CustodyOperations` on a gateway
   `custody.decide` `reassign` command; no gateway caller sends `reassign` yet

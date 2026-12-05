@@ -32,7 +32,7 @@ from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
-from access_control.requests import AccessRequests
+from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from custom_agents import access_request_runtime, access_runtime, tool_setup_run_runtime
 from custom_agents.access_workflows import (
     OUTCOME_TASK_MOVED,
@@ -3241,3 +3241,162 @@ async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_
         == "confirmed"
     )
     assert calls == ["task-f12"]
+
+
+@pytest.mark.asyncio
+async def test_c11_periodic_recovery_withdraws_late_stale_holder_request_and_spares_adopted(
+    tmp_path: Path,
+) -> None:
+    """C11: A request a stale holder submits after the new holder's one-time confirmation is withdrawn on periodic recovery."""
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    db_path = tmp_path / "c11_periodic_predecessor_cleanup.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    repo, requests, cedar = _make_requests(db_path)
+    custody_repo = TeamCustodyRepository(storage)
+    try:
+        task_id = "task-c11-late"
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="worker-d")
+        agent_d, tm_d, tok_d = _make_agent(
+            db_path, agent_id="worker-d", task_id=task_id, awaiting_custody=True
+        )
+        coord_d = Protocol1CustodyCoordinator(
+            agent_id=agent_d.id, task_manager=tm_d, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+
+        # 1. New holder D confirms custody while old holder B has not submitted any request yet.
+        assert (
+            await coord_d.handle_custody_confirmed(
+                DecodedCustodyConfirmed(
+                    task_id=task_id,
+                    custody_token=2,
+                    sequence=2,
+                    reason="reassigned",
+                    custody_window={"renewed_by": "host_record", "seconds": 300},
+                    authority_token=None,
+                    authority_token_record=None,
+                    authority_person_ref=None,
+                    authority_root_task_id=None,
+                    access_list=None,
+                ),
+                SimpleNamespace(authority=None),
+                host_connection_class="connected",
+            )
+            == "confirmed"
+        )
+
+        # 2. Stale holder B finishes its mid-turn request_access AFTER D's confirmation, then dies
+        # without processing custody.moved.
+        late_r1 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-b",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=tok_d.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="late stale-holder request",
+            task_id=task_id,
+        ).request
+        assert late_r1 is not None and late_r1.status is AccessRequestStatus.WAITING
+
+        # Also create an active request owned by D itself to verify D's own request is spared.
+        own_r2 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-d",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=tok_d.bound_to.id,
+            ),
+            person=PERSON,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="current holder request",
+            task_id=task_id,
+        ).request
+        assert own_r2 is not None and own_r2.status is AccessRequestStatus.WAITING
+
+        # 3. Periodic recovery on D (even with no ACCESS_REQUEST_BLOCKER on D) withdraws B's late R1
+        # as CUSTODY_MOVE_WITHDRAWAL_REASON and spares D's own R2.
+        resumed = await access_request_runtime.resume_decided_access_waits(agent_d, now=100.0)
+        assert resumed == 0
+        late_after = repo.get_request(late_r1.request_id)
+        own_after = repo.get_request(own_r2.request_id)
+        assert late_after is not None
+        assert late_after.status is AccessRequestStatus.WITHDRAWN
+        assert late_after.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+        assert own_after is not None and own_after.status is AccessRequestStatus.WAITING
+
+        # 4. Verify an adopted request named by D's blocker is also spared during periodic cleanup.
+        adopted_req = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-prior",
+                agent_type="PersonalAdminAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=tok_d.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="adopted blocker wait",
+            task_id=task_id,
+        ).request
+        assert adopted_req is not None
+        record_human_interaction_blocker(
+            tm_d,
+            task_id,
+            {
+                "kind": ACCESS_REQUEST_BLOCKER,
+                "access_request_id": adopted_req.request_id,
+                "access_request_ids": [adopted_req.request_id],
+            },
+        )
+        assert await access_request_runtime.resume_decided_access_waits(agent_d, now=200.0) == 0
+        adopted_after = repo.get_request(adopted_req.request_id)
+        assert adopted_after is not None and adopted_after.status is AccessRequestStatus.WAITING
+    finally:
+        cedar.close()
+
+
+def test_c12_missing_callback_and_predecessor_lookup_guards_log_warnings(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C12: Missing _task_custody_confirmed_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
+    from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
+
+    with caplog.at_level(logging.WARNING):
+        add_task_custody_confirmed_callback(SimpleNamespace(agent_id="agent-stub"), lambda _tid: None)
+    assert any("event=task_custody_confirmed_callback_unsupported" in rec.getMessage() for rec in caplog.records)
+
+    db_path = tmp_path / "c12_missing_lookup.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    task_id = "task-c12-store"
+    _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="worker-c12")
+    agent, _tm, _tok = _make_agent(db_path, agent_id="worker-c12", task_id=task_id, awaiting_custody=False)
+    monkeypatch.setattr(
+        access_runtime,
+        "runtime_requests",
+        lambda _agent: SimpleNamespace(service=SimpleNamespace(store=SimpleNamespace())),
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        withdrawn = access_runtime.withdraw_predecessor_waiting_requests_for_task(agent, task_id, trigger="recovery")
+    assert withdrawn == 0
+    assert any(
+        "event=access_request_predecessor_lookup_unsupported" in rec.getMessage()
+        and f"task_id={task_id}" in rec.getMessage()
+        and "agent_id=worker-c12" in rec.getMessage()
+        for rec in caplog.records
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
@@ -433,11 +434,21 @@ class SolutionVariationCoordinatorOperations:
     get_task_plan_id: GetTaskPlanIdOperation
 
 
+logger = logging.getLogger(__name__)
+
+
 def add_task_custody_confirmed_callback(task_manager: Any, callback: Callable[[str], None]) -> None:
     """Register one in-process callback on ``TaskManager._task_custody_confirmed_callbacks``."""
 
     callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None)
     if callbacks is None:
+        logger.warning(
+            "Task manager does not declare _task_custody_confirmed_callbacks; "
+            "skipping custody-confirmed callback registration. "
+            "event=task_custody_confirmed_callback_unsupported task_manager_type=%s agent_id=%s",
+            type(task_manager).__name__,
+            getattr(task_manager, "agent_id", None),
+        )
         return
     if callback not in callbacks:
         callbacks.append(callback)

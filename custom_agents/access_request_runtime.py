@@ -22,8 +22,11 @@ asking the requester (``ACCESS_REQUEST_INTERRUPT_KIND``). This module:
   on the agent's scheduler pass): an agent's id is new after every restart, and
   a restarted agent of the same type takes over its predecessor's waiting tasks
   (``runtime_recovery``). The check points the task's requests at this agent
-  (``AccessRepository.rebind_requests``) so later notices arrive, and resumes
-  the task when its requests are already decided. A notice and the check may
+  (``AccessRepository.rebind_requests``) so later notices arrive, resumes
+  the task when its requests are already decided, and repeats predecessor
+  waiting-request cleanup (``withdraw_predecessor_waiting_requests_for_task``)
+  for authoritatively held tasks so a late request submitted by a stale holder
+  after custody confirmation cannot strand a card. A notice and the check may
   both see one decision; the second finds no blocker and does nothing.
 
 A request belongs to an agent type and a task, not to one process: the
@@ -590,6 +593,17 @@ def _access_waits(agent: Any) -> list[tuple[str, list[str]]]:
     return waits
 
 
+def _unfinished_confirmed_task_ids(agent: Any) -> list[str]:
+    """This agent's unfinished tasks whose custody confirmation has already cleared."""
+
+    manager = agent.task_manager
+    return [
+        info.task.task_id
+        for info in manager.list_task_infos()
+        if not manager.is_terminal_state(info.state) and not getattr(info, "awaiting_custody", False)
+    ]
+
+
 def _settle_requests(
     agent: Any, task_id: str, request_ids: list[str]
 ) -> tuple[list[AccessRequestV1], list[str]]:
@@ -608,12 +622,17 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
     """Resume this agent's tasks whose access requests were decided without a notice reaching it.
 
     Runs on every scheduler pass, at most every ``DECIDED_ACCESS_CHECK_SECONDS``
-    (see module docstring). Returns how many tasks it resumed.
+    (see module docstring). Also withdraws any stale predecessor waiting
+    requests still bound to an earlier holder on tasks this agent
+    authoritatively holds. Returns how many tasks it resumed.
     """
 
     import time
 
-    from custom_agents.access_runtime import AuthorizationOff
+    from custom_agents.access_runtime import (
+        AuthorizationOff,
+        withdraw_predecessor_waiting_requests_for_task,
+    )
 
     moment = time.monotonic() if now is None else now
     if moment < getattr(agent, "_decided_access_check_after", 0.0):
@@ -628,6 +647,8 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
             resumed += await _resume_if_decided(agent, task_id, request_ids)
         except AuthorizationOff:
             return resumed
+    for task_id in await run(partial(_unfinished_confirmed_task_ids, agent)):
+        await run(partial(withdraw_predecessor_waiting_requests_for_task, agent, task_id, trigger="recovery"))
     return resumed
 
 
