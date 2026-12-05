@@ -290,6 +290,7 @@ class TaskTerminalizationRecord(SnapshotRecord):
     failed_attempts: NonnegativeCount = 0
     first_failed_at: Optional[str] = None
     last_spaced_attempt_at: Optional[str] = None
+    turn_finalized: bool = False
     requester_notified: bool = False
     last_error: Optional[str] = None
 

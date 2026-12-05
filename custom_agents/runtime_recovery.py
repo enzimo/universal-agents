@@ -75,6 +75,7 @@ async def fail_recovered_executing_task(
             now_ts,
             post_write_event="stale_recovery_fail_post_write_error",
             custody_moved_event="stale_recovery_custody_moved",
+            turn_finalized=True,
         )
         if outcome.custody_lost:
             return
@@ -201,6 +202,7 @@ async def discard_runtime_state_for_team_change(
                 now_ts,
                 post_write_event="team_change_discard_fail_post_write_error",
                 custody_moved_event="team_change_discard_custody_moved",
+                turn_finalized=True,
             )
             if outcome.custody_lost:
                 continue

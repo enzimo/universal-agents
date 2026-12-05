@@ -19,6 +19,7 @@ from custom_agents.lease_loss_wind_down import may_start_next_task
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_terminalization_runtime import (
     mark_requester_notified_best_effort,
+    mark_turn_finalized_best_effort,
     run_fail_task,
 )
 from custom_agents.delegated_work_runtime import send_task_claim
@@ -760,6 +761,13 @@ async def _handle_secure_credential_collection_result(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
+            if not outcome.custody_lost:
+                await mark_turn_finalized_best_effort(
+                    self,
+                    self.task_manager,
+                    parent_task_id,
+                    custody_moved_event="credential_result_fail_custody_moved",
+                )
         self._logger.info(
             "[%s] Handled %s result %s status=%s as terminal task response for parent_task_id=%s.",
             self.id,

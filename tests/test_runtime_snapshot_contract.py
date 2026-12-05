@@ -103,6 +103,7 @@ def test_terminalization_record_round_trips_through_snapshot():
             "failed_attempts": 2,
             "first_failed_at": "2026-12-05T00:00:01+00:00",
             "last_spaced_attempt_at": "2026-12-05T00:01:01+00:00",
+            "turn_finalized": True,
             "requester_notified": True,
             "last_error": "RuntimeError: disk full",
         }
@@ -115,5 +116,6 @@ def test_terminalization_record_round_trips_through_snapshot():
     assert rec.terminal_state.value == "failed"
     assert rec.completed_effects == [TerminalEffect.TRACKING_AND_CALLBACKS, TerminalEffect.ERRORS]
     assert rec.failed_attempts == 2
+    assert rec.turn_finalized is True
     assert rec.requester_notified is True
     assert rec.last_error == "RuntimeError: disk full"

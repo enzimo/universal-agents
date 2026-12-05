@@ -934,6 +934,7 @@ class TaskManagerTerminalizationMixin:
         review_objective: bool = True,
         defer_archive_until_notified: bool = False,
         requester_notified: bool = False,
+        turn_finalized: bool = False,
     ) -> Optional[TerminalizationResult]:
         task_info = self.get_task_info(task_id)
         if not task_info:
@@ -956,6 +957,7 @@ class TaskManagerTerminalizationMixin:
             timestamp=timestamp,
             review_objective=review_objective,
             objective_id=objective_id,
+            turn_finalized=bool(turn_finalized),
             requester_notified=bool(requester_notified),
         )
         previous_record = self.execution_state.terminalization_records.get(task_id)
@@ -1005,6 +1007,7 @@ class TaskManagerTerminalizationMixin:
         *,
         defer_archive_until_notified: bool = False,
         requester_notified: bool = False,
+        turn_finalized: bool = False,
     ) -> bool:
         """Mark a task failed and emit terminal effects after a successful CAS."""
         result = self._transition_and_terminalize(
@@ -1015,6 +1018,7 @@ class TaskManagerTerminalizationMixin:
             review_objective=True,
             defer_archive_until_notified=defer_archive_until_notified,
             requester_notified=requester_notified,
+            turn_finalized=turn_finalized,
         )
         return result is not None
 
@@ -1180,6 +1184,18 @@ class TaskManagerTerminalizationMixin:
                 )
             )
         return results
+
+    def mark_terminal_turn_finalized(self, task_id: str) -> None:
+        """Record that conversation/context turn finalization ran for an unarchived terminal task.
+
+        No-op on the happy path where the task and its record are already
+        archived and removed from memory (C17).
+        """
+        record = self.execution_state.terminalization_records.get(task_id)
+        if record is None or record.turn_finalized:
+            return
+        record.turn_finalized = True
+        self._persist_terminalization_record(record, context="turn_finalized")
 
     def mark_terminal_requester_notified(self, task_id: str) -> None:
         """Record that the requester was notified for an unarchived terminal task.

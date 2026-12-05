@@ -205,7 +205,9 @@ sides of every action: **the agent side and the person the task works for.**
   `custom_agents.task_terminalization_runtime` (with synchronous manager-side
   helpers in `custom_agents.task_manager_terminalization`), keep `FAILED` tasks
   whose requester expects a reply unarchived until `requester_notified` is saved
-  (bounded by the spaced retry limit), and finish archival once the reply is
+  (bounded by the spaced retry limit), record `turn_finalized` so retried failure
+  replies do not re-run conversation finalization or context `after_turn` hooks,
+  and finish archival once the reply is
   recorded; startup recovery (before re-queuing waiting roots) and periodic
   scheduler passes send any pending failure replies and finish remaining records
   without touching terminal delegated subtasks held by a live parent. Workers

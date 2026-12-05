@@ -529,11 +529,16 @@ class PlanCoordinator:
             plan.recovery_task_ids.append(recovery_task_id)
         plan.source_task_id = task_id
         plan.updated_at = now_ts
-        self._require_save_plan(
-            plan,
-            context=f"record_plan_action:{action.action_type.value}",
-            emit_activity=False,
-        )
+        try:
+            self.plan_repository.save_plan(plan)
+        except Exception as exc:
+            self._logger.error(
+                "Failed to persist plan action %s for task %s: %s",
+                action.action_id,
+                task_id,
+                exc,
+            )
+            return None
 
         history_summary = f"Plan action `{action.action_type.value}` recorded: {action.summary}"
         history_details = {
@@ -752,20 +757,19 @@ class PlanCoordinator:
             **unresolved,
         }
 
-    def _save_plan(self, plan: PlanRecord, *, emit_activity: bool = True) -> bool:
+    def _save_plan(self, plan: PlanRecord) -> bool:
         try:
             if plan.objective_id:
                 self.objective_state.plan_to_objective_id[plan.plan_id] = plan.objective_id
             self.plan_repository.save_plan(plan)
-            if emit_activity:
-                self.operations.emit_activity(
-                    activity_type=TaskActivityType.PLAN_UPDATED,
-                    stage=TaskActivityStage.PLANNING,
-                    task_id=plan.active_execution_task_id or plan.root_task_id,
-                    summary="Objective plan snapshot updated.",
-                    user_visible=True,
-                    details={"plan": plan.model_dump(mode="json")},
-                )
+            self.operations.emit_activity(
+                activity_type=TaskActivityType.PLAN_UPDATED,
+                stage=TaskActivityStage.PLANNING,
+                task_id=plan.active_execution_task_id or plan.root_task_id,
+                summary="Objective plan snapshot updated.",
+                user_visible=True,
+                details={"plan": plan.model_dump(mode="json")},
+            )
             return True
         except Exception as exc:
             self._logger.error("Failed to persist plan %s: %s", plan.plan_id, exc)
@@ -1396,11 +1400,8 @@ class PlanCoordinator:
                 return True
         return False
 
-    def _require_save_plan(
-        self, plan: PlanRecord, *, context: str, emit_activity: bool = True
-    ) -> None:
-        saved = self._save_plan(plan) if emit_activity else self._save_plan(plan, emit_activity=False)
-        if not saved:
+    def _require_save_plan(self, plan: PlanRecord, *, context: str) -> None:
+        if not self._save_plan(plan):
             raise RuntimeError(f"Failed to persist plan {plan.plan_id} during {context}.")
 
     def _require_plan_action(

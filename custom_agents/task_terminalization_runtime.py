@@ -81,6 +81,55 @@ def is_terminal_requester_notified(manager: Any, task_id: str) -> bool:
     return bool(record is not None and record.requester_notified)
 
 
+def is_terminal_turn_finalized(manager: Any, task_id: str) -> bool:
+    """Whether an unarchived terminal task already finalized its conversation and context turn."""
+    execution_state = getattr(manager, "execution_state", None)
+    records = getattr(execution_state, "terminalization_records", None)
+    if not isinstance(records, dict):
+        return False
+    record = records.get(task_id)
+    return bool(record is not None and record.turn_finalized)
+
+
+async def mark_turn_finalized_best_effort(
+    agent: Any,
+    manager: Any,
+    task_id: str,
+    *,
+    custody_moved_event: str | None = None,
+) -> None:
+    """Persist ``turn_finalized=True`` when the failed task is still unarchived (C17)."""
+    mark = getattr(manager, "mark_terminal_turn_finalized", None)
+    if not callable(mark):
+        return
+    run_ops = manager.operations_runtime.run
+    try:
+        await run_ops(mark, task_id)
+    except asyncio.CancelledError:
+        raise
+    except RuntimeCustodyLost as exc:
+        if custody_moved(agent, task_id, exc):
+            if custody_moved_event:
+                logger.warning(
+                    "Another agent took over a task while marking turn_finalized. "
+                    "event=%s task_id=%s agent_id=%s error_type=%s",
+                    custody_moved_event,
+                    task_id,
+                    getattr(agent, "id", "-"),
+                    type(exc).__name__,
+                )
+            return
+        raise
+    except Exception as exc:  # noqa: BLE001 - turn already finalized
+        logger.warning(
+            "Conversation turn was finalized for a failed task, but marking turn_finalized raised. "
+            "event=terminal_turn_finalized_mark_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+
+
 async def mark_requester_notified_best_effort(
     agent: Any,
     manager: Any,
@@ -304,6 +353,7 @@ async def run_fail_task(
     custody_moved_event: str,
     defer_archive_until_notified: bool = True,
     requester_notified: bool = False,
+    turn_finalized: bool = False,
 ) -> TerminalizationOutcome:
     """Call ``agent.task_manager.fail_task`` with post-save recovery and custody handling."""
     manager = agent.task_manager
@@ -318,6 +368,7 @@ async def run_fail_task(
                     timestamp,
                     defer_archive_until_notified=defer_archive_until_notified,
                     requester_notified=requester_notified,
+                    turn_finalized=turn_finalized,
                 )
             )
         )
@@ -466,14 +517,14 @@ def _pending_failed_notification_candidates(
     spaced_pass: bool = False,
     now_ts: str | None = None,
     exclude_task_ids: Collection[str] = (),
-) -> list[tuple[Any, str]]:
-    """Collect unarchived FAILED tasks whose requester has not yet been notified (C01, C04, F2)."""
+) -> list[tuple[Any, str, bool]]:
+    """Collect unarchived FAILED tasks whose requester has not yet been notified (C01, C04, F2, C17)."""
     execution_state = getattr(manager, "execution_state", None)
     records = getattr(execution_state, "terminalization_records", None)
     if not isinstance(records, dict):
         return []
     excluded = set(exclude_task_ids)
-    candidates: list[tuple[Any, str]] = []
+    candidates: list[tuple[Any, str, bool]] = []
     for task_id, record in list(records.items()):
         if task_id in excluded:
             continue
@@ -495,7 +546,7 @@ def _pending_failed_notification_candidates(
             "; ".join(str(err) for err in (task_info.task.errors or []) if str(err).strip())
             or "Task failed before completing."
         )
-        candidates.append((task_info, reason))
+        candidates.append((task_info, reason, bool(record.turn_finalized)))
     return candidates
 
 
@@ -573,36 +624,44 @@ async def finish_unarchived_terminal_tasks(
         )
         finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
         notify_context = getattr(agent, "_notify_context_after_turn", None)
-        for task_info, reason in notify_candidates:
+        for task_info, reason, turn_finalized in notify_candidates:
             task_id = task_info.task.task_id
-            if callable(finalize_turn):
-                try:
-                    await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
-                    logger.warning(
-                        "Failed to finalize conversation turn for recovered FAILED task. "
-                        "event=recovered_failed_finalize_conversation_error task_id=%s agent_id=%s error_type=%s",
-                        task_id,
-                        getattr(agent, "id", "-"),
-                        type(exc).__name__,
-                    )
-            elif callable(notify_context):
-                # UniversalAgent._finalize_conversation_turn already calls
-                # _notify_context_after_turn; only call it directly when absent (F11).
-                try:
-                    await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
-                    logger.warning(
-                        "Failed to notify context for recovered FAILED task. "
-                        "event=recovered_failed_notify_context_error task_id=%s agent_id=%s error_type=%s",
-                        task_id,
-                        getattr(agent, "id", "-"),
-                        type(exc).__name__,
-                    )
+            if not turn_finalized:
+                finalized_ok = False
+                if callable(finalize_turn):
+                    try:
+                        await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
+                        logger.warning(
+                            "Failed to finalize conversation turn for recovered FAILED task. "
+                            "event=recovered_failed_finalize_conversation_error task_id=%s agent_id=%s error_type=%s",
+                            task_id,
+                            getattr(agent, "id", "-"),
+                            type(exc).__name__,
+                        )
+                    else:
+                        finalized_ok = True
+                elif callable(notify_context):
+                    # UniversalAgent._finalize_conversation_turn already calls
+                    # _notify_context_after_turn; only call it directly when absent (F11).
+                    try:
+                        await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
+                        logger.warning(
+                            "Failed to notify context for recovered FAILED task. "
+                            "event=recovered_failed_notify_context_error task_id=%s agent_id=%s error_type=%s",
+                            task_id,
+                            getattr(agent, "id", "-"),
+                            type(exc).__name__,
+                        )
+                    else:
+                        finalized_ok = True
+                if finalized_ok:
+                    await mark_turn_finalized_best_effort(agent, manager, task_id)
             if callable(send_error):
                 try:
                     await send_error(task_info.task, task_info.header, task_info.meta, reason)
@@ -663,7 +722,9 @@ __all__ = [
     "failure_reply_in_flight",
     "finish_unarchived_terminal_tasks",
     "is_terminal_requester_notified",
+    "is_terminal_turn_finalized",
     "mark_requester_notified_best_effort",
+    "mark_turn_finalized_best_effort",
     "run_cancel_task",
     "run_complete_task",
     "run_fail_task",

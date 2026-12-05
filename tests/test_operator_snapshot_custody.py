@@ -316,3 +316,90 @@ def test_f10_operator_finishes_legacy_unarchived_terminal_task_without_automatic
     archived = verify_mgr.get_task_from_db(task_id)
     assert archived is not None
     assert archived["status"] == target_state
+
+
+def test_f10_c19_operator_fail_does_not_finish_or_archive_terminal_delegated_subtask_descendant(
+    tmp_path, monkeypatch
+):
+    """C19: operator finish branch applies only to resolved_task_id; a terminal delegated subtask descendant stays a no-op and is not archived."""
+    import logging
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.enums import ProgressState
+
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f10_c19_descendant.db")}}
+    )
+    seed_mgr = TaskManager(
+        db_path=settings.sqlite_path,
+        logger=logging.getLogger("SeedC19"),
+        storage_settings=settings,
+    )
+    seed_mgr.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
+    assert seed_mgr.add_task(
+        Task(
+            task_id="root-live",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Root work waiting on subtasks",
+        ),
+        MessageHeader(),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    assert seed_mgr.add_subtask(
+        parent_task_id="root-live",
+        subtask=Task(
+            task_id="sub-completed",
+            parent_task_id="root-live",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Delegated tracking copy",
+        ),
+        header=MessageHeader(),
+        meta=MessageMeta(),
+    )
+    # Mark the delegated subtask tracking copy COMPLETED in the parent's snapshot without a terminalization record.
+    assert seed_mgr.update_main_task_state(
+        "sub-completed", ProgressState.COMPLETED, "2026-12-05T12:00:00+00:00"
+    )
+    assert seed_mgr.execution_state.terminalization_records == {}
+
+    emitted_for_sub: list[dict[str, object]] = []
+    finished_task_ids: list[str] = []
+    orig_emit = TaskManager._emit_activity
+    orig_finish = TaskManager.finish_task_terminalization
+
+    def spy_emit(self, *args, **kwargs):
+        if kwargs.get("task_id") == "sub-completed":
+            emitted_for_sub.append(dict(kwargs))
+        return orig_emit(self, *args, **kwargs)
+
+    def spy_finish(self, task_id, *args, **kwargs):
+        finished_task_ids.append(task_id)
+        return orig_finish(self, task_id, *args, **kwargs)
+
+    monkeypatch.setattr(TaskManager, "_emit_activity", spy_emit)
+    monkeypatch.setattr(TaskManager, "finish_task_terminalization", spy_finish)
+
+    res = strands_main._fail_persisted_runtime_task(
+        storage_settings=settings,
+        db_path=settings.sqlite_path,
+        owner_agent_id="lead",
+        task_id="root-live",
+        reason="Operator stopped root",
+    )
+    assert res["archived"] is True
+    assert res["unarchived_task_ids"] == []
+    assert "sub-completed" not in finished_task_ids
+    assert emitted_for_sub == []
+
+    verify_mgr = TaskManager(
+        db_path=settings.sqlite_path,
+        logger=logging.getLogger("VerifyC19"),
+        storage_settings=settings,
+    )
+    verify_mgr.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
+    assert verify_mgr.restore_runtime_state() is None
+    root_archived = verify_mgr.get_task_from_db("root-live")
+    assert root_archived is not None
+    assert root_archived["status"] == ProgressState.FAILED
+    # The terminal delegated subtask tracking copy must NOT have been synthesized or archived into this agent's archive.
+    assert verify_mgr.get_task_from_db("sub-completed") is None

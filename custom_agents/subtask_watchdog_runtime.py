@@ -19,6 +19,7 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_terminalization_runtime import (
     failure_reply_in_flight,
     mark_requester_notified_best_effort,
+    mark_turn_finalized_best_effort,
     run_fail_task,
 )
 from custom_agents.task_manager import TaskInfo
@@ -358,6 +359,7 @@ async def _fail_subtask_and_reconcile_parent(
             now_ts,
             post_write_event="subtask_failure_parent_fail_post_write_error",
             custody_moved_event="subtask_failure_parent_custody_moved",
+            turn_finalized=True,
         )
         if outcome.custody_lost:
             return
@@ -1150,6 +1152,12 @@ async def _recover_stalled_subtasks(self) -> None:
             await self._notify_context_after_turn(
                 task_info=task_info,
                 task_status=ProgressState.FAILED.value,
+            )
+            await mark_turn_finalized_best_effort(
+                self,
+                self.task_manager,
+                task_id,
+                custody_moved_event="task_query_timeout_custody_moved",
             )
             await self._send_task_error_response(
                 task_info.task,

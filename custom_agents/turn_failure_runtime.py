@@ -42,6 +42,7 @@ from custom_agents.custody_loss import custody_moved
 from custom_agents.task_terminalization_runtime import (
     failure_reply_in_flight,
     mark_requester_notified_best_effort,
+    mark_turn_finalized_best_effort,
     run_fail_task,
 )
 from custom_agents.conversation_runtime import finalize_conversation_turn
@@ -245,6 +246,12 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             summary_generator=agent._conversation_summary_generator,
         )
         await agent._notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
+        await mark_turn_finalized_best_effort(
+            agent,
+            agent.task_manager,
+            task_id,
+            custody_moved_event="turn_ended_after_custody_moved",
+        )
         failed_task = task_info.task
         if isinstance(error, ProviderLimitExhausted):
             # The typed reason travels with the failure, for the requester's trusted code.

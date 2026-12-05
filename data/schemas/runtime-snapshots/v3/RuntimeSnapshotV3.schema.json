@@ -2918,6 +2918,11 @@
           "default": "",
           "title": "Timestamp",
           "type": "string"
+        },
+        "turn_finalized": {
+          "default": false,
+          "title": "Turn Finalized",
+          "type": "boolean"
         }
       },
       "required": [

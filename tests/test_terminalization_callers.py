@@ -1004,3 +1004,128 @@ async def test_f11_unreadable_wait_reads_requester_notified_before_archiving_and
     assert ctx_calls["n"] == 1
     assert agent2._send_task_error_response.await_count == 1
     assert mgr2.get_task_from_db(tid2)["status"] == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_c17_spaced_failure_send_retries_finalize_turn_and_context_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: spaced failure-reply retries (and restarts) never re-run conversation finalization or _notify_context_after_turn."""
+    # Part 1: Caller finalizes + notifies context once, then send fails on caller + 2 spaced passes and succeeds on 3rd.
+    mgr = _manager(tmp_path, "c17_spaced_once")
+    tid = "task-c17-spaced"
+    info = _add_requested_task(mgr, tid, response_requested=True)
+    mgr.get_next_task_to_process()
+    agent = _fake_agent(mgr)
+
+    counts = {"finalize": 0, "notify_ctx": 0, "send": 0}
+
+    async def fake_finalize_runtime(**_kwargs: Any) -> None:
+        counts["finalize"] += 1
+
+    async def fake_notify_ctx(**_kwargs: Any) -> None:
+        counts["notify_ctx"] += 1
+
+    async def fake_agent_finalize(task_info: Any, *, task_status: str) -> None:
+        counts["finalize"] += 1
+        await agent._notify_context_after_turn(task_info=task_info, task_status=task_status)
+
+    async def flaky_send(*_args: Any, **_kwargs: Any) -> None:
+        counts["send"] += 1
+        if counts["send"] <= 3:
+            raise RuntimeError("NATS disconnected")
+
+    monkeypatch.setattr(turn_failure_runtime, "finalize_conversation_turn", fake_finalize_runtime)
+    agent._notify_context_after_turn = AsyncMock(side_effect=fake_notify_ctx)
+    agent._finalize_conversation_turn = AsyncMock(side_effect=fake_agent_finalize)
+    agent._send_task_error_response = AsyncMock(side_effect=flaky_send)
+
+    with pytest.raises(RuntimeError, match="NATS disconnected"):
+        await turn_failure_runtime.fail_task_after_turn_error(
+            agent, tid, info, RuntimeError("turn failed")
+        )
+    assert counts == {"finalize": 1, "notify_ctx": 1, "send": 1}
+    assert mgr.get_task_info(tid) is not None
+    rec = mgr.execution_state.terminalization_records[tid]
+    assert rec.turn_finalized is True
+    assert rec.requester_notified is False
+
+    # Move anchor to deterministic base so spaced passes at +40s, +80s, +120s are each eligible.
+    rec.first_failed_at = _utc(0)
+    mgr._persist_runtime_state()
+
+    # Spaced pass 1 (+40s): send fails again; finalize/notify_ctx must NOT re-run.
+    res1 = await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(40), spaced_pass=True, notify_failed_requesters=True, wake=False
+    )
+    assert len(res1) == 1 and res1[0].archived is False
+    assert counts == {"finalize": 1, "notify_ctx": 1, "send": 2}
+
+    # Spaced pass 2 (+80s): send fails again; finalize/notify_ctx must NOT re-run.
+    res2 = await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(80), spaced_pass=True, notify_failed_requesters=True, wake=False
+    )
+    assert len(res2) == 1 and res2[0].archived is False
+    assert counts == {"finalize": 1, "notify_ctx": 1, "send": 3}
+
+    # Spaced pass 3 (+120s): send succeeds and archives; finalize/notify_ctx still 1 in total.
+    res3 = await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(120), spaced_pass=True, notify_failed_requesters=True, wake=False
+    )
+    assert len(res3) == 1 and res3[0].archived is True
+    assert counts == {"finalize": 1, "notify_ctx": 1, "send": 4}
+    assert mgr.get_task_info(tid) is None
+    assert mgr.get_task_from_db(tid)["status"] == ProgressState.FAILED
+
+    # Part 2: Crash before finalize -> startup finalizes once and persists turn_finalized=True;
+    # subsequent spaced retries and another restart skip finalize and only retry the send.
+    db_name = "c17_restart_once"
+    mgr_a = _manager(tmp_path, db_name)
+    tid2 = "task-c17-restart"
+    _add_requested_task(mgr_a, tid2, response_requested=True)
+    mgr_a.get_next_task_to_process()
+    assert mgr_a.fail_task(tid2, "crash before finalize", _utc(0), defer_archive_until_notified=True) is True
+    assert mgr_a.execution_state.terminalization_records[tid2].turn_finalized is False
+
+    mgr_b = _manager(tmp_path, db_name)
+    assert mgr_b.restore_runtime_state() is not None
+    agent_b = _fake_agent(mgr_b)
+    b_counts = {"finalize": 0, "notify_ctx": 0, "send": 0}
+
+    async def b_notify_ctx(**_kwargs: Any) -> None:
+        b_counts["notify_ctx"] += 1
+
+    async def b_finalize(task_info: Any, *, task_status: str) -> None:
+        b_counts["finalize"] += 1
+        await agent_b._notify_context_after_turn(task_info=task_info, task_status=task_status)
+
+    async def b_flaky_send(*_args: Any, **_kwargs: Any) -> None:
+        b_counts["send"] += 1
+        raise RuntimeError("NATS still down")
+
+    agent_b._notify_context_after_turn = AsyncMock(side_effect=b_notify_ctx)
+    agent_b._finalize_conversation_turn = AsyncMock(side_effect=b_finalize)
+    agent_b._send_task_error_response = AsyncMock(side_effect=b_flaky_send)
+
+    # Startup pass finalizes once and fails send.
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent_b, _utc(5), spaced_pass=False, notify_failed_requesters=True, wake=False
+    )
+    assert b_counts == {"finalize": 1, "notify_ctx": 1, "send": 1}
+    assert mgr_b.execution_state.terminalization_records[tid2].turn_finalized is True
+
+    # Spaced pass retries only the send.
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent_b, _utc(45), spaced_pass=True, notify_failed_requesters=True, wake=False
+    )
+    assert b_counts == {"finalize": 1, "notify_ctx": 1, "send": 2}
+
+    # Restart after NATS recovers: skips finalize (already persisted) and delivers reply once.
+    mgr_c = _manager(tmp_path, db_name)
+    agent_c = _fake_agent(mgr_c)
+    await runtime_recovery.recover_runtime_after_restart(agent_c)
+    assert agent_c._finalize_conversation_turn.await_count == 0
+    assert agent_c._notify_context_after_turn.await_count == 0
+    assert agent_c._send_task_error_response.await_count == 1
+    assert mgr_c.get_task_info(tid2) is None
+    assert mgr_c.get_task_from_db(tid2)["status"] == ProgressState.FAILED

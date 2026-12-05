@@ -1201,3 +1201,35 @@ def test_f7_plan_save_fault_in_retry_and_recovery_is_caught_by_engine_and_repair
     ]
     assert len(rec_actions) == 1
     assert len(mgr_rec.plan_state.recovery_links) == 1
+
+
+def test_c18_record_plan_action_non_terminalization_caller_returns_none_on_save_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C18: a plan_repository.save_plan fault in a non-terminalization caller logs and returns None without raising."""
+    mgr = _manager(tmp_path, "c18_record_action_non_raising")
+    _add_root(mgr, "root-pause")
+    mgr.set_task_plan("root-pause", "Pause plan")
+
+    emitted: list[dict[str, object]] = []
+    orig_emit = mgr._emit_activity
+
+    def capture_emit(*args: object, **kwargs: object) -> object:
+        emitted.append({"args": args, "kwargs": kwargs})
+        return orig_emit(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "_emit_activity", capture_emit)
+    monkeypatch.setattr(
+        mgr.plan_repository,
+        "save_plan",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("plan store write failed")),
+    )
+
+    action = mgr.record_plan_action(
+        "root-pause",
+        PlanActionType.PAUSE_TASK,
+        "Paused for requester guidance",
+        reason="needs clarification",
+    )
+    assert action is None
+    assert emitted == []

@@ -25,7 +25,9 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_terminalization_runtime import (
     failure_reply_in_flight,
     is_terminal_requester_notified,
+    is_terminal_turn_finalized,
     mark_requester_notified_best_effort,
+    mark_turn_finalized_best_effort,
     saved_as_terminal,
     terminalized_despite_error,
 )
@@ -216,6 +218,7 @@ async def _cleanup_failed_unreadable_wait(
     message: str,
     log_event: str,
     already_notified: bool,
+    already_turn_finalized: bool = False,
 ) -> None:
     """Best-effort post-failure cleanup and requester notification after ``fail_task`` succeeded."""
 
@@ -247,45 +250,59 @@ async def _cleanup_failed_unreadable_wait(
 
     await _withdraw_requests_and_end_grants(agent, task_info, task_id=task_id, message=message)
 
-    if getattr(agent, "_conversation_store", None) is not None:
-        try:
-            from custom_agents.conversation_runtime import finalize_conversation_turn
-            from custom_agents.strands_parts import task_strands_messages
+    if not already_turn_finalized:
+        finalized_any = False
+        if getattr(agent, "_conversation_store", None) is not None:
+            try:
+                from custom_agents.conversation_runtime import finalize_conversation_turn
+                from custom_agents.strands_parts import task_strands_messages
 
-            await finalize_conversation_turn(
-                conversation_store=agent._conversation_store,
-                conversation_compactor=getattr(agent, "_conversation_compactor", None),
-                conversation_artifact_offloader=getattr(agent, "_conversation_artifact_offloader", None),
-                strands_messages=task_strands_messages(task_id),
-                task_manager=manager,
-                task_info=task_info,
-                task_status=ProgressState.FAILED.value,
-                logger=getattr(agent, "_logger", logger),
-                agent_id=getattr(agent, "id", ""),
-                team_id=getattr(agent, "team_id", ""),
-                named_agent_type=getattr(agent, "named_agent_type", ""),
-                summary_generator=getattr(agent, "_conversation_summary_generator", None),
-            )
-        except Exception as exc:  # noqa: BLE001 - task is already FAILED
-            logger.warning(
-                "Task failed for unreadable wait record, but finalizing its conversation turn raised. "
-                "event=unreadable_wait_finalize_conversation_failed task_id=%s agent_id=%s error_type=%s",
-                task_id,
-                getattr(agent, "id", "-"),
-                type(exc).__name__,
-            )
+                await finalize_conversation_turn(
+                    conversation_store=agent._conversation_store,
+                    conversation_compactor=getattr(agent, "_conversation_compactor", None),
+                    conversation_artifact_offloader=getattr(agent, "_conversation_artifact_offloader", None),
+                    strands_messages=task_strands_messages(task_id),
+                    task_manager=manager,
+                    task_info=task_info,
+                    task_status=ProgressState.FAILED.value,
+                    logger=getattr(agent, "_logger", logger),
+                    agent_id=getattr(agent, "id", ""),
+                    team_id=getattr(agent, "team_id", ""),
+                    named_agent_type=getattr(agent, "named_agent_type", ""),
+                    summary_generator=getattr(agent, "_conversation_summary_generator", None),
+                )
+            except Exception as exc:  # noqa: BLE001 - task is already FAILED
+                logger.warning(
+                    "Task failed for unreadable wait record, but finalizing its conversation turn raised. "
+                    "event=unreadable_wait_finalize_conversation_failed task_id=%s agent_id=%s error_type=%s",
+                    task_id,
+                    getattr(agent, "id", "-"),
+                    type(exc).__name__,
+                )
+            else:
+                finalized_any = True
 
-    notify = getattr(agent, "_notify_context_after_turn", None)
-    if callable(notify):
-        try:
-            await notify(task_info=task_info, task_status=ProgressState.FAILED.value)
-        except Exception as exc:  # noqa: BLE001 - task is already FAILED
-            logger.warning(
-                "Task failed for unreadable wait record, but notifying context raised. "
-                "event=unreadable_wait_notify_context_failed task_id=%s agent_id=%s error_type=%s",
+        notify = getattr(agent, "_notify_context_after_turn", None)
+        if callable(notify):
+            try:
+                await notify(task_info=task_info, task_status=ProgressState.FAILED.value)
+            except Exception as exc:  # noqa: BLE001 - task is already FAILED
+                logger.warning(
+                    "Task failed for unreadable wait record, but notifying context raised. "
+                    "event=unreadable_wait_notify_context_failed task_id=%s agent_id=%s error_type=%s",
+                    task_id,
+                    getattr(agent, "id", "-"),
+                    type(exc).__name__,
+                )
+            else:
+                finalized_any = True
+
+        if finalized_any:
+            await mark_turn_finalized_best_effort(
+                agent,
+                manager,
                 task_id,
-                getattr(agent, "id", "-"),
-                type(exc).__name__,
+                custody_moved_event="unreadable_wait_custody_moved",
             )
 
     send_error = getattr(agent, "_send_task_error_response", None)
@@ -374,8 +391,9 @@ async def _finalize_failed_unreadable_wait(
     log_prefix: str,
 ) -> bool:
     run_ops = manager.operations_runtime.run
-    # Read requester_notified BEFORE any finish/archive pass deletes the record (F11).
+    # Read requester_notified and turn_finalized BEFORE any finish/archive pass deletes the record (F11, C17).
     already_notified = await run_ops(partial(is_terminal_requester_notified, manager), task_id)
+    already_turn_finalized = await run_ops(partial(is_terminal_turn_finalized, manager), task_id)
     with failure_reply_in_flight(agent, task_id):
         if finish_terminalization:
             await _finish_unarchived_failed_task(
@@ -397,6 +415,7 @@ async def _finalize_failed_unreadable_wait(
             message=message,
             log_event=log_event,
             already_notified=already_notified,
+            already_turn_finalized=already_turn_finalized,
         )
     extra = " ".join(f"{key}={value}" for key, value in (log_fields or {}).items())
     logger.warning(
