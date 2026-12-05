@@ -52,7 +52,6 @@ from custom_agents.protocol1_control_work import (
     pending_takeover_from_holder as resolve_pending_takeover_from_holder,
 )
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
-from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     clear_human_interaction_blocker,
@@ -596,15 +595,11 @@ def _settle_requests(
 ) -> tuple[list[AccessRequestV1], list[str]]:
     """The requests (pointed at this agent first while it still holds custody) and the ids that moved."""
 
-    if not holds_task_custody(agent, task_id):
+    from custom_agents.access_runtime import rebind_waiting_task_requests
+
+    store, moved = rebind_waiting_task_requests(agent, task_id, request_ids)
+    if store is None:
         return [], []
-
-    from custom_agents.access_runtime import runtime_requests
-
-    store = runtime_requests(agent).service.store
-    moved = store.rebind_requests(
-        agent.team_id, request_ids, agent_type=agent.named_agent_type, to_agent_id=agent.id
-    )
     requests = [store.get_request(request_id) for request_id in request_ids]
     return [request for request in requests if request is not None], moved
 

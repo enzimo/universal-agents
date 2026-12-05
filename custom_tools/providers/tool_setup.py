@@ -141,7 +141,10 @@ class _Start:
         )
         repository = run_repository(self.agent)
         run = repository.create(run)
-        if needs_workflow(run.pieces):
+        existing_workflow = self._existing_workflow(run)
+        if existing_workflow is not None:
+            run = repository.save(self._attach_existing_workflow(run, existing_workflow))
+        elif needs_workflow(run.pieces):
             run = repository.save(self._publish(run, names, extra_steps))
         run = repository.save(settle(self._ask_for_access(run)))
         complete_access_steps(self.agent, run)
@@ -155,8 +158,78 @@ class _Start:
         )
         return run
 
+    def _existing_workflow(self, run: Any) -> Any | None:
+        """An open workflow already tracking this task for the same person, if any."""
+
+        from custom_agents.access_workflows import workflow_service_for
+
+        service = workflow_service_for(self.agent)
+        existing = [
+            wf
+            for wf in service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
+            if not wf.terminal and wf.owner_person_id == run.person_id
+        ]
+        return existing[0] if existing else None
+
+    def _attach_existing_workflow(self, run: Any, workflow: Any) -> Any:
+        """Attach ``run`` to an existing task workflow and link matching open access steps.
+
+        After a custody move (``custody.moved`` ``reassigned``), the new team lead
+        starts a fresh ``set_up_tools`` run with a new tool call id on the same
+        task. Attaching the open workflow (even when only one piece remains) and
+        re-linking each ``PIECE_ACCESS`` piece to its open unblocked ``capability``
+        step lets ``complete_access_steps`` close the step once the new request is
+        approved, without touching manual ``work`` steps or denied steps.
+        """
+
+        from custom_agents.access_workflows import workflow_service_for
+        from custom_agents.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS, piece_step_id
+        from custom_messages.contracts.access_workflow_v2 import (
+            OPEN_STEP_STATES,
+            WorkflowProgressV2,
+            WorkflowStepState,
+        )
+
+        service = workflow_service_for(self.agent)
+        requested_level = AccessLevel(run.level)
+        updated_pieces = []
+        steps_to_start: list[str] = []
+        for piece in run.pieces:
+            if piece.kind == PIECE_ACCESS and piece.workflow_step_id is None:
+                step = workflow.step(piece_step_id(piece))
+                if (
+                    step is not None
+                    and step.kind == "capability"
+                    and step.state in OPEN_STEP_STATES
+                    and not step.blocked_by_person
+                    and any(
+                        item.tool_id == piece.tool_id and item.level is requested_level
+                        for item in step.tool_access
+                    )
+                    and service.denied_request_id(step) is None
+                ):
+                    piece = piece.model_copy(update={"workflow_step_id": step.step_id})
+                    if step.state is WorkflowStepState.PENDING and step.step_id not in steps_to_start:
+                        steps_to_start.append(step.step_id)
+            updated_pieces.append(piece)
+        record = workflow
+        for step_id in steps_to_start:
+            record = service.trusted_progress(
+                service.repository.get(record.workflow_id) or record,
+                WorkflowProgressV2(step_id=step_id, state="running", summary="Asking for access."),
+                code=ACCESS_REQUESTED_CODE,
+            )
+        note = "This task already has a workflow; setup pages show on its steps that expect them."
+        return run.model_copy(
+            update={
+                "workflow_id": workflow.workflow_id,
+                "pieces": tuple(updated_pieces),
+                "notes": (*run.notes, note),
+            }
+        )
+
     def _publish(self, run: Any, names: dict[str, str], extra_steps: list[dict[str, Any]]) -> Any:
-        """One access workflow for the run (none when the task already has one)."""
+        """One access workflow for the run."""
 
         from custom_agents.access_runtime import verified_context_id
         from custom_agents.access_workflows import WorkflowRequester, workflow_service_for
@@ -165,10 +238,6 @@ class _Start:
         from custom_tools.runtime_context import active_task_context
 
         service = workflow_service_for(self.agent)
-        existing = service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
-        if existing:
-            note = "This task already has a workflow; setup pages show on its steps that expect them."
-            return run.model_copy(update={"workflow_id": existing[0].workflow_id, "notes": (*run.notes, note)})
         listed = ", ".join(names.get(tool_id, tool_id) for tool_id in run.tool_ids)
         proposal, run = workflow_proposal(
             run,

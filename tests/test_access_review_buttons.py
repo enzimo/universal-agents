@@ -497,3 +497,55 @@ async def test_an_approval_refused_when_applied_says_why_and_closes_the_buttons(
         text=f"{event.text}\n\n{CLOSED_TEXT[AccessRequestStatus.REFUSED.value]}", reply_markup=None
     )
     assert len(harness.protocol1.dispatches) == 1, "a closed request wakes nobody again"
+
+
+@pytest.mark.asyncio
+async def test_task_moved_withdrawal_uses_moved_copy_while_task_ended_keeps_ended_copy(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """Custody-move withdrawals expose task_moved copy on Inbox cards and chat buttons; unrelated withdrawals stay task-ended."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_CODE, CUSTODY_MOVE_WITHDRAWAL_REASON
+    from assistant_gateway.application.access_reviews import TASK_MOVED_STATUS
+
+    assert TASK_MOVED_STATUS == CUSTODY_MOVE_WITHDRAWAL_CODE
+
+    moved_req = _ask(harness, "conv-tg")
+    moved_event = await _announced(harness)
+    harness.emitted.clear()
+    harness.agents.withdraw(moved_req.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+
+    ended_req = _ask(harness, "conv-tg")
+    ended_event = await _announced(harness)
+    harness.emitted.clear()
+    harness.agents.withdraw(ended_req.request_id, why="The task ended (cancelled) first.")
+
+    moved_view = await harness.inbox.review("owner-1", moved_req.request_id)
+    ended_view = await harness.inbox.review("owner-1", ended_req.request_id)
+    assert moved_view is not None and moved_view["status"] == "withdrawn"
+    assert moved_view["withdrawal_reason"] == CUSTODY_MOVE_WITHDRAWAL_CODE
+    assert ended_view is not None and ended_view["status"] == "withdrawn"
+    assert ended_view["withdrawal_reason"] is None
+
+    assert await harness.inbox.request_status(moved_req.request_id) == TASK_MOVED_STATUS
+    assert await harness.inbox.request_status(ended_req.request_id) == AccessRequestStatus.WITHDRAWN.value
+
+    app = TelegramInteractiveApp(telegram_config(tmp_path), application=harness.application, bridge=SimpleNamespace())
+    app._app = _FakeApp()
+    await app.deliver_event(moved_event)
+    await app.deliver_event(ended_event)
+
+    moved_rows = app._app.bot.sent_messages[0]["reply_markup"].inline_keyboard
+    ended_rows = app._app.bot.sent_messages[1]["reply_markup"].inline_keyboard
+    moved_press = _telegram_query(moved_rows[1][0], user_id=111, text=moved_event.text)
+    ended_press = _telegram_query(ended_rows[1][0], user_id=111, text=ended_event.text)
+
+    await app._on_review_callback(SimpleNamespace(callback_query=moved_press), SimpleNamespace())
+    await app._on_review_callback(SimpleNamespace(callback_query=ended_press), SimpleNamespace())
+
+    moved_press.edit_message_text.assert_awaited_once_with(
+        text=f"{moved_event.text}\n\n{CLOSED_TEXT[TASK_MOVED_STATUS]}", reply_markup=None
+    )
+    ended_press.edit_message_text.assert_awaited_once_with(
+        text=f"{ended_event.text}\n\n{CLOSED_TEXT[AccessRequestStatus.WITHDRAWN.value]}", reply_markup=None
+    )

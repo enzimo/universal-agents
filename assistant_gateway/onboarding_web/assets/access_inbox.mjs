@@ -310,6 +310,13 @@ export function decisionOutcome(choice, review, kept) {
     return { label: approved, tone: "granted", explanation: "Your decision was saved, and the agent will be told." };
   }
   if (status === "withdrawn") {
+    if (text(review && review.withdrawal_reason) === "task_moved") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The task moved to another agent, so no access was given. The new agent asks again if it needs to.",
+      };
+    }
     return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this access ended first, so no access was given." };
   }
   return { label: "Decision saved", tone: "waiting", explanation: "Refresh the Inbox to see the current state of this request." };
@@ -346,6 +353,13 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
     };
   }
   if (status === "withdrawn") {
+    if (text(review && review.withdrawal_reason) === "task_moved") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The task moved to another agent, so nothing was given. The new agent asks again if it needs to.",
+      };
+    }
     return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this ended first, so nothing was given." };
   }
   return { label: "Decided", tone: "waiting", explanation: decided };

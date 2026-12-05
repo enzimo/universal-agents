@@ -32,7 +32,7 @@ import json
 import logging
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
-from typing import Any, Mapping, cast
+from typing import Any, Mapping, Sequence, cast
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
@@ -57,6 +57,10 @@ from access_control.authority_verifier import (
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from custom_agents.task_custody import holds_task_custody
+from custom_agents.task_human_interaction_blockers import (
+    blocker_request_ids,
+    get_human_interaction_blocker,
+)
 from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED, add_task_custody_confirmed_callback
 from access_control.task_identity import (
     DEFAULT_RUN_LIFETIME,
@@ -843,47 +847,57 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
         logger.exception("Could not end the access of an ended task. event=task_grants_end_failed task_id=%s", task_id)
 
 
-def _rebind_confirmed_task_requests(agent: Any, task_id: str) -> None:
-    """Rebind an adopted task's waiting same-type requests to this agent on custody confirmation.
+def rebind_waiting_task_requests(
+    agent: Any, task_id: str, request_ids: Sequence[str]
+) -> tuple[AccessRepository | None, list[str]]:
+    """Rebind ``request_ids`` to ``agent`` while it still holds custody of ``task_id``.
 
-    The custody-confirmed callback (``TaskManager.add_task_custody_confirmed_callback``).
-    Running this immediately on ``custody.confirmed`` (while the coordinator holds the
-    per-task lock) closes the window before the periodic recovery pass: resolution
-    notices route here at once, and a later ``custody.moved`` release callback finds
-    and withdraws them instead of leaving predecessor requests waiting on the step.
+    Shared by ``_rebind_confirmed_task_requests`` (on ``custody.confirmed``) and
+    ``access_request_runtime._settle_requests`` (periodic recovery) so both paths
+    apply the same custody check and ``rebind_requests`` call.
     """
 
-    if not holds_task_custody(agent, task_id):
-        return
+    if not request_ids or not holds_task_custody(agent, task_id):
+        return None, []
     agent_type = getattr(agent, "named_agent_type", None)
     if not agent_type:
+        return None, []
+    store = runtime_requests(agent).service.store
+    moved = store.rebind_requests(
+        agent.team_id,
+        list(request_ids),
+        agent_type=agent_type,
+        to_agent_id=agent.id,
+    )
+    return store, moved
+
+
+def _rebind_confirmed_task_requests(agent: Any, task_id: str) -> None:
+    """Rebind an adopted task's waited access requests to this agent on custody confirmation.
+
+    The custody-confirmed callback (``add_task_custody_confirmed_callback``).
+    Reads only the request ids in the task's own ``ACCESS_REQUEST_BLOCKER`` (the
+    same source periodic recovery uses), so a fresh same-type delivery with no
+    blocker never takes over the previous holder's live request before release,
+    while an adopted task carrying its predecessor's blocker rebinds those
+    waited requests immediately on ``custody.confirmed``.
+    """
+
+    blocker = get_human_interaction_blocker(agent.task_manager, task_id)
+    request_ids = blocker_request_ids(blocker) if blocker is not None else []
+    if not request_ids:
         return
     try:
-        requests = runtime_requests(agent)
-        store = requests.service.store
-        waiting = store.waiting_for_task_and_type(agent.team_id, task_id, agent_type)
+        _store, moved = rebind_waiting_task_requests(agent, task_id, request_ids)
     except AuthorizationOff:
         return
-    except Exception:  # noqa: BLE001 - custody stays confirmed; periodic recovery retries
-        logger.exception(
-            "Could not look up adopted task's waiting access requests on custody confirmation. "
-            "event=access_request_confirm_rebind_failed task_id=%s agent_id=%s",
-            task_id,
-            agent.id,
-        )
-        return
-    stale_ids = [request.request_id for request in waiting if request.requester_agent_id != agent.id]
-    if not stale_ids:
-        return
-    try:
-        moved = store.rebind_requests(agent.team_id, stale_ids, agent_type=agent_type, to_agent_id=agent.id)
     except Exception:  # noqa: BLE001 - custody stays confirmed; periodic recovery retries
         logger.exception(
             "Could not rebind adopted task's waiting access requests on custody confirmation. "
             "event=access_request_confirm_rebind_failed task_id=%s agent_id=%s request_ids=%s",
             task_id,
             agent.id,
-            ",".join(stale_ids),
+            ",".join(request_ids),
         )
         return
     if moved:
