@@ -261,7 +261,7 @@ async def test_replayed_heartbeat_occurrence_keeps_worker_task_identity(tmp_path
         system_schedule_kind=SystemScheduleKind.HEARTBEAT_LAUNCHER,
         payload=Task(task_type=MessageMetaType.REQUEST),
         payload_meta=MessageMeta(gateway_context=GatewayContext(heartbeat_source_id="source")),
-        interval_ms=60_000, next_fire_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+        interval_ms=60_000, next_fire_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
     )
     schedules.add(schedule, claim_team_id="team", claim_named_agent_type="TeamArchitect")
 
@@ -269,7 +269,7 @@ async def test_replayed_heartbeat_occurrence_keeps_worker_task_identity(tmp_path
         with schedules._repository._connect() as conn:
             conn.execute(
                 "UPDATE scheduled_messages SET next_fire_at = ?, claimed_by_agent_id = NULL, claim_token = NULL WHERE schedule_id = ?",
-                ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), "launcher"),
+                (schedule.next_fire_at, "launcher"),
             )
             conn.commit()
         claimed = schedules.claim_next_due(

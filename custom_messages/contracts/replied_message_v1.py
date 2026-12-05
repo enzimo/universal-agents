@@ -23,8 +23,6 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from custom_messages.wire.encoding import format_timestamp
-
 
 # Longest replied text an agent receives. Telegram rich messages reach 32,768
 # characters; a report that long would crowd the request, so the text is cut
@@ -120,7 +118,7 @@ def _normalize_replied_sent_at(raw_sent_at: Any) -> Optional[str]:
     utc_dt = parsed.astimezone(timezone.utc)
     if utc_dt.year < 1970 or utc_dt.year > 9999:
         return None
-    return format_timestamp(utc_dt)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc_dt.microsecond // 1000:03d}Z"
 
 
 def encode_replied_message(replied: RepliedMessage | Mapping[str, Any] | None) -> Optional[dict[str, Any]]:

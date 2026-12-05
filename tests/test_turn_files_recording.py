@@ -756,23 +756,18 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
         update={"msg_correlation_id": "corr_forged", "requester_type": RequesterType.USER_REQUESTER}
     )
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await task_message_runtime._handle_task_request(
             lead, forged, MessageHeader(from_agent_id="worker", response_routing_key="worker_route"), meta
         )
 
-    info = lead.task_manager.get_task_info("task_forged")
-    assert info.owner_person_id == ANN  # the copied signature is valid for Ann
-    assert info.task.attachments == []
-    assert _files_entries(lead.task_manager, "task_forged") == []
-    forged_turn = lead._conversation_store.get_turn_by_task_id("task_forged")
-    assert (forged_turn["attachments"], forged_turn["attachments_recorded"]) == ([], False)
+    assert lead.task_manager.get_task_info("task_forged") is None
+    assert lead._conversation_store.get_turn_by_task_id("task_forged") is None
     listed = lead._conversation_store.list_turn_attachments(CONVERSATION)
     assert bobs.attachment_id not in [entry.attachment.attachment_id for entry in listed]
-    found, unknown = TaskAttachments.load(info, lead._conversation_store).find([bobs.attachment_id])
-    assert (found, unknown) == ([], [bobs.attachment_id])
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=another_task attachment_id={bobs.attachment_id} task_id=task_forged" in refused
+    assert "event=task_request_context_rejected" in caplog.text
+    assert "task_id=task_forged" in caplog.text
+    assert "reason=another_task" in caplog.text
     assert _messages(caplog, "incoming_task_files_entries_dropped")
 
 
@@ -804,11 +799,10 @@ def test_a_copy_of_the_request_with_other_files_keeps_none(
 
 
 @pytest.mark.asyncio
-async def test_a_request_with_another_tasks_token_is_admitted_without_its_files(
+async def test_a_request_with_another_tasks_token_is_refused_at_admission(
     tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A new request carrying an authority token bound to another task is admitted for its person
-    without keeping any of its files (refused with reason=another_task)."""
+    """A new top-level request carrying an authority token bound to another task is refused at admission."""
 
     agent = _lead(tmp_path, layout)
     photo = _upload(layout, "photo.png")
@@ -821,18 +815,16 @@ async def test_a_request_with_another_tasks_token_is_admitted_without_its_files(
         gateway_context=GatewayContext(canonical_user_id=ANN, session_key=SESSION, task_context=signed),
     )
 
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
+    with caplog.at_level(logging.WARNING):
         await task_message_runtime._handle_task_request(
             agent, task, MessageHeader(from_agent_id="gateway", response_routing_key="gateway_route"), meta
         )
 
-    info = agent.task_manager.get_task_info(TASK)
-    assert info.owner_person_id == ANN  # the request itself is admitted for Ann
-    assert info.task.attachments == []
-    assert _turn_files(agent) == []
-    assert agent._conversation_store.get_turn_by_task_id(TASK)["attachments_recorded"] is False
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=another_task attachment_id={photo.attachment_id} task_id={TASK}" in refused
+    assert agent.task_manager.get_task_info(TASK) is None
+    assert agent._conversation_store.get_turn_by_task_id(TASK) is None
+    assert "event=task_request_context_rejected" in caplog.text
+    assert f"task_id={TASK}" in caplog.text
+    assert "reason=another_task" in caplog.text
 
 
 # --- Refused guidance and answers ---------------------------------------------------------------
