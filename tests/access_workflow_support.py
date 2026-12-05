@@ -63,6 +63,7 @@ def make_agent(
     tmp_path: Path,
     *,
     agent_type: str = LEAD_TYPE,
+    agent_id: str | None = None,
     lead: bool = True,
     task_id: str = "task-lead",
     signed: Any = None,
@@ -70,15 +71,16 @@ def make_agent(
 ) -> SimpleNamespace:
     """An agent running ``task_id`` for the owner (or for ``signed``'s person)."""
 
+    resolved_agent_id = agent_id or f"agent-{agent_type}"
     manager = TaskManager(db_path=str(tmp_path / "manager.db"))
-    manager.set_owner_identity(f"agent-{agent_type}", agent_type, TEAM, agent_type)
+    manager.set_owner_identity(resolved_agent_id, agent_type, TEAM, agent_type)
     meta = MessageMeta(conversation_id="conv-1")
     meta.gateway_context = SimpleNamespace(task_context=signed or signed_context(), session_key="s-owner")
     manager.add_task(Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id=None)
     # The test's direct calls work for this task (tests.task_work_support).
     bind_task(task_id)
     return SimpleNamespace(
-        id=f"agent-{agent_type}",
+        id=resolved_agent_id,
         name=agent_type,
         named_agent_type=agent_type,
         team_id=TEAM,

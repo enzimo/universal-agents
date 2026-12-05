@@ -19,6 +19,7 @@ test("request status words follow the access store's outcome", () => {
   assert.equal(requestStatusLabel(change("apply_failed")), "Approved, but applying it failed");
   assert.equal(requestStatusLabel(change("denied")), "Denied");
   assert.equal(requestStatusLabel(change("withdrawn")), "Withdrawn: the task ended first");
+  assert.equal(requestStatusLabel(change("task_moved")), "Withdrawn: the task moved to another agent");
   assert.equal(requestStatusLabel({}), "No longer available");
 });
 
@@ -26,6 +27,7 @@ test("only a waiting request links to its Inbox review, and only within the site
   const waiting = requestLineModel(change("pending", { review_url: "/webchat?view=inbox#access_request=access_req_1" }));
   assert.equal(waiting.reviewUrl, "/webchat?view=inbox#access_request=access_req_1");
   assert.equal(requestLineModel(change("applied", { review_url: "/webchat?view=inbox" })).reviewUrl, "");
+  assert.equal(requestLineModel(change("task_moved", { review_url: "/webchat?view=inbox" })).reviewUrl, "");
   assert.equal(requestLineModel(change("pending", { review_url: "https://elsewhere.example/steal" })).reviewUrl, "");
   assert.equal(requestLineModel(change("pending", { review_url: "//elsewhere.example/steal" })).reviewUrl, "");
 });

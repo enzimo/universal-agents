@@ -1,5 +1,6 @@
 """task v1 contracts, independent of runtime hosts and SDKs."""
 
+from custom_messages.contracts.access_v2 import SignedGuidanceStatusProofV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.delegated_work_v1 import TaskFailureV1
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
@@ -680,6 +681,13 @@ class TaskSteering(BaseModel):
         description="Machine-readable reason for a stale or rejected status.",
     )
     status_reason: Optional[str] = Field(default=None)
+    status_proof: Optional[SignedGuidanceStatusProofV1] = Field(
+        default=None,
+        description=(
+            "Signed proof from the team lead's manager runtime authenticating a "
+            "STATUS reply for one guidance message (custom_messages.contracts.access_v2.SignedGuidanceStatusProofV1)."
+        ),
+    )
     created_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )

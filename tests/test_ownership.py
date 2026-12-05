@@ -26,6 +26,8 @@ from access_control.ownership import (
     conversation_continuation,
     conversation_files_access,
     escalation_result_files_access,
+    guidance_message_intact,
+    guidance_message_integrity_reason,
     named_task_access,
     objective_access,
     private_access,
@@ -911,6 +913,85 @@ def test_task_guidance_access_matches_no_person_with_no_person() -> None:
         message_context_id=GUIDANCE_CONTEXT_ID,
     )
     assert (decision.allowed, decision.reason) == (True, "sent_by_gateway_for_task")
+
+
+def _addressed_guidance(**updates) -> TaskSteering:
+    return _guidance().model_copy(
+        update={
+            "target_task_id": "task_1",
+            "conversation_id": "c1",
+            **updates,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("sender", "steering", "correlation_id", "expected_reason"),
+    [
+        (_sent(), _addressed_guidance(), "corr_guidance", None),
+        # Another person still passes integrity (so genuine another_person refusals get signed).
+        (_sent(person_id="usr_b"), _addressed_guidance(), "corr_guidance", None),
+        (_sent(person_id=None), _addressed_guidance(), "corr_guidance", None),
+        (None, _addressed_guidance(), "corr_guidance", "gateway_context_required"),
+        (_sent(issuer="scheduler"), _addressed_guidance(), "corr_guidance", "sender_not_gateway"),
+        (_sent(root_task_id=None), _addressed_guidance(), "corr_guidance", "context_names_no_task"),
+        (_sent(root_task_id="task_2"), _addressed_guidance(), "corr_guidance", "another_task"),
+        (_sent(), _addressed_guidance(target_task_id=None), "corr_guidance", "another_task"),
+        (_sent(), _addressed_guidance(target_task_id="task_terminal"), "corr_guidance", "another_task"),
+        (_sent(conversation_id=None), _addressed_guidance(), "corr_guidance", "another_conversation"),
+        (_sent(conversation_id="c2"), _addressed_guidance(), "corr_guidance", "another_conversation"),
+        (_sent(), _addressed_guidance(conversation_id=None), "corr_guidance", "another_conversation"),
+        (_sent(), _addressed_guidance(guidance_text="Tampered text."), "corr_guidance", "context_not_for_message"),
+        (_sent(context_id=request_context_id(_request())), _addressed_guidance(), "corr_guidance", "context_not_for_message"),
+        # Re-addressed to another held message's correlation id or blank correlation id.
+        (_sent(), _addressed_guidance(), "corr_other_held", "correlation_id_mismatch"),
+        (_sent(), _addressed_guidance(), "", "correlation_id_mismatch"),
+        (_sent(), _addressed_guidance(), "   ", "correlation_id_mismatch"),
+        (_sent(), _addressed_guidance(), " corr_guidance ", "correlation_id_mismatch"),
+        (_sent(), _addressed_guidance(), None, "correlation_id_mismatch"),
+    ],
+)
+def test_guidance_message_intact_checks_gateway_bindings_and_correlation_id(
+    sender: TaskContextV1 | None,
+    steering: TaskSteering,
+    correlation_id: str | None,
+    expected_reason: str | None,
+) -> None:
+    assert guidance_message_integrity_reason(sender, steering, correlation_id) == expected_reason
+    assert guidance_message_intact(sender, steering, correlation_id) is (expected_reason is None)
+
+
+@pytest.mark.parametrize(
+    ("sender_conversation_id", "steering_conversation_id", "expected_reason"),
+    [
+        (None, None, "another_conversation"),
+        ("  ", "  ", "another_conversation"),
+        ("c2", "c1", "another_conversation"),
+        ("c1", "c1", None),
+    ],
+)
+def test_guidance_integrity_and_task_guidance_access_agree_on_conversation_binding(
+    sender_conversation_id: str | None,
+    steering_conversation_id: str | None,
+    expected_reason: str | None,
+) -> None:
+    steering = _addressed_guidance(conversation_id=steering_conversation_id)
+    sender = _sent(conversation_id=sender_conversation_id)
+    integrity_reason = guidance_message_integrity_reason(sender, steering, "corr_guidance")
+    access_decision = task_guidance_access(
+        sender=sender,
+        task_id="task_1",
+        conversation_id=steering_conversation_id,
+        person_id="usr_a",
+        message_context_id=steering_context_id(steering),
+    )
+    assert integrity_reason == expected_reason
+    assert guidance_message_intact(sender, steering, "corr_guidance") is (expected_reason is None)
+    assert access_decision.allowed is (expected_reason is None)
+    if expected_reason is None:
+        assert access_decision.reason == "sent_by_gateway_for_task"
+    else:
+        assert access_decision.reason == expected_reason
 
 
 @pytest.mark.parametrize(

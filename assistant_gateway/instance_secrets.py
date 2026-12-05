@@ -57,7 +57,10 @@ _OPTIONAL_CHANNEL_SECRETS = frozenset({"PHOTON_SIDECAR_TOKEN"})
 
 _INTERNAL_PURPOSES: dict[str, str] = {
     ENV_GATEWAY_SIGNING_KEY: "The gateway signs whom each task works for with it.",
-    ENV_SCHEDULER_SIGNING_KEY: "The scheduler signs whom each scheduled task works for with it.",
+    ENV_SCHEDULER_SIGNING_KEY: (
+        "The manager runtime uses it to sign scheduled runs, schedule permits, "
+        "and the team lead's guidance status replies under separate domains."
+    ),
     "ACTIVITY_COLLECTOR_USER_TOKEN": "Opens the activity collector's user pages.",
     "ACTIVITY_COLLECTOR_ADMIN_TOKEN": "Opens the activity collector's admin pages.",
     "ACTIVITY_COLLECTOR_INGEST_TOKEN": "Lets agents send activity events to the collector.",

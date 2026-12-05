@@ -636,7 +636,10 @@ it, so the broker knows which process is calling; the broker never accepts the
 plain value. A gateway or agent started by hand makes its own token at start. The internal credentials step also writes the
 task-context signing keys (`ACCESS_GATEWAY_SIGNING_KEY`,
 `ACCESS_SCHEDULER_SIGNING_KEY`, `ACCESS_CONTEXT_VERIFY_KEYS`), which sign the
-record of whom each task works for. Do not edit them. The signing keys can also
+record of whom each task works for; the manager runtime also uses
+`ACCESS_SCHEDULER_SIGNING_KEY` under its own domain to sign the team lead's
+guidance status replies, which the gateway verifies with
+`ACCESS_CONTEXT_VERIFY_KEYS`. Do not edit them. The signing keys can also
 come from Docker secrets (`ACCESS_GATEWAY_SIGNING_KEY_FILE`,
 `ACCESS_SCHEDULER_SIGNING_KEY_FILE`); the supervisor derives the verification
 keys from them. See
@@ -1602,9 +1605,10 @@ and Colima, the kernel is the one in their Linux virtual machine. `off` runs
 every agent command with the runtime's full filesystem access and an open
 network, and logs `event=code_sandbox_disabled`; use it only when every agent
 with code execution is fully trusted. With authorization off it is the only way
-to run agent code outside the sandbox. With authorization on, one command runs
-outside the sandbox when a person approved `full` access to `code:unconfined`
-for that agent ([Shell and Python code](permissions.md#shell-and-python-code));
+to run agent code outside the sandbox. With authorization on, a `shell` or
+`python_env` call runs outside the sandbox when a person approved `full` access
+to `code:unconfined` for that agent (a one-time grant covers one call and all
+commands in it; [Shell and Python code](permissions.md#shell-and-python-code));
 each such command is logged with `event=code_unconfined_run`. Extra paths must
 be outside the instance root; the runtime refuses to grant any directory inside
 or containing the instance root, and any directory containing the broker

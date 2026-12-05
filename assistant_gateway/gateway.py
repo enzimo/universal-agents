@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
 
-from access_control.identity import ISSUER_GATEWAY, ContextSigner
+from access_control.identity import (
+    ISSUER_GATEWAY,
+    ISSUER_SCHEDULER,
+    ContextSigner,
+    ContextVerifier,
+)
 from assistant_gateway.access_commands import GatewayAccessCommands
 from assistant_gateway.account_sharing import GatewayAccountSharing
 from assistant_gateway.status_page import StatusPage
@@ -298,6 +303,23 @@ def _gateway_context_signer() -> ContextSigner | None:
             "event=task_context_signer_missing"
         )
     return signer
+
+
+def _gateway_context_verifier() -> ContextVerifier:
+    """The gateway's public verify keys from team.env for verifying manager-signed replies.
+
+    Without a scheduler verification key in ACCESS_CONTEXT_VERIFY_KEYS,
+    guidance status proof verification fails closed and held guidance stays held.
+    """
+
+    verifier = ContextVerifier.from_env()
+    if not verifier.has_issuer(ISSUER_SCHEDULER):
+        logger.warning(
+            "No scheduler verification key is configured in ACCESS_CONTEXT_VERIFY_KEYS; "
+            "the gateway will ignore team lead guidance status replies until keys are configured. "
+            "event=guidance_status_verifier_missing"
+        )
+    return verifier
 
 
 # The stored task text of memory-review schedules; the manager replaces it with
@@ -945,6 +967,7 @@ class UserGateway:
             render_envelope=self._delivery_presentation.render_envelope,
             event_output=self._event_output,
             clock=self._clock,
+            context_verifier=_gateway_context_verifier(),
             logger=logger,
         )
         signed_in = SignedInPerson(sessions=self.session_repository, request_context=self._request_context_service)

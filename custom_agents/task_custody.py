@@ -89,6 +89,26 @@ def holder_gone(agent: Any, holder_agent_id: str, *, now: Optional[datetime] = N
     return owner_liveness(agent, holder_agent_id, purpose=LivenessPurpose.CUSTODY_ADMISSION, now=now).gone
 
 
+def holds_task_custody(agent: Any, task_id: str) -> bool:
+    """Whether ``agent`` still holds the persisted custody row for ``task_id`` (storage read; run on the task lane).
+
+    Returns ``True`` only when custody tracking is absent on this task manager
+    (no team id, no runtime state store, or no owner identity set) or when the
+    persisted row names ``agent.id``. Returns ``False`` when another agent holds
+    the task or when the row is gone (another agent took it over and later
+    released or finished it).
+    """
+
+    team_id = str(getattr(agent, "team_id", "") or "")
+    manager = getattr(agent, "task_manager", None)
+    store = getattr(manager, "runtime_state_store", None)
+    identity = getattr(manager, "identity", None)
+    if not team_id or store is None or not getattr(identity, "owner_agent_id", None):
+        return True
+    row = store.get_task_custody(team_id, [task_id]).get(task_id)
+    return row is not None and row.holder_agent_id == str(agent.id)
+
+
 def decide_admission(agent: Any, task_id: str, prior_worker_agent_id: Optional[str]) -> CustodyDecision:
     """Decide whether this agent may take ``task_id`` (storage reads; run on the task lane)."""
 
@@ -153,5 +173,6 @@ __all__ = [
     "check_admission",
     "decide_admission",
     "holder_gone",
+    "holds_task_custody",
     "log_dropped_copy",
 ]

@@ -236,7 +236,8 @@ other process its own token made from it. If no token is set, the launcher
 stops before starting anything and prints the command that adds the token to
 `team.env`. Onboarding also writes the task-context signing keys
 (`ACCESS_GATEWAY_SIGNING_KEY`, `ACCESS_SCHEDULER_SIGNING_KEY`,
-`ACCESS_CONTEXT_VERIFY_KEYS`) that sign the record of whom each task works for.
+`ACCESS_CONTEXT_VERIFY_KEYS`) that sign the record of whom each task works for
+and let the gateway verify the team lead's guidance status replies.
 Do not edit or copy them. See
 [Tool access and account links](permissions.md#tool-access-and-account-links).
 

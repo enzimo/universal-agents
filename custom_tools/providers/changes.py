@@ -161,6 +161,8 @@ def _existing_request_for_call(
     found = _request_for_change(
         requests, principal.agent_id, task_id, proposal, agent_type=principal.agent_type
     )
+    if found is not None:
+        requests.notify_stored(found)
     return principal, person, task_id, tool_use_id, found
 
 
@@ -224,7 +226,15 @@ def _apply_or_fallback_held_change(
         approval = ChangeApproval(
             ChangeApprovalMode.HELD_ACCESS, principal.agent_type, datetime.now(timezone.utc)
         )
-        return _Applied(agent, adapter, approval, adapter.apply(agent, proposal.change_id, approval))
+        result = adapter.apply(agent, proposal.change_id, approval)
+        if not result.get("error"):
+            requests.clear_superseded_change(
+                requester=principal,
+                person=person,
+                proposal=proposal,
+                task_id=task_id,
+            )
+        return _Applied(agent, adapter, approval, result)
     if not denied.blocking_policy_ids and _changes_still_allowed(agent, proposal.change_id):
         fallback = requests.submit_change(
             requester=principal,

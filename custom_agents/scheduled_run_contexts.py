@@ -7,7 +7,10 @@ or the schedule's manager-signed permit (``custom_agents.schedule_permits``).
 Only the manager process holds the scheduler's signing key
 (``docker/secret_env_vars.yaml`` gives ``ACCESS_SCHEDULER_SIGNING_KEY`` to the
 manager alone), so the key never reaches a process that runs agent-directed
-work on its own.
+work on its own. The manager runtime also reuses this key under its own
+signature domain to sign the team lead's guidance status proofs
+(``access_control.identity``, verified by the gateway with
+``ACCESS_CONTEXT_VERIFY_KEYS``).
 
 Scheduled workers claim their own due schedules from the shared database.
 Where the claiming agent runs decides what the run carries:

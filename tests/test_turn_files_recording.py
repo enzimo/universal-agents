@@ -120,7 +120,9 @@ def statuses(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, TaskSteeringSta
 
     sent: list[tuple[str, TaskSteeringStatus, str]] = []
 
-    async def record(_agent, incoming, _header, _meta, *, status, reason, status_code=None):
+    async def record(
+        _agent, incoming, _header, _meta, *, status, reason, status_code=None, **_extra
+    ):
         sent.append((incoming.steering_id, status, reason))
 
     monkeypatch.setattr(task_steering_runtime, "_send_steering_status_response", record)

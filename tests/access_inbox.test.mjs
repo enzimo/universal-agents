@@ -253,6 +253,10 @@ test("decision outcomes follow the saved status and the chosen approval", () => 
   assert.equal(decisionOutcome("approve_all", { status: "granted" }).label, "Approved as proposed");
   assert.equal(decisionOutcome("deny", { status: "denied" }).label, "Denied");
   assert.equal(decisionOutcome("approve", { status: "withdrawn" }).label, "Withdrawn");
+  assert.match(decisionOutcome("approve", { status: "withdrawn" }).explanation, /ended first/);
+  const moved = decisionOutcome("approve", { status: "withdrawn", withdrawal_reason: "task_moved" });
+  assert.equal(moved.label, "Withdrawn");
+  assert.match(moved.explanation, /moved to another agent/);
   assert.equal(decisionOutcome("approve", undefined).label, "Decision saved");
 });
 

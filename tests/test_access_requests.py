@@ -1155,3 +1155,444 @@ def test_already_held_retry_withdraws_stale_waiting_card_and_swallows_watcher_er
     assert r1_after.decision_note == SUPERSEDED_ALREADY_HELD_REASON
     assert len(seen_keys) == 1 and seen_keys[0].task_id == "task-held-err" and seen_keys[0].target == X_POSTS
     assert any("event=access_request_watch_clear_superseded_failed" in rec.message for rec in caplog.records)
+
+
+def test_custody_move_predicate_and_superseded_key_for_access_and_change(requests: AccessRequests) -> None:
+    """Custody-move predicate and SupersededAccessKey cover ACCESS and CHANGE, keep hand_on equality, and ignore agent_id."""
+
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        SupersededAccessKey,
+        is_custody_move_withdrawal,
+    )
+    from custom_messages.contracts.access_v2 import AccessRequestKind, ChangeProposalV1
+
+    now = requests.service.clock()
+    base_access = AccessRequestV1(
+        request_id="req-custody-acc-1",
+        team_id=TEAM,
+        kind=AccessRequestKind.ACCESS,
+        requester_agent_id="agent-old",
+        requester_agent_type="TeamArchitect",
+        person_id=MEMBER.person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        hand_on=True,
+        reason="Read and post",
+        task_id="task-custody-1",
+        status=AccessRequestStatus.WITHDRAWN,
+        decision_note=CUSTODY_MOVE_WITHDRAWAL_REASON,
+        created_at_utc=now,
+    )
+    assert is_custody_move_withdrawal(base_access) is True
+    assert is_custody_move_withdrawal(None) is False
+    assert is_custody_move_withdrawal(base_access.model_copy(update={"status": AccessRequestStatus.WAITING})) is False
+    assert is_custody_move_withdrawal(base_access.model_copy(update={"status": AccessRequestStatus.DENIED})) is False
+    assert (
+        is_custody_move_withdrawal(
+            base_access.model_copy(update={"decision_note": "The task ended (failed) first."})
+        )
+        is False
+    )
+
+    # Replacement ACCESS request on a new agent_id with matching hand_on=True matches.
+    repl_access = base_access.model_copy(
+        update={"request_id": "req-custody-acc-2", "requester_agent_id": "agent-new", "status": AccessRequestStatus.WAITING}
+    )
+    access_key = SupersededAccessKey.from_request(repl_access)
+    assert access_key is not None
+    assert access_key.matches_withdrawn(base_access) is True
+    # C04: mismatched hand_on does NOT match even on a custody move.
+    narrow_key = SupersededAccessKey.from_request(repl_access.model_copy(update={"hand_on": False}))
+    assert narrow_key is not None and narrow_key.matches_withdrawn(base_access) is False
+    # Unrelated withdrawal notes, tasks, people, levels, and targets never match.
+    assert (
+        access_key.matches_withdrawn(base_access.model_copy(update={"decision_note": "The task ended (failed) first."}))
+        is False
+    )
+    assert access_key.matches_withdrawn(base_access.model_copy(update={"task_id": "task-other"})) is False
+    assert access_key.matches_withdrawn(base_access.model_copy(update={"person_id": OWNER.person_id})) is False
+    assert access_key.matches_withdrawn(base_access.model_copy(update={"requester_agent_type": "WorkerA"})) is False
+    assert access_key.matches_withdrawn(base_access.model_copy(update={"level": AccessLevel.READ})) is False
+    assert (
+        access_key.matches_withdrawn(
+            base_access.model_copy(update={"target": TargetRefV1(kind=TargetKind.TOOL, id="cli:github")})
+        )
+        is False
+    )
+
+    # CHANGE requests match by change_kind (plus target/level/task/person/agent_type),
+    # ignoring requester_agent_id, change_id, and plan_digest because a new holder
+    # must re-stage a new plan with a new change_id and plan_digest.
+    change_target, change_level = requests.change_target("runtime_settings")
+    proposal_a = ChangeProposalV1(
+        change_id="chg-a",
+        kind="runtime_settings",
+        title="Update settings A",
+        summary="Change A",
+        effect=("Applies runtime settings A",),
+        plan_digest="digest-a",
+    )
+    proposal_b = ChangeProposalV1(
+        change_id="chg-b",
+        kind="runtime_settings",
+        title="Update settings B",
+        summary="Change B",
+        effect=("Applies runtime settings B",),
+        plan_digest="digest-b",
+    )
+    proposal_repl = ChangeProposalV1(
+        change_id="chg-a-restaged",
+        kind="runtime_settings",
+        title="Update settings A",
+        summary="Change A re-staged",
+        effect=("Applies runtime settings A",),
+        plan_digest="digest-a-restaged",
+    )
+    other_target, other_level = requests.change_target("team_skill_install")
+    proposal_other = ChangeProposalV1(
+        change_id="chg-other",
+        kind="team_skill_install",
+        title="Install skill",
+        summary="Other kind",
+        effect=("Installs team skill",),
+        plan_digest="digest-other",
+    )
+    withdrawn_change_a = AccessRequestV1(
+        request_id="req-chg-1",
+        team_id=TEAM,
+        kind=AccessRequestKind.CHANGE,
+        change=proposal_a,
+        requester_agent_id="agent-old",
+        requester_agent_type="TeamArchitect",
+        person_id=OWNER.person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+        target=change_target,
+        level=change_level,
+        reason="Apply A",
+        task_id="task-custody-chg",
+        status=AccessRequestStatus.WITHDRAWN,
+        decision_note=CUSTODY_MOVE_WITHDRAWAL_REASON,
+        created_at_utc=now,
+    )
+    withdrawn_change_b = withdrawn_change_a.model_copy(update={"request_id": "req-chg-2", "change": proposal_b})
+    withdrawn_other_kind = withdrawn_change_a.model_copy(
+        update={
+            "request_id": "req-chg-other",
+            "change": proposal_other,
+            "target": other_target,
+            "level": other_level,
+        }
+    )
+    repl_change = withdrawn_change_a.model_copy(
+        update={
+            "request_id": "req-chg-3",
+            "requester_agent_id": "agent-new",
+            "change": proposal_repl,
+            "status": AccessRequestStatus.WAITING,
+            "decision_note": "",
+        }
+    )
+    assert is_custody_move_withdrawal(withdrawn_change_a) is True
+    change_key = SupersededAccessKey.from_request(repl_change)
+    assert change_key is not None
+    # A re-staged change (new change_id and plan_digest) matches withdrawn changes of the same kind/target/level
+    # (one-for-one swap is enforced on the workflow step), and never matches a different kind or ACCESS request.
+    assert change_key.matches_withdrawn(withdrawn_change_a) is True
+    assert change_key.matches_withdrawn(withdrawn_change_b) is True
+    assert change_key.matches_withdrawn(withdrawn_other_kind) is False
+    assert change_key.matches_withdrawn(base_access) is False
+    assert access_key.matches_withdrawn(withdrawn_change_a) is False
+
+
+def test_submit_change_already_held_defers_clear_to_clear_superseded_change(requests: AccessRequests) -> None:
+    """C17: submit_change does not clear on already_held; clear_superseded_change notifies watcher with the CHANGE key."""
+
+    from access_control.requests import SupersededAccessKey
+    from custom_messages.contracts.access_v2 import AccessRequestKind, ChangeProposalV1
+
+    seen_keys: list[SupersededAccessKey] = []
+
+    class _RecordingWatcher:
+        def check(self, request) -> None:
+            return None
+
+        def stored(self, request) -> None:
+            return None
+
+        def clear_superseded(self, key: SupersededAccessKey) -> None:
+            seen_keys.append(key)
+
+    requests.watcher = _RecordingWatcher()
+    lead = AgentPrincipal("agent-lead-2", "TeamArchitect", "team_lead", TEAM, work_id="work-mc-held")
+    target, level = requests.change_target("model_choice")
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:model_choice"),
+            level=level,
+            for_person_id=OWNER.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    proposal = ChangeProposalV1(
+        change_id="rt_settings_1",
+        kind="model_choice",
+        title="Switch model",
+        summary="Change model",
+        effect=("Switches agent model",),
+        plan_digest="digest-mc",
+    )
+    outcome = requests.submit_change(
+        requester=lead,
+        person=OWNER,
+        proposal=proposal,
+        reason="Switch model",
+        task_id="task-mc-held",
+    )
+    assert outcome.already_held is True and outcome.request is None
+    assert seen_keys == []
+
+    requests.clear_superseded_change(
+        requester=lead,
+        person=OWNER,
+        proposal=proposal,
+        task_id="task-mc-held",
+    )
+    assert len(seen_keys) == 1
+    key = seen_keys[0]
+    assert key.kind is AccessRequestKind.CHANGE
+    assert key.change_kind == "model_choice"
+    assert key.task_id == "task-mc-held"
+    assert key.target == target
+    assert key.level is level
+    assert key.hand_on is False
+
+
+def test_conditional_withdraw_refuses_when_request_rebound_to_new_holder(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C02: a late custody-move withdraw from the old holder never withdraws a request rebound to the new holder."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+
+    old_worker = AgentPrincipal("agent-old", "WebResearchAgent", "worker", TEAM, work_id="work-c02-rebind")
+    new_worker = AgentPrincipal("agent-new", "WebResearchAgent", "worker", TEAM, work_id="work-c02-rebind")
+    first = requests.submit(
+        requester=old_worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="Post update",
+        task_id="task-c02-rebind",
+    )
+    assert first.waiting and first.request is not None
+
+    # 1. Fast-path check: already rebound before withdraw() reads the row.
+    rebound = requests.rebind_waiting_request(first.request, new_worker)
+    assert rebound is not None and rebound.requester_agent_id == "agent-new"
+    with pytest.raises(HandDownRefused, match="moved to another agent"):
+        requests.withdraw(
+            first.request.request_id,
+            why=CUSTODY_MOVE_WITHDRAWAL_REASON,
+            expected_requester_agent_id="agent-old",
+        )
+    stored = requests.service.store.get_request(first.request.request_id)
+    assert stored is not None and stored.status is AccessRequestStatus.WAITING and stored.requester_agent_id == "agent-new"
+
+    # 2. Store-level race: rebind lands between withdraw()'s waiting_request() read and finish_request().
+    second = requests.submit(
+        requester=old_worker,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Read posts",
+        task_id="task-c02-race",
+    )
+    assert second.waiting and second.request is not None
+    real_finish = AccessRepository.finish_request
+    raced = {"done": False}
+
+    def _rebind_before_finish(self, updated, *args, **kw):
+        if not raced["done"] and updated.request_id == second.request.request_id:
+            raced["done"] = True
+            self.rebind_requests(TEAM, [second.request.request_id], agent_type="WebResearchAgent", to_agent_id="agent-new")
+        return real_finish(self, updated, *args, **kw)
+
+    monkeypatch.setattr(AccessRepository, "finish_request", _rebind_before_finish)
+    with pytest.raises(HandDownRefused, match="moved to another agent"):
+        requests.withdraw(
+            second.request.request_id,
+            why=CUSTODY_MOVE_WITHDRAWAL_REASON,
+            expected_requester_agent_id="agent-old",
+        )
+    assert raced["done"] is True
+    stored_second = requests.service.store.get_request(second.request.request_id)
+    assert (
+        stored_second is not None
+        and stored_second.status is AccessRequestStatus.WAITING
+        and stored_second.requester_agent_id == "agent-new"
+    )
+
+
+def test_latest_change_request_for_task_rebinds_waiting_change_against_late_release(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C02: reusing a WAITING change request rebinds it to the new holder so a late release cannot withdraw it."""
+
+    from types import SimpleNamespace
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import access_runtime
+    from custom_agents.change_approvals import latest_change_request_for_task
+    from custom_messages.contracts.access_v2 import ChangeProposalV1
+
+    old_lead = AgentPrincipal("lead-old", "TeamArchitect", "team_lead", TEAM, work_id="work-chg-c02")
+    proposal = ChangeProposalV1(
+        change_id="rt_settings_c02",
+        kind="runtime_settings",
+        title="Update settings",
+        summary="Update settings",
+        effect=("Applies runtime settings",),
+        plan_digest="digest-c02",
+    )
+    created = requests.submit_change(
+        requester=old_lead,
+        person=OWNER,
+        proposal=proposal,
+        reason="Apply settings",
+        task_id="task-chg-c02",
+    )
+    assert created.waiting and created.request is not None
+    assert created.request.requester_agent_id == "lead-old"
+
+    # New holder looks up the standing change request BEFORE the old holder's release callback runs.
+    reused = latest_change_request_for_task(
+        requests,
+        agent_id="lead-new",
+        agent_type="TeamArchitect",
+        task_id="task-chg-c02",
+        proposal=proposal,
+    )
+    assert reused is not None
+    assert reused.request_id == created.request.request_id
+    assert reused.status is AccessRequestStatus.WAITING
+    assert reused.requester_agent_id == "lead-new"
+
+    # Late release cleanup on the old holder skips withdrawing the rebound request.
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+    old_agent = SimpleNamespace(id="lead-old", team_id=TEAM, named_agent_type="TeamArchitect")
+    access_runtime._clean_up_released_task(old_agent, "task-chg-c02")
+
+    still_live = requests.service.store.get_request(created.request.request_id)
+    assert still_live is not None
+    assert still_live.status is AccessRequestStatus.WAITING
+    assert still_live.requester_agent_id == "lead-new"
+
+    # If the request was withdrawn concurrently during rebind, latest_change_request_for_task returns None.
+    second = requests.submit_change(
+        requester=old_lead,
+        person=OWNER,
+        proposal=proposal.model_copy(update={"change_id": "rt_settings_c02_race", "plan_digest": "digest-c02-race"}),
+        reason="Apply settings 2",
+        task_id="task-chg-c02-race",
+    )
+    assert second.waiting and second.request is not None
+    real_rebind = AccessRepository.rebind_requests
+
+    def _withdraw_before_rebind(self, team_id, request_ids, *, agent_type, to_agent_id):
+        if second.request.request_id in request_ids:
+            requests.withdraw(
+                second.request.request_id,
+                why=CUSTODY_MOVE_WITHDRAWAL_REASON,
+                expected_requester_agent_id="lead-old",
+            )
+        return real_rebind(self, team_id, request_ids, agent_type=agent_type, to_agent_id=to_agent_id)
+
+    monkeypatch.setattr(AccessRepository, "rebind_requests", _withdraw_before_rebind)
+    after_race = latest_change_request_for_task(
+        requests,
+        agent_id="lead-new",
+        agent_type="TeamArchitect",
+        task_id="task-chg-c02-race",
+        proposal=proposal.model_copy(update={"change_id": "rt_settings_c02_race", "plan_digest": "digest-c02-race"}),
+    )
+    assert after_race is None
+
+
+def test_f6_rebind_requests_skips_withdrawn_and_decided_rows(requests: AccessRequests) -> None:
+    """F6: rebind_requests moves only WAITING rows; withdrawn, granted, and denied rows keep their requester."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+
+    store = requests.service.store
+    old = AgentPrincipal("agent-old", "WebResearchAgent", "worker", TEAM, work_id="w-f6")
+
+    # 1. Withdrawn row (custody release wins before stale rebind runs).
+    r_withdrawn = requests.submit(
+        requester=old, person=OWNER, target=SCHEDULES, level=AccessLevel.WRITE, reason="r1", task_id="task-f6-w"
+    ).request
+    assert r_withdrawn is not None
+    requests.withdraw(r_withdrawn.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON, expected_requester_agent_id="agent-old")
+    assert store.rebind_requests(TEAM, [r_withdrawn.request_id], agent_type="WebResearchAgent", to_agent_id="agent-new") == []
+    stored_w = store.get_request(r_withdrawn.request_id)
+    assert stored_w is not None and stored_w.status is AccessRequestStatus.WITHDRAWN
+    assert stored_w.requester_agent_id == "agent-old"
+
+    # 2. Granted row.
+    r_granted = requests.submit(
+        requester=old, person=OWNER, target=X_POSTS, level=AccessLevel.READ, reason="r2", task_id="task-f6-g"
+    ).request
+    assert r_granted is not None
+    requests.decide(r_granted.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert store.rebind_requests(TEAM, [r_granted.request_id], agent_type="WebResearchAgent", to_agent_id="agent-new") == []
+    stored_g = store.get_request(r_granted.request_id)
+    assert stored_g is not None and stored_g.status is AccessRequestStatus.GRANTED
+    assert stored_g.requester_agent_id == "agent-old"
+
+    # 3. Denied row.
+    r_denied = requests.submit(
+        requester=old, person=MEMBER, target=X_POSTS, level=AccessLevel.WRITE, reason="r3", task_id="task-f6-d"
+    ).request
+    assert r_denied is not None
+    requests.decide(r_denied.request_id, OWNER, AccessReviewChoice.DENY)
+    assert store.rebind_requests(TEAM, [r_denied.request_id], agent_type="WebResearchAgent", to_agent_id="agent-new") == []
+    stored_d = store.get_request(r_denied.request_id)
+    assert stored_d is not None and stored_d.status is AccessRequestStatus.DENIED
+    assert stored_d.requester_agent_id == "agent-old"
+
+
+def test_f9_runtime_release_listing_then_rebind_then_withdraw(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9: real _clean_up_released_task against SQLite where the new holder rebinds between listing and withdrawal."""
+
+    from types import SimpleNamespace
+
+    from custom_agents import access_runtime
+
+    old = AgentPrincipal("agent-old", "WebResearchAgent", "worker", TEAM, work_id="w-f9")
+    new = AgentPrincipal("agent-new", "WebResearchAgent", "worker", TEAM, work_id="w-f9")
+    made = requests.submit(
+        requester=old, person=MEMBER, target=X_POSTS, level=AccessLevel.WRITE, reason="r", task_id="task-f9-toctou"
+    )
+    assert made.waiting and made.request is not None
+    store = requests.service.store
+    real_listing = store.waiting_for_task
+
+    def _listing_then_rebind(team_id, task_id, **kw):
+        found = real_listing(team_id, task_id, **kw)
+        requests.rebind_waiting_request(made.request, new)
+        return found
+
+    monkeypatch.setattr(store, "waiting_for_task", _listing_then_rebind)
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+    access_runtime._clean_up_released_task(SimpleNamespace(id="agent-old", team_id=TEAM), "task-f9-toctou")
+    stored = store.get_request(made.request.request_id)
+    assert stored is not None
+    assert stored.status is AccessRequestStatus.WAITING
+    assert stored.requester_agent_id == "agent-new"

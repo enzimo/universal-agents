@@ -27,7 +27,7 @@ from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
 from access_control.inbox import StoredAccessInbox
-from access_control.requests import AccessRequests
+from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.adapter_host.gateway_application import (
@@ -431,3 +431,47 @@ def test_channel_command_wire_contract_accepts_the_review_command() -> None:
         arguments={"request_id": "access_req_1", "choice": "approve"},
         received_at_utc=datetime.now(timezone.utc),
     )
+
+
+@pytest.mark.asyncio
+async def test_custody_move_withdrawn_request_exposes_task_moved_text_on_card_and_chat_button(
+    harness: Harness,
+) -> None:
+    moved = _ask(harness, "conv-tg")
+    harness.agents.withdraw(moved.request_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+
+    view = await harness.inbox.review(OWNER.person_id, moved.request_id)
+    assert view is not None
+    assert view["status"] == AccessRequestStatus.WITHDRAWN.value
+    assert view["withdrawal_reason"] == "task_moved"
+
+    press = AccessReviewDecisionRequestV1(
+        request_id=moved.request_id,
+        choice="approve",
+        channel_name="telegram",
+        user_id="111",
+        chat_id="456",
+    )
+    result = await harness.application.decide_access_review(press)
+    assert result.outcome is AccessReviewOutcome.CLOSED
+    assert "moved to another agent" in result.text
+    assert "ended" not in result.text
+
+    ended = _ask(harness, "conv-tg")
+    harness.agents.withdraw(ended.request_id, why="The task ended (failed) first.")
+    ended_view = await harness.inbox.review(OWNER.person_id, ended.request_id)
+    assert ended_view is not None
+    assert ended_view["status"] == AccessRequestStatus.WITHDRAWN.value
+    assert ended_view["withdrawal_reason"] is None
+
+    ended_result = await harness.application.decide_access_review(
+        AccessReviewDecisionRequestV1(
+            request_id=ended.request_id,
+            choice="approve",
+            channel_name="telegram",
+            user_id="111",
+            chat_id="456",
+        )
+    )
+    assert ended_result.outcome is AccessReviewOutcome.CLOSED
+    assert "task ended" in ended_result.text

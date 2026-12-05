@@ -140,18 +140,22 @@ def guidance_cancelled_tool_call() -> bool:
 
 @dataclass(frozen=True)
 class ToolCallScope:
-    """One active tool invocation's per-call one-time folder grant scope.
+    """One active tool invocation's per-call one-time grant scope (operations and folders).
 
     Keyed solely by an opaque random ``call_token`` minted when the call
     starts, never by a model-supplied ``toolUseId``. ``work_token`` ties the
     scope to the ``TaskWork`` handling that started it (``None`` when started
     outside ``task_work``), so another ``task_work`` handling the same
     ``task_id`` concurrently cannot wipe an in-flight call's memory.
+    ``function_name`` names the tool function for structured observability
+    if an unplanned in-tool decision fires after the hook already spent a
+    one-time grant.
     """
 
     call_token: str
     task_id: str | None
     work_token: str | None
+    function_name: str = ""
 
 
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
@@ -214,7 +218,7 @@ def drop_active_tool_call() -> None:
     _active_tool_call.set(None)
 
 
-def begin_tool_call(task_id: str | None) -> ToolCallScope:
+def begin_tool_call(task_id: str | None, *, function_name: str = "") -> ToolCallScope:
     """Activate fresh tool-call-scoped memory with a newly minted per-call token.
 
     Scopes do not nest (fail-closed): any previous scope bound in this context
@@ -228,6 +232,7 @@ def begin_tool_call(task_id: str | None) -> ToolCallScope:
         call_token=secrets.token_hex(16),
         task_id=task_id,
         work_token=work.scope_token if work is not None else None,
+        function_name=function_name,
     )
     with _tool_call_state_lock:
         while len(_active_tool_calls) >= _MAX_TOOL_CALL_GRANTS:
@@ -259,7 +264,7 @@ def end_tool_call(scope: ToolCallScope | None = None) -> None:
 
 
 @contextmanager
-def tool_call_scope(task_id: str | None) -> Iterator[ToolCallScope]:
+def tool_call_scope(task_id: str | None, *, function_name: str = "") -> Iterator[ToolCallScope]:
     """Bind fresh tool-call-scoped memory for one tool call and drop it on exit.
 
     Scopes are explicitly non-nested (fail-closed): entering a second scope in
@@ -268,7 +273,7 @@ def tool_call_scope(task_id: str | None) -> Iterator[ToolCallScope]:
     leave a detached scope handle behind.
     """
 
-    scope = begin_tool_call(task_id)
+    scope = begin_tool_call(task_id, function_name=function_name)
     try:
         yield scope
     finally:

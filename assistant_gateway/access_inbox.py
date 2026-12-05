@@ -59,18 +59,20 @@ from urllib.parse import quote
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import UNCONFINED_EXECUTION_TOOL_ID, AccessService, HandDownRefused
 from access_control.entities import PersonPrincipal, agent_role_resolver
 from access_control.people import effective_roles, is_administrator
 from access_control.tool_removals import is_tool_removal_overview_row, parse_tool_removal_row_target
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import (
     ACCESS_PROPOSAL_CHANGE,
+    CUSTODY_MOVE_WITHDRAWAL_CODE,
     LEVEL_WORDS,
     SAVED_BEFORE_WORK_IDS,
     AccessRequests,
     ChangeApplier,
     before_work_ids,
+    is_custody_move_withdrawal,
 )
 from assistant_gateway.tool_setup_guide import GatewaySetupGuide
 from access_control.grant_entries import lasting_order
@@ -109,6 +111,7 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     AccessRequestV1,
     AccessReviewChoice,
+    GrantLifetime,
     LinkOwnerKind,
     LinkPurpose,
     ReviewItemV1,
@@ -136,6 +139,17 @@ LIFETIME_WORDS = {
     "until": "until a set time",
     "until_revoked": "until someone removes it",
 }
+UNCONFINED_ONE_TIME_WORDS = "one use (one call and all its commands), in this task"
+UNCONFINED_ONE_TIME_EFFECT = "One use covers one tool call and all its commands."
+
+
+def _request_lifetime_words(request: AccessRequestV1) -> str:
+    if (
+        request.lifetime is GrantLifetime.ONE_TIME
+        and request.target.id.partition("#")[0] == UNCONFINED_EXECUTION_TOOL_ID
+    ):
+        return UNCONFINED_ONE_TIME_WORDS
+    return LIFETIME_WORDS[request.lifetime.value]
 
 
 @dataclass(frozen=True)
@@ -425,7 +439,7 @@ class GatewayAccessInbox:
             if request.requested_by_person_id:
                 return request.change.summary
             return f"{request.requester_agent_type} asks for approval: {request.change.summary}"
-        return f"{cls.title(requests, request)} ({LIFETIME_WORDS[request.lifetime.value]})."
+        return f"{cls.title(requests, request)} ({_request_lifetime_words(request)})."
 
     def _decided_by_name(self, request: AccessRequestV1) -> str | None:
         decider = request.decided_by
@@ -558,6 +572,8 @@ class GatewayAccessInbox:
         tool = requests.service.catalog.tools.get(tool_id)
         if tool is not None and tool.kind is ToolKind.CODE and tool.description:
             lines.append(tool.description)
+        if tool_id == UNCONFINED_EXECUTION_TOOL_ID and request.lifetime is GrantLifetime.ONE_TIME:
+            lines.append(UNCONFINED_ONE_TIME_EFFECT)
         return lines
 
     @staticmethod
@@ -689,7 +705,7 @@ class GatewayAccessInbox:
             "level": request.level.value,
             "level_words": LEVEL_WORDS[request.level],
             "lifetime": request.lifetime.value,
-            "lifetime_words": LIFETIME_WORDS[request.lifetime.value],
+            "lifetime_words": _request_lifetime_words(request),
             "expires_at_utc": request.expires_at_utc.isoformat() if request.expires_at_utc else None,
             "reason": request.reason,
             "working_for": request.person_id,
@@ -702,6 +718,7 @@ class GatewayAccessInbox:
             "decision": request.decision.value if request.decision is not None else None,
             "decided_by_name": self._decided_by_name(request),
             "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
+            "withdrawal_reason": CUSTODY_MOVE_WITHDRAWAL_CODE if is_custody_move_withdrawal(request) else None,
             "can_decide": can_decide,
             "choices": [{"choice": c.value, "label": labels[c.value]} for c in choices] if can_decide else [],
             "follow_up_links": follow_ups.links,
@@ -1009,12 +1026,14 @@ class GatewayAccessInbox:
         return str((await self.decide(person_id, request_id, choice))["status"])
 
     async def request_status(self, request_id: str) -> str | None:
-        """The request's current status, or None when there is no such request in this team."""
+        """The request's current status, ``task_moved`` for a custody-move withdrawal, or None if absent."""
 
         def read() -> str | None:
             request = self.requests().service.store.get_request(request_id)
             if request is None or request.team_id != self._settings.team_id:
                 return None
+            if is_custody_move_withdrawal(request):
+                return CUSTODY_MOVE_WITHDRAWAL_CODE
             return request.status.value
 
         return await asyncio.to_thread(read)
@@ -1147,7 +1166,7 @@ class GatewayAccessInbox:
             )
             what = ("What each button does:\n" + "".join(f"- {line}\n" for line in buttons)) if buttons else ""
             text = (
-                f"{self.title(requests, request)} ({LIFETIME_WORDS[request.lifetime.value]}).\n"
+                f"{self.title(requests, request)} ({_request_lifetime_words(request)}).\n"
                 f"{about}Why: {request.reason}{lacks}\n"
                 f"{what}"
                 f"The task waits for your decision. Review it in the Inbox: {url}"

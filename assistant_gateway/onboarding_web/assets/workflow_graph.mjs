@@ -29,6 +29,7 @@ const REQUEST_OUTCOME_LABELS = Object.freeze({
   apply_failed: "Approved, but applying it failed",
   denied: "Denied",
   withdrawn: "Withdrawn: the task ended first",
+  task_moved: "Withdrawn: the task moved to another agent",
   unavailable: "No longer available",
 });
 

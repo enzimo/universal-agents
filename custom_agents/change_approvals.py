@@ -217,6 +217,16 @@ def change_adapter(change_id: str) -> ChangeAdapter:
     raise ValueError(f"{normalized or 'That id'} is not a staged change; use the change_id a plan tool returned.")
 
 
+def _standing_change_request(request: AccessRequestV1 | None) -> AccessRequestV1 | None:
+    """Return ``request`` when it still stands (waiting, unapplied grant, or denial), else ``None``."""
+
+    if request is None or request.status is AccessRequestStatus.WITHDRAWN:
+        return None
+    if request.status is AccessRequestStatus.GRANTED and request.applied_at_utc is not None:
+        return None
+    return request
+
+
 def latest_change_request_for_task(
     requests: Any,
     *,
@@ -227,10 +237,14 @@ def latest_change_request_for_task(
 ) -> AccessRequestV1 | None:
     """Return the active request standing for ``proposal`` in ``task_id`` (shared by apply_change and workflow batches).
 
-    Matches requests made by ``agent_id`` or (after a restart) the same
-    ``agent_type`` for the exact ``(change_id, plan_digest)``. The latest
-    matching request stands when it is waiting, approved and not yet applied,
-    or denied. A withdrawn or already-applied latest request returns ``None``.
+    Matches requests made by ``agent_id`` or (after a restart or custody move)
+    the same ``agent_type`` for the exact ``(change_id, plan_digest)``. When a
+    matching ``WAITING`` request still points at a previous holder's
+    ``agent_id``, rebinds it to ``agent_id`` before returning it so a late
+    release cleanup on the old holder cannot withdraw the live request. The
+    latest matching request stands when it is waiting, approved and not yet
+    applied, or denied. A withdrawn or already-applied latest request returns
+    ``None``.
     """
 
     if not task_id:
@@ -246,11 +260,17 @@ def latest_change_request_for_task(
         )
         if request.change is not None and request.change.plan_digest == proposal.plan_digest
     ]
-    latest = candidates[-1] if candidates else None
-    if latest is None or latest.status is AccessRequestStatus.WITHDRAWN:
+    latest = _standing_change_request(candidates[-1] if candidates else None)
+    if latest is None:
         return None
-    if latest.status is AccessRequestStatus.GRANTED and latest.applied_at_utc is not None:
-        return None
+    if latest.status is AccessRequestStatus.WAITING and agent_type and latest.requester_agent_id != agent_id:
+        requests.service.store.rebind_requests(
+            requests.service.team_id,
+            [latest.request_id],
+            agent_type=agent_type,
+            to_agent_id=agent_id,
+        )
+        return _standing_change_request(requests.service.store.get_request(latest.request_id))
     return latest
 
 
