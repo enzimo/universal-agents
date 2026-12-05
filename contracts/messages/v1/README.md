@@ -1500,7 +1500,11 @@ is set aside ("Dead letters") or, for a temporary refusal, left queued.
 answer to whatever reply subject the request names, past the receiver's own grants. A
 requester could name a JetStream API or key-value subject instead of its inbox and have the
 answer written there with the receiver's rights: an empty refusal on
-`$JS.API.STREAM.DELETE.<stream>` deletes that stream. So a receiver answers, with a signed
+`$JS.API.STREAM.DELETE.<stream>` deletes that stream, and one on
+`$KV.UA1_LOCKS.team_services.<team>` overwrites the team services' lease. nats-server 2.15.3
+and later refuse a request whose reply subject is a JetStream API subject before any receiver
+gets it, but key-value subjects and other hosts' subjects still arrive, and an older server an
+operator runs refuses nothing. So a receiver answers, with a signed
 reply or a refusal, only when the reply subject is the requester's own inbox,
 `_INBOX.<sender slot>.<token>...` with at least one token after the slot and no wildcard,
 where the sender slot is the one in the subject the request arrived on
