@@ -23,6 +23,7 @@ import re
 import shlex
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -382,25 +383,37 @@ def collect_folder_checks(
     return checks, checked_paths
 
 
-def plan_folder_checks(
+@dataclass(frozen=True)
+class PlannedFolderChecks:
+    """Normalized ``FolderCheck`` items for valid paths plus the first local path-policy/syntax failure."""
+
+    checks: tuple[FolderCheck, ...] = ()
+    invalid_reason: str | None = None
+    invalid_reason_code: str | None = None
+
+
+def plan_folder_checks_detailed(
     raw_items: Sequence[tuple[str | Path, bool, bool | None]],
     *,
     scope: WorkspaceScope,
     layout: InstanceLayout | None,
     data_folders: tuple[DataFolder, ...],
     shares_decided: bool = True,
-) -> tuple[FolderCheck, ...]:
-    """Resolve all ``raw_items`` with path policy first, then build normalized ``FolderCheck`` values.
+) -> PlannedFolderChecks:
+    """Resolve ``raw_items`` with path policy and collect all valid normalized ``FolderCheck`` values.
 
-    Returns ``()`` if any item fails local path policy, OS/path validation
-    (such as a NUL byte), or folder-id syntax validation (such as a backslash),
-    so an invalid sibling path never triggers an early access decision or
-    wastes another path's one-time grant.
+    Unlike dropping the whole list on an invalid sibling, this preserves every
+    valid path's ``FolderCheck`` (so Cedar refusals on another sibling still
+    trigger before spending) and records the first local path-policy, OS/path,
+    or folder-id validation failure so the hook refuses before spending any
+    one-time grant on a call whose path will fail.
     """
 
     if not raw_items:
-        return ()
+        return PlannedFolderChecks()
     resolved_items: list[tuple[Path, bool, bool | None]] = []
+    invalid_reason: str | None = None
+    invalid_reason_code: str | None = None
     for raw, for_write, is_file in raw_items:
         try:
             real = ensure_allowed_path_in_scope(
@@ -411,16 +424,25 @@ def plan_folder_checks(
                 for_write=for_write,
                 shares_decided=shares_decided,
             )
-        except (PathPolicyError, OSError, ValueError):
-            return ()
+        except PathPolicyError as exc:
+            if invalid_reason is None:
+                invalid_reason = str(exc)
+                invalid_reason_code = exc.reason_code
+            continue
+        except (OSError, ValueError) as exc:
+            if invalid_reason is None:
+                invalid_reason = str(exc)
+            continue
         resolved_items.append((real, for_write, is_file))
     checks, _paths = collect_folder_checks(resolved_items, scope=scope, data_folders=data_folders)
     normalized: list[FolderCheck] = []
     for check in checks:
         try:
             target_id = folder_chain(check.target_id)[0]
-        except FolderIdError:
-            return ()
+        except FolderIdError as exc:
+            if invalid_reason is None:
+                invalid_reason = str(exc)
+            continue
         normalized.append(
             FolderCheck(
                 target_id=target_id,
@@ -429,7 +451,30 @@ def plan_folder_checks(
                 hand_on_for_task=check.hand_on_for_task,
             )
         )
-    return tuple(normalized)
+    return PlannedFolderChecks(
+        checks=tuple(normalized),
+        invalid_reason=invalid_reason,
+        invalid_reason_code=invalid_reason_code,
+    )
+
+
+def plan_folder_checks(
+    raw_items: Sequence[tuple[str | Path, bool, bool | None]],
+    *,
+    scope: WorkspaceScope,
+    layout: InstanceLayout | None,
+    data_folders: tuple[DataFolder, ...],
+    shares_decided: bool = True,
+) -> tuple[FolderCheck, ...]:
+    """Resolve ``raw_items`` with path policy and return all valid normalized ``FolderCheck`` values."""
+
+    return plan_folder_checks_detailed(
+        raw_items,
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
+        shares_decided=shares_decided,
+    ).checks
 
 
 def _private_area_literals_in_scope(layout: InstanceLayout | None) -> list[str]:
@@ -703,6 +748,7 @@ __all__ = [
     "PERSON_WORKSPACE_DENIED",
     "PROTECTED_RUNTIME_CONTROL_DENIED",
     "PathPolicyError",
+    "PlannedFolderChecks",
     "SENSITIVE_PATH_DENIED",
     "TEAM_SKILL_READ_ONLY",
     "WORKSPACE_PATH_DENIED",
@@ -718,6 +764,7 @@ __all__ = [
     "is_same_or_child",
     "lazy_data_folders",
     "plan_folder_checks",
+    "plan_folder_checks_detailed",
     "protected_agent_locations",
     "protected_runtime_control_kind_in_scope",
     "resolve_in_scope",

@@ -21,14 +21,19 @@ from custom_tools.call_arg_rules import (
     normalize_site_kind,
     parse_after_action_report_review_status,
     parse_bool_arg,
+    parse_json_string_list,
     resolve_python_env_slug,
 )
 from custom_tools.path_rules import (
     PERSON_WORKSPACE_DENIED,
+    SENSITIVE_PATH_DENIED,
+    WORKSPACE_PATH_DENIED,
     PathPolicyError,
+    PlannedFolderChecks,
     collect_folder_checks,
     ensure_allowed_path_in_scope,
     plan_folder_checks,
+    plan_folder_checks_detailed,
 )
 from runtime_settings.instance_layout import InstanceLayout, workspace_scope
 
@@ -122,7 +127,7 @@ def test_lookup_pending_aar_review_for_lesson_checks_status_and_person() -> None
     assert aar_review_matches_person(reviews["rev-other"], "person-a") is False
 
 
-def test_plan_folder_checks_matches_collect_and_aborts_on_invalid_sibling(tmp_path: Path) -> None:
+def test_plan_folder_checks_matches_collect_and_reports_invalid_sibling(tmp_path: Path) -> None:
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.workspaces_dir.mkdir(parents=True)
     scope = workspace_scope(layout.workspaces_dir, "person-a")
@@ -133,6 +138,12 @@ def test_plan_folder_checks_matches_collect_and_aborts_on_invalid_sibling(tmp_pa
     data_file.write_text("hello", encoding="utf-8")
     data_folders = (DataFolder(name="reports", path=data_dir, writable=True),)
 
+    expected_check = FolderCheck(
+        target_id="data/reports/note.txt",
+        is_file=True,
+        level=AccessLevel.READ,
+        hand_on_for_task=True,
+    )
     planned = plan_folder_checks(
         ((data_file, False, True),),
         scope=scope,
@@ -144,46 +155,79 @@ def test_plan_folder_checks_matches_collect_and_aborts_on_invalid_sibling(tmp_pa
         scope=scope,
         data_folders=data_folders,
     )
-    assert planned == (
-        FolderCheck(
-            target_id="data/reports/note.txt",
-            is_file=True,
-            level=AccessLevel.READ,
-            hand_on_for_task=True,
-        ),
-    )
+    assert planned == (expected_check,)
     assert planned == tuple(collected)
 
-    # An invalid sibling (outside workspace / NUL byte / backslash in folder id) returns ().
+    # F4: An invalid sibling preserves every valid FolderCheck AND records the
+    # local path-policy/syntax failure so the hook refuses before spending.
     outside = tmp_path / "outside.txt"
     outside.write_text("x", encoding="utf-8")
-    assert (
-        plan_folder_checks(
-            ((data_file, False, True), (outside, False, True)),
-            scope=scope,
-            layout=layout,
-            data_folders=data_folders,
-        )
-        == ()
+    outside_plan = plan_folder_checks_detailed(
+        ((data_file, False, True), (outside, False, True)),
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
     )
-    assert (
-        plan_folder_checks(
-            ((data_file, False, True), ("bad\x00path.txt", False, True)),
-            scope=scope,
-            layout=layout,
-            data_folders=data_folders,
-        )
-        == ()
+    assert isinstance(outside_plan, PlannedFolderChecks)
+    assert outside_plan.checks == (expected_check,)
+    assert outside_plan.invalid_reason is not None
+    assert outside_plan.invalid_reason_code == WORKSPACE_PATH_DENIED
+
+    sensitive_plan = plan_folder_checks_detailed(
+        ((data_file, False, True), (layout.workspaces_dir / "team" / ".env", True, True)),
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
     )
-    assert (
-        plan_folder_checks(
-            ((data_dir / "bad\\name.txt", False, True),),
-            scope=scope,
-            layout=layout,
-            data_folders=data_folders,
-        )
-        == ()
+    assert sensitive_plan.checks == (expected_check,)
+    assert sensitive_plan.invalid_reason is not None
+    assert sensitive_plan.invalid_reason_code == SENSITIVE_PATH_DENIED
+
+    nul_plan = plan_folder_checks_detailed(
+        ((data_file, False, True), ("bad\x00path.txt", False, True)),
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
     )
+    assert nul_plan.checks == (expected_check,)
+    assert nul_plan.invalid_reason is not None
+
+    backslash_plan = plan_folder_checks_detailed(
+        ((data_dir / "bad\\name.txt", False, True),),
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
+    )
+    assert backslash_plan.checks == ()
+    assert backslash_plan.invalid_reason is not None
+
+
+def test_shared_attachment_and_ssh_bundle_arg_parsers() -> None:
+    from assistant_gateway.attachments import extract_attachment_paths
+
+    paths, err = extract_attachment_paths('[{"path": "a.txt"}, {"path": ""}, {"path": "b.txt"}]')
+    assert err is None
+    assert paths == [(0, "a.txt"), (2, "b.txt")]
+
+    paths_map, err_map = extract_attachment_paths({"path": "single.txt"})
+    assert err_map is None
+    assert paths_map == [(0, "single.txt")]
+
+    paths_str, err_str = extract_attachment_paths("bare.txt")
+    assert err_str is None
+    assert paths_str == [(0, "bare.txt")]
+
+    paths_sparse, err_sparse = extract_attachment_paths([{"path": "ok.txt"}, 123, {"path": "  "}, "c.txt"])
+    assert err_sparse is None
+    assert paths_sparse == [(0, "ok.txt"), (3, "c.txt")]
+
+    paths_bad, err_bad = extract_attachment_paths("[invalid-json")
+    assert paths_bad == [] and err_bad is not None
+
+    assert parse_json_string_list('["a.txt", "b.txt"]') == ("a.txt", "b.txt")
+    assert parse_json_string_list("") == ()
+    with pytest.raises(ValueError, match="paths_json"):
+        parse_json_string_list('{"not": "list"}')
 
 
 def test_shell_and_python_env_refuse_other_person_folder_even_with_authorization_on(

@@ -17,8 +17,9 @@ the pre-tool hook runs:
   the call would spend one or more one-time grants):
   - ``create_execution_job`` (``activate=true``) and
     ``set_execution_job_enabled`` (``enabled=true``) -> calls the real
-    ``ExecutionAccessGuard.require_authority`` and (on ``LOCAL`` profiles)
-    ``require_host_execution`` on the activation the tool would build;
+    ``ExecutionAccessGuard.require_authority`` on the activation the tool would
+    build (any one-time-only caller is already rejected there before
+    ``require_host_execution`` can be reached);
   - SSH session tools (``open_execution_ssh_session``,
     ``read_execution_ssh_session``, ``write_execution_ssh_session``,
     ``resize_execution_ssh_session``, ``run_execution_ssh_command``,
@@ -90,6 +91,7 @@ from access_control.decisions import (
 )
 from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
 from access_control.safe_open import UnsafePath
+from assistant_gateway.attachments import extract_attachment_paths
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -118,17 +120,19 @@ from custom_tools.call_arg_rules import (
     normalize_shell_commands,
     parse_after_action_report_review_status,
     parse_bool_arg,
+    parse_json_string_list,
     parse_python_env_command,
     resolve_python_env_slug,
     safe_python_env_slug,
     validate_shell_command,
 )
 from custom_tools.path_rules import (
+    PlannedFolderChecks,
     configured_data_folders,
     current_instance_layout,
     inspect_python_source_in_scope,
     lazy_data_folders,
-    plan_folder_checks,
+    plan_folder_checks_detailed,
     resolve_in_scope,
     resolve_python_env_path_in_scope,
     resolve_shell_work_dir_in_scope,
@@ -145,13 +149,11 @@ from runtime_hosting.execution_contracts import (
     AccessHolderV1,
     ActivationRecordV2,
     ExecutionActivationKind,
-    ExecutionBackendKind,
     OwnerScopeKind,
     OwnerScopeV1,
     SSHSecretRecipe,
     utc_now,
 )
-from runtime_hosting.profiles import ExecutionProfileNotFound, ExecutionProfileRegistry
 from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_operations import validate_sudo_call_args
 from runtime_settings.instance_layout import (
@@ -178,10 +180,6 @@ _EXECUTION_STORE_ERRORS: tuple[type[BaseException], ...] = (
     NotImplementedError,
     sqlite3.Error,
     *((_PsycopgError,) if isinstance(_PsycopgError, type) else ()),
-)
-_PROFILE_LOOKUP_ERRORS: tuple[type[BaseException], ...] = (
-    ExecutionProfileNotFound,
-    ValueError,
 )
 
 UNCONFINED_RESOLUTION = OperationResolutionV1(
@@ -756,20 +754,6 @@ def _check_execution_job_guard(
         return None
     if revision is None or revision.owner != owner:
         return None
-    try:
-        profile = ExecutionProfileRegistry(config.execution_control.profiles).require(
-            profile_id=revision.profile_id,
-            profile_digest=revision.profile_digest,
-        )
-    except _PROFILE_LOOKUP_ERRORS as exc:
-        _log_plan_failure(
-            function=function,
-            step="resolve_profile",
-            exc=exc,
-            job_id=clean_job_id,
-            revision_id=target_revision_id,
-        )
-        return None
 
     now = utc_now()
     holder = AccessHolderV1(
@@ -795,6 +779,12 @@ def _check_execution_job_guard(
         activated_at_utc=now,
         expires_at_utc=job.expires_at_utc if job is not None else None,
     )
+    # before_consume runs only when a one-time fn:execution_control grant would
+    # be spent (so no lasting grant covers it). require_authority evaluates
+    # held_access with task_id=None and therefore refuses before
+    # require_host_execution can ever be reached; when lasting fn:execution_control
+    # is held, the hook spends nothing and the tool's own guard enforces
+    # require_host_execution.
     try:
         guard.require_authority(activation)
     except ExecutionAuthorizationDenied as exc:
@@ -811,22 +801,6 @@ def _check_execution_job_guard(
                 f"to {_EXECUTION_TOOL_ID} decides."
             ),
         )
-    if profile.backend is ExecutionBackendKind.LOCAL:
-        try:
-            guard.require_host_execution(activation)
-        except ExecutionAuthorizationDenied as exc:
-            return AccessDecisionV1(
-                allowed=False,
-                tool_id=UNCONFINED_EXECUTION_TOOL_ID,
-                operation=UNCONFINED_EXECUTION_OPERATION,
-                level=AccessLevel.FULL,
-                reason=str(exc),
-                next_step=(
-                    f"Call request_access with tool_id={UNCONFINED_EXECUTION_TOOL_ID!r}, "
-                    "level='full', and lifetime='until_revoked', or promote the code under a "
-                    "sandboxed profile."
-                ),
-            )
     return None
 
 
@@ -870,7 +844,12 @@ def _check_ssh_session_guard(
         return None
     try:
         session = repo.get_interactive_session(team_id=owner.team_id, session_id=session_id)
-        if session is None or session.owner != owner:
+        # Match secure_tool_broker.execution_ssh._require_owned_session:
+        # USER-scoped sessions require the matching person_id; TEAM-scoped
+        # sessions are reachable by any person in the same team.
+        if session is None or session.owner.team_id != owner.team_id:
+            return None
+        if session.owner.scope_kind is OwnerScopeKind.USER and session.owner.owner_id != person_id:
             return None
         interaction = repo.get_ssh_interaction(team_id=owner.team_id, session_id=session.session_id)
         revocation = repo.get_interactive_session_revocation(
@@ -1077,21 +1056,10 @@ def _plan_notify_user(_agent: Any, _scope: WorkspaceScope, args: Mapping[str, An
     urgency = str(args.get("urgency") or "normal").strip().lower()
     if urgency not in {"normal", "urgent"}:
         return ()
-    raw_attachments = args.get("attachments")
-    if not isinstance(raw_attachments, (list, tuple)) or not raw_attachments:
+    paths, coerce_error = extract_attachment_paths(args.get("attachments"))
+    if coerce_error or not paths:
         return ()
-    items: list[_RawPathItem] = []
-    for raw in raw_attachments:
-        if isinstance(raw, str):
-            raw_path = raw.strip()
-        elif isinstance(raw, Mapping):
-            raw_path = _trimmed_str(raw.get("path"))
-        else:
-            return ()
-        if not raw_path:
-            return ()
-        items.append((raw_path, False, None))
-    return tuple(items)
+    return tuple((raw_path, False, None) for _index, raw_path in paths)
 
 
 def _plan_web_artifact_inspect(
@@ -1104,7 +1072,7 @@ def _plan_web_artifact_inspect(
     try:
         resolved = resolve_in_scope(path, scope)
     except (OSError, ValueError):
-        return ()
+        return tuple(items)
     if os.path.isdir(resolved):
         items.append((path, False, False))
         action = str(args.get("action") or "stat").strip().lower()
@@ -1145,25 +1113,28 @@ def _plan_upload_execution_ssh_bundle(
     _agent: Any, _scope: WorkspaceScope, args: Mapping[str, Any]
 ) -> tuple[_RawPathItem, ...]:
     raw_value = args.get("paths_json")
-    if isinstance(raw_value, str):
-        text = raw_value.strip()
-        if not text:
-            return ()
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            return ()
-    else:
+    if not isinstance(raw_value, str):
         return ()
-    if not isinstance(parsed, list) or not parsed or not all(isinstance(item, str) for item in parsed):
+    try:
+        parsed = parse_json_string_list(raw_value, field_name="paths_json")
+    except (json.JSONDecodeError, ValueError):
         return ()
-    items: list[_RawPathItem] = []
-    for raw_item in parsed:
-        cleaned = raw_item.strip()
-        if not cleaned:
-            return ()
-        items.append((cleaned, False, None))
-    return tuple(items)
+    if not parsed:
+        return ()
+    return tuple((cleaned, False, None) for raw_item in parsed if (cleaned := raw_item.strip()))
+
+
+def _ssh_bundle_blank_entry_error(args: Mapping[str, Any]) -> str | None:
+    raw_value = args.get("paths_json")
+    if not isinstance(raw_value, str):
+        return None
+    try:
+        parsed = parse_json_string_list(raw_value, field_name="paths_json")
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if any(not item.strip() for item in parsed):
+        return "paths_json entries must be non-empty workspace paths."
+    return None
 
 
 def _plan_python_env(
@@ -1188,12 +1159,11 @@ def _plan_python_env(
     env_dir = envs_dir / slug
     # Non-list actions call locate(envs_dir, for_write=True), locate(env_dir, for_write=True),
     # and read/write files and directories inside env_dir (manifest.json, .venv, src/, artifacts/).
-    # Checking WRITE on env_dir as a folder covers blocks on home, python_envs/, and env_dir itself;
-    # blocks strictly below env_dir are caught only by the in-tool decision, which logs
-    # event=unplanned_in_tool_decision.
+    # Checking WRITE on env_dir as a folder (is_file=False) covers blocks on home, python_envs/,
+    # and env_dir itself via Cedar's parent hierarchy; blocks strictly below env_dir are caught
+    # by the in-tool decision, which logs event=unplanned_in_tool_decision.
     return (
         (envs_dir, True, True),
-        (envs_dir, True, False),
         (env_dir, True, True),
         (env_dir, True, False),
     )
@@ -1227,6 +1197,44 @@ def has_folder_checks(function: str) -> bool:
     return function in _FOLDER_CHECK_PLANNERS
 
 
+def folder_check_plan_for_call(
+    agent: Any,
+    person_id: str | None,
+    function: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    context_id: str | None = None,
+) -> PlannedFolderChecks:
+    """Predict normalized ``FolderCheck`` values and any local invalid-path failure for ``function``."""
+
+    planner = _FOLDER_CHECK_PLANNERS.get(function)
+    if planner is None:
+        return PlannedFolderChecks()
+    args = arguments if isinstance(arguments, Mapping) else {}
+    scope = workspace_scope(workspaces_root(agent), person_id)
+    raw_items = (
+        _plan_python_env(agent, scope, args, context_id=context_id)
+        if function == "python_env"
+        else planner(agent, scope, args)
+    )
+    plan = (
+        plan_folder_checks_detailed(
+            raw_items,
+            scope=scope,
+            layout=current_instance_layout(agent),
+            data_folders=configured_data_folders(agent),
+            shares_decided=True,
+        )
+        if raw_items
+        else PlannedFolderChecks()
+    )
+    if function == "upload_execution_ssh_bundle" and plan.invalid_reason is None:
+        blank_err = _ssh_bundle_blank_entry_error(args)
+        if blank_err is not None:
+            return PlannedFolderChecks(checks=plan.checks, invalid_reason=blank_err)
+    return plan
+
+
 def folder_checks_for_call(
     agent: Any,
     person_id: str | None,
@@ -1247,32 +1255,22 @@ def folder_checks_for_call(
     logs ``event=unplanned_in_tool_decision``.
     """
 
-    planner = _FOLDER_CHECK_PLANNERS.get(function)
-    if planner is None:
-        return ()
-    args = arguments if isinstance(arguments, Mapping) else {}
-    scope = workspace_scope(workspaces_root(agent), person_id)
-    raw_items = (
-        _plan_python_env(agent, scope, args, context_id=context_id)
-        if function == "python_env"
-        else planner(agent, scope, args)
-    )
-    if not raw_items:
-        return ()
-    return plan_folder_checks(
-        raw_items,
-        scope=scope,
-        layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
-        shares_decided=True,
-    )
+    return folder_check_plan_for_call(
+        agent,
+        person_id,
+        function,
+        arguments,
+        context_id=context_id,
+    ).checks
 
 
 __all__ = [
+    "PlannedFolderChecks",
     "SKILL_SCANS_DIRNAME",
     "UNCONFINED_RESOLUTION",
     "execution_guard_check_for_call",
     "extra_operation_checks",
+    "folder_check_plan_for_call",
     "folder_checks_for_call",
     "has_execution_guard_check",
     "has_folder_checks",

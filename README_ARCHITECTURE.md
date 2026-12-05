@@ -2758,8 +2758,11 @@ Every function tool call is decided the same way by one Strands
 so an earlier cancellation cannot use up a one-time grant. A one-time use
 belongs to the call that took it. The hook gives each call a stable id
 (`call_operation_id`: a hash of the agent id, the `tracking_id` Strands gives
-the model step's message, and the tool use id; or an ephemeral per-call id when
-no model step exists), and the store records every spent grant with that id in
+the model step's message, the block's position in that step — or
+`script:<parent_idx>` for inner `run_tool_script` calls — and the tool use id,
+so two sibling calls in one step stay distinct even if a model server repeats
+`toolUseId`; or an ephemeral per-call id when no unambiguous model step exists),
+and the store records every spent grant with that id in
 one all-or-nothing transaction (`access_grant_uses`, `AccessRepository.consume`
 and `AccessRepository.consume_all`). When a check is already covered by an
 unlimited or standard grant on the agent side, no one-time grant is spent; when
@@ -2775,15 +2778,16 @@ lesson to `fn:knowledge`, execution job activation or SSH session tools calling
 depends on in-broker tracked command state), or a file-using tool (including
 `upload_execution_ssh_bundle`) checking folders — the hook bundles every
 required check into one `AccessService.decide_all` call through
-`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`
-and `custom_tools/path_rules.py` helpers so `code:unconfined` and `fn:knowledge`
-are added only after the same cheap input and state checks the tool runs first,
-running the real `ExecutionAccessGuard` via `before_consume` projected past
-pending spends whenever one-time grants would be consumed and exact inputs can
-be built, and evaluating folder checks lazily via `extra_checks_if_consuming`
-whenever primary/extra checks would spend a one-time grant or an active one-time
-folder/file grant exists for the task). A refused secondary decision therefore
-leaves every one-time grant unspent. For allowed calls, the hook pushes the
+`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`,
+`assistant_gateway/attachments.py`, and `custom_tools/path_rules.py` helpers so
+`code:unconfined` and `fn:knowledge` are added only after the same cheap input
+and state checks the tool runs first, running the real `ExecutionAccessGuard`
+and local invalid-path refusal via `before_consume` projected past pending
+spends whenever one-time grants would be consumed and exact inputs can be built,
+and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
+primary/extra checks would spend a one-time grant or an active one-time
+folder/file grant exists for the task). A refused secondary decision or invalid
+planned path therefore leaves every one-time grant unspent. For allowed calls, the hook pushes the
 call's `operation_id` onto `ActiveToolCall` (`custom_tools/runtime_context.py`,
 pushing `operation_id=None` for undecided calls so nested `run_tool_script` calls
 never inherit an outer id), and `custom_agents/code_access.py`,

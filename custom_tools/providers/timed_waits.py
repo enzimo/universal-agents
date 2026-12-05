@@ -125,6 +125,7 @@ def _call_id(agent: Any, tool_context: ToolContext, tool_use_id: str, tool_id_na
         getattr(tool_context, "agent", None),
         tool_use_id,
         tool_name=tool_id_name,
+        tool_use=getattr(tool_context, "tool_use", None),
     )
     return resolved or tool_use_id
 

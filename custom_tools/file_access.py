@@ -360,6 +360,11 @@ def move_file(
     already exists at the destination is left alone.
     """
 
+    # Validate local path policy for both endpoints before any Cedar folder
+    # decision runs, so a sensitive/outside destination never spends source's
+    # one-time grant even when move_file is called directly without the hook.
+    ensure_allowed_path(source, for_write=not keep_original, agent=agent)
+    ensure_allowed_path(destination, for_write=True, agent=agent)
     origin = locate(source, for_write=not keep_original, agent=agent)
     target = _for_writing(destination, agent)
     with _safely(origin):

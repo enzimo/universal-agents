@@ -190,6 +190,32 @@ def coerce_attachment_items(raw_attachments: Any) -> tuple[list[Any], str | None
     return [], "attachments must be a list of attachment objects or path strings."
 
 
+def extract_attachment_paths(raw_attachments: Any) -> tuple[list[tuple[int, str]], str | None]:
+    """Extract ``(index, raw_path)`` entries from ``notify_user`` attachment input, or a parse error.
+
+    Shared by ``custom_tools.providers.communication._precheck_attachment_access``
+    and ``custom_agents.call_access_checks._plan_notify_user`` so both parse
+    string, JSON-string, mapping, ``UserNotificationAttachment``, and sparse
+    list inputs identically.
+    """
+
+    items, coerce_error = coerce_attachment_items(raw_attachments)
+    if coerce_error:
+        return [], coerce_error
+    paths: list[tuple[int, str]] = []
+    for index, raw in enumerate(items):
+        payload = raw.model_dump() if isinstance(raw, UserNotificationAttachment) else raw
+        if isinstance(payload, str):
+            payload = {"path": payload}
+        if not isinstance(payload, Mapping):
+            continue
+        raw_path = str(payload.get("path") or "").strip()
+        if not raw_path:
+            continue
+        paths.append((index, raw_path))
+    return paths, None
+
+
 def _located(
     resolved: Path, scope: WorkspaceScope, extra: Iterable[_Source] = ()
 ) -> tuple[Path, tuple[str, ...], str | None] | None:

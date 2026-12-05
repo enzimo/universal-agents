@@ -522,6 +522,17 @@ def parse_python_env_command(command: str) -> tuple[list[str], int]:
     return tokens, script_index
 
 
+def parse_json_string_list(value: Any, *, field_name: str = "paths_json") -> tuple[str, ...]:
+    """Parse a JSON-encoded list of strings, shared by SSH bundle tools and the access planner."""
+
+    if not str(value or "").strip():
+        return ()
+    parsed = json.loads(str(value))
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        raise ValueError(f"{field_name} must be a JSON list of strings.")
+    return tuple(parsed)
+
+
 __all__ = [
     "ANY_URL_RE",
     "BLOCKED_CREDENTIAL_COMMANDS",
@@ -555,6 +566,7 @@ __all__ = [
     "normalize_site_kind",
     "parse_after_action_report_review_status",
     "parse_bool_arg",
+    "parse_json_string_list",
     "parse_python_env_command",
     "resolve_python_env_slug",
     "safe_python_env_slug",

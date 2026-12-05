@@ -73,9 +73,10 @@ from access_control.task_identity import (
     resolve_task_identity_async,
 )
 from custom_agents.call_access_checks import (
+    PlannedFolderChecks,
     execution_guard_check_for_call,
     extra_operation_checks,
-    folder_checks_for_call,
+    folder_check_plan_for_call,
     has_execution_guard_check,
     has_folder_checks,
 )
@@ -528,6 +529,7 @@ class _CallDecisionOutcome:
     identity_key: tuple[Any, ...] | None
     operation_id: str | None = None
     consumed_grant_ids: tuple[str, ...] = ()
+    refusal_reason_code: str | None = None
 
 
 def _decide_call_outcome(
@@ -577,19 +579,22 @@ def _decide_call_outcome(
         person_id=person_id,
         context_id=principal.work_id,
     )
-    extra_folders = (
-        partial(
-            folder_checks_for_call,
+    folder_plan_box: list[PlannedFolderChecks] = []
+    invalid_path_reason_code: list[str | None] = []
+
+    def _plan_folders() -> tuple[Any, ...]:
+        plan = folder_check_plan_for_call(
             agent,
             person_id,
             function,
             arguments,
             context_id=principal.work_id,
         )
-        if has_folder_checks(function)
-        else None
-    )
-    before_consume = (
+        folder_plan_box.append(plan)
+        return plan.checks
+
+    extra_folders = _plan_folders if has_folder_checks(function) else None
+    guard_check = (
         partial(
             execution_guard_check_for_call,
             agent=agent,
@@ -604,6 +609,27 @@ def _decide_call_outcome(
         if has_execution_guard_check(function)
         else None
     )
+
+    def _before_consume(pending: frozenset[str]) -> AccessDecisionV1 | None:
+        if folder_plan_box and folder_plan_box[-1].invalid_reason is not None:
+            plan = folder_plan_box[-1]
+            invalid_path_reason_code.append(plan.invalid_reason_code)
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level,
+                reason=plan.invalid_reason,
+                next_step=(
+                    "Use a path inside this person's folder, the shared team/ and agents/ folders, "
+                    "or an allowed registered data folder."
+                ),
+            )
+        if guard_check is not None:
+            return guard_check(pending_grant_ids=pending)
+        return None
+
+    before_consume = _before_consume if (extra_folders is not None or guard_check is not None) else None
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     decisions = access.service.decide_all(
         agent=principal,
@@ -613,11 +639,7 @@ def _decide_call_outcome(
         consume=True,
         operation_id=effective_op_id,
         extra_checks_if_consuming=extra_folders,
-        before_consume=(
-            (lambda pending: before_consume(pending_grant_ids=pending))
-            if before_consume is not None
-            else None
-        ),
+        before_consume=before_consume,
     )
     if active is not None:
         observe_in_tool_decisions(active=active, decisions=decisions)
@@ -628,6 +650,7 @@ def _decide_call_outcome(
             task_id=task_id,
             identity_key=identity_key,
             operation_id=effective_op_id,
+            refusal_reason_code=invalid_path_reason_code[-1] if invalid_path_reason_code else None,
         )
     return _CallDecisionOutcome(
         decision=decisions[0],
@@ -673,25 +696,48 @@ def _hook_call_key(event: Any) -> str:
     if isinstance(tool_use, Mapping):
         tool_use_id = str(tool_use.get("toolUseId") or "").strip()
         if tool_use_id:
-            return f"use:{tool_use_id}"
+            return f"use:{tool_use_id}:{id(tool_use)}"
     return f"obj:{id(tool_use)}"
 
 
-def _asked_for(message: Any, tool_use_id: str) -> bool:
-    """Whether this message is a model step that asked for the tool use."""
+def _step_block_location(
+    messages: Any,
+    tool_use_id: str,
+    *,
+    tool_use: Any = None,
+) -> tuple[str, int] | None:
+    """Return ``(tracking_id, block_index)`` for the model step that requested this tool use.
 
-    if not isinstance(message, Mapping) or message.get("role") != "assistant":
-        return False
-    tool_uses = (block.get("toolUse") for block in message.get("content") or () if isinstance(block, Mapping))
-    return any(isinstance(use, Mapping) and use.get("toolUseId") == tool_use_id for use in tool_uses)
+    Matches the exact ``tool_use`` dict object in ``message["content"]`` first so
+    two sibling calls in one step that repeat ``toolUseId`` get distinct block
+    indices. Falls back to the sole matching block when ``tool_use`` is omitted
+    or copied; returns ``None`` if duplicate ``toolUseId`` blocks in the same
+    step cannot be disambiguated.
+    """
 
-
-def _step_tracking_id(messages: Any, tool_use_id: str) -> str | None:
-    """The ``tracking_id`` of the latest model step (assistant message) that asked for this tool use."""
-
-    step = next((message for message in reversed(list(messages or ())) if _asked_for(message, tool_use_id)), None)
-    tracking_id = step.get("tracking_id") if step is not None else None
-    return str(tracking_id) if tracking_id else None
+    for message in reversed(list(messages or ())):
+        if not isinstance(message, Mapping) or message.get("role") != "assistant":
+            continue
+        matches: list[tuple[int, Mapping[str, Any]]] = []
+        for idx, block in enumerate(message.get("content") or ()):
+            if not isinstance(block, Mapping):
+                continue
+            use = block.get("toolUse")
+            if isinstance(use, Mapping) and use.get("toolUseId") == tool_use_id:
+                matches.append((idx, use))
+        if not matches:
+            continue
+        tracking_id = str(message.get("tracking_id") or "")
+        if not tracking_id:
+            return None
+        if tool_use is not None:
+            for idx, use in matches:
+                if use is tool_use:
+                    return tracking_id, idx
+        if len(matches) == 1:
+            return tracking_id, matches[0][0]
+        return None
+    return None
 
 
 def step_tool_call_id(
@@ -700,27 +746,43 @@ def step_tool_call_id(
     tool_use_id: str,
     *,
     tool_name: str | None = None,
+    tool_use: Any = None,
 ) -> str | None:
-    """Stable id of one model-driven tool call: agent id + model step tracking_id + tool use id (hashed).
+    """Stable id of one model-driven tool call: agent id + step tracking_id + block position + toolUseId (hashed).
 
-    Strands assigns every message a UUID ``tracking_id`` and keeps it across
-    an interrupt/resume replay, so a paused call finds the same id when it runs
-    again, while a call in a later model step that reuses ``tool_use_id`` gets
-    a different id. Returns None (and logs) when no model step in
-    ``strands_agent.messages`` asked for ``tool_use_id``.
+    Strands assigns every message a UUID ``tracking_id`` and keeps the exact
+    message blocks across an interrupt/resume replay, so a paused call finds
+    the same id when it runs again, while two sibling calls in the same step
+    that repeat a model-supplied ``toolUseId`` (or a top-level call whose
+    model-supplied id mimics ``<id>#script:<n>``) always get distinct ids.
+    Returns None (and logs) when no unambiguous model step in
+    ``strands_agent.messages`` asked for the call.
     """
 
-    from custom_tools.tool_script_context import script_parent_tool_use_id
+    from custom_tools.tool_script_context import (
+        in_tool_script,
+        script_parent_tool_use,
+        script_parent_tool_use_id,
+    )
 
     messages = getattr(strands_agent, "messages", None)
-    step = _step_tracking_id(messages, tool_use_id) if tool_use_id else None
-    if step is None and tool_use_id:
+    loc: tuple[str, int] | None = None
+    slot: str | None = None
+    if in_tool_script():
         parent_id = script_parent_tool_use_id()
-        if parent_id:
-            # Inner tool-script calls derive their toolUseId from the outer run_tool_script call,
-            # which is the call present in the model's message history.
-            step = _step_tracking_id(messages, parent_id)
-    if step is None:
+        if parent_id and tool_use_id:
+            # Inner tool-script calls derive their step location from the outer
+            # run_tool_script call, using a distinct ``script:`` namespace so a
+            # model-chosen top-level toolUseId like ``<id>#script:0`` can never
+            # collide with an inner script call.
+            loc = _step_block_location(messages, parent_id, tool_use=script_parent_tool_use())
+            if loc is not None:
+                slot = f"script:{loc[1]}"
+    elif tool_use_id:
+        loc = _step_block_location(messages, tool_use_id, tool_use=tool_use)
+        if loc is not None:
+            slot = f"block:{loc[1]}"
+    if loc is None or slot is None:
         logger.warning(
             "A tool call is not in the agent's model history, so it has no step-bound call id. "
             "event=tool_call_without_model_step agent_id=%s tool=%s tool_use_id=%s",
@@ -729,7 +791,8 @@ def step_tool_call_id(
             tool_use_id or None,
         )
         return None
-    parts = "\n".join((str(getattr(agent, "id", "") or ""), step, tool_use_id))
+    step, _idx = loc
+    parts = "\n".join((str(getattr(agent, "id", "") or ""), step, slot, tool_use_id))
     return TOOL_CALL_OPERATION_PREFIX + hashlib.sha256(parts.encode("utf-8")).hexdigest()
 
 
@@ -742,26 +805,35 @@ def call_operation_id(agent: Any, event: BeforeToolCallEvent) -> str | None:
     (``AccessRepository.consume``). It covers the agent, the model step that
     asked for the call (the step message's ``tracking_id``: a UUID Strands
     gives every message and keeps with it, also in the paused call it
-    replays) and the call's tool use id (unique within one step, which
-    Strands' own resume relies on). The tool use id alone is not enough: some
-    model servers repeat their ids in later steps. The parts are hashed to a
-    fixed length, because tool use ids can be long. Sibling calls of one step
-    and calls of later steps get other ids, so they never pass on that use.
-    An agent's id is new each time it starts, so a call's id never outlives
-    its process; neither does a paused call (no Strands session is stored:
-    after a restart the task continues with a fresh model turn).
+    replays), the block's position within that step (or ``script:<parent_idx>``
+    for inner ``run_tool_script`` calls), and the call's tool use id. Including
+    the block position guarantees that two sibling calls in the same step get
+    distinct ids even if a model server repeats ``toolUseId``. The parts are
+    hashed to a fixed length, because tool use ids can be long. Sibling calls
+    of one step and calls of later steps get other ids, so they never pass on
+    that use. An agent's id is new each time it starts, so a call's id never
+    outlives its process; neither does a paused call (no Strands session is
+    stored: after a restart the task continues with a fresh model turn).
 
-    None when no model step in the agent's history asked for the call: it
-    cannot be resumed, so its use is bound to no call. That is logged, because
-    every model-driven call has a step.
+    None when no unambiguous model step in the agent's history asked for the
+    call: it cannot be resumed, so its use is bound to no call (the hook uses
+    a fresh ephemeral id). That is logged, because every normal model-driven
+    call has a unique step block.
     """
 
+    tool_use = event.tool_use
+    invocation_state = getattr(event, "invocation_state", None)
+    if isinstance(invocation_state, Mapping):
+        originals = invocation_state.get("_ua_original_tool_uses")
+        if isinstance(originals, Mapping):
+            tool_use = originals.get(id(tool_use), tool_use)
     tool_use_id = str(event.tool_use.get("toolUseId") or "")
     return step_tool_call_id(
         agent,
         getattr(event, "agent", None),
         tool_use_id,
         tool_name=event.tool_use.get("name"),
+        tool_use=tool_use,
     )
 
 
@@ -978,11 +1050,11 @@ def _storage_of(agent: Any) -> StorageSettings:
     return cast(StorageSettings, storage)
 
 
-def refusal_text(decision: AccessDecisionV1) -> str:
+def refusal_text(decision: AccessDecisionV1, *, reason_code: str | None = None) -> str:
     return json.dumps(
         {
             "status": "access_denied",
-            "reason_code": REASON_ACCESS_DENIED,
+            "reason_code": reason_code or REASON_ACCESS_DENIED,
             "tool_id": decision.tool_id,
             "operation": decision.operation,
             "level": decision.level.value,
@@ -1266,7 +1338,7 @@ class AccessDecisionHook:
             _push_undecided_frame()
             return
         if not outcome.decision.allowed:
-            event.cancel_tool = refusal_text(outcome.decision)
+            event.cancel_tool = refusal_text(outcome.decision, reason_code=outcome.refusal_reason_code)
             return
         if outcome.identity_key is not None:
             begin_active_tool_call(

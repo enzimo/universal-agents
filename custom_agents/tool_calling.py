@@ -296,11 +296,17 @@ class CallToolHook(HookProvider):
         if selected_tool is None and self._cancel_unresolved(event, catalog, registry, target, tool_use_id):
             return
         # Fresh dict so agent.messages keeps the original call_tool block intact for history and interrupt resumes.
-        event.tool_use = {
+        # Record the original block dict in invocation_state so call_operation_id can still locate this
+        # call's exact block index in the assistant message even when two sibling calls share a toolUseId.
+        original_tool_use = event.tool_use
+        rewritten = {
             "toolUseId": event.tool_use.get("toolUseId"),
             "name": target,
             "input": resolved.inputs,
         }
+        event.tool_use = rewritten
+        if isinstance(event.invocation_state, dict):
+            event.invocation_state.setdefault("_ua_original_tool_uses", {})[id(rewritten)] = original_tool_use
         event.selected_tool = selected_tool
         if selected_tool is not None and not was_in_registry and tool_use_id:
             self._unshown_calls[tool_use_id] = (target, selected_tool)
@@ -547,6 +553,10 @@ class CallToolHook(HookProvider):
         return False
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
+        if isinstance(event.invocation_state, dict):
+            originals = event.invocation_state.get("_ua_original_tool_uses")
+            if isinstance(originals, dict):
+                originals.pop(id(event.tool_use), None)
         tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
         tracked = self._unshown_calls.pop(tool_use_id, None) if tool_use_id else None
         append_signature_hint_on_error(

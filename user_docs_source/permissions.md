@@ -280,6 +280,10 @@ words. On an access request:
   call), and a one-time folder grant covers one tool call that may check or
   open several files in the folder, after which the next tool call is refused.
   A block or a removal still takes effect at once, even inside that call.
+  Execution jobs and SSH sessions that rely on held access (including polling a
+  running command with `get_execution_ssh_command`) require lasting access
+  rather than one-time approvals, so give lasting access (`Until I remove it`
+  or a time limit) for those tools instead.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
