@@ -1520,7 +1520,9 @@ class ObjectiveCoordinator:
         stored Objective inside one store transaction
         (``_apply_task_end_review``), so an agent's edit saved meanwhile stays
         and the review is never refused for it. A failed save is logged with
-        its conclusion and the task end goes on.
+        its conclusion and re-raised as ``ObjectiveSaveFailed`` so the
+        terminalization engine can retry the review on later passes up to its
+        retry bound.
         """
         objective = self._get_objective_record(objective_id)
         if objective is None:
@@ -1546,7 +1548,7 @@ class ObjectiveCoordinator:
             reviewed = self._commit_change(objective.objective_id, apply_review)
         except ObjectiveSaveFailed:
             self._log_skipped(objective.objective_id, f"task_end_review:{review.conclusion or 'not_recorded'}")
-            reviewed = None
+            raise
         if reviewed is not None and review.decided_status:
             self.operations.emit_activity(
                 activity_type=TaskActivityType.OBJECTIVE_UPDATED,
@@ -1565,9 +1567,25 @@ class ObjectiveCoordinator:
         return reviewed or objective
 
     def _reviews_task_end(self, objective: ObjectiveRecord, task_id: str) -> bool:
-        """Whether a task's end is reviewed on this Objective: one of its own tasks, while it is open."""
+        """Whether a task's end is reviewed on this Objective: one of its own tasks, while it is open.
+
+        Also checks ``objective.event_log`` for a prior ``REVIEW_COMPLETED`` entry for
+        ``task_id`` as a store-level second guard against duplicate reviews (note:
+        ``_append_objective_event`` caps ``event_log`` at 200 entries, so
+        ``TerminalEffect.OBJECTIVE_REVIEW`` in ``TaskTerminalizationRecord.completed_effects``
+        remains the primary exactly-once guard on busy standing Objectives).
+        """
         owned = set(objective.related_task_ids or []) | set(objective.recovery_task_ids or [])
-        return task_id in owned and objective.status not in self._objective_terminal_statuses()
+        if task_id not in owned or objective.status in self._objective_terminal_statuses():
+            return False
+        return not any(
+            event.event_type == ObjectiveEventType.REVIEW_COMPLETED
+            and (
+                event.task_id == task_id
+                or (event.details or {}).get("terminal_task_id") == task_id
+            )
+            for event in (objective.event_log or [])
+        )
 
     def _apply_task_end_review(self, objective: ObjectiveRecord, review: "_TaskEndReview") -> None:
         """Record the review on the stored record; sets ``review.conclusion``.

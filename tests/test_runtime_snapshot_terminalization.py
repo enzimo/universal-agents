@@ -117,8 +117,21 @@ def test_capture_and_restore_filter_mismatched_terminalization_records(caplog: p
         ),
     )
 
-    captured = capture_runtime_snapshot(workflow, plans_enabled=False, objectives_enabled=False)
+    with caplog.at_level(logging.WARNING):
+        captured = capture_runtime_snapshot(
+            workflow,
+            plans_enabled=False,
+            objectives_enabled=False,
+            logger=logging.getLogger("test_capture"),
+        )
     assert list(captured.terminalization_records) == ["t-match"]
+    assert any(
+        getattr(rec, "event", None) == "terminalization_record_state_mismatch"
+        and getattr(rec, "phase", None) == "capture"
+        and getattr(rec, "task_id", None) == "t-live"
+        for rec in caplog.records
+    )
+    caplog.clear()
 
     corrupted = RuntimeSnapshotV3(
         schema_version=3,
@@ -265,3 +278,81 @@ def test_incremental_adoption_helpers_carry_terminalization_records() -> None:
     )
     assert added == ["t-a"]
     assert target.execution_state.terminalization_records == {"t-a": rec_a}
+
+
+def test_persist_task_history_logs_mismatched_terminalization_record(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from custom_agents.task_manager import TaskManager
+
+    manager = TaskManager(
+        db_path=str(tmp_path / "tasks.db"),
+        logger=logging.getLogger("test_persist_mismatch"),
+    )
+    manager.set_owner_identity(
+        agent_id="agent-1",
+        agent_name="Lead",
+        team_id="team-1",
+        named_agent_type="TeamLead",
+    )
+    task = Task(
+        task_id="t-live",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="work",
+    )
+    manager.add_task(
+        task,
+        MessageHeader(message_id="msg-1", timestamp=_iso()),
+        MessageMeta(),
+        owner_person_id="person-1",
+    )
+    manager.execution_state.terminalization_records["t-live"] = TaskTerminalizationRecord(
+        task_id="t-live",
+        terminal_state=ProgressState.FAILED,
+        reason="stale",
+    )
+    with caplog.at_level(logging.WARNING, logger="test_persist_mismatch"):
+        assert manager.runtime_snapshot_coordinator.persist_task_history("t-live") is True
+
+    assert any(
+        getattr(rec, "event", None) == "terminalization_record_state_mismatch"
+        and getattr(rec, "phase", None) == "persist_task_history"
+        and getattr(rec, "task_id", None) == "t-live"
+        for rec in caplog.records
+    )
+    rows = manager.runtime_state_store.load_task_runtime_by_owner("agent-1")
+    loaded = decode_runtime_snapshot(rows[0].runtime_state_json)
+    assert "t-live" not in loaded.terminalization_records
+
+
+def test_has_archived_task_matches_by_team_and_task_id_across_owners(tmp_path) -> None:
+    from storage.task_archive_repository import SqliteTaskArchiveRepository
+
+    repo = SqliteTaskArchiveRepository(str(tmp_path / "archive.db"))
+    repo.save_completed_task(
+        archive_id="agent-a::task-1",
+        task_id="task-1",
+        owner_agent_id="agent-a",
+        owner_agent_name="Lead A",
+        team_id="team-1",
+        task_json="{}",
+        status=ProgressState.FAILED.value,
+        owner_canonical_user_id="person-1",
+    )
+    assert repo.has_archived_task(task_id="task-1", team_id="team-1") is True
+    assert repo.has_archived_task(task_id="task-1", team_id="team-2") is False
+    assert repo.has_archived_task(task_id="task-1", team_id=None) is False
+    assert repo.has_archived_task(task_id="task-missing", team_id="team-1") is False
+
+    repo.save_completed_task(
+        archive_id="agent-b::task-2",
+        task_id="task-2",
+        owner_agent_id="agent-b",
+        owner_agent_name="Lead B",
+        team_id=None,
+        task_json="{}",
+        status=ProgressState.COMPLETED.value,
+        owner_canonical_user_id="person-1",
+    )
+    assert repo.has_archived_task(task_id="task-2", team_id=None) is True
+    assert repo.has_archived_task(task_id="task-2", team_id="team-1") is False

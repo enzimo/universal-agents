@@ -1652,6 +1652,7 @@ class UniversalAgent(BaseModel):
         user_visible: bool = True,
         details: Optional[Dict[str, Any]] = None,
         created_at: Optional[str] = None,
+        activity_event_id: Optional[str] = None,
     ) -> None:
         if not self._activity_client or not self._activity_client.enabled:
             return
@@ -1684,7 +1685,11 @@ class UniversalAgent(BaseModel):
         manager_agent_id, manager_name = self._resolve_manager_identity()
         trace_id, span_id = current_trace_context()
 
+        event_kwargs: Dict[str, Any] = {}
+        if activity_event_id is not None:
+            event_kwargs["activity_event_id"] = activity_event_id
         event = TaskActivityEvent(
+            **event_kwargs,
             created_at=created_at or datetime.now(timezone.utc).isoformat(),
             sequence=self._activity_client.next_sequence(),
             team_id=self.team_id,

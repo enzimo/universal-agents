@@ -27,7 +27,10 @@ from custom_agents.task_runtime_state import (
 from custom_messages.contracts.runtime_snapshot_v3 import (
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
+    TaskTerminalizationRecord,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 # Why recovery left a saved task out (logged as ``reason``).
@@ -80,8 +83,41 @@ def capture_task(task: TaskInfo) -> TaskSnapshotRecord:
     )
 
 
+def _capture_terminalization_records(
+    tasks: Mapping[str, TaskInfo],
+    records: Mapping[str, TaskTerminalizationRecord],
+    logger: logging.Logger,
+) -> dict[str, TaskTerminalizationRecord]:
+    captured: dict[str, TaskTerminalizationRecord] = {}
+    for task_id, record in records.items():
+        info = tasks.get(task_id)
+        if info is not None and info.state == record.terminal_state:
+            captured[task_id] = record
+            continue
+        actual_state = info.state.value if info is not None else None
+        logger.warning(
+            "Skipped terminalization record during snapshot capture whose task is not in its recorded terminal state. "
+            "event=terminalization_record_state_mismatch phase=capture task_id=%s record_state=%s task_state=%s",
+            task_id,
+            record.terminal_state.value,
+            actual_state,
+            extra={
+                "event": "terminalization_record_state_mismatch",
+                "phase": "capture",
+                "task_id": task_id,
+                "record_state": record.terminal_state.value,
+                "task_state": actual_state,
+            },
+        )
+    return captured
+
+
 def capture_runtime_snapshot(
-    state: WorkflowRuntimeState, *, plans_enabled: bool, objectives_enabled: bool,
+    state: WorkflowRuntimeState,
+    *,
+    plans_enabled: bool,
+    objectives_enabled: bool,
+    logger: logging.Logger | None = None,
 ) -> RuntimeSnapshotV3:
     task, plan, objective, execution = (
         state.task_state, state.plan_state, state.objective_state, state.execution_state,
@@ -97,12 +133,9 @@ def capture_runtime_snapshot(
         runtime_leases=execution.runtime_leases,
         runtime_mailbox_events=execution.runtime_mailbox_events,
         task_state_projection_records=execution.task_state_projection_records,
-        terminalization_records={
-            task_id: record
-            for task_id, record in execution.terminalization_records.items()
-            if (info := task.tasks.get(task_id)) is not None
-            and info.state == record.terminal_state
-        },
+        terminalization_records=_capture_terminalization_records(
+            task.tasks, execution.terminalization_records, logger or _logger
+        ),
         task_to_plan_id=plan.task_to_plan_id if plans_enabled else {},
         task_to_objective_id=objective.task_to_objective_id if objectives_enabled else {},
         plan_to_objective_id=objective.plan_to_objective_id if objectives_enabled else {},

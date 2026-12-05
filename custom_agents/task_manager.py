@@ -12,6 +12,7 @@ from custom_agents.task_runtime_state import (
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
     build_task_history_entry,
+    mark_terminal_tracking_effect,
 )
 from custom_agents.task_manager_ports import (
     AfterActionReportCoordinatorOperations,
@@ -533,6 +534,7 @@ class TaskManager(
         user_visible: bool = True,
         details: Optional[Dict[str, Any]] = None,
         created_at: Optional[str] = None,
+        activity_event_id: Optional[str] = None,
     ) -> None:
         if self._activity_emitter is None:
             return
@@ -548,21 +550,24 @@ class TaskManager(
             objective_context = self._objective_activity_context(
                 task_id or effective_top_level_task_id
             )
-            self._activity_emitter(
-                activity_type=activity_type,
-                stage=stage,
-                summary=summary,
-                detail=detail,
-                task_id=task_id,
-                parent_task_id=effective_parent_task_id,
-                top_level_task_id=effective_top_level_task_id,
-                objective_id=objective_context["objective_id"],
-                objective_title=objective_context["objective_title"],
-                meta=effective_meta,
-                user_visible=user_visible,
-                details=details or {},
-                created_at=created_at,
-            )
+            emit_kwargs: Dict[str, Any] = {
+                "activity_type": activity_type,
+                "stage": stage,
+                "summary": summary,
+                "detail": detail,
+                "task_id": task_id,
+                "parent_task_id": effective_parent_task_id,
+                "top_level_task_id": effective_top_level_task_id,
+                "objective_id": objective_context["objective_id"],
+                "objective_title": objective_context["objective_title"],
+                "meta": effective_meta,
+                "user_visible": user_visible,
+                "details": details or {},
+                "created_at": created_at,
+            }
+            if activity_event_id is not None:
+                emit_kwargs["activity_event_id"] = activity_event_id
+            self._activity_emitter(**emit_kwargs)
         except Exception as exc:
             self._logger.warning(
                 "Failed to emit task activity for task %s: %s", task_id, exc
@@ -2912,15 +2917,22 @@ class TaskManager(
     def has_unfinished_local_tasks(self) -> bool:
         """True while this agent holds any unfinished task of its own.
 
-        Counts every non-terminal task this agent works on, waiting or paused
-        ones and tasks delegated to it from another agent included; subtasks it
+        Counts every non-terminal task this agent works on (waiting or paused
+        ones and tasks delegated to it from another agent included) as well as
+        any terminal task still carrying an unarchived ``TaskTerminalizationRecord``
+        whose end effects or archival have not yet finished; subtasks it
         delegated out are not its own work. A worker's idle timer uses it
         (``strands_team``): replies to a waiting task are addressed to this
         agent, so it must not exit while it holds one.
         """
         delegated_out = self.task_state.subtask_to_parent_map
+        pending_terminalizations = self.execution_state.terminalization_records
         return any(
-            task_id not in delegated_out and not self.is_terminal_state(info.state)
+            task_id not in delegated_out
+            and (
+                not self.is_terminal_state(info.state)
+                or task_id in pending_terminalizations
+            )
             for task_id, info in self.task_state.tasks.items()
         )
 
@@ -3723,6 +3735,7 @@ class TaskManager(
                         task_id,
                         new_state.value,
                     )
+            mark_terminal_tracking_effect(self, task_id, new_state)
         if new_state == ProgressState.WAITING:
             waiting_on_user = self.is_waiting_on_task_query(task_id)
             self._emit_activity(

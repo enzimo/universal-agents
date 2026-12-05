@@ -187,6 +187,7 @@ class RuntimeSnapshotCoordinator:
             self.state,
             plans_enabled=self.operations.plans_enabled(),
             objectives_enabled=self.operations.objectives_enabled(),
+            logger=self._logger,
         ).model_dump(mode="json")
 
     def _persist_runtime_state(
@@ -315,6 +316,20 @@ class RuntimeSnapshotCoordinator:
                 terminalization_record is not None
                 and task_info.state != terminalization_record.terminal_state
             ):
+                self._logger.warning(
+                    "Skipped terminalization record during task history save whose task is not in its recorded terminal state. "
+                    "event=terminalization_record_state_mismatch phase=persist_task_history task_id=%s record_state=%s task_state=%s",
+                    task_id,
+                    terminalization_record.terminal_state.value,
+                    task_info.state.value,
+                    extra={
+                        "event": "terminalization_record_state_mismatch",
+                        "phase": "persist_task_history",
+                        "task_id": task_id,
+                        "record_state": terminalization_record.terminal_state.value,
+                        "task_state": task_info.state.value,
+                    },
+                )
                 terminalization_record = None
             self.runtime_state_store.save_task_runtime_task(
                 owner_agent_id=self.identity.owner_agent_id,
@@ -670,6 +685,7 @@ class RuntimeSnapshotCoordinator:
                     preview_state,
                     plans_enabled=plans_enabled,
                     objectives_enabled=objectives_enabled,
+                    logger=self._logger,
                 ).model_dump(mode="json")
             )
             replacement_row = TaskRuntimeSnapshotRow(

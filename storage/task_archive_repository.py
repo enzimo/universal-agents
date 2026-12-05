@@ -79,6 +79,13 @@ class TaskArchiveRepository(Protocol):
         owner_canonical_user_id: Optional[str] = None,
     ) -> Optional[ArchivedTaskRecord]: ...
 
+    def has_archived_task(
+        self,
+        *,
+        task_id: str,
+        team_id: Optional[str],
+    ) -> bool: ...
+
     def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]: ...
 
     def list_archived_tasks(
@@ -216,6 +223,32 @@ class _RelationalTaskArchiveRepository:
             team_id=row[5],
             owner_canonical_user_id=row[6],
         )
+
+    def has_archived_task(
+        self,
+        *,
+        task_id: str,
+        team_id: Optional[str],
+    ) -> bool:
+        """Whether ``completed_tasks`` already has a row for ``task_id`` in ``team_id``.
+
+        Looks up by ``(team_id, task_id)`` rather than ``archive_id`` so a re-run
+        archive after takeover under a different ``owner_agent_id`` does not insert
+        a second row for the same task.
+        """
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            if team_id:
+                row = conn.execute(
+                    f"SELECT 1 FROM completed_tasks WHERE task_id = {bind} AND team_id = {bind} LIMIT 1",
+                    (task_id, team_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"SELECT 1 FROM completed_tasks WHERE task_id = {bind} AND (team_id IS NULL OR team_id = '') LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+        return row is not None
 
 
 class SqliteTaskArchiveRepository(_RelationalTaskArchiveRepository):
