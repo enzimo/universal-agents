@@ -305,7 +305,7 @@ def test_spawn_only_store_uses_previous_tables_and_is_captured(tmp_path):
     root = tmp_path / "spawn"
     capture = tmp_path / "spawn.sql"
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--tb=short",
+        [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider",
          "tests/test_knowledge_concurrency.py::test_write_limit_is_exact_across_processes[sqlite]",
          "--upgrade-from", str(FIXTURE), "--capture-schema", str(capture), "--basetemp", str(root)],
         cwd=FIXTURE.parents[3],

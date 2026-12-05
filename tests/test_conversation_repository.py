@@ -12,7 +12,7 @@ def test_conversation_repository_roundtrips_threads_turns_and_delivery(tmp_path:
         {"backend": "sqlite", "sqlite": {"path": "runtime/task_history.db"}},
         base_dir=str(tmp_path),
     )
-    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=Path(settings.sqlite_path or '.').parent / "conversation_artifacts")
+    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=tmp_path / "conversation_artifacts")
 
     thread = repo.ensure_thread(
         conversation_id="conversation_id_test",
@@ -86,7 +86,7 @@ def test_conversation_repository_filters_turns_by_created_at(tmp_path: Path) -> 
         {"backend": "sqlite", "sqlite": {"path": "runtime/task_history.db"}},
         base_dir=str(tmp_path),
     )
-    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=Path(settings.sqlite_path or '.').parent / "conversation_artifacts")
+    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=tmp_path / "conversation_artifacts")
 
     repo.ensure_thread(
         conversation_id="conversation_id_range",
@@ -154,7 +154,7 @@ def test_conversation_repository_accepts_postgres_when_driver_is_available(tmp_p
     )
     patch_fake_postgres(monkeypatch)
 
-    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=Path(settings.sqlite_path or '.').parent / "conversation_artifacts")
+    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=tmp_path / "conversation_artifacts")
     assert repo is not None
 
 

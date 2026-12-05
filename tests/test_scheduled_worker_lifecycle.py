@@ -106,6 +106,9 @@ async def test_three_occurrences_spawn_retire_and_complete_without_lead_turn(
             "transport": live_transport.model_dump(),
             "storage": {"backend": "sqlite", "sqlite": {"path": database}},
             "agent": {
+                # The workers this test starts take their instance root from here (the lead
+                # infers the same folder from its workspace); without it they used the current folder.
+                "instance_root": str(tmp_path),
                 "workspace_dir": str(tmp_path),
                 "skills_enabled": False,
                 "memory_graph_enabled": False,

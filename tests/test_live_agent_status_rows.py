@@ -47,6 +47,8 @@ async def test_live_manager_restart_keeps_startup_worker_rows(tmp_path):
             **_project_transport(transport_cfg=transport.model_dump()),
             role=label, tools=[], team_id=team_id, named_agent_type=agent_type,
             is_team_lead=is_lead, skills_enabled=False, task_manager=TaskManager(db_path=db_path),
+            # Without an instance root the agents would keep their records in the current folder.
+            instance_root=str(tmp_path / "instance"),
         )
         running[label] = (agent, asyncio.create_task(agent.connect()))
         return agent

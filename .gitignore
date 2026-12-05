@@ -14,6 +14,7 @@
 .ci-skillspector/
 .mypy_cache/
 .pytest_cache/
+complexipy-results.json
 .ruff_cache/
 .complexipy_cache/
 .tox/

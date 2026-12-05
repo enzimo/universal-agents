@@ -113,8 +113,9 @@ def test_unsupported_memory_plugins_are_rejected(plugin_id: str, location: str) 
 
 
 @pytest.mark.parametrize("owner", ["defaults", "override", "agent"])
-def test_configuration_rejects_removed_plugins_even_with_hydration_disabled(owner):
+def test_configuration_rejects_removed_plugins_even_with_hydration_disabled(owner, tmp_path):
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
     from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 
     memory = {
@@ -123,7 +124,11 @@ def test_configuration_rejects_removed_plugins_even_with_hydration_disabled(owne
     }
     with pytest.raises(ValueError, match="Unknown memory plugin id"):
         if owner == "agent":
-            UniversalAgent(role="validation", tools=[], memory_config=memory)
+            # Its own task store: the default one opens dbs/task_history.db in the current folder.
+            UniversalAgent(
+                role="validation", tools=[], memory_config=memory,
+                task_manager=TaskManager(db_path=str(tmp_path / "tasks.db")),
+            )
         else:
             model = AgentRuntimeDefaultsSettings if owner == "defaults" else AgentRuntimeOverrideSettings
             model(memory=memory)

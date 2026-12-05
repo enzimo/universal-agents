@@ -86,6 +86,7 @@ def test_every_agent_holds_the_limits_it_was_built_with(tmp_path: Path, configur
         "authorization_config": {"enabled": False},
         "task_history_db_path": str(tmp_path / "task_history.db"),
         "storage_sqlite_path": str(tmp_path / "task_history.db"),
+        "instance_root": str(tmp_path / "instance"),
     }
     if configured is not None:
         config["max_wait_minutes_without_approval"], config["max_wait_minutes_with_approval"] = configured

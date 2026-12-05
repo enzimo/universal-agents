@@ -116,6 +116,8 @@ def _make_agent(tmp_path, *, task_manager: TaskManager | None = None, **kwargs):
 
     task_manager = task_manager or _make_task_manager(tmp_path)
     kwargs.setdefault("id", task_manager.identity.owner_agent_id)
+    # Without an instance root the agent would keep its stores in the current folder.
+    kwargs.setdefault("instance_root", str(tmp_path / "instance"))
     with (
         patch("custom_agents.strands_agent.Agent"),
         patch(
