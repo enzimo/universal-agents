@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from live_nats_client import nats_transport_config_from_env
 from live_reliability_scenarios import ManagedAgentProcess
-from live_storage_utils import resolve_live_storage_settings
+from live_storage_utils import LIVE_STORAGE_ENV_VARS, resolve_live_storage_settings
 
 
 def test_live_nats_transport_config_uses_standard_auth_environment(monkeypatch) -> None:
@@ -33,6 +33,9 @@ def test_live_nats_transport_config_uses_standard_auth_environment(monkeypatch) 
 
 
 def test_managed_agent_process_build_command_and_env_use_postgres(tmp_path, monkeypatch) -> None:
+    # A live suite's LIVE_TEST_POSTGRES_DSN would replace the database name derived below.
+    for name in LIVE_STORAGE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("STORAGE_BACKEND", "postgres")
     monkeypatch.setenv("POSTGRES_DSN", "postgresql://team:secret@db/team_agents")
     settings = resolve_live_storage_settings(

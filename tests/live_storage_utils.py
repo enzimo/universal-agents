@@ -12,6 +12,20 @@ from storage.postgres_connection import connect_postgres, redact_postgres_dsn
 from storage.sqlite_connection import connect_sqlite
 from storage.sql_dialect import POSTGRES, SQLITE
 
+# Every environment variable resolve_live_storage_settings reads. A test that
+# checks how the settings are derived clears all of them first, so a live
+# database set for the whole run (LIVE_TEST_POSTGRES_DSN) cannot replace the
+# value the test sets up.
+LIVE_STORAGE_ENV_VARS = (
+    "STORAGE_BACKEND",
+    "POSTGRES_DSN",
+    "TASK_HISTORY_DB_PATH",
+    "SQLITE_DB_PATH",
+    "LIVE_TEST_POSTGRES_DSN",
+    "LIVE_TEST_POSTGRES_DB_NAME",
+    "LIVE_TEST_POSTGRES_DB_SUFFIX",
+)
+
 
 def resolve_live_storage_settings(
     *,
