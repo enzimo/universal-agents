@@ -389,7 +389,9 @@ a new team id the owner chooses at import; a team transfer keeps agent types,
 so rename a long one on 0.9 before exporting), remove any legacy `NATS_USER`,
 `NATS_PASSWORD`, and `NATS_CREDENTIALS_FILE` (and `*_FILE`) variables from `team.env`, Compose, and
 Docker secrets (shared NATS login was deleted in 0.10 and is refused at
-startup), each team needs about 3 GiB free on the disk for its message streams,
+startup), each team needs about 3 GiB of disk room for its message streams
+(free space plus messages the bundled NATS server already stores count toward
+that; freeing space means other files on the disk),
 an external NATS server must be configured in operator mode via
 `assistant_cli nats external-account-setup` with its partition mappings,
 `max_control_line: 69,632 bytes`, `sync_interval: always`, room, and an account

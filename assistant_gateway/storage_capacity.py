@@ -91,7 +91,7 @@ the line, ``MESSAGE_ROOM_LINE``), so a restart neither repeats a notice nor
 forgets one. Neither has a setting: the line is NATS's own rule, and a setting
 would need a change to the team transfer's settings section.
 
-Streams without a byte limit (the protocol 0 work stream) can store more than
+Streams without a byte limit (such as an operator-created stream) can store more than
 the room while what the streams set aside stays
 below it. That alone raises neither finding yet (a finding for stored messages
 against the room is a follow-up), but when one of them shows for another reason,
@@ -147,7 +147,7 @@ from assistant_gateway.storage_growth import (
 )
 from assistant_gateway.storage_usage import readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
-from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE
+from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, bundled_free_and_stored_needed
 from custom_transport.nats_adapter import JetStreamAccountUsage
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
@@ -413,7 +413,7 @@ class MessageRoom:
 def _free_and_stored_needed(set_aside: int) -> int:
     """The free space and stored bytes whose share (``BUNDLED_STORAGE_SHARE``) equals ``set_aside``."""
 
-    return math.ceil(set_aside / BUNDLED_STORAGE_SHARE)
+    return bundled_free_and_stored_needed(set_aside)
 
 
 def refuses_now(*, running: int, reserved: int) -> bool:

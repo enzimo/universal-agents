@@ -8,7 +8,7 @@ installation authority's start checks (``installation_authority.queues``) both s
 ``$JS.API.INFO`` request with ``request_account_info`` and read its byte figures with
 ``reported_bytes``. This module opens no connection of its own and imports neither of them:
 the gateway does not load the authority through it, and the reader is kept apart from the
-adapter's code. Importing it still loads the protocol 0 adapter, because
+adapter's code. Importing it still loads the NATS transport adapter, because
 ``custom_transport/__init__.py`` imports ``nats_adapter`` for every module in the package;
 the authority's process loads the adapter anyway (``installation_authority.process``).
 
@@ -22,6 +22,7 @@ what the account's streams set aside on either kind of account.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Mapping
 
 from nats.js.errors import APIError
@@ -36,9 +37,16 @@ ACCOUNT_INFO_TIMEOUT_SECONDS = 5.0
 # recovered them (finalizeDynamicMaxStore; measured on 2.15.1 to the byte). So the free space
 # and the stored messages together need to be a third more than what the streams set aside, at
 # every start of NATS, not only the first. Here, not in the authority or the gateway, because
-# both use it and neither imports the other. The authority's start check leaves the stored part
-# out, so it never counts more room than there is.
+# both use it and neither imports the other.
 BUNDLED_STORAGE_SHARE = 3 / 4
+
+
+def bundled_free_and_stored_needed(set_aside: int) -> int:
+    """The free space and stored bytes whose share (``BUNDLED_STORAGE_SHARE``) equals ``set_aside``."""
+
+    if set_aside <= 0:
+        return 0
+    return math.ceil(set_aside / BUNDLED_STORAGE_SHARE)
 
 
 async def request_account_info(nc: Any) -> dict[str, Any]:

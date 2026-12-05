@@ -359,7 +359,7 @@ An installation upgraded from 0.9 keeps the team's old presence stream,
 records, so nothing reads or writes this stream, and it holds only old status
 messages. It can stay; nothing needs to be done. Runtime startup reconciles
 current streams only. It never inspects or deletes retired streams and needs
-no permissions for them, including with phase 3's separate host credentials.
+no permissions for them, including under operator mode's separate per-host credentials.
 With an external NATS server you may remove the stream when convenient with an
 administrator login, for example `nats stream rm TEAM_303_PRESENCE`; that also
 removes the gateway's retired presence consumer. A fresh installation has no
