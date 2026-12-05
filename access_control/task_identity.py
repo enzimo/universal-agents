@@ -64,8 +64,9 @@ Top-level task admission (``parent_task_id is None``) builds on
   downgraded to ownerless work. On TeamLead, parented tasks
   (``parent_task_id is not None``) carrying a signed context or schedule run
   are strictly verified and matched against TeamLead's admitted parent record
-  (or worker-claimed scheduled run record, or bound manager-signed maintenance
-  escalation). Worker-side parented subtask lineage checks and agent-to-agent
+  (or worker-claimed scheduled run record, or a bound manager-signed
+  maintenance escalation whose parent is on record in TeamLead's
+  task/conversation store or ``worker_records``). Worker-side parented subtask lineage checks and agent-to-agent
   delegation authentication remain outside this boundary: workers accept
   subtasks carrying a valid signed context unchanged from the parent and rely
   on ``resolve_task_identity`` and ``AccessService`` scoping.

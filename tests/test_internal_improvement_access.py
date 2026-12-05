@@ -500,6 +500,38 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
             interval_ms=60_000,
         )
     )
+    if parent_task_id is not None:
+        from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+        from storage.schedule_occurrences import ensure_occurrence_schema
+
+        occ = ScheduleOccurrenceV1(
+            occurrence_id="occ_worker_task_1",
+            schedule_id="int_imp_review_test",
+            due_at="2026-10-01T00:00:00+00:00",
+            task_id=parent_task_id,
+            team_id="test_team",
+            owner_canonical_user_id=FIRST_USER,
+            named_agent_type="InternalImprovementAgent",
+            execution_digest="digest_maint",
+            agent_id="worker_1",
+            claim_token="claim_maint",
+        )
+        with store.worker_records._connect() as conn:
+            ensure_occurrence_schema(conn)
+            conn.execute(
+                "INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,"
+                "owner_id,agent_id,payload_json) VALUES (?,?,?,?,?,?,?)",
+                (
+                    occ.occurrence_id,
+                    occ.schedule_id,
+                    occ.task_id,
+                    occ.team_id,
+                    occ.owner_canonical_user_id,
+                    occ.agent_id,
+                    occ.model_dump_json(),
+                ),
+            )
+            conn.commit()
     object.__setattr__(lead, "_schedule_store", store)
     escalation = MessageMeta(gateway_context=GatewayContext(), requester_type=RequesterType.AGENT_REQUESTER)
     sign_system_context(

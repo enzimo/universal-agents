@@ -140,6 +140,7 @@ async def test_handle_automation_message_synthesizes_task_and_history():
     )
 
     assert agent.captured_task is not None
+    assert agent.captured_task.task_id == "automation_automation_test_123"
     assert agent.captured_task.task_type == MessageMetaType.REQUEST
     assert "[Automation Context]" in agent.captured_task.problem_statement
     assert "Automation ID: automation_test_123" in agent.captured_task.problem_statement

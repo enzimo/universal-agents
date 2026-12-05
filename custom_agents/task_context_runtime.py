@@ -36,6 +36,7 @@ so maintenance findings reach a person.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
@@ -51,7 +52,7 @@ from access_control.identity import (
 from access_control.ownership import CONTEXT_NAMES_NO_TASK
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import PersonStanding, SignedTaskContextV1, TaskContextV1
-from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
+from custom_messages.contracts.routing_v1 import GatewayContext, PERSON_GATEWAY_FIELDS
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 
@@ -565,12 +566,149 @@ def sign_for_maintenance_owner(
     return signed
 
 
+def parent_context_matches(incoming: TaskContextV1, parent: TaskContextV1) -> bool:
+    """Whether an incoming verified context matches an admitted parent task's context."""
+
+    return (
+        incoming.issuer == parent.issuer
+        and incoming.person_id == parent.person_id
+        and incoming.root_task_id == parent.root_task_id
+        and incoming.context_id == parent.context_id
+        and (incoming.issuer != ISSUER_SCHEDULER or incoming.schedule_id == parent.schedule_id)
+    )
+
+
+def extract_parent_admitted_context(
+    agent: Any,
+    parent_gateway_context: Any,
+    *,
+    parent_owner_person_id: str | None,
+) -> TaskContextV1 | None:
+    """Read the admitted ``TaskContextV1`` stored on a TeamLead parent record (ignoring expiry)."""
+
+    if parent_gateway_context is None:
+        return None
+    if isinstance(parent_gateway_context, dict):
+        try:
+            parent_gateway_context = GatewayContext.model_validate(parent_gateway_context)
+        except Exception:  # noqa: BLE001 - corrupted stored dict cannot vouch for a parent
+            return None
+    team_id = str(getattr(agent, "team_id", "") or "")
+    signed = getattr(parent_gateway_context, "task_context", None)
+    if signed is not None:
+        try:
+            return context_verifier().verify(signed, team_id=team_id or None, check_expiry=False)
+        except (IdentityRejected, ValueError):
+            return None
+    schedule_run = getattr(parent_gateway_context, "schedule_run", None)
+    if schedule_run is not None:
+        try:
+            permit = context_verifier().verify_permit(
+                schedule_run.permit, team_id=team_id, check_expiry=False
+            )
+        except (IdentityRejected, ValueError):
+            return None
+        return TaskContextV1(
+            context_id=schedule_run.context_id,
+            issuer=ISSUER_SCHEDULER,
+            team_id=permit.team_id,
+            person_id=parent_owner_person_id,
+            root_task_id=None,
+            conversation_id=schedule_run.conversation_id,
+            schedule_id=permit.schedule_id,
+            issued_at_utc=permit.issued_at_utc,
+            expires_at_utc=permit.expires_at_utc,
+        )
+    return None
+
+
+async def lookup_team_lead_parent_context(
+    agent: Any, parent_task_id: str
+) -> tuple[bool, TaskContextV1 | None]:
+    """Look up a parent task held in TeamLead's task manager or conversation store."""
+
+    parent_info = await agent.task_manager.operations_runtime.run(
+        agent.task_manager.get_task_info, parent_task_id
+    )
+    if parent_info is not None:
+        parent_ctx = await asyncio.to_thread(
+            extract_parent_admitted_context,
+            agent,
+            getattr(parent_info.meta, "gateway_context", None),
+            parent_owner_person_id=getattr(parent_info, "owner_person_id", None),
+        )
+        return True, parent_ctx
+    conversation_store = getattr(agent, "_conversation_store", None)
+    if conversation_store is not None:
+        turn = await agent.task_manager.operations_runtime.run(
+            conversation_store.get_turn_by_task_id, parent_task_id
+        )
+        if turn is not None:
+            parent_ctx = await asyncio.to_thread(
+                extract_parent_admitted_context,
+                agent,
+                turn.get("gateway_context"),
+                parent_owner_person_id=turn.get("owner_canonical_user_id"),
+            )
+            return True, parent_ctx
+    return False, None
+
+
+async def _heartbeat_item_exists(agent: Any, item_id: str | None) -> bool:
+    store = getattr(agent, "_heartbeat_store", None)
+    if store is None or not item_id:
+        return False
+    item = await agent.task_manager.operations_runtime.run(store.get_item, item_id)
+    return item is not None
+
+
+async def matches_worker_scheduled_parent(
+    agent: Any,
+    parent_task_id: str,
+    context: TaskContextV1,
+    *,
+    from_permit: bool,
+    allow_heartbeat: bool = True,
+) -> bool:
+    """Whether a scheduler-issued parented task matches a worker-claimed scheduled run or heartbeat."""
+
+    records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
+    if records is not None:
+        occurrence = await agent.task_manager.operations_runtime.run(
+            records.for_task, parent_task_id, agent.team_id
+        )
+        if occurrence is not None:
+            if from_permit:
+                return bool(
+                    context.schedule_id
+                    and context.schedule_id == occurrence.schedule_id
+                    and (context.root_task_id is None or context.root_task_id == parent_task_id)
+                )
+            if context.root_task_id != parent_task_id:
+                return False
+            if context.schedule_id == occurrence.schedule_id:
+                return True
+            return allow_heartbeat and await _heartbeat_item_exists(agent, context.schedule_id)
+    if (
+        allow_heartbeat
+        and not from_permit
+        and context.root_task_id == parent_task_id
+        and context.schedule_id
+    ):
+        return await _heartbeat_item_exists(agent, context.schedule_id)
+    return False
+
+
 __all__ = [
     "VerifiedMessageContext",
     "context_verifier",
+    "extract_parent_admitted_context",
     "gateway_vouches",
     "inactive_owner",
     "issue_scheduled_context",
+    "lookup_team_lead_parent_context",
+    "matches_worker_scheduled_parent",
+    "parent_context_matches",
     "people_directory",
     "run_owner",
     "scheduler_contexts_verified",

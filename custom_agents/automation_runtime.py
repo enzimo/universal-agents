@@ -15,6 +15,9 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
+from id_generation import operational_id
+
+AUTOMATION_TASK_ID_PREFIX = "automation"
 
 
 def _source_task_id(message: AutomationMessage) -> Optional[str]:
@@ -51,7 +54,15 @@ async def handle_automation_message(
     msg_meta: MessageMeta,
 ) -> None:
     normalized_meta = _normalized_automation_meta(automation_message, msg_meta)
+    task_id = operational_id(AUTOMATION_TASK_ID_PREFIX, automation_message.automation_id)
+    already_admitted = (
+        await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task_id
+        )
+        is not None
+    )
     task_request = Task(
+        task_id=task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=build_automation_prompt_context(automation_message),
     )
@@ -64,6 +75,8 @@ async def handle_automation_message(
             automation_context_id(automation_message),
         ),
     )
+    if already_admitted:
+        return
 
     task_info = await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_task_info, task_request.task_id

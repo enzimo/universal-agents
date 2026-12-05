@@ -64,7 +64,9 @@ On TeamLead, a parented task (``parent_task_id is not None``) carrying a
 signed context or schedule run is strictly verified and matched against
 TeamLead's admitted parent record (or worker-claimed scheduled run record, or
 a bound manager-signed maintenance system-work context with
-``root_task_id == parent_task_id`` before re-signing — never permit-only).
+``root_task_id == parent_task_id`` whose parent run is also on record in
+TeamLead's task/conversation store or ``worker_records`` before re-signing —
+never permit-only).
 Worker-side parent checks and agent-to-agent delegation authentication remain
 outside this boundary: workers accept subtasks carrying a valid signed context
 unchanged from the parent and rely on ``resolve_task_identity`` and
