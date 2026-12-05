@@ -247,6 +247,42 @@ class TurnActionOutboxRecord(SnapshotRecord):
 PositiveCount = Annotated[int, Field(ge=1)]
 NonnegativeCount = Annotated[int, Field(ge=0)]
 
+TERMINAL_TASK_STATES = frozenset(
+    {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}
+)
+
+
+class TaskTerminalizationRecord(SnapshotRecord):
+    """Runtime-owned progress record for a task's terminal effects and archival.
+
+    Created in memory right before the terminal state transition is persisted so
+    the first durable write saves both the terminal state and this record. Serves
+    as the sole trigger for startup and periodic sweeps, keeping terminal
+    delegated subtasks (which are not terminalized through fail/cancel/complete)
+    untouched.
+    """
+
+    task_id: str
+    terminal_state: ProgressState
+    reason: Optional[str] = None
+    timestamp: str = ""
+    review_objective: bool = True
+    objective_id: Optional[str] = None
+    completed_effects: list[str] = Field(default_factory=list)
+    failed_attempts: NonnegativeCount = 0
+    first_failed_at: Optional[str] = None
+    last_spaced_attempt_at: Optional[str] = None
+    requester_notified: bool = False
+    last_error: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_terminal_state(self) -> Self:
+        if self.terminal_state not in TERMINAL_TASK_STATES:
+            raise ValueError(
+                f"TaskTerminalizationRecord requires a terminal state, got {self.terminal_state!r}"
+            )
+        return self
+
 
 class RuntimeSnapshotV3(SnapshotRecord):
     """Complete durable owner state; older versions and unknown fields are rejected.
@@ -267,6 +303,9 @@ class RuntimeSnapshotV3(SnapshotRecord):
         default_factory=dict
     )
     task_state_projection_records: dict[str, TaskStateProjectionRecord] = Field(
+        default_factory=dict
+    )
+    terminalization_records: dict[str, TaskTerminalizationRecord] = Field(
         default_factory=dict
     )
     task_to_plan_id: dict[str, str] = Field(default_factory=dict)
@@ -300,6 +339,7 @@ class RuntimeSnapshotV3(SnapshotRecord):
             (self.runtime_leases, "lease_id"),
             (self.runtime_mailbox_events, "event_id"),
             (self.task_state_projection_records, "projection_id"),
+            (self.terminalization_records, "task_id"),
             (self.recovery_links, "recovery_task_id"),
             (self.plan_step_task_links, "step_task_id"),
             (self.recoverable_pause_records, "pause_id"),

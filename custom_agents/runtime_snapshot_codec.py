@@ -84,6 +84,7 @@ def capture_runtime_snapshot(
         runtime_leases=execution.runtime_leases,
         runtime_mailbox_events=execution.runtime_mailbox_events,
         task_state_projection_records=execution.task_state_projection_records,
+        terminalization_records=execution.terminalization_records,
         task_to_plan_id=plan.task_to_plan_id if plans_enabled else {},
         task_to_objective_id=objective.task_to_objective_id if objectives_enabled else {},
         plan_to_objective_id=objective.plan_to_objective_id if objectives_enabled else {},

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 from typing import List, Optional, Sequence
-from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TaskSnapshotRecord,
+    TaskTerminalizationRecord,
+)
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from default_values import STORAGE_DEFAULTS
@@ -77,11 +80,13 @@ class RuntimeStateStore:
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
+        terminalization_record: Optional[TaskTerminalizationRecord] = None,
     ) -> None:
         self._repository.save_task_runtime_task(
             owner_agent_id=owner_agent_id, task=task, task_plan_links=task_plan_links,
             task_objective_links=task_objective_links, plan_objective_links=plan_objective_links,
             deferred_message_id=deferred_message_id,
+            terminalization_record=terminalization_record,
         )
 
     def clear_task_runtime(self, owner_agent_id: str) -> None:

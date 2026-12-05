@@ -9,8 +9,9 @@ import pytest
 
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.runtime_snapshot_v3 import TaskTerminalizationRecord
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
-from custom_messages.enums import MessageMetaType
+from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.task_results import TaskResultUpdate
 from storage.config import resolve_storage_settings
 from storage.runtime_custody import RuntimeRecoveryConflict
@@ -184,3 +185,41 @@ def test_partial_write_releases_only_a_task_that_moved_elsewhere(manager, taker_
         assert [task["task_id"] for task in saved["tasks"]] == ["large"]
     finally:
         taker.runtime_state_store.clear_task_runtime(taker.identity.owner_agent_id)
+
+
+def test_history_write_commits_matching_terminalization_record_atomically(manager, monkeypatch):
+    """Single-task history write includes terminalization_records only when task state matches."""
+    repo = manager.runtime_state_store._repository
+    write = repo._write_task_records
+    written = []
+
+    def observe(conn, owner, records, *, replace_all, team_id):
+        written.append((dict(records), replace_all))
+        return write(conn, owner, records, replace_all=replace_all, team_id=team_id)
+
+    monkeypatch.setattr(repo, "_write_task_records", observe)
+    record = TaskTerminalizationRecord(
+        task_id="small",
+        terminal_state=ProgressState.FAILED,
+        reason="boom",
+        timestamp="2026-12-05T00:00:00+00:00",
+    )
+    manager.execution_state.terminalization_records["small"] = record
+
+    # Before the task reaches FAILED, a history write (e.g., rejected transition) must not save the record.
+    manager.append_history_entry("small", "still accepted")
+    assert len(written) == 1
+    assert ("terminalization_records", "small") not in written[0][0]
+
+    # Once the task transitions to FAILED, the history write commits both task state and record together.
+    manager.get_task_info("small").update_state(ProgressState.FAILED, "2026-12-05T00:00:00+00:00")
+    manager.append_history_entry("small", "State changed to failed.")
+    assert len(written) == 2
+    assert ("tasks", "small") in written[1][0]
+    assert ("terminalization_records", "small") in written[1][0]
+
+    restored = json.loads(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    )
+    assert restored["terminalization_records"]["small"]["terminal_state"] == "failed"
+    assert restored["terminalization_records"]["small"]["reason"] == "boom"
