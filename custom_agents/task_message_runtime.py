@@ -1676,7 +1676,40 @@ async def _verify_task_request_context(
             valid_at=message_stored_at,
             reached_at=message_stored_at,
         )
-    except (IdentityRejected, ValueError, RuntimeError) as exc:
+    except IdentityRejected as exc:
+        from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
+
+        if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
+            from custom_transport.protocol1.durable_receiver import (
+                DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                DeferDelivery,
+            )
+
+            self._logger.warning(
+                "Deferred task request admission because revocations are not current. "
+                "event=task_request_context_deferred agent_id=%s task_id=%s parent_task_id=%s "
+                "reason=%s conversation_id=%s",
+                getattr(self, "id", "-"),
+                task_request.task_id,
+                task_request.parent_task_id or "-",
+                exc.code,
+                getattr(normalized_meta, "conversation_id", None) or "-",
+            )
+            raise DeferDelivery(
+                delay_seconds=DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                reason=exc.code,
+                progressive=True,
+                max_delay_seconds=30.0,
+            ) from exc
+        reason = str(exc.code or exc or "invalid_context")
+        _log_task_request_context_rejected(
+            self,
+            task_request,
+            normalized_meta,
+            reason=reason,
+        )
+        return False, None, None, reason
+    except (ValueError, RuntimeError) as exc:
         reason = str(getattr(exc, "code", None) or exc or "invalid_context")
         _log_task_request_context_rejected(
             self,
@@ -1705,19 +1738,15 @@ async def _verify_task_request_context(
     if task_request.parent_task_id is None:
         from_permit = bool(gw is not None and getattr(gw, "schedule_run", None) is not None)
         conversation_id = getattr(normalized_meta, "conversation_id", None)
-        if protocol1_custody and protocol1_origin == "person_request":
-            decision = task_request_access(
-                sender=identity,
-                task=task_request,
-                conversation_id=conversation_id,
-            )
-        elif protocol1_custody and protocol1_origin == "schedule_run":
-            decision = scheduler_request_access(
-                sender=identity,
-                task_id=task_request.task_id,
-                conversation_id=conversation_id,
-                from_permit=from_permit,
-            )
+        # Choose the binding check from the verified issuer; use protocol 1 origin only
+        # as an additional requirement (e.g. person_request must be gateway-issued, while
+        # gateway-signed autonomous cron frames with origin=schedule_run verify via task_request_access).
+        if (
+            protocol1_custody
+            and protocol1_origin == "person_request"
+            and identity.issuer != GATEWAY_ISSUER_ROLE
+        ):
+            decision = OwnershipDecision(False, "sender_not_gateway")
         elif identity.issuer == GATEWAY_ISSUER_ROLE:
             decision = task_request_access(
                 sender=identity,

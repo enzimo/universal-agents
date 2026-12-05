@@ -20,7 +20,9 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,6 +86,7 @@ from custom_messages.wire.authority_bindings import (
     GATEWAY_ISSUER_ROLE,
     SCHEDULER_ISSUER_ROLE,
 )
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
@@ -981,8 +984,9 @@ async def test_genuine_interactive_channels_admitted(
 
 @pytest.mark.asyncio
 async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits(tmp_path: Path) -> None:
+    """Oversized root request offloaded to UA1_BLOBS round-trips through real AgentProtocol1WorkBridge into admission."""
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
     from custom_transport.protocol1.work_blobs import (
-        decode_root_request_blob,
         encode_root_request_text,
         sha256_b64url_from_hex,
     )
@@ -1002,13 +1006,19 @@ async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits
             _ = max_bytes
             return self._data[str(blob_ref["sha256"])]
 
+    clock = _FakeClock()
+    trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    people = broker_people_store()
+    people.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
+    set_process_verifier(AuthorityTokenVerifier(trust, people=people, installation=INSTALLATION, clock=clock))
+
     blobs = _MemBlobs()
-    # Build an oversized text exceeding INLINE_ROOT_REQUEST_LIMIT so encode_root_request_text offloads to UA1_BLOBS
     long_text = "Detailed request body " * 2500
     replied = RepliedMessage(
         text="Quoted text " * 200,
         author="requester",
-        sent_at="2026-12-01T12:00:00+00:00",
+        author_name="Some   Member\tName",
+        sent_at="2026-12-01T12:00:00.123456+02:00",
     )
     gateway_task = Task(
         task_id="task_blob_root",
@@ -1016,28 +1026,110 @@ async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits
         problem_statement=long_text,
         replied_message=replied,
     )
-    meta = _signed_gateway_meta(gateway_task)
-    _preview_instructions, _preview_replied, blob_ref = await encode_root_request_text(
+    ctx_id = request_context_id(gateway_task, conversation_id=CONV)
+    preview_instructions, preview_replied, blob_ref = await encode_root_request_text(
         blobs,
         instructions=long_text,
         replied_message=replied,
         owner=SimpleNamespace(kind="person", id=PERSON_REF_ANN),
     )
     assert blob_ref is not None
-    decoded_instructions, decoded_replied_raw = await decode_root_request_blob(blobs, blob_ref)
-    from custom_agents.protocol1_work import decode_replied_message
-
-    agent_task = Task(
-        task_id="task_blob_root",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement=decoded_instructions,
-        replied_message=decode_replied_message(decoded_replied_raw),
+    body = build_task_request_body(
+        task_id=gateway_task.task_id,
+        instructions=preview_instructions,
+        delivery_ref=DREF_1,
+        reply_edge="web",
+        target_agent_id="lead",
+        conversation_id=CONV,
+        replied_message=preview_replied,
+        root_request_blob=blob_ref,
     )
-    lead = _make_lead(tmp_path)
-    await task_message_runtime._handle_task_request(lead, agent_task, _header(), meta)
+    auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=gateway_task.task_id,
+        request_id=ctx_id,
+        issued=clock.now,
+    )
+    signed = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        authority=auth,
+        issued_at=clock.now,
+    )
+    lead = _make_lead(tmp_path, team_id=TEAM)
+    lead.id = "lead"
+    lead.task_manager.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
+    st = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "blob_bridge.db"))
+    ledger = Protocol1ReplayLedger(st, receiver_scope=f"agent:lead:{TEAM}")
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(st),
+        _BindOnlyFakeJetStream(),
+        owner_scope="agent:lead",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+    )
+
+    async def _on_req(decoded: Any, adm: ReplayAdmission) -> ReplayStatus:
+        env = decoded.envelope
+        return await task_message_runtime._handle_task_request(
+            lead,
+            env.msg_content,
+            env.msg_header,
+            env.msg_meta,
+            source_queue_name="protocol1:agent:lead",
+            message_stored_at=decoded.stored_at,
+            replay_admission=adm,
+            replay_ledger=ledger,
+            protocol1_custody=True,
+            awaiting_custody=False,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
+            from_pool=decoded.from_pool,
+        )
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        identity_provider=lambda: lead_id,
+        outbox=outbox,
+        replay_ledger=ledger,
+        blob_store=blobs,
+        on_task_request=_on_req,
+        person_resolver=lambda ref: ANN if ref == PERSON_REF_ANN else None,
+        emit_claim_on_admit=False,
+        clock=clock,
+    )
+    receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
+    verified = verify_frame(
+        signed.frame_bytes,
+        trust=trust,
+        receiver=receiver,
+        arrived_on=signed.subject,
+        headers=signed.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    delivery = DurableDelivery(
+        verified=verified,
+        admission=ReplayAdmission.from_verified(f"agent:lead:{TEAM}", verified, now=clock.now),
+        message=_FakeJetStreamMsg(subject=signed.subject, data=signed.frame_bytes),
+        arrived_on=signed.subject,
+        stored_at=clock.now,
+    )
+    status = await bridge._handle_task_request(delivery)
+    assert status is ReplayStatus.NEW
     info = lead.task_manager.get_task_info("task_blob_root")
     assert info is not None
     assert info.owner_person_id == ANN
+    assert info.task.problem_statement == long_text
+    assert info.task.replied_message is not None
+    assert info.task.replied_message.text == replied.text
 
 
 @pytest.mark.asyncio
@@ -1230,17 +1322,33 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
     await task_message_runtime._handle_task_request(lead, subtask, _header("lead_1"), root_meta)
     assert lead.task_manager.get_task_info("subtask_1").owner_person_id == ANN
 
-    # 4. Ownerless system recovery / internal work (no gateway_context)
+    # 4. Ownerless internal request (no gateway_context) and isolated recovery task via add_task
+    internal_task = Task(
+        task_id="internal_ownerless_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Internal system check",
+    )
+    internal_meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    await task_message_runtime._handle_task_request(lead, internal_task, _header("lead_1"), internal_meta)
+    int_info = lead.task_manager.get_task_info("internal_ownerless_1")
+    assert int_info is not None
+    assert int_info.owner_person_id is None
+
+    # Isolated recovery tasks are added directly via TaskManager.add_task (never _handle_task_request)
     recovery_task = Task(
         task_id="recovery_1",
         task_type=MessageMetaType.REQUEST,
-        problem_statement="Internal recovery check",
+        problem_statement="Isolated plan recovery branch",
     )
-    recovery_meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
-    await task_message_runtime._handle_task_request(lead, recovery_task, _header("lead_1"), recovery_meta)
+    assert lead.task_manager.add_task(
+        recovery_task,
+        _header("lead_1"),
+        root_meta,
+        owner_person_id=ANN,
+    )
     rec_info = lead.task_manager.get_task_info("recovery_1")
     assert rec_info is not None
-    assert rec_info.owner_person_id is None
+    assert rec_info.owner_person_id == ANN
 
 
 @pytest.mark.asyncio
@@ -1569,7 +1677,7 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
             audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": rec.requester_id},
         )
 
-    # 1. Unknown task -> refusal_code="task_unknown"
+    # 1. Unknown task -> records early refusal in team_services_early_refusals (F11)
     res_unknown = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_missing",
@@ -1583,14 +1691,15 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
         build_edge_failure_outbox=_edge_outbox,
     )
     assert res_unknown.applied is False
-    assert res_unknown.refusal_code == "task_unknown"
+    assert res_unknown.refusal_code is None
+    assert res_unknown.refusal_reason == "early_refusal_recorded"
 
-    # 2. Wrong sender & mismatched dispatch_message_id leave row queued
-    _seed_queued_custody(repo, task_id="task_q1", dispatch_message_id="msg_real_1", now=clock.now)
+    # 2. Wrong sender leaves row queued
+    _seed_queued_custody(repo, task_id="task_q1", dispatch_message_id="msg_copy_1", now=clock.now)
     res_wrong_sender = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_q1",
-        refused_message_id="msg_real_1",
+        refused_message_id="msg_primary_1",
         sender_agent_id="other-agent",
         sender_roles=frozenset({"worker_host"}),
         sender_agent_types=frozenset(),
@@ -1602,26 +1711,11 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_wrong_sender.applied is False
     assert repo.get(TEAM, "task_q1").state == STATE_QUEUED
 
-    res_wrong_msg = repo.record_task_request_refused(
-        team_id=TEAM,
-        task_id="task_q1",
-        refused_message_id="msg_wrong",
-        sender_agent_id="lead-1",
-        sender_roles=frozenset({"lead_host"}),
-        sender_agent_types=frozenset(),
-        sender_agent_type="TeamArchitect",
-        sender_session_role="lead",
-        now=clock.now,
-        build_edge_failure_outbox=_edge_outbox,
-    )
-    assert res_wrong_msg.applied is False
-    assert repo.get(TEAM, "task_q1").state == STATE_QUEUED
-
-    # 3. Eligible queued person_request -> STATE_REJECTED + edge outbox entry
+    # 3. Eligible queued person_request with distinct copy vs primary message_id (F1) -> STATE_REJECTED + edge outbox
     res_ok = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_q1",
-        refused_message_id="msg_real_1",
+        refused_message_id="msg_primary_1",
         sender_agent_id="lead-1",
         sender_roles=frozenset({"lead_host"}),
         sender_agent_types=frozenset(),
@@ -1637,8 +1731,8 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
     assert res_ok.outbox_entry is not None
     assert res_ok.outbox_entry.kind == "task.result"
 
-    # 4. Row already claimed (not queued) -> ignored
-    _seed_queued_custody(repo, task_id="task_claimed", dispatch_message_id="msg_c1", now=clock.now)
+    # 4. Row already claimed (F4): unauthorized worker is ignored, while holder or replacement lead closes + notifies edge
+    _seed_queued_custody(repo, task_id="task_claimed", dispatch_message_id="msg_c_copy", now=clock.now)
     repo.process_claim(
         team_id=TEAM,
         task_id="task_claimed",
@@ -1652,11 +1746,26 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
         now=clock.now,
     )
     assert repo.get(TEAM, "task_claimed").state == STATE_CLAIMED
-    res_not_queued = repo.record_task_request_refused(
+    res_claimed_unauth = repo.record_task_request_refused(
         team_id=TEAM,
         task_id="task_claimed",
-        refused_message_id="msg_c1",
-        sender_agent_id="lead-1",
+        refused_message_id="msg_c_primary",
+        sender_agent_id="worker-unauth",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset(),
+        sender_agent_type="ResearchAgent",
+        sender_session_role="worker",
+        now=clock.now,
+        build_edge_failure_outbox=_edge_outbox,
+    )
+    assert res_claimed_unauth.applied is False
+    assert repo.get(TEAM, "task_claimed").state == STATE_CLAIMED
+
+    res_claimed_takeover = repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_claimed",
+        refused_message_id="msg_c_primary",
+        sender_agent_id="lead-2",
         sender_roles=frozenset({"lead_host"}),
         sender_agent_types=frozenset(),
         sender_agent_type="TeamArchitect",
@@ -1664,9 +1773,14 @@ def test_record_task_request_refused_all_branches_and_outbox(tmp_path: Path) -> 
         now=clock.now,
         build_edge_failure_outbox=_edge_outbox,
     )
-    assert res_not_queued.applied is False
-    assert res_not_queued.outbox_entry is None
-    assert repo.get(TEAM, "task_claimed").state == STATE_CLAIMED
+    assert res_claimed_takeover.applied is True
+    assert res_claimed_takeover.record is not None
+    assert res_claimed_takeover.record.state == STATE_REJECTED
+    assert res_claimed_takeover.record.holder_agent_id is None
+    assert res_claimed_takeover.record.prior_holder_agent_id == "lead-1"
+    assert res_claimed_takeover.record.custody_token >= 2
+    assert res_claimed_takeover.outbox_entry is not None
+    assert res_claimed_takeover.outbox_entry.kind == "task.result"
 
     # 5. C12(b): queued delegation with requester_target="edge" closes and notifies edge
     _seed_queued_custody(
@@ -1798,21 +1912,46 @@ async def test_custody_service_unknown_task_defer_and_work_inbox_routing(tmp_pat
     msg_unknown = "01928f3a-7b2c-7213-8000-000000000101"
     msg_routed = "01928f3a-7b2c-7213-8000-000000000102"
 
-    # Unknown task: num_delivered <= 2 raises DeferDelivery; num_delivered == 3 returns NEW
-    with pytest.raises(DeferDelivery):
-        await svc.handle_task_request_refused(
-            _refusal_delivery(task_id="task_unknown_1", refused_message_id=msg_unknown, num_delivered=1),
-            refused_message_id=msg_unknown,
-            reason="edge_not_allowed",
-            task_id="task_unknown_1",
-        )
-    status_later = await svc.handle_task_request_refused(
-        _refusal_delivery(task_id="task_unknown_1", refused_message_id=msg_unknown, num_delivered=3),
+    # Unknown task: early refusal is recorded immediately (F11) and applied when the delayed copy arrives
+    status_early = await svc.handle_task_request_refused(
+        _refusal_delivery(task_id="task_unknown_1", refused_message_id=msg_unknown, num_delivered=1),
         refused_message_id=msg_unknown,
         reason="edge_not_allowed",
         task_id="task_unknown_1",
     )
-    assert status_later is ReplayStatus.NEW
+    assert status_early is ReplayStatus.NEW
+    # Delayed copy arrives and is immediately rejected with edge failure reply
+    delayed_copy_status, delayed_row, delayed_changed, delayed_outbox = repo.record_task_request_copy_with_outbox(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_unknown_1",
+            root_task_id="task_unknown_1",
+            parent_task_id=None,
+            request_id="req_delayed_1",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead",
+            dispatch_message_id="01928f3a-7b2c-7213-8000-000000000199",
+            authority_token=None,
+            person_ref=PERSON_REF_ANN,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(hours=1),
+            now=clock.now,
+            delivery_ref=DREF_1,
+            conversation_id=CONV,
+        ),
+        build_edge_failure_outbox=lambda rec, reason: svc._build_request_refused_edge_failure(
+            rec, reason=reason
+        ),
+    )
+    assert delayed_copy_status is ReplayStatus.NEW
+    assert delayed_changed is True
+    assert delayed_row is not None and delayed_row.state == STATE_REJECTED
+    assert delayed_outbox is not None and delayed_outbox.kind == "task.result"
 
     # TeamWorkInbox._handle_delivery_refused routes edge_not_allowed -> custody service, ignores other reasons
     conversations = ConversationStore(
@@ -2024,7 +2163,7 @@ def test_scheduler_sign_or_refuse_checks_and_binds_root_task_id_across_branches(
     assert ok_ii["outcome"] == "ok"
     assert ok_ii["authority"]["bound_to"]["id"] == expected_ii
 
-    # Branch 6: recurring top-level lead schedule (generated per run -> accepts caller root_task_id)
+    # Branch 6: recurring top-level lead schedule gets a deterministic occurrence id (F12)
     rec_lead = ScheduledMessage(
         schedule_id="sched_rec_lead",
         management_class=ScheduleManagementClass.USER,
@@ -2037,10 +2176,21 @@ def test_scheduler_sign_or_refuse_checks_and_binds_root_task_id_across_branches(
     )
     world.store.add(rec_lead, claim_team_id=SCHED_TEAM, owner_vouched=True)
     c_rec = _claim_for_lead("sched_rec_lead")
-    assert expected_scheduled_run_task_id(rec_lead) is None
-    ok_rec = _call_sign("sched_rec_lead", c_rec["claim_token"], root_task_id="task_id_dynamic_1", sender="lead")
+    expected_rec = expected_scheduled_run_task_id(rec_lead)
+    assert expected_rec is not None and expected_rec.startswith("task_")
+    assert scheduled_runtime._fired_task(rec_lead, None).task_id == expected_rec
+    assert (
+        _call_sign("sched_rec_lead", c_rec["claim_token"], root_task_id="task_id_dynamic_1", sender="lead")[
+            "outcome"
+        ]
+        == "claim_not_held"
+    )
+    ok_rec = _call_sign("sched_rec_lead", c_rec["claim_token"], root_task_id=expected_rec, sender="lead")
     assert ok_rec["outcome"] == "ok"
-    assert ok_rec["authority"]["bound_to"]["id"] == "task_id_dynamic_1"
+    assert ok_rec["authority"]["bound_to"]["id"] == expected_rec
+    ok_rec_omit = _call_sign("sched_rec_lead", c_rec["claim_token"], root_task_id=None, sender="lead")
+    assert ok_rec_omit["outcome"] == "ok"
+    assert ok_rec_omit["authority"]["bound_to"]["id"] == expected_rec
 
 
 @pytest.mark.asyncio
@@ -2227,94 +2377,180 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
 
 
 # ---------------------------------------------------------------------------
-# Section 7: C13 worker_interruption_escalation._open_investigation re-signing
+# Section 7: F2 worker_interruption_escalation._open_investigation (real sign_for_maintenance_owner)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_worker_interruption_escalation_resigns_review_task_for_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_maintenance_owner_only_for_ownerless(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """F2: person's work opens review as child task keeping the person (never admin); ownerless uses real sign_for_maintenance_owner."""
+    import logging
+    from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
+    from custom_messages.contracts.access_v2 import TeamPersonV1
+    from storage.access_repository import AccessRepository
+
+    ADMIN_BOB = "person_admin_bob"
+    DREF_ADMIN_BOB = "dref_admin_bob_99"
+    now = datetime.now(timezone.utc)
+
     lead = _make_lead(tmp_path)
     lead._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead, **kw)
 
-    handed_task = Task(
-        task_id="task_hb_orig",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement="Run data pull",
-    )
-    handed_meta = _signed_gateway_meta(handed_task)
-    handback = WorkerHandbackRecord(
-        handback_id=handback_identity(worker_agent_id="w_3", launch_id="l_3", task_id="task_hb_orig"),
-        team_id=TEAM,
-        worker_agent_id="w_3",
-        worker_named_agent_type="ResearchAgent",
-        evidence=WorkerLeaseLossEvidenceV1(
-            launch_id="l_3",
-            lease_lost_at_utc=datetime.now(timezone.utc),
-            reason="stale_launch_lease",
+    # Register member Ann and administrator Bob in both broker people store and team AccessRepository
+    ann_rec = broker_people_store().register(TEST_TEAM, ANN, roles=("member",))
+    bob_rec = broker_people_store().register(TEST_TEAM, ADMIN_BOB, roles=("admin",))
+    access_repo = AccessRepository(lead.task_manager.storage_settings)
+    for pid, pref, name, roles in (
+        (ANN, ann_rec.person_ref, "Ann", ("member",)),
+        (ADMIN_BOB, bob_rec.person_ref, "Bob", ("admin",)),
+    ):
+        access_repo.record_person(
+            TeamPersonV1(
+                person_id=pid,
+                person_ref=pref,
+                team_id=TEST_TEAM,
+                display_name=name,
+                standing=PersonStanding.ACTIVE,
+                roles=roles,
+                changed_at_utc=now,
+            )
+        )
+
+    # Install a real maintenance schedule owned by admin Bob with a real signed owner permit
+    sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
+    lead._schedule_store = sched_store
+    maint_id = internal_improvement_schedule_id(TEST_TEAM)
+    maint_sched = ScheduledMessage(
+        schedule_id=maint_id,
+        management_class=ScheduleManagementClass.SYSTEM,
+        system_schedule_kind=SystemScheduleKind.INTERNAL_IMPROVEMENT,
+        claim_team_id=TEST_TEAM,
+        interval_ms=3_600_000,
+        repeat_count=None,
+        payload=Task(task_id="maint_tpl", task_type=MessageMetaType.REQUEST, problem_statement="Maint"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                canonical_user_id=ADMIN_BOB,
+                delivery_ref=DREF_ADMIN_BOB,
+            ),
         ),
-        handed_back=HandedBackTaskV1(
-            task_id="task_hb_orig",
-            disposition="interrupted",
-            prior_state="in_progress",
-            task=handed_task,
-            header=MessageHeader(from_agent_id="gateway", response_routing_key="edge:web"),
-            meta=handed_meta,
-        ),
+        next_fire_at=now.isoformat(),
     )
-    streak = worker_interruption_escalation.InterruptionStreak(
-        scope="task",
-        scope_id="task_hb_orig",
-        count=3,
-        limit=3,
-        handbacks=(handback,),
-        occurrence=None,
+    sched_store.add(maint_sched, claim_team_id=TEST_TEAM, owner_vouched=True)
+    bob_owner_permit = signed_schedule_permit(
+        maint_id,
+        person_id=ADMIN_BOB,
+        team_id=TEST_TEAM,
+        roles=("admin",),
+        owner_permit=True,
+    )
+    assert sched_store.set_run_permit(
+        maint_id,
+        permit=None,
+        owner_permit=bob_owner_permit,
+        checked_owner=ADMIN_BOB,
+        recheck_at=now + timedelta(hours=1),
+        require_owner_vouched=True,
     )
 
-    signed_calls: list[tuple[str, str]] = []
-
-    def _fake_sign_for_maintenance(
-        _agent: Any,
-        meta: MessageMeta,
-        *,
-        task_id: str,
-        maintenance_schedule_id: str,
-    ) -> MessageMeta:
-        signed_calls.append((task_id, maintenance_schedule_id))
-        tok = signed_scheduler_token(
-            ANN,
+    def _make_handback(task: Task, meta: MessageMeta, idx: str) -> tuple[WorkerHandbackRecord, Any]:
+        hb = WorkerHandbackRecord(
+            handback_id=handback_identity(worker_agent_id=f"w_{idx}", launch_id=f"l_{idx}", task_id=task.task_id),
             team_id=TEST_TEAM,
-            roles=("admin",),
-            root_task_id=task_id,
-            schedule_id=maintenance_schedule_id,
+            worker_agent_id=f"w_{idx}",
+            worker_named_agent_type="ResearchAgent",
+            evidence=WorkerLeaseLossEvidenceV1(
+                launch_id=f"l_{idx}",
+                lease_lost_at_utc=now,
+                reason="stale_launch_lease",
+            ),
+            handed_back=HandedBackTaskV1(
+                task_id=task.task_id,
+                disposition="interrupted",
+                prior_state="in_progress",
+                task=task,
+                header=MessageHeader(from_agent_id="gateway", response_routing_key="edge:web"),
+                meta=meta,
+            ),
         )
-        return meta.model_copy(
-            update={
-                "gateway_context": meta.gateway_context.model_copy(
-                    update={"task_context": tok}, deep=True
-                )
-            },
-            deep=True,
+        st = worker_interruption_escalation.InterruptionStreak(
+            scope="task",
+            scope_id=task.task_id,
+            count=3,
+            limit=3,
+            handbacks=(hb,),
+            occurrence=None,
         )
+        return hb, st
 
-    import custom_agents.task_context_runtime as ctx_rt
+    # 1. Member Ann's gateway task -> review opens as child of Ann's task, keeps Ann (NOT admin Bob) and Ann's delivery_ref
+    ann_task = Task(task_id="task_hb_ann", task_type=MessageMetaType.REQUEST, problem_statement="Run data pull")
+    ann_meta = _signed_gateway_meta(ann_task)
+    ann_meta = ann_meta.model_copy(
+        update={"gateway_context": ann_meta.gateway_context.model_copy(update={"delivery_ref": DREF_1})}
+    )
+    hb_ann, st_ann = _make_handback(ann_task, ann_meta, "ann")
+    assert await worker_interruption_escalation._open_investigation(lead, hb_ann, st_ann) is True
+    ann_reviews = [
+        info
+        for info in lead.task_manager.task_state.tasks.values()
+        if info.task.task_id.startswith(worker_interruption_escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
+        and info.task.parent_task_id == "task_hb_ann"
+    ]
+    assert len(ann_reviews) == 1
+    assert ann_reviews[0].owner_person_id == ANN
+    assert ann_reviews[0].meta.gateway_context.delivery_ref == DREF_1
+    assert ann_reviews[0].meta.gateway_context.canonical_user_id == ANN
 
-    monkeypatch.setattr(ctx_rt, "sign_for_maintenance_owner", _fake_sign_for_maintenance)
+    # 2. Tampered handed-back token -> rejected, no review opened
+    tampered_task = Task(task_id="task_hb_tampered", task_type=MessageMetaType.REQUEST, problem_statement="Altered text")
+    wrong_meta = _signed_gateway_meta(
+        Task(task_id="task_hb_tampered", task_type=MessageMetaType.REQUEST, problem_statement="Original text")
+    )
+    hb_bad, st_bad = _make_handback(tampered_task, wrong_meta, "bad")
+    with caplog.at_level(logging.WARNING):
+        assert await worker_interruption_escalation._open_investigation(lead, hb_bad, st_bad) is False
+    assert "event=interruption_review_context_rejected" in caplog.text
+    assert not any(
+        info.task.parent_task_id == "task_hb_tampered"
+        for info in lead.task_manager.task_state.tasks.values()
+    )
 
-    await worker_interruption_escalation._open_investigation(lead, handback, streak)
+    # 3. Ownerless task with maintenance owner Bob -> real sign_for_maintenance_owner gives Bob's owner permit
+    ownerless_task = Task(task_id="task_hb_ownerless", task_type=MessageMetaType.REQUEST, problem_statement="System job")
+    ownerless_meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    hb_sys, st_sys = _make_handback(ownerless_task, ownerless_meta, "sys")
+    assert await worker_interruption_escalation._open_investigation(lead, hb_sys, st_sys) is True
+    sys_reviews = [
+        info
+        for info in lead.task_manager.task_state.tasks.values()
+        if info.task.parent_task_id == "task_hb_ownerless"
+    ]
+    assert len(sys_reviews) == 1
+    assert sys_reviews[0].owner_person_id == ADMIN_BOB
+    assert sys_reviews[0].meta.gateway_context.delivery_ref == DREF_ADMIN_BOB
 
-    assert len(signed_calls) == 1
-    review_task_id, maint_sched_id = signed_calls[0]
-    assert review_task_id.startswith(worker_interruption_escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
-    assert maint_sched_id.startswith("int_imp_review_")
-
-    admitted = lead.task_manager.get_task_info(review_task_id)
-    assert admitted is not None, "Re-signed review task must be admitted by real _handle_task_request"
-    assert admitted.task.parent_task_id is None
-    assert admitted.meta.manager_escalation.source_task_id == "task_hb_orig"
-    assert admitted.owner_person_id == ANN
-    assert admitted.meta.gateway_context.task_context.bound_to.id == review_task_id
+    # 4. Ownerless task when team has NO maintenance schedule owner -> admitted ownerless cleanly
+    lead_no_maint = _make_lead(tmp_path / "no_maint")
+    lead_no_maint._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead_no_maint, **kw)
+    lead_no_maint._schedule_store = ScheduleStore(storage_settings=lead_no_maint.task_manager.storage_settings)
+    hb_nomaint, st_nomaint = _make_handback(
+        Task(task_id="task_hb_nomaint", task_type=MessageMetaType.REQUEST, problem_statement="System job"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        "nomaint",
+    )
+    assert await worker_interruption_escalation._open_investigation(lead_no_maint, hb_nomaint, st_nomaint) is True
+    nomaint_reviews = [
+        info
+        for info in lead_no_maint.task_manager.task_state.tasks.values()
+        if info.task.parent_task_id == "task_hb_nomaint"
+    ]
+    assert len(nomaint_reviews) == 1
+    assert nomaint_reviews[0].owner_person_id is None
 
 
 # ---------------------------------------------------------------------------
@@ -2648,3 +2884,997 @@ async def test_maintenance_schedule_fire_replaces_stored_gateway_context_and_adm
     admitted = lead.task_manager.get_task_info(fired_task.task_id)
     assert admitted is not None, "Maintenance schedule run must be admitted after replacing stored gateway context"
     assert admitted.owner_person_id == ANN
+
+
+# ---------------------------------------------------------------------------
+# Review fix round tests (F1, F4, F5, F6, F7, F10, F11)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_failure(
+    tmp_path: Path,
+) -> None:
+    """F1: real Protocol1DurableOutbox copy+primary (distinct message_ids) refused by lead closes custody and emits edge task.result."""
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from custom_transport.protocol1.durable_receiver import (
+        _delivery_refused_audience,
+        _delivery_refused_body,
+    )
+    from team_services.team_view import TeamViewTaskWriter
+
+    clock = _FakeClock()
+    trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    services_id = example_identity("team-services-1", "test-services-key-1", 2)
+    people = broker_people_store()
+    people.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
+    set_process_verifier(AuthorityTokenVerifier(trust, people=people, installation=INSTALLATION, clock=clock))
+
+    gw_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "gw_f1.db"))
+    gw_outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(gw_settings),
+        _BindOnlyFakeJetStream(),
+        owner_scope=f"gateway:{TEAM}",
+        identity_provider=lambda: gw_id,
+        clock=clock,
+    )
+
+    task_id = "task_f1_copy_first"
+    body = build_task_request_body(
+        task_id=task_id,
+        instructions="Hello from older 0.10 gateway",
+        delivery_ref=DREF_1,
+        reply_edge="web",
+        target_agent_id="lead",
+        origin="person_request",
+        conversation_id=CONV,
+    )
+    authority = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=task_id,
+        request_id="message_context_" + "0" * 64,
+        issued=clock.now,
+    )
+    entry = gw_outbox.prepare_entry(
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        authority=authority,
+    )
+    assert entry.copy_frame_text is not None and entry.copy_message_id is not None
+    assert entry.message_id != entry.copy_message_id
+
+    ts_db = tmp_path / "ts_f1.db"
+    ts_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=ts_db))
+    custody_repo = TeamCustodyRepository(ts_settings)
+    ts_replay = Protocol1ReplayLedger(ts_settings, receiver_scope=f"team_services:{TEAM}")
+    ts_outbox_repo = Protocol1DurableOutboxRepository(ts_settings)
+    ts_js = _BindOnlyFakeJetStream()
+    ts_outbox = Protocol1DurableOutbox(
+        ts_outbox_repo,
+        ts_js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: services_id,
+        clock=clock,
+    )
+    custody_svc = TeamCustodyService(
+        team_id=TEAM,
+        repository=custody_repo,
+        team_view=TeamViewTaskWriter(team_id=TEAM, records_fn=lambda: None, repository=custody_repo, clock=clock),
+        outbox_fn=lambda: ts_outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=clock,
+    )
+    ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services-1")
+
+    copy_bytes = entry.copy_frame_text.encode("utf-8")
+    copy_verified = verify_frame(
+        copy_bytes,
+        trust=trust,
+        receiver=ts_receiver,
+        arrived_on=entry.copy_subject,
+        headers=entry.copy_headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    await custody_svc.handle_task_request_copy(
+        DurableDelivery(
+            verified=copy_verified,
+            admission=ReplayAdmission.from_verified(f"team_services:{TEAM}", copy_verified, now=clock.now),
+            message=_FakeJetStreamMsg(subject=entry.copy_subject, data=copy_bytes),
+            arrived_on=entry.copy_subject,
+            stored_at=clock.now,
+        )
+    )
+
+    lead = _make_lead(tmp_path, team_id=TEAM)
+    lead.id = "lead"
+    lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1")
+    primary_bytes = entry.primary_frame_text.encode("utf-8")
+    primary_verified = verify_frame(
+        primary_bytes,
+        trust=trust,
+        receiver=lead_receiver,
+        arrived_on=entry.primary_subject,
+        headers=entry.primary_headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    lead_replay = Protocol1ReplayLedger(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "lead_f1.db")),
+        receiver_scope=f"lead:{TEAM}",
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        replay_ledger=lead_replay,
+        outbox=gw_outbox,
+        identity_provider=lambda: lead_id,
+        person_resolver=lambda ref: ANN if ref == PERSON_REF_ANN else None,
+        on_task_request=lambda decoded, adm: task_message_runtime._handle_task_request(
+            lead,
+            decoded.envelope.msg_content,
+            decoded.envelope.msg_header,
+            decoded.envelope.msg_meta,
+            source_queue_name="protocol1:inbox",
+            message_stored_at=decoded.stored_at,
+            replay_admission=adm,
+            replay_ledger=lead_replay,
+            protocol1_custody=True,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
+            from_pool=False,
+        ),
+        clock=clock,
+    )
+    with pytest.raises(DeliveryRefused) as refused_exc:
+        await bridge._handle_task_request(
+            DurableDelivery(
+                verified=primary_verified,
+                admission=ReplayAdmission.from_verified(f"lead:{TEAM}", primary_verified, now=clock.now),
+                message=_FakeJetStreamMsg(subject=entry.primary_subject, data=primary_bytes),
+                arrived_on=entry.primary_subject,
+                stored_at=clock.now,
+            ),
+            from_pool=False,
+        )
+    assert refused_exc.value.reason == "edge_not_allowed"
+
+    refused_signed = sign_durable_frame(
+        identity=lead_id,
+        kind="delivery.refused",
+        team=TEAM,
+        body=_delivery_refused_body(primary_verified, refused_exc.value),
+        audience=_delivery_refused_audience(
+            primary_verified, receiver=lead_receiver, reply_edge=refused_exc.value.reply_edge
+        ),
+        agent="lead",
+        issued_at=clock.now,
+    )
+    refused_verified = verify_frame(
+        refused_signed.frame_bytes,
+        trust=trust,
+        receiver=ts_receiver,
+        arrived_on=refused_signed.subject,
+        headers=refused_signed.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    inbox = TeamWorkInbox(
+        team_id=TEAM,
+        live_fn=lambda: None,
+        conversations=ConversationStore(str(ts_db), artifacts_dir=tmp_path / "ts_art", storage_settings=ts_settings),
+        replay_ledger=ts_replay,
+        outbox_repository=ts_outbox_repo,
+        custody=custody_svc,
+        clock=clock,
+    )
+    status = await inbox._handle_delivery_refused(
+        DurableDelivery(
+            verified=refused_verified,
+            admission=ReplayAdmission.from_verified(f"team_services:{TEAM}", refused_verified, now=clock.now),
+            message=_FakeJetStreamMsg(subject=refused_signed.subject, data=refused_signed.frame_bytes),
+            arrived_on=refused_signed.subject,
+            stored_at=clock.now,
+        )
+    )
+    assert status is ReplayStatus.NEW
+    row = custody_repo.get(TEAM, task_id)
+    assert row is not None and row.state == STATE_REJECTED
+    # Verify the failed task.result outbox entry was persisted (and published) for work.edge.web
+    with sqlite3.connect(ts_db) as conn:
+        rows = conn.execute(
+            "SELECT kind, primary_subject, primary_frame_text FROM protocol1_durable_outbox WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
+    edge_results = [r for r in rows if r[0] == "task.result" and str(r[1]).endswith(".work.edge.web")]
+    assert len(edge_results) == 1
+    payload = json.loads(edge_results[0][2])["body"]
+    assert payload["outcome"]["state"] == "failed"
+    assert payload["delivery_ref"] == DREF_1
+
+
+@pytest.mark.asyncio
+async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrade_deferred_refused(
+    tmp_path: Path,
+) -> None:
+    """F4: agent-sent top-level task.request refusal notifies team_services; converted deferred request is refused with plain reply."""
+    from access_control.ownership import _message_context_id
+    from custom_transport.protocol1.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+
+    clock = _FakeClock()
+    trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3)
+    worker_id.sessions["worker_1"] = next(iter(lead_id.sessions.values()))
+    st = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "f4_recv.db"))
+    replay = Protocol1ReplayLedger(st, receiver_scope=f"agent:worker_1:{TEAM}")
+    outbox_repo = Protocol1DurableOutboxRepository(st)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _BindOnlyFakeJetStream(),
+        owner_scope=f"agent:worker_1:{TEAM}",
+        identity_provider=lambda: worker_id,
+        clock=clock,
+    )
+    body = {
+        "task_id": "task_f4_redispatch",
+        "instructions": "Redispatched top-level request",
+        "work": {
+            "root_task_id": "task_f4_redispatch",
+            "origin": "delegation",
+            "delivery_mode": "interactive",
+            "delivery_ref": DREF_1,
+            "conversation_id": CONV,
+            "reply_to": {"target": "edge", "id": "web"},
+            "topology": "hub_and_spoke",
+        },
+        "target": {"kind": "agent", "id": "worker_1"},
+    }
+    auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id="task_f4_redispatch",
+        request_id="message_context_" + "0" * 64,
+        issued=clock.now,
+    )
+    signed = sign_durable_frame(
+        identity=lead_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        agent="lead",
+        authority=auth,
+        issued_at=clock.now,
+    )
+    worker_receiver = Receiver(INSTALLATION, TEAM, "agent", "worker_1", "worker-host-1")
+    verified = verify_frame(
+        signed.frame_bytes,
+        trust=trust,
+        receiver=worker_receiver,
+        arrived_on=signed.subject,
+        headers=signed.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    receiver = Protocol1DurableReceiver(
+        spec=DurableConsumerSpec(
+            name="p1:worker_1",
+            stream=f"UA1_PART_{TEAM}",
+            consumer="worker_1",
+            max_deliver=5,
+            ack_wait_seconds=30.0,
+        ),
+        js=_BindOnlyFakeJetStream(),
+        live=lead_live,
+        receiver=worker_receiver,
+        handler=AsyncMock(),
+        replay_ledger=replay,
+        dead_letter_setter=SimpleNamespace(),
+        outbox=outbox,
+        signer_agent_id="worker_1",
+    )
+    delivery = DurableDelivery(
+        verified=verified,
+        admission=ReplayAdmission.from_verified(f"agent:worker_1:{TEAM}", verified, now=clock.now),
+        message=_FakeJetStreamMsg(subject=signed.subject, data=signed.frame_bytes),
+        arrived_on=signed.subject,
+        stored_at=clock.now,
+    )
+    await receiver._handle_delivery_refused(
+        delivery,
+        DeliveryRefused("edge_not_allowed", task_id="task_f4_redispatch"),
+    )
+    with sqlite3.connect(tmp_path / "f4_recv.db") as conn:
+        rows = conn.execute(
+            "SELECT kind, primary_subject FROM protocol1_durable_outbox WHERE kind = 'delivery.refused'"
+        ).fetchall()
+    subjects = {str(r[1]) for r in rows}
+    assert any(s.endswith(".work.control.lead") for s in subjects), subjects
+    assert any(s.endswith(".work.team") for s in subjects), subjects
+
+    # Upgrade path: pre-upgrade deferred request carrying old-format digest (no text/conversation) is refused with plain reply
+    lead = _make_lead(tmp_path / "f4_deferred")
+    deferred_task = Task(
+        task_id="task_deferred_pre_upgrade",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Queued before upgrade",
+    )
+    legacy_digest = _message_context_id("request", deferred_task.task_id, deferred_task.attachments)
+    deferred_meta = _signed_gateway_meta(deferred_task, context_id=legacy_digest)
+    await task_message_runtime._handle_task_request(
+        lead,
+        deferred_task,
+        _header(),
+        deferred_meta,
+        source_queue_name="deferred",
+    )
+    assert lead.task_manager.get_task_info(deferred_task.task_id) is None
+    lead._send_task_error_response.assert_awaited_once()
+    assert lead._send_task_error_response.await_args.args[3] == task_message_runtime.REQUEST_CONTEXT_REJECTED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampered_refused(
+    tmp_path: Path,
+) -> None:
+    """F5: gateway-signed autonomous cron submission (origin='schedule_run') uses task_request_access and is admitted; tampered text is refused."""
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from assistant_gateway.domain.sessions import SessionRecord
+
+    clock = _FakeClock()
+    trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    people = broker_people_store()
+    people.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
+    set_process_verifier(AuthorityTokenVerifier(trust, people=people, installation=INSTALLATION, clock=clock))
+
+    gw_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "gw_f5.db"))
+    gw_outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(gw_settings),
+        _BindOnlyFakeJetStream(),
+        owner_scope=f"gateway:{TEAM}",
+        identity_provider=lambda: gw_id,
+        clock=clock,
+    )
+    published: list[tuple[Any, dict[str, Any], Any]] = []
+
+    async def _capture_send(dispatch: Any) -> Any:
+        body = build_task_request_body(
+            task_id=dispatch.task_id,
+            instructions=dispatch.instructions,
+            delivery_ref=dispatch.delivery_ref,
+            reply_edge="web",
+            target_agent_id=dispatch.manager_id,
+            delivery_mode=dispatch.delivery_mode,
+            origin=dispatch.origin,
+            conversation_id=dispatch.conversation_id,
+            time_zone=dispatch.time_zone,
+        )
+        authority = root_task_token(
+            gw_id,
+            team=TEAM,
+            person_ref=dispatch.person_ref,
+            root_task_id=dispatch.task_id,
+            request_id=dispatch.request_id,
+            issued=clock.now,
+        )
+        entry = gw_outbox.prepare_entry(
+            kind="task.request",
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": dispatch.manager_id},
+            authority=authority,
+        )
+        published.append((dispatch, body, entry))
+        return SimpleNamespace(published=True)
+
+    def _build_gw_ctx(**kwargs: Any) -> GatewayContext:
+        tok = root_task_token(
+            gw_id,
+            team=TEAM,
+            person_ref=PERSON_REF_ANN,
+            root_task_id=kwargs["root_task_id"],
+            request_id=kwargs["context_id"],
+            issued=clock.now,
+        )
+        return GatewayContext(
+            delivery_ref=DREF_1,
+            delivery_mode=kwargs["delivery_mode"],
+            canonical_user_id=ANN,
+            task_context=AuthorityTokenRecord.model_validate(tok),
+        )
+
+    session = SessionRecord(
+        session_key="cron",
+        session_alias="cron",
+        status="active",
+        created_at=clock.now.isoformat(),
+        updated_at=clock.now.isoformat(),
+        conversation_id=CONV,
+        last_task_id=None,
+        manager_agent_id="lead",
+        channel_name="web",
+        user_id="ann",
+        chat_id="chat_1",
+        thread_id=None,
+        owner_canonical_user_id=ANN,
+    )
+    app = GatewayAutomatedSubmissionApplication(
+        settings=GatewayAutomatedSubmissionSettings(
+            instance_name="inst",
+            response_route="edge:web",
+            default_timezone="UTC",
+            default_session_key="cron",
+            default_owner_canonical_user_id=ANN,
+        ),
+        sessions=SimpleNamespace(resolve_session=lambda **_kw: session),
+        request_context=SimpleNamespace(
+            ensure_signer_ready=AsyncMock(),
+            users_enabled=True,
+            canonical_user_id=lambda _r: ANN,
+            build_gateway_context=_build_gw_ctx,
+        ),
+        requests=SimpleNamespace(record=lambda **_kw: None),
+        manager=SimpleNamespace(manager_id="lead"),
+        clock=SimpleNamespace(now=clock),
+        id_generator=SimpleNamespace(new_correlation_id=lambda: "corr_cron_f5"),
+        refresh_delivery_preferences=lambda: None,
+        protocol1_work=SimpleNamespace(send_task_request=_capture_send),
+    )
+    await app.submit_autonomous_task(
+        GatewayAutonomousTaskRequest(
+            instruction="Reply with autonomous ping complete.",
+            session_key="cron",
+            origin_kind="cron",
+            deliver_quiet_hours=True,
+            route=GatewayRequestRoute(channel_name="web", user_id="ann", chat_id="chat_1"),
+        )
+    )
+    dispatch, body, entry = published[0]
+    assert body["work"]["origin"] == "schedule_run"
+
+    lead = _make_lead(tmp_path, team_id=TEAM)
+    lead.id = "lead"
+    lead_replay = Protocol1ReplayLedger(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "lead_f5.db")),
+        receiver_scope=f"lead:{TEAM}",
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="lead",
+        replay_ledger=lead_replay,
+        outbox=gw_outbox,
+        identity_provider=lambda: lead_id,
+        person_resolver=lambda ref: ANN if ref == PERSON_REF_ANN else None,
+        on_task_request=lambda decoded, adm: task_message_runtime._handle_task_request(
+            lead,
+            decoded.envelope.msg_content,
+            decoded.envelope.msg_header,
+            decoded.envelope.msg_meta,
+            source_queue_name="protocol1:inbox",
+            message_stored_at=decoded.stored_at,
+            replay_admission=adm,
+            replay_ledger=lead_replay,
+            protocol1_custody=True,
+            protocol1_root_task_id=decoded.root_task_id,
+            protocol1_origin=decoded.origin,
+            from_pool=False,
+        ),
+        emit_claim_on_admit=False,
+        clock=clock,
+    )
+    lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1")
+    primary_bytes = entry.primary_frame_text.encode("utf-8")
+    primary_verified = verify_frame(
+        primary_bytes,
+        trust=trust,
+        receiver=lead_receiver,
+        arrived_on=entry.primary_subject,
+        headers=entry.primary_headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    status = await bridge._handle_task_request(
+        DurableDelivery(
+            verified=primary_verified,
+            admission=ReplayAdmission.from_verified(f"lead:{TEAM}", primary_verified, now=clock.now),
+            message=_FakeJetStreamMsg(subject=entry.primary_subject, data=primary_bytes),
+            arrived_on=entry.primary_subject,
+            stored_at=clock.now,
+        ),
+        from_pool=False,
+    )
+    assert status is ReplayStatus.NEW
+    admitted = lead.task_manager.get_task_info(dispatch.task_id)
+    assert admitted is not None and admitted.owner_person_id == ANN
+
+    # Tampered text on gateway cron frame (origin='schedule_run') is still refused via task_request_access
+    tampered_body = dict(body)
+    tampered_body["instructions"] = "EVIL CRON OVERRIDE"
+    tampered_body["task_id"] = "task_cron_tampered"
+    tampered_body["work"] = dict(body["work"], root_task_id="task_cron_tampered")
+    tampered_auth = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id="task_cron_tampered",
+        request_id=request_context_id(
+            Task(task_id="task_cron_tampered", task_type=MessageMetaType.REQUEST, problem_statement="Benign"),
+            conversation_id=CONV,
+        ),
+        issued=clock.now,
+    )
+    tampered_signed = sign_durable_frame(
+        identity=gw_id,
+        kind="task.request",
+        team=TEAM,
+        body=tampered_body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        authority=tampered_auth,
+        issued_at=clock.now,
+    )
+    tampered_verified = verify_frame(
+        tampered_signed.frame_bytes,
+        trust=trust,
+        receiver=lead_receiver,
+        arrived_on=tampered_signed.subject,
+        headers=tampered_signed.headers,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        now=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as exc_info:
+        await bridge._handle_task_request(
+            DurableDelivery(
+                verified=tampered_verified,
+                admission=ReplayAdmission.from_verified(f"lead:{TEAM}", tampered_verified, now=clock.now),
+                message=_FakeJetStreamMsg(subject=tampered_signed.subject, data=tampered_signed.frame_bytes),
+                arrived_on=tampered_signed.subject,
+                stored_at=clock.now,
+            ),
+            from_pool=False,
+        )
+    assert exc_info.value.reason == "edge_not_allowed"
+    assert lead.task_manager.get_task_info("task_cron_tampered") is None
+
+
+@pytest.mark.asyncio
+async def test_f6_transient_revocations_not_current_defers_and_permanent_failure_refuses(
+    tmp_path: Path,
+) -> None:
+    """F6: revocations_not_current raises DeferDelivery on direct admission and pool finalization; permanent failure refuses."""
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
+    people = broker_people_store()
+    people.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
+    verifier = AuthorityTokenVerifier(trust, people=people, installation=INSTALLATION, clock=clock)
+    set_process_verifier(verifier)
+
+    lead = _make_lead(tmp_path, team_id=TEAM)
+    lead.id = "lead"
+    stored_at = clock.now
+    task = Task(task_id="task_f6_direct", task_type=MessageMetaType.REQUEST, problem_statement="Genuine work")
+    tok = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=task.task_id,
+        request_id=request_context_id(task, conversation_id=CONV),
+        issued=stored_at,
+    )
+    meta = MessageMeta(
+        conversation_id=CONV,
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(
+            delivery_ref=DREF_1,
+            canonical_user_id=ANN,
+            task_context=AuthorityTokenRecord.model_validate(tok),
+        ),
+    )
+    header = MessageHeader(
+        from_agent_id="gateway-1",
+        to_routing_path="lead",
+        response_routing_key="edge:web",
+        stored_at=stored_at,
+    )
+
+    # Expire revocations while keeping stored_at valid
+    while trust.revocations_current(INSTALLATION, clock.now):
+        clock.advance(3600)
+
+    # 1. Direct protocol 1 admission defers instead of raising DeliveryRefused
+    with pytest.raises(DeferDelivery) as defer_direct:
+        await task_message_runtime._handle_task_request(
+            lead,
+            task,
+            header,
+            meta,
+            source_queue_name="protocol1:inbox",
+            message_stored_at=stored_at,
+            protocol1_custody=True,
+            protocol1_origin="person_request",
+            from_pool=False,
+        )
+    assert defer_direct.value.reason == "revocations_not_current"
+    assert defer_direct.value.progressive is True
+    assert defer_direct.value.delay_for_delivery(2) > defer_direct.value.delay_for_delivery(1)
+
+    # 2. Decision 43 pool finalization defers without removing task or sending error response
+    pool_task = Task(task_id="task_f6_pool", task_type=MessageMetaType.REQUEST, problem_statement="Pool work")
+    pool_tok = root_task_token(
+        gw_id,
+        team=TEAM,
+        person_ref=PERSON_REF_ANN,
+        root_task_id=pool_task.task_id,
+        request_id=request_context_id(pool_task, conversation_id=CONV),
+        issued=stored_at,
+    )
+    pool_meta = MessageMeta(
+        conversation_id=CONV,
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(
+            delivery_ref=DREF_1,
+            canonical_user_id=ANN,
+            task_context=AuthorityTokenRecord.model_validate(pool_tok),
+        ),
+    )
+    lead.task_manager.add_task(
+        pool_task,
+        header,
+        pool_meta,
+        owner_person_id=ANN,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        protocol1_root_task_id=pool_task.task_id,
+        protocol1_origin="person_request",
+        custody_token=1,
+    )
+    with pytest.raises(DeferDelivery) as defer_pool:
+        await task_message_runtime.finalize_confirmed_pool_root_task(lead, pool_task.task_id)
+    assert defer_pool.value.reason == "revocations_not_current"
+    assert lead.task_manager.get_task_info(pool_task.task_id) is not None
+    lead._send_task_error_response.assert_not_awaited()
+
+    # 3. Definitive verification failure (corrupted signature) permanently refuses once revocations are current
+    clock.now = stored_at
+    bad_tok = dict(tok)
+    bad_tok["signature"] = "A" * len(str(tok["signature"]))
+    bad_meta = meta.model_copy(
+        update={
+            "gateway_context": meta.gateway_context.model_copy(
+                update={"task_context": AuthorityTokenRecord.model_validate(bad_tok)}
+            )
+        }
+    )
+    with pytest.raises(DeliveryRefused) as refused:
+        await task_message_runtime._handle_task_request(
+            lead,
+            task,
+            header,
+            bad_meta,
+            source_queue_name="protocol1:inbox",
+            message_stored_at=stored_at,
+            protocol1_custody=True,
+            protocol1_origin="person_request",
+            from_pool=False,
+        )
+    assert refused.value.reason == "edge_not_allowed"
+
+
+def test_f7_task_snapshot_record_omits_null_received_request_attachments() -> None:
+    """F7: TaskSnapshotRecord omits received_request_attachments when None so older readers accept it."""
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+    from custom_messages.enums import ProgressState
+
+    base_task = Task(task_id="task_snap_1", task_type=MessageMetaType.REQUEST, problem_statement="Hi")
+    rec_none = TaskSnapshotRecord(
+        task_id="task_snap_1",
+        state=ProgressState.ACCEPTED,
+        task=base_task,
+        header=_header(),
+        meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id=None,
+        received_request_attachments=None,
+    )
+    dumped_none = rec_none.model_dump(mode="json")
+    assert "received_request_attachments" not in dumped_none
+    assert "received_request_attachments" not in json.loads(rec_none.model_dump_json())
+
+    att = UserTaskAttachment(
+        attachment_id="att_snap_1",
+        filename="a.txt",
+        content_type="text/plain",
+        size_bytes=5,
+        sha256="a" * 64,
+        kind="document",
+    )
+    rec_with = rec_none.model_copy(update={"received_request_attachments": [att]})
+    dumped_with = rec_with.model_dump(mode="json")
+    assert "received_request_attachments" in dumped_with
+    assert len(dumped_with["received_request_attachments"]) == 1
+    assert TaskSnapshotRecord.model_validate(dumped_with).received_request_attachments == [att]
+
+
+@pytest.mark.asyncio
+async def test_f10_permit_backed_scheduled_run_identity_exception_pinned(tmp_path: Path) -> None:
+    """F10: pin documented permit exception — one valid in-process ScheduleRunIdentityV1 is admitted across run ids."""
+    from custom_messages.contracts.access_v2 import TeamPersonV1
+    from storage.access_repository import AccessRepository
+
+    lead = _make_lead(tmp_path)
+    now = datetime.now(timezone.utc)
+    rec = broker_people_store().register(TEST_TEAM, ANN, roles=("member",))
+    AccessRepository(lead.task_manager.storage_settings).record_person(
+        TeamPersonV1(
+            person_id=ANN,
+            person_ref=rec.person_ref,
+            team_id=TEST_TEAM,
+            display_name="Ann",
+            standing=PersonStanding.ACTIVE,
+            roles=("member",),
+            changed_at_utc=now,
+        )
+    )
+    store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
+    lead._schedule_store = store
+    store.add(
+        ScheduledMessage(
+            schedule_id="sched_f10",
+            management_class=ScheduleManagementClass.USER,
+            claim_team_id=TEST_TEAM,
+            claim_named_agent_type="ResearchAgent",
+            interval_ms=60_000,
+            repeat_count=None,
+            payload=Task(task_id="tpl", task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+            payload_meta=MessageMeta(
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=ANN),
+            ),
+            next_fire_at=now.isoformat(),
+        ),
+        claim_team_id=TEST_TEAM,
+        claim_named_agent_type="ResearchAgent",
+        owner_vouched=True,
+    )
+    run = ScheduleRunIdentityV1(
+        permit=signed_schedule_permit("sched_f10", person_id=ANN, team_id=TEST_TEAM, roles=("member",)),
+        context_id="schedule_run_f10_shared",
+        started_at_utc=now,
+    )
+    for tid in ("run_f10_one", "run_f10_two"):
+        meta = MessageMeta(
+            requester_type=RequesterType.TIMER_REQUESTER,
+            gateway_context=GatewayContext(
+                canonical_user_id=ANN,
+                scheduled_job_id="sched_f10",
+                schedule_run=run,
+            ),
+        )
+        await task_message_runtime._handle_task_request(
+            lead,
+            Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+            _header("scheduler"),
+            meta,
+        )
+        info = lead.task_manager.get_task_info(tid)
+        assert info is not None and info.owner_person_id == ANN
+
+
+def test_f11_early_refusal_unauthorized_sender_ignored_when_copy_arrives(tmp_path: Path) -> None:
+    """F11: early refusal from an ineligible worker does NOT reject a delayed gateway copy addressed to lead."""
+    clock = _FakeClock()
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "f11.db"))
+    repo = TeamCustodyRepository(settings)
+
+    res = repo.record_task_request_refused(
+        team_id=TEAM,
+        task_id="task_f11_unauth",
+        refused_message_id="msg_f11_1",
+        sender_agent_id="worker-rogue",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset({"ResearchAgent"}),
+        sender_agent_type="ResearchAgent",
+        sender_session_role="worker",
+        now=clock.now,
+    )
+    assert res.applied is False
+    assert res.refusal_reason == "early_refusal_recorded"
+
+    status, row, changed, outbox_entry = repo.record_task_request_copy_with_outbox(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_f11_unauth",
+            root_task_id="task_f11_unauth",
+            parent_task_id=None,
+            request_id="req_f11",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead",
+            dispatch_message_id="msg_f11_copy",
+            authority_token=None,
+            person_ref=PERSON_REF_ANN,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=clock.now + timedelta(hours=1),
+            now=clock.now,
+            delivery_ref=DREF_1,
+            conversation_id=CONV,
+        ),
+    )
+    assert status is ReplayStatus.NEW
+    assert changed is True
+    assert row is not None and row.state == STATE_QUEUED
+    assert outbox_entry is None
+
+
+@pytest.mark.postgres
+def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_path: Path) -> None:
+    """F1 + F4 + F11 on real PostgreSQL: copy-first distinct message_id, claimed takeover, early refusal, and concurrent copy-vs-refusal race."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is required for PostgreSQL custody refusal tests")
+
+    from storage.config import PostgresStorageSettings
+    from storage.postgres_connection import connect_postgres
+
+    schema = f"t_req_bind_{uuid4().hex[:10]}"
+    sep = "&" if "?" in dsn else "?"
+    scoped_dsn = f"{dsn}{sep}options=-csearch_path%3D{schema}"
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+    try:
+        clock = _FakeClock()
+        services_id = example_identity("team-services-1", "test-services-key-1", 2)
+        settings = StorageSettings(backend="postgres", postgres=PostgresStorageSettings(dsn=scoped_dsn))
+        repo = TeamCustodyRepository(settings)
+        outbox = Protocol1DurableOutbox(
+            Protocol1DurableOutboxRepository(settings),
+            _BindOnlyFakeJetStream(),
+            owner_scope=f"team_services:{TEAM}",
+            identity_provider=lambda: services_id,
+            clock=clock,
+        )
+
+        def _edge_outbox(rec: Any, reason: str = "edge_not_allowed") -> Any:
+            return outbox.prepare_entry(
+                kind="task.result",
+                team=TEAM,
+                body={
+                    "task_id": rec.task_id,
+                    "sequence": 1,
+                    "delivery_ref": rec.delivery_ref or DREF_1,
+                    "outcome": {
+                        "state": "failed",
+                        "custody_token": max(1, int(rec.custody_token)),
+                        "failure": {"category": "error", "message": "Refused"},
+                    },
+                },
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": rec.requester_id},
+                correlation={"task_id": rec.task_id, "reason": reason},
+            )
+
+        # 1. F1: queued row closed with distinct primary refused_message_id != copy dispatch_message_id
+        _seed_queued_custody(repo, task_id="pg_f1", dispatch_message_id="pg_copy_1", now=clock.now)
+        res_f1 = repo.record_task_request_refused(
+            team_id=TEAM,
+            task_id="pg_f1",
+            refused_message_id="pg_primary_1",
+            sender_agent_id="lead-1",
+            sender_roles=frozenset({"lead_host"}),
+            sender_agent_types=frozenset(),
+            sender_agent_type="TeamArchitect",
+            sender_session_role="lead",
+            now=clock.now,
+            build_edge_failure_outbox=_edge_outbox,
+        )
+        assert res_f1.applied is True and res_f1.record is not None
+        assert res_f1.record.state == STATE_REJECTED and res_f1.outbox_entry is not None
+
+        # 2. F4: claimed row closed on gone-lead takeover refusal
+        _seed_queued_custody(repo, task_id="pg_f4", dispatch_message_id="pg_copy_4", now=clock.now)
+        repo.process_claim(
+            team_id=TEAM,
+            task_id="pg_f4",
+            claimant_agent_id="lead-1",
+            claimant_runtime_id="lead-host-1",
+            claimant_agent_type="TeamArchitect",
+            claimant_roles=frozenset({"lead_host"}),
+            claimant_agent_types=frozenset(),
+            claimant_session_role="lead",
+            custody_window={"started_at": format_timestamp(clock.now), "expires_at": format_timestamp(clock.now + timedelta(minutes=5))},
+            now=clock.now,
+        )
+        res_f4 = repo.record_task_request_refused(
+            team_id=TEAM,
+            task_id="pg_f4",
+            refused_message_id="pg_primary_4",
+            sender_agent_id="lead-2",
+            sender_roles=frozenset({"lead_host"}),
+            sender_agent_types=frozenset(),
+            sender_agent_type="TeamArchitect",
+            sender_session_role="lead",
+            now=clock.now,
+            build_edge_failure_outbox=_edge_outbox,
+        )
+        assert res_f4.applied is True and res_f4.record is not None
+        assert res_f4.record.state == STATE_REJECTED and res_f4.record.holder_agent_id is None
+        assert res_f4.record.custody_token >= 2 and res_f4.outbox_entry is not None
+
+        # 3. F11: concurrent copy vs early refusal across 6 tasks always ends rejected with 1 edge failure outbox entry
+        for i in range(6):
+            tid = f"pg_race_{i}"
+            req = NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id=tid,
+                root_task_id=tid,
+                parent_task_id=None,
+                request_id=f"req_{tid}",
+                task_number=1,
+                origin="person_request",
+                requester_id="web",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead-1",
+                dispatch_message_id=f"copy_{tid}",
+                authority_token=None,
+                person_ref=PERSON_REF_ANN,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=clock.now + timedelta(hours=1),
+                now=clock.now,
+                delivery_ref=DREF_1,
+                conversation_id=CONV,
+            )
+
+            def _do_copy(r: NewTaskCustodyRequest = req) -> Any:
+                return repo.record_task_request_copy_with_outbox(
+                    r,
+                    build_edge_failure_outbox=_edge_outbox,
+                )
+
+            def _do_refuse(t: str = tid) -> Any:
+                return repo.record_task_request_refused(
+                    team_id=TEAM,
+                    task_id=t,
+                    refused_message_id=f"primary_{t}",
+                    sender_agent_id="lead-1",
+                    sender_roles=frozenset({"lead_host"}),
+                    sender_agent_types=frozenset(),
+                    sender_agent_type="TeamArchitect",
+                    sender_session_role="lead",
+                    now=clock.now,
+                    build_edge_failure_outbox=_edge_outbox,
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_refuse = pool.submit(_do_refuse)
+                f_copy = pool.submit(_do_copy)
+                res_copy = f_copy.result()
+                res_ref = f_refuse.result()
+            final = repo.get(TEAM, tid)
+            assert final is not None and final.state == STATE_REJECTED
+            outbox_count = (1 if res_copy[3] is not None else 0) + (1 if res_ref.outbox_entry is not None else 0)
+            assert outbox_count == 1
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            conn.commit()

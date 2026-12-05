@@ -23,12 +23,14 @@ def expected_scheduled_run_task_id(
     *,
     heartbeat_item_id: str | None = None,
 ) -> str | None:
-    """Return the deterministic task id for one claimed schedule occurrence, or ``None`` if generated per run.
+    """Return the deterministic task id for one claimed schedule occurrence.
 
-    Shared by ``prepare_occurrence``, ``scheduled_runtime._prepared_heartbeat_run``,
+    Shared by ``prepare_occurrence``, ``scheduled_runtime._fired_task``,
+    ``scheduled_runtime._prepared_heartbeat_run``,
     ``internal_improvement_runtime.enqueue_internal_improvement_job``, and
-    ``team_services.scheduler.SchedulerOperations._sign_or_refuse`` (C02) so claim-bound
-    ``run_context.sign`` checks match every scheduled firing path identically.
+    ``team_services.scheduler.SchedulerOperations._sign_or_refuse`` (C02, F12)
+    so claim-bound ``run_context.sign`` checks match every scheduled firing path
+    identically and a claim holder cannot mint a run token for an arbitrary task id.
     """
 
     from custom_agents.local_schedule_policy import supports_local_worker
@@ -51,7 +53,7 @@ def expected_scheduled_run_task_id(
     if not is_recurring_schedule(schedule) or getattr(payload, "parent_task_id", None) is not None:
         payload_task_id = str(getattr(payload, "task_id", "") or "").strip()
         return payload_task_id or None
-    return None
+    return f"task_{occurrence_identity(schedule.schedule_id, schedule.next_fire_at or schedule.created_at)}"
 
 
 def prepare_occurrence(

@@ -159,3 +159,112 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         ),
     )
     assert (reused.allowed, reused.reason) == (False, "context_not_for_message")
+
+
+@pytest.mark.asyncio
+async def test_interactive_submission_with_replied_message_and_file_matches_agent_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway_key: None
+) -> None:
+    """Real gateway interactive submission with a replied_message and file round-trips through wire decode into task_request_access."""
+    from access_control.ownership import task_request_access
+    from assistant_gateway.application.interactive_submission import GatewayInteractiveSubmissionRequest
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage, decode_replied_message
+
+    gateway, transport = _gateway(
+        tmp_path,
+        web_chat=True,
+        monkeypatch=monkeypatch,
+        token_signer=BrokerGatewayTokenSigner(),
+    )
+    app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
+    async with TestClient(TestServer(app.build_app())) as client:
+        thread = await _web_chat_thread(client)
+        session_key = thread["session_key"]
+
+    web_session = gateway.state_store.get_session(session_key)
+    assert web_session is not None
+    tg_session = gateway.application.start_new_session(
+        channel_name="telegram",
+        user_id="tg_user_1",
+        chat_id="tg_chat_1",
+        canonical_user_id=web_session.owner_canonical_user_id,
+    )
+    conversation_id = tg_session.conversation_id
+    reply = RepliedMessage(
+        text="Invoice  #104 \n details",
+        author="other",
+        author_name="Some   Member\tName",
+        sent_at="2026-12-01T12:00:00.123456+02:00",
+    )
+    import hashlib
+
+    invoice_bytes = b"test-attachment-bytes"
+    attachment = UserTaskAttachment(
+        attachment_id="att_reply_1",
+        filename="invoice.txt",
+        content_type="text/plain; charset=utf-8",
+        size_bytes=len(invoice_bytes),
+        sha256=hashlib.sha256(invoice_bytes).hexdigest(),
+        kind="document",
+    )
+    resp = await gateway._interactive_submission_service.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Please pay this invoice.",
+            session_key=tg_session.session_key,
+            conversation_id=conversation_id,
+            route=GatewayRequestRoute(
+                channel_name="telegram",
+                user_id="tg_user_1",
+                chat_id="tg_chat_1",
+                canonical_user_id=web_session.owner_canonical_user_id,
+            ),
+            attachments=(attachment,),
+            replied_message=reply,
+        )
+    )
+    assert resp is not None
+
+    [request_frame] = transport.protocol1_requests
+    wire_frame = json.loads(request_frame.raw.decode("utf-8"))
+    wire_body = wire_frame["body"]
+    wire_work = wire_body.get("work") or {}
+    wire_task = Task(
+        task_id=str(wire_body["task_id"]),
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=str(wire_body.get("instructions") or ""),
+        replied_message=decode_replied_message(wire_body.get("replied_message")),
+        attachments=decode_protocol1_attachments(wire_body.get("attachments")),
+    )
+    assert wire_task.replied_message is not None
+    assert wire_task.attachments
+
+    verifier = AuthorityTokenVerifier(
+        broker_trust_store(),
+        people=AccessRepository(gateway.config.manager_storage_settings),
+    )
+    request_token = AuthorityTokenRecord.model_validate(request_frame.authority)
+    request_context = resolve_task_identity(
+        verifier=verifier,
+        team_id=gateway.config.manager.team_id,
+        task_context=request_token,
+        schedule_run=None,
+        schedule_runs=None,
+    )
+    admitted = task_request_access(
+        sender=request_context,
+        task=wire_task,
+        conversation_id=wire_work.get("conversation_id"),
+    )
+    assert admitted.allowed is True
+
+    tampered_reply = wire_task.model_copy(
+        update={"replied_message": wire_task.replied_message.model_copy(update={"text": "Altered invoice"})}
+    )
+    refused = task_request_access(
+        sender=request_context,
+        task=tampered_reply,
+        conversation_id=wire_work.get("conversation_id"),
+    )
+    assert (refused.allowed, refused.reason) == (False, "context_not_for_message")

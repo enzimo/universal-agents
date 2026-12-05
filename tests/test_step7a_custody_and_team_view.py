@@ -1530,11 +1530,18 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
                 raw={"body": body},
             )
 
-        # 1. Standard claim with caller-supplied root_task_id binds token.bound_to.id exactly.
-        claim_reply = scheduler.answer(
+        # 1. Standard claim checks and binds root_task_id against the claimed occurrence's deterministic id.
+        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
+        claimed_sched = store.get_scheduled_message("sched_user_1")
+        assert claimed_sched is not None
+        expected_user_task_id = expected_scheduled_run_task_id(claimed_sched)
+        assert expected_user_task_id is not None
+
+        wrong_claim_reply = scheduler.answer(
             _sign_frame(
                 {
-                    "request_id": "req_sign_1",
+                    "request_id": "req_sign_1_wrong",
                     "schedule_id": "sched_user_1",
                     "claim_token": claimed["claim_token"],
                     "root_task_id": "task_bound_exact_1",
@@ -1546,8 +1553,25 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
                 session_role="worker",
             )
         )
+        assert wrong_claim_reply["outcome"] == "claim_not_held"
+
+        claim_reply = scheduler.answer(
+            _sign_frame(
+                {
+                    "request_id": "req_sign_1",
+                    "schedule_id": "sched_user_1",
+                    "claim_token": claimed["claim_token"],
+                    "root_task_id": expected_user_task_id,
+                    "scheduled_job_id": "sched_user_1",
+                    "conversation_id": "conv_1",
+                },
+                agent="worker_1",
+                roles=frozenset({"worker_host"}),
+                session_role="worker",
+            )
+        )
         assert claim_reply["outcome"] == "ok"
-        assert claim_reply["authority"]["bound_to"]["id"] == "task_bound_exact_1"
+        assert claim_reply["authority"]["bound_to"]["id"] == expected_user_task_id
 
         # 2. lead_memory_review: worker refused; lead on user schedule refused; lead on MEMORY_REVIEW succeeds.
         worker_mem = scheduler.answer(

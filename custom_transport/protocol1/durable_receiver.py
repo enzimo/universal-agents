@@ -799,6 +799,33 @@ class Protocol1DurableReceiver:
             )
             body = _delivery_refused_body(verified, refused)
             agent = self._signer_agent_id
+            # For an agent-sent top-level task.request refused with edge_not_allowed
+            # (e.g. a redispatch to a named agent whose digest failed after upgrade),
+            # also notify team_services so open custody closes and an edge requester
+            # receives the failed task.result rather than waiting indefinitely.
+            raw_body = verified.raw.get("body")
+            work = raw_body.get("work") if isinstance(raw_body, dict) else None
+            is_top_level_task_request = (
+                verified.frame.kind == "task.request"
+                and refused.reason == "edge_not_allowed"
+                and bool(refused.task_id)
+                and audience.get("target") != "team_services"
+                and isinstance(work, dict)
+                and not work.get("parent_task_id")
+            )
+            if is_top_level_task_request and self._replay_lookup(delivery.admission.replay_key) is None:
+                await self._outbox.enqueue_and_publish(
+                    kind="delivery.refused",
+                    team=self._receiver.team,
+                    body=body,
+                    audience={
+                        "installation": verified.frame.issuer.installation,
+                        "team": self._receiver.team,
+                        "target": "team_services",
+                        "id": self._receiver.team,
+                    },
+                    agent=agent,
+                )
             refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay_ledger(
                 replay_ledger=self._replay_ledger,
                 replay_admission=delivery.admission,

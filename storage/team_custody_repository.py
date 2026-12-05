@@ -17,10 +17,11 @@ and PostgreSQL (``SELECT ... FOR UPDATE``):
   or delete succeeds, compare-and-set clears ``team_view_dirty = 0`` so transient KV
   errors self-heal on upkeep or startup reconciliation.
 - ``delivery.refused`` frames on ``work.team`` for ``task.request`` (``reason="edge_not_allowed"``)
-  close queued custody rows to ``rejected`` when sent by an eligible target for a gateway-submitted
-  request (no ``issuer.agent``), and atomically enqueue a failed ``task.result`` to ``work.edge.<edge>``
-  when ``requester_target == "edge"``. Agent-sent ``task.request`` frames route ``delivery.refused``
-  back to the sending agent rather than ``team_services``.
+  close open (``queued`` or ``claimed``) custody rows to ``rejected`` when sent by an eligible target
+  or current holder (including gone-lead takeover and top-level agent-sent redispatch refusals), and
+  atomically enqueue a failed ``task.result`` to ``work.edge.<edge>`` when ``requester_target == "edge"``.
+  Early refusals arriving before the ``task.request`` copy commits are stored in
+  ``team_services_early_refusals`` and applied atomically when the matching copy arrives.
 - Forward migration from legacy ``runtime_task_custody`` runs idempotently during schema
   setup (``INSERT ... ON CONFLICT (team_id, task_id) DO NOTHING``) so 0.9 upgrades keep
   active holders visible to holder checks and ``RuntimeStateRepository.get_task_custody``.
@@ -67,6 +68,7 @@ _LOGGER = logging.getLogger(__name__)
 
 TEAM_CUSTODY_TABLE = "team_services_task_custody"
 TEAM_EARLY_STOPS_TABLE = "team_services_early_stops"
+TEAM_EARLY_REFUSALS_TABLE = "team_services_early_refusals"
 # A person's guidance that ``tasks.steer`` accepted and sent to the task's holder (Step 8 A3, C03):
 # kept so a holder's ``delivery.refused`` for that ``task.steer`` turns into one notice for the
 # person, with an excerpt of the guidance, instead of the guidance disappearing silently.
@@ -724,6 +726,26 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_EARLY_STOPS_TABLE}_expiry "
         f"ON {TEAM_EARLY_STOPS_TABLE}(team_id, expires_at)"
+    )
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS {TEAM_EARLY_REFUSALS_TABLE} (
+            team_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            sender_agent_id TEXT NOT NULL,
+            sender_roles_json TEXT NOT NULL,
+            sender_agent_types_json TEXT NOT NULL,
+            sender_agent_type TEXT,
+            sender_session_role TEXT,
+            reason TEXT NOT NULL,
+            refused_message_id TEXT NOT NULL,
+            refused_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            PRIMARY KEY (team_id, task_id, sender_agent_id)
+        )"""
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_EARLY_REFUSALS_TABLE}_expiry "
+        f"ON {TEAM_EARLY_REFUSALS_TABLE}(team_id, expires_at)"
     )
     conn.execute(
         f"""CREATE TABLE IF NOT EXISTS {TEAM_PERSON_STEERS_TABLE} (
@@ -1419,6 +1441,15 @@ class TeamCustodyRepository:
 
     # -- Writes ----------------------------------------------------------------------
 
+    def _lock_task_copy_refusal(self, conn: Any, team_id: str, task_id: str) -> None:
+        """Serialize copy-vs-early-refusal checks for ``(team_id, task_id)`` on PostgreSQL."""
+
+        if self.dialect is POSTGRES and team_id and task_id:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"team_custody_task:{team_id}:{task_id}",),
+            )
+
     def record_task_request_copy(
         self,
         req: NewTaskCustodyRequest,
@@ -1427,18 +1458,38 @@ class TeamCustodyRepository:
     ) -> tuple[ReplayStatus, Optional[TeamTaskCustodyRecord], bool]:
         """Atomically record a ``task.request`` copy on ``work.team`` (or re-queue after handback)."""
 
+        status, record, changed, _outbox = self.record_task_request_copy_with_outbox(
+            req,
+            replay_admission=replay_admission,
+        )
+        return status, record, changed
+
+    def record_task_request_copy_with_outbox(
+        self,
+        req: NewTaskCustodyRequest,
+        *,
+        replay_admission: Optional[ReplayAdmission] = None,
+        build_edge_failure_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord, str], NewDurableOutboxEntry]
+        ] = None,
+    ) -> tuple[ReplayStatus, Optional[TeamTaskCustodyRecord], bool, Optional[DurableOutboxEntry]]:
+        """Atomically record a ``task.request`` copy, applying any early stop or early refusal."""
+
         p = self.dialect.bind
-        now_text = _iso_utc(req.now)
+        now_utc = _utc(req.now)
+        now_text = _iso_utc(now_utc)
         auth_json = _json_dumps(req.authority_token)
         copy_exp_text = _opt_iso(req.copy_expires_at)
 
         with self._connect() as conn:
             conn.begin_write()
+            if not req.has_reassignment:
+                self._lock_task_copy_refusal(conn, req.team_id, req.task_id)
             prior_replay = self._existing_replay_status(conn, replay_admission)
             if prior_replay is not None:
                 existing = self._select_one(conn, req.team_id, req.task_id)
                 conn.commit()
-                return prior_replay, existing, False
+                return prior_replay, existing, False, None
 
             if req.has_reassignment:
                 existing = self._select_one(conn, req.team_id, req.task_id, for_update=True)
@@ -1464,11 +1515,33 @@ class TeamCustodyRepository:
                     requester_id=req.requester_id,
                     now_text=now_text,
                 )
-                initial_state = STATE_WITHDRAWN if early_stop_at is not None else STATE_QUEUED
-                initial_progress = "cancelled" if early_stop_at is not None else "not_started"
-                initial_auth_json = None if early_stop_at is not None else auth_json
-                initial_delete_after = now_text if early_stop_at is not None else None
-                initial_ended_at = now_text if early_stop_at is not None else None
+                early_refusal_reason: Optional[str] = None
+                if early_stop_at is None:
+                    early_refusal_reason = self._consume_matching_early_refusal(
+                        conn,
+                        req=req,
+                        now_text=now_text,
+                    )
+                if early_stop_at is not None:
+                    initial_state = STATE_WITHDRAWN
+                    initial_progress = "cancelled"
+                    initial_auth_json = None
+                    initial_delete_after: Optional[str] = now_text
+                    initial_ended_at: Optional[str] = now_text
+                elif early_refusal_reason is not None:
+                    initial_state = STATE_REJECTED
+                    initial_progress = "abandoned"
+                    initial_auth_json = None
+                    initial_delete_after = _iso_utc(
+                        now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                    )
+                    initial_ended_at = now_text
+                else:
+                    initial_state = STATE_QUEUED
+                    initial_progress = "not_started"
+                    initial_auth_json = auth_json
+                    initial_delete_after = None
+                    initial_ended_at = None
                 # Insert first with ON CONFLICT DO NOTHING so concurrent PG transactions lock cleanly.
                 inserted = conn.execute(
                     f"""INSERT INTO {TEAM_CUSTODY_TABLE} (
@@ -1530,8 +1603,20 @@ class TeamCustodyRepository:
                         else ReplayStatus.NEW
                     )
                     stored = self._select_one(conn, req.team_id, req.task_id)
+                    outbox_entry: Optional[DurableOutboxEntry] = None
+                    if (
+                        early_refusal_reason is not None
+                        and stored is not None
+                        and stored.requester_target == "edge"
+                        and build_edge_failure_outbox is not None
+                    ):
+                        outbox_entry = insert_outbox_entry_in_tx(
+                            conn,
+                            self.dialect,
+                            build_edge_failure_outbox(stored, early_refusal_reason),
+                        )
                     conn.commit()
-                    return status, stored, True
+                    return status, stored, True, outbox_entry
                 existing = self._select_one(conn, req.team_id, req.task_id, for_update=True)
                 assert existing is not None
 
@@ -1548,7 +1633,7 @@ class TeamCustodyRepository:
                 )
                 if status is not ReplayStatus.NEW:
                     conn.commit()
-                    return status, existing, False
+                    return status, existing, False, None
                 if existing.requester_id in (LEGACY_MIGRATION_REQUESTER, SCHEDULE_OCCURRENCE_REQUESTER):
                     # Supersede a handed-back legacy or seeded-schedule row with real protocol 1 request fields (F6, C02).
                     conn.execute(
@@ -1642,7 +1727,7 @@ class TeamCustodyRepository:
                     )
                 updated = self._select_one(conn, req.team_id, req.task_id)
                 conn.commit()
-                return status, updated, True
+                return status, updated, True, None
 
             # F23: Allow an authorized gateway resend to retarget an unclaimed edge-bound root task to a new lead.
             if (
@@ -1667,7 +1752,7 @@ class TeamCustodyRepository:
                 )
                 if status is not ReplayStatus.NEW:
                     conn.commit()
-                    return status, existing, False
+                    return status, existing, False, None
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET dispatch_message_id = {p},
@@ -1690,7 +1775,7 @@ class TeamCustodyRepository:
                 )
                 updated = self._select_one(conn, req.team_id, req.task_id)
                 conn.commit()
-                return status, updated, True
+                return status, updated, True, None
 
             status = (
                 record_replay(conn, self.dialect, replay_admission)
@@ -1698,7 +1783,7 @@ class TeamCustodyRepository:
                 else ReplayStatus.NEW
             )
             conn.commit()
-            return status, existing, False
+            return status, existing, False, None
 
     def process_claim(
         self,
@@ -2293,15 +2378,18 @@ class TeamCustodyRepository:
         sender_agent_type: Optional[str],
         sender_session_role: Optional[str],
         now: datetime,
+        reason: str = "edge_not_allowed",
         replay_admission: Optional[ReplayAdmission] = None,
         build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
-        """Close a queued custody row to ``rejected`` when an eligible target refuses a gateway-sent ``task.request``.
+        """Close an open custody row (``queued`` or ``claimed``) to ``rejected`` on target refusal.
 
-        Applies only to ``task.request`` frames sent without an agent (gateway submissions —
-        ``person_request``, ``schedule_run``, or ``system_work``): agent-sent ``task.request``
-        frames carry ``issuer.agent``, so ``Protocol1DurableReceiver`` routes their
-        ``delivery.refused`` back to the sending agent rather than ``team_services``.
+        Copy-first outbox dispatches give the ``work.team`` copy frame and the target primary frame
+        distinct ``message_id`` values, so eligibility is authorized by verified target/holder
+        identity (``_claimant_matches_target`` or current ``holder_agent_id``) rather than comparing
+        ``dispatch_message_id`` against ``refused_message_id``. If the refusal arrives before the
+        ``task.request`` copy commits, an early-refusal record is stored and applied when the copy
+        arrives.
         """
 
         p = self.dialect.bind
@@ -2310,32 +2398,54 @@ class TeamCustodyRepository:
 
         with self._connect() as conn:
             conn.begin_write()
+            self._lock_task_copy_refusal(conn, team_id, task_id)
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is not ReplayStatus.NEW:
+                    existing = self._select_one(conn, team_id, task_id)
+                    conn.commit()
+                    return CustodyTransitionResult(False, existing, None, status)
+            else:
+                status = ReplayStatus.NEW
+
             row = self._select_one(conn, team_id, task_id, for_update=True)
             if row is None:
-                conn.rollback()
+                if sender_agent_id and refused_message_id:
+                    self._insert_early_refusal_in_tx(
+                        conn,
+                        team_id=team_id,
+                        task_id=task_id,
+                        sender_agent_id=sender_agent_id,
+                        sender_roles=sender_roles,
+                        sender_agent_types=sender_agent_types,
+                        sender_agent_type=sender_agent_type,
+                        sender_session_role=sender_session_role,
+                        reason=reason or "edge_not_allowed",
+                        refused_message_id=refused_message_id,
+                        now=now_utc,
+                        now_text=now_text,
+                    )
+                    conn.commit()
+                    return CustodyTransitionResult(
+                        False,
+                        None,
+                        None,
+                        status,
+                        refusal_reason="early_refusal_recorded",
+                    )
+                conn.commit()
                 return CustodyTransitionResult(
                     False,
                     None,
                     None,
-                    ReplayStatus.NEW,
+                    status,
                     refusal_code="task_unknown",
                     refusal_reason="task_request_copy_not_recorded",
                 )
 
-            if replay_admission is not None:
-                status = record_replay(conn, self.dialect, replay_admission)
-                if status is not ReplayStatus.NEW:
-                    conn.commit()
-                    return CustodyTransitionResult(False, row, None, status)
-            else:
-                status = ReplayStatus.NEW
-
-            if (
-                row.state != STATE_QUEUED
-                or not refused_message_id
-                or row.dispatch_message_id != refused_message_id
-                or not sender_agent_id
-                or not _claimant_matches_target(
+            matches_target = bool(
+                sender_agent_id
+                and _claimant_matches_target(
                     row,
                     claimant_agent_id=sender_agent_id,
                     claimant_agent_type=sender_agent_type,
@@ -2343,31 +2453,77 @@ class TeamCustodyRepository:
                     claimant_agent_types=sender_agent_types,
                     claimant_session_role=sender_session_role,
                 )
-            ):
+            )
+            eligible = bool(
+                refused_message_id
+                and sender_agent_id
+                and (
+                    (row.state == STATE_QUEUED and matches_target)
+                    or (
+                        row.state == STATE_CLAIMED
+                        and (sender_agent_id == row.holder_agent_id or matches_target)
+                    )
+                )
+            )
+            if not eligible:
                 conn.commit()
                 return CustodyTransitionResult(
                     False,
                     row,
                     None,
                     status,
-                    refusal_reason="refusal_not_eligible_for_queued_request",
+                    refusal_reason="refusal_not_eligible_for_open_request",
                 )
 
             delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
-            conn.execute(
-                f"""UPDATE {TEAM_CUSTODY_TABLE}
-                    SET state = {p},
-                        progress_state = 'abandoned',
-                        authority_token_json = NULL,
-                        custody_sequence = custody_sequence + 1,
-                        team_view_sequence = team_view_sequence + 1,
-                        team_view_dirty = 1,
-                        team_view_delete_after = {p},
-                        ended_at = {p},
-                        updated_at = {p}
-                    WHERE team_id = {p} AND task_id = {p}""",
-                (STATE_REJECTED, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
-            )
+            if row.state == STATE_CLAIMED:
+                prior_holder = row.holder_agent_id or row.prior_holder_agent_id
+                next_custody_token = max(1, int(row.custody_token) + 1)
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = 'abandoned',
+                            prior_holder_agent_id = {p},
+                            custody_token = {p},
+                            holder_agent_id = NULL,
+                            holder_runtime_id = NULL,
+                            holder_agent_type = NULL,
+                            holder_session_id = NULL,
+                            custody_window_json = NULL,
+                            authority_token_json = NULL,
+                            custody_sequence = custody_sequence + 1,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (
+                        STATE_REJECTED,
+                        prior_holder,
+                        next_custody_token,
+                        _iso_utc(delete_after),
+                        now_text,
+                        now_text,
+                        team_id,
+                        task_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = 'abandoned',
+                            authority_token_json = NULL,
+                            custody_sequence = custody_sequence + 1,
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            team_view_delete_after = {p},
+                            ended_at = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (STATE_REJECTED, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
+                )
             updated = self._select_one(conn, team_id, task_id)
             assert updated is not None
             outbox_entry = (
@@ -3853,6 +4009,145 @@ class TeamCustodyRepository:
             conn.commit()
         return closed
 
+    def _insert_early_refusal_in_tx(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        task_id: str,
+        sender_agent_id: str,
+        sender_roles: frozenset[str],
+        sender_agent_types: frozenset[str],
+        sender_agent_type: Optional[str],
+        sender_session_role: Optional[str],
+        reason: str,
+        refused_message_id: str,
+        now: datetime,
+        now_text: str,
+    ) -> None:
+        p = self.dialect.bind
+        early_exp = _iso_utc(_utc(now) + timedelta(seconds=EARLY_STOP_TTL_SECONDS))
+        conn.execute(
+            f"DELETE FROM {TEAM_EARLY_REFUSALS_TABLE} WHERE team_id = {p} AND expires_at < {p}",
+            (team_id, now_text),
+        )
+        conn.execute(
+            f"""INSERT INTO {TEAM_EARLY_REFUSALS_TABLE} (
+                    team_id, task_id, sender_agent_id, sender_roles_json, sender_agent_types_json,
+                    sender_agent_type, sender_session_role, reason, refused_message_id,
+                    refused_at, expires_at
+                ) VALUES ({", ".join([p] * 11)})
+                ON CONFLICT (team_id, task_id, sender_agent_id) DO UPDATE SET
+                    sender_roles_json = excluded.sender_roles_json,
+                    sender_agent_types_json = excluded.sender_agent_types_json,
+                    sender_agent_type = excluded.sender_agent_type,
+                    sender_session_role = excluded.sender_session_role,
+                    reason = excluded.reason,
+                    refused_message_id = excluded.refused_message_id,
+                    refused_at = excluded.refused_at,
+                    expires_at = excluded.expires_at""",
+            (
+                team_id,
+                task_id,
+                sender_agent_id,
+                json.dumps(sorted(sender_roles), separators=(",", ":")),
+                json.dumps(sorted(sender_agent_types), separators=(",", ":")),
+                sender_agent_type,
+                sender_session_role,
+                reason,
+                refused_message_id,
+                now_text,
+                early_exp,
+            ),
+        )
+
+    def _consume_matching_early_refusal(
+        self,
+        conn: Any,
+        *,
+        req: NewTaskCustodyRequest,
+        now_text: str,
+    ) -> Optional[str]:
+        """Return and clear an unexpired matching early refusal when a delayed task.request arrives."""
+
+        p = self.dialect.bind
+        rows = conn.execute(
+            f"""SELECT sender_agent_id, sender_roles_json, sender_agent_types_json,
+                       sender_agent_type, sender_session_role, reason
+                FROM {TEAM_EARLY_REFUSALS_TABLE}
+                WHERE team_id = {p} AND task_id = {p} AND expires_at >= {p}""",
+            (req.team_id, req.task_id, now_text),
+        ).fetchall()
+        if not rows:
+            return None
+        candidate = TeamTaskCustodyRecord(
+            team_id=req.team_id,
+            task_id=req.task_id,
+            root_task_id=req.root_task_id,
+            parent_task_id=req.parent_task_id,
+            request_id=req.request_id,
+            task_number=int(req.task_number),
+            origin=req.origin,
+            requester_id=req.requester_id,
+            requester_target=req.requester_target,
+            target_kind=req.target_kind,
+            target_id=req.target_id,
+            dispatch_message_id=req.dispatch_message_id,
+            state=STATE_QUEUED,
+            progress_state="not_started",
+            holder_agent_id=None,
+            holder_runtime_id=None,
+            holder_agent_type=None,
+            prior_holder_agent_id=None,
+            custody_token=0,
+            custody_sequence=0,
+            custody_window_json=None,
+            authority_token_json=None,
+            person_ref=req.person_ref,
+            schedule_id=req.schedule_id,
+            objective_id=req.objective_id,
+            delivery_ref=req.delivery_ref,
+            conversation_id=req.conversation_id,
+            team_view_sequence=0,
+            team_view_dirty=False,
+            team_view_delete_after=None,
+            copy_expires_at=req.copy_expires_at,
+            created_at=req.now,
+            claimed_at=None,
+            updated_at=req.now,
+            ended_at=None,
+        )
+        matched_reason: Optional[str] = None
+        for raw_row in rows:
+            sender_agent = str(raw_row["sender_agent_id"] or "").strip()
+            if not sender_agent:
+                continue
+            roles = frozenset(str(x) for x in json.loads(str(raw_row["sender_roles_json"] or "[]")))
+            agent_types = frozenset(
+                str(x) for x in json.loads(str(raw_row["sender_agent_types_json"] or "[]"))
+            )
+            agent_type = (
+                None if raw_row["sender_agent_type"] is None else str(raw_row["sender_agent_type"])
+            )
+            session_role = (
+                None if raw_row["sender_session_role"] is None else str(raw_row["sender_session_role"])
+            )
+            if _claimant_matches_target(
+                candidate,
+                claimant_agent_id=sender_agent,
+                claimant_agent_type=agent_type,
+                claimant_roles=roles,
+                claimant_agent_types=agent_types,
+                claimant_session_role=session_role,
+            ):
+                matched_reason = str(raw_row["reason"] or "edge_not_allowed")
+                break
+        conn.execute(
+            f"DELETE FROM {TEAM_EARLY_REFUSALS_TABLE} WHERE team_id = {p} AND task_id = {p}",
+            (req.team_id, req.task_id),
+        )
+        return matched_reason
+
     def _consume_matching_early_stop(
         self,
         conn: Any,
@@ -4025,6 +4320,7 @@ __all__ = [
     "StopAction",
     "StopAuthorizationMode",
     "TEAM_CUSTODY_TABLE",
+    "TEAM_EARLY_REFUSALS_TABLE",
     "TEAM_EARLY_STOPS_TABLE",
     "TEAM_PERSON_STEERS_TABLE",
     "TERMINAL_CUSTODY_STATES",

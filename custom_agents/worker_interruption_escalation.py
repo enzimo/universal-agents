@@ -302,41 +302,182 @@ async def notify_requester_of_escalation(
         )
 
 
+async def _verify_handed_back_parent_context(
+    agent: Any,
+    handed_back: Any,
+    *,
+    review_id: str,
+    streak: InterruptionStreak,
+) -> tuple[bool, Any]:
+    """Strictly verify a handed-back worker task's signed identity before opening a review.
+
+    Top-level handed-back tasks are checked against their own binding
+    (``task_request_access`` for gateway tokens, ``scheduler_request_access`` for
+    scheduler tokens/permits). Invalid, expired, or mismatched tokens are refused
+    and logged; they are never downgraded to ownerless work or re-signed for another
+    person. Transient ``revocations_not_current`` errors defer for retry.
+    """
+
+    from access_control.authority_verifier import (
+        IdentityRejected,
+        REFUSAL_REVOCATIONS_NOT_CURRENT,
+    )
+    from access_control.ownership import (
+        GATEWAY_ISSUER_ROLE,
+        OwnershipDecision,
+        SCHEDULER_ISSUER_ROLE,
+        scheduler_request_access,
+        task_request_access,
+    )
+    from custom_agents.access_runtime import resolve_meta_identity_strict_async
+
+    gw = getattr(handed_back.meta, "gateway_context", None)
+    has_signed_identity = bool(
+        gw is not None
+        and (
+            getattr(gw, "task_context", None) is not None
+            or getattr(gw, "schedule_run", None) is not None
+        )
+    )
+    if not has_signed_identity:
+        return True, None
+    stored_at = getattr(handed_back.header, "stored_at", None)
+    try:
+        identity = await resolve_meta_identity_strict_async(
+            agent,
+            handed_back.meta,
+            valid_at=stored_at,
+            reached_at=stored_at,
+        )
+    except IdentityRejected as exc:
+        if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
+            from custom_transport.protocol1.durable_receiver import (
+                DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                DeferDelivery,
+            )
+
+            raise DeferDelivery(
+                delay_seconds=DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                reason=exc.code,
+                progressive=True,
+                max_delay_seconds=30.0,
+            ) from exc
+        agent._logger.warning(
+            "Did not open a worker interruption review because the handed-back task's signed context "
+            "did not verify. event=interruption_review_context_rejected agent_id=%s review_task_id=%s "
+            "source_task_id=%s scope=%s scope_id=%s reason=%s",
+            agent.id,
+            review_id,
+            handed_back.task_id,
+            streak.scope,
+            streak.scope_id,
+            exc.code or str(exc),
+        )
+        return False, None
+    except (ValueError, RuntimeError) as exc:
+        agent._logger.warning(
+            "Did not open a worker interruption review because the handed-back task's signed context "
+            "did not verify. event=interruption_review_context_rejected agent_id=%s review_task_id=%s "
+            "source_task_id=%s scope=%s scope_id=%s reason=%s",
+            agent.id,
+            review_id,
+            handed_back.task_id,
+            streak.scope,
+            streak.scope_id,
+            str(exc) or "invalid_context",
+        )
+        return False, None
+    if identity is None:
+        return True, None
+    if handed_back.task.parent_task_id is None:
+        conversation_id = getattr(handed_back.meta, "conversation_id", None)
+        from_permit = bool(getattr(gw, "schedule_run", None) is not None)
+        if identity.issuer == GATEWAY_ISSUER_ROLE:
+            decision = task_request_access(
+                sender=identity,
+                task=handed_back.task,
+                conversation_id=conversation_id,
+            )
+        elif identity.issuer == SCHEDULER_ISSUER_ROLE:
+            decision = scheduler_request_access(
+                sender=identity,
+                task_id=handed_back.task.task_id,
+                conversation_id=conversation_id,
+                from_permit=from_permit,
+            )
+        else:
+            decision = OwnershipDecision(False, "unsupported_context_issuer")
+        if not decision.allowed:
+            agent._logger.warning(
+                "Did not open a worker interruption review because the handed-back task's signed context "
+                "does not match that task. event=interruption_review_context_rejected agent_id=%s "
+                "review_task_id=%s source_task_id=%s scope=%s scope_id=%s reason=%s issuer=%s",
+                agent.id,
+                review_id,
+                handed_back.task_id,
+                streak.scope,
+                streak.scope_id,
+                decision.reason,
+                identity.issuer,
+            )
+            return False, None
+    return True, identity
+
+
 async def _open_investigation(
     agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
-) -> None:
+) -> bool:
     handed_back = handback.handed_back
     evidence = _evidence(agent, handback, streak)
     review_id = INTERRUPTION_REVIEW_TASK_PREFIX + hashlib.sha256(
         f"{streak.scope}\x1f{streak.scope_id}\x1f{handback.handback_id}".encode("utf-8")
     ).hexdigest()[:32]
+    allowed, verified_identity = await _verify_handed_back_parent_context(
+        agent,
+        handed_back,
+        review_id=review_id,
+        streak=streak,
+    )
+    if not allowed:
+        return False
+    # Open the review as a child task of the handed-back task so a person's verified
+    # token stays bound to that person and notifies them directly rather than switching
+    # to the maintenance schedule's administrator.
     task = Task(
         task_id=review_id,
+        parent_task_id=handed_back.task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=_instructions(streak) + "\n\n" + json.dumps(evidence, indent=2, default=str),
     )
     gateway_context = getattr(handed_back.meta, "gateway_context", None)
-    had_per_task_context = bool(
-        gateway_context is not None
-        and getattr(gateway_context, "task_context", None) is not None
-        and getattr(gateway_context, "schedule_run", None) is None
+    keep_person_identity = bool(
+        verified_identity is not None and verified_identity.person_id is not None
     )
     review_gateway_context = None
     if gateway_context is not None:
         existing_schedule_run = getattr(gateway_context, "schedule_run", None)
-        cleaned_schedule_run = (
-            existing_schedule_run.model_copy(update={"conversation_id": None})
-            if existing_schedule_run is not None
-            else None
-        )
-        review_gateway_context = gateway_context.model_copy(
-            update={
-                "scheduled_job_id": None,
-                "task_context": None,
-                "schedule_run": cleaned_schedule_run,
-            },
-            deep=True,
-        )
+        if keep_person_identity:
+            cleaned_schedule_run = (
+                existing_schedule_run.model_copy(update={"conversation_id": None})
+                if existing_schedule_run is not None
+                else None
+            )
+            review_gateway_context = gateway_context.model_copy(
+                update={
+                    "scheduled_job_id": None,
+                    "schedule_run": cleaned_schedule_run,
+                },
+                deep=True,
+            )
+        else:
+            review_gateway_context = gateway_context.model_copy(
+                update={
+                    "scheduled_job_id": None,
+                    "task_context": None,
+                    "schedule_run": None,
+                },
+                deep=True,
+            )
     meta = MessageMeta(
         from_agent_name=getattr(agent, "name", None),
         requester_type=RequesterType.AGENT_REQUESTER,
@@ -356,7 +497,9 @@ async def _open_investigation(
             ),
         ),
     )
-    if had_per_task_context:
+    if not keep_person_identity:
+        # Ownerless/system work has no person to notify; attach the maintenance
+        # schedule's administrator owner permit when one is configured.
         from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
         from custom_agents.task_context_runtime import sign_for_maintenance_owner
 
@@ -367,11 +510,15 @@ async def _open_investigation(
             maintenance_schedule_id=internal_improvement_schedule_id(str(agent.team_id)),
         )
     header = MessageHeader(
-        from_agent_id=agent.id, to_routing_path=agent.id, agent_signature=""
+        from_agent_id=agent.id,
+        to_routing_path=agent.id,
+        agent_signature="",
+        stored_at=getattr(handed_back.header, "stored_at", None),
     )
     # Admitted directly: a lead-authored message on its own route would be
     # dropped as a self-message by the NATS intake.
     await agent._handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
+    return True
 
 
 def _instructions(streak: InterruptionStreak) -> str:

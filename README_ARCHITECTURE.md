@@ -5763,31 +5763,49 @@ records (`access_control.ownership.sent_files_access`, `request_context_id`,
 `request_context_id` digests the task id, text (`problem_statement`), canonical
 `replied_message` (`custom_messages/contracts/replied_message_v1.py`, shared across
 inline frames, `work.root_request` blobs, and digesting), `conversation_id`, and
-file records. Top-level admission resolves identity strictly
+file records. Top-level admission in `custom_agents.task_message_runtime` resolves identity strictly
 (`custom_agents.access_runtime.resolve_meta_identity_strict_async`, preserving
-`message_stored_at` for JetStream redelivery and takeover, never silently
-downgrading invalid tokens to ownerless work) and enforces
+`message_stored_at` for JetStream redelivery and takeover, deferring with bounded
+backoff on transient `revocations_not_current` instead of permanently refusing, and
+never silently downgrading invalid tokens to ownerless work) and picks the binding
+check from the verified token issuer:
 `access_control.ownership.task_request_access` (exact `root_task_id == task.task_id`,
 matching `request_context_id`, clean runtime-only `Task` fields) for gateway tokens
+(including gateway autonomous `cron` requests carrying `origin == "schedule_run"`)
 and `access_control.ownership.scheduler_request_access` (exact
 `root_task_id == task_id` for per-run `svc.scheduler` tokens, paired with
 `team_services.scheduler` binding `run_context.sign` to
-`custom_agents.schedule_occurrences.expected_scheduled_run_task_id`; bare schedule
-permits are refused on the wire by `verify_frame`) for scheduler identities.
-Protocol 1 intake (`custom_agents.protocol1_work.decode_task_request_envelope` and
-`team_services.custody`) also rejects top-level `task_id != root_task_id` and
-non-gateway `origin == "person_request"`. When an eligible target refuses a
-gateway-sent `task.request` (no `issuer.agent`) with
-`DeliveryRefused("edge_not_allowed")`, `team_services.custody` closes the queued
-custody row to `rejected` and sends a failed `task.result` with a plain retry
-message when `requester_target == "edge"` (agent-sent `task.request` refusals route
-`delivery.refused` back to the sending agent rather than `team_services`);
-handback redispatches preserve `replied_message` and any dropped original
-`received_request_attachments` so a second pool worker verifies the same gateway
-digest directly. Gateway and agent runtimes must be upgraded together when the
-`request_context_id` digest changes: older gateways are refused with the plain
-retry message rather than downgraded. Refused files on admitted messages are
-dropped from the message and logged one by one.
+`custom_agents.schedule_occurrences.expected_scheduled_run_task_id` for every claimed
+schedule occurrence; bare schedule permits are refused on the wire by `verify_frame`
+so in-process permit runs are not bound to one run task id) for scheduler identities,
+with `origin == "person_request"` additionally requiring a gateway issuer.
+Protocol 1 intake (`custom_agents.protocol1_work.decode_task_request_envelope`) and
+`team_services.custody` also reject top-level `task_id != root_task_id` and
+non-gateway `origin == "person_request"` (and non-`root_task` tokens). When an
+eligible target or current holder refuses a top-level `task.request` with
+`DeliveryRefused("edge_not_allowed")` (gateway submissions, gone-lead takeovers on
+`claimed` rows, or agent-sent top-level redispatches, which notify `team_services`
+alongside the sending agent), `team_services.custody` closes open custody (`queued`
+or `claimed`) to `rejected` — or stores an early refusal in
+`team_services_early_refusals` if the refusal arrives before the copy commits and
+applies it atomically when the copy arrives — and sends a failed `task.result` with
+a plain retry message when `requester_target == "edge"`. Handback redispatches
+preserve `replied_message` and any dropped original `received_request_attachments`
+(omitted from serialized `TaskSnapshotRecord` JSON when `None`) so a second pool
+worker verifies the same gateway digest directly. Worker-interruption reviews
+(`custom_agents.worker_interruption_escalation`) verify the handed-back task's own
+token and open as its child task (`parent_task_id = handed_back.task_id`) so a
+person's review stays with that person and notifies them directly, using the
+maintenance schedule owner only for ownerless work.
+
+Upgrade and mixed-version requirements: gateway, agent runtime, and `team_services`
+must be upgraded together when the `request_context_id` digest changes, and operators
+should let queued, deferred, and handed-back work finish before upgrading. Older
+gateways sending old digests, converted pre-upgrade deferred requests, and
+pre-upgrade handed-back or redelivered tasks are refused with the plain retry message
+(closing open custody) rather than downgraded; there is no fallback for legacy
+digests. Refused files on admitted messages are dropped from the message and logged
+one by one.
 
 Who a message is signed for: with gateway users on (`gateway.users.enabled`,
 the default), a chat account linked to nobody cannot send requests or
