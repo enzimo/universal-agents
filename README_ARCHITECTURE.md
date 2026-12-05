@@ -185,13 +185,15 @@ sides of every action: **the agent side and the person the task works for.**
   `CUSTODY_MOVE_WITHDRAWAL_REASON` (guarded in the store transaction so a late
   release cannot withdraw a request already rebound to the new holder, and
   periodic wait recovery skips tasks whose custody moved); when the
-  new holder asks again for the same access or staged change plan (matched by
-  plan digest), the replacement request swaps onto the open workflow step (or
-  clears the stale card when the access is already held) and shows only the
-  live card in the Inbox, completing on approval or closing on denial. If the
-  new holder never asks again, the open step shows the withdrawn card as
-  `task_moved` without blocking completion, while unrelated withdrawals (ended
-  tasks, person withdrawals) continue to block. Team-wide proposals—new web API tools, tool
+  new holder asks again for the same access or kind of staged change (for
+  staged changes, replacing at most one oldest unreplaced withdrawn change per
+  new request or held-access clear so any other withdrawn change of that kind
+  stays visible as `task_moved`), the replacement request swaps onto the open
+  workflow step (or clears the stale card when the access is already held) and
+  shows only the live card in the Inbox, completing on approval or closing on
+  denial. If the new holder never asks again, the open step shows the withdrawn
+  card as `task_moved` without blocking completion, while unrelated withdrawals
+  (ended tasks, person withdrawals) continue to block. Team-wide proposals—new web API tools, tool
   removals, grants, blocks, data folders, hosted MCP servers, and account
   links—go through `propose_access_change`. Platform changes (runtime settings,
   restarts, specialists, team skills, managed services, SSH targets) are staged

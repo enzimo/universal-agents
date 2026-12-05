@@ -1350,12 +1350,14 @@ async def _holds_custody_for_recovery(agent: Any, task_id: str, run_id: str) -> 
     return False
 
 
-async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
+async def _reconcile_recovered_run(
+    agent: Any, run: ToolSetupRunV1, *, check_custody: bool = True
+) -> ToolSetupRunV1:
     """Reconcile a recovered waiting run under its lock (workflow links, agent id, decided/missing requests)."""
 
     if run.status != RUN_WAITING:
         return run
-    if not await _holds_custody_for_recovery(agent, run.task_id, run.run_id):
+    if check_custody and not await _holds_custody_for_recovery(agent, run.task_id, run.run_id):
         return run
     denied_requests: list[AccessRequestV1] = []
     async with _lock(agent, run.run_id):
@@ -1421,7 +1423,7 @@ async def _recover_loaded_run(
         return run, await _resume_missing_run(agent, task_id, run_id, wake=wake)
     if not at_start and _changed_recently(run):
         return run, False
-    run = await _reconcile_recovered_run(agent, run)
+    run = await _reconcile_recovered_run(agent, run, check_custody=False)
     run = await _announce_workflow_if_needed(agent, run)
     step = _recovery_step(agent, blocker, run)
     if step is None:
@@ -1487,7 +1489,7 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
             exc_info=exc,
         )
         return 0
-    if resumed and stage[0] != RECOVER_NOT_FOUND and run is not None:
+    if resumed and stage[0] == RECOVER_RESUME and run is not None:
         logger.warning(
             "Found a setup run that ended without resuming its task; resumed it. event=tool_setup_run_recovered "
             "run_id=%s task_id=%s status=%s why=not_resumed",

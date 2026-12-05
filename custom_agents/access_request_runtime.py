@@ -471,7 +471,14 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
 
 
 async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -> int:
-    """Point one waiting task's requests here; resume it when all are decided or missing (1 if resumed)."""
+    """Point one waiting task's requests here; resume it when all are decided or missing (1 if resumed).
+
+    Checks persisted task custody before rebinding so a stale holder skips tasks
+    another agent took over or released. Because custody lives in the runtime
+    state store while access requests live in the access store, the check and
+    rebind cannot share a single transaction; that few-millisecond cross-store
+    window is accepted.
+    """
 
     from custom_agents.task_custody import holds_task_custody
 

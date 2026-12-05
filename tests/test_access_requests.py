@@ -1222,8 +1222,9 @@ def test_custody_move_predicate_and_superseded_key_for_access_and_change(request
         is False
     )
 
-    # CHANGE requests match by change_kind and plan_digest (plus target/level/task/person/agent_type),
-    # ignoring requester_agent_id and change_id so only the re-staged plan replaces its own withdrawn card.
+    # CHANGE requests match by change_kind (plus target/level/task/person/agent_type),
+    # ignoring requester_agent_id, change_id, and plan_digest because a new holder
+    # must re-stage a new plan with a new change_id and plan_digest.
     change_target, change_level = requests.change_target("runtime_settings")
     proposal_a = ChangeProposalV1(
         change_id="chg-a",
@@ -1247,7 +1248,7 @@ def test_custody_move_predicate_and_superseded_key_for_access_and_change(request
         title="Update settings A",
         summary="Change A re-staged",
         effect=("Applies runtime settings A",),
-        plan_digest="digest-a",
+        plan_digest="digest-a-restaged",
     )
     other_target, other_level = requests.change_target("team_skill_install")
     proposal_other = ChangeProposalV1(
@@ -1296,10 +1297,10 @@ def test_custody_move_predicate_and_superseded_key_for_access_and_change(request
     assert is_custody_move_withdrawal(withdrawn_change_a) is True
     change_key = SupersededAccessKey.from_request(repl_change)
     assert change_key is not None
-    # F8: a re-staged change matches the withdrawn plan with the same plan_digest (even with a new change_id),
-    # and does NOT match a different plan of the same kind or a different kind.
+    # A re-staged change (new change_id and plan_digest) matches withdrawn changes of the same kind/target/level
+    # (one-for-one swap is enforced on the workflow step), and never matches a different kind or ACCESS request.
     assert change_key.matches_withdrawn(withdrawn_change_a) is True
-    assert change_key.matches_withdrawn(withdrawn_change_b) is False
+    assert change_key.matches_withdrawn(withdrawn_change_b) is True
     assert change_key.matches_withdrawn(withdrawn_other_kind) is False
     assert change_key.matches_withdrawn(base_access) is False
     assert access_key.matches_withdrawn(withdrawn_change_a) is False
@@ -1359,7 +1360,6 @@ def test_submit_change_already_held_clears_superseded_key(requests: AccessReques
     key = seen_keys[0]
     assert key.kind is AccessRequestKind.CHANGE
     assert key.change_kind == "model_choice"
-    assert key.plan_digest == "digest-mc"
     assert key.task_id == "task-mc-held"
     assert key.target == target
     assert key.level is level

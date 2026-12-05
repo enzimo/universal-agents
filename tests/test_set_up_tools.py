@@ -2990,3 +2990,51 @@ async def test_f4_set_up_tools_transient_link_failure_transfers_and_relinks_step
     assert wf_svc.progress(wf_done, WorkflowProgressV2(step_id=WORK_STEP_ID, state="running", summary="Go")).step(
         WORK_STEP_ID
     ).state is WorkflowStepState.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_c15_setup_run_recovery_advance_skips_not_resumed_warning_and_checks_custody_once(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """C15: advancing a waiting run on recovery checks custody once and never logs why=not_resumed."""
+
+    import logging
+
+    from custom_agents import task_custody, tool_setup_run_runtime
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import RUN_WAITING
+    from tests.access_workflow_support import OWNER
+    from tests.tool_setup_run_support import people_side
+
+    lead = lead_agent(tmp_path / "c15")
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+    broker_states(
+        monkeypatch,
+        {GITHUB: {"sign_in": {"state": "signed_in", "account": "octocat"}, "team_sign_in_app": "not_needed"}},
+    )
+    _tc, wait = start(lead, [GITHUB], purpose="read github")
+    await pause_turn(lead, wait)
+    run = the_run(lead)
+    assert run.status == RUN_WAITING
+    reqs = store(lead).list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert len(reqs) == 1
+    # Decide in the access store without triggering on_access_decided so recovery must reconcile and advance.
+    people_side(lead).decide(reqs[0].request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert run_repository(lead).get(run.run_id).status == RUN_WAITING
+
+    real_holds = task_custody.holds_task_custody
+    custody_calls = {"n": 0}
+
+    def _counting_holds(agent_arg, task_id_arg):
+        custody_calls["n"] += 1
+        return real_holds(agent_arg, task_id_arg)
+
+    monkeypatch.setattr(task_custody, "holds_task_custody", _counting_holds)
+    with caplog.at_level(logging.WARNING, logger="custom_agents.tool_setup_run_runtime"):
+        resumed = await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=10_000.0, at_start=True)
+
+    assert resumed == 1
+    assert custody_calls["n"] == 1
+    assert any("event=tool_setup_run_advanced_on_recovery" in rec.message for rec in caplog.records)
+    assert not any("why=not_resumed" in rec.message for rec in caplog.records)

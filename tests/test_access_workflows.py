@@ -1827,128 +1827,175 @@ def test_custody_move_replaces_access_request_completes_on_approve_closes_on_den
     assert rec4.step("research").request_ids == (r1_den.request.request_id,)
 
 
-def test_custody_move_replaces_change_requests_by_plan_digest_and_clears_when_already_held(tmp_path: Path) -> None:
-    """F8 & A1: re-staged CHANGE replaces only the matching plan_digest; other same-kind withdrawn plans stay task_moved."""
+def test_custody_move_restaged_change_swaps_with_new_change_id_and_digest(tmp_path: Path) -> None:
+    """C14 & A1: a new holder's real re-staged CHANGE (new change_id and plan_digest) replaces the withdrawn card."""
+
+    from datetime import datetime, timezone
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents.access_workflows import OUTCOME_PENDING
+
+    def _move_to_new_holder(root: Path, old_agent, task_id: str, ctx):
+        access_runtime.withdraw_waiting_requests(old_agent, task_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+        old_agent.task_manager.runtime_state_store.clear_task_runtime(old_agent.id)
+        return make_agent(root, agent_id=f"agent-{task_id}-new", task_id=task_id, signed=ctx)
+
+    # Approve path: re-stage gets a new change_id and new plan_digest, swaps old card out, and completes on approve+apply.
+    ctx_a = signed_context()
+    root_a = tmp_path / "approve"
+    lead_old = make_agent(root_a, agent_id="agent-task-lead-chg-approve-old", task_id="task-lead-chg-approve", signed=ctx_a)
+    specialists = StagedChanges("agent_definition", "specialist_custody_")
+    flow = publish(lead_old, key="custody-chg-approve")
+    progress(lead_old, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead_old, flow["workflow_id"], "specialist", "running")
+    r1 = ask_change(lead_old, specialists, "crawler-old")
+    assert r1 is not None and r1.requester_agent_id == lead_old.id
+    assert workflow(lead_old, flow["workflow_id"]).step("specialist").request_ids == (r1.request_id,)
+
+    lead_new = _move_to_new_holder(root_a, lead_old, "task-lead-chg-approve", ctx_a)
+    r2 = ask_change(lead_new, specialists, "crawler-restaged")
+    assert r2 is not None and r2.requester_agent_id == lead_new.id
+    assert r2.change is not None and r1.change is not None
+    assert r2.change.change_id != r1.change.change_id
+    assert r2.change.plan_digest != r1.change.plan_digest
+
+    service = workflow_service_for(lead_new)
+    rec = workflow(lead_new, flow["workflow_id"])
+    assert rec.step("specialist").request_ids == (r2.request_id,)
+    ev = next(item for item in service.evidence(rec) if item["step_id"] == "specialist")
+    assert [(r["request_id"], r["outcome"]) for r in ev["requests"]] == [(r2.request_id, OUTCOME_PENDING)]
+    waiting_inbox = service.access_store().list_requests(TEAM, status=AccessRequestStatus.WAITING)
+    assert [r.request_id for r in waiting_inbox] == [r2.request_id]
+
+    people_side(lead_new).decide(r2.request_id, OWNER, AccessReviewChoice.APPROVE)
+    service.access_store().claim_change(r2.request_id, at=datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc))
+    done = progress(lead_new, flow["workflow_id"], "specialist", "complete", "Specialist created")
+    assert "workflow_id" in done, done
+    assert workflow(lead_new, flow["workflow_id"]).step("specialist").request_ids == (r2.request_id,)
+
+    # Deny path: denying the re-staged replacement closes the step.
+    ctx_d = signed_context()
+    root_d = tmp_path / "deny"
+    lead_old_d = make_agent(root_d, agent_id="agent-task-lead-chg-deny-old", task_id="task-lead-chg-deny", signed=ctx_d)
+    specialists_d = StagedChanges("agent_definition", "specialist_custody_deny_")
+    flow_d = publish(lead_old_d, key="custody-chg-deny")
+    progress(lead_old_d, flow_d["workflow_id"], "account", "complete", "Linked")
+    progress(lead_old_d, flow_d["workflow_id"], "specialist", "running")
+    r1_d = ask_change(lead_old_d, specialists_d, "crawler-old")
+    assert r1_d is not None
+    lead_new_d = _move_to_new_holder(root_d, lead_old_d, "task-lead-chg-deny", ctx_d)
+    r2_d = ask_change(lead_new_d, specialists_d, "crawler-restaged")
+    assert r2_d is not None and r2_d.change is not None and r1_d.change is not None
+    assert r2_d.change.plan_digest != r1_d.change.plan_digest
+    people_side(lead_new_d).decide(r2_d.request_id, OWNER, AccessReviewChoice.DENY)
+    wf_d = workflow_service_for(lead_new_d)
+    wf_d.record_denial(flow_d["workflow_id"], r2_d.request_id)
+    rec_d = workflow(lead_new_d, flow_d["workflow_id"])
+    assert rec_d.step("specialist").blocked_by_person is True
+    assert rec_d.step("specialist").request_ids == (r2_d.request_id,)
+
+
+def test_custody_move_replaces_change_requests_one_for_one_and_clears_one_when_already_held(tmp_path: Path) -> None:
+    """C14 & F8: each re-staged CHANGE or already-held clear replaces only the oldest unreplaced withdrawn change."""
 
     from datetime import datetime, timezone
 
     from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, SupersededAccessKey
-    from custom_agents.access_workflows import OUTCOME_PENDING, OUTCOME_TASK_MOVED
-    from custom_messages.contracts.access_v2 import (
-        AccessRequestKind,
-        AccessRequestV1,
-        ChangeProposalV1,
-        SubjectKind,
-        SubjectRefV1,
-    )
+    from custom_agents.access_workflows import OUTCOME_PENDING, OUTCOME_TASK_MOVED, review_label
 
-    lead = make_agent(tmp_path, task_id="task-lead-chg")
-    flow = publish(lead, key="custody-chg")
-    progress(lead, flow["workflow_id"], "account", "complete", "Linked")
-    progress(lead, flow["workflow_id"], "specialist", "running")
-    ctx_id = _ctx_id(lead, "task-lead-chg")
-    service = workflow_service_for(lead)
-    store = service.access_store()
+    def _start_old_with_clock(root: Path, task_id: str):
+        ctx = signed_context()
+        old = make_agent(root, agent_id=f"agent-{task_id}-old", task_id=task_id, signed=ctx)
+        ticks = iter(datetime(2026, 12, 4, 0, 0, sec, tzinfo=timezone.utc) for sec in range(1, 30))
+        access_runtime.runtime_access(old).service.clock = lambda: next(ticks)
+        return old, ctx
 
-    def _chg_req(
-        request_id: str,
-        *,
-        agent_id: str,
-        change_id: str,
-        digest_char: str,
-        kind: str = "agent_definition",
-        target_id: str = "fn:agents#create",
-        status: AccessRequestStatus = AccessRequestStatus.WAITING,
-    ) -> AccessRequestV1:
-        return AccessRequestV1(
-            request_id=request_id,
-            team_id=TEAM,
-            kind=AccessRequestKind.CHANGE,
-            requester_agent_id=agent_id,
-            requester_agent_type="TeamArchitect",
-            person_id=OWNER.person_id,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
-            target=TargetRefV1(kind=TargetKind.OPERATION, id=target_id),
-            level=AccessLevel.FULL,
-            reason="Stage change",
-            task_id="task-lead-chg",
-            work_id="ctx-work",
-            status=status,
-            change=ChangeProposalV1(
-                kind=kind,
-                change_id=change_id,
-                plan_digest=digest_char * 64,
-                title=f"Change {change_id}",
-                summary="Summary",
-                effect=("Effect",),
-            ),
-            created_at_utc=datetime(2026, 12, 4, tzinfo=timezone.utc),
-        )
+    def _move_to_new_holder(root: Path, old_agent, task_id: str, ctx):
+        access_runtime.withdraw_waiting_requests(old_agent, task_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+        old_agent.task_manager.runtime_state_store.clear_task_runtime(old_agent.id)
+        return make_agent(root, agent_id=f"agent-{task_id}-new", task_id=task_id, signed=ctx)
 
-    # Two custody-withdrawn changes of the same kind (different change_id and plan_digest) sit on the step.
-    old_a = _chg_req("req-chg-a", agent_id="lead-old", change_id="chg-a", digest_char="a")
-    old_b = _chg_req("req-chg-b", agent_id="lead-old", change_id="chg-b", digest_char="b")
-    for req in (old_a, old_b):
-        store.create_request(req)
-        service.link_request(req, context_id=ctx_id)
-        store.finish_request(
-            req.model_copy(
-                update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
-            )
-        )
+    # Case 1: two withdrawn changes on one step; new holder re-stages ONE -> oldest replaced, second stays task_moved.
+    root_1 = tmp_path / "one_of_two"
+    lead_old, ctx_1 = _start_old_with_clock(root_1, "task-lead-chg-1of2")
+    specialists = StagedChanges("agent_definition", "specialist_1of2_")
+    flow = publish(lead_old, key="custody-chg-1of2")
+    progress(lead_old, flow["workflow_id"], "account", "complete", "Linked")
+    progress(lead_old, flow["workflow_id"], "specialist", "running")
+    old_a = ask_change(lead_old, specialists, "spec-a")
+    old_b = ask_change(lead_old, specialists, "spec-b")
+    assert old_a is not None and old_b is not None
+    assert workflow(lead_old, flow["workflow_id"]).step("specialist").request_ids == (old_a.request_id, old_b.request_id)
 
-    # New holder re-stages plan A (new change_id, same plan_digest) -> replaces ONLY old_a, keeping old_b visible as task_moved.
-    new_a = _chg_req("req-chg-a-new", agent_id="lead-new", change_id="chg-a-restaged", digest_char="a")
-    store.create_request(new_a)
-    service.link_request(new_a, context_id=ctx_id)
-    rec = workflow(lead, flow["workflow_id"])
+    lead_new = _move_to_new_holder(root_1, lead_old, "task-lead-chg-1of2", ctx_1)
+    new_a = ask_change(lead_new, specialists, "spec-a-restaged")
+    assert new_a is not None and new_a.change is not None and old_a.change is not None
+    assert new_a.change.change_id != old_a.change.change_id
+    assert new_a.change.plan_digest != old_a.change.plan_digest
+
+    service = workflow_service_for(lead_new)
+    rec = workflow(lead_new, flow["workflow_id"])
     assert rec.step("specialist").request_ids == (old_b.request_id, new_a.request_id)
     ev = next(item for item in service.evidence(rec) if item["step_id"] == "specialist")
     assert [(r["request_id"], r["outcome"]) for r in ev["requests"]] == [
         (old_b.request_id, OUTCOME_TASK_MOVED),
         (new_a.request_id, OUTCOME_PENDING),
     ]
+    assert review_label(ev) == "Waiting for 1 decision(s); 0 of 1 approved"
 
     # Approve and apply new_a -> step completes cleanly (stripping unreplaced task_moved old_b).
-    store.finish_request(
-        new_a.model_copy(
-            update={
-                "status": AccessRequestStatus.GRANTED,
-                "applied_at_utc": datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc),
-            }
-        )
-    )
-    done = progress(lead, flow["workflow_id"], "specialist", "complete", "Specialist created")
+    people_side(lead_new).decide(new_a.request_id, OWNER, AccessReviewChoice.APPROVE)
+    service.access_store().claim_change(new_a.request_id, at=datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc))
+    done = progress(lead_new, flow["workflow_id"], "specialist", "complete", "Specialist created")
     assert "workflow_id" in done, done
-    rec_done = workflow(lead, flow["workflow_id"])
-    assert rec_done.step("specialist").request_ids == (new_a.request_id,)
+    assert workflow(lead_new, flow["workflow_id"]).step("specialist").request_ids == (new_a.request_id,)
 
-    # Clear_superseded_access on a custody-moved CHANGE key removes the stale id and formats the event cleanly.
-    lead_clr = make_agent(tmp_path / "clr", task_id="task-lead-chg-clr")
-    flow_clr = publish(lead_clr, key="custody-chg-clr")
-    progress(lead_clr, flow_clr["workflow_id"], "account", "complete", "Linked")
-    progress(lead_clr, flow_clr["workflow_id"], "specialist", "running")
-    ctx_clr = _ctx_id(lead_clr, "task-lead-chg-clr")
-    svc_clr = workflow_service_for(lead_clr)
-    store_clr = svc_clr.access_store()
+    # Case 2: re-staging a second change replaces the remaining withdrawn change (old_2) in order.
+    root_2 = tmp_path / "two_of_two"
+    lead_old2, ctx_2 = _start_old_with_clock(root_2, "task-lead-chg-2of2")
+    specialists2 = StagedChanges("agent_definition", "specialist_2of2_")
+    flow2 = publish(lead_old2, key="custody-chg-2of2")
+    progress(lead_old2, flow2["workflow_id"], "account", "complete", "Linked")
+    progress(lead_old2, flow2["workflow_id"], "specialist", "running")
+    old_1 = ask_change(lead_old2, specialists2, "spec-1")
+    old_2 = ask_change(lead_old2, specialists2, "spec-2")
+    assert old_1 is not None and old_2 is not None
+    lead_new2 = _move_to_new_holder(root_2, lead_old2, "task-lead-chg-2of2", ctx_2)
+    new_1 = ask_change(lead_new2, specialists2, "spec-1-restaged")
+    assert new_1 is not None
+    assert workflow(lead_new2, flow2["workflow_id"]).step("specialist").request_ids == (old_2.request_id, new_1.request_id)
+    new_2 = ask_change(lead_new2, specialists2, "spec-2-restaged")
+    assert new_2 is not None
+    assert workflow(lead_new2, flow2["workflow_id"]).step("specialist").request_ids == (new_1.request_id, new_2.request_id)
 
-    stale_chg = _chg_req("req-chg-stale", agent_id="lead-old", change_id="chg-stale", digest_char="d").model_copy(
-        update={"task_id": "task-lead-chg-clr"}
-    )
-    store_clr.create_request(stale_chg)
-    svc_clr.link_request(stale_chg, context_id=ctx_clr)
-    store_clr.finish_request(
-        stale_chg.model_copy(
-            update={"status": AccessRequestStatus.WITHDRAWN, "decision_note": CUSTODY_MOVE_WITHDRAWAL_REASON}
-        )
-    )
-    key = SupersededAccessKey.from_request(stale_chg)
+    # Case 3: already-held clear_superseded_access removes only ONE matching withdrawn change (oldest first).
+    root_clr = tmp_path / "clr"
+    lead_clr_old, ctx_clr_signed = _start_old_with_clock(root_clr, "task-lead-chg-clr")
+    specialists_clr = StagedChanges("agent_definition", "specialist_clr_")
+    flow_clr = publish(lead_clr_old, key="custody-chg-clr")
+    progress(lead_clr_old, flow_clr["workflow_id"], "account", "complete", "Linked")
+    progress(lead_clr_old, flow_clr["workflow_id"], "specialist", "running")
+    stale_1 = ask_change(lead_clr_old, specialists_clr, "stale-1")
+    stale_2 = ask_change(lead_clr_old, specialists_clr, "stale-2")
+    assert stale_1 is not None and stale_2 is not None
+    lead_clr_new = _move_to_new_holder(root_clr, lead_clr_old, "task-lead-chg-clr", ctx_clr_signed)
+
+    ctx_clr = _ctx_id(lead_clr_new, "task-lead-chg-clr")
+    svc_clr = workflow_service_for(lead_clr_new)
+    key = SupersededAccessKey.from_request(stale_1)
     assert key is not None
     svc_clr.clear_superseded_access(key, context_id=ctx_clr)
-    rec_clr = workflow(lead_clr, flow_clr["workflow_id"])
-    assert rec_clr.step("specialist").request_ids == ()
+    rec_after_first = workflow(lead_clr_new, flow_clr["workflow_id"])
+    assert rec_after_first.step("specialist").request_ids == (stale_2.request_id,)
+    ev_after_first = next(item for item in svc_clr.evidence(rec_after_first) if item["step_id"] == "specialist")
+    assert [(r["request_id"], r["outcome"]) for r in ev_after_first["requests"]] == [
+        (stale_2.request_id, OUTCOME_TASK_MOVED),
+    ]
     events = svc_clr.repository.events(flow_clr["workflow_id"], newest_first=True)
-    assert any("agent_definition change (fn:agents#create)" in ev.message for ev in events)
+    assert any(f"agent_definition change ({key.target.id})" in ev.message for ev in events)
+
+    svc_clr.clear_superseded_access(key, context_id=ctx_clr)
+    assert workflow(lead_clr_new, flow_clr["workflow_id"]).step("specialist").request_ids == ()
 
 
 def test_unreplaced_custody_move_shows_task_moved_hides_beside_live_match_and_allows_completion(

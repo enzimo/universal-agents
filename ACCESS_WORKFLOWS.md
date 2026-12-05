@@ -190,11 +190,14 @@ When a task moves to another agent while waiting on an access or staged-change
 request, the previous agent withdraws its waiting request, noting that the task
 moved, so only one live card stays in the Inbox (guarded so a late release
 cannot withdraw a request already taken over by the new agent). When the new
-agent asks again for the same access or the same staged change plan, the
+agent asks again for the same access or the same kind of staged change, the
 replacement request takes the old one's place on the open workflow step (or
 clears the stale card if the access is already held), including re-attaching
 open steps in `set_up_tools` and closing unneeded leftover steps when an
-earlier setup run stopped from that move. The step completes when the
+earlier setup run stopped from that move. For staged changes, each new request
+(or held-access clear) replaces at most one oldest unreplaced withdrawn change
+of that kind, so any other withdrawn change of that kind stays visible as moved.
+The step completes when the
 replacement is approved (and applied, for a change) and closes when it is
 denied. If the new agent never asks again, the open step shows **Withdrawn: the
 task moved to another agent** (and any earlier chat card says the task moved to

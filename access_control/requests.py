@@ -290,17 +290,20 @@ class SupersededAccessKey:
     ACCESS only) and custody-move withdrawals (``is_custody_move_withdrawal``,
     ACCESS and CHANGE) by ``team_id``, ``task_id``, ``person_id``,
     ``requester_agent_type``, ``kind``, ``target``, ``level``, ``hand_on``,
-    ``change_kind``, and ``plan_digest`` — never ``requester_agent_id``.
+    and ``change_kind`` — never ``requester_agent_id``, ``change_id``, or
+    ``plan_digest``.
 
     - ``hand_on`` equality applies to both crash-retry and custody-move matches
       (always ``False`` for workers and CHANGE requests), so a narrower
       ``hand_on=False`` request on a team-lead task never silently replaces a
       ``hand_on=True`` request.
-    - For ``CHANGE`` requests, matching is by ``change_kind`` and
-      ``plan_digest`` (plus the catalog target ``tool#operation`` and level),
-      ignoring ``change_id`` and ``requester_agent_id``: only the staged plan
-      asked for again replaces its earlier withdrawn card, leaving other
-      withdrawn plans of the same kind visible as ``task_moved``.
+    - For ``CHANGE`` requests, a new holder cannot apply the previous holder's
+      staged plan and must re-stage (producing a new ``change_id`` and
+      ``plan_digest``), so matching is by ``change_kind`` plus the catalog
+      target (``tool#operation``) and level. Workflow linking and already-held
+      clearing then replace at most one matching withdrawn change per request
+      (the oldest still unreplaced), leaving any other withdrawn change of that
+      kind visible as ``task_moved``.
     """
 
     team_id: str
@@ -312,7 +315,6 @@ class SupersededAccessKey:
     hand_on: bool
     kind: AccessRequestKind = AccessRequestKind.ACCESS
     change_kind: str | None = None
-    plan_digest: str | None = None
 
     @classmethod
     def from_request(cls, request: AccessRequestV1) -> SupersededAccessKey | None:
@@ -320,12 +322,10 @@ class SupersededAccessKey:
             return None
         if request.kind is AccessRequestKind.ACCESS:
             change_kind = None
-            plan_digest = None
         elif request.kind is AccessRequestKind.CHANGE:
-            if request.change is None or not request.change.kind or not request.change.plan_digest:
+            if request.change is None or not request.change.kind:
                 return None
             change_kind = request.change.kind
-            plan_digest = request.change.plan_digest
         else:
             return None
         return cls(
@@ -338,7 +338,6 @@ class SupersededAccessKey:
             hand_on=request.hand_on,
             kind=request.kind,
             change_kind=change_kind,
-            plan_digest=plan_digest,
         )
 
     def matches_withdrawn(self, candidate: AccessRequestV1 | None) -> bool:
@@ -349,7 +348,6 @@ class SupersededAccessKey:
         ):
             return False
         candidate_change_kind = candidate.change.kind if candidate.change is not None else None
-        candidate_plan_digest = candidate.change.plan_digest if candidate.change is not None else None
         return (
             candidate.kind is self.kind
             and candidate.team_id == self.team_id
@@ -360,7 +358,6 @@ class SupersededAccessKey:
             and candidate.level is self.level
             and candidate.hand_on == self.hand_on
             and candidate_change_kind == self.change_kind
-            and candidate_plan_digest == self.plan_digest
         )
 
 
@@ -1298,7 +1295,6 @@ class AccessRequests:
                         hand_on=False,
                         kind=AccessRequestKind.CHANGE,
                         change_kind=proposal.kind,
-                        plan_digest=proposal.plan_digest,
                     )
                 )
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)

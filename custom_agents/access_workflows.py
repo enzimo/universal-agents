@@ -24,20 +24,23 @@ when it is linked (such as a retry that rebinds it or setup-run recovery)
 closes its step if it was denied, and is recorded as a person's approval if a
 person granted it; withdrawn requests are not linked. When a retry or task
 custody move replaces a superseded or custody-moved withdrawn access or change
-request with a new one (matching change plans by ``plan_digest``), linking the
-replacement swaps the withdrawn id out of
+request with a new one (for staged changes, matching by change kind, target,
+and level and replacing at most one oldest unreplaced withdrawn change per
+request), linking the replacement swaps the withdrawn id out of
 its open step (or unassigned list) in the same save based on durable
 access-store state so a crash or transient store failure between withdrawal and
 linking self-heals when the new holder asks again. When a retry or new holder
 finds the access is already held and does not open a replacement,
 ``clear_superseded_access`` removes the matching withdrawn id from its open
-step. Even if a watcher call fails once with no later retry, completion checks
+step (at most one oldest matching withdrawn change for staged changes). Even if a watcher call fails once with no later retry, completion checks
 skip owner-matched superseded and custody-move withdrawals (and completion
 strips them in the same save). While a custody-move withdrawal has not been
-replaced on an open step (for example, the new holder never asks again), step
+replaced on an open step (for example, the new holder never asks again or
+re-stages only one of two withdrawn changes of the same kind), step
 evidence keeps it visible as ``task_moved`` (``CUSTODY_MOVE_WITHDRAWAL_CODE``)
-with a clear task-moved label on open steps and no Inbox link (hiding it on
-read if a matching live request already shares the step); unrelated withdrawals
+with a clear task-moved label on open steps and no Inbox link (hiding an
+``ACCESS`` withdrawal on read if a matching live request already shares the
+step); unrelated withdrawals
 such as ended tasks or a person's withdrawal continue to block completion.
 
 Denials. When a person denies a request linked to a step, the step is closed
@@ -790,13 +793,15 @@ class AccessWorkflowService:
                 closed.append(step)
         return closed
 
-    def _superseded_request_ids(self, key: SupersededAccessKey | None) -> frozenset[str]:
+    def _superseded_request_ids(self, key: SupersededAccessKey | None) -> tuple[str, ...]:
+        """Matching superseded or custody-move withdrawn request ids, oldest first."""
+
         if key is None:
-            return frozenset()
+            return ()
         withdrawn = self.access_store().withdrawn_for_task(
             key.team_id, key.task_id, agent_type=key.requester_agent_type
         )
-        return frozenset(item.request_id for item in withdrawn if key.matches_withdrawn(item))
+        return tuple(item.request_id for item in withdrawn if key.matches_withdrawn(item))
 
     def link_request(self, request: AccessRequestV1, *, context_id: str | None) -> None:
         """Show a stored request on its open step (see the module docstring)."""
@@ -821,16 +826,56 @@ class AccessWorkflowService:
                     )
 
     @staticmethod
-    def _strip_superseded(
-        request_ids: tuple[str, ...], superseded_ids: frozenset[str]
+    def _strip_one_superseded(
+        request_ids: tuple[str, ...], superseded_ids: tuple[str, ...] | frozenset[str]
     ) -> tuple[str, ...] | None:
-        if not superseded_ids or not request_ids or not any(rid in superseded_ids for rid in request_ids):
+        present = frozenset(request_ids)
+        victim = next((rid for rid in superseded_ids if rid in present), None)
+        if victim is None:
             return None
-        return tuple(rid for rid in request_ids if rid not in superseded_ids)
+        return tuple(rid for rid in request_ids if rid != victim)
+
+    @classmethod
+    def _strip_superseded(
+        cls,
+        request_ids: tuple[str, ...],
+        superseded_ids: tuple[str, ...] | frozenset[str],
+        *,
+        one_only: bool = False,
+    ) -> tuple[str, ...] | None:
+        if not superseded_ids or not request_ids:
+            return None
+        if one_only:
+            return cls._strip_one_superseded(request_ids, superseded_ids)
+        superseded_set = frozenset(superseded_ids)
+        if not any(rid in superseded_set for rid in request_ids):
+            return None
+        return tuple(rid for rid in request_ids if rid not in superseded_set)
+
+    @staticmethod
+    def _open_covering_steps(record: AccessWorkflowV2, request: AccessRequestV1) -> list[WorkflowStepV2]:
+        return [
+            step
+            for step in record.steps
+            if step.state in OPEN_STEP_STATES and not step.blocked_by_person and step.covers(request)
+        ]
+
+    @staticmethod
+    def _oldest_present_superseded(
+        record: AccessWorkflowV2, superseded_ids: tuple[str, ...]
+    ) -> tuple[str, ...]:
+        """At most the oldest matching withdrawn id still present on an open step or unassigned list."""
+
+        present = set(record.unassigned_request_ids)
+        for step in record.steps:
+            if step.state in OPEN_STEP_STATES and not step.blocked_by_person:
+                present.update(step.request_ids)
+        victim = next((rid for rid in superseded_ids if rid in present), None)
+        return (victim,) if victim is not None else ()
 
     @classmethod
     def _strip_superseded_step(
-        cls, step: WorkflowStepV2, superseded_ids: frozenset[str]
+        cls, step: WorkflowStepV2, superseded_ids: tuple[str, ...] | frozenset[str]
     ) -> WorkflowStepV2 | None:
         if step.state not in OPEN_STEP_STATES or step.blocked_by_person:
             return None
@@ -841,17 +886,21 @@ class AccessWorkflowService:
 
     @classmethod
     def _target_step_for_link(
-        cls, candidates: list[WorkflowStepV2], superseded_ids: frozenset[str]
+        cls,
+        candidates: list[WorkflowStepV2],
+        superseded_ids: tuple[str, ...],
+        *,
+        one_only: bool = False,
     ) -> tuple[WorkflowStepV2, tuple[str, ...], bool] | None:
         if len(candidates) == 1:
             step = candidates[0]
-            kept = cls._strip_superseded(step.request_ids, superseded_ids)
+            kept = cls._strip_superseded(step.request_ids, superseded_ids, one_only=one_only)
             return step, (kept if kept is not None else step.request_ids), kept is not None
         if len(candidates) > 1 and superseded_ids:
             matched = [
                 (step, kept, True)
                 for step in candidates
-                if (kept := cls._strip_superseded(step.request_ids, superseded_ids)) is not None
+                if (kept := cls._strip_superseded(step.request_ids, superseded_ids, one_only=one_only)) is not None
             ]
             if len(matched) == 1:
                 return matched[0]
@@ -869,32 +918,36 @@ class AccessWorkflowService:
         workflow_id: str,
         request: AccessRequestV1,
         *,
-        superseded_ids: frozenset[str] | None = None,
+        superseded_ids: tuple[str, ...] | None = None,
     ) -> None:
         record = self.repository.get(workflow_id)
         if record is None or record.terminal or request.status is AccessRequestStatus.WITHDRAWN:
             return
         if self._already_recorded(record, request):
             return
+        one_only = request.kind is AccessRequestKind.CHANGE
         resolved_superseded = (
             self._superseded_request_ids(SupersededAccessKey.from_request(request))
             if superseded_ids is None
             else superseded_ids
         )
-        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, resolved_superseded)
-        candidates = [
-            step
-            for step in record.steps
-            if step.state in OPEN_STEP_STATES and not step.blocked_by_person and step.covers(request)
-        ]
+        candidates = self._open_covering_steps(record, request)
         who = f"{request.requester_agent_type}'s request" if request.task_id != record.source_task_id else "A request"
-        selected = self._target_step_for_link(candidates, resolved_superseded)
+        selected = self._target_step_for_link(candidates, resolved_superseded, one_only=one_only)
         if selected is None or len(selected[1]) >= MAX_STEP_REQUESTS:
+            kept_unassigned = self._strip_superseded(
+                record.unassigned_request_ids, resolved_superseded, one_only=one_only
+            )
             self._keep_unassigned(
                 record, request, candidates=len(candidates), who=who, base_unassigned=kept_unassigned
             )
             return
         step, kept_step_ids, superseded = selected
+        kept_unassigned = (
+            None
+            if one_only and superseded
+            else self._strip_superseded(record.unassigned_request_ids, resolved_superseded, one_only=one_only)
+        )
         base_step = step.model_copy(update={"request_ids": kept_step_ids}) if superseded else step
         changed, event = _linked_step_and_event(
             record.workflow_id, base_step, request, who=who, superseded=superseded
@@ -934,18 +987,23 @@ class AccessWorkflowService:
         workflow_id: str,
         key: SupersededAccessKey,
         *,
-        superseded_ids: frozenset[str] | None = None,
+        superseded_ids: tuple[str, ...] | None = None,
     ) -> None:
         record = self.repository.get(workflow_id)
         if record is None or record.terminal:
             return
         resolved_superseded = self._superseded_request_ids(key) if superseded_ids is None else superseded_ids
+        target_ids = (
+            self._oldest_present_superseded(record, resolved_superseded)
+            if key.kind is AccessRequestKind.CHANGE
+            else resolved_superseded
+        )
         updated_by_id = {
             step.step_id: updated
             for step in record.steps
-            if (updated := self._strip_superseded_step(step, resolved_superseded)) is not None
+            if (updated := self._strip_superseded_step(step, target_ids)) is not None
         }
-        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, resolved_superseded)
+        kept_unassigned = self._strip_superseded(record.unassigned_request_ids, target_ids)
         if not updated_by_id and kept_unassigned is None:
             return
         steps = tuple(updated_by_id.get(step.step_id, step) for step in record.steps)
@@ -1083,10 +1141,14 @@ class AccessWorkflowService:
     ) -> list[dict[str, Any]]:
         store = self.access_store()
         loaded = [(request_id, store.get_request(request_id)) for request_id in request_ids]
+        # Only ACCESS requests hide a matching custody-move withdrawal on read:
+        # CHANGE requests replace one-for-one at link time so other unreplaced
+        # withdrawn changes of the same kind stay visible as ``task_moved``.
         live_keys = [
             key
             for _rid, req in loaded
             if req is not None
+            and req.kind is AccessRequestKind.ACCESS
             and req.team_id == record.team_id
             and req.person_id == record.owner_person_id
             and req.status is not AccessRequestStatus.WITHDRAWN
