@@ -1442,6 +1442,7 @@ async def test_f14_agent_instantiation_service_and_universal_agent_partition_id_
 
     from custom_agents.agent_instantiation_service import AgentInstantiationService
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
 
     cluster = _SignedCluster(tmp_path)
     host = _FakeMessageHost(cluster, "worker-1", credentials_issued=False)
@@ -1474,6 +1475,7 @@ async def test_f14_agent_instantiation_service_and_universal_agent_partition_id_
             tools=[],
             team_id=TEAM,
             workspace_dir=str(tmp_path / "ws1"),
+            task_manager=TaskManager(db_path=str(tmp_path / "ws1.db")),
         )
         assert len(agent.id) <= 32 and AGENT_ID_PATTERN.fullmatch(agent.id)
         assert agent_partition(TEAM, agent.id, PARTITIONS) in owned
@@ -1487,6 +1489,7 @@ async def test_f14_agent_instantiation_service_and_universal_agent_partition_id_
             tools=[],
             team_id=TEAM,
             workspace_dir=str(tmp_path / "ws2"),
+            task_manager=TaskManager(db_path=str(tmp_path / "ws2.db")),
         )
         assert "id" not in early_agent.model_fields_set
         configure_process_host(process)

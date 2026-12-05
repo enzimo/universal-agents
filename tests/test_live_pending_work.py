@@ -55,6 +55,7 @@ def _worker(tmp_path, team_id: str):
             is_team_lead=False,
             skills_enabled=False,
             task_manager=TaskManager(db_path=str(tmp_path / "pending_work.db")),
+            instance_root=str(tmp_path / "instance"),
         )
 
 
@@ -332,6 +333,8 @@ async def test_an_agent_flushes_its_records_before_it_replies(tmp_path, monkeypa
                 is_team_lead=True,
                 skills_enabled=False,
                 task_manager=TaskManager(db_path=database),
+                # Without an instance root the agent would keep its records in the current folder.
+                instance_root=str(tmp_path / "instance"),
             )
             created_streams: list[str] = []
             lead_p1 = None

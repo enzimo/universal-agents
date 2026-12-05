@@ -162,6 +162,7 @@ def _lead(tmp_path: Path, store: ScheduleStore):
             is_team_lead=True,
             task_manager=manager,
             id="agent_lead",
+            instance_root=str(tmp_path / "instance"),
         )
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(return_value=1))
     agent._schedule_store = store

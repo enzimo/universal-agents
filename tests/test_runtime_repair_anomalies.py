@@ -29,6 +29,7 @@ def _make_agent(tmp_path):
             named_agent_type="TeamArchitect",
             is_team_lead=True,
             task_manager=task_manager,
+            instance_root=str(tmp_path / "instance"),
         )
 
 

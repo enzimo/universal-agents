@@ -61,6 +61,7 @@ def test_create_strands_agent_forwards_runtime_config_to_universal_agent(tmp_pat
                 "nats_process_consumer_inactive_threshold_seconds": 77.0,
                 "task_history_db_path": str(tmp_path / "task_history.db"),
                 "storage_sqlite_path": str(tmp_path / "task_history.db"),
+                "instance_root": str(tmp_path / "instance"),
             }
         )
 
@@ -106,6 +107,7 @@ def test_create_strands_agent_rejects_direct_mcp_without_instance_registry(
                 "authorization_config": {"enabled": True},
                 "task_history_db_path": str(tmp_path / "task_history.db"),
                 "storage_sqlite_path": str(tmp_path / "task_history.db"),
+                "instance_root": str(tmp_path / "instance"),
             }
         )
 
@@ -154,6 +156,7 @@ def test_create_strands_agent_omits_optional_permission_surface_when_disabled(tm
                 "authorization_config": {"enabled": False},
                 "task_history_db_path": str(tmp_path / "task_history.db"),
                 "storage_sqlite_path": str(tmp_path / "task_history.db"),
+                "instance_root": str(tmp_path / "instance"),
             }
         )
 
@@ -214,6 +217,7 @@ def test_create_strands_agent_gives_the_team_lead_access_and_planning_tools_when
                 "authorization_config": {"enabled": True},
                 "task_history_db_path": str(tmp_path / "task_history.db"),
                 "storage_sqlite_path": str(tmp_path / "task_history.db"),
+                "instance_root": str(tmp_path / "instance"),
             }
         )
 
@@ -257,6 +261,7 @@ def test_every_agent_gets_the_operators_switch_for_checks_between_requests(tmp_p
         "authorization_config": {"enabled": False},
         "task_history_db_path": str(tmp_path / "task_history.db"),
         "storage_sqlite_path": str(tmp_path / "task_history.db"),
+        "instance_root": str(tmp_path / "instance"),
     }
     if configured is not None:
         config["request_conflict_checks"] = configured
@@ -285,6 +290,7 @@ def test_every_agent_knows_how_long_saved_tool_outputs_are_kept(tmp_path, config
         "authorization_config": {"enabled": False},
         "task_history_db_path": str(tmp_path / "task_history.db"),
         "storage_sqlite_path": str(tmp_path / "task_history.db"),
+        "instance_root": str(tmp_path / "instance"),
     }
     if configured is not None:
         config["output_retention_days"] = configured

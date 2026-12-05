@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import os
+import itertools
 import sys
-import uuid
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -101,6 +101,9 @@ def pytest_runtest_makereport(
         report.sections = []
 
 
+_RTK_HISTORY_NUMBERS = itertools.count(1)
+
+
 @pytest.fixture(scope="session")
 def rtk_history_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("rtk-history")
@@ -118,7 +121,7 @@ def isolate_rtk_tracking_between_tests(monkeypatch: pytest.MonkeyPatch, rtk_hist
     file path, so ``:memory:`` would leave a file of that name in the current folder.
     """
 
-    monkeypatch.setenv("RTK_DB_PATH", str(rtk_history_dir / f"{uuid.uuid4().hex}.db"))
+    monkeypatch.setenv("RTK_DB_PATH", str(rtk_history_dir / f"{next(_RTK_HISTORY_NUMBERS)}.db"))
 
 
 @pytest.fixture(autouse=True)
