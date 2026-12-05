@@ -158,11 +158,22 @@ class _SideResult:
     error: str = ""
 
 
+_GrantPriority = tuple[int, int, int, datetime, datetime, str]
+
+
+@dataclass(frozen=True)
+class _SideRequirement:
+    """One allowed side that must consume one of ``grant_priorities`` one-time grants."""
+
+    default_grant_id: str
+    grant_priorities: tuple[tuple[str, _GrantPriority], ...]
+
+
 @dataclass(frozen=True)
 class _EvaluatedDecision:
     decision: AccessDecisionV1
     to_consume: tuple[str, ...] = ()
-    side_options: tuple[tuple[str, frozenset[str]], ...] = ()
+    side_requirements: tuple[_SideRequirement, ...] = ()
 
 
 def _now() -> datetime:
@@ -784,23 +795,25 @@ class AccessService:
         reusable_grant_ids: frozenset[str],
         evaluated: list[_EvaluatedDecision],
     ) -> _EvaluatedDecision | None:
-        """Evaluate ``checks`` in order, reusing grants already selected in this batch."""
+        """Evaluate ``checks`` in order against external ``reusable_grant_ids`` only.
 
-        batch_reusable = set(reusable_grant_ids)
-        for existing in evaluated:
-            batch_reusable.update(existing.to_consume)
+        Batch-internal picks are NOT added to ``reusable_grant_ids`` so every
+        allowed side that depends on unspent one-time grants records its full
+        matched grant set on ``_EvaluatedDecision.side_requirements`` for
+        ``_minimize_batch_consumption`` to solve as a verified cover.
+        """
+
         for check in checks:
             item = self._evaluate_check(
                 agent=agent,
                 person=person,
                 check=check,
                 task_id=task_id,
-                reusable_grant_ids=frozenset(batch_reusable),
+                reusable_grant_ids=reusable_grant_ids,
             )
             evaluated.append(item)
             if not item.decision.allowed:
                 return item
-            batch_reusable.update(item.to_consume)
         return None
 
     def _has_active_one_time_folder_grant(
@@ -2005,12 +2018,12 @@ class AccessService:
         return self.store.revoke_all(self.team_id, [held.grant_id for held in entry], actor=actor, at=self.clock())
 
 
-def _one_time_grant_priority(grant: GrantV1) -> tuple[int, int, int, datetime, datetime, str]:
+def _one_time_grant_priority(grant: GrantV1) -> _GrantPriority:
     """Deterministic preference order when multiple one-time grants allow one side.
 
     Lower tuple wins: lowest access level first (preserving higher-privilege
     one-time grants), then narrowest target (deepest folder first), then
-    soonest-expiring, then oldest (FIFO), then grant id.
+    soonest-expiring, then oldest (FIFO), then underlying grant id.
     """
 
     folder_depth = -grant.target.id.count("/") if grant.target.kind is TargetKind.FOLDER else 0
@@ -2020,7 +2033,7 @@ def _one_time_grant_priority(grant: GrantV1) -> tuple[int, int, int, datetime, d
         folder_depth,
         grant.expires_at_utc or _FAR_FUTURE,
         grant.created_at_utc,
-        grant.grant_id,
+        underlying_grant_id(grant.grant_id),
     )
 
 
@@ -2032,13 +2045,26 @@ def underlying_grant_id(grant_id: str) -> str:
     return grant_id
 
 
+def _deduplicated_grant_priorities(
+    matched: Sequence[GrantV1],
+) -> tuple[tuple[str, _GrantPriority], ...]:
+    priorities: dict[str, _GrantPriority] = {}
+    for grant in matched:
+        uid = underlying_grant_id(grant.grant_id)
+        prio = _one_time_grant_priority(grant)
+        existing = priorities.get(uid)
+        if existing is None or prio < existing:
+            priorities[uid] = prio
+    return tuple(sorted(priorities.items(), key=lambda pair: pair[1]))
+
+
 def _select_side_grant(
     result: _SideResult,
     grants: list[GrantV1],
     *,
     reusable_grant_ids: frozenset[str] = frozenset(),
-) -> tuple[tuple[str, ...], frozenset[str]]:
-    """Select the one-time grant id to consume for one allowed side, plus all matched one-time ids.
+) -> _SideRequirement | None:
+    """Return the one-time grant requirement for one allowed side, or ``None`` if no new use is needed.
 
     Applied identically on the agent side and the person side:
     - Any grant id in ``result.grant_ids`` missing from ``grants`` fails closed:
@@ -2048,13 +2074,14 @@ def _select_side_grant(
       ``std:task-person-folder``, ``std:owner-credential``) means consume nothing.
     - Any matched grant without a use limit (``uses_remaining is None``,
       including standard role grants and lasting/task grants) or already spent
-      by the active tool call (in ``reusable_grant_ids``) means consume nothing.
-    - Otherwise every matched permit is an unspent one-time grant; consume
-      exactly one, selected deterministically by ``_one_time_grant_priority``.
+      by the active tool call (in external ``reusable_grant_ids``) means consume nothing.
+    - Otherwise every matched permit is an unspent one-time grant; record the
+      full matched set with priorities (and default pick by ``_one_time_grant_priority``)
+      so batch minimization can choose a minimal cover without ever leaving a side uncovered.
     """
 
     if not result.allowed:
-        return (), frozenset()
+        return None
     unique_ids = tuple(dict.fromkeys(result.grant_ids))
     by_id = {grant.grant_id: grant for grant in grants}
     missing = tuple(grant_id for grant_id in unique_ids if grant_id not in by_id)
@@ -2066,7 +2093,7 @@ def _select_side_grant(
         )
         raise MissingEvaluatedGrantsError(missing)
     if any(not policy_id.startswith(_GRANT_POLICY_PREFIXES) for policy_id in result.policy_ids):
-        return (), frozenset()
+        return None
     matched = [by_id[grant_id] for grant_id in unique_ids]
     if not matched:
         logger.error(
@@ -2079,10 +2106,12 @@ def _select_side_grant(
         grant.uses_remaining is None or underlying_grant_id(grant.grant_id) in reusable_grant_ids
         for grant in matched
     ):
-        return (), frozenset()
-    chosen = min(matched, key=_one_time_grant_priority)
-    matched_ids = frozenset(underlying_grant_id(grant.grant_id) for grant in matched)
-    return (underlying_grant_id(chosen.grant_id),), matched_ids
+        return None
+    ordered = _deduplicated_grant_priorities(matched)
+    return _SideRequirement(
+        default_grant_id=ordered[0][0],
+        grant_priorities=ordered,
+    )
 
 
 def _build_allowed_evaluation(
@@ -2105,10 +2134,10 @@ def _build_allowed_evaluation(
                 person_grant_ids=person_result.grant_ids if person_result else (),
             ),
             to_consume=(),
-            side_options=(),
+            side_requirements=(),
         )
     try:
-        to_consume, side_options = _combine_side_grants(
+        to_consume, side_requirements = _combine_side_grants(
             agent_result,
             agent_grants,
             person_result,
@@ -2133,7 +2162,7 @@ def _build_allowed_evaluation(
             person_grant_ids=person_result.grant_ids if person_result else (),
         ),
         to_consume=to_consume,
-        side_options=side_options,
+        side_requirements=side_requirements,
     )
 
 
@@ -2144,61 +2173,133 @@ def _combine_side_grants(
     person_grants: list[GrantV1],
     *,
     reusable_grant_ids: frozenset[str] = frozenset(),
-) -> tuple[tuple[str, ...], tuple[tuple[str, frozenset[str]], ...]]:
-    agent_selected, agent_matched = (
+) -> tuple[tuple[str, ...], tuple[_SideRequirement, ...]]:
+    agent_req = (
         _select_side_grant(agent_result, agent_grants, reusable_grant_ids=reusable_grant_ids)
         if agent_result is not None
-        else ((), frozenset())
+        else None
     )
-    person_selected, person_matched = (
+    person_req = (
         _select_side_grant(person_result, person_grants, reusable_grant_ids=reusable_grant_ids)
         if person_result is not None
-        else ((), frozenset())
+        else None
     )
-    options: list[tuple[str, frozenset[str]]] = []
-    if agent_selected:
-        options.append((agent_selected[0], agent_matched))
-    if person_selected:
-        options.append((person_selected[0], person_matched))
-    return tuple(dict.fromkeys((*agent_selected, *person_selected))), tuple(options)
+    reqs = tuple(req for req in (agent_req, person_req) if req is not None)
+    return tuple(dict.fromkeys(req.default_grant_id for req in reqs)), reqs
+
+
+def _collect_batch_requirements(
+    evaluated: tuple[_EvaluatedDecision, ...],
+) -> tuple[list[frozenset[str]], dict[str, _GrantPriority]]:
+    requirements: list[frozenset[str]] = []
+    priorities: dict[str, _GrantPriority] = {}
+    all_reqs = [req for item in evaluated for req in item.side_requirements if req.grant_priorities]
+    for req in all_reqs:
+        requirements.append(frozenset(gid for gid, _ in req.grant_priorities))
+        for gid, prio in req.grant_priorities:
+            if gid not in priorities or prio < priorities[gid]:
+                priorities[gid] = prio
+    return requirements, priorities
+
+
+def _greedy_best_grant(
+    uncovered: Sequence[frozenset[str]],
+    priorities: dict[str, _GrantPriority],
+) -> str:
+    counts: dict[str, int] = {}
+    for req in uncovered:
+        for gid in req:
+            counts[gid] = counts.get(gid, 0) + 1
+    return min(counts, key=lambda gid: (-counts[gid], priorities[gid]))
+
+
+def _solve_grant_cover(
+    requirements: Sequence[frozenset[str]],
+    priorities: dict[str, _GrantPriority],
+) -> frozenset[str]:
+    # 1. Forced grants: any side covered by only one one-time grant must spend it.
+    selected: list[str] = sorted(
+        {next(iter(req)) for req in requirements if len(req) == 1},
+        key=priorities.__getitem__,
+    )
+    selected_set = set(selected)
+
+    # 2. Greedy set cover on remaining uncovered requirements (ties broken by priority).
+    uncovered = [req for req in requirements if req.isdisjoint(selected_set)]
+    while uncovered:
+        best = _greedy_best_grant(uncovered, priorities)
+        selected.append(best)
+        selected_set.add(best)
+        uncovered = [req for req in uncovered if best not in req]
+
+    # 3. Redundancy prune: drop a grant only if the remaining set still covers every requirement.
+    for gid in sorted(selected, key=priorities.__getitem__, reverse=True):
+        without = selected_set - {gid}
+        if all(not req.isdisjoint(without) for req in requirements):
+            selected_set = without
+    return frozenset(selected_set)
+
+
+def _assign_item_cover(
+    item: _EvaluatedDecision,
+    selected_set: frozenset[str],
+) -> _EvaluatedDecision | None:
+    if not item.side_requirements:
+        return item
+    picks: list[str] = []
+    for req in item.side_requirements:
+        # req.grant_priorities is already sorted by priority ascending.
+        chosen = next((gid for gid, _ in req.grant_priorities if gid in selected_set), None)
+        if chosen is None:
+            return None
+        picks.append(chosen)
+    new_consume = tuple(dict.fromkeys(picks))
+    if new_consume == item.to_consume:
+        return item
+    return _EvaluatedDecision(
+        decision=item.decision,
+        to_consume=new_consume,
+        side_requirements=item.side_requirements,
+    )
 
 
 def _minimize_batch_consumption(
     evaluated: tuple[_EvaluatedDecision, ...],
 ) -> tuple[_EvaluatedDecision, ...]:
-    """Drop redundant one-time grant picks when another grant in the same batch already covers that side."""
+    """Solve a verified set cover over every side's matched one-time grants in the batch.
 
-    per_item = [list(item.side_options) for item in evaluated]
-    changed = True
-    while changed:
-        changed = False
-        for idx, sides in enumerate(per_item):
-            for side_idx, (chosen, matched) in enumerate(sides):
-                other_selected = {
-                    other_chosen
-                    for o_idx, o_sides in enumerate(per_item)
-                    for o_sidx, (other_chosen, _) in enumerate(o_sides)
-                    if (o_idx, o_sidx) != (idx, side_idx)
-                }
-                if any(gid != chosen and gid in other_selected for gid in matched):
-                    sides.pop(side_idx)
-                    changed = True
-                    break
-            if changed:
-                break
+    Every allowed side not satisfied by unlimited grants, built-in policy, or
+    external ``reusable_grant_ids`` contributes a non-empty requirement set.
+    Forced singletons are picked first, then grants covering the most remaining
+    requirements (ties broken by ``_one_time_grant_priority``), followed by a
+    redundancy prune against all original requirements and a final cover check
+    that falls back to unminimized picks if any requirement were ever missed.
+    """
+
+    requirements, priorities = _collect_batch_requirements(evaluated)
+    if len(requirements) <= 1:
+        return evaluated
+
+    selected_set = _solve_grant_cover(requirements, priorities)
     result: list[_EvaluatedDecision] = []
-    for item, sides in zip(evaluated, per_item):
-        new_consume = tuple(dict.fromkeys(chosen for chosen, _ in sides))
-        if new_consume == item.to_consume:
-            result.append(item)
-        else:
-            result.append(
-                _EvaluatedDecision(
-                    decision=item.decision,
-                    to_consume=new_consume,
-                    side_options=tuple(sides),
-                )
+    final_consumed: set[str] = set()
+    for item in evaluated:
+        updated = _assign_item_cover(item, selected_set)
+        if updated is None:
+            logger.error(
+                "Batch one-time grant minimization missed a side requirement; falling back to unminimized picks. "
+                "event=batch_minimization_cover_failed"
             )
+            return evaluated
+        final_consumed.update(updated.to_consume)
+        result.append(updated)
+
+    if not all(not req.isdisjoint(final_consumed) for req in requirements):
+        logger.error(
+            "Batch one-time grant minimization failed final cover check; falling back to unminimized picks. "
+            "event=batch_minimization_cover_failed"
+        )
+        return evaluated
     return tuple(result)
 
 

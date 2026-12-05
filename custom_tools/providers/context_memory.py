@@ -17,7 +17,10 @@ from custom_agents.conversation_attachments import INVENTORY_LIMIT
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
-from custom_tools.call_arg_rules import parse_after_action_report_review_status
+from custom_tools.call_arg_rules import (
+    lookup_pending_aar_review_for_lesson,
+    parse_after_action_report_review_status,
+)
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.providers._runtime import (
     _new_conversation_id,
@@ -981,8 +984,6 @@ def _resolution_failed(exc: Exception, saved_note: str, *, review_id: str, repor
 
 def _save_lesson(agent: Any, lesson: KnowledgeLesson, *, review_id: str, report_id: str) -> Dict[str, Any]:
     """Save a pending review's lesson; ``{"note": ...}`` to record on the review, or an error answer."""
-
-    from custom_agents.call_access_checks import lookup_pending_aar_review_for_lesson
 
     person_id = _current_private_history_owner(agent)
     review, error = lookup_pending_aar_review_for_lesson(

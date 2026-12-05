@@ -49,11 +49,21 @@ is still enforced by the in-tool decision, which logs
 
 from __future__ import annotations
 
+import logging
 import os
+import sqlite3
 import stat
+import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+
+import yaml
+
+try:
+    from psycopg import Error as _PsycopgError
+except ImportError:  # pragma: no cover - psycopg is installed in runtime environments
+    _PsycopgError = None  # type: ignore[assignment]
 
 from access_catalog.catalog import ToolCatalog
 from access_control import safe_open
@@ -80,6 +90,7 @@ from custom_tools.call_arg_rules import (
     blocked_credential_command,
     is_report_site_kind,
     lesson_problem,
+    lookup_pending_aar_review_for_lesson,
     loopback_target,
     normalize_python_env_action,
     normalize_python_env_args,
@@ -108,7 +119,7 @@ from runtime_hosting.execution_contracts import (
     OwnerScopeKind,
     OwnerScopeV1,
 )
-from runtime_hosting.profiles import ExecutionProfileRegistry
+from runtime_hosting.profiles import ExecutionProfileNotFound, ExecutionProfileRegistry
 from runtime_settings.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
@@ -116,7 +127,32 @@ from runtime_settings.instance_layout import (
     WorkspaceScope,
     workspace_scope,
 )
+from storage.backends import STORAGE_BACKEND_SQLITE
 from storage.execution_control_repository import create_execution_control_repository
+
+logger = logging.getLogger(__name__)
+
+_CONFIG_LOAD_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    yaml.YAMLError,
+)
+_EXECUTION_STORE_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    ValueError,
+    RuntimeError,
+    NotImplementedError,
+    sqlite3.Error,
+    *((_PsycopgError,) if isinstance(_PsycopgError, type) else ()),
+)
+_PROFILE_LOOKUP_ERRORS: tuple[type[BaseException], ...] = (
+    ExecutionProfileNotFound,
+    ValueError,
+)
+_EXECUTION_REPO_CACHE_LOCK = threading.Lock()
+_EXECUTION_REPO_CACHE: dict[tuple[str, str, str], tuple[tuple[int, int] | None, Any]] = {}
+_EXECUTION_REPO_CACHE_MAX = 32
 
 UNCONFINED_RESOLUTION = OperationResolutionV1(
     tool_id=UNCONFINED_EXECUTION_TOOL_ID,
@@ -429,50 +465,6 @@ def _python_env_extra_ops(
     return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
 
 
-def lookup_pending_aar_review_for_lesson(
-    agent: Any,
-    *,
-    person_id: str | None,
-    review_id: str,
-    report_id: str,
-) -> tuple[Any | None, dict[str, Any] | None]:
-    """Look up a pending review eligible to save a lesson for ``person_id``.
-
-    Shared by ``custom_tools.providers.context_memory._save_lesson`` and
-    ``_aar_review_extra_ops`` so the pre-tool hook skips ``fn:knowledge`` when
-    the tool will stop before ``save_review_lesson`` (missing review, already
-    resolved, or belonging to another person's work).
-    """
-
-    tasks = getattr(agent, "task_manager", None)
-    runtime = getattr(tasks, "operations_runtime", None) if tasks is not None else None
-    if tasks is None or runtime is None or not hasattr(tasks, "get_after_action_report_review"):
-        return None, None
-    review = None
-    if review_id:
-        review = runtime.run_sync(tasks.get_after_action_report_review, review_id, person_id=person_id)
-    if review is None and report_id:
-        review = runtime.run_sync(
-            tasks.get_after_action_report_review_by_report_id, report_id, person_id=person_id
-        )
-    if review is None:
-        return None, {
-            "error": "AfterActionReport review not found",
-            "review_id": review_id or None,
-            "report_id": report_id or None,
-        }
-    if review.status is not AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
-        return None, {
-            "error": f"This review is already resolved ({review.status.value}); a lesson is saved once."
-        }
-    if (person_id or "") != (review.person_id or ""):
-        return None, {
-            "error": "This review is about other work than the work this task does, so its lesson was not saved.",
-            "error_code": "review_person_mismatch",
-        }
-    return review, None
-
-
 def _aar_review_extra_ops(
     catalog: ToolCatalog,
     args: Mapping[str, Any],
@@ -531,7 +523,73 @@ def _execution_owner_scope(agent: Any, person_id: str | None) -> OwnerScopeV1 | 
     )
 
 
-def _load_execution_store(agent: Any) -> tuple[Any, Any] | None:
+def _log_plan_failure(
+    *,
+    function: str,
+    step: str,
+    exc: BaseException,
+    session_id: str = "",
+    job_id: str = "",
+    revision_id: str = "",
+) -> None:
+    logger.warning(
+        "Execution access pre-tool planner could not inspect %s; falling back to default checks. "
+        "event=call_access_plan_failed function=%s step=%s session_id=%s job_id=%s revision_id=%s error=%s",
+        step,
+        function,
+        step,
+        session_id or "-",
+        job_id or "-",
+        revision_id or "-",
+        type(exc).__name__,
+    )
+
+
+def _sqlite_file_identity(path: str) -> tuple[int, int] | None:
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _cached_execution_repository(storage_settings: Any) -> tuple[tuple[str, str, str], Any]:
+    backend = str(getattr(storage_settings, "backend", "") or "")
+    sqlite_path = str(getattr(storage_settings, "sqlite_path", "") or "")
+    postgres_dsn = str(getattr(storage_settings, "postgres_dsn", "") or "")
+    key = (backend, sqlite_path, postgres_dsn)
+    with _EXECUTION_REPO_CACHE_LOCK:
+        cached = _EXECUTION_REPO_CACHE.get(key)
+        if cached is not None:
+            cached_identity, cached_repo = cached
+            if backend != STORAGE_BACKEND_SQLITE or (
+                cached_identity is not None and _sqlite_file_identity(sqlite_path) == cached_identity
+            ):
+                return key, cached_repo
+    repo = create_execution_control_repository(storage_settings)
+    identity = _sqlite_file_identity(sqlite_path) if backend == STORAGE_BACKEND_SQLITE else None
+    with _EXECUTION_REPO_CACHE_LOCK:
+        if len(_EXECUTION_REPO_CACHE) >= _EXECUTION_REPO_CACHE_MAX and key not in _EXECUTION_REPO_CACHE:
+            _EXECUTION_REPO_CACHE.pop(next(iter(_EXECUTION_REPO_CACHE)))
+        _EXECUTION_REPO_CACHE[key] = (identity, repo)
+    return key, repo
+
+
+def _evict_execution_repository(key: tuple[str, str, str]) -> None:
+    with _EXECUTION_REPO_CACHE_LOCK:
+        _EXECUTION_REPO_CACHE.pop(key, None)
+
+
+def _load_execution_store(
+    agent: Any,
+    *,
+    function: str,
+    session_id: str = "",
+    job_id: str = "",
+    revision_id: str = "",
+) -> tuple[Any, tuple[str, str, str], Any] | None:
     from assistant_gateway.config import GatewayInstanceConfig
 
     configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
@@ -539,20 +597,37 @@ def _load_execution_store(agent: Any) -> tuple[Any, Any] | None:
         return None
     try:
         config = GatewayInstanceConfig.load_for_process(configured_path)
-    except Exception:
+    except _CONFIG_LOAD_ERRORS as exc:
+        _log_plan_failure(
+            function=function,
+            step="load_config",
+            exc=exc,
+            session_id=session_id,
+            job_id=job_id,
+            revision_id=revision_id,
+        )
         return None
     if not config.execution_control.enabled:
         return None
     try:
-        repo = create_execution_control_repository(config.resolve_manager_storage_settings())
-    except Exception:
+        cache_key, repo = _cached_execution_repository(config.resolve_manager_storage_settings())
+    except _EXECUTION_STORE_ERRORS as exc:
+        _log_plan_failure(
+            function=function,
+            step="open_repository",
+            exc=exc,
+            session_id=session_id,
+            job_id=job_id,
+            revision_id=revision_id,
+        )
         return None
-    return config, repo
+    return config, cache_key, repo
 
 
 def _execution_revision_is_local(
     agent: Any,
     *,
+    function: str,
     person_id: str | None,
     revision_id: str = "",
     job_id: str = "",
@@ -562,25 +637,50 @@ def _execution_revision_is_local(
     owner = _execution_owner_scope(agent, person_id)
     if owner is None:
         return False
-    loaded = _load_execution_store(agent)
+    clean_revision_id = revision_id.strip()
+    clean_job_id = job_id.strip()
+    loaded = _load_execution_store(
+        agent,
+        function=function,
+        job_id=clean_job_id,
+        revision_id=clean_revision_id,
+    )
     if loaded is None:
         return False
-    config, repo = loaded
-    target_revision_id = revision_id.strip()
-    if not target_revision_id and job_id.strip():
-        job = repo.get_job(team_id=owner.team_id, job_id=job_id.strip())
-        if job is None or job.owner != owner:
+    config, cache_key, repo = loaded
+    target_revision_id = clean_revision_id
+    try:
+        if not target_revision_id and clean_job_id:
+            job = repo.get_job(team_id=owner.team_id, job_id=clean_job_id)
+            if job is None or job.owner != owner:
+                return False
+            target_revision_id = job.revision_id
+        if not target_revision_id:
             return False
-        target_revision_id = job.revision_id
-    if not target_revision_id:
+        revision = repo.get_revision(team_id=owner.team_id, revision_id=target_revision_id)
+    except _EXECUTION_STORE_ERRORS as exc:
+        _evict_execution_repository(cache_key)
+        _log_plan_failure(
+            function=function,
+            step="read_revision",
+            exc=exc,
+            job_id=clean_job_id,
+            revision_id=target_revision_id or clean_revision_id,
+        )
         return False
-    revision = repo.get_revision(team_id=owner.team_id, revision_id=target_revision_id)
     if revision is None or revision.owner != owner:
         return False
     try:
         profiles = ExecutionProfileRegistry(config.execution_control.profiles)
         profile = profiles.require(profile_id=revision.profile_id, profile_digest=revision.profile_digest)
-    except Exception:
+    except _PROFILE_LOOKUP_ERRORS as exc:
+        _log_plan_failure(
+            function=function,
+            step="resolve_profile",
+            exc=exc,
+            job_id=clean_job_id,
+            revision_id=target_revision_id,
+        )
         return False
     return profile.backend is ExecutionBackendKind.LOCAL
 
@@ -605,6 +705,7 @@ def _execution_job_extra_ops(
         ]
         if _execution_revision_is_local(
             agent,
+            function=function,
             person_id=person_id,
             revision_id=str(args.get("revision_id") or ""),
         ):
@@ -628,6 +729,7 @@ def _execution_job_extra_ops(
         ]
         if _execution_revision_is_local(
             agent,
+            function=function,
             person_id=person_id,
             job_id=str(args.get("job_id") or ""),
         ):
@@ -642,34 +744,60 @@ def _execution_job_extra_ops(
     return ()
 
 
+def _ssh_session_holder_override(
+    agent: Any,
+    *,
+    function: str,
+    person_id: str | None,
+    session_id: str,
+) -> tuple[bool, str | None]:
+    if agent is None or not session_id:
+        return False, None
+    owner = _execution_owner_scope(agent, person_id)
+    if owner is None:
+        return False, None
+    loaded = _load_execution_store(agent, function=function, session_id=session_id)
+    if loaded is None:
+        return False, None
+    _config, cache_key, repo = loaded
+    try:
+        session = repo.get_interactive_session(team_id=owner.team_id, session_id=session_id)
+    except _EXECUTION_STORE_ERRORS as exc:
+        _evict_execution_repository(cache_key)
+        _log_plan_failure(
+            function=function,
+            step="read_interactive_session",
+            exc=exc,
+            session_id=session_id,
+        )
+        return False, None
+    if (
+        session is None
+        or session.owner != owner
+        or session.connect_activation is None
+        or session.connect_activation.approval.mode is not ChangeApprovalMode.HELD_ACCESS
+    ):
+        return False, None
+    holder_task_id = session.connect_activation.holder.task_id
+    return (holder_task_id is None), holder_task_id
+
+
 def _ssh_session_extra_ops(
     catalog: ToolCatalog,
+    function: str,
     args: Mapping[str, Any],
     *,
     agent: Any = None,
     person_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
     resolution = catalog.resolve_function("create_execution_ssh_session")
-    task_id_override: str | None = None
-    lasting_only = False
     session_id = str(args.get("session_id") or "").strip()
-    if agent is not None and session_id:
-        owner = _execution_owner_scope(agent, person_id)
-        loaded = _load_execution_store(agent) if owner is not None else None
-        if owner is not None and loaded is not None:
-            _config, repo = loaded
-            session = repo.get_interactive_session(team_id=owner.team_id, session_id=session_id)
-            if (
-                session is not None
-                and session.owner == owner
-                and session.connect_activation is not None
-                and session.connect_activation.approval.mode is ChangeApprovalMode.HELD_ACCESS
-            ):
-                holder_task_id = session.connect_activation.holder.task_id
-                if holder_task_id is None:
-                    lasting_only = True
-                else:
-                    task_id_override = holder_task_id
+    lasting_only, task_id_override = _ssh_session_holder_override(
+        agent,
+        function=function,
+        person_id=person_id,
+        session_id=session_id,
+    )
     return (
         OperationCheck(
             resolution=resolution,
@@ -702,7 +830,7 @@ def extra_operation_checks(
     if function in {"create_execution_job", "set_execution_job_enabled"}:
         return _execution_job_extra_ops(catalog, function, args, agent=agent, person_id=person_id)
     if function in _SSH_CONNECT_FUNCTIONS:
-        return _ssh_session_extra_ops(catalog, args, agent=agent, person_id=person_id)
+        return _ssh_session_extra_ops(catalog, function, args, agent=agent, person_id=person_id)
     return ()
 
 
@@ -958,5 +1086,4 @@ __all__ = [
     "extra_operation_checks",
     "folder_checks_for_call",
     "has_folder_checks",
-    "lookup_pending_aar_review_for_lesson",
 ]

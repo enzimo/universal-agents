@@ -233,6 +233,51 @@ def lesson_problem(saving: bool, lesson: KnowledgeLesson) -> str:
     return ""
 
 
+def lookup_pending_aar_review_for_lesson(
+    agent: Any,
+    *,
+    person_id: str | None,
+    review_id: str,
+    report_id: str,
+) -> tuple[Any | None, dict[str, Any] | None]:
+    """Look up a pending review eligible to save a lesson for ``person_id``.
+
+    Shared by ``custom_tools.providers.context_memory._save_lesson`` and
+    ``custom_agents.call_access_checks._aar_review_extra_ops`` so the pre-tool
+    hook skips ``fn:knowledge`` when the tool will stop before
+    ``save_review_lesson`` (missing review, already resolved, or belonging to
+    another person's work).
+    """
+
+    tasks = getattr(agent, "task_manager", None)
+    runtime = getattr(tasks, "operations_runtime", None) if tasks is not None else None
+    if tasks is None or runtime is None or not hasattr(tasks, "get_after_action_report_review"):
+        return None, None
+    review = None
+    if review_id:
+        review = runtime.run_sync(tasks.get_after_action_report_review, review_id, person_id=person_id)
+    if review is None and report_id:
+        review = runtime.run_sync(
+            tasks.get_after_action_report_review_by_report_id, report_id, person_id=person_id
+        )
+    if review is None:
+        return None, {
+            "error": "AfterActionReport review not found",
+            "review_id": review_id or None,
+            "report_id": report_id or None,
+        }
+    if review.status is not AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
+        return None, {
+            "error": f"This review is already resolved ({review.status.value}); a lesson is saved once."
+        }
+    if (person_id or "") != (review.person_id or ""):
+        return None, {
+            "error": "This review is about other work than the work this task does, so its lesson was not saved.",
+            "error_code": "review_person_mismatch",
+        }
+    return review, None
+
+
 def normalize_shell_commands(command: Any) -> list[Any]:
     """Normalize ``shell(command=...)`` into a list of command entries."""
 
@@ -489,6 +534,7 @@ __all__ = [
     "is_python_command_name",
     "is_report_site_kind",
     "lesson_problem",
+    "lookup_pending_aar_review_for_lesson",
     "looks_like_shell_path_token",
     "loopback_target",
     "normalize_python_env_action",

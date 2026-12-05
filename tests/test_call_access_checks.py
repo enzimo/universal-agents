@@ -2339,3 +2339,324 @@ def test_f9_inbox_card_explains_one_time_unconfined_covers_whole_call(env) -> No
     shell_view = inbox.review_view(requests, shell_res.request, can_decide=True)
     assert shell_view["lifetime_words"] == "one use, in this task"
     assert UNCONFINED_ONE_TIME_EFFECT not in shell_view["effect"]
+
+
+# -- C10/C11/C12 regression tests -----------------------------------------------------------
+
+
+def test_c10_batch_minimization_covers_implicitly_reused_grant_chain(env) -> None:
+    """C10: a 3-check batch where check B relies solely on check A's grant never drops that grant."""
+
+    worker = env.make_agent(lead=False, task_id="task-c10-chain-1")
+    access = access_runtime.runtime_access(worker)
+    set_agent_ref(worker)
+    with task_work("task-c10-chain-1"):
+        principal, person, _tid = access_runtime.task_access(worker, access)
+
+    g_read_wide = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    g_write_a = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw/a"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    checks = (
+        FolderCheck(target_id="data/shared_rw/a/f.txt", is_file=True, level=AccessLevel.READ),
+        FolderCheck(target_id="data/shared_rw/b/f.txt", is_file=True, level=AccessLevel.READ),
+        FolderCheck(target_id="data/shared_rw/a/z.txt", is_file=True, level=AccessLevel.WRITE),
+    )
+    decisions = env.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=checks,
+        task_id=principal.work_id,
+        consume=True,
+    )
+    assert all(d.allowed for d in decisions)
+    assert env.repo.get(g_read_wide.grant_id).uses_remaining == 0
+    assert env.repo.get(g_write_a.grant_id).uses_remaining == 0
+    assert _consumed_event_count(env.repo, g_read_wide.grant_id) == 1
+    assert _consumed_event_count(env.repo, g_write_a.grant_id) == 1
+
+
+def test_c10_batch_minimization_covers_cascading_overlap_chain(env) -> None:
+    """C10: A={g1,g2}, B={g2,g3}, C={g3} spends a valid minimal cover (g1 and g3) leaving no check uncovered."""
+
+    worker = env.make_agent(lead=False, task_id="task-c10-chain-2")
+    access = access_runtime.runtime_access(worker)
+    set_agent_ref(worker)
+    with task_work("task-c10-chain-2"):
+        principal, person, _tid = access_runtime.task_access(worker, access)
+
+    # A = READ data/shared_rw/a/x/f.txt -> matches {g1, g2} (prefers g1: deeper folder)
+    # B = READ data/shared_rw/a/b/f.txt -> matches {g2, g3} (prefers g2: READ < WRITE)
+    # C = WRITE data/shared_rw/a/b/z.txt -> matches {g3}
+    # Place g1 on the specific agent subject so g2 (wider folder on WORKER_SUBJECT) does not
+    # supersede g1 under grant_entries' one-entry-per-holder rule.
+    agent_sub = SubjectRefV1(kind=SubjectKind.AGENT, id=worker.id)
+    g1 = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            agent_sub,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw/a/x"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    g2 = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw/a"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    g3 = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw/a/b"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    assert env.repo.get(g1.grant_id).revoked_at_utc is None
+    assert env.repo.get(g2.grant_id).revoked_at_utc is None
+    assert env.repo.get(g3.grant_id).revoked_at_utc is None
+    checks = (
+        FolderCheck(target_id="data/shared_rw/a/x/f.txt", is_file=True, level=AccessLevel.READ),
+        FolderCheck(target_id="data/shared_rw/a/b/f.txt", is_file=True, level=AccessLevel.READ),
+        FolderCheck(target_id="data/shared_rw/a/b/z.txt", is_file=True, level=AccessLevel.WRITE),
+    )
+    decisions = env.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=checks,
+        task_id=principal.work_id,
+        consume=True,
+    )
+    assert all(d.allowed for d in decisions)
+    # g3 is forced (covers B and C); g1 is preferred over g2 for A (narrower target); g2 stays unspent.
+    assert env.repo.get(g1.grant_id).uses_remaining == 0
+    assert env.repo.get(g2.grant_id).uses_remaining == 1
+    assert env.repo.get(g3.grant_id).uses_remaining == 0
+    assert _consumed_event_count(env.repo, g1.grant_id) == 1
+    assert _consumed_event_count(env.repo, g2.grant_id) == 0
+    assert _consumed_event_count(env.repo, g3.grant_id) == 1
+
+
+def test_c10_batch_minimization_with_external_reusable_grant_leaves_other_unspent(env) -> None:
+    """C10: sides already covered by external reusable_grant_ids do not force spending another one-time grant."""
+
+    worker = env.make_agent(lead=False, task_id="task-c10-external-reuse")
+    access = access_runtime.runtime_access(worker)
+    set_agent_ref(worker)
+    with task_work("task-c10-external-reuse"):
+        principal, person, _tid = access_runtime.task_access(worker, access)
+
+    g_read = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    g_write = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw/a"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    # Spend g_read first (simulating an earlier decision in the same tool call).
+    first = env.service.decide_folder(
+        agent=principal,
+        person=person,
+        target_id="data/shared_rw/b/f.txt",
+        is_file=True,
+        level=AccessLevel.READ,
+        task_id=principal.work_id,
+        consume=True,
+    )
+    assert first.allowed and first.consumed_grant_ids == (g_read.grant_id,)
+
+    # Now decide a batch where check 1 is already covered by external reusable g_read and check 2 needs g_write.
+    decisions = env.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=(
+            FolderCheck(target_id="data/shared_rw/a/f.txt", is_file=True, level=AccessLevel.READ),
+            FolderCheck(target_id="data/shared_rw/a/z.txt", is_file=True, level=AccessLevel.WRITE),
+        ),
+        task_id=principal.work_id,
+        consume=True,
+        reusable_grant_ids=frozenset({g_read.grant_id}),
+    )
+    assert all(d.allowed for d in decisions)
+    assert env.repo.get(g_write.grant_id).uses_remaining == 0
+    assert _consumed_event_count(env.repo, g_read.grant_id) == 1
+    assert _consumed_event_count(env.repo, g_write.grant_id) == 1
+
+
+def test_c11_execution_planner_logs_failures_and_caches_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C11: execution/SSH planners log event=call_access_plan_failed on errors and reuse cached repositories."""
+
+    from custom_agents import call_access_checks as cac
+    from custom_agents.execution_control_service import ExecutionControlService
+    from tests.change_approval_support import use_signed_contexts
+    from tests.execution_access_support import (
+        LOCAL_PROFILE_ID,
+        execution_instance,
+        execution_lead,
+        grant_execution,
+    )
+
+    use_signed_contexts(monkeypatch)
+    access_runtime._runtime_access.cache_clear()
+    agent = execution_lead(execution_instance(tmp_path, authorization_enabled=True))
+    set_agent_ref(agent)
+    grant_execution(agent)
+    exec_svc = ExecutionControlService(agent)
+    local_rev = exec_svc.promote_revision(
+        source="print('ok')\n",
+        source_name="main.py",
+        language="python",
+        profile_id=LOCAL_PROFILE_ID,
+    )
+    catalog = load_catalog()
+
+    # 1. Repository caching: repeated SSH poll planning calls create_execution_control_repository only once.
+    cac._EXECUTION_REPO_CACHE.clear()
+    open_calls = 0
+    orig_factory = cac.create_execution_control_repository
+
+    def counting_factory(*args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        open_calls += 1
+        return orig_factory(*args, **kwargs)
+
+    monkeypatch.setattr(cac, "create_execution_control_repository", counting_factory)
+    for _ in range(3):
+        ops = extra_operation_checks(
+            catalog,
+            "read_execution_ssh_session",
+            {"session_id": "ssh_poll_1"},
+            agent=agent,
+            person_id=access_runtime.verified_person_id(agent),
+        )
+        assert len(ops) == 1
+    assert open_calls == 1
+
+    # 2. Config load failure logs structured warning with event=call_access_plan_failed.
+    broken_agent = SimpleNamespace(
+        team_id=agent.team_id,
+        instance_config_path=str(tmp_path / "does_not_exist.yaml"),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
+        extra_operation_checks(
+            catalog,
+            "create_execution_job",
+            {"revision_id": local_rev.revision_id, "activate": True},
+            agent=broken_agent,
+            person_id=access_runtime.verified_person_id(agent),
+        )
+    assert any(
+        "event=call_access_plan_failed" in r.getMessage()
+        and "function=create_execution_job" in r.getMessage()
+        and f"revision_id={local_rev.revision_id}" in r.getMessage()
+        and "step=load_config" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # 3. Repository open failure logs structured warning for SSH session lookup.
+    cac._EXECUTION_REPO_CACHE.clear()
+    monkeypatch.setattr(
+        cac,
+        "create_execution_control_repository",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("db unavailable")),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
+        extra_operation_checks(
+            catalog,
+            "read_execution_ssh_session",
+            {"session_id": "ssh_broken_1"},
+            agent=agent,
+            person_id=access_runtime.verified_person_id(agent),
+        )
+    assert any(
+        "event=call_access_plan_failed" in r.getMessage()
+        and "function=read_execution_ssh_session" in r.getMessage()
+        and "session_id=ssh_broken_1" in r.getMessage()
+        and "error=OSError" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # 4. Profile lookup failure logs structured warning with revision_id and ExecutionProfileNotFound.
+    cac._EXECUTION_REPO_CACHE.clear()
+    monkeypatch.setattr(cac, "create_execution_control_repository", orig_factory)
+
+    def missing_profile(self: Any, *, profile_id: str, profile_digest: str) -> Any:
+        from runtime_hosting.profiles import ExecutionProfileNotFound
+
+        raise ExecutionProfileNotFound(f"missing {profile_id}")
+
+    monkeypatch.setattr(cac.ExecutionProfileRegistry, "require", missing_profile)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
+        ops = extra_operation_checks(
+            catalog,
+            "create_execution_job",
+            {"revision_id": local_rev.revision_id, "activate": True},
+            agent=agent,
+            person_id=access_runtime.verified_person_id(agent),
+        )
+    # Without code:unconfined, only fn:execution_control lasting_only check is returned.
+    assert len(ops) == 1
+    assert any(
+        "event=call_access_plan_failed" in r.getMessage()
+        and "function=create_execution_job" in r.getMessage()
+        and f"revision_id={local_rev.revision_id}" in r.getMessage()
+        and "error=ExecutionProfileNotFound" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_c12_context_memory_does_not_import_call_access_checks() -> None:
+    """C12: custom_tools.providers.context_memory shares lookup_pending_aar_review_for_lesson via custom_tools.call_arg_rules."""
+
+    path = ROOT / "custom_tools/providers/context_memory.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported_modules = {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    }
+    assert "custom_agents.call_access_checks" not in imported_modules
+    assert "custom_tools.call_arg_rules" in imported_modules
