@@ -53,6 +53,10 @@ from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS, obse
 from custom_agents.storage_usage_runtime import keep_storage_usage_measured
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.access_request_runtime import resume_decided_access_waits
+from custom_agents.task_terminalization_runtime import (
+    finish_unarchived_terminal_tasks,
+    seconds_until_next_terminalization_retry,
+)
 from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
 from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
 from custom_agents.orphaned_work_takeover import take_over_orphaned_work
@@ -1960,6 +1964,21 @@ async def _scheduler_pass(
             agent.id,
         )
     await _resume_due_timed_waits_step(agent)
+    # Finish and archive any terminal tasks whose earlier pass hit a storage, reply, or effect error.
+    try:
+        await finish_unarchived_terminal_tasks(
+            agent,
+            datetime.now(timezone.utc).isoformat(),
+            spaced_pass=True,
+            notify_failed_requesters=True,
+            wake=True,
+        )
+    except Exception:
+        agent._logger.exception(
+            "Could not finish pending task terminalizations. "
+            "event=pending_terminalizations_sweep_failed agent_id=%s",
+            agent.id,
+        )
     # The lead sends out again any task a worker returned that is not settled.
     await process_pending_handbacks(agent)
     # ...and starts a replacement for a dead agent still holding unfinished work.
@@ -2256,4 +2275,7 @@ async def _idle_sleep_seconds(agent: Any, can_claim_scheduled_work: bool, *, par
     next_timed_wait = await seconds_until_next_resume(agent)
     if next_timed_wait is not None:
         sleep_seconds = min(sleep_seconds, next_timed_wait)
+    next_terminalization = await seconds_until_next_terminalization_retry(agent)
+    if next_terminalization is not None:
+        sleep_seconds = min(sleep_seconds, next_terminalization)
     return sleep_seconds

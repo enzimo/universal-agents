@@ -62,6 +62,12 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
+from custom_agents.task_terminalization_runtime import (
+    failure_reply_in_flight,
+    finish_unarchived_terminal_tasks,
+    mark_requester_notified_best_effort,
+    run_fail_task,
+)
 from custom_agents.timed_wait_runtime import (
     fail_timed_wait_outlasting_deadline,
     resume_due_timed_waits,
@@ -339,6 +345,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                 # No progress on these tasks/deferred requests in this pass; stop spinning.
                 break
             state.last_remaining_deferred_ids = frozenset(recheck_deferred_req_ids)
+        await _finish_pending_terminalizations_before_exit(agent, state)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -393,6 +400,31 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                     agent.id,
                     state.evidence.cause,
                 )
+
+
+async def _finish_pending_terminalizations_before_exit(
+    agent: Any, state: LeaseLossWindDown
+) -> None:
+    """Finish any pending terminalizations before a winding-down worker exits."""
+    try:
+        await finish_unarchived_terminal_tasks(
+            agent,
+            datetime.now(timezone.utc).isoformat(),
+            spaced_pass=False,
+            notify_failed_requesters=True,
+            wake=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        agent._logger.warning(
+            "Could not finish pending terminalizations before wind-down exit; "
+            "remaining records stay in saved state for takeover. "
+            "event=worker_wind_down_terminalization_finish_failed agent_id=%s launch_id=%s",
+            agent.id,
+            state.evidence.launch_id,
+            exc_info=True,
+        )
 
 
 async def _leave_shared_queue(agent: Any) -> None:
@@ -707,6 +739,14 @@ async def _send_wind_down_error_response(
             state.evidence.launch_id,
             exc_info=True,
         )
+    else:
+        await mark_requester_notified_best_effort(
+            agent,
+            agent.task_manager,
+            task_info.task.task_id,
+            post_write_event="worker_wind_down_wait_fail_post_write_error",
+            custody_moved_event="worker_wind_down_wait_custody_moved",
+        )
 
 
 async def _fail_hopeless_timed_waits(
@@ -727,48 +767,49 @@ async def _fail_hopeless_timed_waits(
     handled: set[str] = set()
     for task_info in candidates:
         task_id = task_info.task.task_id
-        try:
-            outcome = await fail_timed_wait_outlasting_deadline(
-                agent,
-                task_id,
-                deadline=effective_cutoff,
-                message_for_blocker=_early_timed_wait_wind_down_message,
-                discard_steering=discard_task_steering_state,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        with failure_reply_in_flight(agent, task_id):
+            try:
+                outcome = await fail_timed_wait_outlasting_deadline(
+                    agent,
+                    task_id,
+                    deadline=effective_cutoff,
+                    message_for_blocker=_early_timed_wait_wind_down_message,
+                    discard_steering=discard_task_steering_state,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                agent._logger.warning(
+                    "Could not fail a timed wait outlasting the wind-down deadline; retrying on the next poll. "
+                    "event=worker_wind_down_timed_wait_fail_error agent_id=%s task_id=%s launch_id=%s",
+                    agent.id,
+                    task_id,
+                    state.evidence.launch_id,
+                    exc_info=True,
+                )
+                continue
+            if outcome is None:
+                continue
+            state.resumable_task_ids.discard(task_id)
+            handled.add(task_id)
             agent._logger.warning(
-                "Could not fail a timed wait outlasting the wind-down deadline; retrying on the next poll. "
-                "event=worker_wind_down_timed_wait_fail_error agent_id=%s task_id=%s launch_id=%s",
+                "Waiting task failed immediately because its timed wait outlasts the wind-down deadline. "
+                "event=worker_wind_down_timed_wait_outlasts_deadline agent_id=%s task_id=%s cause=%s "
+                "resume_at=%s deadline=%s",
                 agent.id,
                 task_id,
-                state.evidence.launch_id,
-                exc_info=True,
+                state.evidence.cause,
+                outcome.resume_at,
+                state.deadline.isoformat(),
             )
-            continue
-        if outcome is None:
-            continue
-        state.resumable_task_ids.discard(task_id)
-        handled.add(task_id)
-        agent._logger.warning(
-            "Waiting task failed immediately because its timed wait outlasts the wind-down deadline. "
-            "event=worker_wind_down_timed_wait_outlasts_deadline agent_id=%s task_id=%s cause=%s "
-            "resume_at=%s deadline=%s",
-            agent.id,
-            task_id,
-            state.evidence.cause,
-            outcome.resume_at,
-            state.deadline.isoformat(),
-        )
-        await _stop_subtasks(agent, task_id, outcome.pending_subtasks, reason=outcome.message)
-        await _send_wind_down_error_response(
-            agent,
-            state,
-            outcome.task_info,
-            outcome.message,
-            custody_token=getattr(outcome.task_info, "custody_token", None),
-        )
+            await _stop_subtasks(agent, task_id, outcome.pending_subtasks, reason=outcome.message)
+            await _send_wind_down_error_response(
+                agent,
+                state,
+                outcome.task_info,
+                outcome.message,
+                custody_token=getattr(outcome.task_info, "custody_token", None),
+            )
     return handled
 
 
@@ -872,37 +913,42 @@ async def _fail_waiting_task(
     # access request it waited on and end its task-bound grants
     # (access_runtime.register_task_access_cleanup), so the person's Inbox
     # review closes too.
-    failed = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.fail_task,
-        task_id,
-        message,
-        datetime.now(timezone.utc).isoformat(),
-    )
-    try:
-        await discard_task_steering_state(agent, task_id=task_id, reason="wind_down_wait_expired")
-    except Exception as exc:  # noqa: BLE001 - task is already FAILED; still log, notify requester, and finish remaining tasks
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with failure_reply_in_flight(agent, task_id):
+        outcome = await run_fail_task(
+            agent,
+            task_id,
+            message,
+            now_iso,
+            post_write_event="worker_wind_down_wait_fail_post_write_error",
+            custody_moved_event="worker_wind_down_wait_custody_moved",
+        )
+        failed = outcome.terminalized
+        try:
+            await discard_task_steering_state(agent, task_id=task_id, reason="wind_down_wait_expired")
+        except Exception as exc:  # noqa: BLE001 - task is already FAILED; still log, notify requester, and finish remaining tasks
+            agent._logger.warning(
+                "Waiting task moved to FAILED at the wind-down deadline, but discarding steering state failed; "
+                "continuing requester notification. "
+                "event=worker_wind_down_wait_expired_discard_steering_failed agent_id=%s task_id=%s error_type=%s",
+                agent.id,
+                task_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
         agent._logger.warning(
-            "Waiting task moved to FAILED at the wind-down deadline, but discarding steering state failed; "
-            "continuing requester notification. "
-            "event=worker_wind_down_wait_expired_discard_steering_failed agent_id=%s task_id=%s error_type=%s",
+            "Waiting task failed after the wind-down deadline. "
+            "event=worker_wind_down_wait_expired agent_id=%s task_id=%s prior_state=%s "
+            "failed=%s",
             agent.id,
             task_id,
-            type(exc).__name__,
-            exc_info=True,
+            task_info.state.value,
+            failed,
         )
-    agent._logger.warning(
-        "Waiting task failed after the wind-down deadline. "
-        "event=worker_wind_down_wait_expired agent_id=%s task_id=%s prior_state=%s "
-        "failed=%s",
-        agent.id,
-        task_id,
-        task_info.state.value,
-        failed,
-    )
-    if failed:
-        await _send_wind_down_error_response(
-            agent, state, task_info, message, custody_token=captured_token
-        )
+        if failed:
+            await _send_wind_down_error_response(
+                agent, state, task_info, message, custody_token=captured_token
+            )
 
 
 async def _stop_pending_subtasks(agent: Any, task_id: str, *, reason: str) -> None:

@@ -3254,10 +3254,16 @@ class UniversalAgent(BaseModel):
     async def _complete_task_and_schedule_aar_review(
         self, task_id: str, timestamp: str
     ) -> None:
-        batches = await self.task_manager.operations_runtime.run(
-            self.task_manager.complete_task, task_id, timestamp
+        from custom_agents.task_terminalization_runtime import run_complete_task
+
+        outcome = await run_complete_task(
+            self,
+            task_id,
+            timestamp,
+            post_write_event="task_complete_post_write_error",
+            custody_moved_event="task_complete_custody_moved",
         )
-        for batch in batches:
+        for batch in outcome.aar_batches:
             await self._schedule_after_action_report_batch_review(batch)
 
     def _setup_team_lead_queues(self):

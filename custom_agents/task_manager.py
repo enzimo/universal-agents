@@ -2910,6 +2910,24 @@ class TaskManager(
             for task_id, info in self.task_state.tasks.items()
         )
 
+    def has_pending_plan_or_recovery_children(self, task_id: str) -> bool:
+        """True while ``task_id`` has an active unmerged plan-step or isolated-recovery child task."""
+        for link in self.plan_state.plan_step_task_links.values():
+            if (
+                link.root_task_id == task_id
+                and link.completed_at is None
+                and link.step_task_id in self.task_state.tasks
+            ):
+                return True
+        for rlink in self.plan_state.recovery_links.values():
+            if (
+                rlink.original_task_id == task_id
+                and rlink.merged_at is None
+                and rlink.recovery_task_id in self.task_state.tasks
+            ):
+                return True
+        return False
+
     def has_queued_top_level_tasks(self) -> bool:
         """Return True when there is at least one runnable top-level task in the queue."""
         return any(

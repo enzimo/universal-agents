@@ -15,6 +15,13 @@ from custom_agents.task_human_interaction_blockers import (
     has_pending_human_interaction,
 )
 from custom_agents.task_records import TaskInfo
+from custom_agents.task_terminalization_runtime import (
+    failure_reply_in_flight,
+    finish_unarchived_terminal_tasks,
+    mark_requester_notified_best_effort,
+    run_fail_task,
+    valid_custody_token,
+)
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType, TaskQueryDecision
@@ -79,25 +86,42 @@ async def fail_recovered_executing_task(
     await agent._finalize_conversation_turn(
         task_info, task_status=ProgressState.FAILED.value
     )
-    custody_token = getattr(task_info, "custody_token", None)
-    await agent.task_manager.operations_runtime.run(
-        agent.task_manager.fail_task, task_id, reason, now_ts
-    )
-    try:
-        error_kwargs: dict[str, Any] = {}
-        if isinstance(custody_token, int) and not isinstance(custody_token, bool) and custody_token >= 1:
-            error_kwargs["custody_token"] = custody_token
-        await agent._send_task_error_response(
-            task_info.task,
-            task_info.header,
-            task_info.meta,
+    resolved_token = valid_custody_token(task_info)
+    with failure_reply_in_flight(agent, task_id):
+        outcome = await run_fail_task(
+            agent,
+            task_id,
             reason,
-            **error_kwargs,
+            now_ts,
+            post_write_event="stale_recovery_fail_post_write_error",
+            custody_moved_event="stale_recovery_custody_moved",
+            turn_finalized=True,
         )
-    except Exception as exc:
-        agent._logger.warning(
-            f"[{agent.id}] Failed to send stale-recovery error response for task {task_id}: {exc}"
-        )
+        if outcome.custody_lost:
+            return
+        try:
+            error_kwargs: dict[str, Any] = {}
+            if resolved_token is not None:
+                error_kwargs["custody_token"] = resolved_token
+            await agent._send_task_error_response(
+                task_info.task,
+                task_info.header,
+                task_info.meta,
+                reason,
+                **error_kwargs,
+            )
+        except Exception as exc:
+            agent._logger.warning(
+                f"[{agent.id}] Failed to send stale-recovery error response for task {task_id}: {exc}"
+            )
+        else:
+            await mark_requester_notified_best_effort(
+                agent,
+                agent.task_manager,
+                task_id,
+                post_write_event="stale_recovery_fail_post_write_error",
+                custody_moved_event="stale_recovery_custody_moved",
+            )
 
 
 async def fail_stale_task_after_custody_confirmed(agent: Any, task_id: str) -> bool:
@@ -214,6 +238,12 @@ async def discard_runtime_state_for_team_change(
     )
 
     for task_info in restored_task_infos:
+        if await agent.task_manager.operations_runtime.run(
+            agent.task_manager.is_terminal_state, task_info.state
+        ):
+            # Already-terminal tasks waiting to be archived belong to
+            # _finish_unarchived_terminal_tasks, never to team-change discard.
+            continue
         now_ts = datetime.now(timezone.utc).isoformat()
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.append_history_entry,
@@ -230,28 +260,40 @@ async def discard_runtime_state_for_team_change(
         await agent._finalize_conversation_turn(
             task_info, task_status=ProgressState.FAILED.value
         )
-        captured_token = getattr(task_info, "custody_token", None)
-        await agent.task_manager.operations_runtime.run(
-            agent.task_manager.fail_task, task_info.task.task_id, error_message, now_ts
-        )
-        resolved_token = (
-            captured_token
-            if isinstance(captured_token, int) and not isinstance(captured_token, bool) and captured_token >= 1
-            else None
-        )
-        try:
-            await agent._send_task_error_response(
-                task_info.task,
-                task_info.header,
-                task_info.meta,
+        resolved_token = valid_custody_token(task_info)
+        with failure_reply_in_flight(agent, task_info.task.task_id):
+            outcome = await run_fail_task(
+                agent,
+                task_info.task.task_id,
                 error_message,
-                custody_token=resolved_token,
+                now_ts,
+                post_write_event="team_change_discard_fail_post_write_error",
+                custody_moved_event="team_change_discard_custody_moved",
+                turn_finalized=True,
             )
-        except Exception as exc:
-            agent._logger.warning(
-                f"[{agent.id}] Failed to send team-change discard response for task "
-                f"{task_info.task.task_id}: {exc}"
-            )
+            if outcome.custody_lost:
+                continue
+            try:
+                await agent._send_task_error_response(
+                    task_info.task,
+                    task_info.header,
+                    task_info.meta,
+                    error_message,
+                    custody_token=resolved_token,
+                )
+            except Exception as exc:
+                agent._logger.warning(
+                    f"[{agent.id}] Failed to send team-change discard response for task "
+                    f"{task_info.task.task_id}: {exc}"
+                )
+            else:
+                await mark_requester_notified_best_effort(
+                    agent,
+                    agent.task_manager,
+                    task_info.task.task_id,
+                    post_write_event="team_change_discard_fail_post_write_error",
+                    custody_moved_event="team_change_discard_custody_moved",
+                )
         if getattr(task_info, "protocol1_custody", False):
             from custom_agents.protocol1_control_work import (
                 can_send_team_stop,
@@ -1654,11 +1696,20 @@ async def _transition_recovered_tasks(
 
     scope = set(task_ids) if task_ids is not None else None
     now_ts = _recovery_now(agent).isoformat()
+    if scope is None:
+        # Finish unarchived terminal tasks BEFORE inspecting WAITING roots so
+        # pending plan-step and isolated-recovery merges observe the pre-recovery
+        # WAITING root state rather than waking the root ahead of remaining steps.
+        await _finish_unarchived_terminal_tasks(agent, now_ts)
     for task_info in await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_locally_executable_task_infos,
     ):
         task_id = task_info.task.task_id
         if scope is not None and task_id not in scope:
+            continue
+        if await agent.task_manager.operations_runtime.run(
+            agent.task_manager.is_terminal_state, task_info.state
+        ):
             continue
         # The supervisor can stop us after another tool has moved this task
         # into a wait, or after recovery has re-queued it. Its saved state
@@ -1741,10 +1792,16 @@ async def _transition_recovered_tasks(
                     snapshot_age_seconds=snapshot_age_seconds,
                 )
                 continue
-            if await agent.task_manager.operations_runtime.run(
-                agent.task_manager.has_pending_subtasks, task_id
-            ) or await agent.task_manager.operations_runtime.run(
-                agent.task_manager.is_waiting_on_task_query, task_id
+            if (
+                await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.has_pending_subtasks, task_id
+                )
+                or await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.is_waiting_on_task_query, task_id
+                )
+                or await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.has_pending_plan_or_recovery_children, task_id
+                )
             ):
                 await agent.task_manager.operations_runtime.run(
                     agent.task_manager.append_history_entry,
@@ -1799,6 +1856,9 @@ async def _transition_recovered_tasks(
                 or await agent.task_manager.operations_runtime.run(
                     agent.task_manager.is_waiting_on_task_query, task_id
                 )
+                or await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.has_pending_plan_or_recovery_children, task_id
+                )
             ):
                 continue
             await agent.task_manager.operations_runtime.run(
@@ -1833,6 +1893,24 @@ async def _transition_recovered_tasks(
     if scope is None:
         await _resume_ended_setup_runs(agent)
         await _resume_due_timed_waits(agent)
+
+
+async def _finish_unarchived_terminal_tasks(agent: Any, now_ts: str) -> None:
+    """Finish pending terminalizations and notify unnotified FAILED requesters once on startup."""
+    try:
+        await finish_unarchived_terminal_tasks(
+            agent,
+            now_ts,
+            spaced_pass=False,
+            notify_failed_requesters=True,
+            wake=False,
+        )
+    except Exception:
+        agent._logger.exception(
+            "Could not finish unarchived terminal tasks during recovery. "
+            "event=terminal_task_recovery_failed agent_id=%s",
+            agent.id,
+        )
 
 
 async def _clear_stale_wait_answer_marks(

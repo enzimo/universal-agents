@@ -1075,11 +1075,17 @@ async def handle_task_steering_message(
             await agent._send_task_error_response(
                 task_info.task, task_info.header, task_info.meta, error
             )
-            await agent.task_manager.operations_runtime.run(
-                agent.task_manager.fail_task,
+            from custom_agents.task_terminalization_runtime import run_fail_task
+
+            await run_fail_task(
+                agent,
                 task_id,
                 error,
                 datetime.now(timezone.utc).isoformat(),
+                post_write_event="task_steering_delivery_fail_post_write_error",
+                custody_moved_event="task_steering_delivery_custody_moved",
+                defer_archive_until_notified=False,
+                requester_notified=True,
             )
             await discard_task_steering_state(
                 agent, task_id=task_id, reason="interrupt_delivery_failed"
