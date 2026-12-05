@@ -28,9 +28,7 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager_terminalization import (
     MIN_SPACED_RETRY_INTERVAL_SECONDS,
     TerminalizationOutcome,
-    run_fail_task_sync,
     saved_as_terminal,
-    terminalized_despite_error_sync,
 )
 from custom_messages.enums import ProgressState
 
@@ -425,9 +423,7 @@ __all__ = [
     "run_cancel_task",
     "run_complete_task",
     "run_fail_task",
-    "run_fail_task_sync",
     "saved_as_terminal",
     "seconds_until_next_terminalization_retry",
     "terminalized_despite_error",
-    "terminalized_despite_error_sync",
 ]

@@ -102,8 +102,9 @@ def test_operator_missing_task_does_not_remove_snapshot(tmp_path):
 def test_operator_deferred_archive_unarchived_keeps_envelope_intact(
     tmp_path, monkeypatch
 ):
-    """C13: _archive_failed_envelope_task raises if archival did not commit, preserving the deferred envelope."""
-    import custom_agents.task_manager_terminalization as tmt
+    """C13/C15: _archive_failed_envelope_task raises if archival did not commit,
+    preserves the deferred envelope, and marks requester_notified on the persisted FAILED record."""
+    from storage.task_archive_repository import SqliteTaskArchiveRepository
 
     settings = resolve_storage_settings(
         {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "state.db")}}
@@ -130,12 +131,11 @@ def test_operator_deferred_archive_unarchived_keeps_envelope_intact(
     )
     original = repository.load_deferred_messages_by_owner("worker")
 
+    def fail_archive(self, *args, **kwargs):
+        raise RuntimeError("archive store offline")
+
     monkeypatch.setattr(
-        tmt,
-        "run_fail_task_sync",
-        lambda *args, **kwargs: tmt.TerminalizationOutcome(
-            terminalized=True, archived=False
-        ),
+        SqliteTaskArchiveRepository, "save_completed_task", fail_archive
     )
     context = strands_main.OperatorContext(
         storage_settings=settings,
@@ -150,6 +150,15 @@ def test_operator_deferred_archive_unarchived_keeps_envelope_intact(
             context=context, owner_agent_id="worker", reason="Operator stop"
         )
     assert repository.load_deferred_messages_by_owner("worker") == original
+
+    # The persisted FAILED record must mark requester_notified=True so startup
+    # recovery does not emit an unexpected error reply for an operator-failed task.
+    runtime_rows = repository.load_task_runtime_by_owner("worker")
+    assert runtime_rows
+    snapshot = json.loads(runtime_rows[0].runtime_state_json)
+    records = snapshot.get("terminalization_records") or {}
+    assert "pending-unarchived" in records
+    assert records["pending-unarchived"]["requester_notified"] is True
 
 
 def test_operator_runtime_fail_reports_archive_outcome_and_marks_requester_notified(

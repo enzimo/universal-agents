@@ -349,6 +349,33 @@ def _verified_deferred_task_owner(context: OperatorContext, task_id: str, msg_me
         return None
 
 
+def _mark_operator_requester_notified_best_effort(
+    task_manager,
+    task_id: str,
+    owner_agent_id: str,
+    operator_logger: logging.Logger,
+    *,
+    event: str,
+) -> None:
+    """Suppress startup error replies for an unarchived operator-failed task.
+
+    Operator fail paths never send a requester reply when archival succeeds;
+    marking ``requester_notified`` best-effort keeps startup recovery consistent
+    when archival fails and leaves the FAILED record in the runtime snapshot.
+    """
+    try:
+        task_manager.mark_terminal_requester_notified(task_id)
+    except Exception as exc:  # noqa: BLE001 - best-effort; operator path does not reply to requester
+        operator_logger.warning(
+            "Operator failed task remains unarchived and marking requester_notified failed. "
+            "event=%s task_id=%s owner_agent_id=%s error_type=%s",
+            event,
+            task_id,
+            owner_agent_id,
+            type(exc).__name__,
+        )
+
+
 def _archive_failed_envelope_task(
     *,
     context: OperatorContext,
@@ -362,9 +389,10 @@ def _archive_failed_envelope_task(
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_manager_terminalization import run_fail_task_sync
 
+    operator_logger = logging.getLogger("TaskRuntimeOperator")
     task_manager = TaskManager(
         db_path=context.db_path,
-        logger=logging.getLogger("TaskRuntimeOperator"),
+        logger=operator_logger,
         storage_settings=context.storage_settings,
     )
     task_manager.set_owner_identity(
@@ -390,6 +418,14 @@ def _archive_failed_envelope_task(
         post_write_event="operator_deferred_fail_post_write_error",
     )
     if not outcome.archived:
+        if outcome.terminalized:
+            _mark_operator_requester_notified_best_effort(
+                task_manager,
+                task_request.task_id,
+                owner_agent_id,
+                operator_logger,
+                event="operator_deferred_fail_mark_notified_failed",
+            )
         raise RuntimeError(
             f"Failed to archive operator-selected task {task_request.task_id}; "
             "keeping the deferred message envelope for inspection."
@@ -575,16 +611,13 @@ def _fail_persisted_runtime_task(
     def _inspect_operator_outcome(tid: str, outcome) -> None:
         if outcome.terminalized and not outcome.archived:
             unarchived_task_ids.append(tid)
-            try:
-                task_manager.mark_terminal_requester_notified(tid)
-            except Exception as exc:  # noqa: BLE001 - best-effort; operator path does not reply to requester
-                operator_logger.warning(
-                    "Operator failed task remains unarchived and marking requester_notified failed. "
-                    "event=operator_fail_mark_notified_failed task_id=%s owner_agent_id=%s error_type=%s",
-                    tid,
-                    owner_agent_id,
-                    type(exc).__name__,
-                )
+            _mark_operator_requester_notified_best_effort(
+                task_manager,
+                tid,
+                owner_agent_id,
+                operator_logger,
+                event="operator_fail_mark_notified_failed",
+            )
             operator_logger.warning(
                 "Operator failed task was saved as FAILED but could not be archived yet; "
                 "it remains in the runtime snapshot for the agent's next start. "
