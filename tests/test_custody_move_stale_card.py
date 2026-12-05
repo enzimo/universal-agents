@@ -648,7 +648,9 @@ async def test_access_request_recovery_skips_when_custody_not_held(
         resumed = await access_request_runtime.resume_decided_access_waits(old_agent, now=100.0)
         assert resumed == 0
         after = repo.get_request(req.request_id)
-        assert after is not None and after.requester_agent_id == "worker-new"
+        assert after is not None
+        assert after.status is AccessRequestStatus.WAITING
+        assert after.requester_agent_id == "worker-new"
 
         # Store read error also fails closed without rebinding
         _seed_claimed_custody(custody_repo, task_id="task-rec-err", holder_agent_id="worker-err")
@@ -685,7 +687,9 @@ async def test_access_request_recovery_skips_when_custody_not_held(
         monkeypatch.setattr(err_tm.runtime_state_store, "get_team_custody_states", _boom)
         assert await access_request_runtime.resume_decided_access_waits(err_agent, now=200.0) == 0
         after2 = repo.get_request(req2.request_id)
-        assert after2 is not None and after2.requester_agent_id == "worker-prior"
+        assert after2 is not None
+        assert after2.status is AccessRequestStatus.WAITING
+        assert after2.requester_agent_id == "worker-prior"
     finally:
         cedar.close()
 
@@ -3400,3 +3404,60 @@ def test_c12_missing_callback_and_predecessor_lookup_guards_log_warnings(
         and "agent_id=worker-c12" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_c14_stale_holder_periodic_pass_leaves_successor_request_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C14: A stale holder's periodic recovery pass with no blocker leaves the successor's WAITING request untouched."""
+    db_path = tmp_path / "c14_stale_holder_periodic.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    repo, requests, cedar = _make_requests(db_path)
+    try:
+        task_id = "task-c14-stale-periodic"
+        # Stale holder B never processed custody.moved: unfinished task, awaiting_custody=False, no blocker.
+        stale_b, tm_b, tok_b = _make_agent(
+            db_path, agent_id="worker-b", task_id=task_id, awaiting_custody=False
+        )
+        # Authoritative custody already belongs to successor D.
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="worker-d")
+        succ_req = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-d",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=tok_b.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="successor live request outside B blocker",
+            task_id=task_id,
+        ).request
+        assert succ_req is not None and succ_req.status is AccessRequestStatus.WAITING
+
+        resumed = await access_request_runtime.resume_decided_access_waits(stale_b, now=100.0)
+        assert resumed == 0
+        after = repo.get_request(succ_req.request_id)
+        assert after is not None
+        assert after.status is AccessRequestStatus.WAITING
+        assert after.requester_agent_id == "worker-d"
+        assert after.decision_note == ""
+
+        # Custody store read failure also fails closed on periodic predecessor cleanup with no blocker.
+        def _boom(_team_id: str, _task_ids: Any) -> Any:
+            raise RuntimeError("transient custody read error")
+
+        monkeypatch.setattr(tm_b.runtime_state_store, "get_team_custody_states", _boom)
+        assert await access_request_runtime.resume_decided_access_waits(stale_b, now=200.0) == 0
+        after_err = repo.get_request(succ_req.request_id)
+        assert after_err is not None
+        assert after_err.status is AccessRequestStatus.WAITING
+        assert after_err.requester_agent_id == "worker-d"
+        assert after_err.decision_note == ""
+    finally:
+        cedar.close()
