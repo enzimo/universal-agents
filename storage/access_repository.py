@@ -251,6 +251,10 @@ ANNOUNCE_DONE = 2
 class AccessStoreConflict(RuntimeError):
     """A guarded update lost (for example a one-time grant already used)."""
 
+    def __init__(self, message: str, *, grant_id: str | None = None) -> None:
+        super().__init__(message)
+        self.grant_id = grant_id
+
 
 class DecisionInProgress(AccessStoreConflict):
     """Another decision holds the waiting request's claim (``claim_decision``)."""
@@ -1511,54 +1515,105 @@ class AccessRepository:
         kind = "grant_approved" if status is GrantStatus.ACTIVE else "grant_denied"
         self._event(conn, self._new_event(grant, kind, actor, at))
 
-    def consume(self, grant_id: str, *, at: datetime, operation_id: str | None = None) -> bool:
-        """Use one of a grant's remaining uses for one operation, or raise if none is left.
+    def _validate_consume_in(
+        self, conn: Any, targets: tuple[str, ...], *, operation_id: str | None
+    ) -> tuple[list[GrantV1], list[str]]:
+        """Read and verify every target grant inside the write lock before any UPDATE runs.
 
-        ``operation_id`` names the tool call the use is for (the access hook
-        passes ``custom_agents.access_runtime.call_operation_id``). A call that
-        already holds a use of this grant keeps it only while the grant is
-        active: nothing more is used and False is returned. That happens when
-        Strands runs a paused call again as it resumes and the access hook
-        decides it a second time. Without an id the use belongs to no call and
-        is never recognized again. True when
-        a use was taken now. The check, the guarded update and the record of
-        the use are one transaction, so two calls never share one use.
+        Checking every grant up front ensures all-or-nothing even when this call
+        joins an outer write transaction (``_JoinedWrite``) whose owner catches
+        ``AccessStoreConflict`` and commits.
         """
 
-        grant = self.get(grant_id)
-        if grant is None:
-            raise KeyError(grant_id)
         p = self.dialect.bind
-        with self._connect() as conn:
-            conn.begin_write()
+        to_decrement: list[GrantV1] = []
+        kept: list[str] = []
+        for grant_id in targets:
+            row = conn.execute(f"SELECT * FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
+            if row is None:
+                raise AccessStoreConflict(f"Grant {grant_id} no longer exists.", grant_id=grant_id)
+            grant = self._grant_from_row(row)
+            if grant.status is not GrantStatus.ACTIVE:
+                raise AccessStoreConflict(f"Grant {grant_id} is no longer active.", grant_id=grant_id)
             if operation_id is not None and self._use_held_in(conn, grant_id, operation_id):
-                # Eligibility and the pre-lock get can both predate revocation.
-                # All access writers share this lock on SQLite and PostgreSQL.
-                current = conn.execute(
-                    f"SELECT status FROM access_grants WHERE grant_id={p}", (grant_id,)
-                ).fetchone()
-                if current is None or current["status"] != GrantStatus.ACTIVE.value:
-                    raise AccessStoreConflict(f"Grant {grant_id} is no longer active.")
-                conn.commit()
-                return False
+                kept.append(grant_id)
+                continue
+            if grant.uses_remaining is None or grant.uses_remaining <= 0:
+                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.", grant_id=grant_id)
+            to_decrement.append(grant)
+        return to_decrement, kept
+
+    def _apply_consume_in(
+        self, conn: Any, grants: list[GrantV1], *, at: datetime, operation_id: str | None
+    ) -> None:
+        """Apply guarded decrements, per-operation use records, events, and version bumps inside a write transaction."""
+
+        if not grants:
+            return
+        p = self.dialect.bind
+        detail = {"operation_id": operation_id} if operation_id is not None else {}
+        for grant in grants:
             updated = conn.execute(
                 f"UPDATE access_grants SET uses_remaining = uses_remaining - 1 "
                 f"WHERE grant_id={p} AND status={p} AND uses_remaining > 0",
-                (grant_id, GrantStatus.ACTIVE.value),
+                (grant.grant_id, GrantStatus.ACTIVE.value),
             )
             if getattr(updated, "rowcount", 1) != 1:
-                conn.commit()
-                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.")
+                raise AccessStoreConflict(f"Grant {grant.grant_id} has no uses left.", grant_id=grant.grant_id)
             if operation_id is not None:
                 conn.execute(
                     f"INSERT INTO access_grant_uses(grant_id, operation_id, team_id, used_at) VALUES ({p},{p},{p},{p})",
-                    (grant_id, operation_id, grant.team_id, _utc(at)),
+                    (grant.grant_id, operation_id, grant.team_id, _utc(at)),
                 )
-            detail = {"operation_id": operation_id} if operation_id is not None else {}
             self._event(conn, self._new_event(grant, "grant_consumed", None, at, **detail))
-            self._bump(conn, grant.team_id)
+        for team_id in dict.fromkeys(grant.team_id for grant in grants):
+            self._bump(conn, team_id)
+
+    def consume_all(
+        self, grant_ids: Iterable[str], *, at: datetime, operation_id: str | None = None
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Atomically consume (or verify held for ``operation_id``) every named active grant, or change nothing.
+
+        All grant rows are verified under the write lock before any UPDATE runs,
+        and every decrement is guarded by ``status = 'active' AND uses_remaining > 0``
+        in one write transaction. A grant for which ``operation_id`` already
+        holds a use (``access_grant_uses``) is verified active and returned in
+        ``kept_ids`` without decrementing, re-recording a use, or emitting a
+        duplicate ``grant_consumed`` event. If any grant is missing, inactive,
+        or out of uses, nothing is changed and ``AccessStoreConflict`` is raised
+        carrying ``grant_id``. Returns ``(newly_consumed_ids, kept_ids)``.
+        """
+
+        targets = tuple(dict.fromkeys(grant_ids))
+        if not targets:
+            return (), ()
+        with self._connect() as conn:
+            conn.begin_write()
+            to_decrement, kept = self._validate_consume_in(conn, targets, operation_id=operation_id)
+            self._apply_consume_in(conn, to_decrement, at=at, operation_id=operation_id)
             conn.commit()
-        return True
+        return tuple(grant.grant_id for grant in to_decrement), tuple(kept)
+
+    def consume(self, grant_id: str, *, at: datetime, operation_id: str | None = None) -> bool:
+        """Use one of a grant's remaining uses for one operation, or raise if none is left.
+
+        Delegates to ``consume_all`` so single- and multi-grant consumption
+        share one atomic transaction path. Returns True when a use was newly
+        taken now, or False when ``operation_id`` already held an active use.
+        """
+
+        newly_consumed, _kept = self.consume_all((grant_id,), at=at, operation_id=operation_id)
+        return bool(newly_consumed)
+
+    def held_grant_ids(self, operation_id: str) -> frozenset[str]:
+        """Ids of grants for which ``operation_id`` already holds a recorded use (``consume_all``)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT grant_id FROM access_grant_uses WHERE operation_id={p}", (operation_id,)
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows)
 
     def use_held(self, grant_id: str, operation_id: str) -> bool:
         """Whether the operation (one tool call) already took a use of the grant (``consume``)."""

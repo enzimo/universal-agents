@@ -50,7 +50,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from storage.access_repository import AccessRepository
+from storage.access_repository import AccessRepository, AccessStoreConflict
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (
     forget_task_context_keys,
@@ -172,8 +172,10 @@ def strands_agent(ua_agent: SimpleNamespace, steps: list[list[tuple[str, str]]])
     )
 
 
-def give_one_use(storage: Any, ua_agent: SimpleNamespace, function: str) -> GrantV1:
-    """The person gives the worker's task one use of the tool behind ``function``."""
+def give_one_use_tool(
+    storage: Any, ua_agent: SimpleNamespace, tool_id: str, *, level: AccessLevel = AccessLevel.WRITE
+) -> GrantV1:
+    """The person gives the worker's task one use of ``tool_id``."""
 
     service = AccessService(
         store=AccessRepository(storage), catalog=load_catalog(None), cedar=CedarAccessClient(binary=str(BINARY)), team_id=TEAM
@@ -185,8 +187,8 @@ def give_one_use(storage: Any, ua_agent: SimpleNamespace, function: str) -> Gran
                 grant_id="new",
                 team_id=TEAM,
                 subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id=TOOL_IDS[function]),
-                level=AccessLevel.WRITE,
+                target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+                level=level,
                 lifetime=GrantLifetime.ONE_TIME,
                 task_id=ua_agent.work_id,
                 uses_remaining=1,
@@ -197,6 +199,12 @@ def give_one_use(storage: Any, ua_agent: SimpleNamespace, function: str) -> Gran
         )
     finally:
         service.cedar.close()
+
+
+def give_one_use(storage: Any, ua_agent: SimpleNamespace, function: str) -> GrantV1:
+    """The person gives the worker's task one use of the tool behind ``function``."""
+
+    return give_one_use_tool(storage, ua_agent, TOOL_IDS[function])
 
 
 def step_results(agent: Agent) -> list[dict[str, Mapping[str, Any]]]:
@@ -420,29 +428,23 @@ def test_revocation_after_eligibility_refuses_consumption(
         if held:
             assert decide_with(service, operation_id, ua_agent.work_id).allowed
 
-        read_grant = repo.get
-        consume = repo.consume
+        consume_all = repo.consume_all
 
-        def read_then_revoke(grant_id: str):
-            snapshot = read_grant(grant_id)
-            assert snapshot is not None and snapshot.status.value == "active"
-            if revocation == "revoke":
-                other_writer.revoke(
-                    grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
-                )
-            else:
-                assert grant_id in other_writer.end_task_grants(TEAM, [ua_agent.work_id], at=NOW)
-            assert other_writer.get(grant_id).status.value == "revoked"
-            return snapshot
+        def consume_all_after_revocation(grant_ids, *, at: datetime, operation_id: str | None = None):
+            # Eligibility has already passed. Revoke from another writer before
+            # consume_all acquires the write lock, so the status check under the
+            # write lock must refuse both first uses and held uses.
+            for grant_id in grant_ids:
+                if revocation == "revoke":
+                    other_writer.revoke(
+                        grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
+                    )
+                else:
+                    assert grant_id in other_writer.end_task_grants(TEAM, [ua_agent.work_id], at=NOW)
+                assert other_writer.get(grant_id).status.value == "revoked"
+            return consume_all(grant_ids, at=at, operation_id=operation_id)
 
-        def consume_after_revocation(grant_id: str, *, at: datetime, operation_id: str | None = None):
-            # Eligibility has already passed. Keep even consume's pre-lock
-            # read stale, so the status check must run under the write lock.
-            with monkeypatch.context() as patch:
-                patch.setattr(repo, "get", read_then_revoke)
-                return consume(grant_id, at=at, operation_id=operation_id)
-
-        monkeypatch.setattr(repo, "consume", consume_after_revocation)
+        monkeypatch.setattr(repo, "consume_all", consume_all_after_revocation)
         result = decide_with(service, operation_id, ua_agent.work_id)
 
         assert not result.allowed
@@ -450,3 +452,89 @@ def test_revocation_after_eligibility_refuses_consumption(
         assert uses_taken(store_settings, grant) == int(held)
     finally:
         cedar.close()
+
+
+def test_consume_all_atomicity_held_uses_and_concurrent_race(store_settings) -> None:
+    """consume_all is all-or-nothing across grants, keeps held uses, and serializes concurrent races."""
+
+    import threading
+
+    ua_agent = worker(store_settings)
+    repo = AccessRepository(store_settings)
+
+    # 1. Deterministic atomicity: second grant already spent -> first grant untouched, conflict names second.
+    g1 = give_one_use_tool(store_settings, ua_agent, "code:shell", level=AccessLevel.FULL)
+    g2 = give_one_use_tool(store_settings, ua_agent, "code:unconfined", level=AccessLevel.FULL)
+    assert repo.consume(g2.grant_id, at=NOW, operation_id="tool_call:other") is True
+    version_before = repo.version(TEAM)
+    with pytest.raises(AccessStoreConflict) as exc_info:
+        repo.consume_all((g1.grant_id, g2.grant_id), at=NOW, operation_id="tool_call:atomic")
+    assert exc_info.value.grant_id == g2.grant_id
+    assert repo.get(g1.grant_id).uses_remaining == 1
+    assert repo.held_grant_ids("tool_call:atomic") == frozenset()
+    assert repo.version(TEAM) == version_before
+    assert uses_taken(store_settings, g1) == 0
+
+    # 2. Mixed held + unspent in one consume_all, then idempotent replay, then revoked held grant aborts batch.
+    g3 = give_one_use_tool(store_settings, ua_agent, "fn:knowledge", level=AccessLevel.WRITE)
+    assert repo.consume_all((g1.grant_id,), at=NOW, operation_id="tool_call:mix") == ((g1.grant_id,), ())
+    assert repo.consume_all((g1.grant_id, g3.grant_id), at=NOW, operation_id="tool_call:mix") == (
+        (g3.grant_id,),
+        (g1.grant_id,),
+    )
+    assert repo.consume_all((g1.grant_id, g3.grant_id), at=NOW, operation_id="tool_call:mix") == (
+        (),
+        (g1.grant_id, g3.grant_id),
+    )
+    assert repo.held_grant_ids("tool_call:mix") == frozenset({g1.grant_id, g3.grant_id})
+    assert uses_taken(store_settings, g1) == 1
+    assert uses_taken(store_settings, g3) == 1
+
+    g4 = give_one_use_tool(store_settings, ua_agent, "fn:files", level=AccessLevel.WRITE)
+    repo.revoke(g1.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+    with pytest.raises(AccessStoreConflict) as revoked_exc:
+        repo.consume_all((g1.grant_id, g4.grant_id), at=NOW, operation_id="tool_call:mix")
+    assert revoked_exc.value.grant_id == g1.grant_id
+    assert repo.get(g4.grant_id).uses_remaining == 1
+    assert uses_taken(store_settings, g4) == 0
+
+    # 3. Concurrent race: op_a wants (g_a, g_shared) while op_b wants (g_shared,).
+    g_a = give_one_use_tool(store_settings, ua_agent, "code:python", level=AccessLevel.FULL)
+    g_shared = give_one_use_tool(store_settings, ua_agent, "fn:schedules", level=AccessLevel.WRITE)
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, Any] = {}
+
+    def run(name: str, ids: tuple[str, ...]) -> None:
+        writer = AccessRepository(store_settings)
+        barrier.wait(10)
+        try:
+            outcomes[name] = writer.consume_all(ids, at=NOW, operation_id=f"tool_call:{name}")
+        except AccessStoreConflict as exc:
+            outcomes[name] = exc
+
+    threads = [
+        threading.Thread(target=run, args=("a", (g_a.grant_id, g_shared.grant_id))),
+        threading.Thread(target=run, args=("b", (g_shared.grant_id,))),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    if isinstance(outcomes["b"], AccessStoreConflict):
+        # Thread A won both g_a and g_shared; Thread B lost on g_shared.
+        assert outcomes["a"] == ((g_a.grant_id, g_shared.grant_id), ())
+        assert outcomes["b"].grant_id == g_shared.grant_id
+        assert repo.get(g_a.grant_id).uses_remaining == 0
+        assert repo.get(g_shared.grant_id).uses_remaining == 0
+        assert repo.held_grant_ids("tool_call:a") == frozenset({g_a.grant_id, g_shared.grant_id})
+        assert repo.held_grant_ids("tool_call:b") == frozenset()
+    else:
+        # Thread B won g_shared; Thread A lost on g_shared and left g_a untouched.
+        assert outcomes["b"] == ((g_shared.grant_id,), ())
+        assert isinstance(outcomes["a"], AccessStoreConflict)
+        assert outcomes["a"].grant_id == g_shared.grant_id
+        assert repo.get(g_a.grant_id).uses_remaining == 1
+        assert repo.get(g_shared.grant_id).uses_remaining == 0
+        assert repo.held_grant_ids("tool_call:a") == frozenset()
+        assert repo.held_grant_ids("tool_call:b") == frozenset({g_shared.grant_id})

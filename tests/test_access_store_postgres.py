@@ -764,3 +764,46 @@ def test_postgres_dlq_reported_notices_and_scan_cursors(settings: StorageSetting
         updated_at_utc=now + timedelta(hours=1),
     )
     assert repo.get_dlq_scan_cursor(TEAM, dlq_stream) == (big_seq + 42, "2026-11-25T11:00:00Z")
+
+
+def test_consume_all_race_is_atomic_under_postgres_write_lock(settings: StorageSettings) -> None:
+    """Two writers racing on a shared one-time grant serialize cleanly and never half-consume."""
+
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent")
+
+    def one_time(grant_id: str, tool_id: str) -> GrantV1:
+        return GrantV1(
+            grant_id=grant_id,
+            team_id=TEAM,
+            subject=subject,
+            target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+            level=AccessLevel.FULL,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-pg-1",
+            uses_remaining=1,
+            for_person_id=PERSON,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+
+    g_primary = first.create(one_time("grant_pg_primary", "code:shell"))
+    g_shared = first.create(one_time("grant_pg_shared", "code:unconfined"))
+
+    # First writer pauses right after reading g_shared under the write lock while second writer
+    # attempts consume_all((g_primary, g_shared)): first wins g_shared, second fails naming
+    # g_shared and leaves g_primary untouched at uses_remaining == 1.
+    outcomes = _race(
+        first,
+        "FROM access_grants",
+        lambda: first.consume_all((g_shared.grant_id,), at=NOW, operation_id="op_pg_single"),
+        lambda: second.consume_all((g_primary.grant_id, g_shared.grant_id), at=NOW, operation_id="op_pg_pair"),
+    )
+
+    assert outcomes[0] == ((g_shared.grant_id,), ())
+    assert isinstance(outcomes[1], AccessStoreConflict)
+    assert outcomes[1].grant_id == g_shared.grant_id
+    assert first.get(g_primary.grant_id).uses_remaining == 1
+    assert first.get(g_shared.grant_id).uses_remaining == 0
+    assert first.held_grant_ids("op_pg_single") == frozenset({g_shared.grant_id})
+    assert first.held_grant_ids("op_pg_pair") == frozenset()
