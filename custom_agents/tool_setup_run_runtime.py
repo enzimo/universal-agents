@@ -106,6 +106,7 @@ from custom_agents.tool_setup_runs import (
     RUN_STOPPED,
     RUN_WAITING,
     SETTLED,
+    STOP_REASON_TASK_ENDED,
     TOOL_SETUP_RUN_KIND,
     WAITING,
     RunPieceV1,
@@ -778,7 +779,10 @@ async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
                 return False
             task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
             if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
-                await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": "task_ended"}))
+                await _save(
+                    agent,
+                    run.model_copy(update={"status": RUN_STOPPED, "stop_reason": STOP_REASON_TASK_ENDED}),
+                )
                 logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
                 return False
             is_executing = await manager.operations_runtime.run(manager.is_executing_state, task_info.state)
@@ -1329,10 +1333,31 @@ async def _announce_workflow_if_needed(agent: Any, run: ToolSetupRunV1) -> ToolS
         return await _announce_workflow(agent, current)
 
 
-async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
+async def _holds_custody_for_recovery(agent: Any, task_id: str, run_id: str) -> bool:
+    """Whether ``agent`` still holds custody of ``task_id`` during setup-run recovery."""
+
+    from custom_agents.task_custody import holds_task_custody
+
+    if await agent.task_manager.operations_runtime.run(partial(holds_task_custody, agent, task_id)):
+        return True
+    logger.info(
+        "Skipping setup-run recovery for a task another agent now holds or released. "
+        "event=tool_setup_run_recovery_skipped_custody_lost run_id=%s task_id=%s agent_id=%s",
+        run_id,
+        task_id,
+        agent.id,
+    )
+    return False
+
+
+async def _reconcile_recovered_run(
+    agent: Any, run: ToolSetupRunV1, *, check_custody: bool = True
+) -> ToolSetupRunV1:
     """Reconcile a recovered waiting run under its lock (workflow links, agent id, decided/missing requests)."""
 
     if run.status != RUN_WAITING:
+        return run
+    if check_custody and not await _holds_custody_for_recovery(agent, run.task_id, run.run_id):
         return run
     denied_requests: list[AccessRequestV1] = []
     async with _lock(agent, run.run_id):
@@ -1378,6 +1403,43 @@ async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetup
     return current
 
 
+async def _recover_loaded_run(
+    agent: Any,
+    task_id: str,
+    run_id: str,
+    run: ToolSetupRunV1 | None,
+    blocker: dict[str, Any],
+    *,
+    at_start: bool,
+    wake: bool,
+    stage: list[str],
+) -> tuple[ToolSetupRunV1 | None, bool]:
+    """Run the post-load recovery step for one task; updates ``stage[0]`` before each side-effecting step."""
+
+    if not await _holds_custody_for_recovery(agent, task_id, run_id):
+        return run, False
+    if run is None or run.task_id != task_id:
+        stage[0] = RECOVER_NOT_FOUND
+        return run, await _resume_missing_run(agent, task_id, run_id, wake=wake)
+    if not at_start and _changed_recently(run):
+        return run, False
+    run = await _reconcile_recovered_run(agent, run, check_custody=False)
+    run = await _announce_workflow_if_needed(agent, run)
+    step = _recovery_step(agent, blocker, run)
+    if step is None:
+        return run, False
+    stage[0] = step
+    if step == RECOVER_ADVANCE:
+        logger.warning(
+            "A setup run waits with work left for it; advancing it. event=tool_setup_run_advanced_on_recovery "
+            "run_id=%s task_id=%s",
+            run_id,
+            task_id,
+        )
+        return run, await advance(agent, run_id, wake=wake)
+    return run, await _resume(agent, run, wake=wake)
+
+
 async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at_start: bool) -> int:
     """Recover one task's setup run; 1 when it resumed the task. A failure is logged, never raised."""
 
@@ -1385,33 +1447,16 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
     if _lock(agent, run_id).locked():
         return 0  # a step of this process works on the run now; the next pass looks again
     wake = not at_start
-    stage = "read"
+    stage = ["read"]
     task_info = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
     is_unarchived_failed = task_info is not None and task_info.state == ProgressState.FAILED
     try:
         run = await _load(agent, run_id)
         if is_unarchived_failed:
             return 0  # Readable run on a FAILED task: only unreadable runs complete mid-fail cleanup here.
-        if run is None or run.task_id != task_id:
-            stage = RECOVER_NOT_FOUND
-            return int(await _resume_missing_run(agent, task_id, run_id, wake=wake))
-        if not at_start and _changed_recently(run):
-            return 0
-        run = await _reconcile_recovered_run(agent, run)
-        run = await _announce_workflow_if_needed(agent, run)
-        step = _recovery_step(agent, blocker, run)
-        if step is None:
-            return 0
-        stage = step
-        if step == RECOVER_ADVANCE:
-            logger.warning(
-                "A setup run waits with work left for it; advancing it. event=tool_setup_run_advanced_on_recovery "
-                "run_id=%s task_id=%s",
-                run_id,
-                task_id,
-            )
-            return int(await advance(agent, run_id, wake=wake))
-        resumed = await _resume(agent, run, wake=wake)
+        run, resumed = await _recover_loaded_run(
+            agent, task_id, run_id, run, blocker, at_start=at_start, wake=wake, stage=stage
+        )
     except UnreadableToolSetupRunError as exc:
         try:
             await _fail_unreadable_setup_run(
@@ -1419,7 +1464,7 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
                 task_id=task_id,
                 run_id=run_id,
                 error=exc,
-                stage=stage,
+                stage=stage[0],
             )
         except Exception as fail_exc:  # noqa: BLE001 - ordinary DB error while failing keeps retrying
             logger.warning(
@@ -1439,12 +1484,12 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
             "task_id=%s run_id=%s stage=%s error_type=%s",
             task_id,
             run_id,
-            stage,
+            stage[0],
             type(exc).__name__,
             exc_info=exc,
         )
         return 0
-    if resumed:
+    if resumed and stage[0] == RECOVER_RESUME and run is not None:
         logger.warning(
             "Found a setup run that ended without resuming its task; resumed it. event=tool_setup_run_recovered "
             "run_id=%s task_id=%s status=%s why=not_resumed",

@@ -52,7 +52,7 @@ from access_control.entities import (
 )
 from access_control.identity import DEFAULT_CONTEXT_LIFETIME, ContextVerifier, IdentityRejected
 from access_control.inbox import StoredAccessInbox
-from access_control.requests import AccessRequests
+from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
@@ -753,7 +753,7 @@ def _clean_up_released_task(agent: Any, task_id: str) -> None:
     from custom_tools.runtime_context import forget_task_tool_calls
 
     forget_task_tool_calls(task_id)
-    withdraw_waiting_requests(agent, task_id, why="The task moved to another agent, which asks again if it needs to.")
+    withdraw_waiting_requests(agent, task_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
 
 
 def withdraw_waiting_requests(
@@ -784,9 +784,19 @@ def withdraw_waiting_requests(
         return None
     for request in waiting:
         try:
-            requests.withdraw(request.request_id, why=why)
-        except HandDownRefused:
-            continue  # decided meanwhile
+            if agent_type is None:
+                requests.withdraw(request.request_id, why=why, expected_requester_agent_id=agent.id)
+            else:
+                requests.withdraw(request.request_id, why=why)
+        except HandDownRefused as exc:
+            logger.info(
+                "Skipped withdrawing access request. event=access_request_withdraw_skipped "
+                "request_id=%s task_id=%s reason=%s",
+                request.request_id,
+                task_id,
+                exc,
+            )
+            continue  # decided or rebound to another agent meanwhile
         except Exception:  # noqa: BLE001 - see above
             logger.exception(
                 "Could not withdraw the access request of an ended task. event=access_request_withdraw_failed "

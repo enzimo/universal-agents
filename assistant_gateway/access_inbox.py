@@ -66,11 +66,13 @@ from access_control.tool_removals import is_tool_removal_overview_row, parse_too
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import (
     ACCESS_PROPOSAL_CHANGE,
+    CUSTODY_MOVE_WITHDRAWAL_CODE,
     LEVEL_WORDS,
     SAVED_BEFORE_WORK_IDS,
     AccessRequests,
     ChangeApplier,
     before_work_ids,
+    is_custody_move_withdrawal,
 )
 from assistant_gateway.tool_setup_guide import GatewaySetupGuide
 from access_control.grant_entries import lasting_order
@@ -702,6 +704,7 @@ class GatewayAccessInbox:
             "decision": request.decision.value if request.decision is not None else None,
             "decided_by_name": self._decided_by_name(request),
             "decided_at_utc": request.decided_at_utc.isoformat() if request.decided_at_utc else None,
+            "withdrawal_reason": CUSTODY_MOVE_WITHDRAWAL_CODE if is_custody_move_withdrawal(request) else None,
             "can_decide": can_decide,
             "choices": [{"choice": c.value, "label": labels[c.value]} for c in choices] if can_decide else [],
             "follow_up_links": follow_ups.links,
@@ -1009,12 +1012,14 @@ class GatewayAccessInbox:
         return str((await self.decide(person_id, request_id, choice))["status"])
 
     async def request_status(self, request_id: str) -> str | None:
-        """The request's current status, or None when there is no such request in this team."""
+        """The request's current status, ``task_moved`` for a custody-move withdrawal, or None if absent."""
 
         def read() -> str | None:
             request = self.requests().service.store.get_request(request_id)
             if request is None or request.team_id != self._settings.team_id:
                 return None
+            if is_custody_move_withdrawal(request):
+                return CUSTODY_MOVE_WITHDRAWAL_CODE
             return request.status.value
 
         return await asyncio.to_thread(read)

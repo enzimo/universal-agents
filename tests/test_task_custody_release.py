@@ -155,7 +155,7 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     request stays, because the task goes on with its new holder."""
     from custom_agents import access_runtime
 
-    withdrawn: list[tuple[str, str]] = []
+    withdrawn: list[tuple[str, str, str | None]] = []
     service = SimpleNamespace(
         store=SimpleNamespace(
             waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: (
@@ -164,7 +164,12 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
         ),
         end_task_grants=lambda ids: pytest.fail("a released task must not end the request's access"),
     )
-    requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
+    requests = SimpleNamespace(
+        service=service,
+        withdraw=lambda request_id, why, expected_requester_agent_id=None: withdrawn.append(
+            (request_id, why, expected_requester_agent_id)
+        ),
+    )
     monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
     released: list = []
     manager = SimpleNamespace(
@@ -176,8 +181,9 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     (callback,) = released
     callback("T")
 
-    assert [request_id for request_id, _why in withdrawn] == ["req_1"]
+    assert [request_id for request_id, _why, _expected in withdrawn] == ["req_1"]
     assert "moved to another agent" in withdrawn[0][1]
+    assert withdrawn[0][2] == "worker_1"
 
 
 def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_requests(monkeypatch):
@@ -188,7 +194,7 @@ def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_r
     from custom_tools import runtime_context as rc
 
     lookup_calls: list[tuple[str, str, str | None, str | None]] = []
-    withdrawn: list[tuple[str, str]] = []
+    withdrawn: list[tuple[str, str, str | None]] = []
 
     def _waiting_for_task(team, task_id, *, agent_id=None, agent_type=None):
         lookup_calls.append((team, task_id, agent_id, agent_type))
@@ -198,7 +204,12 @@ def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_r
         store=SimpleNamespace(waiting_for_task=_waiting_for_task),
         end_task_grants=lambda _ids: [],
     )
-    requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
+    requests = SimpleNamespace(
+        service=service,
+        withdraw=lambda request_id, why, expected_requester_agent_id=None: withdrawn.append(
+            (request_id, why, expected_requester_agent_id)
+        ),
+    )
     monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
     agent = SimpleNamespace(
         id="worker_1",
@@ -229,7 +240,8 @@ def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_r
             ("team", "task-end", None, "WebResearchAgent"),
             ("team", "task-rel", "worker_1", None),
         ]
-        assert [rid for rid, _why in withdrawn] == ["req_task-end", "req_task-rel"]
+        assert [rid for rid, _why, _expected in withdrawn] == ["req_task-end", "req_task-rel"]
+        assert [expected for _rid, _why, expected in withdrawn] == [None, "worker_1"]
     finally:
         rc.forget_task_tool_calls("task-end")
         rc.forget_task_tool_calls("task-rel")
@@ -281,3 +293,38 @@ def test_cleanup_clears_tool_call_memory_on_early_return(monkeypatch, early_retu
         assert auth_off_calls == (1 if early_return == "auth_off" else 0)
     finally:
         rc.forget_task_tool_calls(task_id)
+
+
+def test_withdraw_waiting_requests_logs_skipped_rebound_request(monkeypatch, caplog):
+    """C08: a HandDownRefused during late custody-move release emits a structured info log."""
+    from access_control.decisions import HandDownRefused
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+    from custom_agents import access_runtime
+    from storage.access_repository import REQUEST_MOVED_REFUSAL
+
+    def _refuse(request_id, *, why, expected_requester_agent_id=None):
+        raise HandDownRefused(REQUEST_MOVED_REFUSAL.format(request_id=request_id))
+
+    requests = SimpleNamespace(
+        service=SimpleNamespace(
+            store=SimpleNamespace(
+                waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: [
+                    SimpleNamespace(request_id="req_rebound_1")
+                ]
+            )
+        ),
+        withdraw=_refuse,
+    )
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
+    agent = SimpleNamespace(id="worker_old", team_id="team")
+
+    with caplog.at_level(logging.INFO, logger=access_runtime.__name__):
+        access_runtime.withdraw_waiting_requests(agent, "task-rebound", why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+
+    assert any(
+        "event=access_request_withdraw_skipped" in rec.message
+        and "request_id=req_rebound_1" in rec.message
+        and "task_id=task-rebound" in rec.message
+        and "moved to another agent and was not withdrawn" in rec.message
+        for rec in caplog.records
+    ), [rec.message for rec in caplog.records]
