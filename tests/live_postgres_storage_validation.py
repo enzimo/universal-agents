@@ -1261,6 +1261,8 @@ def exercise_execution_control_repository_ssh(
         delegated_agent_type="HostBootstrapper",
         delegated_task_id="task_live_pg_ssh",
         allow_commands=True,
+        # Commands beside a secret recipe need unrestricted sudo approved (SSHDelegationBoundsV1).
+        allow_broker_sudo=True,
         allowed_secret_recipes=(SSHSecretRecipe.TAILSCALE_UP,),
     )
     interaction = repository.put_ssh_interaction(
