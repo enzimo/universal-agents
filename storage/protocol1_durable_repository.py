@@ -310,6 +310,15 @@ def ensure_outbox_table(conn: Any, dialect: SqlDialect) -> None:
         ON protocol1_durable_outbox(status, updated_at_utc)"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS protocol1_pending_unsigned_receipts (
+        owner_scope TEXT NOT NULL,
+        receipt_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at_utc TEXT NOT NULL,
+        PRIMARY KEY (owner_scope, receipt_id)
+    )"""
+    )
+    conn.execute(
         """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_idem
         ON protocol1_durable_outbox(owner_scope, primary_idempotency_key, status)"""
     )
@@ -1001,6 +1010,68 @@ class Protocol1DurableOutboxRepository:
             deleted = int(cursor.rowcount or 0)
             conn.commit()
         return deleted
+
+    def save_pending_unsigned_receipt(
+        self,
+        owner_scope: str,
+        receipt_id: str,
+        payload: Mapping[str, Any],
+        *,
+        now_utc: datetime,
+    ) -> None:
+        """Persist an unsigned ``delivery.receipt`` dispatch owed before the host joins (C26)."""
+
+        p = self.dialect.bind
+        encoded = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"))
+        created_text = _iso_utc(now_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""INSERT INTO protocol1_pending_unsigned_receipts (
+                        owner_scope, receipt_id, payload_json, created_at_utc
+                    ) VALUES ({p}, {p}, {p}, {p})
+                    ON CONFLICT (owner_scope, receipt_id) DO NOTHING""",
+                (owner_scope, receipt_id, encoded, created_text),
+            )
+            conn.commit()
+
+    def list_pending_unsigned_receipts(
+        self,
+        owner_scope: str,
+        *,
+        limit: int = 100,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return unsigned ``delivery.receipt`` dispatches waiting for host join (C26)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT receipt_id, payload_json
+                    FROM protocol1_pending_unsigned_receipts
+                    WHERE owner_scope = {p}
+                    ORDER BY created_at_utc ASC, receipt_id ASC
+                    LIMIT {p}""",
+                (owner_scope, max(1, int(limit))),
+            ).fetchall()
+        out: list[tuple[str, dict[str, Any]]] = []
+        for row in rows:
+            decoded = json.loads(str(row["payload_json"]))
+            if isinstance(decoded, dict):
+                out.append((str(row["receipt_id"]), decoded))
+        return out
+
+    def delete_pending_unsigned_receipt(self, owner_scope: str, receipt_id: str) -> None:
+        """Remove one unsigned ``delivery.receipt`` dispatch once signed and enqueued (C26)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""DELETE FROM protocol1_pending_unsigned_receipts
+                    WHERE owner_scope = {p} AND receipt_id = {p}""",
+                (owner_scope, receipt_id),
+            )
+            conn.commit()
 
 
 __all__ = [

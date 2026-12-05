@@ -295,42 +295,44 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
 
     Holds ``lane`` directly via ``_execution_lanes.hold(lane)`` instead of announcing ``busy``
     up front so an idle start (zero work found) never emits spurious ``busy``/``idle`` flips;
-    each real work turn announces ``busy`` before model invocation starts (B5), and ``idle``
-    is announced once after releasing ``lane`` whenever at least one step ran (or failed mid-step).
+    each real work turn announces ``busy`` once through ``_execution_scope`` / ``mark_announced``
+    before model invocation starts (B5, C25), and ``idle`` is announced once after releasing
+    ``lane`` whenever ``busy`` was announced during the run.
     """
 
     state: ParallelLanes = agent._parallel_lanes
     steps = 0
-    ran_or_failed = False
+    was_announced = False
     try:
         async with agent._execution_lanes.hold(lane):
-            agent._logger.info(
-                "A parallel request's lane started. event=parallel_lane_started agent_id=%s lane=%s",
-                agent.id,
-                lane,
-            )
-            while not (agent.paused or agent._should_exit.is_set()):
-                try:
-                    progressed = await run_lane_step(agent, lane)
-                except asyncio.CancelledError:
-                    ran_or_failed = True
-                    raise
-                except Exception:
-                    ran_or_failed = True
-                    agent._logger.exception(
-                        "A parallel request's lane failed. event=parallel_lane_failed agent_id=%s lane=%s",
-                        agent.id,
-                        lane,
-                    )
-                    retry_lane_after_failure(agent, lane)
-                    return
-                if not progressed:
-                    break
-                steps += 1
-                ran_or_failed = True
-            _note_idle_start(agent, lane, idle=steps == 0)
+            try:
+                agent._logger.info(
+                    "A parallel request's lane started. event=parallel_lane_started agent_id=%s lane=%s",
+                    agent.id,
+                    lane,
+                )
+                while not (agent.paused or agent._should_exit.is_set()):
+                    try:
+                        progressed = await run_lane_step(agent, lane)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        agent._logger.exception(
+                            "A parallel request's lane failed. event=parallel_lane_failed agent_id=%s lane=%s",
+                            agent.id,
+                            lane,
+                        )
+                        retry_lane_after_failure(agent, lane)
+                        return
+                    if not progressed:
+                        break
+                    steps += 1
+                _note_idle_start(agent, lane, idle=steps == 0)
+            finally:
+                is_ann = getattr(agent._execution_lanes, "is_announced", None)
+                was_announced = bool(is_ann(lane)) if callable(is_ann) else (steps > 0)
     finally:
-        if ran_or_failed:
+        if was_announced:
             announce = getattr(agent, "_announce_execution_state", None)
             if callable(announce):
                 await announce()

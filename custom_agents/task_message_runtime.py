@@ -1961,7 +1961,10 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
             return False
 
         try:
-            await self._announce_execution_state()
+            lanes = getattr(self, "_execution_lanes", None)
+            mark_announced = getattr(lanes, "mark_announced", None)
+            if not callable(mark_announced) or mark_announced(lane):
+                await self._announce_execution_state()
             task_result: Union[
                 Task,
                 TaskQuery,

@@ -883,12 +883,15 @@ class Protocol1DurableOutbox:
         kind: str,
         idempotency_key: str,
         build_entry: Callable[[], Awaitable[IdempotentOutboxEntry] | IdempotentOutboxEntry],
+        publish_now: bool = True,
     ) -> PublishAttemptResult:
         """Reuse a published or active outbox entry for ``idempotency_key``, else lazily sign, enqueue, and publish.
 
         Checks published and active rows in one query before invoking ``build_entry``, and
         deduplicates transactionally against both published and active rows inside ``enqueue``
         so concurrent drainers or callers cannot sign and publish a duplicate frame (F10 / CON-5 / ARC-2).
+        When ``publish_now=False`` (for example, while the NATS client is disconnected/reconnecting, C27),
+        persists the signed row and wakes the background drainer without blocking on a publish timeout.
         """
 
         existing = await asyncio.to_thread(
@@ -898,7 +901,7 @@ class Protocol1DurableOutbox:
             idempotency_key=idempotency_key,
         )
         if existing is not None:
-            return await self._result_for_existing_idempotent_entry(existing)
+            return await self._result_for_existing_idempotent_entry(existing, publish_now=publish_now)
 
         built = build_entry()
         if inspect.isawaitable(built):
@@ -925,7 +928,17 @@ class Protocol1DurableOutbox:
             deduplicate_published=True,
         )
         if stored.message_id != new_entry.message_id:
-            return await self._result_for_existing_idempotent_entry(stored)
+            return await self._result_for_existing_idempotent_entry(stored, publish_now=publish_now)
+
+        if not publish_now:
+            self._signal_wakeup()
+            return PublishAttemptResult(
+                entry=stored,
+                status=stored.status,
+                published=False,
+                expired=False,
+                reason="disconnected_deferred",
+            )
 
         completed_cleanly = False
         try:
@@ -939,6 +952,8 @@ class Protocol1DurableOutbox:
     async def _result_for_existing_idempotent_entry(
         self,
         entry: DurableOutboxEntry,
+        *,
+        publish_now: bool = True,
     ) -> PublishAttemptResult:
         if entry.status == STATUS_PUBLISHED:
             return PublishAttemptResult(
@@ -946,6 +961,15 @@ class Protocol1DurableOutbox:
                 status=entry.status,
                 published=True,
                 expired=False,
+            )
+        if not publish_now:
+            self._signal_wakeup()
+            return PublishAttemptResult(
+                entry=entry,
+                status=entry.status,
+                published=False,
+                expired=(entry.status == STATUS_EXPIRED),
+                reason=entry.last_logged_reason or entry.last_error_code or "disconnected_deferred",
             )
         now = self._clock()
         if entry.next_attempt_at_utc > now and entry.effective_expires_at_utc > now:

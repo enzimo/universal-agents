@@ -6572,10 +6572,15 @@ processes that looked healthy but never received work again.
   a moment." (the request is marked `not_sent`), a task status request says
   status is temporarily unavailable while the gateway reconnects, an access
   decision is saved and the agent is told by the next maintenance pass, and a
-  refused delivery receipt is logged and dropped after the delivery is
-  recorded, so deferred digests are not sent twice. Each case is logged
-  (`event=gateway_*_reconnecting`, `event=access_resolution_deferred`,
-  `event=gateway_delivery_receipt_not_sent`).
+  delivery receipt is persisted in the gateway's durable outbox (keyed by
+  deterministic `receipt_id` without blocking on a disconnected publish timeout,
+  or stored unsigned pre-join and signed once joined) and delivered once on
+  reconnect. Each case is logged (`event=gateway_*_reconnecting`,
+  `event=access_resolution_deferred`,
+  `event=gateway_delivery_receipt_queued_for_retry`,
+  `event=gateway_delivery_receipt_deferred_pre_join`, or
+  `event=gateway_delivery_receipt_not_sent` if a bridge without a durable outbox
+  refuses it).
 - **Credential refusals stop retrying.** Two credential refusals with no
   successful connection between them end the attempts
   (`event=nats_connect_aborted` or `event=nats_reconnect_aborted`,

@@ -1820,11 +1820,16 @@ class GatewayProtocol1WorkBridge:
     async def send_delivery_receipt(
         self,
         dispatch: GatewayDeliveryReceiptDispatch,
-    ) -> PublishAttemptResult:
-        """Sign and durably enqueue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12, B2).
+    ) -> Optional[PublishAttemptResult]:
+        """Sign and durably enqueue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12, B2, C26, C27).
 
         Uses deterministic ``idempotency_key("delivery.receipt", dispatch.receipt_id)`` so retries
         across transient NATS disconnects and gateway restarts never duplicate the receipt.
+        - When disconnected/reconnecting (``self.connected is False``), persists the signed outbox row
+          immediately without waiting on a JetStream publish timeout (C27).
+        - When called before the gateway has joined (``GatewayHostUnavailable``), persists the
+          unsigned dispatch in ``protocol1_pending_unsigned_receipts`` keyed by ``receipt_id`` so
+          it is signed and enqueued as soon as the host joins without aborting remaining receipts (C26).
         """
 
         body = build_delivery_receipt_body(
@@ -1856,11 +1861,67 @@ class GatewayProtocol1WorkBridge:
                 },
             )
 
-        return await self._outbox.publish_or_enqueue_idempotent(
-            kind="delivery.receipt",
-            idempotency_key=idem_key,
-            build_entry=_build_entry,
+        try:
+            return await self._outbox.publish_or_enqueue_idempotent(
+                kind="delivery.receipt",
+                idempotency_key=idem_key,
+                build_entry=_build_entry,
+                publish_now=self.connected,
+            )
+        except GatewayHostUnavailable:
+            await asyncio.to_thread(
+                self._outbox._repo.save_pending_unsigned_receipt,
+                self._outbox.owner_scope,
+                dispatch.receipt_id,
+                {
+                    "receipt_id": dispatch.receipt_id,
+                    "delivered_message_id": dispatch.delivered_message_id,
+                    "task_id": dispatch.task_id,
+                    "conversation_id": dispatch.conversation_id,
+                    "via": dispatch.via,
+                    "schedule_id": dispatch.schedule_id,
+                },
+                now_utc=self._clock(),
+            )
+            self._logger.warning(
+                "Deferred unsigned delivery receipt until the gateway joins the installation. "
+                "event=gateway_delivery_receipt_deferred_pre_join team=%s receipt_id=%s "
+                "task_id=%s conversation_id=%s via=%s",
+                self.team_id,
+                dispatch.receipt_id,
+                dispatch.task_id,
+                dispatch.conversation_id,
+                dispatch.via,
+            )
+            return None
+
+    async def flush_pending_unsigned_receipts(self) -> int:
+        """Sign and enqueue any unsigned ``delivery.receipt`` dispatches persisted pre-join (C26)."""
+
+        pending = await asyncio.to_thread(
+            self._outbox._repo.list_pending_unsigned_receipts,
+            self._outbox.owner_scope,
         )
+        flushed = 0
+        for receipt_id, payload in pending:
+            dispatch = GatewayDeliveryReceiptDispatch(
+                receipt_id=str(payload["receipt_id"]),
+                delivered_message_id=str(payload["delivered_message_id"]),
+                task_id=str(payload["task_id"]),
+                conversation_id=str(payload["conversation_id"]),
+                via=str(payload["via"]),
+                schedule_id=payload.get("schedule_id"),
+            )
+            result = await self.send_delivery_receipt(dispatch)
+            if result is None:
+                break
+            await asyncio.to_thread(
+                self._outbox._repo.delete_pending_unsigned_receipt,
+                self._outbox.owner_scope,
+                receipt_id,
+            )
+            flushed += 1
+        return flushed
 
     async def send_access_resolved(
         self,
@@ -3597,6 +3658,15 @@ class GatewayProtocol1WorkBridge:
         assert host.live is not None
         if self._team_view_tasks is not None:
             self._team_view_tasks.bind_host(host)
+        try:
+            await self.flush_pending_unsigned_receipts()
+        except Exception:
+            self._logger.warning(
+                "Could not flush pre-join pending delivery receipts at bridge startup. "
+                "event=gateway_pending_unsigned_receipts_flush_failed team=%s",
+                self.team_id,
+                exc_info=True,
+            )
         js = jetstream_for_host(host)
         refresh_trust = getattr(host, "refresh_trust", None)
         receivers = self.build_edge_receivers(

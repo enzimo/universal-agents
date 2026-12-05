@@ -211,15 +211,22 @@ def query_agent_state(
         team_id: Filter by team ID (exact match).
 
     Args:
-        live: When "true", "1", or "yes", also ask each matching agent (or `target_agent`) for its
-            status now, all at once, waiting at most 10 seconds in all, and include each answer under
-            "live_status"; an agent that could not be asked or did not answer gets
-            {"outcome": "unavailable", "message": <why>}.
+        live: When "true", "1", or "yes", also ask each matching live agent (or `target_agent`) for
+            its status now, all at once, waiting at most 10 seconds in all, and include each answer
+            under "live_status"; an agent that could not be asked or did not answer gets
+            {"outcome": "unavailable", "message": <why>}. When `target_agent` is omitted, roster
+            entries already marked `availability="offline"` are skipped from live probes.
         target_agent: Optional explicit agent ID/name to ask when `live=true`.
         info_level: Detail of the live answer when `live=true` - "basic" or "full" (full adds diagnostics).
 
     Returns:
-        JSON object containing matching AgentStatus rows and, with `live`, each agent's own answer.
+        JSON object with:
+        - "returned": count of matching local AgentStatus rows.
+        - "agents": matching AgentStatus rows from the local state store.
+        - "roster" (included whenever the verified UA1_TEAM_VIEW_<team> reader is ready):
+          matching verified team-view roster entries with `agent`, `display_name`, `agent_type`,
+          `role`, and signed `availability` (`available`, `busy`, `paused`, `draining`, `offline`).
+        - "live_status" (when `live` is true): each probed agent's direct `agent.status` answer.
     """
     agent = get_agent_ref()
     if agent is None:
@@ -270,6 +277,8 @@ def query_agent_state(
                         seen_targets.add(status.self_id)
                         live_targets.append(status.self_id)
                 for roster_item in roster_entries or ():
+                    if str(roster_item.get("availability", "")) == "offline":
+                        continue
                     roster_agent_id = str(roster_item["agent"])
                     if roster_agent_id and roster_agent_id not in seen_targets:
                         seen_targets.add(roster_agent_id)

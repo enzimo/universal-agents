@@ -67,8 +67,8 @@ from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import (
+    STATUS_PENDING,
     STATUS_PUBLISHED,
-    STATUS_RETRY_SCHEDULED,
     Protocol1DurableOutboxRepository,
 )
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
@@ -261,7 +261,7 @@ async def test_b2_c11_delivery_receipt_persisted_offline_survives_restart_and_de
     assert outbox_repo.count_pending(owner_scope) == 1
     queued_entry = pending_before_restart[0]
     assert queued_entry.kind == "delivery.receipt"
-    assert queued_entry.status == STATUS_RETRY_SCHEDULED
+    assert queued_entry.status == STATUS_PENDING
 
     # 2. Repeating send_receipt with the same envelope while still disconnected deduplicates in-place.
     await app.send_receipt(
@@ -380,6 +380,277 @@ def test_b2_c11_gateway_identity_provider_handles_disconnect_and_pre_join(tmp_pa
     assert bridge._identity_provider() is gw_id
 
 
+@pytest.mark.asyncio
+async def test_c26_pre_join_release_defers_all_unsigned_receipts_and_flushes_after_join(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C26: Releasing a multi-item digest before host join never raises out of release_due,
+    persists every unsigned receipt durably, survives restart, and signs/publishes all after join."""
+
+    clock = _FakeClock()
+    trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(
+        tmp_path, clock, partition_count=8
+    )
+    db_path = str(tmp_path / "gateway_c26.db")
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    state_repo = create_gateway_state_repository(settings)
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    owner_scope = f"gateway:{gw_id.runtime}:{TEAM}"
+    js = _BindOnlyFakeJetStream()
+    joined = False
+
+    def _identity_provider() -> Any:
+        if not joined:
+            raise GatewayHostUnavailable("The gateway has not joined the installation yet.")
+        return gw_id
+
+    def _js_provider() -> Any:
+        return js if joined else None
+
+    def _make_bridge() -> tuple[Protocol1DurableOutbox, GatewayProtocol1WorkBridge]:
+        delivery_service = GatewayDeliveryService(repository=state_repo, unit_of_work_factory=state_repo)
+        request_service = GatewayRequestService(repository=state_repo, unit_of_work_factory=state_repo)
+        projection = GatewayDeliveryProjection(
+            settings=GatewayDeliveryProjectionSettings(default_session_key="sess_c26"),
+            sessions=state_repo,
+            delivery=delivery_service,
+            presentation=GatewayDeliveryPresentation(),
+            attachments=_EmptyAttachments(),
+            delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
+        )
+        manager_client = GatewayManagerClient(
+            settings=GatewayManagerClientSettings(
+                instance_name="gw-c26",
+                user_display_name="Tester",
+                team_id=TEAM,
+                manager_named_agent_type="TeamLead",
+                response_route="gateway_response",
+                initial_manager_id="lead",
+            ),
+            id_generator=_SimpleIdGen(),
+            logger=logging.getLogger("test.c26.client"),
+        )
+        outbox = Protocol1DurableOutbox(
+            outbox_repo,
+            _js_provider,
+            owner_scope=owner_scope,
+            identity_provider=_identity_provider,
+            clock=clock,
+            partitions=8,
+        )
+        bridge = GatewayProtocol1WorkBridge(
+            team_id=TEAM,
+            edge_ids=("web",),
+            outbox=outbox,
+            replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=owner_scope),
+            projection=projection,
+            requests=request_service,
+            manager_client=manager_client,
+            identity_provider=_identity_provider,
+            admin_targets_resolver=lambda: (),
+            clock=clock,
+        )
+        return outbox, bridge
+
+    _outbox1, bridge1 = _make_bridge()
+    state_repo.create_session(session_key="sess_c26", conversation_id="conv_c26", manager_agent_id="lead")
+    expected_receipt_ids: set[str] = set()
+    for idx in (1, 2):
+        env = MessageEnvelope(
+            msg_content=UserNotification(text=f"Item {idx}", source_task_id=f"task_c26_{idx}"),
+            msg_meta=MessageMeta(msg_correlation_id=f"corr_c26_{idx}", conversation_id="conv_c26"),
+            msg_header=MessageHeader(
+                from_agent_id="lead",
+                message_id=f"01950000-0000-7000-8000-00000000c26{idx}",
+            ),
+        )
+        disp = build_protocol1_delivery_receipt_dispatch(
+            envelope=env,
+            delivery_state="delivered",
+            delivery_via="digest",
+        )
+        assert disp is not None
+        expected_receipt_ids.add(disp.receipt_id)
+        state_repo.add_deferred_delivery(
+            session_key="sess_c26",
+            origin_kind="notification",
+            payload=json.loads(env.model_dump_json()),
+            rendered_text=f"Item {idx}",
+            available_after="2000-01-01T00:00:00+00:00",
+        )
+
+    output = _MemoryEventOutput()
+    app = GatewayDeferredDeliveryApplication(
+        settings=GatewayDeferredDeliverySettings(instance_name="gw-c26", response_route="route"),
+        delivery=GatewayDeliveryService(repository=state_repo, unit_of_work_factory=state_repo),
+        sessions=state_repo,
+        manager=SimpleNamespace(connected=False, manager_id="lead"),  # type: ignore[arg-type]
+        event_output=output,
+        clock=_GatewayClockAdapter(clock),
+        protocol1_work=bridge1,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        batches = await app.release_due()
+
+    assert len(batches) == 1
+    assert len(output.events) == 1
+    assert state_repo.get_due_deliveries() == []
+    for rid in expected_receipt_ids:
+        assert rid in caplog.text
+    assert caplog.text.count("event=gateway_delivery_receipt_deferred_pre_join") == 2
+
+    # Simulate restart while still pre-join: both unsigned receipts survive in SQLite.
+    del bridge1, _outbox1
+    pending_unsigned = outbox_repo.list_pending_unsigned_receipts(owner_scope)
+    assert {rid for rid, _payload in pending_unsigned} == expected_receipt_ids
+
+    # Gateway joins -> flush_pending_unsigned_receipts signs, enqueues, and publishes both.
+    joined = True
+    _outbox2, bridge2 = _make_bridge()
+    flushed = await bridge2.flush_pending_unsigned_receipts()
+    assert flushed == 2
+    assert outbox_repo.list_pending_unsigned_receipts(owner_scope) == []
+    assert len(js.published) == 2
+
+    receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services")
+    published_ids: set[str] = set()
+    for subject, payload, headers in js.published:
+        verified = verify_frame(
+            payload,
+            trust=trust,
+            receiver=receiver,
+            arrived_on=subject,
+            replay=lambda _key: None,
+            headers=headers,
+            now=clock(),
+        )
+        body = verified.body.model_dump() if hasattr(verified.body, "model_dump") else dict(verified.body)
+        published_ids.add(str(body["receipt_id"]))
+    assert published_ids == expected_receipt_ids
+
+
+@pytest.mark.asyncio
+async def test_c27_disconnected_receipts_do_not_wait_for_slow_js_publish_timeout(
+    tmp_path: Path,
+) -> None:
+    """C27: While NATS is reconnecting (js._nc.is_connected=False), release_due persists signed
+    receipts immediately without waiting for js.publish timeout, and drainer flushes on reconnect."""
+
+    import time
+
+    clock = _FakeClock()
+    _trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(
+        tmp_path, clock, partition_count=8
+    )
+    db_path = str(tmp_path / "gateway_c27.db")
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    state_repo = create_gateway_state_repository(settings)
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    owner_scope = f"gateway:{gw_id.runtime}:{TEAM}"
+
+    class _SlowWhenDisconnectedJS(_BindOnlyFakeJetStream):
+        def __init__(self) -> None:
+            super().__init__()
+            self._nc = SimpleNamespace(is_connected=False, is_closed=False)
+            self.blocked_calls = 0
+
+        async def publish(self, subject: str, payload: bytes, *, headers: Any = None, timeout: Any = None) -> Any:
+            if not self._nc.is_connected:
+                self.blocked_calls += 1
+                await asyncio.sleep(10.0)
+            return await super().publish(subject, payload, headers=headers, timeout=timeout)
+
+    js = _SlowWhenDisconnectedJS()
+    delivery_service = GatewayDeliveryService(repository=state_repo, unit_of_work_factory=state_repo)
+    request_service = GatewayRequestService(repository=state_repo, unit_of_work_factory=state_repo)
+    projection = GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(default_session_key="sess_c27"),
+        sessions=state_repo,
+        delivery=delivery_service,
+        presentation=GatewayDeliveryPresentation(),
+        attachments=_EmptyAttachments(),
+        delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
+    )
+    manager_client = GatewayManagerClient(
+        settings=GatewayManagerClientSettings(
+            instance_name="gw-c27",
+            user_display_name="Tester",
+            team_id=TEAM,
+            manager_named_agent_type="TeamLead",
+            response_route="gateway_response",
+            initial_manager_id="lead",
+        ),
+        id_generator=_SimpleIdGen(),
+        logger=logging.getLogger("test.c27.client"),
+    )
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        lambda: js,
+        owner_scope=owner_scope,
+        identity_provider=lambda: gw_id,
+        clock=clock,
+        partitions=8,
+    )
+    bridge = GatewayProtocol1WorkBridge(
+        team_id=TEAM,
+        edge_ids=("web",),
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=owner_scope),
+        projection=projection,
+        requests=request_service,
+        manager_client=manager_client,
+        identity_provider=lambda: gw_id,
+        admin_targets_resolver=lambda: (),
+        clock=clock,
+    )
+    assert bridge.connected is False
+
+    state_repo.create_session(session_key="sess_c27", conversation_id="conv_c27", manager_agent_id="lead")
+    for idx in range(5):
+        env = MessageEnvelope(
+            msg_content=UserNotification(text=f"Msg {idx}", source_task_id=f"task_c27_{idx}"),
+            msg_meta=MessageMeta(msg_correlation_id=f"corr_c27_{idx}", conversation_id="conv_c27"),
+            msg_header=MessageHeader(
+                from_agent_id="lead",
+                message_id=f"01950000-0000-7000-8000-00000000c27{idx}",
+            ),
+        )
+        state_repo.add_deferred_delivery(
+            session_key="sess_c27",
+            origin_kind="notification",
+            payload=json.loads(env.model_dump_json()),
+            rendered_text=f"Msg {idx}",
+            available_after="2000-01-01T00:00:00+00:00",
+        )
+
+    app = GatewayDeferredDeliveryApplication(
+        settings=GatewayDeferredDeliverySettings(instance_name="gw-c27", response_route="route"),
+        delivery=delivery_service,
+        sessions=state_repo,
+        manager=SimpleNamespace(connected=False, manager_id="lead"),  # type: ignore[arg-type]
+        event_output=_MemoryEventOutput(),
+        clock=_GatewayClockAdapter(clock),
+        protocol1_work=bridge,
+    )
+
+    started_at = time.monotonic()
+    await app.release_due()
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 1.0, f"release_due stalled for {elapsed:.2f}s while disconnected"
+    assert js.blocked_calls == 0
+    assert outbox_repo.count_pending(owner_scope) == 5
+
+    # Reconnect and drain: all 5 receipts publish cleanly.
+    js._nc.is_connected = True
+    assert bridge.connected is True
+    drained = await outbox.drain_once()
+    assert drained == 5
+    assert len(js.published) == 5
+
+
 # -- B5: Pre-turn busy announcement on drained main-lane and parallel-lane turns ----
 
 
@@ -392,6 +663,7 @@ class _B5AgentHost(TurnHost):
     _announce_execution_state = UniversalAgent._announce_execution_state
     process_llm_interaction = UniversalAgent.process_llm_interaction
     _check_and_process_next_task = UniversalAgent._check_and_process_next_task
+    _resume_interrupted_task_turn = UniversalAgent._resume_interrupted_task_turn
     _can_continue_pending_work = UniversalAgent._can_continue_pending_work
 
 
@@ -624,6 +896,83 @@ async def test_b5_parallel_lane_announces_busy_before_model_no_spurious_idle_sta
     assert agent.is_executing is False
 
 
+@pytest.mark.asyncio
+async def test_c25_parallel_lane_resumed_interrupt_announces_busy_and_nested_scope_announces_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C25: A parallel-lane resumed interrupted turn (not calling process_llm_interaction) announces
+    busy once before its resumed model call and idle once after the lane ends; a turn nested inside
+    an already-announcing _execution_scope produces exactly one busy announcement."""
+
+    import custom_agents.strands_agent as strands_agent_mod
+
+    agent, timeline = _make_b5_host(tmp_path, monkeypatch)
+    par_meta = MessageMeta(
+        conversation_id="conv_c25",
+        gateway_context=GatewayContext(
+            canonical_user_id="owner",
+            delivery_mode="interactive",
+            parallel_thread=True,
+        ),
+    )
+    resumed_task = Task(task_id="task_c25_res", task_type=MessageMetaType.REQUEST, problem_statement="Resume me")
+    agent.task_manager.add_task(
+        resumed_task,
+        MessageHeader(from_agent_id="gateway"),
+        par_meta,
+        owner_person_id="owner",
+    )
+    agent.task_manager.update_main_task_state(
+        "task_c25_res",
+        ProgressState.WAITING,
+        datetime.now(timezone.utc).isoformat(),
+    )
+    agent._pending_interrupt_responses["task_c25_res"] = [{"interruptId": "int_1", "response": "ok"}]
+
+    async def _fake_resume_interrupted(this_agent: Any, task_id: str) -> None:
+        this_agent._pending_interrupt_responses.pop(task_id, None)
+        timeline.append(("resumed_model_enter", task_id, this_agent.is_executing))
+        await asyncio.sleep(0)
+        timeline.append(("resumed_model_exit", task_id, this_agent.is_executing))
+
+    monkeypatch.setattr(strands_agent_mod, "resume_interrupted_task_turn", _fake_resume_interrupted)
+
+    # 1. Parallel lane runs _resume_interrupted_task_turn (which enters nested _execution_scope):
+    # busy is announced EXACTLY ONCE before resumed_model_enter, idle EXACTLY ONCE after lane ends!
+    await run_parallel_lane(agent, parallel_lane("task_c25_res"))
+
+    enter_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "resumed_model_enter")
+    exit_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "resumed_model_exit")
+    pre_announces = [ev for ev in timeline[:enter_idx] if ev[0] == "announce"]
+    post_announces = [ev for ev in timeline[exit_idx + 1 :] if ev[0] == "announce"]
+    assert pre_announces == [("announce", "busy", True)]
+    assert timeline[enter_idx] == ("resumed_model_enter", "task_c25_res", True)
+    assert post_announces == [("announce", "idle", False)]
+    assert agent.is_executing is False
+
+    # 2. A turn nested inside an already-announcing _execution_scope produces EXACTLY ONE busy notice.
+    timeline.clear()
+    nested_main = Task(task_id="task_c25_nested", task_type=MessageMetaType.REQUEST, problem_statement="Nested")
+    agent.task_manager.add_task(
+        nested_main,
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    async with agent._execution_scope(MAIN_LANE):
+        with task_work("task_c25_nested"):
+            await agent.process_llm_interaction(
+                nested_main,
+                MessageHeader(from_agent_id="gateway"),
+                MessageMeta(),
+            )
+    busy_announces = [ev for ev in timeline if ev == ("announce", "busy", True)]
+    idle_announces = [ev for ev in timeline if ev == ("announce", "idle", False)]
+    assert len(busy_announces) == 1
+    assert len(idle_announces) == 1
+
+
 # -- B6: query_agent_state(live="true") without target_agent + roster availability --
 
 
@@ -764,18 +1113,56 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
         ]
 
         # 3. Even when _agent_state_store is None, query_agent_state(live="true") without target_agent
-        # succeeds using the verified TeamViewReader roster!
+        # succeeds using the verified TeamViewReader roster, and skips offline roster entries (C28)!
+        from custom_messages.wire.encoding import format_timestamp
+        from team_services.team_view import TEAM_VIEW_RECORD, team_view_roster_key
+
+        offline_key = team_view_roster_key(env["writer"].team_id, "off_1")
+        offline_doc = env["records"].signed(
+            TEAM_VIEW_RECORD,
+            offline_key,
+            {
+                "entry": "roster",
+                "agent": "off_1",
+                "display_name": "OfflineWorker",
+                "agent_type": "Researcher",
+                "role": "worker",
+                "availability": "offline",
+                "updated_at": format_timestamp(clock.now),
+            },
+            sequence=1,
+            issued_at=clock.now,
+        )
+        await env["records"].put(TEAM_VIEW_RECORD, offline_key, offline_doc)
+        for _ in range(30):
+            if reader.roster_agent("off_1") is not None:
+                break
+            await asyncio.sleep(0.02)
+
         caller._agent_state_store = None
         asked.clear()
         raw_roster_only = await asyncio.to_thread(
             agent_management.query_agent_state,
-            has_execution_capacity="true",
             live="true",
         )
         parsed_roster_only = json.loads(raw_roster_only)
         assert "error" not in parsed_roster_only
-        assert list(parsed_roster_only["live_status"]) == ["lead_1"]
-        assert [r["agent"] for r in parsed_roster_only["roster"]] == ["lead_1"]
+        # off_1 appears in roster with availability='offline', but is NOT live-probed when target_agent is omitted.
+        roster_map = {r["agent"]: r["availability"] for r in parsed_roster_only["roster"]}
+        assert roster_map["off_1"] == "offline"
+        assert "off_1" not in parsed_roster_only["live_status"]
+        assert set(parsed_roster_only["live_status"]) == {"lead_1", "dev_1", "res_1"}
+
+        # Filtering by has_execution_capacity="true" returns only lead_1.
+        asked.clear()
+        raw_avail = await asyncio.to_thread(
+            agent_management.query_agent_state,
+            has_execution_capacity="true",
+            live="true",
+        )
+        parsed_avail = json.loads(raw_avail)
+        assert list(parsed_avail["live_status"]) == ["lead_1"]
+        assert [r["agent"] for r in parsed_avail["roster"]] == ["lead_1"]
     finally:
         stop.set()
         await watch_task
