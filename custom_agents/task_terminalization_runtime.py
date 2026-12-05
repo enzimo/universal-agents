@@ -18,7 +18,6 @@ on Pass 1 after the terminal state is already durable, these helpers:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 import logging
@@ -28,30 +27,14 @@ from custom_agents.custody_loss import custody_moved
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager_terminalization import (
     MIN_SPACED_RETRY_INTERVAL_SECONDS,
+    TerminalizationOutcome,
+    run_fail_task_sync,
+    saved_as_terminal,
+    terminalized_despite_error_sync,
 )
 from custom_messages.enums import ProgressState
-from storage.runtime_custody import RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class TerminalizationOutcome:
-    """Result of a caller-side terminalization call or post-error recovery."""
-
-    terminalized: bool
-    archived: bool = False
-    custody_lost: bool = False
-    aar_batches: tuple[Any, ...] = ()
-
-
-def saved_as_terminal(manager: Any, task_id: str, state: ProgressState) -> bool:
-    """Whether this agent's own records show ``task_id`` in ``state`` (active or archived)."""
-    task_info = manager.get_task_info(task_id)
-    if task_info is not None:
-        return bool(task_info.state == state)
-    archived = manager.get_task_from_db(task_id)
-    return archived is not None and archived.get("status") == state
 
 
 def is_terminal_requester_notified(manager: Any, task_id: str) -> bool:
@@ -169,66 +152,6 @@ async def terminalized_despite_error(
     raise error
 
 
-def terminalized_despite_error_sync(
-    manager_or_ops: Any,
-    task_id: str,
-    error: Exception,
-    *,
-    state: ProgressState,
-    post_write_event: str,
-    reason: str | None = None,
-    timestamp: str | None = None,
-    review_objective: bool = True,
-) -> TerminalizationOutcome:
-    """Synchronous counterpart of ``terminalized_despite_error`` (C05).
-
-    Always re-raises ``RuntimeCustodyLost`` so custody loss is never masked.
-    """
-    if isinstance(error, RuntimeCustodyLost):
-        raise error
-    if not saved_as_terminal(manager_or_ops, task_id, state):
-        raise error
-    logger.warning(
-        "Task moved to %s, but a post-transition write failed; retrying remaining effects synchronously. "
-        "event=%s task_id=%s error_type=%s",
-        state.value,
-        post_write_event,
-        task_id,
-        type(error).__name__,
-        exc_info=True,
-    )
-    if manager_or_ops.get_task_info(task_id) is None:
-        return TerminalizationOutcome(terminalized=True, archived=True)
-    finish_fn = getattr(manager_or_ops, "finish_task_terminalization", None)
-    if callable(finish_fn):
-        try:
-            result = finish_fn(
-                task_id,
-                reason=reason,
-                timestamp=timestamp,
-                review_objective=review_objective,
-                spaced_pass=False,
-            )
-        except RuntimeCustodyLost:
-            raise
-        except Exception as retry_exc:  # noqa: BLE001 - task is already terminal; sweep will retry
-            logger.warning(
-                "Synchronous retry of pending terminal effects failed; leaving task for sweep. "
-                "event=terminal_finish_retry_failed task_id=%s terminal_state=%s error_type=%s",
-                task_id,
-                state.value,
-                type(retry_exc).__name__,
-            )
-            return TerminalizationOutcome(terminalized=True, archived=False)
-        if result is not None:
-            return TerminalizationOutcome(
-                terminalized=True,
-                archived=bool(result.archived),
-                aar_batches=tuple(result.aar_batches),
-            )
-    return TerminalizationOutcome(terminalized=True, archived=False)
-
-
 async def run_fail_task(
     agent: Any,
     task_id: str,
@@ -252,30 +175,6 @@ async def run_fail_task(
             state=ProgressState.FAILED,
             post_write_event=post_write_event,
             custody_moved_event=custody_moved_event,
-            reason=reason,
-            timestamp=timestamp,
-        )
-
-
-def run_fail_task_sync(
-    manager_or_ops: Any,
-    task_id: str,
-    reason: str,
-    timestamp: str,
-    *,
-    post_write_event: str,
-) -> TerminalizationOutcome:
-    """Synchronous ``fail_task`` with post-save Pass-2 retry (C05)."""
-    try:
-        failed = bool(manager_or_ops.fail_task(task_id, reason, timestamp))
-        return TerminalizationOutcome(terminalized=failed, archived=failed)
-    except Exception as exc:
-        return terminalized_despite_error_sync(
-            manager_or_ops,
-            task_id,
-            exc,
-            state=ProgressState.FAILED,
-            post_write_event=post_write_event,
             reason=reason,
             timestamp=timestamp,
         )

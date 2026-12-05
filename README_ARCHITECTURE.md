@@ -202,10 +202,15 @@ sides of every action: **the agent side and the person the task works for.**
   so partial failures or restarts never duplicate retries, resumes, history,
   activity, objective reviews, or AAR batch schedules, and `completed_tasks`
   remains the final seal. Callers handle post-save errors through
-  `custom_agents.task_terminalization_runtime` and record `requester_notified`
-  once a failure reply is sent; startup recovery and periodic scheduler passes
-  finish any remaining records (without touching terminal delegated subtasks
-  held by a live parent) and tell the requester at most once.
+  `custom_agents.task_terminalization_runtime` (with synchronous manager-side
+  helpers in `custom_agents.task_manager_terminalization`) and record
+  `requester_notified` once a failure reply is sent; startup recovery and
+  periodic scheduler passes finish any remaining records (without touching
+  terminal delegated subtasks held by a live parent) and tell the requester at
+  most once. Upgrade note: because `RuntimeSnapshotV3.terminalization_records`
+  is the sole sweep trigger, `FAILED` tasks left unarchived in a runtime
+  snapshot by an earlier version without a `TaskTerminalizationRecord` are not
+  swept or migrated on restart and require manual handling if present.
 - **Tools follow access:** An agent's available tools are synchronized from its
   grants before model calls; on-request tool groups load into a task on demand
   without granting new authority, and MCP server tools load dynamically rather
