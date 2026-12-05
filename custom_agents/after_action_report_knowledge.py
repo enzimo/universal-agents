@@ -17,7 +17,11 @@ who is acting built from verified identity only:
 Trusted code checks that the review's person is the person the task works
 for before writing, decides the write as the ``knowledge_write`` operation
 (the same access decision as the agent's own knowledge tool, so a block on the
-knowledge base also stops this), and words the note recorded on the review.
+knowledge base also stops this; when invoked via ``resolve_after_action_report_review``
+the pre-tool hook has already bundled ``fn:conversations`` and ``fn:knowledge``
+in one all-or-nothing transaction under the call's ``operation_id``, so this
+nested ``decide_call`` evaluates Cedar fresh without spending a second use),
+and words the note recorded on the review.
 The page and a review-bound receipt commit together before the review is
 resolved. A retry or restart reuses that receipt after checking the same
 identity, access and input digest, so an interrupted resolution saves no

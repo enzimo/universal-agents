@@ -18,7 +18,15 @@ through the tool catalog and asks the access service (``access_control``):
   that waits for a person inside itself pauses with a Strands interrupt, and
   Strands runs the call again from its start when it resumes, this hook
   included; the id lets the access service see that the call already took
-  its one-time use, so the resumed call keeps it, and no other call gets it.
+  its one-time use, so the resumed call keeps it, and no other call gets it;
+- when one tool call runs more than one access decision (such as
+  ``code:unconfined``, ``knowledge_write``, execution/SSH held-access checks,
+  or in-tool folder checks), this hook bundles the primary check with every
+  secondary check from ``custom_agents.call_access_checks`` into one
+  ``AccessService.decide_all`` call under that same ``operation_id`` so
+  one-time grant consumption is all-or-nothing, then propagates the active
+  ``operation_id`` via ``custom_tools.runtime_context`` so in-tool checks
+  evaluate Cedar fresh without spending a second use.
 
 A refusal cancels the call with the tool, operation, level, the reason and the
 exact next step; there are no denial receipts.
@@ -30,17 +38,18 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
-from typing import Any, Mapping, cast
+from typing import Any, cast
 
-from strands.hooks import BeforeToolCallEvent, HookRegistry
+from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
 from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import AccessService, HandDownRefused, OperationCheck
 from access_control.entities import (
     AGENT_ROLE_SYSTEM,
     AGENT_ROLE_TEAM_LEAD,
@@ -62,6 +71,11 @@ from access_control.task_identity import (
     job_schedule_id,
     resolve_task_identity,
     resolve_task_identity_async,
+)
+from custom_agents.call_access_checks import (
+    extra_operation_checks,
+    folder_checks_for_call,
+    has_folder_checks,
 )
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
@@ -415,16 +429,108 @@ def decided_elsewhere(catalog: ToolCatalog, function: str, resolution: Operation
     return tool is not None and tool.kind is ToolKind.MCP
 
 
-def decide_call(
-    agent: Any, function: str, arguments: Mapping[str, Any] | None, *, operation_id: str | None = None
-) -> AccessDecisionV1 | None:
-    """The decision for one function call, or None when this point does not decide it.
+def tool_call_identity_key(
+    *,
+    team_id: str,
+    principal: AgentPrincipal,
+    person: PersonPrincipal | None,
+) -> tuple[Any, ...]:
+    """Bind per-call ``operation_id`` propagation to the exact team, agent, work, schedule, and person."""
 
-    ``operation_id`` is the call's id (``call_operation_id``); a one-time use
-    the decision takes is bound to it. Trusted code deciding outside a tool
-    call passes none.
+    return (
+        team_id,
+        principal.agent_id,
+        principal.agent_type,
+        principal.role,
+        principal.work_id,
+        principal.schedule_id,
+        person.person_id if person else None,
+        tuple(sorted(person.roles)) if person else (),
+    )
+
+
+def active_call_for(
+    task_id: str | None,
+    identity_key: tuple[Any, ...],
+) -> Any | None:
+    """Return the active ``ActiveToolCall`` when it belongs to ``task_id`` and ``identity_key``."""
+
+    from custom_tools.runtime_context import active_tool_call
+
+    active = active_tool_call()
+    if active is None or active.task_id != task_id or active.identity_key != identity_key:
+        return None
+    return active
+
+
+def _consumed_ids_of(decisions: Sequence[AccessDecisionV1]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(gid for decision in decisions for gid in decision.consumed_grant_ids))
+
+
+def observe_in_tool_decisions(
+    *,
+    active: Any | None,
+    decisions: Sequence[AccessDecisionV1],
+) -> None:
+    """Warn if an in-tool decision refuses or newly spends a grant after the hook already spent a one-time grant.
+
+    When the pre-tool hook bundled every required check under ``operation_id``,
+    in-tool Cedar re-checks reuse those held grant ids (allowed, every id in
+    ``active.hook_consumed_grant_ids``). A refusal or a grant outside
+    ``active.hook_consumed_grant_ids`` indicates either a mid-call
+    block/revocation or an unplanned secondary decision.
     """
 
+    if active is None or not active.hook_consumed_grant_ids or not decisions:
+        return
+    flagged: tuple[str, AccessDecisionV1, tuple[str, ...]] | None = None
+    for decision in decisions:
+        if not decision.allowed:
+            flagged = ("refused", decision, ())
+            break
+    if flagged is None:
+        for decision in decisions:
+            unplanned = tuple(
+                gid for gid in decision.consumed_grant_ids if gid not in active.hook_consumed_grant_ids
+            )
+            if unplanned:
+                flagged = ("consumed", decision, unplanned)
+                break
+    if flagged is None:
+        return
+    outcome, target, unplanned_ids = flagged
+    logger.warning(
+        "An in-tool access decision %s after this tool call already spent a one-time grant. "
+        "event=unplanned_in_tool_decision function=%s tool_id=%s folder_id=%s operation=%s "
+        "outcome=%s call_spent=%s consumed=%s",
+        outcome,
+        active.function_name or "-",
+        target.tool_id,
+        target.folder_id or "-",
+        target.operation,
+        outcome,
+        ",".join(sorted(active.hook_consumed_grant_ids)),
+        ",".join(unplanned_ids) or "-",
+    )
+
+
+@dataclass(frozen=True)
+class _CallDecisionOutcome:
+    decision: AccessDecisionV1
+    task_id: str | None
+    identity_key: tuple[Any, ...] | None
+    operation_id: str | None = None
+    consumed_grant_ids: tuple[str, ...] = ()
+
+
+def _decide_call_outcome(
+    agent: Any,
+    function: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    operation_id: str | None = None,
+    from_hook: bool = False,
+) -> _CallDecisionOutcome | None:
     access = runtime_access(agent)
     catalog = access.catalog
     resolution = catalog.resolve_function(function, arguments)
@@ -434,27 +540,114 @@ def decide_call(
     try:
         principal, person, task_id = task_access(agent, access)
     except (IdentityRejected, ValueError) as exc:
-        return AccessDecisionV1(
-            allowed=False,
-            tool_id=resolution.tool_id,
-            operation=resolution.operation,
-            level=resolution.level,
-            reason=f"Nobody verifiably asked for this task ({exc}).",
-            next_step="Tell the person; their request needs to come through the gateway again.",
+        return _CallDecisionOutcome(
+            decision=AccessDecisionV1(
+                allowed=False,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level,
+                reason=f"Nobody verifiably asked for this task ({exc}).",
+                next_step="Tell the person; their request needs to come through the gateway again.",
+            ),
+            task_id=None,
+            identity_key=None,
+            operation_id=operation_id,
         )
+    identity_key = tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    active = None if (from_hook or operation_id is not None) else active_call_for(task_id, identity_key)
+    effective_op_id = active.operation_id if active is not None else operation_id
+    person_id = person.person_id if person is not None else None
+    primary = OperationCheck(resolution=resolution, hand_on_for_task=True)
+    extra_ops = extra_operation_checks(
+        catalog,
+        function,
+        arguments,
+        agent=agent,
+        person_id=person_id,
+        context_id=principal.work_id,
+    )
+    extra_folders = (
+        partial(
+            folder_checks_for_call,
+            agent,
+            person_id,
+            function,
+            arguments,
+            context_id=principal.work_id,
+        )
+        if has_folder_checks(function)
+        else None
+    )
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
-    return access.service.decide(
+    decisions = access.service.decide_all(
         agent=principal,
         person=person,
-        resolution=resolution,
+        checks=(primary, *extra_ops),
         task_id=principal.work_id,
-        hand_on_for_task=True,
-        operation_id=operation_id,
+        consume=True,
+        operation_id=effective_op_id,
+        extra_checks_if_consuming=extra_folders,
     )
+    if active is not None:
+        observe_in_tool_decisions(active=active, decisions=decisions)
+    denied = next((decision for decision in decisions if not decision.allowed), None)
+    if denied is not None:
+        return _CallDecisionOutcome(
+            decision=denied,
+            task_id=task_id,
+            identity_key=identity_key,
+            operation_id=effective_op_id,
+        )
+    return _CallDecisionOutcome(
+        decision=decisions[0],
+        task_id=task_id,
+        identity_key=identity_key,
+        operation_id=effective_op_id,
+        consumed_grant_ids=_consumed_ids_of(decisions),
+    )
+
+
+def decide_call(
+    agent: Any, function: str, arguments: Mapping[str, Any] | None, *, operation_id: str | None = None
+) -> AccessDecisionV1 | None:
+    """The decision for one function call, or None when this point does not decide it.
+
+    ``operation_id`` is the call's id (``call_operation_id``); a one-time use
+    the decision takes is bound to it. Multi-decision calls bundle secondary
+    operation checks (and lazy folder checks when a one-time grant is in play)
+    into one ``AccessService.decide_all`` call so one-time grant consumption is
+    all-or-nothing. Nested in-tool calls (such as ``save_review_lesson``) that
+    pass ``operation_id=None`` inherit the active tool call's ``operation_id``
+    so Cedar still evaluates fresh without spending a second use.
+    """
+
+    outcome = _decide_call_outcome(
+        agent, function, arguments, operation_id=operation_id, from_hook=False
+    )
+    return outcome.decision if outcome is not None else None
 
 
 # Prefix of the ids call_operation_id makes, so a reader of the store knows what they name.
 TOOL_CALL_OPERATION_PREFIX = "tool_call:"
+# Prefix for non-resumable single-call ids used when no model step exists in message history.
+TOOL_CALL_EPHEMERAL_PREFIX = "tool_call_ephemeral:"
+
+
+def _ephemeral_call_operation_id() -> str:
+    return f"{TOOL_CALL_EPHEMERAL_PREFIX}{new_id('op')}"
+
+
+def _hook_call_key(event: Any) -> str:
+    tool_use = getattr(event, "tool_use", None)
+    if isinstance(tool_use, Mapping):
+        tool_use_id = str(tool_use.get("toolUseId") or "").strip()
+        if tool_use_id:
+            return f"use:{tool_use_id}"
+    return f"obj:{id(tool_use)}"
 
 
 def _asked_for(message: Any, tool_use_id: str) -> bool:
@@ -966,8 +1159,21 @@ class AccessDecisionHook:
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ACCESS_HOOK_ORDER)
+        registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        from custom_tools.runtime_context import (
+            ActiveToolCall,
+            begin_active_tool_call,
+            drop_active_tool_calls,
+        )
+        from custom_tools.tool_script_context import in_tool_script
+
+        nested = in_tool_script()
+        if not nested:
+            # Drop any stale frame left by a previous top-level call that unwound
+            # without AfterToolCallEvent before evaluating, skipping, or cancelling.
+            drop_active_tool_calls()
         if event.cancel_tool or _is_turn_output(event):
             return
         if event.selected_tool is None:
@@ -985,9 +1191,14 @@ class AccessDecisionHook:
             return
         function = str(event.tool_use.get("name") or "").strip()
         arguments = event.tool_use.get("input")
+        # When no model step exists in message history, call_operation_id logs
+        # event=tool_call_without_model_step and returns None; an ephemeral
+        # random id stays non-resumable while still letting this call's hook
+        # and in-tool checks share one id.
+        op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
         try:
-            decision = await asyncio.to_thread(
-                partial(decide_call, operation_id=call_operation_id(self.agent, event)),
+            outcome = await asyncio.to_thread(
+                partial(_decide_call_outcome, operation_id=op_id, from_hook=True),
                 self.agent,
                 function,
                 arguments if isinstance(arguments, Mapping) else None,
@@ -1003,8 +1214,26 @@ class AccessDecisionHook:
                  "reason": "The access check could not run, so the call was refused."}
             )
             return
-        if decision is not None and not decision.allowed:
-            event.cancel_tool = refusal_text(decision)
+        if outcome is not None and not outcome.decision.allowed:
+            event.cancel_tool = refusal_text(outcome.decision)
+            return
+        if outcome is not None and outcome.identity_key is not None:
+            begin_active_tool_call(
+                ActiveToolCall(
+                    task_id=outcome.task_id,
+                    identity_key=outcome.identity_key,
+                    operation_id=op_id,
+                    call_key=_hook_call_key(event),
+                    function_name=function,
+                    hook_consumed_grant_ids=frozenset(outcome.consumed_grant_ids),
+                ),
+                nested=nested,
+            )
+
+    def after_tool_call(self, event: AfterToolCallEvent) -> None:
+        from custom_tools.runtime_context import end_active_tool_call
+
+        end_active_tool_call(_hook_call_key(event))
 
 
 __all__ = [
@@ -1012,13 +1241,17 @@ __all__ = [
     "ActingAgent",
     "acting_agent",
     "AccessDecisionHook",
+    "active_call_for",
     "authorization_enabled",
     "AuthorizationOff",
     "RuntimeAccess",
+    "TOOL_CALL_EPHEMERAL_PREFIX",
+    "TOOL_CALL_OPERATION_PREFIX",
     "agent_principal",
     "call_operation_id",
     "decide_call",
     "decided_elsewhere",
+    "observe_in_tool_decisions",
     "refusal_text",
     "register_task_access_cleanup",
     "request_id_of",
@@ -1030,6 +1263,7 @@ __all__ = [
     "step_tool_call_id",
     "task_access",
     "task_person",
+    "tool_call_identity_key",
     "verified_context_id",
     "verified_meta_person_id",
     "verified_task_context",

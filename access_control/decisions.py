@@ -122,10 +122,21 @@ _GrantPriority = tuple[int, int, int, int, datetime, datetime, str]
 
 @dataclass(frozen=True)
 class OperationCheck:
-    """One operation access check inside a multi-check ``decide_all`` call."""
+    """One operation access check inside a multi-check ``decide_all`` call.
+
+    ``lasting_only`` checks that access outlives the current task
+    (``task_id=None``, ignoring task-bound and one-time grants, never consuming
+    any grant) — used for execution jobs that run later outside this task.
+    ``allow_one_time=False`` checks non-one-time access (lasting or task-bound,
+    never consuming any grant) — used for SSH session checks that re-decide
+    held access inside the tool after the hook runs.
+    """
 
     resolution: OperationResolutionV1
     hand_on_for_task: bool = False
+    lasting_only: bool = False
+    allow_one_time: bool = True
+    task_id_override: str | None = None
 
 
 @dataclass(frozen=True)
@@ -317,8 +328,11 @@ class AccessService:
         person_id: str | None,
         depth: int = 0,
         operation_id: str | None = None,
+        allow_one_time: bool = True,
     ) -> bool:
         if depth > 8 or grant.status is not GrantStatus.ACTIVE:
+            return False
+        if not allow_one_time and grant.kind is GrantKind.ACCESS and grant.lifetime is GrantLifetime.ONE_TIME:
             return False
         # Decision D13: a grant for one person's work is valid only while the
         # task works for that person.
@@ -344,6 +358,7 @@ class AccessService:
             task_id=parent.task_id or task_id,
             person_id=person_id,
             depth=depth + 1,
+            allow_one_time=allow_one_time,
         )
 
     def _use_held(self, grant: GrantV1, operation_id: str | None) -> bool:
@@ -359,6 +374,7 @@ class AccessService:
         person_id: str | None = None,
         now: datetime | None = None,
         operation_id: str | None = None,
+        allow_one_time: bool = True,
     ) -> list[GrantV1]:
         """Grants valid now for the subjects, on a task working for ``person_id``.
 
@@ -377,7 +393,14 @@ class AccessService:
         return standard + [
             grant
             for grant in self.store.for_subjects(self.team_id, wanted)
-            if self._valid(grant, now=moment, task_id=task_id, person_id=person_id, operation_id=operation_id)
+            if self._valid(
+                grant,
+                now=moment,
+                task_id=task_id,
+                person_id=person_id,
+                operation_id=operation_id,
+                allow_one_time=allow_one_time,
+            )
         ]
 
     def _principal_grants(
@@ -387,12 +410,19 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         operation_id: str | None = None,
+        allow_one_time: bool = True,
     ) -> list[GrantV1]:
         """Valid grants of an agent (on work for ``person_id``) or of a person."""
 
         if isinstance(principal, AgentPrincipal):
-            return self.agent_grants(principal, task_id=task_id, person_id=person_id, operation_id=operation_id)
-        return self.valid_grants(principal.subjects(), task_id=task_id)
+            return self.agent_grants(
+                principal,
+                task_id=task_id,
+                person_id=person_id,
+                operation_id=operation_id,
+                allow_one_time=allow_one_time,
+            )
+        return self.valid_grants(principal.subjects(), task_id=task_id, allow_one_time=allow_one_time)
 
     def agent_grants(
         self,
@@ -402,6 +432,7 @@ class AccessService:
         person_id: str | None,
         now: datetime | None = None,
         operation_id: str | None = None,
+        allow_one_time: bool = True,
     ) -> list[GrantV1]:
         """The grants an agent's current work counts ("access follows the work", owner's decision 2026-09-30).
 
@@ -422,7 +453,12 @@ class AccessService:
         return [
             grant
             for grant in self.valid_grants(
-                agent.subjects(), task_id=task_id, person_id=person_id, now=now, operation_id=operation_id
+                agent.subjects(),
+                task_id=task_id,
+                person_id=person_id,
+                now=now,
+                operation_id=operation_id,
+                allow_one_time=allow_one_time,
             )
             if lead or not _lasting_consent(grant)
         ]
@@ -510,8 +546,16 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         operation_id: str | None = None,
+        *,
+        allow_one_time: bool = True,
     ) -> tuple[_SideResult, list[GrantV1]]:
-        grants = self._principal_grants(agent, task_id=task_id, person_id=person_id, operation_id=operation_id)
+        grants = self._principal_grants(
+            agent,
+            task_id=task_id,
+            person_id=person_id,
+            operation_id=operation_id,
+            allow_one_time=allow_one_time,
+        )
         resource, entities = target_entities(
             self.catalog, self.team_id, resolution, owner=self.person_owner(resolution.tool_id, person_id)
         )
@@ -526,7 +570,14 @@ class AccessService:
         )
         return result, grants
 
-    def _person_side(self, person: PersonPrincipal, resolution: OperationResolutionV1, task_id: str | None) -> _SideResult:
+    def _person_side(
+        self,
+        person: PersonPrincipal,
+        resolution: OperationResolutionV1,
+        task_id: str | None,
+        *,
+        allow_one_time: bool = True,
+    ) -> _SideResult:
         tool = self.catalog.tools.get(resolution.tool_id)
         personal = tool is not None and tool.account is AccountMode.PERSONAL_LOGIN
         owner = person.person_id if personal else self.person_owner(resolution.tool_id, person.person_id)
@@ -534,7 +585,7 @@ class AccessService:
         return self._evaluate(
             principal=person.uid(),
             principal_entities=person_entities(person),
-            grants=self.valid_grants(person.subjects(), task_id=task_id),
+            grants=self.valid_grants(person.subjects(), task_id=task_id, allow_one_time=allow_one_time),
             action=f"use.{resolution.level.value}",
             resource=resource,
             resource_entities=entities,
@@ -551,6 +602,8 @@ class AccessService:
         hand_on_for_task: bool = False,
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
+        lasting_only: bool = False,
+        allow_one_time: bool = True,
     ) -> _EvaluatedDecision:
         """Evaluate one operation on both sides without consuming grants or recording yet."""
 
@@ -578,33 +631,56 @@ class AccessService:
                     next_step="Run it for a person; only built-in system agents work without one.",
                 )
             )
+        effective_task_id = None if lasting_only else task_id
+        effective_allow_one_time = False if lasting_only else allow_one_time
+        effective_op_id = operation_id if effective_allow_one_time else None
+        effective_hand_on = hand_on_for_task and not lasting_only
         agent_result: _SideResult | None = None
         agent_grants: list[GrantV1] = []
         if agent is not None:
             agent_result, agent_grants = self._agent_side(
-                agent, resolution, task_id, _person_id(person), operation_id
+                agent,
+                resolution,
+                effective_task_id,
+                _person_id(person),
+                effective_op_id,
+                allow_one_time=effective_allow_one_time,
             )
             if (
-                hand_on_for_task
+                effective_hand_on
                 and not agent_result.allowed
                 and not agent_result.blocking
                 and self.hand_on_for_task(
-                    agent, person, TargetRefV1(kind=TargetKind.TOOL, id=resolution.tool_id), resolution.level, task_id
+                    agent,
+                    person,
+                    TargetRefV1(kind=TargetKind.TOOL, id=resolution.tool_id),
+                    resolution.level,
+                    effective_task_id,
                 )
                 is not None
             ):
                 agent_result, agent_grants = self._agent_side(
-                    agent, resolution, task_id, _person_id(person), operation_id
+                    agent,
+                    resolution,
+                    effective_task_id,
+                    _person_id(person),
+                    effective_op_id,
+                    allow_one_time=effective_allow_one_time,
                 )
             if not agent_result.allowed:
                 blocked = _blocks(agent_result.blocking)
+                lifetime_note = (
+                    " that lasts beyond this task"
+                    if lasting_only
+                    else (" (one-time access does not apply here)" if not effective_allow_one_time else "")
+                )
                 return _EvaluatedDecision(
                     AccessDecisionV1(
                         allowed=False,
                         **base,
                         reason=(
                             f"{agent.agent_type} needs {resolution.level.value} access to {tool_name} "
-                            f"for {resolution.operation}."
+                            f"for {resolution.operation}{lifetime_note}."
                             + (" It is blocked." if agent_result.blocking else "")
                             + (" The access check could not run." if agent_result.error else "")
                         ),
@@ -614,15 +690,26 @@ class AccessService:
                             "will not change that. Tell the person you work for; only a person can "
                             "remove the block."
                             if blocked
-                            else f"Call request_access with tool_id={resolution.tool_id!r} and "
-                            f"level={resolution.level.value!r}, saying why you need it; TeamLead or a "
-                            f"person who can give {resolution.level.value} access to {tool_name} decides."
+                            else (
+                                f"Call request_access with tool_id={resolution.tool_id!r}, "
+                                f"level={resolution.level.value!r}, and lifetime='until_revoked' (or 'until'), "
+                                f"saying why you need it; TeamLead or a person who can give {resolution.level.value} "
+                                f"access to {tool_name} decides."
+                                if lasting_only
+                                else f"Call request_access with tool_id={resolution.tool_id!r} and "
+                                f"level={resolution.level.value!r}, saying why you need it; TeamLead or a "
+                                f"person who can give {resolution.level.value} access to {tool_name} decides."
+                            )
                         ),
                         blocking_policy_ids=agent_result.blocking,
                     )
                 )
         person_result = (
-            _SideResult(True, (), ()) if person is None else self._person_side(person, resolution, task_id)
+            _SideResult(True, (), ())
+            if person is None
+            else self._person_side(
+                person, resolution, effective_task_id, allow_one_time=effective_allow_one_time
+            )
         )
         if not person_result.allowed:
             person_blocked = bool(_blocks(person_result.blocking))
@@ -647,7 +734,12 @@ class AccessService:
                 )
             )
         return _build_allowed_evaluation(
-            base, agent_result, agent_grants, person_result, held_ids_loader=held_ids_loader
+            base,
+            agent_result,
+            agent_grants,
+            person_result,
+            held_ids_loader=held_ids_loader,
+            allow_one_time=effective_allow_one_time,
         )
 
     @staticmethod
@@ -775,14 +867,17 @@ class AccessService:
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
             )
+        effective_task_id = check.task_id_override if check.task_id_override is not None else task_id
         return self._evaluate_operation(
             agent=agent,
             person=person,
             resolution=check.resolution,
-            task_id=task_id,
+            task_id=effective_task_id,
             hand_on_for_task=check.hand_on_for_task,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
+            lasting_only=check.lasting_only,
+            allow_one_time=check.allow_one_time,
         )
 
     def _evaluate_checks(
@@ -2425,7 +2520,18 @@ def _build_allowed_evaluation(
     person_result: _SideResult,
     *,
     held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
+    allow_one_time: bool = True,
 ) -> _EvaluatedDecision:
+    if not allow_one_time:
+        return _EvaluatedDecision(
+            AccessDecisionV1(
+                allowed=True,
+                **base,
+                reason="allowed",
+                agent_grant_ids=agent_result.grant_ids if agent_result else (),
+                person_grant_ids=person_result.grant_ids,
+            )
+        )
     try:
         agent_req = (
             _select_agent_grant(agent_result, agent_grants, held_ids_loader=held_ids_loader)
