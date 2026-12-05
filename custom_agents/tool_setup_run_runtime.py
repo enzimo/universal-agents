@@ -101,6 +101,7 @@ from custom_agents.paused_wait_resume import (
     paused_turn_waits,
     resume_from_note,
 )
+from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
     SETUP_RUN_BLOCKER,
     answer_held,
@@ -1035,6 +1036,8 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
     run_id = str(blocker.get("run_id") or "")
     if _lock(agent, run_id).locked():
         return 0  # a step of this process works on the run now; the next pass looks again
+    if not await agent.task_manager.operations_runtime.run(partial(holds_task_custody, agent, task_id)):
+        return 0
     wake = not at_start
     stage = "read"
     try:

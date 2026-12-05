@@ -155,12 +155,17 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     request stays, because the task goes on with its new holder."""
     from custom_agents import access_runtime
 
-    withdrawn: list[tuple[str, str]] = []
+    withdrawn: list[tuple[str, str, str | None]] = []
     service = SimpleNamespace(
         store=SimpleNamespace(waiting_for_task=lambda team, agent_id, task_id: [SimpleNamespace(request_id="req_1")]),
         end_task_grants=lambda ids: pytest.fail("a released task must not end the request's access"),
     )
-    requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
+    requests = SimpleNamespace(
+        service=service,
+        withdraw=lambda request_id, why, expected_requester_agent_id=None: withdrawn.append(
+            (request_id, why, expected_requester_agent_id)
+        ),
+    )
     monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
     released: list = []
     manager = SimpleNamespace(
@@ -172,5 +177,6 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     (callback,) = released
     callback("T")
 
-    assert [request_id for request_id, _why in withdrawn] == ["req_1"]
+    assert [request_id for request_id, _why, _expected in withdrawn] == ["req_1"]
     assert "moved to another agent" in withdrawn[0][1]
+    assert withdrawn[0][2] == "worker_1"

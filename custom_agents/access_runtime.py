@@ -55,7 +55,8 @@ from access_control.authority_verifier import (
     get_process_verifier,
 )
 from access_control.inbox import StoredAccessInbox
-from access_control.requests import AccessRequests
+from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
+from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 from access_control.task_identity import (
     DEFAULT_RUN_LIFETIME,
     ScheduleRunLookup,
@@ -840,19 +841,36 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
         logger.exception("Could not end the access of an ended task. event=task_grants_end_failed task_id=%s", task_id)
 
 
-def _clean_up_released_task(agent: Any, task_id: str) -> None:
-    """When another agent took the task over: withdraw the access requests this agent's run of it waited on.
+def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None) -> None:
+    """When a confirmed task is released: withdraw the access requests this agent's run of it waited on.
 
-    The task-release callback (``TaskManager.add_task_release_callback``,
-    2026-10-17). The task goes on with its new holder, which asks again for
-    itself, so the person is not asked twice. The access bound to the request
-    stays: the task, and the request it belongs to, have not ended.
+    The task-release callback (``TaskManager.add_task_release_callback``).
+    Only a real move to another agent (``custody.moved`` ``reassigned``, or an
+    unspecified direct release) records ``CUSTODY_MOVE_WITHDRAWAL_REASON`` so
+    access workflow steps treat it as non-blocking while the new holder asks
+    again. Task stops (``cancelled`` and ``withdrawn``) record a task-ended
+    note so their workflow steps keep blocking as withdrawn.
     """
 
-    _withdraw_waiting_requests(agent, task_id, why="The task moved to another agent, which asks again if it needs to.")
+    if reason is None or reason == CUSTODY_MOVED_REASSIGNED:
+        why = CUSTODY_MOVE_WITHDRAWAL_REASON
+    else:
+        why = f"The task ended ({reason}) first."
+    _withdraw_waiting_requests(
+        agent,
+        task_id,
+        why=why,
+        expected_requester_agent_id=agent.id,
+    )
 
 
-def _withdraw_waiting_requests(agent: Any, task_id: str, *, why: str) -> Any:
+def _withdraw_waiting_requests(
+    agent: Any,
+    task_id: str,
+    *,
+    why: str,
+    expected_requester_agent_id: str | None = None,
+) -> Any:
     """Withdraw this agent's access requests waiting for the task; the request service, or None without one."""
 
     try:
@@ -865,9 +883,24 @@ def _withdraw_waiting_requests(agent: Any, task_id: str, *, why: str) -> Any:
         return None
     for request in waiting:
         try:
-            requests.withdraw(request.request_id, why=why)
-        except HandDownRefused:
-            continue  # decided meanwhile
+            if expected_requester_agent_id is None:
+                requests.withdraw(request.request_id, why=why)
+            else:
+                requests.withdraw(
+                    request.request_id,
+                    why=why,
+                    expected_requester_agent_id=expected_requester_agent_id,
+                )
+        except HandDownRefused as exc:
+            logger.info(
+                "Skipped withdrawing an access request that was already decided or moved to another agent. "
+                "event=access_request_withdraw_skipped task_id=%s agent_id=%s request_id=%s detail=%s",
+                task_id,
+                agent.id,
+                request.request_id,
+                exc,
+            )
+            continue
         except Exception:  # noqa: BLE001 - see above
             logger.exception(
                 "Could not withdraw the access request of an ended task. event=access_request_withdraw_failed "

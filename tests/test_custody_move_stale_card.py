@@ -63,8 +63,6 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestV1,
     AccessReviewChoice,
     GrantLifetime,
-    SubjectKind,
-    SubjectRefV1,
     TargetKind,
     TargetRefV1,
 )

@@ -52,6 +52,7 @@ from custom_agents.protocol1_control_work import (
     pending_takeover_from_holder as resolve_pending_takeover_from_holder,
 )
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     clear_human_interaction_blocker,
@@ -590,8 +591,13 @@ def _access_waits(agent: Any) -> list[tuple[str, list[str]]]:
     return waits
 
 
-def _settle_requests(agent: Any, request_ids: list[str]) -> tuple[list[AccessRequestV1], list[str]]:
-    """The requests (pointed at this agent first) and the ids that moved."""
+def _settle_requests(
+    agent: Any, task_id: str, request_ids: list[str]
+) -> tuple[list[AccessRequestV1], list[str]]:
+    """The requests (pointed at this agent first while it still holds custody) and the ids that moved."""
+
+    if not holds_task_custody(agent, task_id):
+        return [], []
 
     from custom_agents.access_runtime import runtime_requests
 
@@ -676,7 +682,7 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
     """Point one waiting task's requests here; resume it when all are decided (1 if resumed)."""
 
     run = agent.task_manager.operations_runtime.run
-    requests, moved = await run(partial(_settle_requests, agent, request_ids))
+    requests, moved = await run(partial(_settle_requests, agent, task_id, request_ids))
     if moved:
         logger.warning(
             "Pointed a task's access requests at the agent that now holds it. "

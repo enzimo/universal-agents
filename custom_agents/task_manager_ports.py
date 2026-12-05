@@ -244,8 +244,12 @@ class ForgetTaskOperation(Protocol):
     def __call__(self, task_id: str) -> bool: ...
 
 
+# Wire reason on ``custody.moved`` indicating the task moved to another holder (not a stop).
+CUSTODY_MOVED_REASSIGNED = "reassigned"
+
+
 class NotifyTaskReleasedOperation(Protocol):
-    def __call__(self, task_id: str) -> None: ...
+    def __call__(self, task_id: str, reason: Optional[str] = None) -> None: ...
 
 
 class GetTaskFromDbOperation(Protocol):

@@ -764,3 +764,103 @@ def test_postgres_dlq_reported_notices_and_scan_cursors(settings: StorageSetting
         updated_at_utc=now + timedelta(hours=1),
     )
     assert repo.get_dlq_scan_cursor(TEAM, dlq_stream) == (big_seq + 42, "2026-11-25T11:00:00Z")
+
+
+def test_rebind_requests_skips_non_waiting_and_finish_request_checks_requester_on_postgres(
+    settings: StorageSettings,
+) -> None:
+    """PostgreSQL store guards: rebind_requests only updates WAITING rows, and finish_request checks requester."""
+    repo = AccessRepository(settings)
+    second = AccessRepository(settings)
+
+    def _make_req(req_id: str, *, task_id: str, tool_use_id: str) -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id=req_id,
+            team_id=TEAM,
+            requester_agent_id="worker-old",
+            requester_agent_type="WebResearchAgent",
+            person_id=PERSON,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="postgres guard check",
+            task_id=task_id,
+            work_id=task_id,
+            tool_use_id=tool_use_id,
+            created_at_utc=NOW,
+        )
+
+    r_wait = repo.create_request(_make_req("req_pg_wait", task_id="task_pg_wait", tool_use_id="tu_wait"))
+    r_withdrawn = repo.create_request(
+        _make_req("req_pg_withdrawn", task_id="task_pg_withdrawn", tool_use_id="tu_withdrawn")
+    )
+    repo.finish_request(
+        r_withdrawn.model_copy(
+            update={
+                "status": AccessRequestStatus.WITHDRAWN,
+                "decision_note": "The task ended (cancelled) first.",
+                "decided_at_utc": NOW,
+            }
+        )
+    )
+
+    # 1. rebind_requests moves only the WAITING row and updates its tool_use_key.
+    moved = repo.rebind_requests(
+        TEAM,
+        [r_wait.request_id, r_withdrawn.request_id],
+        agent_type="WebResearchAgent",
+        to_agent_id="worker-new",
+    )
+    assert moved == [r_wait.request_id]
+    loaded_wait = repo.get_request(r_wait.request_id)
+    loaded_withdrawn = repo.get_request(r_withdrawn.request_id)
+    assert loaded_wait is not None and loaded_wait.requester_agent_id == "worker-new"
+    assert loaded_withdrawn is not None and loaded_withdrawn.requester_agent_id == "worker-old"
+    assert (
+        repo.request_for_tool_use(
+            team_id=TEAM, agent_id="worker-new", task_id="task_pg_wait", tool_use_id="tu_wait"
+        )
+        is not None
+    )
+
+    # 2. finish_request rejects withdrawal when expected_requester_agent_id no longer matches.
+    with pytest.raises(AccessStoreConflict, match="another agent"):
+        repo.finish_request(
+            r_wait.model_copy(
+                update={
+                    "status": AccessRequestStatus.WITHDRAWN,
+                    "decision_note": "stale",
+                    "decided_at_utc": NOW,
+                }
+            ),
+            expected_requester_agent_id="worker-old",
+        )
+
+    # 3. Concurrent race: rebind_requests paused after SELECT vs finish_request with expected_requester_agent_id.
+    r_race = repo.create_request(_make_req("req_pg_race", task_id="task_pg_race", tool_use_id="tu_race"))
+    results = _race(
+        repo,
+        "SELECT status, payload_json FROM access_requests",
+        lambda: repo.rebind_requests(
+            TEAM, [r_race.request_id], agent_type="WebResearchAgent", to_agent_id="worker-new"
+        ),
+        lambda: second.finish_request(
+            r_race.model_copy(
+                update={
+                    "status": AccessRequestStatus.WITHDRAWN,
+                    "decision_note": "late withdraw",
+                    "decided_at_utc": NOW,
+                }
+            ),
+            expected_requester_agent_id="worker-old",
+        ),
+    )
+    # Because rebind_requests holds the write lock first, it commits the rebind to worker-new,
+    # and the racing finish_request with expected_requester_agent_id='worker-old' fails with AccessStoreConflict.
+    assert results[0] == [r_race.request_id]
+    assert isinstance(results[1], AccessStoreConflict)
+    final_race = repo.get_request(r_race.request_id)
+    assert final_race is not None
+    assert final_race.status is AccessRequestStatus.WAITING
+    assert final_race.requester_agent_id == "worker-new"
