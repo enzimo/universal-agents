@@ -4,8 +4,8 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 
 
-def test_task_execution_summary_avoids_redundant_task_id_and_empty_metadata() -> None:
-    manager = TaskManager()
+def test_task_execution_summary_avoids_redundant_task_id_and_empty_metadata(tmp_path) -> None:
+    manager = TaskManager(db_path=str(tmp_path / "task_history.db"))
     task = Task(
         task_id="task_summary_1",
         task_type=MessageMetaType.REQUEST,

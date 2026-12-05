@@ -82,8 +82,8 @@ class _FakeTokenCountingModel:
         return max(1, len(json.dumps(messages, ensure_ascii=False, default=str)) // 4)
 
 
-def test_execution_digest_tools_update_current_task():
-    task_manager = TaskManager()
+def test_execution_digest_tools_update_current_task(tmp_path):
+    task_manager = TaskManager(db_path=str(tmp_path / "task_history.db"))
     task = Task(
         task_type=MessageMetaType.REQUEST,
         problem_statement="Track a durable execution digest",
@@ -137,8 +137,8 @@ def test_execution_digest_tools_update_current_task():
     assert "## Execution Digest" in digest_result["markdown"]
 
 
-def test_execution_digest_tools_update_delegated_specialist_task():
-    task_manager = TaskManager()
+def test_execution_digest_tools_update_delegated_specialist_task(tmp_path):
+    task_manager = TaskManager(db_path=str(tmp_path / "task_history.db"))
     task = Task(
         task_id="subtask_research_001",
         parent_task_id="manager_task_001",
@@ -186,8 +186,8 @@ def test_execution_digest_tools_update_delegated_specialist_task():
     assert digest_result["digest"]["goal_summary"] == "Produce a sourced top-five LLM comparison."
 
 
-def test_execution_plan_step_tool_requires_rationale():
-    task_manager = TaskManager()
+def test_execution_plan_step_tool_requires_rationale(tmp_path):
+    task_manager = TaskManager(db_path=str(tmp_path / "task_history.db"))
     task = Task(
         task_type=MessageMetaType.REQUEST,
         problem_statement="Reject rationale-free steps",
@@ -1465,8 +1465,8 @@ def test_get_recovery_context_is_manager_only(tmp_path):
     assert result["manager_only"] is True
 
 
-def test_get_execution_digest_reports_inactive_for_plan_only_task():
-    task_manager = TaskManager()
+def test_get_execution_digest_reports_inactive_for_plan_only_task(tmp_path):
+    task_manager = TaskManager(db_path=str(tmp_path / "task_history.db"))
     task = Task(
         task_type=MessageMetaType.REQUEST,
         problem_statement="Carry only a simple plan string",

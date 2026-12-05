@@ -852,14 +852,16 @@ async def test_close_awaits_force_close_task_and_handles_self_close(
     await asyncio.wait_for(handler_finished.wait(), timeout=2.0)
 
 
-def test_universal_agent_wires_unexpected_close_handler_and_evaluates_callable_extra_fields(caplog) -> None:
+def test_universal_agent_wires_unexpected_close_handler_and_evaluates_callable_extra_fields(caplog, tmp_path) -> None:
     """F11 & F14: UniversalAgent.set_transport_closed_handler reaches TeamComms -> NatsTransportAdapter,
     and UnexpectedCloseSignal.make_handler evaluates callable extra_fields at close time."""
 
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
     from custom_tools.comms_tools import TeamComms
 
     agent = UniversalAgent.model_construct(
+        task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")),
         id="temp_auto_id",
         team_comms=TeamComms(team_id="team_wire"),
     )

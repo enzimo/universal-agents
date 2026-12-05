@@ -464,10 +464,12 @@ def test_manager_discovers_team_instance_config_env(
     )
 
 
-def test_litellm_model_receives_resolved_context_window_limit() -> None:
+def test_litellm_model_receives_resolved_context_window_limit(tmp_path) -> None:
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
 
     agent = UniversalAgent.model_construct(
+        task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")),
         model_provider="litellm",
         model_id="dinfra/example-unknown-window-model",
         context_window_tokens=98765,
@@ -491,10 +493,12 @@ def test_litellm_model_receives_resolved_context_window_limit() -> None:
         "novita/deepseek/deepseek-v4-pro",
     ],
 )
-def test_deepseek_v4_litellm_model_ignores_global_stream_true(model_id: str) -> None:
+def test_deepseek_v4_litellm_model_ignores_global_stream_true(model_id: str, tmp_path) -> None:
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
 
     agent = UniversalAgent.model_construct(
+        task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")),
         model_provider="litellm",
         model_id=model_id,
         stream=True,

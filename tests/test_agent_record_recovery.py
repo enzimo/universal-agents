@@ -205,13 +205,14 @@ async def test_conditional_removal_keeps_a_replacement_and_retries():
 
 
 @pytest.mark.asyncio
-async def test_the_real_universal_agent_refresh_reports_its_state(monkeypatch):
+async def test_the_real_universal_agent_refresh_reports_its_state(monkeypatch, tmp_path):
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
 
     reports = []
     host = SimpleNamespace(report=lambda *args: reports.append(args))
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
-    agent = UniversalAgent.model_construct(id="a1", named_agent_type="Researcher", name="Researcher", paused=True)
+    agent = UniversalAgent.model_construct(task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")), id="a1", named_agent_type="Researcher", name="Researcher", paused=True)
     agent._worker_ready = True
     agent._agent_state_store = None
     await agent._refresh_self_agent_state()
@@ -316,11 +317,12 @@ async def test_an_unsubscribe_failure_does_not_prevent_session_closure(caplog):
 
 
 @pytest.mark.asyncio
-async def test_the_real_universal_agent_reports_its_running_turns_request_to_its_host(monkeypatch):
+async def test_the_real_universal_agent_reports_its_running_turns_request_to_its_host(monkeypatch, tmp_path):
     """A1 agent side (critique C13): a real agent's turn for a person's request reaches its host through
     report_agent_state, with the request's root task id at the turn's start and none at its end."""
 
     from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import GatewayContext
     from custom_tools.runtime_context import task_work
     from tests.broker_access_support import broker_authority_verifier, signed_task_token
@@ -331,7 +333,7 @@ async def test_the_real_universal_agent_reports_its_running_turns_request_to_its
     reports = []
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", SimpleNamespace(report=lambda *args: reports.append(args)))
     meta = SimpleNamespace(gateway_context=GatewayContext(task_context=signed))
-    agent = UniversalAgent.model_construct(id="a1", named_agent_type="Researcher", name="Researcher", paused=False)
+    agent = UniversalAgent.model_construct(task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")), id="a1", named_agent_type="Researcher", name="Researcher", paused=False)
     agent._worker_ready = True
     agent._running_turns = {}
     agent.task_manager = SimpleNamespace(get_task_info=lambda task_id: SimpleNamespace(meta=meta))
