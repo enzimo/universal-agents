@@ -22,7 +22,7 @@ from custom_tools.call_arg_rules import (
     PYTHON_ENV_ACTIONS,
     normalize_python_env_action,
     parse_bool_arg,
-    safe_python_env_slug,
+    resolve_python_env_slug,
 )
 from custom_tools.non_interactive_shell import execute_non_interactive_command
 from custom_tools.tool_stop import ToolStop, tracked_tool_call
@@ -34,7 +34,7 @@ from custom_tools.path_policy import (
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import current_instance_layout, current_workspace_scope
 from python_env_lifecycle import (
-    LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock, request_environment_name,
+    LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock,
 )
 from runtime_settings.instance_layout import PERSON_PYTHON_ENVS_DIRNAME
 
@@ -123,19 +123,13 @@ def _exists(path: Path) -> bool:
 
 
 def _safe_env_name(env_name: str | None) -> str:
-    raw = str(env_name or "").strip()
-    if not raw:
+    context_id: str | None = None
+    if not str(env_name or "").strip():
         from custom_agents.access_runtime import verified_context_id
 
         agent = get_agent_ref()
         context_id = verified_context_id(agent) if agent is not None else None
-        if context_id is None:
-            raise ValueError("A default Python environment needs a verified request. Provide env_name for deliberate reuse.")
-        return request_environment_name(context_id)
-    slug = safe_python_env_slug(raw)
-    if not slug:
-        raise ValueError("env_name must contain a letter or number")
-    return slug
+    return resolve_python_env_slug(env_name, context_id=context_id)
 
 
 def _env_dir(env_name: str | None) -> Path:

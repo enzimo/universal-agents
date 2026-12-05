@@ -22,6 +22,14 @@ All path resolution and ``FolderCheck`` construction delegate to
 ``custom_tools.path_rules``, and all argument normalization/input-validation
 guards delegate to ``custom_tools.call_arg_rules``, keeping one source of truth
 with the tools while leaving the runtime import graph strictly acyclic.
+
+When a tool accesses a dynamic subtree beneath a predicted folder (for example
+files and subdirectories inside ``python_envs/<slug>/``, ``research/``, or
+``skill_scans/``), the planner predicts the enclosing folder at the required
+level so blocks on the parent or predicted folder are refused before any
+one-time grant is spent. Any block scoped strictly below that predicted folder
+is still enforced by the in-tool decision, which logs
+``event=unplanned_in_tool_decision``.
 """
 
 from __future__ import annotations
@@ -53,6 +61,7 @@ from custom_tools.call_arg_rules import (
     normalize_python_env_action,
     parse_after_action_report_review_status,
     parse_bool_arg,
+    resolve_python_env_slug,
     safe_python_env_slug,
 )
 from custom_tools.path_rules import (
@@ -293,25 +302,37 @@ def _plan_skill_installation(
     return ((scope.home / SKILL_SCANS_DIRNAME, True, False),)
 
 
-def _plan_python_env(_agent: Any, scope: WorkspaceScope, args: Mapping[str, Any]) -> tuple[_RawPathItem, ...]:
+def _plan_python_env(
+    _agent: Any,
+    scope: WorkspaceScope,
+    args: Mapping[str, Any],
+    context_id: str | None = None,
+) -> tuple[_RawPathItem, ...]:
     action = normalize_python_env_action(args.get("action"))
     if action not in PYTHON_ENV_ACTIONS:
         return ()
     envs_dir = scope.home / PERSON_PYTHON_ENVS_DIRNAME
     if action == "list":
-        # _list_envs calls locate(envs_dir, for_write=True) then list_directory(envs_dir).
+        # _list_envs calls locate(envs_dir, for_write=True) then list_directory(envs_dir)
+        # and reads manifest.json / .venv status inside each child environment folder.
         return ((envs_dir, True, True), (envs_dir, False, False))
-    raw_env_name = _trimmed_str(args.get("env_name"))
-    slug = safe_python_env_slug(raw_env_name) if raw_env_name else ""
-    if raw_env_name and not slug:
+    try:
+        slug = resolve_python_env_slug(args.get("env_name"), context_id=context_id)
+    except ValueError:
+        # _python_env_action resolves _safe_env_name before calling file_access.
         return ()
+    env_dir = envs_dir / slug
     # Non-list actions call locate(envs_dir, for_write=True), locate(env_dir, for_write=True),
-    # and write files/folders beneath envs_dir; checking both file and folder on envs_dir covers
-    # blocks on home, on python_envs/, and on an explicit env_dir.
-    items: list[_RawPathItem] = [(envs_dir, True, True), (envs_dir, True, False)]
-    if slug:
-        items.append((envs_dir / slug, True, True))
-    return tuple(items)
+    # and read/write files and directories inside env_dir (manifest.json, .venv, src/, artifacts/).
+    # Checking WRITE on env_dir as a folder covers blocks on home, python_envs/, and env_dir itself;
+    # blocks strictly below env_dir are caught only by the in-tool decision, which logs
+    # event=unplanned_in_tool_decision.
+    return (
+        (envs_dir, True, True),
+        (envs_dir, True, False),
+        (env_dir, True, True),
+        (env_dir, True, False),
+    )
 
 
 _FOLDER_CHECK_PLANNERS: dict[str, _PathPlanner] = {
@@ -346,11 +367,18 @@ def folder_checks_for_call(
     person_id: str | None,
     function: str,
     arguments: Mapping[str, Any] | None,
+    *,
+    context_id: str | None = None,
 ) -> tuple[FolderCheck, ...]:
     """Predict the normalized ``FolderCheck`` values ``function`` will issue in-tool.
 
     Called lazily from ``AccessService.decide_all(..., extra_checks_if_consuming=...)``
     only when authorization is on and primary checks would spend a one-time grant.
+    When a tool operates inside a subtree beneath a predicted folder (such as
+    ``python_envs/<slug>/``), blocks on the predicted folder or its parents are
+    caught here before spending any one-time grant; blocks strictly below the
+    predicted folder are caught only by the in-tool decision, which logs
+    ``event=unplanned_in_tool_decision``.
     """
 
     planner = _FOLDER_CHECK_PLANNERS.get(function)
@@ -358,7 +386,11 @@ def folder_checks_for_call(
         return ()
     args = arguments if isinstance(arguments, Mapping) else {}
     scope = workspace_scope(workspaces_root(agent), person_id)
-    raw_items = planner(agent, scope, args)
+    raw_items = (
+        _plan_python_env(agent, scope, args, context_id=context_id)
+        if function == "python_env"
+        else planner(agent, scope, args)
+    )
     if not raw_items:
         return ()
     return plan_folder_checks(

@@ -699,7 +699,8 @@ def apply_by_agreement(
     changed between reading its baseline and applying.
     """
 
-    from custom_tools.workspace_scope import _protected, runtime_layout
+    from custom_tools.path_rules import protected_agent_locations
+    from custom_tools.workspace_scope import runtime_layout
 
     layout = runtime_layout(agent)
     proposal, change_rows, removal_rows, store = _prepare_agreement_proposal(agent, layout.root, proposal)
@@ -716,7 +717,9 @@ def apply_by_agreement(
         mode=ChangeApprovalMode.AGREEMENT, approved_by=AGREEMENT_APPROVER, approved_at_utc=now
     )
     team_id = str(getattr(agent, "team_id", "") or "")
-    folder_records = _prepare_agreement_folders(proposal, store, team_id, tuple(_protected(agent)), now=now)
+    folder_records = _prepare_agreement_folders(
+        proposal, store, team_id, tuple(protected_agent_locations(agent)), now=now
+    )
     programs: list[tuple[Path, OwnedFile]] = []
     written_tools: list[Path] = []
     replaced_tools: list[ReplacedFile] = []
@@ -772,7 +775,8 @@ def apply_by_agreement(
 
 def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -> tuple[AccessRequestV1, bool]:
     from custom_agents.access_runtime import runtime_access, runtime_requests, task_access
-    from custom_tools.workspace_scope import _protected, runtime_layout
+    from custom_tools.path_rules import protected_agent_locations
+    from custom_tools.workspace_scope import runtime_layout
 
     access = runtime_access(agent)
     requests = runtime_requests(agent)
@@ -793,7 +797,7 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
         holds=lambda someone, target, level: service.holds(someone, target, level, task_id=None),
         account_sharing=TeamAccountSharing(service.store, service.team_id),
         data_folders=DataFolderRegistry(service.store, service.team_id),
-        protected=_protected(agent),
+        protected=protected_agent_locations(agent),
         grant_exists=service.store.get,
         mcp_records=mcp_records,
         lead_agent_type=TEAM_ARCHITECT_AGENT_TYPE,

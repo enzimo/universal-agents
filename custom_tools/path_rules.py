@@ -22,7 +22,7 @@ from typing import Any
 
 from access_control.data_folders import DataFolderRegistry, protected_locations
 from access_control.decisions import FolderCheck
-from access_control.folders import DataFolder, FolderRoots, folder_chain
+from access_control.folders import DataFolder, FolderIdError, FolderRoots, folder_chain
 from access_control.sensitive_paths import sensitive_reason
 from custom_messages.contracts.access_v2 import AccessLevel
 from custom_tools.runtime_context import get_agent_ref
@@ -93,7 +93,9 @@ _data_folder_cache: dict[tuple[Any, ...], tuple[int, tuple[DataFolder, ...]]] = 
 _data_folder_lock = threading.Lock()
 
 
-def _protected(agent: Any) -> tuple[Path, ...]:
+def protected_agent_locations(agent: Any) -> tuple[Path, ...]:
+    """Host locations that registered data folders may never hold or sit inside."""
+
     layout = current_instance_layout(agent)
     root = (
         layout.root
@@ -128,7 +130,7 @@ def configured_data_folders(agent: Any = None) -> tuple[DataFolder, ...]:
     if storage is None or not team_id:
         return ()
     store = _access_store(storage)
-    protected = _protected(agent)
+    protected = protected_agent_locations(agent)
     key = (storage, team_id, protected)
     version = store.version(team_id)
     with _data_folder_lock:
@@ -311,11 +313,13 @@ def collect_folder_checks(
     scope: WorkspaceScope,
     data_folders: tuple[DataFolder, ...],
 ) -> tuple[list[FolderCheck], list[Path]]:
-    """Convert already-allowed real paths into normalized ``FolderCheck`` values.
+    """Convert already-allowed real paths into ``FolderCheck`` values.
 
-    Normalizes every ``target_id`` via ``folder_chain(target_id)[0]`` and sets
-    ``hand_on_for_task=True`` so hook-planned checks and ``file_access`` /
+    Sets ``hand_on_for_task=True`` so hook-planned checks and ``file_access`` /
     ``folder_access`` checks produce identical ``FolderCheck`` instances.
+    Folder-id syntax validation stays in ``folder_access`` (when authorization
+    is on) and ``plan_folder_checks``, so authorization-off callers keep their
+    own filename validation errors (such as backslashes in workspace links).
     """
 
     roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), data_folders)
@@ -328,7 +332,7 @@ def collect_folder_checks(
         resolved_is_file = (not os.path.isdir(real)) if is_file is None else is_file
         checks.append(
             FolderCheck(
-                target_id=folder_chain(target_id)[0],
+                target_id=target_id,
                 is_file=resolved_is_file,
                 level=AccessLevel.WRITE if for_write else AccessLevel.READ,
                 hand_on_for_task=True,
@@ -348,10 +352,11 @@ def plan_folder_checks(
 ) -> tuple[FolderCheck, ...]:
     """Resolve all ``raw_items`` with path policy first, then build normalized ``FolderCheck`` values.
 
-    Returns ``()`` if any item fails local path policy (or OS/path validation
-    such as a NUL byte), matching ``file_access.move_file`` and
-    ``file_access.check_readable_paths`` so an invalid sibling path never
-    triggers an early access decision or wastes another path's one-time grant.
+    Returns ``()`` if any item fails local path policy, OS/path validation
+    (such as a NUL byte), or folder-id syntax validation (such as a backslash),
+    matching ``file_access.move_file`` and ``file_access.check_readable_paths``
+    so an invalid sibling path never triggers an early access decision or
+    wastes another path's one-time grant.
     """
 
     if not raw_items:
@@ -371,7 +376,21 @@ def plan_folder_checks(
             return ()
         resolved_items.append((real, for_write, is_file))
     checks, _paths = collect_folder_checks(resolved_items, scope=scope, data_folders=data_folders)
-    return tuple(checks)
+    normalized: list[FolderCheck] = []
+    for check in checks:
+        try:
+            target_id = folder_chain(check.target_id)[0]
+        except FolderIdError:
+            return ()
+        normalized.append(
+            FolderCheck(
+                target_id=target_id,
+                is_file=check.is_file,
+                level=check.level,
+                hand_on_for_task=check.hand_on_for_task,
+            )
+        )
+    return tuple(normalized)
 
 
 __all__ = [
@@ -391,6 +410,7 @@ __all__ = [
     "in_other_persons_folder",
     "is_same_or_child",
     "plan_folder_checks",
+    "protected_agent_locations",
     "protected_runtime_control_kind_in_scope",
     "resolve_in_scope",
     "workspaces_root",

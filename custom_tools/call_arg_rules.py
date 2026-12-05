@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from custom_messages.enums import AfterActionReportReviewStatus
+from python_env_lifecycle import request_environment_name
 
 PYTHON_ENV_ACTIONS = frozenset({"create", "write_file", "inspect", "install", "run", "list", "delete"})
 PYTHON_ENV_UNCONFINED_ACTIONS = frozenset({"install", "run"})
@@ -61,6 +62,27 @@ def safe_python_env_slug(raw_name: Any) -> str:
         return ""
     slug = _PYTHON_ENV_SAFE_NAME_RE.sub("-", raw).strip(".-")
     return slug[:80] if slug else ""
+
+
+def resolve_python_env_slug(env_name: Any, *, context_id: str | None) -> str:
+    """Resolve an explicit or request-default ``python_env`` slug.
+
+    Shared by ``custom_tools.python_env_tool._safe_env_name`` and
+    ``custom_agents.call_access_checks._plan_python_env`` so both derive the
+    exact same directory name when ``env_name`` is omitted or normalized.
+    """
+
+    raw = str(env_name or "").strip()
+    if not raw:
+        if not context_id:
+            raise ValueError(
+                "A default Python environment needs a verified request. Provide env_name for deliberate reuse."
+            )
+        return request_environment_name(context_id)
+    slug = safe_python_env_slug(raw)
+    if not slug:
+        raise ValueError("env_name must contain a letter or number")
+    return slug
 
 
 def is_report_site_kind(site_kind: Any) -> bool:
@@ -121,5 +143,6 @@ __all__ = [
     "normalize_python_env_action",
     "parse_after_action_report_review_status",
     "parse_bool_arg",
+    "resolve_python_env_slug",
     "safe_python_env_slug",
 ]

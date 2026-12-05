@@ -542,7 +542,14 @@ def _decide_call_outcome(
     extra_ops = extra_operation_checks(catalog, function, arguments) if consume else ()
     person_id = person.person_id if person is not None else None
     extra_folders = (
-        partial(folder_checks_for_call, agent, person_id, function, arguments)
+        partial(
+            folder_checks_for_call,
+            agent,
+            person_id,
+            function,
+            arguments,
+            context_id=principal.work_id,
+        )
         if consume and has_folder_checks(function)
         else None
     )
