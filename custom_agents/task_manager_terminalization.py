@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -37,6 +38,7 @@ MIN_SPACED_RETRY_INTERVAL_SECONDS = 30.0
 MAX_SPACED_TERMINALIZATION_ATTEMPTS = 5
 MIN_FORCE_ARCHIVE_AGE_SECONDS = 300.0
 _MAX_REMEMBERED_ARCHIVED_LINEAGE_IDS = 1024
+_MAX_TIMED_OUT_AWAITING_ARCHIVES = 256
 
 _TERMINAL_ALLOWED_FROM = frozenset(
     {
@@ -57,6 +59,20 @@ _TERMINAL_ALLOWED_FROM = frozenset(
 _module_logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class AwaitingCustodyArchiveMeta:
+    """Reply context captured when an awaiting-custody terminal task is force-archived (F5, C17, C18)."""
+
+    task_id: str
+    task: Any
+    header: Any
+    meta: Any
+    reason: str
+    terminal_state: ProgressState
+    sequence: Optional[int] = None
+    custody_token: int = 0
+
+
 @dataclass(frozen=True)
 class TerminalizationResult:
     """Outcome of running or finishing a task's terminalization chain."""
@@ -67,6 +83,7 @@ class TerminalizationResult:
     aar_batches: tuple[AfterActionReportReviewBatchRecord, ...] = ()
     failed_effects: tuple[TerminalEffect, ...] = ()
     awaiting_custody_timed_out: bool = False
+    awaiting_custody_archive_meta: Optional[AwaitingCustodyArchiveMeta] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,12 +273,43 @@ class TaskManagerTerminalizationMixin:
         while len(remembered) > _MAX_REMEMBERED_ARCHIVED_LINEAGE_IDS:
             remembered.pop(next(iter(remembered)))
 
-    def _finish_pending_child_terminalizations(self, parent_task_id: str) -> None:
-        """Finish pending terminalization records of delegated subtasks before archiving their parent (F10)."""
+    def _record_timed_out_awaiting_custody_archive(
+        self, meta: AwaitingCustodyArchiveMeta
+    ) -> None:
+        """Retain reply metadata for an awaiting-custody terminal task force-archived on timeout (C17)."""
+        pending = getattr(self, "_timed_out_awaiting_custody_archives", None)
+        if not isinstance(pending, OrderedDict):
+            pending = OrderedDict()
+            self._timed_out_awaiting_custody_archives = pending
+        pending[meta.task_id] = meta
+        pending.move_to_end(meta.task_id)
+        while len(pending) > _MAX_TIMED_OUT_AWAITING_ARCHIVES:
+            pending.popitem(last=False)
+
+    def drain_timed_out_awaiting_custody_archives(self) -> list[AwaitingCustodyArchiveMeta]:
+        """Return and clear all pending awaiting-custody force-archive metadata entries (C17)."""
+        pending = getattr(self, "_timed_out_awaiting_custody_archives", None)
+        if not isinstance(pending, OrderedDict) or not pending:
+            return []
+        drained = list(pending.values())
+        pending.clear()
+        return drained
+
+    def pop_timed_out_awaiting_custody_archive(
+        self, task_id: str
+    ) -> Optional[AwaitingCustodyArchiveMeta]:
+        """Pop one awaiting-custody force-archive metadata entry by ``task_id``, if present (C17)."""
+        pending = getattr(self, "_timed_out_awaiting_custody_archives", None)
+        if not isinstance(pending, OrderedDict):
+            return None
+        return pending.pop(task_id, None)
+
+    def _pending_terminal_descendants(self, parent_task_id: str) -> list[str]:
+        """Collect descendant subtask ids that currently hold a matching pending terminalization record (C18)."""
         subtask_map = getattr(getattr(self, "task_state", None), "subtask_to_parent_map", None)
         records = getattr(getattr(self, "execution_state", None), "terminalization_records", None)
         if not isinstance(subtask_map, dict) or not isinstance(records, dict) or not records:
-            return
+            return []
         descendants: list[str] = []
         queue = [parent_task_id]
         visited = {parent_task_id}
@@ -270,10 +318,24 @@ class TaskManagerTerminalizationMixin:
             for sub_id, p_id in list(subtask_map.items()):
                 if p_id == current and sub_id not in visited:
                     visited.add(sub_id)
-                    descendants.append(sub_id)
                     queue.append(sub_id)
+                    sub_rec = records.get(sub_id)
+                    sub_info = self.get_task_info(sub_id)
+                    if (
+                        sub_rec is not None
+                        and sub_info is not None
+                        and sub_info.state == sub_rec.terminal_state
+                    ):
+                        descendants.append(sub_id)
+        return descendants
+
+    def _finish_pending_child_terminalizations(self, parent_task_id: str) -> None:
+        """Finish pending terminalization records of delegated subtasks before archiving their parent (F10)."""
+        records = getattr(getattr(self, "execution_state", None), "terminalization_records", None)
+        if not isinstance(records, dict) or not records:
+            return
         # Finish bottom-up so deepest child records archive first.
-        for sub_id in reversed(descendants):
+        for sub_id in reversed(self._pending_terminal_descendants(parent_task_id)):
             sub_rec = records.get(sub_id)
             sub_info = self.get_task_info(sub_id)
             if sub_rec is None or sub_info is None or sub_info.state != sub_rec.terminal_state:
@@ -302,25 +364,10 @@ class TaskManagerTerminalizationMixin:
         task_state = getattr(self, "task_state", None)
         subtask_map = getattr(task_state, "subtask_to_parent_map", None)
         subtask_lists = getattr(task_state, "task_to_subtask_list", None)
-        records = getattr(getattr(self, "execution_state", None), "terminalization_records", None)
-        if not isinstance(subtask_map, dict) or not isinstance(records, dict) or not records:
+        if not isinstance(subtask_map, dict):
             return []
-        descendants: list[str] = []
-        queue = [parent_task_id]
-        visited = {parent_task_id}
-        while queue:
-            current = queue.pop(0)
-            for sub_id, p_id in list(subtask_map.items()):
-                if p_id == current and sub_id not in visited:
-                    visited.add(sub_id)
-                    descendants.append(sub_id)
-                    queue.append(sub_id)
         detached: list[str] = []
-        for sub_id in descendants:
-            sub_rec = records.get(sub_id)
-            sub_info = self.get_task_info(sub_id)
-            if sub_rec is None or sub_info is None or sub_info.state != sub_rec.terminal_state:
-                continue
+        for sub_id in self._pending_terminal_descendants(parent_task_id):
             direct_parent = subtask_map.pop(sub_id, None)
             if direct_parent is not None and isinstance(subtask_lists, dict):
                 remaining = [
@@ -1035,13 +1082,26 @@ class TaskManagerTerminalizationMixin:
         now_ts: str,
         spaced_pass: bool,
     ) -> bool:
-        """Bound ``awaiting_custody`` deferral strictly from ``awaiting_custody_since`` with its own counter (C02, F5)."""
+        """Bound ``awaiting_custody`` deferral strictly from ``awaiting_custody_since`` with its own counter (C02, F5).
+
+        Does not clear ``awaiting_custody`` or mark ``requester_notified`` here: the
+        timeout is committed only when ``_save_completed_task`` archives the task, so
+        a failed effect or archive error still lets an interim ``custody.confirmed``
+        confirm and deliver the closing reply, and whichever pass later archives the
+        task still records the timeout watermark and reply metadata (C17).
+        """
         if not getattr(task_info, "awaiting_custody", False):
             return True
         awaiting_since = getattr(task_info, "awaiting_custody_since", None)
         if not isinstance(awaiting_since, str) or not awaiting_since.strip():
             awaiting_since = now_ts
             task_info.awaiting_custody_since = awaiting_since
+        elapsed = _elapsed_seconds(awaiting_since, now_ts)
+        if (
+            record.awaiting_custody_attempts >= MAX_SPACED_TERMINALIZATION_ATTEMPTS
+            and elapsed >= MIN_FORCE_ARCHIVE_AGE_SECONDS
+        ):
+            return True
         if not spaced_pass:
             self._persist_terminalization_record(record, context="awaiting_custody")
             return False
@@ -1053,27 +1113,12 @@ class TaskManagerTerminalizationMixin:
             return False
         record.awaiting_custody_attempts += 1
         record.last_awaiting_custody_attempt_at = now_ts
-        elapsed = _elapsed_seconds(awaiting_since, now_ts)
         if not (
             record.awaiting_custody_attempts >= MAX_SPACED_TERMINALIZATION_ATTEMPTS
             and elapsed >= MIN_FORCE_ARCHIVE_AGE_SECONDS
         ):
             self._persist_terminalization_record(record, context="awaiting_custody")
             return False
-        self._logger.warning(
-            "Forcing task archive after awaiting_custody confirmation never arrived; "
-            "archiving without sending a reply. "
-            "event=protocol1_terminal_custody_outcome task_id=%s terminal_state=%s "
-            "outcome=awaiting_custody_timeout awaiting_custody_attempts=%d awaiting_custody_since=%s",
-            record.task_id,
-            record.terminal_state.value,
-            record.awaiting_custody_attempts,
-            awaiting_since,
-        )
-        task_info.awaiting_custody = False
-        task_info.awaiting_custody_since = None
-        task_info.takeover_from_agent_id = None
-        record.requester_notified = True
         return True
 
     def _can_proceed_to_archive(
@@ -1090,6 +1135,7 @@ class TaskManagerTerminalizationMixin:
         defer_archive_until_notified: bool,
     ) -> bool:
         """Decide whether to proceed to archive or stop and retry later."""
+        awaiting_timed_out = False
         if getattr(task_info, "awaiting_custody", False):
             if failed_effects or aar_failed:
                 if first_error is not None:
@@ -1101,6 +1147,7 @@ class TaskManagerTerminalizationMixin:
                 task_info, record, now_ts=now_ts, spaced_pass=spaced_pass
             ):
                 return False
+            awaiting_timed_out = True
 
         if failed_effects or aar_failed:
             if first_error is not None:
@@ -1132,7 +1179,11 @@ class TaskManagerTerminalizationMixin:
             )
             return True
 
-        if defer_archive_until_notified and self._needs_requester_notification(task_info, record):
+        if (
+            not awaiting_timed_out
+            and defer_archive_until_notified
+            and self._needs_requester_notification(task_info, record)
+        ):
             if not self._record_retry_attempt_and_check_force_bound(
                 record, now_ts=now_ts, spaced_pass=spaced_pass
             ):
@@ -1170,7 +1221,6 @@ class TaskManagerTerminalizationMixin:
                 archived=False,
             )
 
-        was_awaiting_custody = bool(getattr(task_info, "awaiting_custody", False))
         attempt_number = record.failed_attempts + (1 if spaced_pass else 0)
         still_held, failed_effects, first_error, aar_batches, aar_failed = (
             self._run_pending_non_archive_effects(
@@ -1205,9 +1255,21 @@ class TaskManagerTerminalizationMixin:
                 aar_batches=(),
                 failed_effects=tuple(failed_effects),
             )
-        awaiting_timed_out = was_awaiting_custody and not bool(
-            getattr(task_info, "awaiting_custody", False)
-        )
+        awaiting_timed_out = bool(getattr(task_info, "awaiting_custody", False))
+        archive_meta: Optional[AwaitingCustodyArchiveMeta] = None
+        awaiting_since = getattr(task_info, "awaiting_custody_since", None)
+        if awaiting_timed_out:
+            raw_seq = int(getattr(task_info, "custody_sequence", 0) or 0)
+            archive_meta = AwaitingCustodyArchiveMeta(
+                task_id=task_id,
+                task=task_info.task,
+                header=task_info.header,
+                meta=task_info.meta,
+                reason=record.reason or "Task failed before custody confirmation arrived.",
+                terminal_state=terminal_state,
+                sequence=raw_seq if raw_seq > 0 else None,
+                custody_token=int(getattr(task_info, "custody_token", 0) or 0),
+            )
 
         try:
             self._save_completed_task(task_id, terminal_state)
@@ -1242,6 +1304,19 @@ class TaskManagerTerminalizationMixin:
                 failed_effects=tuple(failed_effects),
             )
 
+        if awaiting_timed_out and archive_meta is not None:
+            self._logger.warning(
+                "Forcing task archive after awaiting_custody confirmation never arrived; "
+                "archiving without sending a reply. "
+                "event=protocol1_terminal_custody_outcome task_id=%s terminal_state=%s "
+                "outcome=awaiting_custody_timeout awaiting_custody_attempts=%d awaiting_custody_since=%s",
+                record.task_id,
+                record.terminal_state.value,
+                record.awaiting_custody_attempts,
+                awaiting_since or "-",
+            )
+            self._record_timed_out_awaiting_custody_archive(archive_meta)
+
         return TerminalizationResult(
             task_id=task_id,
             terminal_state=terminal_state,
@@ -1249,6 +1324,7 @@ class TaskManagerTerminalizationMixin:
             aar_batches=aar_batches,
             failed_effects=tuple(failed_effects),
             awaiting_custody_timed_out=awaiting_timed_out,
+            awaiting_custody_archive_meta=archive_meta,
         )
 
     def _transition_and_terminalize(
@@ -1501,12 +1577,7 @@ class TaskManagerTerminalizationMixin:
                 self._persist_terminalization_record(record, context="drop_mismatched_record")
                 continue
             if spaced_pass:
-                if getattr(task_info, "awaiting_custody", False):
-                    anchor = record.last_awaiting_custody_attempt_at or getattr(
-                        task_info, "awaiting_custody_since", None
-                    )
-                else:
-                    anchor = record.last_spaced_attempt_at or record.first_failed_at
+                anchor = spaced_retry_anchor(task_info, record, ts)
                 if (
                     anchor is not None
                     and _elapsed_seconds(anchor, ts) < MIN_SPACED_RETRY_INTERVAL_SECONDS
@@ -1563,7 +1634,28 @@ class TaskManagerTerminalizationMixin:
         self._persist_terminalization_record(record, context="requester_notified")
 
 
+def spaced_retry_anchor(
+    task_info: Any,
+    record: TaskTerminalizationRecord,
+    now_ts: str,
+) -> Optional[str]:
+    """Return the spacing anchor timestamp for a pending terminalization record (F5, C17)."""
+    if task_info is not None and getattr(task_info, "awaiting_custody", False):
+        awaiting_since = getattr(task_info, "awaiting_custody_since", None)
+        already_timed_out = (
+            isinstance(awaiting_since, str)
+            and bool(awaiting_since.strip())
+            and record.awaiting_custody_attempts >= MAX_SPACED_TERMINALIZATION_ATTEMPTS
+            and _elapsed_seconds(awaiting_since, now_ts) >= MIN_FORCE_ARCHIVE_AGE_SECONDS
+        )
+        if already_timed_out:
+            return record.last_spaced_attempt_at or record.last_awaiting_custody_attempt_at
+        return record.last_awaiting_custody_attempt_at or awaiting_since
+    return record.last_spaced_attempt_at or record.first_failed_at
+
+
 __all__ = [
+    "AwaitingCustodyArchiveMeta",
     "MAX_SPACED_TERMINALIZATION_ATTEMPTS",
     "MIN_FORCE_ARCHIVE_AGE_SECONDS",
     "MIN_SPACED_RETRY_INTERVAL_SECONDS",
@@ -1572,5 +1664,6 @@ __all__ = [
     "TerminalizationResult",
     "run_fail_task_sync",
     "saved_as_terminal",
+    "spaced_retry_anchor",
     "terminalized_despite_error_sync",
 ]

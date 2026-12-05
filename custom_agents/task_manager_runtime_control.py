@@ -94,8 +94,19 @@ class TaskManagerRuntimeControlMixin:
             cancelled_at=cancelled_at,
         )
 
-    def is_execution_cancelled(self, task_id: Optional[str]) -> bool:
-        """Fail closed when durable cancellation lookup says this work was stopped."""
+    def is_execution_cancelled(
+        self,
+        task_id: Optional[str],
+        *,
+        fail_closed: bool = True,
+    ) -> bool:
+        """Check whether durable cancellation says this work was stopped.
+
+        Admission checks keep the default ``fail_closed=True`` so store failures
+        never admit cancelled work. Reply-suppression checks pass
+        ``fail_closed=False`` so transient store errors raise instead of
+        silently skipping an owed terminal reply (C16).
+        """
 
         if not task_id or not self.identity.team_id:
             return False
@@ -113,6 +124,8 @@ class TaskManagerRuntimeControlMixin:
                 for candidate_id in dict.fromkeys((str(task_id), root_task_id))
             )
         except Exception:
+            if not fail_closed:
+                raise
             self._logger.exception(
                 "Cancellation admission check failed closed. "
                 "task_id=%s root_task_id=%s team_id=%s",

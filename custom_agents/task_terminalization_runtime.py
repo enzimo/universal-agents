@@ -22,6 +22,7 @@ import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
+import inspect
 import logging
 from typing import Any, Collection, Iterator
 
@@ -32,11 +33,12 @@ from custom_agents.task_manager_terminalization import (
     TerminalizationOutcome,
     _elapsed_seconds,
     saved_as_terminal,
+    spaced_retry_anchor,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 from custom_messages.enums import ProgressState
 from storage.runtime_custody import RuntimeCustodyLost
-from storage.team_custody_repository import STATE_HANDED_BACK
+from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,82 @@ def valid_custody_token(task_info: Any) -> int | None:
     if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
         return raw
     return None
+
+
+def custody_coordinator_for_agent(agent: Any) -> Any:
+    """Return the active Protocol 1 custody coordinator attached to ``agent``, if any (C18)."""
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    return getattr(bridge, "custody_coordinator", None) or getattr(
+        agent, "_protocol1_custody_coordinator", None
+    )
+
+
+async def _drain_awaiting_custody_archives(agent: Any, manager: Any) -> None:
+    """Register drop watermarks + reply metadata for awaiting-custody tasks force-archived by ``manager`` (F5, C17, C18)."""
+    custody_coord = custody_coordinator_for_agent(agent)
+    record_archived_fn = getattr(
+        custody_coord, "record_terminal_awaiting_custody_archived", None
+    )
+    if not callable(record_archived_fn):
+        return
+    drain_fn = getattr(manager, "drain_timed_out_awaiting_custody_archives", None)
+    if not callable(drain_fn):
+        return
+    archived_metas = list(await manager.operations_runtime.run(drain_fn))
+    for archived_meta in archived_metas:
+        record_archived_fn(
+            archived_meta.task_id,
+            task=archived_meta.task,
+            header=archived_meta.header,
+            meta=archived_meta.meta,
+            reason=archived_meta.reason,
+            terminal_state=archived_meta.terminal_state,
+            sequence=archived_meta.sequence,
+            custody_token=archived_meta.custody_token,
+        )
+
+
+async def lookup_durable_cancellation(
+    agent: Any,
+    manager: Any,
+    task_id: str,
+) -> bool | None:
+    """Look up a durable cancellation tombstone without failing closed (C16).
+
+    Returns ``True`` when a tombstone is confirmed, ``False`` when confirmed
+    absent, and ``None`` when the lookup raised so callers leave the task
+    pending for retry instead of suppressing an owed reply.
+    """
+    is_cancelled_fn = getattr(manager, "is_execution_cancelled", None)
+    if not callable(is_cancelled_fn):
+        return False
+    try:
+        sig = inspect.signature(is_cancelled_fn)
+        supports_fail_closed = "fail_closed" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_fail_closed = False
+    call = (
+        partial(is_cancelled_fn, task_id, fail_closed=False)
+        if supports_fail_closed
+        else partial(is_cancelled_fn, task_id)
+    )
+    try:
+        return bool(await manager.operations_runtime.run(call))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - never fail closed on reply suppression
+        logger.warning(
+            "Durable cancellation lookup failed while deciding whether to suppress a terminal reply; "
+            "leaving task pending for next pass. "
+            "event=terminal_reply_cancellation_lookup_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+        return None
 
 
 def _in_flight_failure_replies(agent: Any) -> frozenset[str]:
@@ -225,6 +303,7 @@ async def _finish_archive_after_notify(
                     defer_archive_until_notified=False,
                 )
             )
+        await _drain_awaiting_custody_archives(agent, manager)
     except asyncio.CancelledError:
         raise
     except RuntimeCustodyLost as exc:
@@ -373,6 +452,7 @@ async def _retry_pending_terminalization_once(
             type(retry_exc).__name__,
         )
         return TerminalizationOutcome(terminalized=True, archived=False)
+    await _drain_awaiting_custody_archives(agent, manager)
     if result is not None:
         return TerminalizationOutcome(
             terminalized=True,
@@ -717,14 +797,10 @@ def _next_terminalization_retry_delay(manager: Any, now_dt: datetime) -> float |
     if not isinstance(records, dict) or not records:
         return None
     earliest_remaining: float | None = None
+    now_ts = now_dt.isoformat()
     for task_id, record in records.items():
         task_info = manager.get_task_info(task_id)
-        if task_info is not None and getattr(task_info, "awaiting_custody", False):
-            anchor = record.last_awaiting_custody_attempt_at or getattr(
-                task_info, "awaiting_custody_since", None
-            )
-        else:
-            anchor = record.last_spaced_attempt_at or record.first_failed_at
+        anchor = spaced_retry_anchor(task_info, record, now_ts)
         if not anchor:
             return 1.0
         try:
@@ -814,40 +890,50 @@ async def _send_recovered_error_response(
     await send_error(task_info.task, task_info.header, task_info.meta, reason)
 
 
-async def _custody_already_closed_for_task(agent: Any, task_id: str) -> str | None:
-    """Return a closed custody state label when ``team_services_task_custody`` no longer expects this agent's result.
+async def _custody_reply_status(agent: Any, task_id: str) -> tuple[str, str | None]:
+    """Classify ``team_services_task_custody`` state for a recovered failure reply (C13, C16).
 
-    Per C13, a ``STATE_CLAIMED`` row with ``stop_requested`` held by this agent still
-    expects the holder's ``task.result`` (which ``record_task_result_copy`` accepts to
-    close the row), so only terminal rows, handed-back rows, or rows held by another
-    agent suppress the recovered reply.
+    Returns ``("closed", label)`` when custody is already terminal, handed back, or
+    held by another agent; ``("held_by_self", None)`` when ``STATE_CLAIMED`` is still
+    held by this agent (even with ``stop_requested``, which still waits for this
+    holder's closing ``task.result``); ``("lookup_error", None)`` on a transient store
+    error; and ``("absent", None)`` when no repo or row claims this task.
     """
     team_id = str(getattr(agent, "team_id", "") or "")
     if not team_id:
-        return None
+        return "absent", None
     from custom_agents.protocol1_control_work import get_team_custody_repository
 
     custody_repo = get_team_custody_repository(agent)
     if custody_repo is None:
-        return None
+        return "absent", None
     try:
         custody_row = await asyncio.to_thread(custody_repo.get, team_id, task_id)
     except asyncio.CancelledError:
         raise
-    except Exception:  # noqa: BLE001 - best-effort duplicate-send guard
-        return None
+    except Exception as exc:  # noqa: BLE001 - best-effort guard
+        logger.warning(
+            "Custody lookup failed while evaluating recovered failure reply. "
+            "event=recovered_failed_custody_lookup_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+        return "lookup_error", None
     if custody_row is None:
-        return None
+        return "absent", None
     if getattr(custody_row, "is_terminal", False):
-        return str(getattr(custody_row, "state", "terminal"))
+        return "closed", str(getattr(custody_row, "state", "terminal"))
     state = str(getattr(custody_row, "state", "") or "")
     if state == STATE_HANDED_BACK:
-        return STATE_HANDED_BACK
+        return "closed", STATE_HANDED_BACK
     holder = getattr(custody_row, "holder_agent_id", None)
     own_id = str(getattr(agent, "id", "") or "")
     if holder and own_id and str(holder) != own_id:
-        return f"held_by:{holder}"
-    return None
+        return "closed", f"held_by:{holder}"
+    if state == STATE_CLAIMED and holder and own_id and str(holder) == own_id:
+        return "held_by_self", None
+    return "absent", None
 
 
 async def _notify_single_failed_candidate(
@@ -860,8 +946,8 @@ async def _notify_single_failed_candidate(
     send_error: Any,
 ) -> None:
     task_id = task_info.task.task_id
-    closed_state = await _custody_already_closed_for_task(agent, task_id)
-    if closed_state is not None:
+    custody_status, closed_state = await _custody_reply_status(agent, task_id)
+    if custody_status == "closed":
         logger.info(
             "Skipping recovered failure reply because team_services custody already closed the task. "
             "event=recovered_failed_already_closed_in_custody task_id=%s agent_id=%s custody_state=%s",
@@ -876,23 +962,30 @@ async def _notify_single_failed_candidate(
             finish_archive=False,
         )
         return
-    is_cancelled_fn = getattr(manager, "is_execution_cancelled", None)
-    if callable(is_cancelled_fn) and await manager.operations_runtime.run(
-        is_cancelled_fn, task_id
-    ):
-        logger.info(
-            "Skipping recovered failure reply because task has a durable cancellation tombstone. "
-            "event=recovered_failed_already_cancelled task_id=%s agent_id=%s",
-            task_id,
-            getattr(agent, "id", "-"),
-        )
-        await mark_requester_notified_best_effort(
-            agent,
-            manager,
-            task_id,
-            finish_archive=False,
-        )
-        return
+    # Per C13/C16, a cancellation tombstone suppresses the failure reply only when
+    # this agent does not hold a STATE_CLAIMED custody row awaiting its closing result.
+    if custody_status != "held_by_self":
+        cancelled = await lookup_durable_cancellation(agent, manager, task_id)
+        if cancelled is None:
+            return
+        if cancelled:
+            if custody_status == "lookup_error" and bool(
+                getattr(task_info, "protocol1_custody", False)
+            ):
+                return
+            logger.info(
+                "Skipping recovered failure reply because task has a durable cancellation tombstone. "
+                "event=recovered_failed_already_cancelled task_id=%s agent_id=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+            )
+            await mark_requester_notified_best_effort(
+                agent,
+                manager,
+                task_id,
+                finish_archive=False,
+            )
+            return
     if not turn_finalized:
         await _finalize_recovered_failed_turn(agent, manager, task_info)
     if not callable(send_error):
@@ -1018,27 +1111,6 @@ async def finish_unarchived_terminal_tasks(
             send_error=send_error,
         )
 
-    def _snapshot_awaiting_terminal_meta() -> dict[str, tuple[Any, Any, Any, str, Any, int, int]]:
-        execution_state = getattr(manager, "execution_state", None)
-        records = getattr(execution_state, "terminalization_records", None)
-        if not isinstance(records, dict):
-            return {}
-        captured: dict[str, tuple[Any, Any, Any, str, Any, int, int]] = {}
-        for tid, rec in records.items():
-            info = manager.get_task_info(tid)
-            if info is not None and getattr(info, "awaiting_custody", False):
-                captured[tid] = (
-                    info.task,
-                    info.header,
-                    info.meta,
-                    rec.reason or "Task failed before custody confirmation arrived.",
-                    rec.terminal_state,
-                    int(getattr(info, "custody_sequence", 0) or 0),
-                    int(getattr(info, "custody_token", 0) or 0),
-                )
-        return captured
-
-    awaiting_snapshot = await run_ops(_snapshot_awaiting_terminal_meta)
     results = list(
         await run_ops(
             partial(
@@ -1050,40 +1122,7 @@ async def finish_unarchived_terminal_tasks(
             )
         )
     )
-    if awaiting_snapshot:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
-        custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-            agent, "_protocol1_custody_coordinator", None
-        )
-        record_archived_fn = getattr(
-            custody_coord, "record_terminal_awaiting_custody_archived", None
-        )
-        if callable(record_archived_fn):
-            for res in results:
-                if getattr(res, "archived", False) and getattr(
-                    res, "awaiting_custody_timed_out", False
-                ):
-                    meta_tuple = awaiting_snapshot.get(res.task_id)
-                    if meta_tuple is not None:
-                        (
-                            t_obj,
-                            t_hdr,
-                            t_meta,
-                            t_reason,
-                            t_state,
-                            t_seq,
-                            t_tok,
-                        ) = meta_tuple
-                        record_archived_fn(
-                            res.task_id,
-                            task=t_obj,
-                            header=t_hdr,
-                            meta=t_meta,
-                            reason=t_reason,
-                            terminal_state=t_state,
-                            sequence=t_seq if t_seq > 0 else None,
-                            custody_token=t_tok,
-                        )
+    await _drain_awaiting_custody_archives(agent, manager)
     await _schedule_terminal_aar_batches(agent, results)
 
     if wake and results:
@@ -1152,6 +1191,7 @@ async def _archive_confirmed_terminal_task(
             type(exc).__name__,
         )
         return
+    await _drain_awaiting_custody_archives(agent, manager)
     if result is not None:
         await _schedule_terminal_aar_batches(agent, [result])
 
@@ -1261,6 +1301,7 @@ async def handle_terminal_reply_task_closed(
 
 __all__ = [
     "TerminalizationOutcome",
+    "custody_coordinator_for_agent",
     "failure_reply_in_flight",
     "finish_terminal_task_after_custody_confirmed",
     "finish_terminal_task_without_reply",
@@ -1269,6 +1310,7 @@ __all__ = [
     "has_terminalization_record",
     "is_terminal_requester_notified",
     "is_terminal_turn_finalized",
+    "lookup_durable_cancellation",
     "mark_requester_notified_best_effort",
     "mark_turn_finalized_best_effort",
     "run_cancel_task",

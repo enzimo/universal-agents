@@ -1195,3 +1195,461 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
     assert archived is not None
     assert archived["main_task"].failure is not None
     assert archived["main_task"].failure.category == TaskFailureCategory.PROVIDER_LIMITED
+
+
+# ---------------------------------------------------------------------------
+# C16: Held-by-self STATE_CLAIMED + stop_requested still gets one closing reply
+# despite cancellation tombstone; lookup errors never mark requester_notified.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c16_tombstone_with_held_by_self_stop_requested_custody_still_sends_one_reply(
+    tmp_path: Path,
+) -> None:
+    """C16/C13: A cancellation tombstone must not skip the closing reply while this agent holds STATE_CLAIMED."""
+    settings = _sqlite_settings(tmp_path, "c16_held_stop_req")
+    custody_repo = TeamCustodyRepository(settings)
+    mgr = _manager_with_settings(settings, owner_id="agent_a", team_id=TEAM)
+    _add_task(
+        mgr,
+        "task_c16_held",
+        response_requested=True,
+        custody_token=4,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    mgr.record_execution_graph_cancelled(
+        root_task_id="task_c16_held",
+        task_ids=["task_c16_held"],
+        canonical_user_id="user_1",
+        command_id="cmd_c16",
+        reason="user stopped",
+        cancelled_at=_utc(0),
+    )
+    assert (
+        mgr.fail_task(
+            "task_c16_held", "stopped mid-flight", _utc(1), defer_archive_until_notified=True
+        )
+        is True
+    )
+    _seed_custody_row(
+        custody_repo,
+        team_id=TEAM,
+        task_id="task_c16_held",
+        state=STATE_CLAIMED,
+        holder_agent_id="agent_a",
+        custody_token=4,
+        stop_requested=True,
+    )
+
+    agent = _fake_agent(
+        mgr,
+        agent_id="agent_a",
+        custody_repo=custody_repo,
+        bridge=SimpleNamespace(custody_coordinator=None),
+    )
+    await runtime_recovery.prepare_protocol1_takeover_tasks(
+        agent, {"task_c16_held": "agent_a"}
+    )
+    # Takeover preparation must confirm the held-by-self stop_requested row instead of suppressing the reply.
+    info_after_prep = mgr.get_task_info("task_c16_held")
+    assert info_after_prep is not None
+    assert info_after_prep.awaiting_custody is False
+    assert info_after_prep.custody_token == 4
+    rec_after_prep = mgr.execution_state.terminalization_records.get("task_c16_held")
+    assert rec_after_prep is not None and rec_after_prep.requester_notified is False
+
+    # Sweep must send exactly one closing reply with custody_token=4 and archive the task.
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(5), spaced_pass=False, notify_failed_requesters=True
+    )
+    assert agent._send_task_error_response.await_count == 1
+    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 4
+    assert mgr.get_task_info("task_c16_held") is None
+    assert mgr.get_task_from_db("task_c16_held")["status"] == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_c16_cancellation_lookup_error_leaves_requester_notified_false_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C16: Transient cancellation lookup errors never fail closed to suppress an owed failure reply."""
+    db = tmp_path / "c16_lookup_err.db"
+    mgr = _make_manager(db, owner_id="agent_a")
+    _add_task(mgr, "task_c16_store_err", response_requested=True)
+    _add_task(mgr, "task_c16_fn_err", response_requested=True)
+    assert (
+        mgr.fail_task(
+            "task_c16_store_err", "boom 1", _utc(0), defer_archive_until_notified=True
+        )
+        is True
+    )
+    assert (
+        mgr.fail_task(
+            "task_c16_fn_err", "boom 2", _utc(0), defer_archive_until_notified=True
+        )
+        is True
+    )
+
+    # 1. Underlying store raises: admission check still fails closed, but reply sweep leaves task pending.
+    orig_get_cancel = mgr.runtime_state_store.get_task_cancellation
+
+    def _db_locked(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(mgr.runtime_state_store, "get_task_cancellation", _db_locked)
+    assert mgr.is_execution_cancelled("task_c16_store_err") is True
+
+    agent = _fake_agent(mgr, agent_id="agent_a")
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(5), spaced_pass=False, notify_failed_requesters=True
+    )
+    assert agent._send_task_error_response.await_count == 0
+    rec1 = mgr.execution_state.terminalization_records.get("task_c16_store_err")
+    assert rec1 is not None and rec1.requester_notified is False
+    assert mgr.get_task_info("task_c16_store_err") is not None
+
+    # Restore store: next pass succeeds and sends the owed reply for task_c16_store_err.
+    monkeypatch.setattr(mgr.runtime_state_store, "get_task_cancellation", orig_get_cancel)
+
+    # 2. Direct monkeypatch where is_execution_cancelled itself raises (even as a 1-arg callable).
+    orig_is_cancelled = mgr.is_execution_cancelled
+
+    def _raise_for_second(tid: str) -> bool:
+        if tid == "task_c16_fn_err":
+            raise RuntimeError("connection dropped")
+        return orig_is_cancelled(tid, fail_closed=False)
+
+    monkeypatch.setattr(mgr, "is_execution_cancelled", _raise_for_second)
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
+    )
+    assert agent._send_task_error_response.await_count == 1
+    assert agent._send_task_error_response.await_args.args[0].task_id == "task_c16_store_err"
+    assert mgr.get_task_info("task_c16_store_err") is None
+
+    # task_c16_fn_err stayed pending with requester_notified=False.
+    rec2 = mgr.execution_state.terminalization_records.get("task_c16_fn_err")
+    assert rec2 is not None and rec2.requester_notified is False
+    assert mgr.get_task_info("task_c16_fn_err") is not None
+
+    # Once lookup recovers, task_c16_fn_err sends its one reply and archives.
+    monkeypatch.setattr(mgr, "is_execution_cancelled", orig_is_cancelled)
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent, _utc(15), spaced_pass=False, notify_failed_requesters=True
+    )
+    assert agent._send_task_error_response.await_count == 2
+    assert mgr.get_task_info("task_c16_fn_err") is None
+    assert mgr.get_task_from_db("task_c16_fn_err")["status"] == ProgressState.FAILED
+
+
+# ---------------------------------------------------------------------------
+# C17: Awaiting-custody timeout on pass N followed by archive on pass N+1
+# (or confirmation in between, or direct finish_task_terminalization call)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c17_awaiting_timeout_then_later_archive_still_emits_late_custody_closing_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: Awaiting timeout on pass N with failed HISTORY, archived on pass N+1, still handles late custody.confirmed."""
+    settings = _sqlite_settings(tmp_path, "c17_split_pass")
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    _add_task(
+        mgr,
+        "t-c17-split",
+        response_requested=True,
+        custody_token=2,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+
+    history_should_fail = {"flag": True}
+    orig_append_history = mgr.append_history_entry
+
+    def _flaky_history(tid: str, summary: str, *args: Any, **kwargs: Any) -> Any:
+        if (
+            history_should_fail["flag"]
+            and tid == "t-c17-split"
+            and summary.startswith("Task failed:")
+        ):
+            raise RuntimeError("transient history outage")
+        return orig_append_history(tid, summary, *args, **kwargs)
+
+    monkeypatch.setattr(mgr, "append_history_entry", _flaky_history)
+    with pytest.raises(RuntimeError, match="transient history outage"):
+        mgr.fail_task(
+            "t-c17-split", "adopted split boom", _utc(5), defer_archive_until_notified=True
+        )
+    assert "t-c17-split" in mgr.execution_state.terminalization_records
+    assert TerminalEffect.HISTORY not in mgr.execution_state.terminalization_records["t-c17-split"].completed_effects
+
+    late_results: list[tuple[str, str, int]] = []
+
+    async def _on_late_terminal(
+        task: Any, _hdr: Any, _meta: Any, reason: str, _state: Any, token: int
+    ) -> None:
+        late_results.append((task.task_id, reason, token))
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=_noop,
+        on_confirmed=_noop,
+        on_late_terminal_custody_confirmed=_on_late_terminal,
+        ack_wait_seconds=60.0,
+    )
+    agent = _fake_agent(mgr, agent_id="agent-b")
+    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
+
+    # 4 spaced passes (< 300s) advance awaiting_custody_attempts to 4.
+    for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
+        await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+            agent,
+            _utc(idx * int(MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)),
+            spaced_pass=True,
+            notify_failed_requesters=True,
+        )
+
+    # Pass N (>= 300s): awaiting timeout bound is reached, but HISTORY still fails so task stays unarchived.
+    pass_n_offset = int(MIN_FORCE_ARCHIVE_AGE_SECONDS + 10)
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent,
+        _utc(pass_n_offset),
+        spaced_pass=True,
+        notify_failed_requesters=True,
+    )
+    assert mgr.get_task_info("t-c17-split") is not None
+    assert mgr.get_task_info("t-c17-split").awaiting_custody is True
+    assert mgr.execution_state.terminalization_records["t-c17-split"].requester_notified is False
+
+    # Pass N+1: HISTORY recovers and archives the task.
+    history_should_fail["flag"] = False
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent,
+        _utc(pass_n_offset + int(MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)),
+        spaced_pass=True,
+        notify_failed_requesters=True,
+    )
+    assert mgr.get_task_info("t-c17-split") is None
+    assert mgr.get_task_from_db("t-c17-split")["status"] == ProgressState.FAILED
+
+    # Late custody.confirmed after pass N+1 must emit one closing result and not buffer.
+    decoded = DecodedCustodyConfirmed(
+        task_id="t-c17-split",
+        custody_token=9,
+        sequence=12,
+        reason="takeover_confirmed",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    outcome = await coord.handle_custody_confirmed(
+        decoded,
+        verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+        host_connection_class="connected",
+    )
+    assert outcome == "stale"
+    assert coord.buffered_event_count == 0
+    assert late_results == [("t-c17-split", "adopted split boom", 9)]
+
+
+@pytest.mark.asyncio
+async def test_c17_late_custody_confirmed_between_awaiting_timeout_and_archive_emits_closing_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: A custody.confirmed arriving after pass N timeout while task is still unarchived sends one closing reply."""
+    settings = _sqlite_settings(tmp_path, "c17_between_passes")
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    info_mid = _add_task(
+        mgr,
+        "t-c17-mid",
+        response_requested=True,
+        custody_token=2,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    info_mid.protocol1_origin = "system_work"
+    mgr._persist_runtime_state()
+
+    history_should_fail = {"flag": True}
+    orig_append_history = mgr.append_history_entry
+
+    def _flaky_history(tid: str, summary: str, *args: Any, **kwargs: Any) -> Any:
+        if (
+            history_should_fail["flag"]
+            and tid == "t-c17-mid"
+            and summary.startswith("Task failed:")
+        ):
+            raise RuntimeError("transient history outage")
+        return orig_append_history(tid, summary, *args, **kwargs)
+
+    monkeypatch.setattr(mgr, "append_history_entry", _flaky_history)
+    with pytest.raises(RuntimeError, match="transient history outage"):
+        mgr.fail_task(
+            "t-c17-mid", "adopted mid boom", _utc(5), defer_archive_until_notified=True
+        )
+    assert "t-c17-mid" in mgr.execution_state.terminalization_records
+    assert TerminalEffect.HISTORY not in mgr.execution_state.terminalization_records["t-c17-mid"].completed_effects
+
+    agent = _fake_agent(mgr, agent_id="agent-b")
+
+    async def _on_confirmed(tid: str) -> None:
+        await task_terminalization_runtime.finish_terminal_task_after_custody_confirmed(agent, tid)
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=_noop,
+        on_confirmed=_on_confirmed,
+        ack_wait_seconds=60.0,
+    )
+    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
+
+    for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
+        await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+            agent,
+            _utc(idx * int(MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)),
+            spaced_pass=True,
+            notify_failed_requesters=True,
+        )
+    pass_n_offset = int(MIN_FORCE_ARCHIVE_AGE_SECONDS + 10)
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent,
+        _utc(pass_n_offset),
+        spaced_pass=True,
+        notify_failed_requesters=True,
+    )
+    assert mgr.get_task_info("t-c17-mid") is not None
+
+    # Late custody.confirmed arrives BEFORE pass N+1 while HISTORY is still failing.
+    decoded = DecodedCustodyConfirmed(
+        task_id="t-c17-mid",
+        custody_token=10,
+        sequence=13,
+        reason="takeover_confirmed",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    outcome = await coord.handle_custody_confirmed(
+        decoded,
+        verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+        host_connection_class="connected",
+    )
+    assert outcome == "confirmed"
+    assert agent._send_task_error_response.await_count == 1
+    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 10
+
+    # Pass N+1 recovers HISTORY and archives without sending a second reply.
+    history_should_fail["flag"] = False
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent,
+        _utc(pass_n_offset + int(MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)),
+        spaced_pass=True,
+        notify_failed_requesters=True,
+    )
+    assert agent._send_task_error_response.await_count == 1
+    assert mgr.get_task_info("t-c17-mid") is None
+    assert mgr.get_task_from_db("t-c17-mid")["status"] == ProgressState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_c17_direct_finish_task_terminalization_awaiting_timeout_still_emits_late_custody_closing_result(
+    tmp_path: Path,
+) -> None:
+    """C17: Direct finish_task_terminalization awaiting timeout also enables late custody.confirmed closing result."""
+    settings = _sqlite_settings(tmp_path, "c17_direct_finish")
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+    _add_task(
+        mgr,
+        "t-c17-direct",
+        response_requested=True,
+        custody_token=2,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    assert (
+        mgr.fail_task(
+            "t-c17-direct", "direct timeout boom", _utc(1), defer_archive_until_notified=True
+        )
+        is True
+    )
+
+    late_results: list[tuple[str, str, int]] = []
+
+    async def _on_late_terminal(
+        task: Any, _hdr: Any, _meta: Any, reason: str, _state: Any, token: int
+    ) -> None:
+        late_results.append((task.task_id, reason, token))
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=_noop,
+        on_confirmed=_noop,
+        on_late_terminal_custody_confirmed=_on_late_terminal,
+        ack_wait_seconds=60.0,
+    )
+
+    for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
+        res = mgr.finish_task_terminalization(
+            "t-c17-direct",
+            timestamp=_utc(idx * int(MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)),
+            spaced_pass=True,
+            defer_archive_until_notified=True,
+        )
+        assert res is not None and res.archived is False
+
+    res_final = mgr.finish_task_terminalization(
+        "t-c17-direct",
+        timestamp=_utc(int(MIN_FORCE_ARCHIVE_AGE_SECONDS + 10)),
+        spaced_pass=True,
+        defer_archive_until_notified=True,
+    )
+    assert res_final is not None
+    assert res_final.archived is True
+    assert res_final.awaiting_custody_timed_out is True
+    assert res_final.awaiting_custody_archive_meta is not None
+
+    decoded = DecodedCustodyConfirmed(
+        task_id="t-c17-direct",
+        custody_token=12,
+        sequence=15,
+        reason="takeover_confirmed",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    outcome = await coord.handle_custody_confirmed(
+        decoded,
+        verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+        host_connection_class="connected",
+    )
+    assert outcome == "stale"
+    assert coord.buffered_event_count == 0
+    assert late_results == [("t-c17-direct", "direct timeout boom", 12)]

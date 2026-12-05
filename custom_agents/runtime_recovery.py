@@ -16,11 +16,13 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_terminalization_runtime import (
+    custody_coordinator_for_agent as _custody_coordinator,
     failure_reply_in_flight,
     finish_terminal_task_without_reply,
     finish_unarchived_terminal_tasks,
     has_terminalization_record,
     is_terminal_requester_notified,
+    lookup_durable_cancellation,
     mark_requester_notified_best_effort,
     run_fail_task,
     valid_custody_token,
@@ -460,13 +462,6 @@ async def _discover_gone_prior_lead_ids(agent: Any) -> tuple[str, ...]:
         agent, candidate_ids, purpose=LivenessPurpose.STARTUP_TAKEOVER
     )
     return _record_recovered_previous_agent_ids(agent, dead_ids)
-
-
-def _custody_coordinator(agent: Any) -> Any:
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    return getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
 
 
 def pending_takeover_source_owners(agent: Any) -> frozenset[str]:
@@ -1509,9 +1504,7 @@ async def prepare_protocol1_takeover_tasks(
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     if bridge is None:
         return
-    coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    coordinator = _custody_coordinator(agent)
     team_id = str(getattr(agent, "team_id", "") or "")
     if not team_id:
         return
@@ -1584,13 +1577,6 @@ async def prepare_protocol1_takeover_tasks(
                 continue
             continue
 
-        if has_terminal_record and callable(getattr(agent.task_manager, "is_execution_cancelled", None)):
-            if await agent.task_manager.operations_runtime.run(
-                agent.task_manager.is_execution_cancelled, task_id
-            ):
-                await finish_terminal_task_without_reply(agent, task_id, outcome="execution_cancelled")
-                continue
-
         held_by_self = bool(
             custody_row is not None
             and custody_row.state == STATE_CLAIMED
@@ -1621,6 +1607,15 @@ async def prepare_protocol1_takeover_tasks(
                 custody_row.stop_requested,
             )
             continue
+
+        # Per C13/C16, only skip the reply on a durable cancellation tombstone when
+        # this agent does not hold a STATE_CLAIMED custody row awaiting its closing result,
+        # and never fail closed on a transient tombstone lookup error.
+        if has_terminal_record and not held_by_self:
+            cancelled = await lookup_durable_cancellation(agent, agent.task_manager, task_id)
+            if cancelled is True:
+                await finish_terminal_task_without_reply(agent, task_id, outcome="execution_cancelled")
+                continue
 
         if custody_row is not None and custody_row.state == STATE_QUEUED:
             # C42 (Probe T / T2): Unclaimed admitted task whose task.claimed was never recorded yet.

@@ -1275,10 +1275,12 @@ class Protocol1CustodyCoordinator:
             self._pending_custody.pop(task_id, None)
             self._dropped_at.pop(task_id, None)
             self._timed_out_meta.pop(task_id, None)
+            self._dropped_terminal_reply_meta.pop(task_id, None)
             return "confirmed"
 
         self._dropped_at.pop(task_id, None)
         self._timed_out_meta.pop(task_id, None)
+        self._dropped_terminal_reply_meta.pop(task_id, None)
         normalized_root = (
             root_task_id.strip() if isinstance(root_task_id, str) and root_task_id.strip() else None
         ) or resolved_root
@@ -1721,6 +1723,27 @@ class Protocol1CustodyCoordinator:
             meta = self._awaiting_meta.get(decoded.task_id)
             info, expected_root = await self._read_task_info_and_root(decoded.task_id, meta)
             if info is None:
+                if decoded.task_id not in self._dropped_at:
+                    pop_fn = getattr(
+                        self._task_manager,
+                        "pop_timed_out_awaiting_custody_archive",
+                        None,
+                    )
+                    if callable(pop_fn):
+                        archived_meta = await run_tm_op(
+                            self._task_manager, pop_fn, decoded.task_id
+                        )
+                        if archived_meta is not None:
+                            self.record_terminal_awaiting_custody_archived(
+                                archived_meta.task_id,
+                                task=archived_meta.task,
+                                header=archived_meta.header,
+                                meta=archived_meta.meta,
+                                reason=archived_meta.reason,
+                                terminal_state=archived_meta.terminal_state,
+                                sequence=archived_meta.sequence,
+                                custody_token=archived_meta.custody_token,
+                            )
                 if decoded.task_id in self._dropped_at:
                     if decoded.task_id in self._dropped_terminal_reply_meta:
                         await self._emit_late_terminal_closing_result(
@@ -1756,6 +1779,14 @@ class Protocol1CustodyCoordinator:
                     )
                 )
                 return "buffered"
+
+            if decoded.task_id in self._dropped_terminal_reply_meta:
+                await self._emit_late_terminal_closing_result(
+                    decoded.task_id, decoded.custody_token
+                )
+                self._record_high_water_sequence(decoded.task_id, decoded.sequence)
+                self._record_min_custody_token(decoded.task_id, max(2, decoded.custody_token + 1))
+                return "stale"
 
             if not info.protocol1_custody:
                 self._logger.warning(
