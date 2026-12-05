@@ -539,8 +539,19 @@ def _decide_call_outcome(
     )
     call_token, reusable = active_call_reusable_grants(task_id, identity_key)
     primary = OperationCheck(resolution=resolution, hand_on_for_task=True)
-    extra_ops = extra_operation_checks(catalog, function, arguments) if consume else ()
     person_id = person.person_id if person is not None else None
+    extra_ops = (
+        extra_operation_checks(
+            catalog,
+            function,
+            arguments,
+            agent=agent,
+            person_id=person_id,
+            context_id=principal.work_id,
+        )
+        if consume
+        else ()
+    )
     extra_folders = (
         partial(
             folder_checks_for_call,

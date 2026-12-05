@@ -28,7 +28,6 @@ links, so nothing can be swapped in between the check and the open.
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +40,7 @@ from custom_tools.path_rules import (
     TEAM_SKILL_READ_ONLY,
     WORKSPACE_PATH_DENIED,
     PathPolicyError,
-    configured_control_paths as _configured_control_paths,
+    contains_protected_runtime_control_reference_in_scope,
     data_folder_of_in_folders,
     ensure_allowed_path_in_scope,
     in_other_persons_folder,
@@ -80,36 +79,6 @@ def is_protected_runtime_control_path(path: str | Path) -> bool:
     return protected_runtime_control_kind(path) is not None
 
 
-def _private_area_literals() -> list[str]:
-    layout = current_instance_layout()
-    literals = [str(path).lower() for path in _configured_control_paths()]
-    if layout is not None:
-        literals += [
-            str(path).lower()
-            for path in (
-                layout.control_dir,
-                layout.dbs_dir,
-                layout.state_dir,
-                layout.root / "runtime",
-                layout.root / "auth",
-                layout.root / "instance_config.yaml",
-            )
-        ]
-    return literals
-
-
-def _without_skill_dir_references(normalized: str) -> str:
-    """Remove references into the readable skill folders (``..`` excluded)."""
-
-    layout = current_instance_layout()
-    if layout is None:
-        return normalized
-    for skill_dir in layout.agent_readable_skill_dirs:
-        pattern = re.escape(str(skill_dir).lower()) + r"(?!/\.\.)"
-        normalized = re.sub(pattern, " ", normalized)
-    return normalized
-
-
 def contains_protected_runtime_control_reference(value: str) -> bool:
     """Conservatively detect literal references to areas closed to agents.
 
@@ -118,10 +87,7 @@ def contains_protected_runtime_control_reference(value: str) -> bool:
     so commands can run a skill's bundled scripts.
     """
 
-    normalized = _without_skill_dir_references(
-        str(value or "").replace("\\", "/").lower()
-    )
-    return any(literal and literal in normalized for literal in _private_area_literals())
+    return contains_protected_runtime_control_reference_in_scope(value, layout=current_instance_layout())
 
 
 def _shares_decided(agent: Any) -> bool:

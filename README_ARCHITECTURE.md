@@ -167,10 +167,18 @@ sides of every action: **the agent side and the person the task works for.**
   backed by a one-time grant). When a single tool call needs more than one
   access decision (for example `shell` or `python_env` running with
   `code:unconfined`, `resolve_after_action_report_review` saving a lesson to
-  `fn:knowledge`, or a file-using tool checking a folder), the pre-tool hook
-  bundles every required check into one `AccessService.decide_all` transaction
-  (`custom_agents.call_access_checks`) so a refused second decision leaves
-  every one-time use unspent. One use covers one tool call—including all
+  `fn:knowledge`, execution job activation or SSH session operations checking
+  lasting or non-one-time access, or a file-using tool checking folders), the
+  pre-tool hook bundles every required check into one `AccessService.decide_all`
+  transaction (`custom_agents.call_access_checks`, adding `code:unconfined` and
+  `fn:knowledge` only after the same cheap input and state checks the tool runs
+  first via shared helpers, and bundling folder checks whenever primary/extra
+  checks would spend a one-time grant or an active one-time folder/file grant
+  exists for the task) so a refused second decision leaves every one-time use
+  unspent. Once a call's access checks pass and its one-time grants are spent,
+  a later non-access failure during execution (such as a command failing, a
+  runtime error, or a task stop) still uses up those one-time grants. One use
+  covers one tool call—including all
   commands in one unconfined `shell` or `python_env` call or multiple file
   opens inside one folder—while every in-tool recheck still evaluates Cedar
   fresh using the call's remembered grant ids (`ToolCallScope`) so blocks,

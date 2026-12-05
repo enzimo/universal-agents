@@ -59,7 +59,7 @@ from urllib.parse import quote
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import UNCONFINED_EXECUTION_TOOL_ID, AccessService, HandDownRefused
 from access_control.entities import PersonPrincipal, agent_role_resolver
 from access_control.people import effective_roles, is_administrator
 from access_control.tool_removals import is_tool_removal_overview_row, parse_tool_removal_row_target
@@ -109,6 +109,7 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     AccessRequestV1,
     AccessReviewChoice,
+    GrantLifetime,
     LinkOwnerKind,
     LinkPurpose,
     ReviewItemV1,
@@ -136,6 +137,17 @@ LIFETIME_WORDS = {
     "until": "until a set time",
     "until_revoked": "until someone removes it",
 }
+UNCONFINED_ONE_TIME_WORDS = "one use (one call and all its commands), in this task"
+UNCONFINED_ONE_TIME_EFFECT = "One use covers one tool call and all its commands."
+
+
+def _request_lifetime_words(request: AccessRequestV1) -> str:
+    if (
+        request.lifetime is GrantLifetime.ONE_TIME
+        and request.target.id.partition("#")[0] == UNCONFINED_EXECUTION_TOOL_ID
+    ):
+        return UNCONFINED_ONE_TIME_WORDS
+    return LIFETIME_WORDS[request.lifetime.value]
 
 
 @dataclass(frozen=True)
@@ -425,7 +437,7 @@ class GatewayAccessInbox:
             if request.requested_by_person_id:
                 return request.change.summary
             return f"{request.requester_agent_type} asks for approval: {request.change.summary}"
-        return f"{cls.title(requests, request)} ({LIFETIME_WORDS[request.lifetime.value]})."
+        return f"{cls.title(requests, request)} ({_request_lifetime_words(request)})."
 
     def _decided_by_name(self, request: AccessRequestV1) -> str | None:
         decider = request.decided_by
@@ -558,6 +570,8 @@ class GatewayAccessInbox:
         tool = requests.service.catalog.tools.get(tool_id)
         if tool is not None and tool.kind is ToolKind.CODE and tool.description:
             lines.append(tool.description)
+        if tool_id == UNCONFINED_EXECUTION_TOOL_ID and request.lifetime is GrantLifetime.ONE_TIME:
+            lines.append(UNCONFINED_ONE_TIME_EFFECT)
         return lines
 
     @staticmethod
@@ -689,7 +703,7 @@ class GatewayAccessInbox:
             "level": request.level.value,
             "level_words": LEVEL_WORDS[request.level],
             "lifetime": request.lifetime.value,
-            "lifetime_words": LIFETIME_WORDS[request.lifetime.value],
+            "lifetime_words": _request_lifetime_words(request),
             "expires_at_utc": request.expires_at_utc.isoformat() if request.expires_at_utc else None,
             "reason": request.reason,
             "working_for": request.person_id,
@@ -1147,7 +1161,7 @@ class GatewayAccessInbox:
             )
             what = ("What each button does:\n" + "".join(f"- {line}\n" for line in buttons)) if buttons else ""
             text = (
-                f"{self.title(requests, request)} ({LIFETIME_WORDS[request.lifetime.value]}).\n"
+                f"{self.title(requests, request)} ({_request_lifetime_words(request)}).\n"
                 f"{about}Why: {request.reason}{lacks}\n"
                 f"{what}"
                 f"The task waits for your decision. Review it in the Inbox: {url}"

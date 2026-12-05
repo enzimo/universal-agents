@@ -271,10 +271,13 @@ words. On an access request:
   same request too. The first allowed call uses up one one-time grant on each
   side that needs one, in one all-or-nothing step (including when one tool call
   needs a second decision such as `code:unconfined`, saving a review lesson to
-  `fn:knowledge`, or opening a folder); a refused call, a read-only check, or a
-  staged change waiting in the Inbox uses nothing, and a side that already
-  holds lasting or standard access for the call keeps any one-time grant
-  untouched. One use covers one tool call: a one-time `code:unconfined` grant
+  `fn:knowledge`, execution or SSH checks, or opening folders); a refused call,
+  a read-only check, or a staged change waiting in the Inbox uses nothing, and
+  a side that already holds lasting or standard access for the call keeps any
+  one-time grant untouched. Once a call's access checks pass, the one-time
+  grants for that call are used even if the tool fails later for a non-access
+  reason (such as a command exiting with an error or the task being stopped).
+  One use covers one tool call: a one-time `code:unconfined` grant
   covers one `shell` or `python_env` call (including all commands in that
   call), and a one-time folder grant covers one tool call that may check or
   open several files in the folder (for example, reading and then writing with

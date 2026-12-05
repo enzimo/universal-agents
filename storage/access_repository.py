@@ -244,6 +244,10 @@ ANNOUNCE_DONE = 2
 class AccessStoreConflict(RuntimeError):
     """A guarded update lost (for example a one-time grant already used)."""
 
+    def __init__(self, message: str, *, grant_id: str | None = None) -> None:
+        super().__init__(message)
+        self.grant_id = grant_id
+
 
 class ChangeClaimConflict(AccessStoreConflict):
     """An approved change could not be claimed (not approved or already applied)."""
@@ -1347,10 +1351,10 @@ class AccessRepository:
         for grant_id in grant_ids:
             row = conn.execute(f"SELECT * FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
             if row is None:
-                raise AccessStoreConflict(f"Grant {grant_id} no longer exists.")
+                raise AccessStoreConflict(f"Grant {grant_id} no longer exists.", grant_id=grant_id)
             grant = self._grant_from_row(row)
             if grant.status is not GrantStatus.ACTIVE or grant.uses_remaining is None or grant.uses_remaining <= 0:
-                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.")
+                raise AccessStoreConflict(f"Grant {grant_id} has no uses left.", grant_id=grant_id)
             grants.append(grant)
         return grants
 
@@ -1365,7 +1369,7 @@ class AccessRepository:
                 (grant.grant_id, GrantStatus.ACTIVE.value),
             )
             if getattr(updated, "rowcount", 1) != 1:
-                raise AccessStoreConflict(f"Grant {grant.grant_id} has no uses left.")
+                raise AccessStoreConflict(f"Grant {grant.grant_id} has no uses left.", grant_id=grant.grant_id)
             self._event(conn, self._new_event(grant, "grant_consumed", None, at))
         for team_id in dict.fromkeys(grant.team_id for grant in grants):
             self._bump(conn, team_id)

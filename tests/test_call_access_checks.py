@@ -65,7 +65,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
+from custom_messages.enums import AfterActionReportReviewStatus, MessageMetaType
 from custom_tools import file_access, non_interactive_file_tools, python_env_tool, single_page_site_tools
 from custom_tools.call_arg_rules import parse_bool_arg, resolve_python_env_slug
 from custom_tools.local_media_context_tool import load_local_media_for_model_context
@@ -235,14 +235,27 @@ def test_extra_operation_checks_normalization_and_bool_coercion() -> None:
     assert extra_operation_checks(catalog, "shell", {"command": "id", "unconfined": "false"}) == ()
     assert extra_operation_checks(catalog, "shell", {"command": "id", "unconfined": "0"}) == ()
     assert extra_operation_checks(catalog, "shell", {"command": None, "unconfined": True}) == ()
+    assert extra_operation_checks(catalog, "shell", {"command": [], "unconfined": True}) == ()
+    assert extra_operation_checks(catalog, "shell", {"command": "gh auth status", "unconfined": True}) == ()
+    assert extra_operation_checks(catalog, "shell", {"command": "curl http://127.0.0.1:4222/", "unconfined": True}) == ()
+    assert extra_operation_checks(catalog, "shell", {"command": ["  ", "echo hi"], "unconfined": True}) == ()
 
-    # python_env mixed-case and whitespace
+    # python_env mixed-case, whitespace, and early input guards
+    assert extra_operation_checks(
+        catalog, "python_env", {"action": " Install ", "packages": ["demo"], "unconfined": True}
+    ) == (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
     assert extra_operation_checks(
         catalog, "python_env", {"action": " Install ", "unconfined": True}
-    ) == (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
+    ) == ()
+    assert extra_operation_checks(
+        catalog, "python_env", {"action": "install", "packages": [], "unconfined": True}
+    ) == ()
     assert extra_operation_checks(
         catalog, "python_env", {"action": "RUN", "unconfined": "true"}
     ) == (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
+    assert extra_operation_checks(
+        catalog, "python_env", {"action": "run", "command": "python -c 'print(1)'", "unconfined": True}
+    ) == ()
     assert extra_operation_checks(
         catalog, "python_env", {"action": "run", "unconfined": "false"}
     ) == ()
@@ -252,6 +265,23 @@ def test_extra_operation_checks_normalization_and_bool_coercion() -> None:
     assert extra_operation_checks(
         catalog, "python_env", {"action": "run", "env_name": "---", "unconfined": True}
     ) == ()
+
+    # execution control job activation/enabling and SSH session connect checks
+    assert extra_operation_checks(catalog, "create_execution_job", {"activate": False}) == ()
+    job_checks = extra_operation_checks(catalog, "create_execution_job", {"activate": True})
+    assert len(job_checks) == 1 and job_checks[0].lasting_only is True
+    assert extra_operation_checks(catalog, "set_execution_job_enabled", {"enabled": False}) == ()
+    enable_checks = extra_operation_checks(catalog, "set_execution_job_enabled", {"enabled": True})
+    assert len(enable_checks) == 1 and enable_checks[0].lasting_only is True
+    for ssh_fn in (
+        "open_execution_ssh_session",
+        "read_execution_ssh_session",
+        "write_execution_ssh_session",
+        "resize_execution_ssh_session",
+    ):
+        ssh_checks = extra_operation_checks(catalog, ssh_fn, {"session_id": "ssh_1"})
+        assert len(ssh_checks) == 1 and ssh_checks[0].allow_one_time is False
+        assert ssh_checks[0].resolution.operation == "create_execution_ssh_session"
 
     # resolve_after_action_report_review mixed-case, whitespace, and input-only guards
     valid_args = {
@@ -319,8 +349,9 @@ def test_folder_check_parity_with_real_tools(env, monkeypatch: pytest.MonkeyPatc
         assert predicted, f"{function} should predict at least one FolderCheck"
         runner()
         assert recorded, f"{function} should have invoked decide_folders_use"
-        for actual in recorded:
-            assert actual in predicted, f"{function}: actual {actual} not in predicted {predicted}"
+        assert set(recorded) == set(predicted), (
+            f"{function}: actual {set(recorded)} != predicted {set(predicted)}"
+        )
 
     set_agent_ref(agent)
     with task_work("task-parity"):
@@ -382,6 +413,11 @@ def test_folder_check_parity_with_real_tools(env, monkeypatch: pytest.MonkeyPatc
             {"path": str(research_dir), "action": "stat"},
             lambda: web_artifact_inspect(path=str(research_dir), action="stat"),
         )
+        assert_exact_parity(
+            "web_artifact_inspect",
+            {"path": str(research_dir), "action": "manifest"},
+            lambda: web_artifact_inspect(path=str(research_dir), action="manifest"),
+        )
 
         # notify_user attachment check parity via file_access.check_readable_paths
         recorded.clear()
@@ -389,7 +425,7 @@ def test_folder_check_parity_with_real_tools(env, monkeypatch: pytest.MonkeyPatc
         predicted_notify = folder_checks_for_call(agent, OWNER.person_id, "notify_user", notify_args)
         assert predicted_notify
         file_access.check_readable_paths([str(sample_file)], agent=agent)
-        assert recorded and all(actual in predicted_notify for actual in recorded)
+        assert set(recorded) == set(predicted_notify)
 
         # python_env parity: list + create + write_file + run + install + omitted env_name (C09).
         # Because python_env accesses files and subdirs inside python_envs/<slug>/, assert that
@@ -603,7 +639,9 @@ def test_unplanned_in_tool_decision_logs_structured_warning(env, caplog: pytest.
 
 
 def test_structural_secondary_operation_tools_are_covered_in_call_access_checks() -> None:
-    """C04: every @tool module calling code_access(unconfined=...) or save_review_lesson is covered."""
+    """C04 + F2: every tool module under custom_tools/, custom_agents/, and runtime_hosting/ssh.py
+    calling code_access, save_review_lesson, require_host_execution, require_authority, or
+    require_ssh_connect/interact is covered in call_access_checks."""
 
     catalog = load_catalog()
     sources = {
@@ -628,27 +666,121 @@ def test_structural_secondary_operation_tools_are_covered_in_call_access_checks(
                 "knowledge_body": "body",
             },
         ),
+        "create_execution_job": (
+            ROOT / "custom_agents/execution_control_service.py",
+            "require_host_execution",
+            {"name": "nightly", "revision_id": "rev-1", "activate": True},
+        ),
+        "set_execution_job_enabled": (
+            ROOT / "custom_agents/execution_control_service.py",
+            "require_authority",
+            {"job_id": "job-1", "enabled": True},
+        ),
+        "open_execution_ssh_session": (
+            ROOT / "runtime_hosting/ssh.py",
+            "require_ssh_connect",
+            {"session_id": "ssh-1"},
+        ),
+        "read_execution_ssh_session": (
+            ROOT / "runtime_hosting/ssh.py",
+            "require_ssh_connect",
+            {"session_id": "ssh-1"},
+        ),
+        "write_execution_ssh_session": (
+            ROOT / "runtime_hosting/ssh.py",
+            "require_ssh_interact",
+            {"session_id": "ssh-1", "text": "ls"},
+        ),
+        "resize_execution_ssh_session": (
+            ROOT / "runtime_hosting/ssh.py",
+            "require_ssh_connect",
+            {"session_id": "ssh-1", "terminal_rows": 24, "terminal_columns": 80},
+        ),
     }
 
-    # Verify every production file under custom_tools/ calling code_access or save_review_lesson is accounted for.
+    # Verify every production file under custom_tools/ and custom_agents/ calling secondary decision
+    # helpers is accounted for.
+    watched_calls = {
+        "code_access",
+        "save_review_lesson",
+        "require_host_execution",
+        "require_authority",
+        "require_ssh_connect",
+        "require_ssh_interact",
+    }
     expected_files = {
         ROOT / "custom_tools/non_interactive_shell.py",
         ROOT / "custom_tools/providers/context_memory.py",
+        ROOT / "custom_agents/execution_control_service.py",
     }
     found_files: set[Path] = set()
-    for py_file in sorted((ROOT / "custom_tools").rglob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                func = node.func
-                name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
-                if name in {"code_access", "save_review_lesson"}:
-                    found_files.add(py_file)
+    for base_dir in (ROOT / "custom_tools", ROOT / "custom_agents"):
+        for py_file in sorted(base_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+                    if name in watched_calls:
+                        found_files.add(py_file)
     assert found_files == expected_files
 
     for fn_name, (path, marker, sample_args) in sources.items():
         assert marker in path.read_text(encoding="utf-8")
         assert extra_operation_checks(catalog, fn_name, sample_args), f"{fn_name} missing from extra_operation_checks"
+
+
+def test_structural_file_access_tools_are_covered_in_folder_planners() -> None:
+    """F5 / GEN-3: every @tool calling custom_tools.file_access (directly or via helpers) is in _FOLDER_CHECK_PLANNERS."""
+
+    from custom_agents.call_access_checks import _FOLDER_CHECK_PLANNERS
+
+    # Every production file in custom_tools/ and custom_agents/ that invokes file_access.<method>(...)
+    # (excluding infrastructure modules path_rules.py and call_access_checks.py themselves).
+    expected_file_access_modules = {
+        ROOT / "custom_agents/skill_installation.py": {"plan_skill_installation", "plan_team_skill_change"},
+        ROOT / "custom_tools/local_media_context_tool.py": {"load_local_media_for_model_context"},
+        ROOT / "custom_tools/non_interactive_file_tools.py": {
+            "file_read",
+            "file_write",
+            "file_move",
+            "workspace_file_link",
+        },
+        ROOT / "custom_tools/providers/communication.py": {"notify_user"},
+        ROOT / "custom_tools/providers/runtime_settings.py": {"validate_llm_overrides_yaml"},
+        ROOT / "custom_tools/python_env_tool.py": {"python_env"},
+        ROOT / "custom_tools/single_page_site_tools.py": {"publish_single_page_site"},
+        ROOT / "custom_tools/user_attachment_tools.py": {"inspect_user_attachment"},
+        ROOT / "custom_tools/web_research_artifact_tools.py": {
+            "brave_llm_context_artifact",
+            "brave_web_search_artifact",
+            "web_artifact_inspect",
+        },
+        ROOT / "custom_tools/web_service_tools.py": {"capture_web_screenshot", "searxng"},
+    }
+    found_modules: set[Path] = set()
+    for base_dir in (ROOT / "custom_tools", ROOT / "custom_agents"):
+        for py_file in sorted(base_dir.rglob("*.py")):
+            if py_file.name in {"file_access.py", "path_rules.py", "call_access_checks.py"}:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "file_access"
+                ):
+                    found_modules.add(py_file)
+                    break
+    assert found_modules == set(expected_file_access_modules), (
+        "A new module calls file_access.* without being mapped in _FOLDER_CHECK_PLANNERS: "
+        f"unexpected={found_modules - set(expected_file_access_modules)}, "
+        f"missing={set(expected_file_access_modules) - found_modules}"
+    )
+
+    all_mapped_tools = {fn for fns in expected_file_access_modules.values() for fn in fns}
+    assert all_mapped_tools == set(_FOLDER_CHECK_PLANNERS)
 
 
 def test_apply_change_nested_decide_call_keeps_deferred_behavior(env) -> None:
@@ -690,6 +822,31 @@ def test_apply_change_nested_decide_call_keeps_deferred_behavior(env) -> None:
     asyncio.run(scenario())
 
 
+def _store_pending_aar_review(
+    env,
+    lead: SimpleNamespace,
+    *,
+    review_id: str,
+    report_id: str,
+    person_id: str | None,
+    status: AfterActionReportReviewStatus = AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW,
+):
+    from custom_messages.records.reviews import AfterActionReportReviewRecord
+
+    owner_agent_id = env.manager.identity.owner_agent_id or lead.id
+    record = AfterActionReportReviewRecord(
+        review_id=review_id,
+        report_id=report_id,
+        owner_agent_id=owner_agent_id,
+        team_id=TEAM,
+        person_id=person_id,
+        identity_verified=True,
+        summary="After-action report summary.",
+        status=status,
+    )
+    return env.manager.after_action_report_repository.upsert_review(record)
+
+
 def test_aar_saved_to_knowledge_input_guard_and_nested_reuse_and_midcall_block(
     env, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -697,6 +854,7 @@ def test_aar_saved_to_knowledge_input_guard_and_nested_reuse_and_midcall_block(
 
     # Non-member person holds one-time grants on the person side so fn:conversations and fn:knowledge consume.
     lead = env.make_agent(lead=True, task_id="task-aar", person=GUEST)
+    _store_pending_aar_review(env, lead, review_id="rev-1", report_id="rep-1", person_id=GUEST.person_id)
     g_conv = env.service.grant_by_person(
         OWNER,
         _grant(
@@ -947,6 +1105,12 @@ def test_python_env_unconfined_and_env_folder_block_atomic(env, caplog: pytest.L
 
     async def scenario() -> None:
         with task_work("task-pyenv-atomic"):
+            # Prepare scope.home and a valid probe script so early-refusal checks pass and the
+            # hook reaches the code:unconfined decision.
+            probe_env = envs_root / "probe"
+            (probe_env / "src").mkdir(parents=True, exist_ok=True)
+            (probe_env / "src" / "main.py").write_text("print('probe')\n", encoding="utf-8")
+
             # 1. code:unconfined missing on run and install -> refused in hook, code:python untouched, no .venv created.
             for action_args in (
                 {"action": " Run ", "env_name": "probe", "unconfined": True},
@@ -959,7 +1123,7 @@ def test_python_env_unconfined_and_env_folder_block_atomic(env, caplog: pytest.L
                 assert payload["status"] == "access_denied"
                 assert payload["tool_id"] == "code:unconfined"
                 assert env.repo.get(g_python.grant_id).uses_remaining == 1
-                assert not (envs_root / "probe").exists()
+                assert not (probe_env / ".venv").exists()
 
             # 2. C09: with BOTH one-time code:python and code:unconfined, a block on the explicit
             # or default env folder refuses in the hook BEFORE spending either one-time grant.
@@ -1044,9 +1208,15 @@ def test_python_env_unconfined_and_env_folder_block_atomic(env, caplog: pytest.L
 def test_aar_saved_to_knowledge_one_time_primary_refused_and_allowed(
     env, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A1 (site 3): one-time fn:conversations stays unspent when fn:knowledge is refused; both spend once when allowed."""
+    """A1 (site 3) + F5: one-time fn:conversations stays unspent when fn:knowledge is refused; real AAR tool spends each once when allowed."""
+
+    from custom_tools.providers.context_memory import resolve_after_action_report_review
+    from storage.knowledge_repository import create_knowledge_repository
 
     lead = env.make_agent(lead=True, task_id="task-aar-atomic", person=GUEST)
+    lead._knowledge_repository = create_knowledge_repository(env.manager.storage_settings)
+    lead.knowledge_config = {}
+    _store_pending_aar_review(env, lead, review_id="rev-99", report_id="rep-99", person_id=GUEST.person_id)
     g_conv = env.service.grant_by_person(
         OWNER,
         _grant(
@@ -1066,6 +1236,7 @@ def test_aar_saved_to_knowledge_one_time_primary_refused_and_allowed(
         "status": "saved_to_knowledge",
         "decision_summary": "Capture durable rule",
         "knowledge_page": "team/lessons",
+        "knowledge_title": "Durable rules",
         "knowledge_body": "Never waste one-time grants.",
     }
 
@@ -1081,7 +1252,9 @@ def test_aar_saved_to_knowledge_one_time_primary_refused_and_allowed(
             assert env.repo.get(g_conv.grant_id).uses_remaining == 1
             assert _consumed_event_count(env.repo, g_conv.grant_id) == 0
 
-            # 2. Grant one-time fn:knowledge -> hook consumes both atomically, nested decide_call reuses cleanly.
+            # 2. Grant one-time fn:knowledge -> hook consumes both atomically, and the REAL
+            # resolve_after_action_report_review tool saves the lesson and resolves the review
+            # inside the same ToolCallScope with zero re-consumption or unplanned warnings.
             g_knowledge = env.service.grant_by_person(
                 OWNER,
                 _grant(
@@ -1099,10 +1272,12 @@ def test_aar_saved_to_knowledge_one_time_primary_refused_and_allowed(
             with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
                 await hook.before_tool_call(allowed)
                 assert not allowed.cancel_tool
-                nested = decide_call(lead, "knowledge_write", {"page": "team/lessons"})
-                assert nested is not None and nested.allowed and nested.consumed_grant_ids == ()
+                tool_output = json.loads(resolve_after_action_report_review(**call_args))
                 hook.after_tool_call(SimpleNamespace())
 
+            assert "error" not in tool_output, tool_output
+            assert tool_output["review"]["status"] == AfterActionReportReviewStatus.SAVED_TO_KNOWLEDGE.value
+            assert "Saved to knowledge" in tool_output["review"]["decision_summary"]
             assert env.repo.get(g_conv.grant_id).uses_remaining == 0
             assert env.repo.get(g_knowledge.grant_id).uses_remaining == 0
             assert _consumed_event_count(env.repo, g_conv.grant_id) == 1
@@ -1390,3 +1565,777 @@ def test_concurrent_multi_decision_race_is_all_or_nothing(env) -> None:
     assert env.repo.get(g_unconfined.grant_id).uses_remaining == 1
     assert _consumed_event_count(env.repo, g_shell.grant_id) == 1
     assert _consumed_event_count(env.repo, g_unconfined.grant_id) == 1
+
+
+# -- Fix-round regression tests (F1, F2, F3, F5, F6, F7, F8, F9) ----------------------------
+
+
+def test_f1_shell_early_refusals_keep_one_time_unconfined(env) -> None:
+    """F1: shell early refusals (policy, empty/invalid commands, work_dir) leave one-time code:unconfined unspent."""
+
+    worker = env.make_agent(lead=False, task_id="task-f1-shell")
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="code:shell"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=worker.context_id,
+        ),
+    )
+    hook = AccessDecisionHook(worker)
+    set_agent_ref(worker)
+
+    early_refusal_cases = (
+        ("blocked_gh", {"command": "gh auth status", "unconfined": True}),
+        ("blocked_loopback", {"command": "curl http://127.0.0.1:4222/", "unconfined": True}),
+        ("empty_list", {"command": [], "unconfined": True}),
+        ("invalid_first_cmd", {"command": ["  ", "echo hi"], "unconfined": True}),
+        ("work_dir_outside", {"command": "echo hi", "unconfined": True, "work_dir": "/etc"}),
+        ("seq_first_refused_stops", {"command": ["gh auth status", "echo hi"], "unconfined": True, "ignore_errors": False}),
+    )
+
+    async def scenario() -> None:
+        with task_work("task-f1-shell"):
+            for label, args in early_refusal_cases:
+                g_unc = env.service.grant_by_person(
+                    OWNER,
+                    _grant(
+                        WORKER_SUBJECT,
+                        TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+                        AccessLevel.FULL,
+                        lifetime=GrantLifetime.ONE_TIME,
+                        task_id=worker.context_id,
+                    ),
+                )
+                ev = _before_event("shell", args)
+                await hook.before_tool_call(ev)
+                assert not ev.cancel_tool, f"{label}: hook should allow primary code:shell"
+                try:
+                    await asyncio.to_thread(
+                        shell, tool_context=SimpleNamespace(invocation_state={}), **args
+                    )
+                except Exception:
+                    pass
+                hook.after_tool_call(SimpleNamespace())
+                assert env.repo.get(g_unc.grant_id).uses_remaining == 1, f"{label} spent code:unconfined!"
+                env.service.revoke_by_person(OWNER, g_unc.grant_id)
+
+            # Security parity: ignore_errors=True lets the second command run unconfined, so it MUST spend.
+            g_unc_run = env.service.grant_by_person(
+                OWNER,
+                _grant(
+                    WORKER_SUBJECT,
+                    TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+                    AccessLevel.FULL,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    task_id=worker.context_id,
+                ),
+            )
+            run_args = {"command": ["gh auth status", "echo reached"], "unconfined": True, "ignore_errors": True}
+            ev = _before_event("shell", run_args)
+            await hook.before_tool_call(ev)
+            assert not ev.cancel_tool
+            result = await asyncio.to_thread(
+                shell, tool_context=SimpleNamespace(invocation_state={}), **run_args
+            )
+            hook.after_tool_call(SimpleNamespace())
+            assert "reached" in "\n".join(item["text"] for item in result["content"])
+            assert env.repo.get(g_unc_run.grant_id).uses_remaining == 0
+
+    asyncio.run(scenario())
+
+
+def test_f1_python_env_early_refusals_keep_one_time_unconfined(env) -> None:
+    """F1: python_env early refusals (syntax error, missing script, bad command, no packages, missing home) keep code:unconfined unspent."""
+
+    worker = env.make_agent(lead=False, task_id="task-f1-pyenv")
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="code:python"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=worker.context_id,
+        ),
+    )
+    hook = AccessDecisionHook(worker)
+    set_agent_ref(worker)
+    scope = workspace_scope(env.layout.workspaces_dir, OWNER.person_id)
+
+    async def scenario() -> None:
+        with task_work("task-f1-pyenv"):
+            # 1. Before scope.home exists on disk ("The folder is unavailable")
+            g_no_home = env.service.grant_by_person(
+                OWNER,
+                _grant(
+                    WORKER_SUBJECT,
+                    TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+                    AccessLevel.FULL,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    task_id=worker.context_id,
+                ),
+            )
+            no_home_args = {"action": "install", "env_name": "nope", "packages": ["demo"], "unconfined": True}
+            ev = _before_event("python_env", no_home_args)
+            await hook.before_tool_call(ev)
+            assert not ev.cancel_tool
+            res = await asyncio.to_thread(
+                python_env, tool_context=SimpleNamespace(invocation_state={}), **no_home_args
+            )
+            hook.after_tool_call(SimpleNamespace())
+            assert res["status"] == "error"
+            assert env.repo.get(g_no_home.grant_id).uses_remaining == 1
+            env.service.revoke_by_person(OWNER, g_no_home.grant_id)
+
+            # 2. With scope.home + env created: syntax error, missing script, blocked command, empty packages
+            ok_env = scope.home / "python_envs" / "probe-env"
+            (ok_env / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (ok_env / "src").mkdir(parents=True, exist_ok=True)
+            (ok_env / ".venv" / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (ok_env / ".venv" / "bin" / "python").chmod(0o755)
+            (ok_env / "src" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+
+            cases = (
+                ("syntax_error", {"action": "run", "env_name": "probe-env", "path": "src/broken.py", "unconfined": True}),
+                ("missing_file", {"action": "run", "env_name": "probe-env", "path": "src/nope.py", "unconfined": True}),
+                ("blocked_inline_cmd", {"action": "run", "env_name": "probe-env", "command": "python -c 'print(1)'", "unconfined": True}),
+                ("install_none", {"action": "install", "env_name": "probe-env", "unconfined": True}),
+                ("install_empty", {"action": "install", "env_name": "probe-env", "packages": [], "unconfined": True}),
+            )
+            for label, args in cases:
+                g_unc = env.service.grant_by_person(
+                    OWNER,
+                    _grant(
+                        WORKER_SUBJECT,
+                        TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+                        AccessLevel.FULL,
+                        lifetime=GrantLifetime.ONE_TIME,
+                        task_id=worker.context_id,
+                    ),
+                )
+                ev = _before_event("python_env", args)
+                await hook.before_tool_call(ev)
+                assert not ev.cancel_tool, f"{label}: hook should allow primary code:python"
+                res = await asyncio.to_thread(
+                    python_env, tool_context=SimpleNamespace(invocation_state={}), **args
+                )
+                hook.after_tool_call(SimpleNamespace())
+                assert res["status"] == "error", f"{label} should return error"
+                assert env.repo.get(g_unc.grant_id).uses_remaining == 1, f"{label} spent code:unconfined!"
+                env.service.revoke_by_person(OWNER, g_unc.grant_id)
+
+    asyncio.run(scenario())
+
+
+def test_f1_aar_early_refusals_keep_one_time_knowledge(env) -> None:
+    """F1: AAR early refusals (missing, resolved, another person's, non-manager, invalid status) keep one-time fn:knowledge unspent."""
+
+    from custom_tools.providers.context_memory import resolve_after_action_report_review
+
+    lead = env.make_agent(lead=True, task_id="task-f1-aar", person=GUEST)
+    _store_pending_aar_review(
+        env,
+        lead,
+        review_id="rev-resolved",
+        report_id="rep-resolved",
+        person_id=GUEST.person_id,
+        status=AfterActionReportReviewStatus.IGNORED,
+    )
+    _store_pending_aar_review(
+        env,
+        lead,
+        review_id="rev-other-person",
+        report_id="rep-other-person",
+        person_id=OWNER.person_id,
+    )
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            GUEST_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:conversations"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=lead.context_id,
+            for_person_id=None,
+        ),
+    )
+    g_know = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            GUEST_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:knowledge"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.context_id,
+            for_person_id=None,
+            for_agent_type=LEAD_TYPE,
+        ),
+    )
+    hook = AccessDecisionHook(lead)
+    set_agent_ref(lead)
+
+    base = {
+        "status": "saved_to_knowledge",
+        "decision_summary": "Summary",
+        "knowledge_page": "team/lessons",
+        "knowledge_body": "Body",
+    }
+
+    async def scenario() -> None:
+        with task_work("task-f1-aar"):
+            for label, args in (
+                ("missing", {**base, "review_id": "rev-does-not-exist"}),
+                ("already_resolved", {**base, "review_id": "rev-resolved"}),
+                ("other_person", {**base, "review_id": "rev-other-person"}),
+                ("invalid_status", {**base, "review_id": "rev-resolved", "status": "bogus"}),
+            ):
+                ev = _before_event("resolve_after_action_report_review", args)
+                await hook.before_tool_call(ev)
+                assert not ev.cancel_tool, f"{label}: hook should allow primary fn:conversations"
+                out = json.loads(resolve_after_action_report_review(**args))
+                hook.after_tool_call(SimpleNamespace())
+                assert "error" in out, f"{label} should return error"
+                assert env.repo.get(g_know.grant_id).uses_remaining == 1, f"{label} spent fn:knowledge!"
+
+    asyncio.run(scenario())
+
+    # Non-TeamArchitect caller (manager-only) also keeps its one-time fn:knowledge unspent.
+    worker = env.make_agent(lead=False, task_id="task-f1-aar-worker", person=GUEST)
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:conversations"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=worker.context_id,
+            for_person_id=GUEST.person_id,
+        ),
+    )
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            GUEST_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:conversations"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=worker.context_id,
+            for_person_id=None,
+        ),
+    )
+    g_worker_know = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            GUEST_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:knowledge"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+            for_person_id=None,
+            for_agent_type=WORKER_TYPE,
+        ),
+    )
+    worker_hook = AccessDecisionHook(worker)
+    set_agent_ref(worker)
+
+    async def worker_scenario() -> None:
+        with task_work("task-f1-aar-worker"):
+            args = {**base, "review_id": "rev-other-person"}
+            ev = _before_event("resolve_after_action_report_review", args)
+            await worker_hook.before_tool_call(ev)
+            assert not ev.cancel_tool
+            out = json.loads(resolve_after_action_report_review(**args))
+            worker_hook.after_tool_call(SimpleNamespace())
+            assert out.get("manager_only") is True
+            assert env.repo.get(g_worker_know.grant_id).uses_remaining == 1
+
+    asyncio.run(worker_scenario())
+
+
+def test_f2_execution_jobs_and_ssh_refuse_before_spending_one_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2: execution job activation/enabling and SSH connect tools refuse one-time grants before spending."""
+
+    from custom_agents.execution_control_service import ExecutionControlService
+    from runtime_hosting.execution_contracts import AutomationScheduleKind, AutomationScheduleV1
+    from tests.change_approval_support import owner as change_owner, use_signed_contexts
+    from tests.execution_access_support import (
+        LOCAL_PROFILE_ID,
+        execution_instance,
+        execution_lead,
+        grant_execution,
+        grant_unconfined,
+        revoke_grant,
+    )
+
+    use_signed_contexts(monkeypatch)
+    access_runtime._runtime_access.cache_clear()
+    agent = execution_lead(execution_instance(tmp_path, authorization_enabled=True))
+    set_agent_ref(agent)
+    person = change_owner(agent)
+    svc = access_runtime.runtime_access(agent).service
+    assert svc is not None
+
+    def _one_time(tool_id: str, level: AccessLevel) -> GrantV1:
+        return svc.grant_by_person(
+            person,
+            GrantV1(
+                grant_id="new",
+                team_id=agent.team_id,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{agent.team_id}/TeamArchitect"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+                level=level,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=access_runtime.verified_context_id(agent),
+                uses_remaining=1,
+                for_person_id=person.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=person.person_id),
+                created_at_utc=datetime.now(timezone.utc),
+            ),
+        )
+
+    # Promote a local-profile revision and create an inactive job while holding lasting access, then revoke.
+    g_setup = grant_execution(agent)
+    exec_svc = ExecutionControlService(agent)
+    local_rev = exec_svc.promote_revision(
+        source="print('ok')\n",
+        source_name="main.py",
+        language="python",
+        profile_id=LOCAL_PROFILE_ID,
+    )
+    inactive_job = exec_svc.create_job(
+        name="nightly",
+        revision_id=local_rev.revision_id,
+        schedule=AutomationScheduleV1(
+            schedule_kind=AutomationScheduleKind.ONE_SHOT,
+            one_shot_at_utc=datetime.now(timezone.utc),
+        ),
+        activate=False,
+    )
+    revoke_grant(agent, g_setup)
+
+    # 1. One-time fn:execution_control -> create_execution_job(activate=True) & set_execution_job_enabled(enabled=True)
+    # refuse BEFORE spending, even when lasting code:unconfined is held.
+    g_unc_lasting = grant_unconfined(agent)
+    g_exec_ot = _one_time("fn:execution_control", AccessLevel.WRITE)
+    for fn, args in (
+        ("create_execution_job", {"name": "j1", "revision_id": local_rev.revision_id, "activate": True}),
+        ("set_execution_job_enabled", {"job_id": inactive_job.job_id, "enabled": True}),
+    ):
+        d = decide_call(agent, fn, args)
+        assert d is not None and not d.allowed
+        assert d.tool_id == "fn:execution_control"
+        assert svc.store.get(g_exec_ot.grant_id).uses_remaining == 1
+
+    # 2. SSH session connect tools refuse one-time fn:execution_control (WRITE or READ) before spending.
+    for fn, args in (
+        ("open_execution_ssh_session", {"session_id": "ssh_1"}),
+        ("read_execution_ssh_session", {"session_id": "ssh_1"}),
+        ("write_execution_ssh_session", {"session_id": "ssh_1", "text": "ls"}),
+        ("resize_execution_ssh_session", {"session_id": "ssh_1", "terminal_rows": 24, "terminal_columns": 80}),
+    ):
+        d = decide_call(agent, fn, args)
+        assert d is not None and not d.allowed
+        assert d.tool_id == "fn:execution_control"
+        assert svc.store.get(g_exec_ot.grant_id).uses_remaining == 1
+
+    # 3. Non-activating create_execution_job(activate=False) still succeeds and consumes the one-time grant.
+    d_inactive = decide_call(
+        agent,
+        "create_execution_job",
+        {"name": "j2", "revision_id": local_rev.revision_id, "activate": False},
+    )
+    assert d_inactive is not None and d_inactive.allowed
+    assert svc.store.get(g_exec_ot.grant_id).uses_remaining == 0
+
+    # 4. Lasting fn:execution_control + one-time code:unconfined -> LOCAL profile activation refuses
+    # naming code:unconfined without spending the one-time code:unconfined grant.
+    revoke_grant(agent, g_unc_lasting)
+    grant_execution(agent)
+    g_unc_ot = _one_time("code:unconfined", AccessLevel.FULL)
+    for fn, args in (
+        ("create_execution_job", {"name": "j3", "revision_id": local_rev.revision_id, "activate": True}),
+        ("set_execution_job_enabled", {"job_id": inactive_job.job_id, "enabled": True}),
+    ):
+        d_local = decide_call(agent, fn, args)
+        assert d_local is not None and not d_local.allowed
+        assert d_local.tool_id == "code:unconfined"
+        assert svc.store.get(g_unc_ot.grant_id).uses_remaining == 1
+
+
+def test_f3_plan_team_skill_change_one_time_folder_under_standard_primary(
+    env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F3: with standard unlimited fn:team_skill_plans, a one-time folder grant on draft_path stays unspent if skill_scans is blocked."""
+
+    import custom_agents.skill_installation as si
+    from custom_agents.skill_installation import SkillInstallationService
+
+    lead = env.make_agent(lead=True, task_id="task-f3-skill", person=OWNER)
+    lead.skill_installation_config = {"enabled": True}
+    draft_dir = env.data_rw / "my-skill"
+    draft_dir.mkdir(parents=True)
+    (draft_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: test\n---\n# Body\n", encoding="utf-8")
+
+    g_drafts = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            LEAD_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.context_id,
+            for_person_id=OWNER.person_id,
+        ),
+    )
+    g_block = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            LEAD_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id=f"{person_folder_id(OWNER.person_id)}/skill_scans"),
+            AccessLevel.WRITE,
+            kind=GrantKind.BLOCK,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            for_person_id=None,
+        ),
+    )
+    monkeypatch.setattr(
+        si,
+        "scan_skill_with_skillspector",
+        lambda *a, **kw: SimpleNamespace(
+            report={"verdict": "safe", "skill": {}},
+            summary=lambda: {
+                "scanner_name": "skillspector",
+                "scanner_version": "0.1.0",
+                "mode": "static_no_llm",
+                "score": 0,
+                "severity": "LOW",
+                "recommendation": "SAFE",
+                "issue_count": 0,
+                "report_sha256": "a" * 64,
+            },
+        ),
+    )
+    hook = AccessDecisionHook(lead)
+    set_agent_ref(lead)
+
+    async def scenario() -> None:
+        with task_work("task-f3-skill"):
+            # 1. Blocked skill_scans -> hook bundles both folders because a one-time folder grant is active,
+            # refuses skill_scans, and keeps g_drafts unspent.
+            refused = _before_event("plan_team_skill_change", {"draft_path": str(draft_dir)})
+            await hook.before_tool_call(refused)
+            assert refused.cancel_tool
+            payload = json.loads(refused.cancel_tool)
+            assert payload["status"] == "access_denied"
+            assert "skill_scans" in payload["reason"]
+            assert env.repo.get(g_drafts.grant_id).uses_remaining == 1
+
+            # 2. Remove block -> hook consumes g_drafts once, stage_draft succeeds with zero unplanned warnings.
+            env.repo.revoke_all(
+                TEAM,
+                (g_block.grant_id,),
+                actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                at=NOW,
+            )
+            allowed = _before_event("plan_team_skill_change", {"draft_path": str(draft_dir)})
+            caplog.clear()
+            with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+                await hook.before_tool_call(allowed)
+                assert not allowed.cancel_tool
+                staged = SkillInstallationService(lead).stage_draft(draft_path=str(draft_dir))
+                hook.after_tool_call(SimpleNamespace())
+
+            assert staged["status"] == "safe_pending_approval"
+            assert env.repo.get(g_drafts.grant_id).uses_remaining == 0
+            assert _consumed_event_count(env.repo, g_drafts.grant_id) == 1
+            assert not any("event=unplanned_in_tool_decision" in r.getMessage() for r in caplog.records)
+
+    asyncio.run(scenario())
+
+
+def test_f5_lasting_primary_one_time_secondary_and_blocked_folder_kills_m2(env) -> None:
+    """F5 (M2): lasting code:python + one-time code:unconfined + blocked python_env folder refuses without spending code:unconfined."""
+
+    worker = env.make_agent(lead=False, task_id="task-f5-m2")
+    scope = workspace_scope(env.layout.workspaces_dir, OWNER.person_id)
+    m2_env = scope.home / "python_envs" / "m2-env"
+    (m2_env / "src").mkdir(parents=True, exist_ok=True)
+    (m2_env / "src" / "main.py").write_text("print('m2')\n", encoding="utf-8")
+
+    # Lasting primary (code:python), one-time secondary (code:unconfined), NO one-time folder grant!
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="code:python"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=worker.context_id,
+        ),
+    )
+    g_unc = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+            AccessLevel.FULL,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id=f"{person_folder_id(OWNER.person_id)}/python_envs/m2-env"),
+            AccessLevel.WRITE,
+            kind=GrantKind.BLOCK,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            for_person_id=None,
+        ),
+    )
+    hook = AccessDecisionHook(worker)
+    set_agent_ref(worker)
+
+    async def scenario() -> None:
+        with task_work("task-f5-m2"):
+            ev = _before_event(
+                "python_env",
+                {"action": "run", "env_name": "m2-env", "path": "src/main.py", "unconfined": True},
+            )
+            await hook.before_tool_call(ev)
+            assert ev.cancel_tool
+            payload = json.loads(ev.cancel_tool)
+            assert payload["status"] == "access_denied"
+            assert payload["tool_id"] == "fn:files"
+            assert env.repo.get(g_unc.grant_id).uses_remaining == 1
+
+    asyncio.run(scenario())
+
+
+def test_f6_conflict_on_secondary_grant_attributes_secondary_tool(env) -> None:
+    """F6: a lost race on code:unconfined produces a refusal naming code:unconfined (not code:shell)."""
+
+    worker = env.make_agent(lead=False, task_id="task-f6-attr")
+    access = access_runtime.runtime_access(worker)
+    set_agent_ref(worker)
+    with task_work("task-f6-attr"):
+        principal, person, _tid = access_runtime.task_access(worker, access)
+
+    g_shell = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="code:shell"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            uses_remaining=1,
+            task_id=worker.context_id,
+        ),
+    )
+    g_unc = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+            AccessLevel.FULL,
+            lifetime=GrantLifetime.ONE_TIME,
+            uses_remaining=1,
+            task_id=worker.context_id,
+        ),
+    )
+    orig_consume = env.repo.consume_all
+
+    def racing(ids, *, at):
+        env.repo.consume_all = orig_consume
+        orig_consume((g_unc.grant_id,), at=at)
+        return orig_consume(ids, at=at)
+
+    env.repo.consume_all = racing
+    try:
+        shell_res = env.catalog.resolve_function("shell", {"command": "id", "unconfined": True})
+        decisions = env.service.decide_all(
+            agent=principal,
+            person=person,
+            checks=(
+                OperationCheck(resolution=shell_res, hand_on_for_task=True),
+                OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),
+            ),
+            task_id=principal.work_id,
+            consume=True,
+        )
+    finally:
+        env.repo.consume_all = orig_consume
+
+    assert len(decisions) == 1
+    d = decisions[0]
+    assert not d.allowed
+    assert d.tool_id == "code:unconfined"
+    assert d.level is AccessLevel.FULL
+    assert env.repo.get(g_shell.grant_id).uses_remaining == 1
+    assert env.repo.get(g_unc.grant_id).uses_remaining == 0
+
+
+@pytest.mark.parametrize("write_first", [True, False])
+def test_f7_decide_all_prefers_single_covering_grant_across_distinct_subjects(env, write_first: bool) -> None:
+    """F7: overlapping one-time grants on distinct subjects spend only the single grant covering both checks."""
+
+    worker = env.make_agent(lead=False, task_id=f"task-f7-{write_first}")
+    access = access_runtime.runtime_access(worker)
+    set_agent_ref(worker)
+    with task_work(f"task-f7-{write_first}"):
+        principal, person, _tid = access_runtime.task_access(worker, access)
+
+    agent_sub = SubjectRefV1(kind=SubjectKind.AGENT, id=worker.id)
+    g_write = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw"),
+            AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    g_read = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            agent_sub,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/shared_rw/sub"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+        ),
+    )
+    write_chk = FolderCheck(target_id="data/shared_rw/sub/dest.txt", is_file=True, level=AccessLevel.WRITE)
+    read_chk = FolderCheck(target_id="data/shared_rw/sub/src.txt", is_file=True, level=AccessLevel.READ)
+    checks = (write_chk, read_chk) if write_first else (read_chk, write_chk)
+
+    decisions = env.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=checks,
+        task_id=principal.work_id,
+        consume=True,
+    )
+    assert all(d.allowed for d in decisions)
+    assert env.repo.get(g_write.grant_id).uses_remaining == 0
+    assert env.repo.get(g_read.grant_id).uses_remaining == 1
+
+
+def test_f8_web_artifact_inspect_manifest_block_keeps_one_time_grant(env) -> None:
+    """F8: web_artifact_inspect(dir, action='manifest') predicts manifest.json and refuses before spending fn:web_research."""
+
+    worker = env.make_agent(lead=False, task_id="task-f8-manifest", person=GUEST)
+    scope = workspace_scope(env.layout.workspaces_dir, GUEST.person_id)
+    run_dir = scope.home / "research" / "run-1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "manifest.json").write_text('{"files": []}\n', encoding="utf-8")
+
+    g_web = env.service.grant_by_person(
+        OWNER,
+        _grant(
+            GUEST_SUBJECT,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:web_research"),
+            AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.context_id,
+            for_person_id=None,
+            for_agent_type=WORKER_TYPE,
+        ),
+    )
+    env.service.grant_by_person(
+        GUEST,
+        _grant(
+            WORKER_SUBJECT,
+            TargetRefV1(kind=TargetKind.FILE, id=f"{person_folder_id(GUEST.person_id)}/research/run-1/manifest.json"),
+            AccessLevel.READ,
+            kind=GrantKind.BLOCK,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            for_person_id=None,
+        ),
+    )
+    hook = AccessDecisionHook(worker)
+    set_agent_ref(worker)
+
+    async def scenario() -> None:
+        with task_work("task-f8-manifest"):
+            ev = _before_event("web_artifact_inspect", {"path": str(run_dir), "action": "manifest"})
+            await hook.before_tool_call(ev)
+            assert ev.cancel_tool
+            payload = json.loads(ev.cancel_tool)
+            assert payload["status"] == "access_denied"
+            assert payload["tool_id"] == "fn:files"
+            assert env.repo.get(g_web.grant_id).uses_remaining == 1
+
+    asyncio.run(scenario())
+
+
+def test_f9_inbox_card_explains_one_time_unconfined_covers_whole_call(env) -> None:
+    """F9: Inbox card for one-time code:unconfined explains that one use covers one call and all its commands."""
+
+    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal
+    from access_control.inbox import StoredAccessInbox
+    from access_control.requests import AccessRequests
+    from assistant_gateway.access_inbox import (
+        UNCONFINED_ONE_TIME_EFFECT,
+        UNCONFINED_ONE_TIME_WORDS,
+        GatewayAccessInbox,
+        GatewayAccessInboxSettings,
+    )
+
+    settings = GatewayAccessInboxSettings(
+        team_id=TEAM,
+        instance_name="test-instance",
+        response_route="resp",
+        lead_agent_type=LEAD_TYPE,
+        inbox_url="http://localhost/?view=inbox",
+        instance_root=env.layout.root,
+        storage_settings=env.manager.storage_settings,
+        cedar_binary=str(BINARY),
+        authorization_enabled=True,
+    )
+    inbox = GatewayAccessInbox(
+        settings=settings,
+        memberships=SimpleNamespace(display_name=lambda pid: pid),
+        manager_client=SimpleNamespace(),
+        session_repository=SimpleNamespace(),
+        proactive_session=lambda: None,
+        emit_delivery_event=lambda _e: asyncio.sleep(0),
+    )
+    requests = AccessRequests(env.service, StoredAccessInbox(env.repo), LEAD_TYPE)
+    agent = AgentPrincipal(f"agent-{WORKER_TYPE}", WORKER_TYPE, AGENT_ROLE_WORKER, TEAM, work_id="ctx-f9")
+
+    unconfined_res = requests.submit(
+        requester=agent,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+        level=AccessLevel.FULL,
+        lifetime=GrantLifetime.ONE_TIME,
+        reason="Install system package",
+        task_id="task-f9",
+    )
+    assert unconfined_res.request is not None
+    view = inbox.review_view(requests, unconfined_res.request, can_decide=True)
+    assert view["lifetime_words"] == UNCONFINED_ONE_TIME_WORDS
+    assert "all its commands" in view["summary"]
+    assert UNCONFINED_ONE_TIME_EFFECT in view["effect"]
+
+    shell_res = requests.submit(
+        requester=agent,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="code:shell"),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        reason="Run build",
+        task_id="task-f9",
+    )
+    assert shell_res.request is not None
+    shell_view = inbox.review_view(requests, shell_res.request, can_decide=True)
+    assert shell_view["lifetime_words"] == "one use, in this task"
+    assert UNCONFINED_ONE_TIME_EFFECT not in shell_view["effect"]

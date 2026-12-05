@@ -13,7 +13,10 @@ production runtime import graph remains acyclic.
 
 from __future__ import annotations
 
+import ast
 import os
+import re
+import shlex
 import threading
 from collections.abc import Sequence
 from functools import lru_cache
@@ -25,6 +28,15 @@ from access_control.decisions import FolderCheck
 from access_control.folders import DataFolder, FolderIdError, FolderRoots, folder_chain
 from access_control.sensitive_paths import sensitive_reason
 from custom_messages.contracts.access_v2 import AccessLevel
+from custom_tools.call_arg_rules import (
+    RISKY_ATTR_CALLS,
+    RISKY_CALL_NAMES,
+    RISKY_IMPORTS,
+    SAFE_SHELL_DEVICE_PATHS,
+    SECRET_LITERAL_PATTERNS,
+    looks_like_shell_path_token,
+    strip_redirection_prefix,
+)
 from custom_tools.runtime_context import get_agent_ref
 from runtime_settings.instance_layout import USERS_DIRNAME, InstanceLayout, WorkspaceScope
 from storage.access_repository import AccessRepository
@@ -393,6 +405,271 @@ def plan_folder_checks(
     return tuple(normalized)
 
 
+def _private_area_literals_in_scope(layout: InstanceLayout | None) -> list[str]:
+    literals = [str(path).lower() for path in configured_control_paths()]
+    if layout is not None:
+        literals += [
+            str(path).lower()
+            for path in (
+                layout.control_dir,
+                layout.dbs_dir,
+                layout.state_dir,
+                layout.root / "runtime",
+                layout.root / "auth",
+                layout.root / "instance_config.yaml",
+            )
+        ]
+    return literals
+
+
+def _without_skill_dir_references_in_scope(normalized: str, layout: InstanceLayout | None) -> str:
+    if layout is None:
+        return normalized
+    for skill_dir in layout.agent_readable_skill_dirs:
+        pattern = re.escape(str(skill_dir).lower()) + r"(?!/\.\.)"
+        normalized = re.sub(pattern, " ", normalized)
+    return normalized
+
+
+def contains_protected_runtime_control_reference_in_scope(
+    value: str, *, layout: InstanceLayout | None
+) -> bool:
+    """Conservatively detect literal references to areas closed to agents."""
+
+    normalized = _without_skill_dir_references_in_scope(
+        str(value or "").replace("\\", "/").lower(), layout
+    )
+    return any(literal and literal in normalized for literal in _private_area_literals_in_scope(layout))
+
+
+def _protected_runtime_control_shell_error() -> str:
+    return (
+        "Team control files, databases, and runtime records cannot be accessed through "
+        "shell. Read them through get_runtime_configuration_context, get_team_composition "
+        "and get_available_agent_types; change them through the typed runtime-settings, "
+        "team composition, agent provisioning, and skill installation tools."
+    )
+
+
+def resolve_shell_work_dir_in_scope(
+    base_dir: str | Path,
+    override: str | None,
+    *,
+    scope: WorkspaceScope,
+    layout: InstanceLayout | None,
+    data_folders: Sequence[DataFolder],
+    shares_decided: bool = False,
+) -> str:
+    """Resolve and policy-check a shell working directory against ``scope``."""
+
+    raw = str(override or "").strip()
+    if not raw:
+        candidate = Path(str(base_dir)).expanduser().resolve()
+    else:
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(str(base_dir)).expanduser().resolve() / candidate
+    return str(
+        ensure_allowed_path_in_scope(
+            str(candidate),
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            for_write=False,
+            shares_decided=shares_decided,
+        )
+    )
+
+
+def validate_shell_command_path_tokens_in_scope(
+    command: str,
+    *,
+    cwd: str,
+    scope: WorkspaceScope,
+    layout: InstanceLayout | None,
+    data_folders: Sequence[DataFolder],
+    shares_decided: bool = False,
+) -> None:
+    """Apply the shell path-token and protected-control checks shared by hook and tool."""
+
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        return
+    for token in tokens:
+        if Path(token).name in {"sh", "bash", "zsh"}:
+            continue
+        candidate = strip_redirection_prefix(token)
+        if candidate:
+            candidate_path = Path(candidate).expanduser()
+            if not candidate_path.is_absolute():
+                candidate_path = Path(cwd).expanduser().resolve() / candidate_path
+        else:
+            candidate_path = None
+        if (
+            candidate_path is not None
+            and protected_runtime_control_kind_in_scope(candidate_path, scope=scope, layout=layout) is not None
+        ):
+            raise PathPolicyError(
+                _protected_runtime_control_shell_error(),
+                reason_code=PROTECTED_RUNTIME_CONTROL_DENIED,
+            )
+        if not looks_like_shell_path_token(candidate):
+            continue
+        path = Path(candidate).expanduser()
+        if path in SAFE_SHELL_DEVICE_PATHS:
+            continue
+        if not path.is_absolute():
+            path = Path(cwd).expanduser().resolve() / path
+        ensure_allowed_path_in_scope(
+            str(path),
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            for_write=False,
+            shares_decided=shares_decided,
+        )
+    for index, token in enumerate(tokens[:-2]):
+        if Path(token).name in {"sh", "bash", "zsh"} and tokens[index + 1] == "-c":
+            validate_shell_command_path_tokens_in_scope(
+                tokens[index + 2],
+                cwd=cwd,
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+                shares_decided=shares_decided,
+            )
+    if contains_protected_runtime_control_reference_in_scope(command, layout=layout):
+        raise PathPolicyError(
+            _protected_runtime_control_shell_error(),
+            reason_code=PROTECTED_RUNTIME_CONTROL_DENIED,
+        )
+
+
+def resolve_python_env_path_in_scope(
+    env_dir: Path,
+    raw_path: str | None,
+    *,
+    default: str,
+    scope: WorkspaceScope,
+    layout: InstanceLayout | None,
+    data_folders: Sequence[DataFolder],
+    for_write: bool = False,
+    shares_decided: bool = False,
+) -> Path:
+    """Resolve a path inside ``env_dir`` and enforce path policy + env-root containment."""
+
+    rendered = str(raw_path or default).strip() or default
+    candidate = Path(rendered).expanduser()
+    if not candidate.is_absolute():
+        candidate = env_dir / candidate
+    resolved = ensure_allowed_path_in_scope(
+        str(candidate),
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
+        for_write=for_write,
+        shares_decided=shares_decided,
+    )
+    resolved_env_dir = env_dir.resolve()
+    if not is_same_or_child(resolved, resolved_env_dir):
+        raise PermissionError(f"Python environment path is outside env root: {resolved}")
+    return resolved
+
+
+def _ast_attribute_name(node: ast.AST) -> str:
+    parts: list[str] = []
+    current: ast.AST | None = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+    return ".".join(reversed(parts))
+
+
+def _literal_names_closed_area(
+    literal: str,
+    *,
+    base_dir: Path | None,
+    scope: WorkspaceScope | None,
+    layout: InstanceLayout | None,
+) -> bool:
+    text = literal.strip()
+    if base_dir is None or scope is None or "/" not in text or "\n" in text or len(text) > 4096:
+        return False
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    try:
+        return protected_runtime_control_kind_in_scope(candidate, scope=scope, layout=layout) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def inspect_python_source_in_scope(
+    source: str,
+    *,
+    path: str | None = None,
+    base_dir: Path | None = None,
+    scope: WorkspaceScope | None = None,
+    layout: InstanceLayout | None = None,
+) -> dict[str, Any]:
+    """Deterministic Python source inspection shared by ``python_env`` and the pre-tool access hook."""
+
+    warnings: list[str] = []
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=path or "<python_env>")
+    except SyntaxError as exc:
+        return {
+            "path": path,
+            "status": "error",
+            "errors": [f"SyntaxError line {exc.lineno}: {exc.msg}"],
+            "warnings": [],
+        }
+
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module.split(".", 1)[0])
+        elif isinstance(node, ast.Call):
+            call_name = _ast_attribute_name(node.func)
+            if isinstance(node.func, ast.Name) and node.func.id in RISKY_CALL_NAMES:
+                warnings.append(f"Uses dynamic or filesystem call `{node.func.id}`.")
+            elif call_name in RISKY_ATTR_CALLS:
+                warnings.append(f"Uses process/filesystem/network call `{call_name}`.")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            literal = node.value
+            if contains_protected_runtime_control_reference_in_scope(
+                literal, layout=layout
+            ) or _literal_names_closed_area(literal, base_dir=base_dir, scope=scope, layout=layout):
+                errors.append(
+                    "Python source references a protected runtime control path; "
+                    "use the typed staged runtime-settings workflow instead."
+                )
+            for pattern in SECRET_LITERAL_PATTERNS:
+                if pattern.search(literal):
+                    warnings.append("Contains a string literal that resembles a secret or credential.")
+                    break
+
+    risky_imports = sorted(imports.intersection(RISKY_IMPORTS))
+    if risky_imports:
+        warnings.append(
+            f"Imports modules with filesystem, process, or network capability: {', '.join(risky_imports)}."
+        )
+
+    deduped_warnings = list(dict.fromkeys(warnings))
+    return {
+        "path": path,
+        "status": "ok" if not errors else "error",
+        "errors": errors,
+        "warnings": deduped_warnings,
+    }
+
+
 __all__ = [
     "DATA_FOLDER_READ_ONLY",
     "PERSON_WORKSPACE_DENIED",
@@ -404,14 +681,19 @@ __all__ = [
     "collect_folder_checks",
     "configured_control_paths",
     "configured_data_folders",
+    "contains_protected_runtime_control_reference_in_scope",
     "current_instance_layout",
     "data_folder_of_in_folders",
     "ensure_allowed_path_in_scope",
     "in_other_persons_folder",
+    "inspect_python_source_in_scope",
     "is_same_or_child",
     "plan_folder_checks",
     "protected_agent_locations",
     "protected_runtime_control_kind_in_scope",
     "resolve_in_scope",
+    "resolve_python_env_path_in_scope",
+    "resolve_shell_work_dir_in_scope",
+    "validate_shell_command_path_tokens_in_scope",
     "workspaces_root",
 ]

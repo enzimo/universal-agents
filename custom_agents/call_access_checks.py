@@ -4,19 +4,34 @@ Some agent tool calls perform a second access decision inside the tool after
 the pre-tool hook runs:
 
 - Operation-level second decisions:
-  - ``shell`` (``unconfined=true``) -> ``code:unconfined`` (``FULL``)
+  - ``shell`` (``unconfined=true``) -> ``code:unconfined`` (``FULL``), only
+    after the same cheap command/policy/work_dir checks ``shell`` runs first;
   - ``python_env`` (``action`` in ``{"install", "run"}`` and ``unconfined=true``)
-    -> ``code:unconfined`` (``FULL``)
+    -> ``code:unconfined`` (``FULL``), only after the same cheap env/package/
+    script/syntax checks ``python_env`` runs first;
   - ``resolve_after_action_report_review`` (``status="saved_to_knowledge"``)
-    -> ``knowledge_write`` (``fn:knowledge``, ``WRITE``)
+    -> ``knowledge_write`` (``fn:knowledge``, ``WRITE``), only after the same
+    manager-only, input, and pending-review/person checks the tool runs first;
+  - ``create_execution_job`` (``activate=true``) and
+    ``set_execution_job_enabled`` (``enabled=true``) -> lasting-only
+    ``fn:execution_control`` (``WRITE``) and, on ``LOCAL`` profiles, lasting-only
+    ``code:unconfined`` (``FULL``) checked non-consumingly before spending any
+    one-time grant;
+  - ``open_execution_ssh_session``, ``read_execution_ssh_session``,
+    ``write_execution_ssh_session``, and ``resize_execution_ssh_session`` ->
+    non-one-time ``create_execution_ssh_session`` (``fn:execution_control``,
+    ``WRITE``) matching ``require_ssh_connect`` before spending any one-time
+    grant.
 - Folder-level second decisions: every file-using tool that calls
   ``custom_tools.file_access``. When the tool's primary operation (or an extra
-  operation check) would spend a one-time grant, ``AccessService.decide_all``
+  operation check) would spend a one-time grant, or when either side holds an
+  active one-time folder/file grant for the task, ``AccessService.decide_all``
   evaluates these folder checks lazily via ``extra_checks_if_consuming`` so all
   one-time grants across operations and folders commit atomically or stay
   unspent on refusal. When primary checks are covered by lasting/standard
-  grants, folder checks remain in ``custom_tools.file_access`` so its lasting
-  allow cache is unaffected.
+  grants and no one-time folder grant is active for the task, folder checks
+  remain in ``custom_tools.file_access`` so its lasting allow cache is
+  unaffected.
 
 All path resolution and ``FolderCheck`` construction delegate to
 ``custom_tools.path_rules``, and all argument normalization/input-validation
@@ -35,42 +50,65 @@ is still enforced by the in-tool decision, which logs
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from access_catalog.catalog import ToolCatalog
+from access_control import safe_open
 from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
     UNCONFINED_EXECUTION_TOOL_ID,
     FolderCheck,
     OperationCheck,
 )
+from access_control.safe_open import UnsafePath
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
+    ChangeApprovalMode,
     ClassificationSource,
     OperationResolutionV1,
 )
+from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
 from custom_tools.call_arg_rules import (
+    DEFAULT_PYTHON_CODE_PATH,
     PYTHON_ENV_ACTIONS,
     PYTHON_ENV_UNCONFINED_ACTIONS,
     KnowledgeLesson,
+    blocked_credential_command,
     is_report_site_kind,
     lesson_problem,
+    loopback_target,
     normalize_python_env_action,
+    normalize_python_env_args,
+    normalize_python_env_packages,
+    normalize_shell_commands,
     parse_after_action_report_review_status,
     parse_bool_arg,
+    parse_python_env_command,
     resolve_python_env_slug,
     safe_python_env_slug,
+    validate_shell_command,
 )
 from custom_tools.path_rules import (
     configured_data_folders,
     current_instance_layout,
+    inspect_python_source_in_scope,
     plan_folder_checks,
     resolve_in_scope,
+    resolve_python_env_path_in_scope,
+    resolve_shell_work_dir_in_scope,
+    validate_shell_command_path_tokens_in_scope,
     workspaces_root,
 )
+from runtime_hosting.execution_contracts import (
+    ExecutionBackendKind,
+    OwnerScopeKind,
+    OwnerScopeV1,
+)
+from runtime_hosting.profiles import ExecutionProfileRegistry
 from runtime_settings.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
@@ -78,6 +116,7 @@ from runtime_settings.instance_layout import (
     WorkspaceScope,
     workspace_scope,
 )
+from storage.execution_control_repository import create_execution_control_repository
 
 UNCONFINED_RESOLUTION = OperationResolutionV1(
     tool_id=UNCONFINED_EXECUTION_TOOL_ID,
@@ -87,6 +126,15 @@ UNCONFINED_RESOLUTION = OperationResolutionV1(
 )
 
 SKILL_SCANS_DIRNAME = "skill_scans"
+_MAX_PREFLIGHT_SCRIPT_BYTES = 2 * 1024 * 1024
+_SSH_CONNECT_FUNCTIONS = frozenset(
+    {
+        "open_execution_ssh_session",
+        "read_execution_ssh_session",
+        "write_execution_ssh_session",
+        "resize_execution_ssh_session",
+    }
+)
 
 _RawPathItem = tuple[str | Path, bool, bool | None]
 _PathPlanner = Callable[[Any, WorkspaceScope, Mapping[str, Any]], tuple[_RawPathItem, ...]]
@@ -99,32 +147,347 @@ def _safe_int(value: Any) -> int:
         return 0
 
 
-def _shell_extra_ops(args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+def _shell_item_passes_early_checks(
+    item: Any,
+    *,
+    default_work_dir: str | None,
+    scope: WorkspaceScope | None,
+    layout: Any,
+    data_folders: Any,
+) -> tuple[bool, bool]:
+    """Return ``(syntax_ok, reaches_code_access)`` for one shell command entry."""
+
+    try:
+        cmd_str, cmd_opts = validate_shell_command(item)
+    except ValueError:
+        return False, False
+    if blocked_credential_command(cmd_str) or loopback_target(cmd_str):
+        return True, False
+    if scope is not None and default_work_dir is not None:
+        try:
+            cmd_work_dir = resolve_shell_work_dir_in_scope(
+                default_work_dir,
+                cmd_opts.get("work_dir"),
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+                shares_decided=True,
+            )
+            validate_shell_command_path_tokens_in_scope(
+                cmd_str,
+                cwd=cmd_work_dir,
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+                shares_decided=True,
+            )
+        except (PermissionError, ValueError, OSError):
+            return True, False
+    return True, True
+
+
+def _shell_extra_ops(
+    args: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+) -> tuple[OperationCheck, ...]:
     if args.get("command") is None:
         return ()
     if not parse_bool_arg(args.get("unconfined"), default=False):
         return ()
-    return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
+    if args.get("timeout") is not None:
+        try:
+            int(args["timeout"])
+        except (TypeError, ValueError):
+            return ()
+    commands = normalize_shell_commands(args.get("command"))
+    if not commands:
+        return ()
+
+    scope: WorkspaceScope | None = None
+    layout: Any = None
+    data_folders: Any = ()
+    resolved_work_dir: str | None = None
+    if agent is not None:
+        scope = workspace_scope(workspaces_root(agent), person_id)
+        layout = current_instance_layout(agent)
+        data_folders = configured_data_folders(agent)
+        try:
+            resolved_work_dir = resolve_shell_work_dir_in_scope(
+                args.get("work_dir") or str(scope.home),
+                None,
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+                shares_decided=True,
+            )
+        except (PermissionError, ValueError, OSError):
+            return ()
+
+    parallel = parse_bool_arg(args.get("parallel"), default=False)
+    ignore_errors = parse_bool_arg(args.get("ignore_errors"), default=False)
+    if parallel:
+        reaches = any(
+            _shell_item_passes_early_checks(
+                item,
+                default_work_dir=resolved_work_dir,
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+            )[1]
+            for item in commands
+        )
+        if not reaches:
+            return ()
+        return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
+
+    for item in commands:
+        syntax_ok, reaches = _shell_item_passes_early_checks(
+            item,
+            default_work_dir=resolved_work_dir,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+        )
+        if not syntax_ok:
+            return ()
+        if reaches:
+            return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
+        if not ignore_errors:
+            return ()
+    return ()
 
 
-def _python_env_extra_ops(args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+def _safe_inspect_env_script(
+    script_path: Path,
+    *,
+    env_dir: Path,
+    scope: WorkspaceScope,
+    layout: Any,
+) -> bool:
+    """Verify ``script_path`` exists safely without following links and passes syntax/policy inspection."""
+
+    real_home = Path(os.path.realpath(scope.home))
+    try:
+        rel_parts = script_path.resolve().relative_to(real_home).parts
+    except ValueError:
+        return False
+    try:
+        entry = safe_open.entry_status(real_home, rel_parts)
+    except (UnsafePath, OSError):
+        return False
+    if entry is None or not stat.S_ISREG(entry.st_mode):
+        return False
+    if script_path.suffix != ".py":
+        return True
+    try:
+        raw = safe_open.read_bytes(real_home, rel_parts, max_bytes=_MAX_PREFLIGHT_SCRIPT_BYTES)
+        source = raw.decode("utf-8")
+    except (UnsafePath, OSError, UnicodeDecodeError):
+        return False
+    rel_to_env = script_path.resolve().relative_to(env_dir.resolve()).as_posix()
+    inspection = inspect_python_source_in_scope(
+        source, path=rel_to_env, base_dir=env_dir, scope=scope, layout=layout
+    )
+    return not inspection.get("errors")
+
+
+def _python_env_run_passes_early_checks(
+    args: Mapping[str, Any],
+    *,
+    env_dir: Path,
+    scope: WorkspaceScope,
+    layout: Any,
+    data_folders: Any,
+) -> bool:
+    try:
+        run_work_dir = resolve_python_env_path_in_scope(
+            env_dir,
+            args.get("work_dir"),
+            default=".",
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            for_write=False,
+            shares_decided=True,
+        )
+    except (PermissionError, ValueError, OSError):
+        return False
+
+    command_text = str(args.get("command") or "").strip()
+    if command_text:
+        try:
+            tokens, script_index = parse_python_env_command(command_text)
+        except ValueError:
+            return False
+        executable = tokens[0]
+        if "/" in executable or "\\" in executable:
+            try:
+                resolve_python_env_path_in_scope(
+                    env_dir,
+                    str(run_work_dir / executable) if not Path(executable).expanduser().is_absolute() else executable,
+                    default=".",
+                    scope=scope,
+                    layout=layout,
+                    data_folders=data_folders,
+                    for_write=False,
+                    shares_decided=True,
+                )
+            except (PermissionError, ValueError, OSError):
+                return False
+        script_arg = tokens[script_index]
+        script_raw = script_arg if Path(script_arg).expanduser().is_absolute() else str(run_work_dir / script_arg)
+        try:
+            target = resolve_python_env_path_in_scope(
+                env_dir,
+                script_raw,
+                default=DEFAULT_PYTHON_CODE_PATH,
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+                for_write=False,
+                shares_decided=True,
+            )
+        except (PermissionError, ValueError, OSError):
+            return False
+        return _safe_inspect_env_script(target, env_dir=env_dir, scope=scope, layout=layout)
+
+    try:
+        normalize_python_env_args(args.get("args"))
+        target = resolve_python_env_path_in_scope(
+            env_dir,
+            args.get("path"),
+            default=DEFAULT_PYTHON_CODE_PATH,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            for_write=False,
+            shares_decided=True,
+        )
+    except (PermissionError, ValueError, OSError):
+        return False
+    return _safe_inspect_env_script(target, env_dir=env_dir, scope=scope, layout=layout)
+
+
+def _python_env_extra_ops(
+    args: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+    context_id: str | None = None,
+) -> tuple[OperationCheck, ...]:
     action = normalize_python_env_action(args.get("action"))
     if action not in PYTHON_ENV_UNCONFINED_ACTIONS:
         return ()
     if not parse_bool_arg(args.get("unconfined"), default=False):
         return ()
-    # Skip if an explicit env_name is syntactically invalid (tool rejects before code_access).
-    raw_env_name = str(args.get("env_name") or "").strip()
-    if raw_env_name and not safe_python_env_slug(raw_env_name):
+
+    if action == "install":
+        try:
+            packages = normalize_python_env_packages(args.get("packages"))
+        except ValueError:
+            return ()
+        if not packages:
+            return ()
+    elif action == "run":
+        command_text = str(args.get("command") or "").strip()
+        if command_text:
+            try:
+                parse_python_env_command(command_text)
+            except ValueError:
+                return ()
+        else:
+            try:
+                normalize_python_env_args(args.get("args"))
+            except ValueError:
+                return ()
+
+    if agent is None:
+        raw_env_name = str(args.get("env_name") or "").strip()
+        if raw_env_name and not safe_python_env_slug(raw_env_name):
+            return ()
+        return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
+
+    try:
+        slug = resolve_python_env_slug(args.get("env_name"), context_id=context_id)
+    except ValueError:
         return ()
+    scope = workspace_scope(workspaces_root(agent), person_id)
+    if not scope.home.is_dir():
+        return ()
+    if action == "run":
+        env_dir = scope.home / PERSON_PYTHON_ENVS_DIRNAME / slug
+        if not _python_env_run_passes_early_checks(
+            args,
+            env_dir=env_dir,
+            scope=scope,
+            layout=current_instance_layout(agent),
+            data_folders=configured_data_folders(agent),
+        ):
+            return ()
     return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
 
 
-def _aar_review_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+def lookup_pending_aar_review_for_lesson(
+    agent: Any,
+    *,
+    person_id: str | None,
+    review_id: str,
+    report_id: str,
+) -> tuple[Any | None, dict[str, Any] | None]:
+    """Look up a pending review eligible to save a lesson for ``person_id``.
+
+    Shared by ``custom_tools.providers.context_memory._save_lesson`` and
+    ``_aar_review_extra_ops`` so the pre-tool hook skips ``fn:knowledge`` when
+    the tool will stop before ``save_review_lesson`` (missing review, already
+    resolved, or belonging to another person's work).
+    """
+
+    tasks = getattr(agent, "task_manager", None)
+    runtime = getattr(tasks, "operations_runtime", None) if tasks is not None else None
+    if tasks is None or runtime is None or not hasattr(tasks, "get_after_action_report_review"):
+        return None, None
+    review = None
+    if review_id:
+        review = runtime.run_sync(tasks.get_after_action_report_review, review_id, person_id=person_id)
+    if review is None and report_id:
+        review = runtime.run_sync(
+            tasks.get_after_action_report_review_by_report_id, report_id, person_id=person_id
+        )
+    if review is None:
+        return None, {
+            "error": "AfterActionReport review not found",
+            "review_id": review_id or None,
+            "report_id": report_id or None,
+        }
+    if review.status is not AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
+        return None, {
+            "error": f"This review is already resolved ({review.status.value}); a lesson is saved once."
+        }
+    if (person_id or "") != (review.person_id or ""):
+        return None, {
+            "error": "This review is about other work than the work this task does, so its lesson was not saved.",
+            "error_code": "review_person_mismatch",
+        }
+    return review, None
+
+
+def _aar_review_extra_ops(
+    catalog: ToolCatalog,
+    args: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+) -> tuple[OperationCheck, ...]:
+    if agent is not None and getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE:
+        return ()
     parsed_status = parse_after_action_report_review_status(args.get("status"))
     if parsed_status is not AfterActionReportReviewStatus.SAVED_TO_KNOWLEDGE:
         return ()
-    if not (str(args.get("review_id") or "") or str(args.get("report_id") or "")):
+    review_id = str(args.get("review_id") or "")
+    report_id = str(args.get("report_id") or "")
+    if not (review_id or report_id):
         return ()
     summary = args.get("knowledge_summary")
     lesson = KnowledgeLesson(
@@ -138,24 +501,208 @@ def _aar_review_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tupl
         return ()
     if not str(args.get("decision_summary") or "").strip():
         return ()
+    if agent is not None:
+        tasks = getattr(agent, "task_manager", None)
+        if (
+            tasks is not None
+            and getattr(tasks, "operations_runtime", None) is not None
+            and hasattr(tasks, "get_after_action_report_review")
+        ):
+            review, error = lookup_pending_aar_review_for_lesson(
+                agent,
+                person_id=person_id,
+                review_id=review_id,
+                report_id=report_id,
+            )
+            if error is not None or review is None:
+                return ()
     resolution = catalog.resolve_function("knowledge_write", {"page": lesson.page})
     return (OperationCheck(resolution=resolution, hand_on_for_task=True),)
+
+
+def _execution_owner_scope(agent: Any, person_id: str | None) -> OwnerScopeV1 | None:
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return None
+    return OwnerScopeV1(
+        scope_kind=OwnerScopeKind.USER if person_id else OwnerScopeKind.TEAM,
+        owner_id=person_id or team_id,
+        team_id=team_id,
+    )
+
+
+def _load_execution_store(agent: Any) -> tuple[Any, Any] | None:
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
+    if not configured_path:
+        return None
+    try:
+        config = GatewayInstanceConfig.load_for_process(configured_path)
+    except Exception:
+        return None
+    if not config.execution_control.enabled:
+        return None
+    try:
+        repo = create_execution_control_repository(config.resolve_manager_storage_settings())
+    except Exception:
+        return None
+    return config, repo
+
+
+def _execution_revision_is_local(
+    agent: Any,
+    *,
+    person_id: str | None,
+    revision_id: str = "",
+    job_id: str = "",
+) -> bool:
+    if agent is None:
+        return False
+    owner = _execution_owner_scope(agent, person_id)
+    if owner is None:
+        return False
+    loaded = _load_execution_store(agent)
+    if loaded is None:
+        return False
+    config, repo = loaded
+    target_revision_id = revision_id.strip()
+    if not target_revision_id and job_id.strip():
+        job = repo.get_job(team_id=owner.team_id, job_id=job_id.strip())
+        if job is None or job.owner != owner:
+            return False
+        target_revision_id = job.revision_id
+    if not target_revision_id:
+        return False
+    revision = repo.get_revision(team_id=owner.team_id, revision_id=target_revision_id)
+    if revision is None or revision.owner != owner:
+        return False
+    try:
+        profiles = ExecutionProfileRegistry(config.execution_control.profiles)
+        profile = profiles.require(profile_id=revision.profile_id, profile_digest=revision.profile_digest)
+    except Exception:
+        return False
+    return profile.backend is ExecutionBackendKind.LOCAL
+
+
+def _execution_job_extra_ops(
+    catalog: ToolCatalog,
+    function: str,
+    args: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+) -> tuple[OperationCheck, ...]:
+    if function == "create_execution_job":
+        if not parse_bool_arg(args.get("activate"), default=False):
+            return ()
+        checks: list[OperationCheck] = [
+            OperationCheck(
+                resolution=catalog.resolve_function(function, args),
+                hand_on_for_task=False,
+                lasting_only=True,
+            )
+        ]
+        if _execution_revision_is_local(
+            agent,
+            person_id=person_id,
+            revision_id=str(args.get("revision_id") or ""),
+        ):
+            checks.append(
+                OperationCheck(
+                    resolution=UNCONFINED_RESOLUTION,
+                    hand_on_for_task=False,
+                    lasting_only=True,
+                )
+            )
+        return tuple(checks)
+    if function == "set_execution_job_enabled":
+        if not parse_bool_arg(args.get("enabled"), default=False):
+            return ()
+        checks = [
+            OperationCheck(
+                resolution=catalog.resolve_function(function, args),
+                hand_on_for_task=False,
+                lasting_only=True,
+            )
+        ]
+        if _execution_revision_is_local(
+            agent,
+            person_id=person_id,
+            job_id=str(args.get("job_id") or ""),
+        ):
+            checks.append(
+                OperationCheck(
+                    resolution=UNCONFINED_RESOLUTION,
+                    hand_on_for_task=False,
+                    lasting_only=True,
+                )
+            )
+        return tuple(checks)
+    return ()
+
+
+def _ssh_session_extra_ops(
+    catalog: ToolCatalog,
+    args: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+) -> tuple[OperationCheck, ...]:
+    resolution = catalog.resolve_function("create_execution_ssh_session")
+    task_id_override: str | None = None
+    lasting_only = False
+    session_id = str(args.get("session_id") or "").strip()
+    if agent is not None and session_id:
+        owner = _execution_owner_scope(agent, person_id)
+        loaded = _load_execution_store(agent) if owner is not None else None
+        if owner is not None and loaded is not None:
+            _config, repo = loaded
+            session = repo.get_interactive_session(team_id=owner.team_id, session_id=session_id)
+            if (
+                session is not None
+                and session.owner == owner
+                and session.connect_activation is not None
+                and session.connect_activation.approval.mode is ChangeApprovalMode.HELD_ACCESS
+            ):
+                holder_task_id = session.connect_activation.holder.task_id
+                if holder_task_id is None:
+                    lasting_only = True
+                else:
+                    task_id_override = holder_task_id
+    return (
+        OperationCheck(
+            resolution=resolution,
+            hand_on_for_task=False,
+            lasting_only=lasting_only,
+            allow_one_time=False,
+            task_id_override=task_id_override,
+        ),
+    )
 
 
 def extra_operation_checks(
     catalog: ToolCatalog,
     function: str,
     arguments: Mapping[str, Any] | None,
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+    context_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
     """Secondary operation checks that ``function`` will decide inside the tool."""
 
     args = arguments if isinstance(arguments, Mapping) else {}
     if function == "shell":
-        return _shell_extra_ops(args)
+        return _shell_extra_ops(args, agent=agent, person_id=person_id)
     if function == "python_env":
-        return _python_env_extra_ops(args)
+        return _python_env_extra_ops(args, agent=agent, person_id=person_id, context_id=context_id)
     if function == "resolve_after_action_report_review":
-        return _aar_review_extra_ops(catalog, args)
+        return _aar_review_extra_ops(catalog, args, agent=agent, person_id=person_id)
+    if function in {"create_execution_job", "set_execution_job_enabled"}:
+        return _execution_job_extra_ops(catalog, function, args, agent=agent, person_id=person_id)
+    if function in _SSH_CONNECT_FUNCTIONS:
+        return _ssh_session_extra_ops(catalog, args, agent=agent, person_id=person_id)
     return ()
 
 
@@ -271,6 +818,9 @@ def _plan_web_artifact_inspect(
         return ()
     if os.path.isdir(resolved):
         items.append((path, False, False))
+        action = str(args.get("action") or "stat").strip().lower()
+        if action == "manifest":
+            items.append((resolved / "manifest.json", False, True))
     return tuple(items)
 
 
@@ -408,4 +958,5 @@ __all__ = [
     "extra_operation_checks",
     "folder_checks_for_call",
     "has_folder_checks",
+    "lookup_pending_aar_review_for_lesson",
 ]
