@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from typing import Any, Dict, List, Optional
 
-from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TurnActionBatchRecord, TurnActionOutboxRecord
+from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
 from custom_agents.task_records import TaskInfo
 from custom_messages.contracts.task_v1 import TaskQuery
 
@@ -262,6 +262,9 @@ class ExecutionRuntimeState:
     task_state_projection_records: Dict[str, TaskStateProjectionRecord] = field(
         default_factory=dict
     )
+    terminalization_records: Dict[str, TaskTerminalizationRecord] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -410,6 +413,7 @@ TASK_SCOPED_FIELDS: tuple[TaskScopedField, ...] = (
         _record_owners("root_task_id", "local_task_id", "related_task_id"), keep=KeepRule.WHILE_ALL,
     ),
     TaskScopedField("execution_state", "task_state_projection_records", _record_owners("task_id")),
+    TaskScopedField("execution_state", "terminalization_records", _record_owners("task_id")),
 )
 
 # The task records themselves and their structure, kept by remove_task and

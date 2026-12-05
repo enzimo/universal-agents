@@ -8,7 +8,11 @@ import logging
 import json
 import sqlite3
 from typing import Any
-from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord, decode_runtime_snapshot
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TaskSnapshotRecord,
+    TaskTerminalizationRecord,
+    decode_runtime_snapshot,
+)
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
@@ -119,6 +123,7 @@ class RuntimeStateRepository(Protocol):
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
+        terminalization_record: Optional[TaskTerminalizationRecord] = None,
     ) -> None: ...
 
     def commit_task_runtime_recovery(
@@ -952,6 +957,7 @@ class _RelationalRuntimeStateRepository:
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
+        terminalization_record: Optional[TaskTerminalizationRecord] = None,
     ) -> None:
         """Commit one admitted task and links resolved while writing its history.
 
@@ -965,6 +971,15 @@ class _RelationalRuntimeStateRepository:
             ("plan_to_objective_id", plan_objective_links),
         ):
             records.update({(section, key): canonical_json(value) for key, value in links.items()})
+        if terminalization_record is not None:
+            if terminalization_record.task_id != task.task_id:
+                raise ValueError(
+                    f"Terminalization record task_id {terminalization_record.task_id!r} "
+                    f"does not match task {task.task_id!r}"
+                )
+            records[("terminalization_records", task.task_id)] = canonical_json(
+                terminalization_record.model_dump(mode="json")
+            )
         try:
             with self._connect() as conn:
                 self._begin_recovery(conn)

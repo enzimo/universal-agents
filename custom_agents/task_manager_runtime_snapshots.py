@@ -309,13 +309,21 @@ class RuntimeSnapshotCoordinator:
         try:
             if handoff is not None and isinstance(handoff.failure, RuntimeCustodyLost):
                 raise handoff.failure
+            task_info = self.task_state.tasks[task_id]
+            terminalization_record = self.execution_state.terminalization_records.get(task_id)
+            if (
+                terminalization_record is not None
+                and task_info.state != terminalization_record.terminal_state
+            ):
+                terminalization_record = None
             self.runtime_state_store.save_task_runtime_task(
                 owner_agent_id=self.identity.owner_agent_id,
-                task=capture_task(self.task_state.tasks[task_id]),
+                task=capture_task(task_info),
                 task_plan_links=self.plan_state.task_to_plan_id if self.operations.plans_enabled() else {},
                 task_objective_links=self.objective_state.task_to_objective_id if self.operations.objectives_enabled() else {},
                 plan_objective_links=self.objective_state.plan_to_objective_id if self.operations.objectives_enabled() else {},
                 deferred_message_id=None if handoff is None else handoff.message_id,
+                terminalization_record=terminalization_record,
             )
             return True
         except RuntimeCustodyLost as lost:
