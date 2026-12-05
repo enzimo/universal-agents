@@ -17,6 +17,7 @@ from custom_agents.conversation_attachments import INVENTORY_LIMIT
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
+from custom_tools.call_arg_rules import parse_after_action_report_review_status
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.providers._runtime import (
     _new_conversation_id,
@@ -755,11 +756,7 @@ _RESOLUTION_STATUSES = tuple(
 def _parse_after_action_report_review_status(
     status: str,
 ) -> Optional[AfterActionReportReviewStatus]:
-    normalized = (status or "").strip().lower()
-    for item in AfterActionReportReviewStatus:
-        if normalized == item.value:
-            return item
-    return None
+    return parse_after_action_report_review_status(status)
 
 
 def _render_after_action_report_review(review: Any) -> Dict[str, Any]:

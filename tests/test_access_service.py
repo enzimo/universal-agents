@@ -1419,6 +1419,17 @@ def test_decide_all_extra_checks_if_consuming(world):
         calls += 1
         return (folder_check,)
 
+    # 0. Primary check denied -> callback not invoked, returns primary refusal.
+    primary_denied = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(publish_res),),
+        task_id="task-extra",
+        extra_checks_if_consuming=extra_folder,
+    )
+    assert len(primary_denied) == 1 and not primary_denied[0].allowed
+    assert primary_denied[0].tool_id == "fn:publishing" and calls == 0
+
     # 1. Primary one-time grant with consume=False -> callback not invoked, nothing consumed.
     g_pub = service.grant_by_person(
         ALICE,
@@ -1480,6 +1491,19 @@ def test_decide_all_extra_checks_if_consuming(world):
     assert consumed == {g_pub.grant_id, g_folder.grant_id}
     assert service.store.get(g_pub.grant_id).uses_remaining == 0
     assert service.store.get(g_folder.grant_id).uses_remaining == 0
+
+    # Follow-up primary check inside the same call only reuses already-spent grants -> callback not invoked.
+    calls_before_reuse = calls
+    reused_primary = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(OperationCheck(publish_res),),
+        task_id="task-extra",
+        reusable_grant_ids=consumed,
+        extra_checks_if_consuming=extra_folder,
+    )
+    assert len(reused_primary) == 1 and reused_primary[0].allowed
+    assert reused_primary[0].consumed_grant_ids == () and calls == calls_before_reuse
 
     # Follow-up folder check inside the same call reuses the already-spent folder grant.
     rechecked = service.decide_folders(

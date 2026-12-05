@@ -783,13 +783,17 @@ class AccessService:
         reusable_grant_ids: frozenset[str] = frozenset(),
         extra_checks_if_consuming: Callable[[], Sequence[OperationCheck | FolderCheck]] | None = None,
     ) -> tuple[AccessDecisionV1, ...]:
-        """Decide one or more operation/folder checks together in one all-or-nothing write.
+        """Decide one or more operation/folder checks together with all-or-nothing one-time consumption.
 
         Every check is evaluated on both sides before any one-time grant is
-        used. When ``consume`` is True and ``extra_checks_if_consuming`` is
-        provided, if the primary ``checks`` all pass and would spend at least
-        one one-time grant, the callback's extra checks (such as folder checks
-        for a file-using tool) are evaluated and committed in the same atomic
+        spent: one-time grant consumption is all-or-nothing (no one-time use is
+        consumed if any check refuses or a store conflict occurs). Automatic
+        task hand-on grants (``hand_on_for_task=True``) may already be stored
+        while evaluating earlier checks if a later check refuses. When
+        ``consume`` is True and ``extra_checks_if_consuming`` is provided, if
+        the primary ``checks`` all pass and would spend at least one one-time
+        grant, the callback's extra checks (such as folder checks for a
+        file-using tool) are evaluated and committed in the same atomic
         ``consume_all`` transaction so a secondary refusal never wastes a
         primary one-time grant.
 
@@ -1157,10 +1161,11 @@ class AccessService:
         consume: bool = True,
         reusable_grant_ids: frozenset[str] = frozenset(),
     ) -> tuple[AccessDecisionV1, ...]:
-        """Decide one or more file/folder checks for one tool call in one all-or-nothing write.
+        """Decide one or more file/folder checks for one tool call with all-or-nothing one-time consumption.
 
         Delegates to ``decide_all`` so mixed and folder-only batches share the
-        exact same evaluation and atomic commit path.
+        exact same evaluation and atomic one-time consumption path (automatic
+        task hand-on grants may still be stored during evaluation).
         """
 
         return self.decide_all(

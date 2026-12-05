@@ -42,16 +42,21 @@ from access_control.decisions import FILES_TOOL_ID, AccessService, FolderCheck, 
 from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.folders import folder_chain
 from access_control.identity import IdentityRejected
-from custom_agents.access_runtime import authorization_enabled, runtime_access, task_access
+from custom_agents.access_runtime import (
+    active_call_reusable_grants,
+    authorization_enabled,
+    observe_in_tool_decisions,
+    remember_call_decisions,
+    runtime_access,
+    task_access,
+    tool_call_identity_key,
+)
 from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel, GrantStatus, TargetKind
 from custom_tools.runtime_context import (
-    active_tool_call,
     begin_tool_call,
     clear_all_tool_call_grants,
     end_tool_call,
     forget_task_tool_calls,
-    remember_tool_call_grants,
-    tool_call_grants,
     tool_call_scope,
 )
 
@@ -130,30 +135,6 @@ def _file_scoped_folders(service: AccessService, team_id: str, version: int) -> 
                 _file_scoped_folders_cache.clear()
             _file_scoped_folders_cache[cache_id] = result
     return result
-
-
-def _identity_key(
-    *,
-    team_id: str,
-    principal: AgentPrincipal,
-    person: PersonPrincipal | None,
-) -> tuple[Any, ...]:
-    return (
-        team_id,
-        principal.agent_id,
-        principal.agent_type,
-        principal.role,
-        principal.work_id,
-        person.person_id if person else None,
-        tuple(sorted(person.roles)) if person else (),
-    )
-
-
-def _active_call_token(task_id: str | None) -> str | None:
-    active = active_tool_call()
-    if active is None or active.task_id != task_id:
-        return None
-    return active.call_token
 
 
 def _cache_key(
@@ -302,18 +283,6 @@ def _identity_refusal(first: FolderCheck, exc: Exception) -> tuple[AccessDecisio
     )
 
 
-def _remember_consumed(
-    call_token: str | None,
-    identity_key: tuple[Any, ...],
-    decisions: tuple[AccessDecisionV1, ...],
-) -> None:
-    if call_token is None:
-        return
-    consumed = tuple(dict.fromkeys(gid for decision in decisions for gid in decision.consumed_grant_ids))
-    if consumed:
-        remember_tool_call_grants(call_token, identity_key, consumed)
-
-
 def _merge_decisions(
     prepared: Sequence[_PreparedCheck],
     uncovered_indices: Sequence[int],
@@ -363,9 +332,8 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
     uncovered_indices = [idx for idx, item in enumerate(prepared) if not _kept_answer(item.cache_key)]
     if not uncovered_indices:
         return tuple(_allowed_from_cache(item) for item in prepared)
-    call_token = _active_call_token(task_id)
-    identity_key = _identity_key(team_id=access.team_id, principal=principal, person=person)
-    reusable = tool_call_grants(call_token, identity_key) if call_token is not None else frozenset()
+    identity_key = tool_call_identity_key(team_id=access.team_id, principal=principal, person=person)
+    call_token, reusable = active_call_reusable_grants(task_id, identity_key)
     uncovered = [prepared[idx] for idx in uncovered_indices]
     decisions = access.service.decide_folders(
         agent=principal,
@@ -375,6 +343,12 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
         task_id=principal.work_id,
         reusable_grant_ids=reusable,
     )
+    if call_token is not None:
+        observe_in_tool_decisions(
+            task_id=task_id,
+            reusable_grant_ids=reusable,
+            decisions=decisions,
+        )
     if len(decisions) != len(uncovered) or not all(decision.allowed for decision in decisions):
         return decisions
     version_after = access.service.store.version(access.team_id)
@@ -385,7 +359,7 @@ def decide_folders_use(agent: Any, checks: Sequence[FolderCheck]) -> tuple[Acces
         version_after=version_after,
         reusable_grant_ids=reusable,
     )
-    _remember_consumed(call_token, identity_key, decisions)
+    remember_call_decisions(call_token, identity_key, decisions)
     return _merge_decisions(prepared, uncovered_indices, decisions)
 
 

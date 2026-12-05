@@ -28,69 +28,33 @@ links, so nothing can be swapped in between the check and the open.
 from __future__ import annotations
 
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any
 
-
 from access_control.folders import DataFolder
-from access_control.sensitive_paths import sensitive_reason
+from custom_tools.path_rules import (
+    DATA_FOLDER_READ_ONLY,
+    PERSON_WORKSPACE_DENIED,
+    PROTECTED_RUNTIME_CONTROL_DENIED,
+    SENSITIVE_PATH_DENIED,
+    TEAM_SKILL_READ_ONLY,
+    WORKSPACE_PATH_DENIED,
+    PathPolicyError,
+    configured_control_paths as _configured_control_paths,
+    data_folder_of_in_folders,
+    ensure_allowed_path_in_scope,
+    in_other_persons_folder,
+    protected_runtime_control_kind_in_scope,
+    resolve_in_scope as _resolve_in_scope,
+)
 from custom_tools.workspace_scope import (
     configured_data_folders,
     current_instance_layout,
     current_workspace_scope,
 )
-from runtime_settings.instance_layout import (
-    USERS_DIRNAME,
-    InstanceLayout,
-    WorkspaceScope,
-)
-
 
 logger = logging.getLogger(__name__)
-
-WORKSPACE_PATH_DENIED = "workspace_path_denied"
-PERSON_WORKSPACE_DENIED = "person_workspace_denied"
-PROTECTED_RUNTIME_CONTROL_DENIED = "protected_runtime_control_denied"
-SENSITIVE_PATH_DENIED = "sensitive_path_denied"
-TEAM_SKILL_READ_ONLY = "team_skill_read_only"
-DATA_FOLDER_READ_ONLY = "data_folder_read_only"
-
-
-class PathPolicyError(PermissionError):
-    """A local filesystem-policy denial that is independent of Cedar authority."""
-
-    def __init__(self, message: str, *, reason_code: str) -> None:
-        super().__init__(message)
-        self.reason_code = reason_code
-
-
-
-
-def _resolve_in_scope(path: str | Path, scope: WorkspaceScope) -> Path:
-    candidate = Path(str(path)).expanduser()
-    if not candidate.is_absolute():
-        candidate = scope.home / candidate
-    return candidate.resolve()
-
-
-def _configured_control_paths() -> set[Path]:
-    """The operator's instance configuration file, which may sit outside the root.
-
-    Every other control location (MCP connections, hosted MCP servers) is
-    derived from the instance root (``InstanceLayout``) and is closed by
-    ``InstanceLayout.is_instance_private``.
-    """
-
-    instance_config = str(os.getenv("TEAM_INSTANCE_CONFIG") or "").strip()
-    if not instance_config:
-        return set()
-    return {Path(instance_config).expanduser().resolve()}
-
-
-def _is_same_or_child(path: Path, parent: Path) -> bool:
-    return path == parent or parent in path.parents
 
 
 def readable_skill_dir(resolved: Path, agent: Any = None) -> Path | None:
@@ -108,26 +72,8 @@ def protected_runtime_control_kind(path: str | Path, agent: Any = None) -> str |
     """
 
     scope = current_workspace_scope(agent)
-    resolved = _resolve_in_scope(path, scope)
     layout = current_instance_layout(agent)
-    if layout is not None and layout.agent_readable_skill_dir_of(resolved) is not None:
-        return None
-    if layout is not None and layout.is_instance_private(resolved):
-        return _instance_private_kind(layout, resolved)
-    for configured in _configured_control_paths():
-        if _is_same_or_child(resolved, configured) or configured in resolved.parents:
-            return "runtime_control_file"
-    return None
-
-
-def _instance_private_kind(layout: InstanceLayout, resolved: Path) -> str:
-    if _is_same_or_child(resolved, layout.control_dir):
-        return "control_file"
-    if _is_same_or_child(resolved, layout.dbs_dir):
-        return "managed_runtime_database"
-    if _is_same_or_child(resolved, layout.state_dir):
-        return "runtime_record"
-    return "instance_private"
+    return protected_runtime_control_kind_in_scope(path, scope=scope, layout=layout)
 
 
 def is_protected_runtime_control_path(path: str | Path) -> bool:
@@ -178,35 +124,6 @@ def contains_protected_runtime_control_reference(value: str) -> bool:
     return any(literal and literal in normalized for literal in _private_area_literals())
 
 
-def _protected_message(kind: str, resolved: Path) -> str:
-    if kind == "managed_runtime_database":
-        return (
-            f"The runtime databases cannot be opened through agent tools: {resolved}. "
-            "Use the task, conversation, memory, and access tools, which apply "
-            "per-person access checks."
-        )
-    if kind == "control_file":
-        return (
-            f"Team control files cannot be opened through generic tools: {resolved}. "
-            "Read them through get_runtime_configuration_context, get_team_composition "
-            "and get_available_agent_types; change them through plan_runtime_setting_change, "
-            "the team composition tools, and reviewed agent or skill installation."
-        )
-    return (
-        f"This runtime area is closed to agent tools: {resolved}. Agents work in "
-        "their person's folder and the shared team/ and agents/ folders."
-    )
-
-
-def in_other_persons_folder(resolved: Path, scope: WorkspaceScope) -> bool:
-    """Whether a real path is inside a person's folder other than the task person's own."""
-
-    users_dir = scope.workspaces_dir / USERS_DIRNAME
-    if not _is_same_or_child(resolved, users_dir) or resolved == users_dir:
-        return False
-    return not (scope.person_id is not None and _is_same_or_child(resolved, scope.home))
-
-
 def _shares_decided(agent: Any) -> bool:
     """With authorization on, the access service decides other people's folders (their shares)."""
 
@@ -218,58 +135,10 @@ def _shares_decided(agent: Any) -> bool:
         return False
 
 
-def _check_other_person(resolved: Path, scope: WorkspaceScope, agent: Any) -> bool:
-    """Refuse another person's folder unless shares can apply; returns whether it is one.
-
-    A person's folder is private. With authorization on its owner may share
-    part of it with the person this task works for (decision D15); the access
-    service then decides each use, so the path passes here. The users folder
-    itself is never a target.
-    """
-
-    users_dir = scope.workspaces_dir / USERS_DIRNAME
-    if resolved == users_dir:
-        raise PathPolicyError(
-            f"The folder that holds everyone's personal folders is not open to agents: {resolved}.",
-            reason_code=PERSON_WORKSPACE_DENIED,
-        )
-    if not in_other_persons_folder(resolved, scope):
-        return False
-    if _shares_decided(agent):
-        return True
-    raise PathPolicyError(
-        f"Another person's folder is private: {resolved}. Use this person's folder "
-        f"({scope.home}) or the shared team/ and agents/ folders.",
-        reason_code=PERSON_WORKSPACE_DENIED,
-    )
-
-
-def _check_sensitive(resolved: Path) -> None:
-    reason = sensitive_reason(resolved)
-    if reason:
-        raise PathPolicyError(f"Sensitive {reason} is blocked: {resolved}", reason_code=SENSITIVE_PATH_DENIED)
-
-
-def _check_readable_skill_path(resolved: Path, *, for_write: bool) -> Path:
-    if for_write:
-        raise PathPolicyError(
-            f"Team skills are read-only: {resolved}. Write a draft skill folder in "
-            "this task's folders and ask TeamArchitect to propose it with "
-            "plan_team_skill_change; the person reviews every skill change.",
-            reason_code=TEAM_SKILL_READ_ONLY,
-        )
-    _check_sensitive(resolved)
-    return resolved
-
-
 def data_folder_of(resolved: Path, agent: Any = None) -> DataFolder | None:
     """The registered data folder holding the real path ``resolved``, if any."""
 
-    for folder in configured_data_folders(agent):
-        root = Path(os.path.realpath(folder.path))
-        if _is_same_or_child(resolved, root):
-            return folder
-    return None
+    return data_folder_of_in_folders(resolved, configured_data_folders(agent))
 
 
 def ensure_allowed_path(path: str, *, for_write: bool = False, agent: Any = None) -> Path:
@@ -282,28 +151,31 @@ def ensure_allowed_path(path: str, *, for_write: bool = False, agent: Any = None
     """
 
     scope = current_workspace_scope(agent)
-    resolved = _resolve_in_scope(path, scope)
-    if readable_skill_dir(resolved, agent) is not None:
-        return _check_readable_skill_path(resolved, for_write=for_write)
-    kind = protected_runtime_control_kind(resolved, agent)
-    if kind:
-        raise PathPolicyError(
-            _protected_message(kind, resolved),
-            reason_code=PROTECTED_RUNTIME_CONTROL_DENIED,
-        )
-    shared_candidate = _check_other_person(resolved, scope, agent)
-    if not shared_candidate and not scope.contains(resolved):
-        data = data_folder_of(resolved, agent)
-        if data is None:
-            raise PathPolicyError(
-                f"Path is outside this task's folders: {resolved}. Use {scope.home}, the shared "
-                "team/ and agents/ folders, or a data folder the operator registered.",
-                reason_code=WORKSPACE_PATH_DENIED,
-            )
-        if for_write and not data.writable:
-            raise PathPolicyError(
-                f"The data folder {data.name} is read-only: {resolved}.",
-                reason_code=DATA_FOLDER_READ_ONLY,
-            )
-    _check_sensitive(resolved)
-    return resolved
+    layout = current_instance_layout(agent)
+    return ensure_allowed_path_in_scope(
+        path,
+        scope=scope,
+        layout=layout,
+        data_folders=configured_data_folders(agent),
+        for_write=for_write,
+        shares_decided=_shares_decided(agent),
+    )
+
+
+__all__ = [
+    "DATA_FOLDER_READ_ONLY",
+    "PERSON_WORKSPACE_DENIED",
+    "PROTECTED_RUNTIME_CONTROL_DENIED",
+    "PathPolicyError",
+    "SENSITIVE_PATH_DENIED",
+    "TEAM_SKILL_READ_ONLY",
+    "WORKSPACE_PATH_DENIED",
+    "_resolve_in_scope",
+    "contains_protected_runtime_control_reference",
+    "data_folder_of",
+    "ensure_allowed_path",
+    "in_other_persons_folder",
+    "is_protected_runtime_control_path",
+    "protected_runtime_control_kind",
+    "readable_skill_dir",
+]

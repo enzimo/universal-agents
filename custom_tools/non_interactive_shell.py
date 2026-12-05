@@ -49,6 +49,7 @@ from custom_tools.workspace_scope import (
     ensure_scope_home,
     workspaces_root,
 )
+from custom_tools.call_arg_rules import parse_bool_arg
 from custom_tools.code_sandbox import (
     CodeSandboxUnavailable,
     prepare_sandboxed_command,
@@ -1140,7 +1141,7 @@ def shell(
                 ignore_errors=ignore_errors,
                 work_dir=resolved_work_dir,
                 timeout=timeout_seconds,
-                unconfined=bool(unconfined),
+                unconfined=parse_bool_arg(unconfined, default=False),
                 tool_stop=tool_stop,
             )
         except Exception as exc:

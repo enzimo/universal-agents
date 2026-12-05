@@ -14,14 +14,19 @@ through the tool catalog and asks the access service (``access_control``):
   system agent (``access_role: system``), or a worker;
 - with authorization off, every catalog tool is allowed (decision D8: trusted
   single-person mode); the broker, the sandbox and path rules still apply;
-- one-time grants are consumed atomically inside ``AccessService.decide`` when
-  the call runs, except for functions in ``DEFERRED_CONSUME_FUNCTIONS``
-  (``apply_change``), which check access without consuming in the hook so an
-  approval-waiting call preserves its one-time grant across the durable wait
-  and restarts, and then atomically consume immediately before applying — via
-  ``decide_held_change`` (consuming ``fn:changes`` and the change target
-  together on ``held_access``) or ``decide_call_and_claim_change`` (consuming
-  ``fn:changes`` and claiming the Inbox approval in one store transaction).
+- one-time grants are consumed atomically inside ``AccessService.decide_all``
+  when the call runs (bundling secondary operation checks from
+  ``custom_agents.call_access_checks`` and lazy folder checks whenever any
+  primary check would spend a one-time grant, then recording the spent grant
+  ids on the call's ``ToolCallScope`` so in-tool Cedar re-checks reuse them
+  without consuming again), except for functions in
+  ``DEFERRED_CONSUME_FUNCTIONS`` (``apply_change``), which check access without
+  consuming in the hook so an approval-waiting call preserves its one-time
+  grant across the durable wait and restarts, and then atomically consume
+  immediately before applying — via ``decide_held_change`` (consuming
+  ``fn:changes`` and the change target together on ``held_access``) or
+  ``decide_call_and_claim_change`` (consuming ``fn:changes`` and claiming the
+  Inbox approval in one store transaction).
 
 A refusal cancels the call with the tool, operation, level, the reason and the
 exact next step; there are no denial receipts.
@@ -32,9 +37,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
-from typing import Any, Mapping, cast
+from typing import Any, cast
 
 from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
 from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
@@ -54,6 +60,11 @@ from access_control.identity import DEFAULT_CONTEXT_LIFETIME, ContextVerifier, I
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
+from custom_agents.call_access_checks import (
+    extra_operation_checks,
+    folder_checks_for_call,
+    has_folder_checks,
+)
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
@@ -359,6 +370,134 @@ def decided_elsewhere(catalog: ToolCatalog, function: str, resolution: Operation
 DEFERRED_CONSUME_FUNCTIONS = frozenset({"apply_change"})
 
 
+def tool_call_identity_key(
+    *,
+    team_id: str,
+    principal: AgentPrincipal,
+    person: PersonPrincipal | None,
+) -> tuple[Any, ...]:
+    """Bind per-call one-time grant memory to the exact team, agent, work, and person."""
+
+    return (
+        team_id,
+        principal.agent_id,
+        principal.agent_type,
+        principal.role,
+        principal.work_id,
+        person.person_id if person else None,
+        tuple(sorted(person.roles)) if person else (),
+    )
+
+
+def active_call_token(task_id: str | None) -> str | None:
+    """Return the active ``ToolCallScope`` token when it belongs to ``task_id``."""
+
+    from custom_tools.runtime_context import active_tool_call
+
+    active = active_tool_call()
+    if active is None or active.task_id != task_id:
+        return None
+    return active.call_token
+
+
+def active_call_reusable_grants(
+    task_id: str | None,
+    identity_key: tuple[Any, ...],
+) -> tuple[str | None, frozenset[str]]:
+    """Return ``(call_token, reusable_grant_ids)`` for the active tool call."""
+
+    call_token = active_call_token(task_id)
+    if call_token is None:
+        return None, frozenset()
+    from custom_tools.runtime_context import tool_call_grants
+
+    return call_token, tool_call_grants(call_token, identity_key)
+
+
+def _consumed_ids_of(decisions: Sequence[AccessDecisionV1]) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(gid for decision in decisions for gid in decision.consumed_grant_ids)
+    )
+
+
+def _unplanned_decision(
+    decisions: Sequence[AccessDecisionV1],
+) -> tuple[str, AccessDecisionV1] | None:
+    for decision in decisions:
+        if not decision.allowed:
+            return "refused", decision
+    for decision in decisions:
+        if decision.consumed_grant_ids:
+            return "consumed", decision
+    return None
+
+
+def remember_call_decisions(
+    call_token: str | None,
+    identity_key: tuple[Any, ...],
+    decisions: Sequence[AccessDecisionV1],
+) -> None:
+    """Remember any one-time grant ids spent by ``decisions`` for the rest of ``call_token``."""
+
+    if call_token is None:
+        return
+    consumed = _consumed_ids_of(decisions)
+    if not consumed:
+        return
+    from custom_tools.runtime_context import remember_tool_call_grants
+
+    remember_tool_call_grants(call_token, identity_key, consumed)
+
+
+def observe_in_tool_decisions(
+    *,
+    task_id: str | None,
+    reusable_grant_ids: frozenset[str],
+    decisions: Sequence[AccessDecisionV1],
+) -> None:
+    """Warn if an in-tool decision refuses or spends another one-time grant after the call already spent one.
+
+    A call whose pre-tool hook bundled every required check reuses the spent
+    grant ids on in-tool Cedar re-checks (allowed, empty ``consumed_grant_ids``).
+    A refusal or an additional one-time consumption inside such a call indicates
+    either a mid-call block/revocation or an unplanned secondary decision.
+    """
+
+    if not reusable_grant_ids or not decisions:
+        return
+    from custom_tools.runtime_context import active_tool_call
+
+    active = active_tool_call()
+    if active is None or active.task_id != task_id:
+        return
+    flagged = _unplanned_decision(decisions)
+    if flagged is None:
+        return
+    outcome, target = flagged
+    newly_consumed = _consumed_ids_of(decisions)
+    logger.warning(
+        "An in-tool access decision %s after this tool call already spent a one-time grant. "
+        "event=unplanned_in_tool_decision function=%s tool_id=%s folder_id=%s operation=%s "
+        "outcome=%s call_spent=%s consumed=%s",
+        outcome,
+        active.function_name or "-",
+        target.tool_id,
+        target.folder_id or "-",
+        target.operation,
+        outcome,
+        ",".join(sorted(reusable_grant_ids)),
+        ",".join(newly_consumed) or "-",
+    )
+
+
+@dataclass(frozen=True)
+class _CallDecisionOutcome:
+    decision: AccessDecisionV1
+    task_id: str | None
+    identity_key: tuple[Any, ...] | None
+    consumed_grant_ids: tuple[str, ...] = ()
+
+
 def _task_access_or_denied(
     agent: Any,
     access: RuntimeAccess,
@@ -377,12 +516,79 @@ def _task_access_or_denied(
         )
 
 
+def _decide_call_outcome(
+    agent: Any,
+    function: str,
+    arguments: Mapping[str, Any] | None,
+) -> _CallDecisionOutcome | None:
+    access = runtime_access(agent)
+    catalog = access.catalog
+    resolution = catalog.resolve_function(function, arguments)
+    if not access.enabled or decided_elsewhere(catalog, function, resolution):
+        return None
+    assert access.service is not None
+    identity = _task_access_or_denied(agent, access, resolution)
+    if isinstance(identity, AccessDecisionV1):
+        return _CallDecisionOutcome(decision=identity, task_id=None, identity_key=None)
+    principal, person, task_id = identity
+    consume = function not in DEFERRED_CONSUME_FUNCTIONS
+    identity_key = tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    call_token, reusable = active_call_reusable_grants(task_id, identity_key)
+    primary = OperationCheck(resolution=resolution, hand_on_for_task=True)
+    extra_ops = extra_operation_checks(catalog, function, arguments) if consume else ()
+    person_id = person.person_id if person is not None else None
+    extra_folders = (
+        partial(folder_checks_for_call, agent, person_id, function, arguments)
+        if consume and has_folder_checks(function)
+        else None
+    )
+    # A worker's task gets what the team lead may hand on at once ("access follows the work").
+    decisions = access.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=(primary, *extra_ops),
+        task_id=principal.work_id,
+        consume=consume,
+        reusable_grant_ids=reusable,
+        extra_checks_if_consuming=extra_folders,
+    )
+    if call_token is not None:
+        observe_in_tool_decisions(
+            task_id=task_id,
+            reusable_grant_ids=reusable,
+            decisions=decisions,
+        )
+    denied = next((decision for decision in decisions if not decision.allowed), None)
+    if denied is not None:
+        return _CallDecisionOutcome(decision=denied, task_id=task_id, identity_key=identity_key)
+    consumed = _consumed_ids_of(decisions)
+    if call_token is not None and consumed:
+        remember_call_decisions(call_token, identity_key, decisions)
+    return _CallDecisionOutcome(
+        decision=decisions[0],
+        task_id=task_id,
+        identity_key=identity_key,
+        consumed_grant_ids=consumed,
+    )
+
+
 def decide_call(
     agent: Any,
     function: str,
     arguments: Mapping[str, Any] | None,
 ) -> AccessDecisionV1 | None:
     """The decision for one function call, or None when this point does not decide it.
+
+    Multi-decision calls bundle their primary check with secondary operation
+    checks (and lazy folder checks when a primary one-time grant would be
+    spent) in one ``AccessService.decide_all`` call so one-time grant
+    consumption is all-or-nothing. Nested in-tool calls (such as
+    ``save_review_lesson``) reuse the active call's spent grant ids while still
+    evaluating Cedar fresh.
 
     Functions in ``DEFERRED_CONSUME_FUNCTIONS`` are checked with
     ``consume=False`` in the pre-tool hook and decided a second time inside
@@ -392,25 +598,8 @@ def decide_call(
     grant is spent (after approval and digest checks).
     """
 
-    access = runtime_access(agent)
-    catalog = access.catalog
-    resolution = catalog.resolve_function(function, arguments)
-    if not access.enabled or decided_elsewhere(catalog, function, resolution):
-        return None
-    assert access.service is not None
-    identity = _task_access_or_denied(agent, access, resolution)
-    if isinstance(identity, AccessDecisionV1):
-        return identity
-    principal, person, _task_id = identity
-    # A worker's task gets what the team lead may hand on at once ("access follows the work").
-    return access.service.decide(
-        agent=principal,
-        person=person,
-        resolution=resolution,
-        task_id=principal.work_id,
-        consume=function not in DEFERRED_CONSUME_FUNCTIONS,
-        hand_on_for_task=True,
-    )
+    outcome = _decide_call_outcome(agent, function, arguments)
+    return outcome.decision if outcome is not None else None
 
 
 def decide_held_change(
@@ -888,7 +1077,12 @@ class AccessDecisionHook:
         registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
-        from custom_tools.runtime_context import begin_tool_call, bound_task_id, drop_active_tool_call
+        from custom_tools.runtime_context import (
+            begin_tool_call,
+            bound_task_id,
+            drop_active_tool_call,
+            remember_tool_call_grants,
+        )
 
         # Always drop any stale per-call scope from an earlier call that unwound
         # without AfterToolCallEvent before evaluating, skipping, or cancelling.
@@ -911,8 +1105,8 @@ class AccessDecisionHook:
         function = str(event.tool_use.get("name") or "").strip()
         arguments = event.tool_use.get("input")
         try:
-            decision = await asyncio.to_thread(
-                decide_call,
+            outcome = await asyncio.to_thread(
+                _decide_call_outcome,
                 self.agent,
                 function,
                 arguments if isinstance(arguments, Mapping) else None,
@@ -928,10 +1122,15 @@ class AccessDecisionHook:
                  "reason": "The access check could not run, so the call was refused."}
             )
             return
-        if decision is not None and not decision.allowed:
-            event.cancel_tool = refusal_text(decision)
+        if outcome is not None and not outcome.decision.allowed:
+            event.cancel_tool = refusal_text(outcome.decision)
             return
-        begin_tool_call(bound_task_id())
+        scope_task_id = outcome.task_id if outcome is not None else bound_task_id()
+        scope = begin_tool_call(scope_task_id, function_name=function)
+        if outcome is not None and outcome.identity_key is not None and outcome.consumed_grant_ids:
+            remember_tool_call_grants(
+                scope.call_token, outcome.identity_key, outcome.consumed_grant_ids
+            )
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
         del event
@@ -945,6 +1144,8 @@ __all__ = [
     "ActingAgent",
     "acting_agent",
     "AccessDecisionHook",
+    "active_call_reusable_grants",
+    "active_call_token",
     "authorization_enabled",
     "AuthorizationOff",
     "DEFERRED_CONSUME_FUNCTIONS",
@@ -954,8 +1155,10 @@ __all__ = [
     "decide_call_and_claim_change",
     "decide_held_change",
     "decided_elsewhere",
+    "observe_in_tool_decisions",
     "refusal_text",
     "register_task_access_cleanup",
+    "remember_call_decisions",
     "request_id_of",
     "runtime_access",
     "runtime_requests",
@@ -964,6 +1167,7 @@ __all__ = [
     "resolve_meta_identity",
     "task_access",
     "task_person",
+    "tool_call_identity_key",
     "verified_context_id",
     "verified_meta_person_id",
     "verified_task_context",

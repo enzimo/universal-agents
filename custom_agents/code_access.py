@@ -20,8 +20,11 @@ command it asks here:
 - **Outside the sandbox.** Only when the call asks for it and the agent and
   its person hold ``full`` on ``code:unconfined``, a separate tool so that
   network access never implies host access. The agent asks with
-  ``request_access``; a person approves in the Inbox; the next command runs
-  unconfined.
+  ``request_access``; a person approves in the Inbox; a one-time
+  ``code:unconfined`` grant covers one unconfined ``shell`` or ``python_env``
+  tool call (all commands in that call, sequential or parallel) via the active
+  ``ToolCallScope``'s reusable grant ids while Cedar still evaluates blocks,
+  revocations, expiry, and scope fresh on every command.
 
 With authorization off (decision D8) there are no grants to consult: the
 task's folders and the writable data folders are read-write, the others
@@ -61,10 +64,14 @@ from access_control.identity import IdentityRejected
 from access_control.standard_grants import INTERNET_TOOL_ID
 from custom_agents.access_runtime import (
     REASON_ACCESS_DENIED,
+    active_call_reusable_grants,
     authorization_enabled,
+    observe_in_tool_decisions,
     refusal_text,
+    remember_call_decisions,
     runtime_access,
     task_access,
+    tool_call_identity_key,
 )
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -187,10 +194,17 @@ class _Planner:
     principal: AgentPrincipal
     person: PersonPrincipal | None
     task_id: str | None
+    call_task_id: str | None = None
 
     def unconfined(self) -> CodeAccess:
         """Outside the sandbox: only on full access to code:unconfined."""
 
+        identity_key = tool_call_identity_key(
+            team_id=self.service.team_id,
+            principal=self.principal,
+            person=self.person,
+        )
+        call_token, reusable = active_call_reusable_grants(self.call_task_id, identity_key)
         decision = self.service.decide(
             agent=self.principal,
             person=self.person,
@@ -202,9 +216,17 @@ class _Planner:
             ),
             task_id=self.task_id,
             hand_on_for_task=True,
+            reusable_grant_ids=reusable,
         )
+        if call_token is not None:
+            observe_in_tool_decisions(
+                task_id=self.call_task_id,
+                reusable_grant_ids=reusable,
+                decisions=(decision,),
+            )
         if not decision.allowed:
             raise CodeAccessRefused(refusal_text(decision), reason_code=REASON_ACCESS_DENIED)
+        remember_call_decisions(call_token, identity_key, (decision,))
         logger.warning(
             "A command runs outside the code sandbox on an approved grant. event=code_unconfined_run "
             "agent_id=%s agent_type=%s person_id=%s task_id=%s grant_ids=%s",
@@ -292,14 +314,15 @@ def _planner(agent: Any) -> _Planner:
     access = runtime_access(agent)
     assert access.service is not None
     try:
-        principal, person, task_id = task_access(agent, access)
+        principal, person, call_task_id = task_access(agent, access)
     except (IdentityRejected, ValueError) as exc:
         raise CodeAccessRefused(
             f"Nobody verifiably asked for this task ({exc}); code cannot run for it.",
             reason_code=REASON_IDENTITY_REJECTED,
         ) from exc
-    # Access for one task is bound to the request the task works on.
-    return _Planner(access.service, principal, person, principal.work_id)
+    # Access for one task is bound to the request the task works on;
+    # call_task_id is the TaskManager task id used to look up per-call memory.
+    return _Planner(access.service, principal, person, principal.work_id, call_task_id)
 
 
 def code_access(

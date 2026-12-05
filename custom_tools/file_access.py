@@ -37,14 +37,13 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from access_control import safe_open
-from access_control.folders import FolderRoots
 from access_control.safe_open import UnsafePath
 from custom_tools.path_policy import (
     PathPolicyError,
     ensure_allowed_path,
     readable_skill_dir,
 )
-from custom_messages.contracts.access_v2 import AccessLevel
+from custom_tools.path_rules import collect_folder_checks
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import configured_data_folders, current_workspace_scope
 from runtime_settings.instance_layout import USERS_DIRNAME, WorkspaceScope
@@ -135,25 +134,7 @@ def locate(
 def _collect_folder_checks(
     items: Sequence[tuple[Path, bool, bool | None]], scope: WorkspaceScope, *, agent: Any
 ) -> tuple[list[Any], list[Path]]:
-    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
-    from custom_agents.folder_access import FolderCheck
-
-    checks: list[Any] = []
-    checked_paths: list[Path] = []
-    for real, for_write, is_file in items:
-        target_id = roots.folder_id_of(real)
-        if target_id is None:
-            continue
-        resolved_is_file = (not os.path.isdir(real)) if is_file is None else is_file
-        checks.append(
-            FolderCheck(
-                target_id=target_id,
-                is_file=resolved_is_file,
-                level=AccessLevel.WRITE if for_write else AccessLevel.READ,
-            )
-        )
-        checked_paths.append(real)
-    return checks, checked_paths
+    return collect_folder_checks(items, scope=scope, data_folders=configured_data_folders(agent))
 
 
 def _decide_paths(
@@ -326,14 +307,14 @@ def _decide_indexed_read_paths(
 ) -> list[tuple[int, PathPolicyError]]:
     """Run one all-or-nothing read decision across all registered paths, mapping denials to their index."""
 
-    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
-    from custom_agents.folder_access import FolderCheck, decide_folders_use
+    data_folders = configured_data_folders(agent)
+    from custom_agents.folder_access import decide_folders_use
 
-    indexed_checks = [
-        (index, FolderCheck(target_id=target_id, is_file=not os.path.isdir(real), level=AccessLevel.READ), real)
-        for index, real, _location in resolved
-        if (target_id := roots.folder_id_of(real)) is not None
-    ]
+    indexed_checks: list[tuple[int, Any, Path]] = []
+    for index, real, _location in resolved:
+        checks, _paths = collect_folder_checks(((real, False, None),), scope=scope, data_folders=data_folders)
+        if checks:
+            indexed_checks.append((index, checks[0], real))
     if not indexed_checks:
         return []
     try:

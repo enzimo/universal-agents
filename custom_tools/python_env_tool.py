@@ -18,6 +18,12 @@ from strands import tool
 from strands.types.tools import ToolContext
 
 from custom_tools import file_access
+from custom_tools.call_arg_rules import (
+    PYTHON_ENV_ACTIONS,
+    normalize_python_env_action,
+    parse_bool_arg,
+    safe_python_env_slug,
+)
 from custom_tools.non_interactive_shell import execute_non_interactive_command
 from custom_tools.tool_stop import ToolStop, tracked_tool_call
 from custom_tools.path_policy import (
@@ -126,10 +132,10 @@ def _safe_env_name(env_name: str | None) -> str:
         if context_id is None:
             raise ValueError("A default Python environment needs a verified request. Provide env_name for deliberate reuse.")
         return request_environment_name(context_id)
-    slug = SAFE_NAME_RE.sub("-", raw).strip(".-")
+    slug = safe_python_env_slug(raw)
     if not slug:
         raise ValueError("env_name must contain a letter or number")
-    return slug[:80]
+    return slug
 
 
 def _env_dir(env_name: str | None) -> Path:
@@ -680,8 +686,8 @@ def _python_env_action(
 ) -> dict[str, Any]:
     """Carry out one python_env action; its commands stop with ``tool_stop``."""
 
-    normalized_action = str(action or "").strip().lower()
-    if normalized_action not in {"create", "write_file", "inspect", "install", "run", "list", "delete"}:
+    normalized_action = normalize_python_env_action(action)
+    if normalized_action not in PYTHON_ENV_ACTIONS:
         return _tool_result("error", f"Unsupported python_env action: {action}")
 
     try:
@@ -766,7 +772,11 @@ def _python_env_in_directory(
     )
     if normalized_action == "install":
         payload = _install_packages(
-            env_dir, packages, timeout=timeout, unconfined=bool(unconfined), tool_stop=tool_stop
+            env_dir,
+            packages,
+            timeout=timeout,
+            unconfined=parse_bool_arg(unconfined, default=False),
+            tool_stop=tool_stop,
         )
     elif normalized_action == "write_file":
         file_content = content if content is not None else code
@@ -793,7 +803,7 @@ def _python_env_in_directory(
             args=args,
             work_dir=work_dir,
             timeout=timeout,
-            unconfined=bool(unconfined),
+            unconfined=parse_bool_arg(unconfined, default=False),
             tool_stop=tool_stop,
         )
 
