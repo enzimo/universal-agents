@@ -51,6 +51,7 @@ from strands import tool
 
 from access_control.safe_open import UnsafePath
 from custom_tools import file_access
+from custom_tools.call_arg_rules import is_report_site_kind
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_tools.work_report import render_work_report_page, validate_stats
@@ -1612,10 +1613,7 @@ def _report_only(detail: str = "") -> dict[str, Any]:
 
 
 def _is_report_kind(site_kind: Any) -> bool:
-    try:
-        return _normalize_site_kind(site_kind) == _REPORT_SITE_KIND
-    except ValueError:
-        return False
+    return is_report_site_kind(site_kind)
 
 
 def _spec_text(site_spec_json: str, site_spec_path: str, site_kind: str) -> tuple[str, str] | dict[str, Any]:

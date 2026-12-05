@@ -51,7 +51,7 @@ from custom_tools.path_policy import (
     ensure_allowed_path,
     readable_skill_dir,
 )
-from custom_messages.contracts.access_v2 import AccessLevel
+from custom_tools.path_rules import collect_folder_checks
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import configured_data_folders, current_workspace_scope
 from runtime_settings.instance_layout import USERS_DIRNAME, WorkspaceScope
@@ -128,12 +128,17 @@ def locate(
     scope = current_workspace_scope(agent)
     real = ensure_allowed_path(str(raw), for_write=for_write, agent=agent)
     root, task_folder = _root_of(real, scope, agent)
-    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
-    target_id = roots.folder_id_of(real)
+    data_folders = configured_data_folders(agent)
+    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), data_folders)
+    checks, _checked_paths = collect_folder_checks(
+        ((real, for_write, is_file),), scope=scope, data_folders=data_folders
+    )
+    check = checks[0] if checks else None
+    target_id = check.target_id if check is not None else None
     # Decide authority first so unauthorized callers never learn whether a file
     # exists or its on-disk spelling; then always verify exact on-disk spelling
     # so kept-answer cache hits cannot bypass it.
-    _decide(real, target_id, for_write=for_write, agent=agent, is_file=is_file)
+    _decide(real, check, agent=agent)
     rel_parts = real.relative_to(root).parts
     if target_id is not None:
         _check_spelling(roots, root, rel_parts, target_id)
@@ -164,23 +169,19 @@ def _check_spelling(
         raise PathPolicyError(str(exc), reason_code=exc.reason_code) from exc
 
 
-def _decide(
-    real: Path, target_id: str | None, *, for_write: bool, agent: Any, is_file: bool | None
-) -> None:
+def _decide(real: Path, check: Any | None, *, agent: Any) -> None:
     """Ask the access service about a path in a registered folder root.
 
     The read-only skill folders are judged by the folder rules alone.
     """
 
-    if target_id is None or agent is None:
+    if check is None or agent is None:
         return
-    if is_file is None:
-        is_file = not os.path.isdir(real)
     from custom_agents.folder_access import decide_folder_use
 
     try:
         decision = decide_folder_use(
-            agent, target_id, is_file=is_file, level=AccessLevel.WRITE if for_write else AccessLevel.READ
+            agent, check.target_id, is_file=check.is_file, level=check.level
         )
     except RuntimeError as exc:
         raise PathPolicyError(f"The access check for {real} could not run: {exc}", reason_code=ACCESS_DENIED) from exc
