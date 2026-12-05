@@ -30,9 +30,9 @@ against the verified gateway context (verified at most once per message in
 ``another_person``, ``another_conversation``, ``TARGET_TASK_NOT_FOUND``,
 ``TARGET_TASK_TERMINAL``, or disabled steering) carry a valid proof so the
 gateway settles them cleanly; forged, stripped, re-addressed, or unverifiable
-copies receive an unsigned reply (with ``event=guidance_status_unsigned_refusal``
-logged on refusals) so the lead cannot be used as a signing oracle against held
-guidance.
+copies receive an unsigned reply (logging ``event=guidance_status_unsigned_refusal``
+on refusals and ``event=guidance_status_unsigned_reply`` on accepted replies) so
+the lead cannot be used as a signing oracle against held guidance.
 
 When saved guidance is reconstructed from task history
 (``_saved_proactive_guidance``), only entries written by this task's own
@@ -129,7 +129,9 @@ GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
 GUIDANCE_CONTEXT_REJECTED_EVENT = "task_guidance_context_rejected"
 GUIDANCE_REJECTED_EVENT = "task_steering_guidance_rejected"
 GUIDANCE_STATUS_SIGNER_MISSING_EVENT = "guidance_status_signer_missing"
+GUIDANCE_STATUS_SIGNING_FAILED_EVENT = "guidance_status_signing_failed"
 GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT = "guidance_status_unsigned_refusal"
+GUIDANCE_STATUS_UNSIGNED_REPLY_EVENT = "guidance_status_unsigned_reply"
 GUIDANCE_CONTEXT_REJECTED_REASON = (
     "This message could not be confirmed as sent by you through the gateway, "
     "so it was not used. Send it again."
@@ -335,32 +337,23 @@ def _sign_guidance_status_proof(
         verified.context, incoming, raw_correlation_id
     )
     if integrity_reason is not None:
-        if status != TaskSteeringStatus.ACCEPTED:
-            if verified.error:
-                agent._logger.warning(
-                    "[%s] Sent an unsigned guidance refusal because the incoming gateway context could not be "
-                    "verified or did not match the message; the gateway will keep any held copy until resolved. "
-                    "event=%s correlation_id=%s steering_id=%s status=%s reason=%s error=%s",
-                    agent.id,
-                    GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT,
-                    correlation_id,
-                    incoming.steering_id,
-                    status.value,
-                    integrity_reason,
-                    verified.error,
-                )
-            else:
-                agent._logger.warning(
-                    "[%s] Sent an unsigned guidance refusal because the incoming gateway context could not be "
-                    "verified or did not match the message; the gateway will keep any held copy until resolved. "
-                    "event=%s correlation_id=%s steering_id=%s status=%s reason=%s",
-                    agent.id,
-                    GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT,
-                    correlation_id,
-                    incoming.steering_id,
-                    status.value,
-                    integrity_reason,
-                )
+        event = (
+            GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT
+            if status != TaskSteeringStatus.ACCEPTED
+            else GUIDANCE_STATUS_UNSIGNED_REPLY_EVENT
+        )
+        agent._logger.warning(
+            "[%s] Sent an unsigned guidance status reply because the incoming gateway context could not be "
+            "verified or did not match the message; the gateway will keep any held copy until resolved. "
+            "event=%s correlation_id=%s steering_id=%s status=%s reason=%s error=%s",
+            agent.id,
+            event,
+            correlation_id,
+            incoming.steering_id,
+            status.value,
+            integrity_reason,
+            verified.error or "none",
+        )
         return None
     signer = scheduler_signer()
     if signer is None:
@@ -376,17 +369,43 @@ def _sign_guidance_status_proof(
         return None
     agent_id = str(getattr(agent, "id", "") or "").strip()
     if not team_id or not agent_id:
+        agent._logger.warning(
+            "[%s] Missing team_id or agent_id when signing a guidance status reply; sending an unsigned reply "
+            "that the gateway will ignore. event=%s correlation_id=%s steering_id=%s status=%s "
+            "team_id=%s agent_id=%s",
+            agent_id or "-",
+            GUIDANCE_STATUS_SIGNING_FAILED_EVENT,
+            correlation_id,
+            incoming.steering_id,
+            status.value,
+            team_id or "-",
+            agent_id or "-",
+        )
         return None
-    return signer.issue_guidance_status(
-        team_id=team_id,
-        agent_id=agent_id,
-        correlation_id=correlation_id,
-        steering_context_id=steering_context_id(incoming),
-        target_task_id=incoming.target_task_id,
-        status=status,
-        status_code=status_code,
-        status_reason=reason,
-    )
+    try:
+        return signer.issue_guidance_status(
+            team_id=team_id,
+            agent_id=agent_id,
+            correlation_id=correlation_id,
+            steering_context_id=steering_context_id(incoming),
+            target_task_id=incoming.target_task_id,
+            status=status,
+            status_code=status_code,
+            status_reason=reason,
+        )
+    except Exception as exc:  # noqa: BLE001 - still send the unsigned reply
+        agent._logger.warning(
+            "[%s] Could not sign a guidance status reply; sending an unsigned reply that the gateway will "
+            "ignore. event=%s correlation_id=%s steering_id=%s status=%s error_type=%s error=%s",
+            agent_id,
+            GUIDANCE_STATUS_SIGNING_FAILED_EVENT,
+            correlation_id,
+            incoming.steering_id,
+            status.value,
+            type(exc).__name__,
+            exc,
+        )
+        return None
 
 
 async def _find_target_task_info(agent: Any, steering: TaskSteering) -> Any:

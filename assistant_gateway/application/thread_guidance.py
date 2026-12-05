@@ -27,6 +27,16 @@ settles the held copy:
 
 A late answer, after the sending attempt stopped waiting, settles the held
 copy the same way instead of appearing in the chat.
+
+Only a ``TaskSteering(STATUS)`` reply carrying a valid
+``SignedGuidanceStatusProofV1`` (``TaskSteering.status_proof``) signed by the
+manager runtime's scheduler key (``access_control.identity``) and bound to the
+current ``manager_id``, ``held.correlation_id``, ``steering_context_id``,
+``target_task_id``, and exact status fields settles held guidance. Unverified
+or forged replies are logged (``event=gateway_guidance_answer_ignored``) and
+ignored without settling the held copy; during an active wait attempt, the
+wait loop discards them and keeps waiting until a verified reply arrives or the
+attempt deadline (from ``loop.time()``) expires.
 """
 
 from __future__ import annotations
@@ -38,6 +48,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
+from access_control.identity import ContextVerifier, IdentityRejected
 from access_control.ownership import steering_context_id
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.local_responses import GatewayLocalResponseFactory
@@ -57,6 +68,7 @@ from assistant_gateway.domain.request_state import (
     RequestRecord,
 )
 from assistant_gateway.ports.repositories import SessionRepository
+from custom_messages.contracts.access_v2 import GuidanceStatusProofV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -72,6 +84,18 @@ from custom_messages.enums import (
 )
 
 GUIDANCE_MESSAGE_TYPE = "task_steering"
+GUIDANCE_ANSWER_IGNORED_EVENT = "gateway_guidance_answer_ignored"
+
+GUIDANCE_REASON_WRONG_CONTENT_TYPE = "wrong_content_type"
+GUIDANCE_REASON_WRONG_SENDER = "wrong_sender"
+GUIDANCE_REASON_CORRELATION_MISMATCH = "correlation_mismatch"
+GUIDANCE_REASON_PROOF_MISSING = "proof_missing"
+GUIDANCE_REASON_VERIFIER_MISSING = "verifier_missing"
+GUIDANCE_REASON_PROOF_INVALID = "proof_invalid"
+GUIDANCE_REASON_AGENT_MISMATCH = "agent_mismatch"
+GUIDANCE_REASON_CONTEXT_MISMATCH = "context_mismatch"
+GUIDANCE_REASON_TARGET_TASK_MISMATCH = "target_task_mismatch"
+GUIDANCE_REASON_STATUS_MISMATCH = "status_mismatch"
 
 NOT_STARTED_TEXT = (
     "Your request in this thread has not started yet. "
@@ -125,6 +149,7 @@ class _Attempt:
     outcome: GuidanceDelivery
     status_envelope: MessageEnvelope | None = None
     target_task_id: str | None = None
+    ignored_count: int = 0
 
 
 class GatewayThreadGuidance:
@@ -142,6 +167,7 @@ class GatewayThreadGuidance:
         render_envelope: Callable[[MessageEnvelope], str],
         event_output: GatewayEventOutput,
         clock: GatewayClock,
+        context_verifier: ContextVerifier | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -153,6 +179,7 @@ class GatewayThreadGuidance:
         self._render_envelope = render_envelope
         self._event_output = event_output
         self._clock = clock
+        self._context_verifier = context_verifier
         self._logger = logger or logging.getLogger(__name__)
         self._wake = asyncio.Event()
         # One sending attempt per guidance at a time in this process; a second
@@ -255,19 +282,18 @@ class GatewayThreadGuidance:
         envelope = await asyncio.to_thread(self._envelope, held, target, manager_id)
         if envelope is None:
             return _Attempt(GuidanceDelivery.REQUEST_FINISHED)
-        status_envelope = await self._publish_and_wait(held, envelope, target)
-        if status_envelope is None:
-            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
-        return self._classify(status_envelope, manager_id, target_task_id=target.active_task_id)
+        return await self._publish_and_wait(held, envelope, target, manager_id)
 
     async def _publish_and_wait(
         self,
         held: HeldGuidanceRecord,
         envelope: MessageEnvelope,
         target: RequestRecord,
-    ) -> MessageEnvelope | None:
+        manager_id: str,
+    ) -> _Attempt:
         steering = envelope.msg_content
         assert isinstance(steering, TaskSteering)
+        expected_context_id = steering_context_id(steering)
         self._logger.info(
             "Gateway sending guidance to the thread's running request. "
             "event=gateway_task_steering_publish correlation_id=%s target_correlation_id=%s "
@@ -279,14 +305,49 @@ class GatewayThreadGuidance:
             steering.steering_type.value,
             len(steering.attachments),
         )
+        ignored_count = 0
         try:
             async with self._manager.response_channel(held.correlation_id) as replies:
                 await self._manager.publish_operational(envelope)
-                return await asyncio.wait_for(
-                    replies.get(), timeout=self._settings.status_timeout_seconds
-                )
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self._settings.status_timeout_seconds
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return _Attempt(
+                            GuidanceDelivery.UNCONFIRMED,
+                            target_task_id=target.active_task_id,
+                            ignored_count=ignored_count,
+                        )
+                    reply = await asyncio.wait_for(replies.get(), timeout=remaining)
+                    attempt, reject_reason, reject_error = self._verify_and_classify(
+                        reply,
+                        held,
+                        manager_id,
+                        target_task_id=target.active_task_id,
+                        expected_steering_context_id=expected_context_id,
+                    )
+                    if attempt is not None:
+                        return _Attempt(
+                            attempt.outcome,
+                            status_envelope=attempt.status_envelope,
+                            target_task_id=attempt.target_task_id,
+                            ignored_count=ignored_count,
+                        )
+                    ignored_count += 1
+                    if ignored_count == 1:
+                        self._log_ignored_answer(
+                            reply,
+                            held,
+                            reason=reject_reason or GUIDANCE_REASON_PROOF_INVALID,
+                            error=reject_error,
+                        )
         except TimeoutError:
-            return None
+            return _Attempt(
+                GuidanceDelivery.UNCONFIRMED,
+                target_task_id=target.active_task_id,
+                ignored_count=ignored_count,
+            )
         except Exception as exc:  # noqa: BLE001 - the copy stays held and is sent again
             self._logger.warning(
                 "Guidance could not be sent; it stays held. "
@@ -294,7 +355,11 @@ class GatewayThreadGuidance:
                 held.correlation_id,
                 type(exc).__name__,
             )
-            return None
+            return _Attempt(
+                GuidanceDelivery.UNCONFIRMED,
+                target_task_id=target.active_task_id,
+                ignored_count=ignored_count,
+            )
 
     def _envelope(
         self,
@@ -367,58 +432,123 @@ class GatewayThreadGuidance:
             ),
         )
 
-    def _classify(
+    def _verify_and_classify(
         self,
         status_envelope: MessageEnvelope,
+        held: HeldGuidanceRecord,
         manager_id: str | None,
         *,
         target_task_id: str | None,
-    ) -> _Attempt:
+        expected_steering_context_id: str | None = None,
+    ) -> tuple[_Attempt | None, str | None, str | None]:
+        """Verify that ``status_envelope`` carries a valid current-lead proof for ``held``."""
+
         content = status_envelope.msg_content
-        if (
-            not isinstance(content, TaskSteering)
-            or not manager_id
-            or status_envelope.msg_header.from_agent_id != manager_id
-        ):
-            # Only the current lead's answer settles guidance; anything else
-            # leaves it held for that lead.
-            self._logger.warning(
-                "Ignored a guidance answer that is not from the current team lead. "
-                "event=gateway_guidance_answer_ignored correlation_id=%s from_agent_id=%s content_type=%s",
-                status_envelope.msg_meta.msg_correlation_id if status_envelope.msg_meta else None,
-                status_envelope.msg_header.from_agent_id,
-                type(content).__name__,
+        if not isinstance(content, TaskSteering) or content.steering_type != TaskSteeringType.STATUS:
+            return None, GUIDANCE_REASON_WRONG_CONTENT_TYPE, None
+        if not manager_id or status_envelope.msg_header.from_agent_id != manager_id:
+            return None, GUIDANCE_REASON_WRONG_SENDER, None
+        correlation_id = status_envelope.msg_meta.msg_correlation_id if status_envelope.msg_meta else None
+        if correlation_id != held.correlation_id:
+            return None, GUIDANCE_REASON_CORRELATION_MISMATCH, None
+        if content.status_proof is None:
+            return None, GUIDANCE_REASON_PROOF_MISSING, None
+        if self._context_verifier is None:
+            return None, GUIDANCE_REASON_VERIFIER_MISSING, None
+        try:
+            proof = self._context_verifier.verify_guidance_status(
+                content.status_proof,
+                team_id=self._request_context.settings.team_id,
+                now=self._clock.now_utc(),
             )
-            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target_task_id)
+        except (IdentityRejected, ValueError) as exc:
+            return None, GUIDANCE_REASON_PROOF_INVALID, str(exc)
+        expected_context_id = (
+            expected_steering_context_id
+            if expected_steering_context_id is not None
+            else steering_context_id(TaskSteering.model_validate_json(held.steering_json))
+        )
+        mismatch = _proof_binding_mismatch(
+            proof,
+            content,
+            held=held,
+            manager_id=manager_id,
+            target_task_id=target_task_id,
+            expected_context_id=expected_context_id,
+        )
+        if mismatch is not None:
+            return None, mismatch, None
         outcome = _lead_answer_outcome(content)
-        return _Attempt(outcome, status_envelope=status_envelope, target_task_id=target_task_id)
+        return _Attempt(outcome, status_envelope=status_envelope, target_task_id=target_task_id), None, None
+
+    def _log_ignored_answer(
+        self,
+        status_envelope: MessageEnvelope,
+        held: HeldGuidanceRecord,
+        *,
+        reason: str,
+        error: str | None = None,
+    ) -> None:
+        self._logger.warning(
+            "Ignored an unverified guidance status reply; guidance stays held. "
+            "event=%s correlation_id=%s held_correlation_id=%s from_agent_id=%s "
+            "content_type=%s reason=%s error=%s",
+            GUIDANCE_ANSWER_IGNORED_EVENT,
+            status_envelope.msg_meta.msg_correlation_id if status_envelope.msg_meta else None,
+            held.correlation_id,
+            status_envelope.msg_header.from_agent_id,
+            type(status_envelope.msg_content).__name__,
+            reason,
+            error or "none",
+        )
 
     # Settling ---------------------------------------------------------------
 
     async def _settle(self, held: HeldGuidanceRecord, attempt: _Attempt, *, notify: bool) -> None:
         status = _released_status(attempt)
         if status is None:
-            self._logger.info(
-                "Guidance stays held for its running request. event=gateway_guidance_held "
-                "correlation_id=%s target_correlation_id=%s reason=%s",
-                held.correlation_id,
-                held.target_correlation_id,
-                attempt.outcome.value,
-            )
+            if attempt.ignored_count:
+                self._logger.info(
+                    "Guidance stays held for its running request. event=gateway_guidance_held "
+                    "correlation_id=%s target_correlation_id=%s reason=%s ignored_count=%d",
+                    held.correlation_id,
+                    held.target_correlation_id,
+                    attempt.outcome.value,
+                    attempt.ignored_count,
+                )
+            else:
+                self._logger.info(
+                    "Guidance stays held for its running request. event=gateway_guidance_held "
+                    "correlation_id=%s target_correlation_id=%s reason=%s",
+                    held.correlation_id,
+                    held.target_correlation_id,
+                    attempt.outcome.value,
+                )
             return
         released = await asyncio.to_thread(
             self._requests.release_guidance, held.correlation_id, status=status
         )
         if not released:
             return  # Another answer or process settled it first.
-        self._logger.info(
-            "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
-            "target_correlation_id=%s outcome=%s status=%s",
-            held.correlation_id,
-            held.target_correlation_id,
-            attempt.outcome.value,
-            status,
-        )
+        if attempt.ignored_count:
+            self._logger.info(
+                "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
+                "target_correlation_id=%s outcome=%s status=%s ignored_count=%d",
+                held.correlation_id,
+                held.target_correlation_id,
+                attempt.outcome.value,
+                status,
+                attempt.ignored_count,
+            )
+        else:
+            self._logger.info(
+                "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
+                "target_correlation_id=%s outcome=%s status=%s",
+                held.correlation_id,
+                held.target_correlation_id,
+                attempt.outcome.value,
+                status,
+            )
         if notify and attempt.outcome != GuidanceDelivery.ACCEPTED:
             await self._notify(held, self._unused_notice(held, attempt))
 
@@ -498,11 +628,20 @@ class GatewayThreadGuidance:
             # A repeated answer to settled guidance is not news for the person.
             return record is not None and record.request_kind == REQUEST_KIND_TASK_STEERING
         target = await asyncio.to_thread(self._requests.get, held.target_correlation_id)
-        attempt = self._classify(
+        attempt, reject_reason, reject_error = self._verify_and_classify(
             envelope,
+            held,
             self._manager.manager_id,
             target_task_id=target.active_task_id if target is not None else None,
         )
+        if attempt is None:
+            self._log_ignored_answer(
+                envelope,
+                held,
+                reason=reject_reason or GUIDANCE_REASON_PROOF_INVALID,
+                error=reject_error,
+            )
+            return True
         await self._settle(held, attempt, notify=True)
         return True
 
@@ -544,6 +683,34 @@ class GatewayThreadGuidance:
             self._wake.clear()
 
 
+def _proof_binding_mismatch(
+    proof: GuidanceStatusProofV1,
+    content: TaskSteering,
+    *,
+    held: HeldGuidanceRecord,
+    manager_id: str,
+    target_task_id: str | None,
+    expected_context_id: str,
+) -> str | None:
+    """Return the first field mismatch between a verified proof and the held guidance or reply."""
+
+    if proof.agent_id != manager_id:
+        return GUIDANCE_REASON_AGENT_MISMATCH
+    if proof.correlation_id != held.correlation_id:
+        return GUIDANCE_REASON_CORRELATION_MISMATCH
+    if proof.steering_context_id != expected_context_id:
+        return GUIDANCE_REASON_CONTEXT_MISMATCH
+    if proof.target_task_id != target_task_id or content.target_task_id != target_task_id:
+        return GUIDANCE_REASON_TARGET_TASK_MISMATCH
+    if (
+        proof.status != content.status
+        or proof.status_code != content.status_code
+        or proof.status_reason != content.status_reason
+    ):
+        return GUIDANCE_REASON_STATUS_MISMATCH
+    return None
+
+
 def _lead_answer_outcome(content: TaskSteering) -> GuidanceDelivery:
     if content.status == TaskSteeringStatus.ACCEPTED:
         return GuidanceDelivery.ACCEPTED
@@ -579,7 +746,18 @@ def _excerpt(text: str | None, limit: int = 80) -> str:
 
 
 __all__ = [
+    "GUIDANCE_ANSWER_IGNORED_EVENT",
     "GUIDANCE_MESSAGE_TYPE",
+    "GUIDANCE_REASON_AGENT_MISMATCH",
+    "GUIDANCE_REASON_CONTEXT_MISMATCH",
+    "GUIDANCE_REASON_CORRELATION_MISMATCH",
+    "GUIDANCE_REASON_PROOF_INVALID",
+    "GUIDANCE_REASON_PROOF_MISSING",
+    "GUIDANCE_REASON_STATUS_MISMATCH",
+    "GUIDANCE_REASON_TARGET_TASK_MISMATCH",
+    "GUIDANCE_REASON_VERIFIER_MISSING",
+    "GUIDANCE_REASON_WRONG_CONTENT_TYPE",
+    "GUIDANCE_REASON_WRONG_SENDER",
     "GatewayThreadGuidance",
     "GatewayThreadGuidanceSettings",
     "GuidanceDelivery",

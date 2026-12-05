@@ -1718,8 +1718,9 @@ async def test_team_lead_never_signs_forged_stripped_tampered_or_unverifiable_re
         assert f"reason={expected_reason}" in warning_line
         if expect_verify_error:
             assert "error=" in warning_line
+            assert "error=none" not in warning_line
         else:
-            assert "error=" not in warning_line
+            assert "error=none" in warning_line
     finally:
         forget_task_context_keys()
 
@@ -1950,5 +1951,113 @@ async def test_handle_task_steering_message_verifies_gateway_context_at_most_onc
 
         assert len(replies) == 1
         assert calls == 1
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_unsigned_accepted_and_signing_failures_log_and_still_send_reply(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C09: unsigned ACCEPTED, missing team/agent id, and signer errors all log warnings and still send the reply."""
+    from custom_agents.task_steering_runtime import (
+        GUIDANCE_STATUS_SIGNING_FAILED_EVENT,
+        GUIDANCE_STATUS_UNSIGNED_REPLY_EVENT,
+    )
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_and_scheduler_keys,
+    )
+
+    use_gateway_and_scheduler_keys(monkeypatch)
+    try:
+        _manager, agent, replies, _forwarded = _f15_harness(tmp_path)
+        header = MessageHeader(
+            from_agent_id="gateway",
+            response_routing_key="gateway_reply",
+            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+        )
+
+        # 1. Re-addressed copy accepted as duplicate logs event=guidance_status_unsigned_reply.
+        steering = _f15_guidance(key="corr_orig", text="Keep table short.")
+        genuine_meta = signed_guidance_meta(
+            steering,
+            team_id=_F15_TEAM,
+            task_id=_F15_TASK,
+            conversation_id=_F15_CONV,
+            person_id=_F15_OWNER,
+            msg_correlation_id="corr_orig",
+            is_response_requested=True,
+        )
+        await handle_task_steering_message(agent, steering, header, genuine_meta)
+        assert replies[-1].msg_content.status_proof is not None
+
+        caplog.clear()
+        readdressed_meta = genuine_meta.model_copy(update={"msg_correlation_id": "corr_readdressed"})
+        with caplog.at_level(logging.WARNING):
+            await handle_task_steering_message(agent, steering, header, readdressed_meta)
+        assert replies[-1].msg_content.status is TaskSteeringStatus.ACCEPTED
+        assert replies[-1].msg_content.status_proof is None
+        assert any(
+            f"event={GUIDANCE_STATUS_UNSIGNED_REPLY_EVENT}" in record.getMessage()
+            and "correlation_id=corr_readdressed" in record.getMessage()
+            and "reason=correlation_id_mismatch" in record.getMessage()
+            and "error=none" in record.getMessage()
+            for record in caplog.records
+        )
+
+        # 2. Signing exception (e.g. >240-char correlation_id exceeding GuidanceStatusProofV1 limit)
+        # logs event=guidance_status_signing_failed and still sends the unsigned reply.
+        long_corr = "c" * 260
+        long_steering = _f15_guidance(key=long_corr, text="Long correlation id.")
+        long_meta = signed_guidance_meta(
+            long_steering,
+            team_id=_F15_TEAM,
+            task_id=_F15_TASK,
+            conversation_id=_F15_CONV,
+            person_id=_F15_OWNER,
+            msg_correlation_id=long_corr,
+            is_response_requested=True,
+        )
+        caplog.clear()
+        before_count = len(replies)
+        with caplog.at_level(logging.WARNING):
+            await handle_task_steering_message(agent, long_steering, header, long_meta)
+        assert len(replies) == before_count + 1
+        assert replies[-1].msg_content.status is TaskSteeringStatus.ACCEPTED
+        assert replies[-1].msg_content.status_proof is None
+        assert any(
+            f"event={GUIDANCE_STATUS_SIGNING_FAILED_EVENT}" in record.getMessage()
+            and f"correlation_id={long_corr}" in record.getMessage()
+            for record in caplog.records
+        )
+
+        # 3. Missing agent.id when signing logs event=guidance_status_signing_failed and still sends reply.
+        agent.id = ""
+        blank_id_steering = _f15_guidance(key="corr_blank_id", text="Blank agent id.")
+        blank_id_meta = signed_guidance_meta(
+            blank_id_steering,
+            team_id=_F15_TEAM,
+            task_id=_F15_TASK,
+            conversation_id=_F15_CONV,
+            person_id=_F15_OWNER,
+            msg_correlation_id="corr_blank_id",
+            is_response_requested=True,
+        )
+        caplog.clear()
+        before_count = len(replies)
+        with caplog.at_level(logging.WARNING):
+            await handle_task_steering_message(agent, blank_id_steering, header, blank_id_meta)
+        assert len(replies) == before_count + 1
+        assert replies[-1].msg_content.status is TaskSteeringStatus.ACCEPTED
+        assert replies[-1].msg_content.status_proof is None
+        assert any(
+            f"event={GUIDANCE_STATUS_SIGNING_FAILED_EVENT}" in record.getMessage()
+            and "correlation_id=corr_blank_id" in record.getMessage()
+            for record in caplog.records
+        )
     finally:
         forget_task_context_keys()
