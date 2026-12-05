@@ -47,11 +47,9 @@ from runtime_hosting.execution_contracts import (
     SSHSecretRecipe,
     SSHTargetPlatform,
     TERMINAL_INTERACTIVE_SESSION_STATUSES,
-    parse_ssh_secret_recipe,
     ssh_public_key_sha256_fingerprint,
 )
 from runtime_hosting.ssh_credentials import (
-    FORBIDDEN_EXTRA_SECRET_FIELDS,
     CatalogSSHCredentialMaterialProvider,
     CompositeSSHCredentialMaterialProvider,
     ConfiguredSSHCredentialMaterialProvider,
@@ -78,6 +76,7 @@ from runtime_hosting.ssh_operations import (
     KEY_AUTH_VERIFY_MARKER,
     SUDO_AUTH_FAILED_MARKER,
     SUDO_NO_TIMESTAMP_MARKER,
+    SUDO_RECIPE_REQUIRED_FIELD,
     TAILSCALE_BIN_MISSING_MARKER,
     SSHBundleUploadResult,
     SSHCommandResult,
@@ -93,7 +92,7 @@ from runtime_hosting.ssh_operations import (
     build_tar_gz_bundle,
     probe_ssh_host_key,
     validate_remote_destination,
-    validate_sudo_secret_recipe_params,
+    validate_sudo_call_args,
     validate_trusted_bin_paths,
 )
 from storage.execution_control_repository import (
@@ -121,9 +120,6 @@ _LOCAL_CLIENT_TERMINATION_NOTE = (
     "local SSH client terminated; no remote signal watcher was active, so remote "
     "cleanup depends on the target SSH server"
 )
-_RECIPE_REQUIRED_FIELD: dict[SSHSecretRecipe, str] = {
-    SSHSecretRecipe.TAILSCALE_UP: "tailscale_auth_key",
-}
 
 
 def _termination_note(*, watched_remote: bool) -> str:
@@ -1769,42 +1765,14 @@ class SSHSessionBroker:
 
         await self._sync_settings_before_spawn()
         self._require_not_shutting_down()
-        normalized_cmd = str(command or "").strip() or None
-        normalized_extra = str(extra_secret_field or "").strip() or None
-        if isinstance(secret_recipe, SSHSecretRecipe):
-            parsed_recipe: SSHSecretRecipe | None = secret_recipe
-        else:
-            raw_recipe = str(secret_recipe or "").strip()
-            parsed_recipe = parse_ssh_secret_recipe(raw_recipe) if raw_recipe else None
-
-        if normalized_extra is not None:
-            if normalized_extra in FORBIDDEN_EXTRA_SECRET_FIELDS:
-                raise PermissionError(
-                    f"Credential field {normalized_extra!r} is permanently forbidden as extra_secret_field."
-                )
-            if parsed_recipe is None:
-                raise PermissionError(
-                    "Sealbox secrets are never piped to arbitrary agent-written commands. "
-                    "Use an admin-approved broker secret_recipe (for example 'tailscale_up') instead."
-                )
-            expected_field = _RECIPE_REQUIRED_FIELD[parsed_recipe]
-            if normalized_extra != expected_field:
-                raise ValueError(
-                    f"Secret recipe {parsed_recipe.value!r} requires field {expected_field!r}, not {normalized_extra!r}."
-                )
-
-        if parsed_recipe is not None:
-            if normalized_cmd is not None:
-                raise ValueError(
-                    "Do not pass free command text together with a broker secret_recipe."
-                )
-            validate_sudo_secret_recipe_params(parsed_recipe, recipe_params)
-        elif normalized_cmd is None:
-            raise ValueError("run_sudo requires either a command or an approved secret_recipe.")
-        elif recipe_params is not None:
-            raise ValueError(
-                "recipe_params can only be used with an approved broker secret_recipe."
-            )
+        validated_sudo = validate_sudo_call_args(
+            command=command,
+            secret_recipe=secret_recipe,
+            recipe_params=recipe_params,
+            extra_secret_field=extra_secret_field,
+        )
+        normalized_cmd = validated_sudo.command
+        parsed_recipe = validated_sudo.secret_recipe
 
         session = self._session_for_operation(session_id)
         enrolled_target, interaction = self._authorize_session(
@@ -1873,7 +1841,7 @@ class SSHSessionBroker:
                 sudo_scrubber.register(password)
 
             if parsed_recipe is not None:
-                secret_field = _RECIPE_REQUIRED_FIELD[parsed_recipe]
+                secret_field = SUDO_RECIPE_REQUIRED_FIELD[parsed_recipe]
                 recipe_secret = catalog_provider.resolve_named_secret(
                     owner=boot_owner,
                     credential_key=boot_key,

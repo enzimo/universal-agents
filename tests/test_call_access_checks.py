@@ -1646,6 +1646,80 @@ def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
         assert repo.get(g_w3.grant_id).uses_remaining == 0
         assert repo.get(g_bundle_folder.grant_id).uses_remaining == 0
         assert "event=unplanned_in_tool_decision" not in caplog.text
+
+        # 8. C15: Active (OPEN) session whose delegation is revoked: get_execution_ssh_command
+        #    with a one-time grant skips the pre-check (broker decides from in-memory command state)
+        #    and reaches the broker rather than being falsely refused.
+        poll_connect_act = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_CONNECT,
+            resource_id="sess-poll-active",
+            resource_digest=target.calculate_digest(),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#create_execution_ssh_session",
+            holder=holder,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.HELD_ACCESS,
+                approved_by=LEAD_TYPE,
+                approved_at_utc=NOW,
+            ),
+            activated_at_utc=NOW,
+        )
+        poll_session = InteractiveSessionV1(
+            session_id="sess-poll-active",
+            owner=owner_scope,
+            target=target,
+            target_digest=target.calculate_digest(),
+            status=InteractiveSessionStatus.OPEN,
+            connect_activation=poll_connect_act,
+        )
+        exec_repo.create_interactive_session(poll_session)
+        poll_interact = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_INTERACT,
+            resource_id="sess-poll-active",
+            resource_digest=ssh_interaction_resource_digest(
+                target_digest=poll_session.target_digest, bounds=bounds
+            ),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#plan_execution_ssh_interaction",
+            holder=holder,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.PERSON_APPROVAL,
+                approved_by=OWNER.person_id,
+                approved_at_utc=NOW,
+                access_request_id="req-deleg-poll",
+            ),
+            activated_at_utc=NOW,
+            expires_at_utc=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        exec_repo.put_ssh_interaction(poll_interact, bounds=bounds)
+        exec_repo.revoke_ssh_interaction(
+            team_id=TEAM,
+            session_id="sess-poll-active",
+            revoked_by=OWNER.person_id,
+            revoked_at_utc=NOW,
+        )
+        g_w4 = _give_worker_one_time()
+        calls_before_poll = len(broker_calls)
+        _, steps_poll = _run_strands_agent(
+            worker,
+            [exec_tools.get_execution_ssh_command],
+            [
+                [
+                    (
+                        "get_execution_ssh_command",
+                        "ssh-poll-after-revoke",
+                        {"session_id": "sess-poll-active", "command_id": "cmd-done-1"},
+                    )
+                ]
+            ],
+        )
+        assert steps_poll[0]["ssh-poll-after-revoke"]["status"] == "success"
+        assert json.loads(_result_text(steps_poll[0]["ssh-poll-after-revoke"]))["status"] == "ok"
+        assert len(broker_calls) == calls_before_poll + 1
+        assert broker_calls[-1][0] == "get_execution_ssh_command"
+        assert repo.get(g_w4.grant_id).uses_remaining == 0
     finally:
         set_agent_ref(None)
         drop_active_tool_calls()
@@ -1914,6 +1988,50 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
     # C13: No module-level execution repository cache in call_access_checks.
     assert not hasattr(call_access_checks, "_EXECUTION_REPO_CACHE")
     assert not hasattr(call_access_checks, "_cached_execution_repository")
+
+    # C15: get_execution_ssh_command is excluded from the pre-check (in-memory command state).
+    assert not call_access_checks.has_execution_guard_check("get_execution_ssh_command")
+    assert call_access_checks.has_execution_guard_check("run_execution_ssh_command")
+
+    # C16: shared validate_sudo_call_args is used by both broker and planner; no private import.
+    from runtime_hosting.execution_contracts import SSHSecretRecipe
+    from runtime_hosting.ssh_operations import validate_sudo_call_args
+
+    assert not hasattr(call_access_checks, "_RECIPE_REQUIRED_FIELD")
+    validated_cmd = validate_sudo_call_args(command="systemctl status foo")
+    assert validated_cmd.command == "systemctl status foo"
+    assert validated_cmd.secret_recipe is None
+    validated_recipe = validate_sudo_call_args(
+        secret_recipe="tailscale_up",
+        recipe_params={"hostname": "box-1", "ssh": True},
+        extra_secret_field="tailscale_auth_key",
+    )
+    assert validated_recipe.secret_recipe is SSHSecretRecipe.TAILSCALE_UP
+    with pytest.raises(PermissionError, match="permanently forbidden"):
+        validate_sudo_call_args(
+            secret_recipe="tailscale_up",
+            extra_secret_field="admin_password",
+        )
+    with pytest.raises(ValueError, match="requires field"):
+        validate_sudo_call_args(
+            secret_recipe="tailscale_up",
+            extra_secret_field="wrong_field",
+        )
+    with pytest.raises(ValueError, match="Do not pass free command text"):
+        validate_sudo_call_args(command="id", secret_recipe="tailscale_up")
+    assert call_access_checks._parse_sudo_recipe_if_valid(
+        {
+            "secret_recipe": "tailscale_up",
+            "recipe_params_json": '{"hostname": "box-1"}',
+            "extra_secret_field": "tailscale_auth_key",
+        }
+    ) == (True, SSHSecretRecipe.TAILSCALE_UP)
+    assert call_access_checks._parse_sudo_recipe_if_valid(
+        {
+            "secret_recipe": "tailscale_up",
+            "extra_secret_field": "wrong_field",
+        }
+    ) == (False, None)
 
     # context_memory must never import call_access_checks (preserves acyclic import graph).
     tree = ast.parse((ROOT / "custom_tools/providers/context_memory.py").read_text(encoding="utf-8"))

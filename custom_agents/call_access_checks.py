@@ -22,14 +22,19 @@ the pre-tool hook runs:
   - SSH session tools (``open_execution_ssh_session``,
     ``read_execution_ssh_session``, ``write_execution_ssh_session``,
     ``resize_execution_ssh_session``, ``run_execution_ssh_command``,
-    ``get_execution_ssh_command``, ``enroll_execution_ssh_key``,
-    ``run_execution_ssh_sudo``, and ``upload_execution_ssh_bundle``) -> calls
-    the real ``ExecutionAccessGuard.require_ssh_capability`` with an
+    ``enroll_execution_ssh_key``, ``run_execution_ssh_sudo``, and
+    ``upload_execution_ssh_bundle``) -> calls the real
+    ``ExecutionAccessGuard.require_ssh_capability`` with an
     ``SSHCallerContext`` built from the verified identity and the session,
     delegation, revocation, and enrolled-target records read directly from the
-    execution repository. When exact inputs cannot be built (for example a
-    missing session, revision, or job, or invalid arguments), no check is added
-    and the tool/broker reports its own error.
+    execution repository. ``get_execution_ssh_command`` is intentionally
+    excluded because ``runtime_hosting.ssh.SSHBroker.get_command`` decides
+    whether to call ``require_ssh_capability`` from in-memory tracked command
+    state (finished commands check only command ownership metadata regardless
+    of session status), which the planner cannot observe. When exact inputs
+    cannot be built (for example a missing session, revision, or job, or
+    invalid arguments), no check is added and the tool/broker reports its own
+    error.
 - Folder-level second decisions: every file-using tool that calls
   ``custom_tools.file_access`` (including ``upload_execution_ssh_bundle``'s
   ``paths_json`` workspace bundle reads). When the tool's primary operation (or
@@ -64,6 +69,7 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +85,6 @@ from access_control import safe_open
 from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
     UNCONFINED_EXECUTION_TOOL_ID,
-    AccessService,
     FolderCheck,
     OperationCheck,
 )
@@ -144,14 +149,11 @@ from runtime_hosting.execution_contracts import (
     OwnerScopeKind,
     OwnerScopeV1,
     SSHSecretRecipe,
-    TERMINAL_INTERACTIVE_SESSION_STATUSES,
-    parse_ssh_secret_recipe,
     utc_now,
 )
 from runtime_hosting.profiles import ExecutionProfileNotFound, ExecutionProfileRegistry
-from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES, _RECIPE_REQUIRED_FIELD
-from runtime_hosting.ssh_credentials import FORBIDDEN_EXTRA_SECRET_FIELDS
-from runtime_hosting.ssh_operations import validate_sudo_secret_recipe_params
+from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
+from runtime_hosting.ssh_operations import validate_sudo_call_args
 from runtime_settings.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
@@ -193,11 +195,13 @@ SKILL_SCANS_DIRNAME = "skill_scans"
 _MAX_PREFLIGHT_SCRIPT_BYTES = 2 * 1024 * 1024
 _EXECUTION_TOOL_ID = "fn:execution_control"
 _EXECUTION_JOB_FUNCTIONS = frozenset({"create_execution_job", "set_execution_job_enabled"})
+# ``get_execution_ssh_command`` is intentionally absent: the broker decides
+# whether to call ``require_ssh_capability(CONNECT)`` from in-memory tracked
+# command state (finished commands skip the guard regardless of session status).
 _SSH_FUNCTION_CAPABILITIES: dict[str, SSHCapability] = {
     "open_execution_ssh_session": SSHCapability.CONNECT,
     "read_execution_ssh_session": SSHCapability.CONNECT,
     "resize_execution_ssh_session": SSHCapability.CONNECT,
-    "get_execution_ssh_command": SSHCapability.CONNECT,
     "write_execution_ssh_session": SSHCapability.TYPING,
     "run_execution_ssh_command": SSHCapability.COMMAND,
     "enroll_execution_ssh_key": SSHCapability.PASSWORD_BOOTSTRAP,
@@ -581,15 +585,9 @@ def _execution_guard(access: Any, pending_grant_ids: frozenset[str]) -> Executio
     service = access.service
     assert service is not None
     if pending_grant_ids:
-        service = AccessService(
+        service = replace(
+            service,
             store=_PostConsumeStoreView(service.store, pending_grant_ids),  # type: ignore[arg-type]
-            catalog=service.catalog,
-            cedar=service.cedar,
-            team_id=service.team_id,
-            agent_role_of=service.agent_role_of,
-            lead_agent_type=service.lead_agent_type,
-            folder_roots=service.folder_roots,
-            clock=service.clock,
         )
     return ExecutionAccessGuard(
         authorization_enabled=access.enabled,
@@ -674,15 +672,8 @@ def _load_execution_store(
 
 
 def _parse_sudo_recipe_if_valid(args: Mapping[str, Any]) -> tuple[bool, SSHSecretRecipe | None]:
-    """Validate ``run_execution_ssh_sudo`` arguments as ``runtime_hosting.ssh.run_sudo`` does."""
+    """Validate ``run_execution_ssh_sudo`` arguments through ``validate_sudo_call_args``."""
 
-    normalized_cmd = str(args.get("command") or "").strip() or None
-    normalized_extra = str(args.get("extra_secret_field") or "").strip() or None
-    raw_recipe = str(args.get("secret_recipe") or "").strip()
-    try:
-        parsed_recipe = parse_ssh_secret_recipe(raw_recipe) if raw_recipe else None
-    except ValueError:
-        return False, None
     raw_params = str(args.get("recipe_params_json") or "").strip()
     recipe_params: dict[str, Any] | None = None
     if raw_params:
@@ -693,21 +684,16 @@ def _parse_sudo_recipe_if_valid(args: Mapping[str, Any]) -> tuple[bool, SSHSecre
         if not isinstance(loaded, dict):
             return False, None
         recipe_params = dict(loaded)
-    if normalized_extra is not None:
-        if normalized_extra in FORBIDDEN_EXTRA_SECRET_FIELDS or parsed_recipe is None:
-            return False, None
-        if normalized_extra != _RECIPE_REQUIRED_FIELD.get(parsed_recipe):
-            return False, None
-    if parsed_recipe is not None:
-        if normalized_cmd is not None:
-            return False, None
-        try:
-            validate_sudo_secret_recipe_params(parsed_recipe, recipe_params)
-        except ValueError:
-            return False, None
-    elif normalized_cmd is None or recipe_params is not None:
+    try:
+        validated = validate_sudo_call_args(
+            command=args.get("command"),
+            secret_recipe=args.get("secret_recipe"),
+            recipe_params=recipe_params,
+            extra_secret_field=args.get("extra_secret_field"),
+        )
+    except (ValueError, PermissionError):
         return False, None
-    return True, parsed_recipe
+    return True, validated.secret_recipe
 
 
 def _check_execution_job_guard(
@@ -885,13 +871,6 @@ def _check_ssh_session_guard(
     try:
         session = repo.get_interactive_session(team_id=owner.team_id, session_id=session_id)
         if session is None or session.owner != owner:
-            return None
-        if (
-            function == "get_execution_ssh_command"
-            and session.status in TERMINAL_INTERACTIVE_SESSION_STATUSES
-        ):
-            # Finished commands on closed/disconnected sessions are checked against
-            # in-broker command metadata without calling require_ssh_connect.
             return None
         interaction = repo.get_ssh_interaction(team_id=owner.team_id, session_id=session.session_id)
         revocation = repo.get_interactive_session_revocation(

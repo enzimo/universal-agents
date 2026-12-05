@@ -515,7 +515,8 @@ def prepare_sandboxed_command(
     settings and defaults to the runtime process environment.
     ``read_only_roots`` are folders the command may read but not write.
     ``network`` allows TCP; ``unconfined`` (an approved ``code:unconfined``
-    grant) runs this one command outside the sandbox. ``scratch_dir`` is a
+    grant) runs this command outside the sandbox (a one-time grant covers one
+    unconfined ``shell`` or ``python_env`` tool call). ``scratch_dir`` is a
     private folder the caller made and prepared (the broker's run folder for
     an installed CLI, holding the checked program and its credential file);
     it becomes the command's home and only writable folder, and the caller
@@ -638,7 +639,7 @@ def sandbox_denial_note(command: SandboxedCommand, stderr: str) -> str | None:
         "internet access for this work; a request cannot lift a block, so tell the person. "
         "If the task needs more, ask with request_access and say exactly why: "
         "folder='<folder>' for a folder, or tool_id='code:unconfined' with level='full' to "
-        "run one command outside the sandbox."
+        "run outside the sandbox (a one-time grant covers one shell or python_env call)."
     )
 
 
