@@ -3979,10 +3979,16 @@ person which command to run or asking whether to start:
    review card in the exact words people will see.
 4. The run (`ToolSetupRunV1`, stored in `tool_setup_runs` in the manager's
    database by `storage/tool_setup_run_repository.py`, compare-and-swap
-   versions) holds each piece's state. The call publishes one access workflow
-   for two or more pieces (or any outside step, which the person marks done on
-   the workflow page), with TeamLead's `extra_steps` and a final work step;
-   asks for TeamLead's missing access (found again by the call's id); and
+   versions) holds each piece's state. If the task already has an open
+   same-person workflow (for example, after a `custody.moved` `reassigned` move
+   where a new TeamLead starts a fresh `set_up_tools` call), the run re-links
+   each `PIECE_ACCESS` piece to its matching open unblocked `capability` step
+   (a single-piece run attaches only when a piece links to a step, and
+   attaching to an already-announced workflow skips repeating the chat notice);
+   otherwise the call publishes one access
+   workflow for two or more pieces (or any outside step, which the person marks
+   done on the workflow page), with TeamLead's `extra_steps` and a final work
+   step; asks for TeamLead's missing access (found again by the call's id); and
    pauses the turn with a local Strands interrupt (`tool_setup_run`), which
    `task_steering_runtime` keeps local like access requests and records as the
    task's blocker. `custom_agents/tool_setup_run_runtime.py` then opens every
@@ -8946,6 +8952,56 @@ plans with versions and events. The gateway's workflow page
 (`assistant_gateway.access_workflows_page`) reads each request's current status
 from the access store and decides through the access Inbox. A denied request
 closes its step, and a new request that only that step covers is refused.
+When a task waiting on a request moves to another agent, two production paths
+apply on `release/0.10`:
+- **Takeover after restart or lost lease (`RuntimeCustodyLost` / `custody.decide`
+  takeover producing `adopted_elsewhere`):** the predecessor's adopted requests
+  are not withdrawn. When `awaiting_custody` first clears on `custody.confirmed`
+  (`TaskManager.add_task_custody_confirmed_callback`), the adopting holder
+  rebinds its `ACCESS_REQUEST_BLOCKER` and `SETUP_RUN_BLOCKER` (waiting
+  `PIECE_ACCESS`) request ids to itself through
+  `custom_agents.access_runtime.rebind_waiting_task_requests` (scoped to
+  `task_id`, moving unapplied non-`WITHDRAWN` rows with payload CAS so a change
+  approved or denied while the lead restarted stays bound to the new holder for
+  `apply_change`, while periodic recovery also rebinds and checks fail-closed
+  `holds_task_custody`). When a verified current holder
+  (`authoritatively_holds_custody`) confirms custody with no adopted blocker
+  for a predecessor's waiting request — and again on each periodic
+  `access_request_runtime.resume_decided_access_waits` pass via
+  `withdraw_predecessor_waiting_requests_for_task` — it withdraws stale
+  predecessor waiting requests on that task with
+  `CUSTODY_MOVE_WITHDRAWAL_REASON` (guarded per target on
+  `expected_requester_agent_id`), so a dead or unresponsive old holder (even
+  one that submits a request mid-turn after confirmation before dying) cannot
+  strand an Inbox card.
+- **Explicit reassignment (`custody.moved` with reason `reassigned`, emitted by
+  `team_services.custody_operations.CustodyOperations` on a gateway
+  `custody.decide` `reassign` command; no gateway caller sends `reassign` yet
+  on `release/0.10`, though team-services, agent release, and workflow handling
+  are wired end-to-end):** the departing holder withdraws only its own waiting
+  requests with `CUSTODY_MOVE_WITHDRAWAL_REASON`
+  (`custom_agents.access_runtime._clean_up_released_task`, guarded with
+  `expected_requester_agent_id=agent.id`, as `_clean_up_ended_task` also does).
+  Unrelated release reasons (`cancelled`, `withdrawn`, or a missing reason,
+  which logs `event=task_release_missing_reason`) withdraw as task-ended
+  instead; `CUSTODY_MOVE_WITHDRAWAL_REASON` uses wording distinct from earlier
+  releases' generic release note so pre-upgrade stopped-task rows stay blocking.
+  When a task-moved withdrawal completes after a replacement was already
+  approved, `complete_open_access_steps_for_task` retries settled
+  `set_up_tools` access steps.
+In `custom_agents.access_workflows`, an owned custody-move withdrawal reads as
+`OUTCOME_TASK_MOVED` and does not block its step: the new holder's replacement
+request links onto the same open step and is the only live request, approving
+it unblocks the step (trusted code completes `set_up_tools` access steps; for
+other steps the agent reports completion once the work or `apply_change`
+finishes), denying it closes the step, and a step cannot complete while any
+moved request lacks a later 1-for-1 approved access replacement (or applied
+change replacement). While any moved request on a step has no later live or
+successful replacement for its target and level, the step reports
+`task_moved_to_another_agent` (and the Inbox, chat buttons, and workflow page
+show distinct moved-task copy without altering task-ended or person-withdrawn
+copy). Unrelated withdrawals remain `OUTCOME_WITHDRAWN` and keep blocking the
+step.
 `request_access_workflow_approvals` submits one change request per staged
 change and pauses once; `apply_change` finds each approval by its change id.
 The graph neither executes commands nor grants access.

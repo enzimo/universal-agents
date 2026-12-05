@@ -86,7 +86,12 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from storage.access_repository import (
-    AccessStoreConflict, DecisionClaim, DecisionInProgress, DecisionRecovery, store_unavailable,
+    REQUEST_MOVED_REFUSAL,
+    AccessStoreConflict,
+    DecisionClaim,
+    DecisionInProgress,
+    DecisionRecovery,
+    store_unavailable,
 )
 
 logger = logging.getLogger(__name__)
@@ -94,6 +99,25 @@ logger = logging.getLogger(__name__)
 LEVEL_WORDS = {AccessLevel.READ: "read", AccessLevel.WRITE: "read-and-change", AccessLevel.FULL: "full"}
 REQUESTABLE_LIFETIMES = (GrantLifetime.ONE_TIME, GrantLifetime.TASK, GrantLifetime.UNTIL, GrantLifetime.UNTIL_REVOKED)
 MAX_REQUEST_HOURS = 24 * 90
+# Stored as decision_note when a task moves to another agent (custody.moved 'reassigned'
+# or verified new-holder predecessor cleanup on custody.confirmed). Wording is intentionally
+# distinct from the pre-fix release note ("The task moved to another agent, which asks again
+# if it needs to.") that earlier releases wrote for every release reason including task stops,
+# so pre-upgrade stopped-task withdrawals are never misclassified as non-blocking task_moved.
+CUSTODY_MOVE_WITHDRAWAL_REASON = (
+    "Withdrawn because the task moved to another agent; the new agent asks again if it needs this access."
+)
+CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
+
+
+def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because its task moved to another agent."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind in {AccessRequestKind.ACCESS, AccessRequestKind.CHANGE}
+        and request.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
 # What people may block: an agent type, one agent, a person, a role or the
 # whole team, from a tool set, a tool, one of its operations, a folder or a
 # file (access plan section 6.7). Blocking the team from the internet set turns
@@ -1519,19 +1543,29 @@ class AccessRequests:
             closed.append(request.request_id)
         return closed
 
-    def withdraw(self, request_id: str, *, why: str) -> AccessRequestV1:
-        """The waiting task ended first (or its person left); close the review.
+    def withdraw(
+        self,
+        request_id: str,
+        *,
+        why: str,
+        expected_requester_agent_id: str | None = None,
+    ) -> AccessRequestV1:
+        """The waiting task ended or moved first (or its person left); close the review.
 
         A decision in progress holds the store's write lock, so the withdrawal
         waits for it and then finds the request decided. A change applied at
         the decision does its outside work before its transaction: the
         withdrawal closes the request even while it runs, and that decision
-        then fails to store its outcome and takes back its work. Waiting
+        then fails to store its outcome and takes back its work. When
+        ``expected_requester_agent_id`` is given, the withdrawal is refused if
+        the request has already been rebound to another agent. Waiting
         hand-downs are denied in the same transaction
         (``AccessRepository.finish_request``).
         """
 
         request = self.waiting_request(request_id)
+        if expected_requester_agent_id is not None and request.requester_agent_id != expected_requester_agent_id:
+            raise HandDownRefused(REQUEST_MOVED_REFUSAL.format(request_id=request_id))
         withdrawn = request.model_copy(
             update={
                 "status": AccessRequestStatus.WITHDRAWN,
@@ -1540,7 +1574,10 @@ class AccessRequests:
             }
         )
         try:
-            self.service.store.finish_request(withdrawn)
+            self.service.store.finish_request(
+                withdrawn,
+                expected_requester_agent_id=expected_requester_agent_id,
+            )
         except AccessStoreConflict as exc:
             raise HandDownRefused(str(exc)) from exc
         self._decided(withdrawn)
@@ -1888,6 +1925,8 @@ class AccessRequests:
 __all__ = [
     "BLOCKABLE_SUBJECTS",
     "BLOCKABLE_TARGETS",
+    "CUSTODY_MOVE_WITHDRAWAL_CODE",
+    "CUSTODY_MOVE_WITHDRAWAL_REASON",
     "LEVEL_WORDS",
     "REFUSED_WHEN_APPLIED",
     "ACCESS_PROPOSAL_CHANGE",
@@ -1899,5 +1938,6 @@ __all__ = [
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "is_custody_move_withdrawal",
     "refused_when_applied_text",
 ]

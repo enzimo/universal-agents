@@ -383,3 +383,42 @@ def test_an_approval_refused_when_applied_is_saved_with_its_reason_and_keeps_the
         level=AccessLevel.READ, reason="Ask again", task_id="task-worker",
     ).request
     assert again is not None and again.status.value == "waiting"
+
+
+def test_workflow_page_lists_only_new_holders_request_as_live_after_custody_move(harness: Harness) -> None:
+    """After a custody-move withdrawal, the workflow page counts only R2 as live and shows R1 as task_moved."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+
+    r1_id = harness.worker_request.request_id
+    harness.agents.withdraw(r1_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+
+    # Unreplaced: shows task_moved reason, no review_url, and not counted as waiting.
+    before_r2 = read(harness)
+    research_before = step(before_r2, "research")
+    assert research_before["reason_code"] == "task_moved_to_another_agent"
+    assert research_before["review_status"] == "The task moved to another agent; waiting to see if the new agent asks again"
+    assert [r["outcome"] for r in research_before["requests"]] == ["task_moved"]
+    assert "review_url" not in research_before["requests"][0]
+    assert before_r2["waiting_request_count"] == 1  # only the lead's staged change request waits
+
+    # New holder asks again (R2): only R2 is live and has a review_url; R1 stays non-live task_moved.
+    worker_new = AgentPrincipal("agent-web-2", "WebResearchAgent", "worker", TEAM, work_id="request-1")
+    r2 = harness.agents.submit(
+        requester=worker_new,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.READ,
+        reason="New holder asks again",
+        task_id="task-worker",
+    ).request
+    assert r2 is not None
+    after_r2 = read(harness)
+    research_after = step(after_r2, "research")
+    assert research_after["review_status"] == "Waiting for 1 decision(s); 0 of 1 approved"
+    live = [r for r in research_after["requests"] if r["outcome"] == "pending"]
+    assert [r["request_id"] for r in live] == [r2.request_id]
+    assert "review_url" in live[0]
+    moved = [r for r in research_after["requests"] if r["request_id"] == r1_id]
+    assert moved[0]["outcome"] == "task_moved" and "review_url" not in moved[0]
+    assert after_r2["waiting_request_count"] == 2
