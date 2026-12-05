@@ -67,6 +67,18 @@ def _scheduler_key() -> tuple[str, dict[str, str]]:
     return generate_signing_key(ISSUER_SCHEDULER)
 
 
+def scheduler_context_signer() -> ContextSigner:
+    """Test signer for the manager's scheduler key (``ISSUER_SCHEDULER``)."""
+
+    return ContextSigner.from_value(ISSUER_SCHEDULER, _scheduler_key()[0])
+
+
+def all_context_verify_keys() -> str:
+    """Public verify keys for both the test gateway key and the test scheduler key."""
+
+    return verify_keys_value([*json.loads(context_verify_keys()), _scheduler_key()[1]])
+
+
 def use_scheduler_key(monkeypatch: Any) -> None:
     """Let this process sign as the scheduler (as the manager does) and trust both test keys.
 
@@ -74,9 +86,9 @@ def use_scheduler_key(monkeypatch: Any) -> None:
     and the access services are cached per process.
     """
 
-    private, public = _scheduler_key()
+    private, _public = _scheduler_key()
     monkeypatch.setenv(ENV_SCHEDULER_SIGNING_KEY, private)
-    monkeypatch.setenv(ENV_VERIFY_KEYS, verify_keys_value([*json.loads(context_verify_keys()), public]))
+    monkeypatch.setenv(ENV_VERIFY_KEYS, all_context_verify_keys())
     forget_task_context_keys()
 
 
@@ -90,6 +102,19 @@ def use_gateway_key(monkeypatch: Any) -> None:
 
     monkeypatch.setenv(ENV_GATEWAY_SIGNING_KEY, _gateway_key()[0])
     monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
+    forget_task_context_keys()
+
+
+def use_gateway_and_scheduler_keys(monkeypatch: Any) -> None:
+    """Configure both test signing keys and trust both public keys in this process.
+
+    Call ``forget_task_context_keys`` after the test.
+    """
+
+    private, _public = _scheduler_key()
+    monkeypatch.setenv(ENV_GATEWAY_SIGNING_KEY, _gateway_key()[0])
+    monkeypatch.setenv(ENV_SCHEDULER_SIGNING_KEY, private)
+    monkeypatch.setenv(ENV_VERIFY_KEYS, all_context_verify_keys())
     forget_task_context_keys()
 
 

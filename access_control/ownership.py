@@ -229,6 +229,32 @@ def conversation_files_access(
     return _conversation_person(person_id, owner_id, conversation_id, PRIVATE_READ)
 
 
+def _gateway_vouched_message_reason(
+    *,
+    sender: TaskContextV1 | None,
+    task_id: str | None,
+    conversation_id: str | None,
+    message_context_id: str,
+    check_person: bool = False,
+    person_id: str | None = None,
+) -> str | None:
+    if sender is None:
+        return "gateway_context_required"
+    if sender.issuer != ISSUER_GATEWAY:
+        return "sender_not_gateway"
+    if check_person and _person(sender.person_id) != _person(person_id):
+        return "another_person"
+    if not sender.root_task_id:
+        return CONTEXT_NAMES_NO_TASK
+    if not task_id or sender.root_task_id != task_id:
+        return "another_task"
+    if not conversation_id or sender.conversation_id != conversation_id:
+        return "another_conversation"
+    if sender.context_id != message_context_id:
+        return "context_not_for_message"
+    return None
+
+
 def _gateway_vouched_message_access(
     *,
     sender: TaskContextV1 | None,
@@ -239,21 +265,15 @@ def _gateway_vouched_message_access(
     resource_type: str,
     resource_id: str,
 ) -> OwnershipDecision:
-    if sender is None:
-        reason = "gateway_context_required"
-    elif sender.issuer != ISSUER_GATEWAY:
-        reason = "sender_not_gateway"
-    elif _person(sender.person_id) != _person(person_id):
-        reason = "another_person"
-    elif not sender.root_task_id:
-        reason = CONTEXT_NAMES_NO_TASK
-    elif not task_id or sender.root_task_id != task_id:
-        reason = "another_task"
-    elif not conversation_id or sender.conversation_id != conversation_id:
-        reason = "another_conversation"
-    elif sender.context_id != message_context_id:
-        reason = "context_not_for_message"
-    else:
+    reason = _gateway_vouched_message_reason(
+        sender=sender,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        message_context_id=message_context_id,
+        check_person=True,
+        person_id=person_id,
+    )
+    if reason is None:
         return OwnershipDecision(True, "sent_by_gateway_for_task")
     return _denied(reason, person_id, resource_type, resource_id, PRIVATE_UPDATE)
 
@@ -405,6 +425,49 @@ def request_context_id(task: Task) -> str:
     """The id of the signed context the gateway issues for the new request ``task`` (``sent_files_access``)."""
 
     return _message_context_id(_REQUEST_MESSAGE, task.task_id, task.attachments)
+
+
+def guidance_message_integrity_reason(
+    sender: TaskContextV1 | None,
+    steering: TaskSteering,
+    correlation_id: str | None,
+) -> str | None:
+    """Why ``steering`` is not an intact gateway-signed guidance message for ``correlation_id``, or None.
+
+    Checks the same gateway issuer, target task, conversation, and
+    ``steering_context_id`` bindings as ``task_guidance_access`` (against
+    ``steering``'s own fields, without checking task existence or person
+    ownership) plus ``steering.idempotency_key == correlation_id``.
+    """
+
+    reason = _gateway_vouched_message_reason(
+        sender=sender,
+        task_id=steering.target_task_id,
+        conversation_id=steering.conversation_id,
+        message_context_id=steering_context_id(steering),
+    )
+    if reason is not None:
+        return reason
+    if not isinstance(correlation_id, str) or not correlation_id.strip() or steering.idempotency_key != correlation_id:
+        return "correlation_id_mismatch"
+    return None
+
+
+def guidance_message_intact(
+    sender: TaskContextV1 | None,
+    steering: TaskSteering,
+    correlation_id: str | None,
+) -> bool:
+    """Whether ``sender`` is an intact gateway context bound to ``steering`` and ``correlation_id``.
+
+    Used by the team lead before signing a ``GuidanceStatusProofV1`` reply so
+    genuine gateway-signed refusals (such as ``another_person``,
+    ``another_conversation``, ``TARGET_TASK_NOT_FOUND``, ``TARGET_TASK_TERMINAL``,
+    or disabled steering) still receive a signed status reply while forged,
+    stripped, re-addressed, or tampered copies never obtain a lead signature.
+    """
+
+    return guidance_message_integrity_reason(sender, steering, correlation_id) is None
 
 
 def steering_context_id(steering: TaskSteering) -> str:
@@ -656,6 +719,8 @@ __all__ = [
     "conversation_continuation",
     "conversation_files_access",
     "escalation_result_files_access",
+    "guidance_message_intact",
+    "guidance_message_integrity_reason",
     "named_task_access",
     "objective_access",
     "private_access",

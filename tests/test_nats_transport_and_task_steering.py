@@ -424,7 +424,10 @@ _F15_FILE = UserTaskAttachment(
 
 
 def _f15_harness(
-    tmp_path, *, parent_task_id: str | None = None
+    tmp_path,
+    *,
+    parent_task_id: str | None = None,
+    is_team_lead: bool | None = None,
 ) -> tuple[TaskManager, SimpleNamespace, list[MessageEnvelope], list[MessageEnvelope]]:
     manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
     manager.set_owner_identity("lead", "Lead", _F15_TEAM, "TeamArchitect")
@@ -473,6 +476,7 @@ def _f15_harness(
         name="Lead",
         named_agent_type="TeamArchitect",
         team_id=_F15_TEAM,
+        is_team_lead=(parent_task_id is None if is_team_lead is None else is_team_lead),
         mid_turn_steering={"enabled": True},
         task_manager=manager,
         _pending_proactive_task_steering={},
@@ -1454,5 +1458,497 @@ async def test_incoming_request_history_drop_logs_once_with_bounded_escaped_even
         assert "...'" in msg
         assert "A" * 100 not in msg
         assert "(+3 more)" in msg
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_code"),
+    [
+        ("accepted", TaskSteeringStatus.ACCEPTED, None),
+        ("duplicate", TaskSteeringStatus.ACCEPTED, None),
+        ("another_person", TaskSteeringStatus.REJECTED, None),
+        ("another_conversation", TaskSteeringStatus.REJECTED, None),
+        ("disabled", TaskSteeringStatus.REJECTED, None),
+        ("empty_text", TaskSteeringStatus.REJECTED, None),
+        ("not_found", TaskSteeringStatus.STALE, TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND),
+        ("terminal", TaskSteeringStatus.STALE, TaskSteeringStatusCode.TARGET_TASK_TERMINAL),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_lead_signs_status_proof_for_genuine_accepted_and_refused_guidance(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_status: TaskSteeringStatus,
+    expected_code: TaskSteeringStatusCode | None,
+) -> None:
+    """Genuine gateway-signed guidance receives a verifiable scheduler-signed proof for accepted and refused outcomes."""
+    from access_control.identity import ContextVerifier
+    from access_control.ownership import steering_context_id
+    from tests.broker_access_support import (
+        all_context_verify_keys,
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_and_scheduler_keys,
+    )
+
+    use_gateway_and_scheduler_keys(monkeypatch)
+    try:
+        manager, agent, replies, _forwarded = _f15_harness(tmp_path)
+        corr_id = f"corr_genuine_{case}"
+        target_task = "task_missing_unknown" if case == "not_found" else _F15_TASK
+        conv_id = "conv_other_thread" if case == "another_conversation" else _F15_CONV
+        person_id = "usr_bob" if case == "another_person" else _F15_OWNER
+        text = "   " if case == "empty_text" else "Focus on Q4."
+
+        if case == "disabled":
+            agent.mid_turn_steering = {"enabled": False}
+        elif case == "terminal":
+            manager.update_main_task_state(
+                _F15_TASK, ProgressState.COMPLETED, "2026-12-05T12:00:00Z"
+            )
+
+        steering = _f15_guidance(key=corr_id, text=text).model_copy(
+            update={"target_task_id": target_task, "conversation_id": conv_id}
+        )
+        meta = signed_guidance_meta(
+            steering,
+            team_id=_F15_TEAM,
+            task_id=target_task,
+            conversation_id=conv_id,
+            person_id=person_id,
+            msg_correlation_id=corr_id,
+            is_response_requested=True,
+        )
+        header = MessageHeader(
+            from_agent_id="gateway",
+            response_routing_key="gateway_reply",
+            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+        )
+
+        if case == "duplicate":
+            await handle_task_steering_message(agent, steering, header, meta)
+            replies.clear()
+
+        await handle_task_steering_message(agent, steering, header, meta)
+
+        assert len(replies) == 1
+        reply = replies[0].msg_content
+        assert isinstance(reply, TaskSteering)
+        assert reply.status is expected_status
+        assert reply.status_code is expected_code
+        assert reply.status_proof is not None
+
+        verifier = ContextVerifier.from_value(all_context_verify_keys())
+        proof = verifier.verify_guidance_status(reply.status_proof, team_id=_F15_TEAM)
+        assert proof.agent_id == agent.id
+        assert proof.correlation_id == corr_id
+        assert proof.steering_context_id == steering_context_id(steering)
+        assert proof.target_task_id == target_task
+        assert proof.status is expected_status
+        assert proof.status_code is expected_code
+        assert proof.status_reason == reply.status_reason
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_code", "expected_reason", "expect_verify_error"),
+    [
+        ("unsigned_copy", TaskSteeringStatus.REJECTED, None, "gateway_context_required", False),
+        ("bad_signature", TaskSteeringStatus.REJECTED, None, "gateway_context_required", True),
+        ("unknown_gateway_key", TaskSteeringStatus.REJECTED, None, "gateway_context_required", True),
+        ("scheduler_issuer", TaskSteeringStatus.REJECTED, None, "sender_not_gateway", False),
+        ("mutated_text", TaskSteeringStatus.REJECTED, None, "context_not_for_message", False),
+        (
+            "mutated_target_to_terminal",
+            TaskSteeringStatus.STALE,
+            TaskSteeringStatusCode.TARGET_TASK_TERMINAL,
+            "another_task",
+            False,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_lead_never_signs_forged_stripped_tampered_or_unverifiable_refusals(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    expected_status: TaskSteeringStatus,
+    expected_code: TaskSteeringStatusCode | None,
+    expected_reason: str,
+    expect_verify_error: bool,
+) -> None:
+    """Anti-reflection guard + C01: forged, stripped, tampered, or unverifiable refusals stay unsigned and log a warning."""
+    from access_control.identity import ISSUER_GATEWAY, ContextSigner, generate_signing_key
+    from access_control.ownership import steering_context_id
+    from custom_agents.task_steering_runtime import GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from tests.broker_access_support import (
+        context_signer,
+        forget_task_context_keys,
+        scheduler_context_signer,
+        signed_guidance_meta,
+        use_gateway_and_scheduler_keys,
+    )
+
+    use_gateway_and_scheduler_keys(monkeypatch)
+    try:
+        manager, agent, replies, _forwarded = _f15_harness(tmp_path)
+        corr_id = f"corr_attack_{case}"
+        base_steering = _f15_guidance(key=corr_id, text="Genuine guidance.")
+        steering = base_steering
+
+        if case == "unsigned_copy":
+            meta = MessageMeta(
+                msg_correlation_id=corr_id,
+                conversation_id=_F15_CONV,
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+            )
+        elif case == "bad_signature":
+            signed = context_signer().issue(
+                team_id=_F15_TEAM,
+                person_id=_F15_OWNER,
+                root_task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                context_id=steering_context_id(base_steering),
+            )
+            tampered = signed.model_copy(update={"signature": "AAAA" + signed.signature[4:]})
+            meta = MessageMeta(
+                msg_correlation_id=corr_id,
+                conversation_id=_F15_CONV,
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+                gateway_context=GatewayContext(
+                    canonical_user_id=_F15_OWNER, task_context=tampered
+                ),
+            )
+        elif case == "unknown_gateway_key":
+            other_secret, _other_pub = generate_signing_key(ISSUER_GATEWAY)
+            other_gateway = ContextSigner.from_value(ISSUER_GATEWAY, other_secret)
+            meta = signed_guidance_meta(
+                base_steering,
+                team_id=_F15_TEAM,
+                task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                person_id=_F15_OWNER,
+                msg_correlation_id=corr_id,
+                is_response_requested=True,
+                signer=other_gateway,
+            )
+        elif case == "scheduler_issuer":
+            meta = signed_guidance_meta(
+                base_steering,
+                team_id=_F15_TEAM,
+                task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                person_id=_F15_OWNER,
+                msg_correlation_id=corr_id,
+                is_response_requested=True,
+                signer=scheduler_context_signer(),
+            )
+        elif case == "mutated_text":
+            meta = signed_guidance_meta(
+                base_steering,
+                team_id=_F15_TEAM,
+                task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                person_id=_F15_OWNER,
+                msg_correlation_id=corr_id,
+                is_response_requested=True,
+            )
+            steering = base_steering.model_copy(update={"guidance_text": "Altered copy."})
+        elif case == "mutated_target_to_terminal":
+            terminal_task = Task(
+                task_id="task_terminal_old",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Finished task.",
+            )
+            assert manager.add_task(
+                terminal_task,
+                MessageHeader(from_agent_id="gateway"),
+                MessageMeta(msg_correlation_id="corr_old", conversation_id=_F15_CONV),
+                owner_person_id=_F15_OWNER,
+            )
+            manager.update_main_task_state(
+                "task_terminal_old", ProgressState.COMPLETED, "2026-12-05T12:00:00Z"
+            )
+            meta = signed_guidance_meta(
+                base_steering,
+                team_id=_F15_TEAM,
+                task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                person_id=_F15_OWNER,
+                msg_correlation_id=corr_id,
+                is_response_requested=True,
+            )
+            steering = base_steering.model_copy(update={"target_task_id": "task_terminal_old"})
+        else:
+            raise AssertionError(f"Unhandled case: {case}")
+
+        header = MessageHeader(
+            from_agent_id="rogue_worker",
+            response_routing_key="gateway_reply",
+            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+        )
+        with caplog.at_level(logging.WARNING):
+            await handle_task_steering_message(agent, steering, header, meta)
+
+        assert len(replies) == 1
+        reply = replies[0].msg_content
+        assert isinstance(reply, TaskSteering)
+        assert reply.status is expected_status
+        assert reply.status_code is expected_code
+        assert reply.status_proof is None
+
+        unsigned_warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.WARNING
+            and f"event={GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT}" in record.getMessage()
+        ]
+        assert len(unsigned_warnings) == 1
+        warning_line = unsigned_warnings[0]
+        assert f"correlation_id={corr_id}" in warning_line
+        assert f"steering_id={steering.steering_id}" in warning_line
+        assert f"status={expected_status.value}" in warning_line
+        assert f"reason={expected_reason}" in warning_line
+        if expect_verify_error:
+            assert "error=" in warning_line
+        else:
+            assert "error=" not in warning_line
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_exact_copy_replay_yields_truthful_accepted_and_readdressed_correlation_gets_no_proof(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C04a: replaying an exact copy yields only truthful ACCEPTED; re-addressing correlation_id gets no proof."""
+    from access_control.identity import ContextVerifier
+    from tests.broker_access_support import (
+        all_context_verify_keys,
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_and_scheduler_keys,
+    )
+
+    use_gateway_and_scheduler_keys(monkeypatch)
+    try:
+        _manager, agent, replies, _forwarded = _f15_harness(tmp_path)
+        steering = _f15_guidance(key="corr_g1", text="Keep the table short.")
+        genuine_meta = signed_guidance_meta(
+            steering,
+            team_id=_F15_TEAM,
+            task_id=_F15_TASK,
+            conversation_id=_F15_CONV,
+            person_id=_F15_OWNER,
+            msg_correlation_id="corr_g1",
+            is_response_requested=True,
+        )
+        header = MessageHeader(
+            from_agent_id="gateway",
+            response_routing_key="gateway_reply",
+            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+        )
+
+        # Original delivery: signed ACCEPTED.
+        await handle_task_steering_message(agent, steering, header, genuine_meta)
+        assert replies[-1].msg_content.status is TaskSteeringStatus.ACCEPTED
+        assert replies[-1].msg_content.status_proof is not None
+
+        # Exact-copy replay with G1's own correlation id: truthful signed duplicate ACCEPTED.
+        await handle_task_steering_message(agent, steering, header, genuine_meta)
+        dup_reply = replies[-1].msg_content
+        assert dup_reply.status is TaskSteeringStatus.ACCEPTED
+        assert dup_reply.status_reason == "Duplicate steering event ignored."
+        assert dup_reply.status_proof is not None
+        verifier = ContextVerifier.from_value(all_context_verify_keys())
+        proof = verifier.verify_guidance_status(dup_reply.status_proof, team_id=_F15_TEAM)
+        assert proof.correlation_id == "corr_g1"
+        assert proof.status is TaskSteeringStatus.ACCEPTED
+
+        # Exact-copy replay re-addressed to another held message's correlation id: no proof minted.
+        readdressed_meta = genuine_meta.model_copy(update={"msg_correlation_id": "corr_other_held"})
+        await handle_task_steering_message(agent, steering, header, readdressed_meta)
+        assert replies[-1].msg_meta.msg_correlation_id == "corr_other_held"
+        assert replies[-1].msg_content.status_proof is None
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_non_team_lead_in_manager_process_does_not_sign_status_proof(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C04b: an agent with is_team_lead=False never signs status proofs even when the scheduler key is in env."""
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_and_scheduler_keys,
+    )
+
+    use_gateway_and_scheduler_keys(monkeypatch)
+    try:
+        _manager, agent, replies, _forwarded = _f15_harness(tmp_path, is_team_lead=False)
+        steering = _f15_guidance(key="corr_worker_in_mgr", text="Check totals.")
+        meta = signed_guidance_meta(
+            steering,
+            team_id=_F15_TEAM,
+            task_id=_F15_TASK,
+            conversation_id=_F15_CONV,
+            person_id=_F15_OWNER,
+            msg_correlation_id="corr_worker_in_mgr",
+            is_response_requested=True,
+        )
+        header = MessageHeader(
+            from_agent_id="gateway",
+            response_routing_key="gateway_reply",
+            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+        )
+
+        await handle_task_steering_message(agent, steering, header, meta)
+
+        assert len(replies) == 1
+        assert replies[0].msg_content.status is TaskSteeringStatus.ACCEPTED
+        assert replies[0].msg_content.status_proof is None
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_team_lead_logs_warning_and_sends_unsigned_reply_when_scheduler_signer_missing(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When ACCESS_SCHEDULER_SIGNING_KEY is absent, the team lead logs guidance_status_signer_missing and fails closed."""
+    from access_control.identity import ENV_SCHEDULER_SIGNING_KEY
+    from custom_agents.task_steering_runtime import GUIDANCE_STATUS_SIGNER_MISSING_EVENT
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_key,
+    )
+
+    monkeypatch.delenv(ENV_SCHEDULER_SIGNING_KEY, raising=False)
+    use_gateway_key(monkeypatch)
+    try:
+        _manager, agent, replies, _forwarded = _f15_harness(tmp_path)
+        steering = _f15_guidance(key="corr_no_signer", text="Use Q4 numbers.")
+        meta = signed_guidance_meta(
+            steering,
+            team_id=_F15_TEAM,
+            task_id=_F15_TASK,
+            conversation_id=_F15_CONV,
+            person_id=_F15_OWNER,
+            msg_correlation_id="corr_no_signer",
+            is_response_requested=True,
+        )
+        header = MessageHeader(
+            from_agent_id="gateway",
+            response_routing_key="gateway_reply",
+            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await handle_task_steering_message(agent, steering, header, meta)
+
+        assert len(replies) == 1
+        assert replies[0].msg_content.status is TaskSteeringStatus.ACCEPTED
+        assert replies[0].msg_content.status_proof is None
+        missing_warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.WARNING
+            and f"event={GUIDANCE_STATUS_SIGNER_MISSING_EVENT}" in record.getMessage()
+        ]
+        assert len(missing_warnings) == 1
+        assert "correlation_id=corr_no_signer" in missing_warnings[0]
+    finally:
+        forget_task_context_keys()
+
+
+@pytest.mark.parametrize("case", ["accepted", "another_person", "bad_signature"])
+@pytest.mark.asyncio
+async def test_handle_task_steering_message_verifies_gateway_context_at_most_once(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """C03: handle_task_steering_message verifies the incoming gateway signature at most once per message."""
+    from access_control.ownership import steering_context_id
+    from custom_agents import task_steering_runtime
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from tests.broker_access_support import (
+        context_signer,
+        forget_task_context_keys,
+        signed_guidance_meta,
+        use_gateway_and_scheduler_keys,
+    )
+
+    use_gateway_and_scheduler_keys(monkeypatch)
+    try:
+        _manager, agent, replies, _forwarded = _f15_harness(tmp_path)
+        calls = 0
+        real_verify = task_steering_runtime.verified_message_context
+
+        def counting_verify(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_verify(*args, **kwargs)
+
+        monkeypatch.setattr(task_steering_runtime, "verified_message_context", counting_verify)
+
+        corr_id = f"corr_once_{case}"
+        steering = _f15_guidance(key=corr_id, text="Verify once.")
+        if case == "bad_signature":
+            signed = context_signer().issue(
+                team_id=_F15_TEAM,
+                person_id=_F15_OWNER,
+                root_task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                context_id=steering_context_id(steering),
+            )
+            tampered = signed.model_copy(update={"signature": "AAAA" + signed.signature[4:]})
+            meta = MessageMeta(
+                msg_correlation_id=corr_id,
+                conversation_id=_F15_CONV,
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+                gateway_context=GatewayContext(
+                    canonical_user_id=_F15_OWNER, task_context=tampered
+                ),
+            )
+        else:
+            meta = signed_guidance_meta(
+                steering,
+                team_id=_F15_TEAM,
+                task_id=_F15_TASK,
+                conversation_id=_F15_CONV,
+                person_id="usr_bob" if case == "another_person" else _F15_OWNER,
+                msg_correlation_id=corr_id,
+                is_response_requested=True,
+            )
+
+        await handle_task_steering_message(
+            agent,
+            steering,
+            MessageHeader(
+                from_agent_id="gateway",
+                response_routing_key="gateway_reply",
+                to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
+            ),
+            meta,
+        )
+
+        assert len(replies) == 1
+        assert calls == 1
     finally:
         forget_task_context_keys()

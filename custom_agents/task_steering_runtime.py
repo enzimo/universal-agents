@@ -13,14 +13,26 @@ gateway vouches that it sent that exact message (key, text, replied message and
 files) for this task, in this conversation, for this person
 (``access_control.ownership.task_guidance_access``, checked by
 ``task_guidance_check``). Refused top-level guidance receives a ``REJECTED``
-reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON`` (which ends the held copy
-at the gateway), logs ``event=task_steering_guidance_rejected`` (plus
-kept-files refusal logs via ``_refuse_steering`` if files from an earlier
-delivery were already kept), and never reaches the model, task history,
-attachments, or subtasks; because it is refused before files are considered,
-it keeps no files and logs no per-file ``sent_file_refused`` lines. Guidance
-forwarded by the team lead to delegated workers (``parent_task_id is not None``)
-stays unsigned and is accepted as text.
+reply carrying ``GUIDANCE_CONTEXT_REJECTED_REASON``, logs
+``event=task_steering_guidance_rejected`` (plus kept-files refusal logs via
+``_refuse_steering`` if files from an earlier delivery were already kept), and
+never reaches the model, task history, attachments, or subtasks; because it is
+refused before files are considered, it keeps no files and logs no per-file
+``sent_file_refused`` lines. Guidance forwarded by the team lead to delegated
+workers (``parent_task_id is not None``) stays unsigned and is accepted as text.
+
+The team lead (``agent.is_team_lead``) attaches a ``SignedGuidanceStatusProofV1``
+(``TaskSteering.status_proof``) signed with the manager's scheduler key
+(``custom_agents.task_context_runtime.scheduler_signer``) only when the incoming
+guidance message passes ``access_control.ownership.guidance_message_intact``
+against the verified gateway context (verified at most once per message in
+``handle_task_steering_message``). Genuine gateway-signed refusals (such as
+``another_person``, ``another_conversation``, ``TARGET_TASK_NOT_FOUND``,
+``TARGET_TASK_TERMINAL``, or disabled steering) carry a valid proof so the
+gateway settles them cleanly; forged, stripped, re-addressed, or unverifiable
+copies receive an unsigned reply (with ``event=guidance_status_unsigned_refusal``
+logged on refusals) so the lead cannot be used as a signing oracle against held
+guidance.
 
 When saved guidance is reconstructed from task history
 (``_saved_proactive_guidance``), only entries written by this task's own
@@ -63,6 +75,7 @@ from strands.hooks import BeforeToolCallEvent, HookRegistry
 
 from access_control.ownership import (
     OwnershipDecision,
+    guidance_message_integrity_reason,
     steering_context_id,
     task_guidance_access,
 )
@@ -76,7 +89,11 @@ from custom_agents.execution_lanes import is_parallel_lane
 from custom_agents.message_routing import resolve_requester_routing_key
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.sent_files_runtime import keep_sent_files
-from custom_agents.task_context_runtime import verified_message_context
+from custom_agents.task_context_runtime import (
+    VerifiedMessageContext,
+    scheduler_signer,
+    verified_message_context,
+)
 from custom_agents.task_human_interaction_blockers import (
     DURABLE_WAIT_STARTED_EVENT,
     clear_human_interaction_blocker,
@@ -86,6 +103,7 @@ from custom_agents.timed_waits import (
     TIMED_WAIT_REFUSED_AT_START_EVENT,
     TIMED_WAIT_STARTED_EVENT,
 )
+from custom_messages.contracts.access_v2 import SignedGuidanceStatusProofV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -110,6 +128,8 @@ GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
 GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
 GUIDANCE_CONTEXT_REJECTED_EVENT = "task_guidance_context_rejected"
 GUIDANCE_REJECTED_EVENT = "task_steering_guidance_rejected"
+GUIDANCE_STATUS_SIGNER_MISSING_EVENT = "guidance_status_signer_missing"
+GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT = "guidance_status_unsigned_refusal"
 GUIDANCE_CONTEXT_REJECTED_REASON = (
     "This message could not be confirmed as sent by you through the gateway, "
     "so it was not used. Send it again."
@@ -267,6 +287,7 @@ def _steering_response(
     status: TaskSteeringStatus,
     reason: str,
     status_code: TaskSteeringStatusCode | None = None,
+    status_proof: SignedGuidanceStatusProofV1 | None = None,
 ) -> TaskSteering:
     return TaskSteering(
         steering_id=incoming.steering_id,
@@ -280,6 +301,91 @@ def _steering_response(
         status_code=status_code,
         status_reason=reason,
         idempotency_key=incoming.idempotency_key,
+        status_proof=status_proof,
+    )
+
+
+def _sign_guidance_status_proof(
+    agent: Any,
+    incoming: TaskSteering,
+    incoming_meta: MessageMeta,
+    *,
+    status: TaskSteeringStatus,
+    reason: str,
+    status_code: TaskSteeringStatusCode | None,
+    resolve_verified_context: Callable[[], VerifiedMessageContext] | None = None,
+) -> SignedGuidanceStatusProofV1 | None:
+    """Sign a guidance status proof only on the team lead for an intact gateway-signed message."""
+
+    if not bool(getattr(agent, "is_team_lead", False)):
+        return None
+    raw_correlation_id = getattr(incoming_meta, "msg_correlation_id", None)
+    correlation_id = str(raw_correlation_id or "").strip()
+    if not correlation_id:
+        return None
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    verified = (
+        resolve_verified_context()
+        if resolve_verified_context is not None
+        else verified_message_context(
+            incoming_meta, team_id=team_id, event=GUIDANCE_CONTEXT_REJECTED_EVENT
+        )
+    )
+    integrity_reason = guidance_message_integrity_reason(
+        verified.context, incoming, raw_correlation_id
+    )
+    if integrity_reason is not None:
+        if status != TaskSteeringStatus.ACCEPTED:
+            if verified.error:
+                agent._logger.warning(
+                    "[%s] Sent an unsigned guidance refusal because the incoming gateway context could not be "
+                    "verified or did not match the message; the gateway will keep any held copy until resolved. "
+                    "event=%s correlation_id=%s steering_id=%s status=%s reason=%s error=%s",
+                    agent.id,
+                    GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT,
+                    correlation_id,
+                    incoming.steering_id,
+                    status.value,
+                    integrity_reason,
+                    verified.error,
+                )
+            else:
+                agent._logger.warning(
+                    "[%s] Sent an unsigned guidance refusal because the incoming gateway context could not be "
+                    "verified or did not match the message; the gateway will keep any held copy until resolved. "
+                    "event=%s correlation_id=%s steering_id=%s status=%s reason=%s",
+                    agent.id,
+                    GUIDANCE_STATUS_UNSIGNED_REFUSAL_EVENT,
+                    correlation_id,
+                    incoming.steering_id,
+                    status.value,
+                    integrity_reason,
+                )
+        return None
+    signer = scheduler_signer()
+    if signer is None:
+        agent._logger.warning(
+            "[%s] No scheduler signing key is configured; sending an unsigned guidance status reply that "
+            "the gateway will ignore. event=%s correlation_id=%s steering_id=%s status=%s",
+            agent.id,
+            GUIDANCE_STATUS_SIGNER_MISSING_EVENT,
+            correlation_id,
+            incoming.steering_id,
+            status.value,
+        )
+        return None
+    agent_id = str(getattr(agent, "id", "") or "").strip()
+    if not team_id or not agent_id:
+        return None
+    return signer.issue_guidance_status(
+        team_id=team_id,
+        agent_id=agent_id,
+        correlation_id=correlation_id,
+        steering_context_id=steering_context_id(incoming),
+        target_task_id=incoming.target_task_id,
+        status=status,
+        status_code=status_code,
+        status_reason=reason,
     )
 
 
@@ -306,6 +412,7 @@ async def _send_steering_status_response(
     status: TaskSteeringStatus,
     reason: str,
     status_code: TaskSteeringStatusCode | None = None,
+    resolve_verified_context: Callable[[], VerifiedMessageContext] | None = None,
 ) -> None:
     if not getattr(incoming_meta, "is_response_requested", False):
         return
@@ -321,11 +428,21 @@ async def _send_steering_status_response(
     )
     if not routing_key:
         return
+    status_proof = _sign_guidance_status_proof(
+        agent,
+        incoming,
+        incoming_meta,
+        status=status,
+        reason=reason,
+        status_code=status_code,
+        resolve_verified_context=resolve_verified_context,
+    )
     response = _steering_response(
         incoming,
         status=status,
         reason=reason,
         status_code=status_code,
+        status_proof=status_proof,
     )
     envelope = MessageEnvelope(
         msg_content=response,
@@ -388,6 +505,7 @@ def task_guidance_check(
     meta: Any,
     *,
     team_id: str,
+    verified: VerifiedMessageContext | None = None,
 ) -> tuple[OwnershipDecision, str | None]:
     """Whether top-level ``steering`` and its files are vouched for by the gateway.
 
@@ -397,18 +515,20 @@ def task_guidance_check(
     decision and any signature-verification error text (for logging only).
     """
 
-    verified = verified_message_context(
-        meta, team_id=team_id, event=GUIDANCE_CONTEXT_REJECTED_EVENT
+    resolved = (
+        verified
+        if verified is not None
+        else verified_message_context(meta, team_id=team_id, event=GUIDANCE_CONTEXT_REJECTED_EVENT)
     )
     conversation_id = str(getattr(task_info.meta, "conversation_id", None) or "").strip() or None
     decision = task_guidance_access(
-        sender=verified.context,
+        sender=resolved.context,
         task_id=task_info.task.task_id,
         conversation_id=conversation_id,
         person_id=getattr(task_info, "owner_person_id", None),
         message_context_id=steering_context_id(steering),
     )
-    return decision, verified.error
+    return decision, resolved.error
 
 
 def _log_rejected_guidance(
@@ -565,6 +685,7 @@ async def _refuse_steering(
     status_code: TaskSteeringStatusCode | None = None,
     task_info: Any = None,
     kept_now: Sequence[UserTaskAttachment] = (),
+    resolve_verified_context: Callable[[], VerifiedMessageContext] | None = None,
 ) -> None:
     """Refuse a guidance message, logging when files of it were already kept for its task."""
 
@@ -573,7 +694,14 @@ async def _refuse_steering(
             task_info = await _find_target_task_info(agent, steering)
         _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
     await _send_steering_status_response(
-        agent, steering, msg_header, msg_meta, status=status, reason=reason, status_code=status_code
+        agent,
+        steering,
+        msg_header,
+        msg_meta,
+        status=status,
+        reason=reason,
+        status_code=status_code,
+        resolve_verified_context=resolve_verified_context,
     )
 
 
@@ -677,6 +805,19 @@ async def handle_task_steering_message(
 
     if steering.steering_type == TaskSteeringType.STATUS:
         return
+
+    verified_context: VerifiedMessageContext | None = None
+
+    def resolve_verified_context() -> VerifiedMessageContext:
+        nonlocal verified_context
+        if verified_context is None:
+            verified_context = verified_message_context(
+                msg_meta,
+                team_id=str(getattr(agent, "team_id", "") or ""),
+                event=GUIDANCE_CONTEXT_REJECTED_EVENT,
+            )
+        return verified_context
+
     if not mid_turn_steering_enabled(agent):
         await _refuse_steering(
             agent,
@@ -685,6 +826,7 @@ async def handle_task_steering_message(
             msg_meta,
             status=TaskSteeringStatus.REJECTED,
             reason="Mid-turn steering is disabled for this agent.",
+            resolve_verified_context=resolve_verified_context,
         )
         return
 
@@ -698,6 +840,7 @@ async def handle_task_steering_message(
             status=TaskSteeringStatus.STALE,
             reason="Target task was not found.",
             status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
+            resolve_verified_context=resolve_verified_context,
         )
         return
 
@@ -714,6 +857,7 @@ async def handle_task_steering_message(
             reason="Target task is already terminal.",
             status_code=TaskSteeringStatusCode.TARGET_TASK_TERMINAL,
             task_info=task_info,
+            resolve_verified_context=resolve_verified_context,
         )
         return
 
@@ -725,6 +869,7 @@ async def handle_task_steering_message(
             msg_meta,
             status=TaskSteeringStatus.REJECTED,
             reason=f"Unsupported steering type: {steering.steering_type}",
+            resolve_verified_context=resolve_verified_context,
         )
         return
 
@@ -735,6 +880,7 @@ async def handle_task_steering_message(
             steering,
             msg_meta,
             team_id=str(getattr(agent, "team_id", "") or ""),
+            verified=resolve_verified_context(),
         )
         if not guidance_decision.allowed:
             _log_rejected_guidance(
@@ -754,6 +900,7 @@ async def handle_task_steering_message(
                 status=TaskSteeringStatus.REJECTED,
                 reason=GUIDANCE_CONTEXT_REJECTED_REASON,
                 task_info=task_info,
+                resolve_verified_context=resolve_verified_context,
             )
             return
 
@@ -769,6 +916,7 @@ async def handle_task_steering_message(
             msg_meta,
             status=TaskSteeringStatus.ACCEPTED,
             reason="Duplicate steering event ignored.",
+            resolve_verified_context=resolve_verified_context,
         )
         return
 
@@ -780,6 +928,7 @@ async def handle_task_steering_message(
             msg_meta,
             status=TaskSteeringStatus.REJECTED,
             reason="Proactive guidance must include guidance_text.",
+            resolve_verified_context=resolve_verified_context,
         )
         return
     accepted, kept_now = await _keep_guidance(
@@ -796,6 +945,7 @@ async def handle_task_steering_message(
             status_code=TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND,
             task_info=task_info,
             kept_now=kept_now,
+            resolve_verified_context=resolve_verified_context,
         )
         return
     seen.add(seen_key)
@@ -818,6 +968,7 @@ async def handle_task_steering_message(
         msg_meta,
         status=TaskSteeringStatus.ACCEPTED,
         reason=reason,
+        resolve_verified_context=resolve_verified_context,
     )
 
 

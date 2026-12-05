@@ -156,7 +156,6 @@ def test_rejects_missing_unknown_key_expired_and_wrong_team() -> None:
         verifier.verify_guidance_status(signed, team_id=TEAM, now=at_expiry)
     with pytest.raises(IdentityRejected, match="expired"):
         verifier.verify_guidance_status(signed, team_id=TEAM, now=at_expiry + timedelta(seconds=1))
-    assert verifier.verify_guidance_status(signed, team_id=TEAM, now=at_expiry, check_expiry=False) == signed.proof
 
 
 def test_only_scheduler_key_can_sign_guidance_status_proof() -> None:

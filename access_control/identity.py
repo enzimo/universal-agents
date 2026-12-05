@@ -334,7 +334,6 @@ class ContextVerifier:
         *,
         team_id: str,
         now: datetime | None = None,
-        check_expiry: bool = True,
     ) -> GuidanceStatusProofV1:
         """Verify the manager's scheduler signature, expiry, and team on a guidance status proof."""
 
@@ -357,7 +356,7 @@ class ContextVerifier:
             _canonical_guidance_status(envelope.proof),
             "guidance status proof",
         )
-        if check_expiry and (now or datetime.now(timezone.utc)) >= envelope.proof.expires_at_utc:
+        if (now or datetime.now(timezone.utc)) >= envelope.proof.expires_at_utc:
             raise IdentityRejected("The guidance status proof has expired.")
         if envelope.proof.team_id != team_id:
             raise IdentityRejected("The guidance status proof belongs to another team.")
