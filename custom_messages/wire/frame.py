@@ -630,7 +630,9 @@ def answer_subject(request_subject: str, reply_subject: Optional[str]) -> Option
     the request names, past the receiver's own grants. A requester could otherwise name a
     JetStream API or key-value subject and have the answer, even an empty refusal,
     written there with the receiver's rights (an empty message on
-    ``$JS.API.STREAM.DELETE.<stream>`` deletes the stream). So a receiver answers, with a
+    ``$JS.API.STREAM.DELETE.<stream>`` deletes the stream; nats-server 2.15.3 and later
+    refuse JetStream API reply subjects themselves, but not key-value ones, and an older
+    server refuses neither). So a receiver answers, with a
     signed reply or a refusal, only on the requester's own inbox:
     ``_INBOX.<sender slot>.<token>...``, with at least one token after the slot and no
     wildcard, where the sender slot is the one in the subject the request arrived on
