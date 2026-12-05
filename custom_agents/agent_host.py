@@ -2626,8 +2626,8 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
 
     Explicit operator-pinned IDs (``"id" in agent.model_fields_set``) and dynamically launched
     workers (``agent._worker_launch is not None``, already drawn at launch time) keep their ID.
-    Configured agents (TeamLead and configured startup workers) persist and reuse a stable
-    ``agent_id`` via ``custom_agents.stable_agent_identity`` (11A.6, B7, C01, C10).
+    Configured agents (TeamLead and configured startup workers) read their persisted active ID
+    before waiting on partitions so slow partition startup never falls back to a random ID (C12).
     """
 
     host = process_host()
@@ -2640,38 +2640,76 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         host.ensure_started(nc)
     else:
         host.ensure_started(None, adapter=adapter)
-    usable = await host.wait_for_usable_partition()
-    if not usable or host.partitions is None:
-        return
-    from custom_agents.stable_agent_identity import resolve_stable_agent_id
 
-    try:
-        resolution = await resolve_stable_agent_id(agent, host, logger=host.logger)
-    except Exception:
-        host.logger.warning(
-            "Could not resolve persisted stable agent ID; falling back to partition-scoped draw. "
-            "event=stable_agent_id_resolution_failed agent=%s",
-            getattr(agent, "id", None),
-            exc_info=True,
-        )
-        resolution = None
-    if resolution is not None:
-        new_agent_id = resolution.agent_id
+    from custom_agents.stable_agent_identity import (
+        get_persisted_active_stable_agent_id,
+        resolve_stable_agent_id,
+    )
+
+    host_runtime = str(getattr(getattr(host, "profile", None), "runtime", "") or "")
+    persisted = await asyncio.to_thread(
+        get_persisted_active_stable_agent_id,
+        agent,
+        host_runtime=host_runtime,
+    )
+    usable = await host.wait_for_usable_partition()
+
+    if persisted is not None:
+        if host.partitions is None or not usable:
+            # Slow partition startup or host still joining: always adopt the persisted ID
+            # rather than keeping a random boot ID (C12).
+            new_agent_id = persisted.agent_id
+            host.logger.info(
+                "Adopted persisted stable agent ID before usable partitions were ready. "
+                "event=stable_agent_id_adopted_before_partitions team=%s slot=%s agent_id=%s",
+                host.team,
+                persisted.identity_slot,
+                new_agent_id,
+            )
+        else:
+            try:
+                resolution = await resolve_stable_agent_id(agent, host, logger=host.logger)
+            except Exception:
+                host.logger.error(
+                    "Failed to resolve persisted stable agent ID; refusing silent fallback to a random ID. "
+                    "event=stable_agent_id_resolution_failed team=%s slot=%s persisted_agent_id=%s",
+                    host.team,
+                    persisted.identity_slot,
+                    persisted.agent_id,
+                    exc_info=True,
+                )
+                raise
+            new_agent_id = resolution.agent_id if resolution is not None else persisted.agent_id
     else:
-        count = host.partitions.partition_count_snapshot
-        current_id = str(getattr(agent, "id", "") or "")
-        if current_id and agent_partition(host.team, current_id, count) in usable:
+        if not usable or host.partitions is None:
             return
         try:
-            new_agent_id = host.draw_agent_id(prefix="agent")
+            resolution = await resolve_stable_agent_id(agent, host, logger=host.logger)
         except Exception:
             host.logger.warning(
-                "Could not draw a partition-scoped startup agent ID; keeping initial ID. "
-                "event=agent_host_startup_id_fallback agent=%s",
+                "Could not persist initial stable agent ID; falling back to partition-scoped draw. "
+                "event=stable_agent_id_resolution_failed agent=%s",
                 getattr(agent, "id", None),
                 exc_info=True,
             )
-            return
+            resolution = None
+        if resolution is not None:
+            new_agent_id = resolution.agent_id
+        else:
+            count = host.partitions.partition_count_snapshot
+            current_id = str(getattr(agent, "id", "") or "")
+            if current_id and agent_partition(host.team, current_id, count) in usable:
+                return
+            try:
+                new_agent_id = host.draw_agent_id(prefix="agent")
+            except Exception:
+                host.logger.warning(
+                    "Could not draw a partition-scoped startup agent ID; keeping initial ID. "
+                    "event=agent_host_startup_id_fallback agent=%s",
+                    getattr(agent, "id", None),
+                    exc_info=True,
+                )
+                return
     if new_agent_id == str(getattr(agent, "id", "") or ""):
         return
     adopt = getattr(agent, "_adopt_agent_id", None)

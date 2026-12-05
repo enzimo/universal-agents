@@ -224,21 +224,129 @@ def lookup_persisted_stable_agent_id(
     return row.agent_id
 
 
-async def _wait_for_persisted_partition(
-    tracker: Any,
+def _host_stopping(host: Any) -> bool:
+    stop = getattr(host, "_stop", None)
+    drain = getattr(host, "_drain_started", None)
+    return bool((stop is not None and stop.is_set()) or (drain is not None and drain.is_set()))
+
+
+def get_persisted_active_stable_agent_id(
+    agent: Any,
     *,
+    host_runtime: Optional[str] = None,
+) -> Optional[StableAgentIdentityRow]:
+    """Read the persisted active stable identity row for ``agent`` without requiring partitions (C12)."""
+
+    slot_info = stable_identity_slot(agent, host_runtime=host_runtime)
+    if slot_info is None:
+        return None
+    store = _runtime_state_store(agent)
+    if store is None:
+        return None
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return None
+    get_fn = getattr(store, "get_stable_agent_identity", None)
+    if not callable(get_fn):
+        return None
+    row: Optional[StableAgentIdentityRow] = get_fn(team_id=team_id, identity_slot=slot_info[0])
+    if row is None or row.status != STABLE_IDENTITY_ACTIVE:
+        return None
+    return row
+
+
+def is_restarting_active_stable_agent(
+    agent: Any,
+    owner_agent_id: str,
+    *,
+    updated_at: Optional[datetime] = None,
+    last_seen: Optional[datetime] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Shared deferral guard for active configured stable agents during restarts (C13).
+
+    Used by both ``orphaned_work_takeover`` and ``runtime_recovery`` (tasks and deferred
+    messages) so an idle sibling or pool worker cannot steal a restarting configured agent's
+    saved work. Retired rows, IDs this agent just reassigned away from
+    (``_recovered_previous_agent_ids``), and non-stable ephemeral workers remain eligible.
+    """
+
+    from custom_agents.agent_liveness import lookup_owner_status, owner_gone_after, parse_utc
+
+    if not owner_agent_id:
+        return False
+    previous_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+    if owner_agent_id in previous_ids:
+        return False
+    store = _runtime_state_store(agent)
+    lookup = getattr(store, "get_stable_agent_identity_by_agent_id", None) if store is not None else None
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not callable(lookup) or not team_id:
+        return False
+    identity: Optional[StableAgentIdentityRow] = lookup(team_id=team_id, agent_id=owner_agent_id)
+    if identity is None or identity.status != STABLE_IDENTITY_ACTIVE:
+        return False
+    moment = now or datetime.now(timezone.utc)
+    proof_times: list[datetime] = []
+    if updated_at is not None:
+        proof_times.append(updated_at)
+    if last_seen is not None:
+        proof_times.append(last_seen)
+    else:
+        status = lookup_owner_status(agent, owner_agent_id)
+        parsed_seen = None if status is None else parse_utc(status.last_seen_at)
+        if parsed_seen is not None:
+            proof_times.append(parsed_seen)
+    if not proof_times:
+        return False
+    latest_proof = max(proof_times)
+    return (moment - latest_proof) < owner_gone_after(agent)
+
+
+async def _wait_for_persisted_partition_resolution(
+    tracker: Any,
+    host: Any,
+    *,
+    team_id: str,
+    identity_slot: str,
+    agent_id: str,
     partition: int,
     host_runtime: str,
-    timeout: float,
+    log_interval: float,
+    max_wait: Optional[float],
     poll_interval: float,
+    logger: logging.Logger,
 ) -> tuple[str, Optional[str]]:
-    """Bounded wait while a persisted ID's partition is pending (owned-not-yet-usable, unowned, or released)."""
+    """Wait while a persisted ID's partition is pending (or lost awaiting a usable target partition) (C01, C14)."""
 
-    deadline = time.monotonic() + max(0.0, float(timeout))
+    start = time.monotonic()
+    next_log = start
     status, owner = _partition_status(tracker, partition, host_runtime)
-    while status == "pending" and time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
-        await asyncio.sleep(min(poll_interval, max(0.005, remaining)))
+    while not _host_stopping(host):
+        if status == "usable":
+            return status, owner
+        if status == "lost" and tracker.usable_partitions:
+            return status, owner
+        now_mono = time.monotonic()
+        if max_wait is not None and (now_mono - start) >= max_wait:
+            return status, owner
+        if now_mono >= next_log:
+            logger.info(
+                "Persisted stable agent ID's partition is not decided yet; continuing to wait. "
+                "event=stable_agent_id_waiting_partition team=%s slot=%s agent_id=%s partition=%d "
+                "status=%s owner_host=%s",
+                team_id,
+                identity_slot,
+                agent_id,
+                partition,
+                status,
+                owner or "-",
+            )
+            next_log = now_mono + max(0.05, log_interval)
+        sleep_for = poll_interval
+        if max_wait is not None:
+            sleep_for = min(sleep_for, max(0.005, max_wait - (now_mono - start)))
+        await asyncio.sleep(sleep_for)
         status, owner = _partition_status(tracker, partition, host_runtime)
     return status, owner
 
@@ -248,10 +356,11 @@ async def resolve_stable_agent_id(
     host: Any,
     *,
     wait_timeout: Optional[float] = None,
+    log_interval: Optional[float] = None,
     poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
     logger: logging.Logger = _LOGGER,
 ) -> Optional[StableAgentIdResolution]:
-    """Resolve, persist once, or safely reassign a configured agent's stable ``agent_id`` (11A.6, C01, C10)."""
+    """Resolve, persist once, or safely reassign a configured agent's stable ``agent_id`` (11A.6, C01, C10, C12, C14)."""
 
     host_runtime = str(getattr(getattr(host, "profile", None), "runtime", "") or "").strip()
     slot_info = stable_identity_slot(agent, host_runtime=host_runtime)
@@ -276,35 +385,28 @@ async def resolve_stable_agent_id(
                 agent_id=existing.agent_id,
                 identity_slot=identity_slot,
                 role=role,
-                action="reused",
+                action="kept_pending_partition",
             )
         count = int(tracker.partition_count_snapshot)
         part = agent_partition(team_id, existing.agent_id, count)
-        status, owner_host = _partition_status(tracker, part, host_runtime)
-        if status == "pending":
-            effective_wait = (
-                float(getattr(host, "partition_wait_seconds", 10.0))
-                if wait_timeout is None
-                else float(wait_timeout)
-            )
-            logger.info(
-                "Persisted stable agent ID's partition is not usable yet; waiting before deciding. "
-                "event=stable_agent_id_waiting_partition team=%s slot=%s agent_id=%s partition=%d "
-                "owner_host=%s wait_seconds=%.2f",
-                team_id,
-                identity_slot,
-                existing.agent_id,
-                part,
-                owner_host or "-",
-                effective_wait,
-            )
-            status, owner_host = await _wait_for_persisted_partition(
-                tracker,
-                partition=part,
-                host_runtime=host_runtime,
-                timeout=effective_wait,
-                poll_interval=poll_interval,
-            )
+        effective_log_interval = (
+            float(getattr(host, "partition_wait_seconds", 10.0))
+            if log_interval is None
+            else float(log_interval)
+        )
+        status, owner_host = await _wait_for_persisted_partition_resolution(
+            tracker,
+            host,
+            team_id=team_id,
+            identity_slot=identity_slot,
+            agent_id=existing.agent_id,
+            partition=part,
+            host_runtime=host_runtime,
+            log_interval=effective_log_interval,
+            max_wait=wait_timeout,
+            poll_interval=poll_interval,
+            logger=logger,
+        )
         if status == "usable":
             return StableAgentIdResolution(
                 agent_id=existing.agent_id,
@@ -432,7 +534,7 @@ async def resolve_stable_agent_id(
 
 
 def configured_startup_worker_slots(agent: Any) -> Optional[frozenset[str]]:
-    """Compute configured startup worker stable-identity slots from instance config and TEAM_AGENTS.yaml (C10)."""
+    """Compute configured startup worker stable-identity slots using the launcher's single source of truth (C10, C15)."""
 
     raw_config_path = getattr(agent, "instance_config_path", None)
     if not raw_config_path:
@@ -441,8 +543,7 @@ def configured_startup_worker_slots(agent: Any) -> Optional[frozenset[str]]:
     if not config_path.exists():
         return None
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
-        from custom_agents.team_composition import load_team_composition
+        from assistant_gateway.config import GatewayInstanceConfig, configured_startup_agent_labels
 
         instance_config = GatewayInstanceConfig.load_for_process(config_path)
     except Exception:
@@ -454,36 +555,8 @@ def configured_startup_worker_slots(agent: Any) -> Optional[frozenset[str]]:
         )
         return None
 
-    lead_type = str(instance_config.manager.named_agent_type or "")
-    entries: dict[str, tuple[int, bool]] = {
-        item.named_agent_type: (int(item.count), bool(item.enabled))
-        for item in (instance_config.gateway.startup_agents or ())
-    }
-    comp_path = instance_config.layout.team_composition_path
-    if comp_path.exists():
-        try:
-            comp = load_team_composition(comp_path)
-            if comp.startup_agents.agents:
-                if comp.startup_agents.mode == "replace":
-                    entries = {}
-                for item in comp.startup_agents.agents:
-                    entries[item.named_agent_type] = (int(item.count), bool(item.enabled))
-        except Exception:
-            _LOGGER.debug(
-                "Could not read TEAM_AGENTS.yaml for startup worker slot reconciliation. "
-                "event=stable_agent_id_composition_unreadable path=%s",
-                comp_path,
-                exc_info=True,
-            )
-
-    slots: set[str] = set()
-    for agent_type, (count, enabled) in entries.items():
-        if not enabled or agent_type == lead_type:
-            continue
-        for index in range(1, max(1, count) + 1):
-            label = f"{agent_type}#{index}" if count > 1 else agent_type
-            slots.add(worker_identity_slot(agent_host_runtime(label), agent_type))
-    return frozenset(slots)
+    labels = configured_startup_agent_labels(instance_config, logger=_LOGGER)
+    return frozenset(worker_identity_slot(agent_host_runtime(label), agent_type) for label, agent_type in labels)
 
 
 def retire_removed_configured_slots(
@@ -535,6 +608,8 @@ __all__ = [
     "StableAgentIdResolution",
     "agent_host_runtime",
     "configured_startup_worker_slots",
+    "get_persisted_active_stable_agent_id",
+    "is_restarting_active_stable_agent",
     "lead_identity_slot",
     "lookup_persisted_stable_agent_id",
     "resolve_stable_agent_id",

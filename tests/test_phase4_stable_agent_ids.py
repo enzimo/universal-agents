@@ -613,3 +613,283 @@ def test_restart_with_same_stable_agent_id_mints_fresh_session_id(tmp_path: Path
     session2 = open2["session"]["body"]["session"]
     assert session2 != session1
     assert open2["session"]["body"]["agent"] == r1.agent_id
+
+
+def test_c12_assign_partition_agent_id_keeps_persisted_id_when_usable_partitions_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C12: assign_partition_agent_id adopts persisted ID even when wait_for_usable_partition returns empty."""
+
+    from custom_agents.agent_host import AgentProcessHost, assign_partition_agent_id
+    from custom_transport.protocol1.host_runtime import HostProfile
+    from runtime_settings.instance_layout import InstanceLayout
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c12.db"))
+    persisted_id = "lead_persisted_c12"
+    slot = lead_identity_slot(LEAD_HOST_RUNTIME)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+
+    host = AgentProcessHost(
+        InstanceLayout(tmp_path / "inst"),
+        HostProfile(LEAD_HOST_RUNTIME, (TEAM,), ("lead_host",), agent_types=("TeamLead",), session_limit=4),
+        TEAM,
+    )
+    host.ensure_started = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+
+    async def _empty_usable(*_args: Any, **_kwargs: Any) -> frozenset[int]:
+        return frozenset()
+
+    host.wait_for_usable_partition = _empty_usable  # type: ignore[method-assign]
+    monkeypatch.setattr("custom_agents.agent_host.process_host", lambda: host)
+
+    adopted: list[str] = []
+    lead_agent = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_random_boot")
+
+    def _adopt(new_id: str) -> None:
+        adopted.append(new_id)
+        lead_agent.id = new_id
+
+    lead_agent._adopt_agent_id = _adopt
+    fake_adapter = SimpleNamespace(nats_connection=None)
+    asyncio.run(assign_partition_agent_id(lead_agent, fake_adapter))
+
+    assert adopted == [persisted_id]
+    assert lead_agent.id == persisted_id
+
+    # If resolution raises when a persisted row exists, assign_partition_agent_id must NOT fall back to a random ID.
+    host.partitions = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0})  # type: ignore[assignment]
+
+    async def _non_empty_usable(*_args: Any, **_kwargs: Any) -> frozenset[int]:
+        return frozenset({0})
+
+    host.wait_for_usable_partition = _non_empty_usable  # type: ignore[method-assign]
+
+    async def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("transient store error")
+
+    monkeypatch.setattr("custom_agents.stable_agent_identity.resolve_stable_agent_id", _boom)
+    lead_err = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_random_err")
+    with pytest.raises(RuntimeError, match="transient store error"):
+        asyncio.run(assign_partition_agent_id(lead_err, fake_adapter))
+
+
+def test_c13_idle_sibling_startup_takeover_defers_to_restarting_stable_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C13: Idle sibling running startup recovery does not steal a restarting configured worker's saved tasks or deferred messages."""
+
+    from custom_agents.agent_state_store import AgentStateStore
+    from custom_agents.runtime_recovery import _take_over_deferred_messages
+    from custom_messages.contracts.control_v1 import AgentStatus
+
+    settings = _storage_settings(tmp_path, "c13.db")
+    store = RuntimeStateStore(storage_settings=settings)
+    state_store = AgentStateStore(storage_settings=settings)
+
+    w1_runtime = agent_host_runtime("Researcher#1")
+    w2_runtime = agent_host_runtime("Researcher#2")
+    w1_id = "worker_res_stable_1"
+    w2_id = "worker_res_stable_2"
+    now_utc = datetime.now(timezone.utc)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=worker_identity_slot(w1_runtime, "Researcher"),
+        host_runtime=w1_runtime,
+        named_agent_type="Researcher",
+        role=ROLE_WORKER,
+        candidate_agent_id=w1_id,
+        now=now_utc.isoformat(),
+    )
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=worker_identity_slot(w2_runtime, "Researcher"),
+        host_runtime=w2_runtime,
+        named_agent_type="Researcher",
+        role=ROLE_WORKER,
+        candidate_agent_id=w2_id,
+        now=now_utc.isoformat(),
+    )
+    # Worker 2 holds an active saved task and a recent heartbeat, but its old process is gone.
+    _save_snapshot(store, owner_agent_id=w2_id, agent_type="Researcher", task_id="task_w2_inflight")
+    state_store.upsert(
+        AgentStatus(
+            self_id=w2_id,
+            team_id=TEAM,
+            name="Researcher-ble2",
+            named_agent_type="Researcher",
+            agent_role="worker",
+            is_paused=False,
+            status_type=MessageMetaType.RESPONSE,
+            last_seen_at=now_utc.isoformat(),
+            process_identity="host:oldrun:999999:1",
+        )
+    )
+    # Force owner_liveness to report w2_id as gone (simulating PROCESS_GONE across a restart).
+    monkeypatch.setattr(
+        "custom_agents.runtime_recovery.gone_owner_ids",
+        lambda _agent, owner_ids, **_kwargs: asyncio.sleep(0, result=[o for o in owner_ids if o != w1_id]),
+    )
+
+    class _OpsRuntime:
+        async def run(self, fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+    adopted_owners: list[list[str]] = []
+    deferred_filtered: list[list[str]] = []
+
+    class _FakeDeferredInbox:
+        async def restore_role(self, *, stale_owner_filter: Any) -> bool:
+            eligible = await stale_owner_filter([w2_id])
+            deferred_filtered.append(list(eligible))
+            return bool(eligible)
+
+    sibling_w1 = SimpleNamespace(
+        id=w1_id,
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        schedule_maintenance={},
+        _agent_state_store=state_store,
+        _recovered_previous_agent_ids=(),
+        _logger=logging.getLogger("test.c13"),
+        deferred_inbox=_FakeDeferredInbox(),
+        task_manager=SimpleNamespace(
+            operations_runtime=_OpsRuntime(),
+            runtime_state_store=store,
+            storage_settings=settings,
+            restore_runtime_state=lambda: None,
+            restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1},
+        ),
+    )
+
+    with caplog.at_level(logging.INFO):
+        restored_by_sibling = asyncio.run(_restore_saved_tasks(sibling_w1, same_role_takeover_enabled=True))
+        deferred_by_sibling = asyncio.run(_take_over_deferred_messages(sibling_w1))
+
+    assert restored_by_sibling is None
+    assert adopted_owners == []
+    assert deferred_by_sibling is False
+    assert deferred_filtered == [[]]
+    assert "event=startup_takeover_deferred_stable_agent" in caplog.text
+    assert "event=deferred_takeover_deferred_stable_agent" in caplog.text
+
+    # Worker 2 now restarts with its stable ID and restores its own saved task intact.
+    own_rows = store.load_task_runtime_by_owner(w2_id)
+    assert len(own_rows) == 1
+    assert own_rows[0].owner_agent_id == w2_id
+
+
+def test_c14_pending_partition_that_later_moves_to_another_host_reassigns_without_refusal_loop(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C14: Released partition that waits past log_interval and later becomes owned elsewhere reassigns cleanly."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c14.db"))
+    persisted_id = draw_agent_id(TEAM, {1}, 8, prefix="lead")
+    slot = lead_identity_slot(LEAD_HOST_RUNTIME)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+
+    # Start with partition 1 RELEASED and partition 4 usable on this host.
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={4})
+    tracker.set_record(1, _owned_part(1, LEAD_HOST_RUNTIME, state=RELEASED, reason="host_lost", sequence=2))
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker, partition_wait_seconds=0.05)
+    lead_agent = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot_c14")
+
+    async def _run() -> Any:
+        async def _rebalance_later() -> None:
+            # Wait longer than log_interval (0.05s) while partition 1 is still RELEASED,
+            # then assign partition 1 to another live host.
+            await asyncio.sleep(0.12)
+            tracker.set_record(1, _owned_part(1, "worker-host-2", state=OWNED, reason="rebalanced", sequence=3))
+
+        rebalance_task = asyncio.create_task(_rebalance_later())
+        try:
+            return await resolve_stable_agent_id(
+                lead_agent,
+                host,
+                wait_timeout=None,
+                log_interval=0.05,
+                poll_interval=0.01,
+            )
+        finally:
+            await rebalance_task
+
+    with caplog.at_level(logging.INFO):
+        res = asyncio.run(_run())
+
+    assert res is not None
+    assert res.action == "reassigned"
+    assert res.previous_agent_id == persisted_id
+    assert res.agent_id != persisted_id
+    assert agent_partition(TEAM, res.agent_id, 8) == 4
+    assert persisted_id in lead_agent._recovered_previous_agent_ids
+    old_row = store.get_stable_agent_identity_by_agent_id(team_id=TEAM, agent_id=persisted_id)
+    assert old_row is not None and old_row.status == STABLE_IDENTITY_RETIRED
+
+
+def test_c15_configured_startup_worker_slots_matches_launcher_including_replace_mode_required_agent(
+    tmp_path: Path,
+) -> None:
+    """C15: configured_startup_worker_slots uses the launcher's single source of truth, keeping MemReview in replace mode."""
+
+    import yaml
+
+    from assistant_gateway.config import GatewayInstanceConfig, startup_agent_type
+    from custom_agents.stable_agent_identity import configured_startup_worker_slots
+    from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
+    from docker.launch_headless import build_startup_agent_commands
+
+    inst_root = tmp_path / "inst_c15"
+    inst_root.mkdir(parents=True, exist_ok=True)
+    config_path = inst_root / "instance_config.yaml"
+    cfg = GatewayInstanceConfig(instance_name="test-c15", instance_root=str(inst_root))
+    cfg.save(config_path)
+    loaded_cfg = GatewayInstanceConfig.load_for_process(config_path)
+
+    # Write TEAM_AGENTS.yaml with mode='replace' and NO MemReview entry.
+    comp_path = loaded_cfg.layout.team_composition_path
+    comp_path.parent.mkdir(parents=True, exist_ok=True)
+    comp_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 4,
+                "startup_agents": {
+                    "mode": "replace",
+                    "agents": [
+                        {"named_agent_type": "Researcher", "count": 2, "enabled": True},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    launcher_commands = build_startup_agent_commands(loaded_cfg)
+    expected_slots = frozenset(
+        worker_identity_slot(agent_host_runtime(label), startup_agent_type(label))
+        for label, _cmd in launcher_commands
+    )
+
+    fake_agent = SimpleNamespace(instance_config_path=str(config_path))
+    actual_slots = configured_startup_worker_slots(fake_agent)
+    assert actual_slots == expected_slots
+    mem_review_slot = worker_identity_slot(agent_host_runtime(MEM_REVIEW_AGENT_TYPE), MEM_REVIEW_AGENT_TYPE)
+    assert mem_review_slot in expected_slots
+    assert mem_review_slot in (actual_slots or frozenset())

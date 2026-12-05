@@ -92,13 +92,12 @@ from custom_messages.contracts.schedule_worker_v1 import AgentLaunchV1
 from custom_agents.agent_liveness import (
     LivenessPurpose,
     latest_launch,
-    owner_gone_after,
     owner_liveness,
     parse_utc,
     retain_decisions,
 )
+from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, AgentLaunchRepository
-from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE
 from custom_agents.contract_drain_state import is_contract_draining
 
 logger = logging.getLogger(__name__)
@@ -230,7 +229,13 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
         if not liveness.gone:
             continue
         alive_at = _latest(parse_utc(row.updated_at), liveness.last_seen)
-        if _is_restarting_active_stable_agent(agent, row.owner_agent_id, alive_at, now):
+        if is_restarting_active_stable_agent(
+            agent,
+            row.owner_agent_id,
+            updated_at=parse_utc(row.updated_at),
+            last_seen=liveness.last_seen,
+            now=now,
+        ):
             _log_deferred_stable_agent(agent, row.owner_agent_id, agent_type, [r.task_id for r in unfinished])
             continue
         person = _person_for(agent, row.owner_agent_id, unfinished, launches)
@@ -264,25 +269,6 @@ def _launch_takeover(agent: Any, owner: dict[str, Any], attempt: int) -> Any:
         idle_ttl_seconds=service.default_idle_ttl(owner["agent_type"]),
         join_pending=True,
     )
-
-
-def _is_restarting_active_stable_agent(
-    agent: Any,
-    owner_agent_id: str,
-    alive_at: datetime | None,
-    now: datetime,
-) -> bool:
-    """Whether ``owner_agent_id`` is an active configured stable agent within its restart window."""
-
-    lookup = getattr(agent.task_manager.runtime_state_store, "get_stable_agent_identity_by_agent_id", None)
-    if not callable(lookup) or not getattr(agent, "team_id", None):
-        return False
-    identity = lookup(team_id=agent.team_id, agent_id=owner_agent_id)
-    if identity is None or identity.status != STABLE_IDENTITY_ACTIVE:
-        return False
-    if alive_at is None:
-        return False
-    return (now - alive_at) < owner_gone_after(agent)
 
 
 def _log_deferred_stable_agent(

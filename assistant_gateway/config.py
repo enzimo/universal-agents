@@ -1738,6 +1738,88 @@ def ensure_required_startup_agents(
     ]
 
 
+def startup_agent_label(agent_type: str, index: int, count: int) -> str:
+    """Canonical process label for one startup agent replica (``Type`` or ``Type#<n>``)."""
+
+    return f"{agent_type}#{index}" if int(count) > 1 else agent_type
+
+
+def startup_agent_type(label: str) -> str:
+    """The agent type of a startup agent label (``Type`` or ``Type#<n>``)."""
+
+    return label.split("#", 1)[0]
+
+
+def resolve_team_composition_startup_agents(
+    config: "GatewayInstanceConfig",
+    *,
+    logger: logging.Logger | None = None,
+) -> list[StartupAgentSettings]:
+    """Single source of truth for effective startup agents combining config.yaml, TEAM_AGENTS.yaml, and required agents."""
+
+    from custom_agents.team_composition import load_team_composition
+
+    base_agents = ensure_required_startup_agents(config.gateway.startup_agents)
+    try:
+        composition_path = config.layout.team_composition_path
+        composition = load_team_composition(composition_path)
+    except Exception as exc:
+        if logger is not None:
+            logger.warning(
+                "Failed to load team composition file for startup overrides; using config.yaml startup_agents. "
+                "event=team_composition_startup_load_failed team_composition_path=%s error=%s",
+                config.layout.team_composition_path,
+                exc,
+            )
+        return base_agents
+
+    composition_agents = [
+        StartupAgentSettings(
+            named_agent_type=agent.named_agent_type,
+            count=agent.count,
+            enabled=agent.enabled,
+        )
+        for agent in composition.startup_agents.agents
+    ]
+    if not composition_agents:
+        return base_agents
+
+    if composition.startup_agents.mode == "replace":
+        return ensure_required_startup_agents(composition_agents)
+
+    merged: dict[str, StartupAgentSettings] = {}
+    for agent in composition_agents:
+        merged[agent.named_agent_type] = agent
+    for agent in base_agents:
+        if agent.named_agent_type not in merged:
+            merged[agent.named_agent_type] = agent
+    return ensure_required_startup_agents(list(merged.values()))
+
+
+def configured_startup_agent_labels(
+    config: "GatewayInstanceConfig",
+    *,
+    logger: logging.Logger | None = None,
+) -> list[tuple[str, str]]:
+    """Return ``(label, agent_type)`` for every enabled non-lead startup worker process."""
+
+    labels: list[tuple[str, str]] = []
+    for startup_agent in resolve_team_composition_startup_agents(config, logger=logger):
+        if not startup_agent.enabled:
+            continue
+        agent_type = startup_agent.named_agent_type
+        if agent_type == config.manager.named_agent_type:
+            if logger is not None:
+                logger.warning(
+                    "Ignoring startup agent %s because it is the configured team lead.",
+                    agent_type,
+                )
+            continue
+        for index in range(1, int(startup_agent.count) + 1):
+            labels.append((startup_agent_label(agent_type, index, startup_agent.count), agent_type))
+    return labels
+
+
 def _default_startup_agents() -> list[StartupAgentSettings]:
     return [StartupAgentSettings(named_agent_type=MEM_REVIEW_AGENT_TYPE, count=1)]
 

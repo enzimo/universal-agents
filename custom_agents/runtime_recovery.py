@@ -17,8 +17,9 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
 
-from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
+from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
+from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
 from custom_agents.task_human_interaction_blockers import (
     clear_answer_marks,
     has_pending_human_interaction,
@@ -1300,6 +1301,23 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
     owner_ids = await gone_owner_ids(
         agent, [row.owner_agent_id for row in candidates], purpose=LivenessPurpose.STARTUP_TAKEOVER
     )
+    if owner_ids:
+        updated_by_owner = {row.owner_agent_id: parse_utc(row.updated_at) for row in candidates}
+        now_utc = _recovery_now(agent)
+        kept_owner_ids: list[str] = []
+        for oid in owner_ids:
+            if is_restarting_active_stable_agent(
+                agent, oid, updated_at=updated_by_owner.get(oid), now=now_utc
+            ):
+                agent._logger.info(
+                    "Deferred startup task takeover for an active configured stable agent within its restart grace. "
+                    "event=startup_takeover_deferred_stable_agent agent_id=%s owner_agent_id=%s",
+                    agent.id,
+                    oid,
+                )
+                continue
+            kept_owner_ids.append(oid)
+        owner_ids = kept_owner_ids
     if is_contract_draining(agent):
         return None
     immediate_owner_ids = await _queue_protocol1_pre_adoption_takeovers(
@@ -1339,7 +1357,27 @@ async def _take_over_deferred_messages(agent: Any) -> bool:
     async def gone(owner_ids: List[str]) -> List[str]:
         gone_ids = await gone_owner_ids(agent, owner_ids, purpose=LivenessPurpose.DEFERRED_TAKEOVER)
         blocked = pending_takeover_source_owners(agent)
-        ready = [oid for oid in gone_ids if oid not in blocked]
+        now_utc = _recovery_now(agent)
+        deferred_updated: dict[str, Optional[datetime]] = {}
+        peek_deferred = getattr(agent.task_manager.runtime_state_store, "peek_deferred_messages_by_role", None)
+        if callable(peek_deferred) and getattr(agent, "team_id", None) and getattr(agent, "named_agent_type", None):
+            for row in peek_deferred(agent.team_id, agent.named_agent_type):
+                deferred_updated[row.owner_agent_id] = parse_utc(row.updated_at)
+        ready: list[str] = []
+        for oid in gone_ids:
+            if oid in blocked:
+                continue
+            if is_restarting_active_stable_agent(
+                agent, oid, updated_at=deferred_updated.get(oid), now=now_utc
+            ):
+                agent._logger.info(
+                    "Deferred startup deferred-message takeover for an active configured stable agent within its restart grace. "
+                    "event=deferred_takeover_deferred_stable_agent agent_id=%s owner_agent_id=%s",
+                    agent.id,
+                    oid,
+                )
+                continue
+            ready.append(oid)
         decided.extend(ready)
         return [] if is_contract_draining(agent) else ready
 
