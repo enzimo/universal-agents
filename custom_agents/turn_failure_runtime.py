@@ -40,6 +40,7 @@ from strands.types.exceptions import EventLoopException, MaxTokensReachedExcepti
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents.custody_loss import custody_moved
 from custom_agents.task_terminalization_runtime import (
+    failure_reply_in_flight,
     mark_requester_notified_best_effort,
     run_fail_task,
 )
@@ -216,39 +217,46 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     _log_turn_failure(agent, task_id, error)
     now_ts = datetime.now(timezone.utc).isoformat()
     runtime_error = task_runtime_error_message(error, task_id=task_id)
-    outcome = await run_fail_task(
-        agent,
-        task_id,
-        runtime_error,
-        now_ts,
-        post_write_event="turn_failure_post_write_error",
-        custody_moved_event="turn_ended_after_custody_moved",
-    )
-    if outcome.custody_lost:
-        # Recording the failure was the first save since another agent took the
-        # task over: that agent runs it and answers.
-        return
-    await finalize_conversation_turn(
-        conversation_store=agent._conversation_store,
-        conversation_compactor=agent._conversation_compactor,
-        conversation_artifact_offloader=agent._conversation_artifact_offloader,
-        strands_messages=task_strands_messages(task_info.task.task_id),
-        task_manager=agent.task_manager,
-        task_info=task_info,
-        task_status=ProgressState.FAILED.value,
-        logger=agent._logger,
-        agent_id=agent.id,
-        team_id=agent.team_id,
-        named_agent_type=agent.named_agent_type,
-        summary_generator=agent._conversation_summary_generator,
-    )
-    await agent._notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
-    failed_task = task_info.task
-    if isinstance(error, ProviderLimitExhausted):
-        # The typed reason travels with the failure, for the requester's trusted code.
-        failed_task = failed_task.model_copy(update={"failure": error.failure})
-    await agent._send_task_error_response(failed_task, task_info.header, task_info.meta, runtime_error)
-    await mark_requester_notified_best_effort(agent, agent.task_manager, task_id)
+    with failure_reply_in_flight(agent, task_id):
+        outcome = await run_fail_task(
+            agent,
+            task_id,
+            runtime_error,
+            now_ts,
+            post_write_event="turn_failure_post_write_error",
+            custody_moved_event="turn_ended_after_custody_moved",
+        )
+        if outcome.custody_lost:
+            # Recording the failure was the first save since another agent took the
+            # task over: that agent runs it and answers.
+            return
+        await finalize_conversation_turn(
+            conversation_store=agent._conversation_store,
+            conversation_compactor=agent._conversation_compactor,
+            conversation_artifact_offloader=agent._conversation_artifact_offloader,
+            strands_messages=task_strands_messages(task_info.task.task_id),
+            task_manager=agent.task_manager,
+            task_info=task_info,
+            task_status=ProgressState.FAILED.value,
+            logger=agent._logger,
+            agent_id=agent.id,
+            team_id=agent.team_id,
+            named_agent_type=agent.named_agent_type,
+            summary_generator=agent._conversation_summary_generator,
+        )
+        await agent._notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
+        failed_task = task_info.task
+        if isinstance(error, ProviderLimitExhausted):
+            # The typed reason travels with the failure, for the requester's trusted code.
+            failed_task = failed_task.model_copy(update={"failure": error.failure})
+        await agent._send_task_error_response(failed_task, task_info.header, task_info.meta, runtime_error)
+        await mark_requester_notified_best_effort(
+            agent,
+            agent.task_manager,
+            task_id,
+            post_write_event="turn_failure_post_write_error",
+            custody_moved_event="turn_ended_after_custody_moved",
+        )
 
 
 async def settle_failed_turn(agent: Any, task_id: str, task_info: Any, error: Exception) -> None:

@@ -68,6 +68,7 @@ class EmitActivityOperation(Protocol):
         user_visible: bool = True,
         details: Optional[Dict[str, Any]] = None,
         created_at: Optional[str] = None,
+        activity_event_id: Optional[str] = None,
     ) -> None: ...
 
 

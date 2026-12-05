@@ -184,22 +184,8 @@ def test_plan_step_retry_recovers_from_split_write_between_add_task_and_save_pla
         return orig_save_plan(plan_record)
 
     monkeypatch.setattr(mgr.plan_repository, "save_plan", fail_on_retry_plan_save)
-    # _enqueue_plan_step_task calls _save_plan which logs and returns False without raising,
-    # then persist_runtime_state runs — simulate crash immediately inside save_plan via _save_plan.
-    orig_coord_save = mgr.plan_coordinator._save_plan
 
-    def raise_on_split_save(plan_record):
-        if (
-            not split_triggered["done"]
-            and len(plan_record.plan_steps[0].step_task_ids) >= 2
-        ):
-            split_triggered["done"] = True
-            raise RuntimeError("crash between add_task and save_plan")
-        return orig_coord_save(plan_record)
-
-    monkeypatch.setattr(mgr.plan_coordinator, "_save_plan", raise_on_split_save)
-
-    with pytest.raises(RuntimeError, match="crash between add_task and save_plan"):
+    with pytest.raises(RuntimeError, match="Failed to persist plan"):
         mgr.merge_plan_step_result_and_continue(step_1, ProgressState.FAILED, ts)
 
     # Snapshot already has the retry link, but the stored plan record does not yet list it.
@@ -873,3 +859,345 @@ def test_yield_merge_rerun_does_not_reset_restarted_plan_step(tmp_path, monkeypa
     step_after = mgr.get_plan(plan.plan_id).plan_steps[0]
     assert step_after.status == ExecutionPlanItemStatus.IN_PROGRESS
     assert step_after.current_step_task_id == new_step_task
+
+
+def test_f1_orphan_retry_link_on_add_task_snapshot_fault_does_not_strand_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: a snapshot-save fault inside add_task rolls back the retry link so Pass 2 creates a real retry task."""
+    db_path = str(tmp_path / "f1_orphan_retry.db")
+    mgr = TaskManager(db_path=db_path)
+    mgr.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
+    _add_root(mgr, "root")
+    plan = mgr.activate_plan_execution(
+        "root",
+        steps=[{"title": "Step A", "objective": "Do A"}],
+        final_review=False,
+    )
+    assert plan is not None
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    mgr.update_main_task_state("root", ProgressState.WAITING, _iso())
+
+    orig_add = mgr.add_task
+    store = mgr.runtime_state_store
+    orig_save = store.save_task_runtime
+    armed = {"value": True}
+
+    def add_task_with_snapshot_fault(task, *args, **kwargs):
+        if armed["value"] and task.task_id != step1:
+            armed["value"] = False
+
+            def fail_save_once(*s_args, **s_kwargs):
+                store.save_task_runtime = orig_save
+                raise RuntimeError("snapshot write failed (sqlite busy)")
+
+            store.save_task_runtime = fail_save_once
+        return orig_add(task, *args, **kwargs)
+
+    mgr.add_task = add_task_with_snapshot_fault
+    mgr.plan_coordinator.operations = replace(
+        mgr.plan_coordinator.operations, add_task=add_task_with_snapshot_fault
+    )
+
+    with pytest.raises(RuntimeError, match="snapshot write failed"):
+        mgr.fail_task(step1, "boom", _iso())
+
+    # Pass 1 rolled back the orphan link and mappings when add_task raised.
+    extra_links = [tid for tid in mgr.plan_state.plan_step_task_links if tid != step1]
+    assert extra_links == []
+
+    # Pass 2 creates a real retry task, updates the plan, and archives step1.
+    res = mgr.finish_task_terminalization(step1, timestamp=_iso(), spaced_pass=False)
+    assert res is not None and res.archived is True
+    updated_plan = mgr.get_plan(plan.plan_id)
+    assert updated_plan is not None
+    step = updated_plan.plan_steps[0]
+    assert step.status == ExecutionPlanItemStatus.IN_PROGRESS
+    assert step.current_step_task_id is not None and step.current_step_task_id != step1
+    retry_id = step.current_step_task_id
+    assert mgr.get_task_info(retry_id) is not None
+    assert retry_id in mgr.task_state.task_queue
+    assert mgr.get_task_info("root").state == ProgressState.WAITING
+
+    # Survives restart cleanly with the real retry task intact and queued.
+    mgr2 = TaskManager(db_path=db_path)
+    mgr2.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
+    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.get_task_info(retry_id) is not None
+    assert retry_id in mgr2.task_state.task_queue
+    assert mgr2.get_task_info("root").state == ProgressState.WAITING
+
+
+@pytest.mark.parametrize("variant", ["next_step", "recovery"])
+def test_f1_orphan_followup_variants_next_step_and_isolated_recovery(
+    tmp_path: Path, variant: str
+) -> None:
+    """F1: snapshot-save fault inside follow-up add_task works cleanly for next-step (COMPLETED) and isolated recovery."""
+    db_path = str(tmp_path / f"f1_{variant}.db")
+    mgr = TaskManager(db_path=db_path)
+    mgr.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
+    _add_root(mgr, "root")
+    plan = mgr.activate_plan_execution(
+        "root",
+        steps=[{"title": "A", "objective": "a"}, {"title": "B", "objective": "b"}],
+        final_review=False,
+    )
+    assert plan is not None
+    tid = plan.plan_steps[0].current_step_task_id
+    assert tid is not None
+    mgr.update_main_task_state("root", ProgressState.WAITING, _iso())
+    if variant == "recovery":
+        mgr.get_task_info(tid).task.errors = ["context window exceeded"]
+
+    store = mgr.runtime_state_store
+    orig_save = store.save_task_runtime
+    orig_add = mgr.add_task
+    armed = {"value": True}
+
+    def add_spy(task, *args, **kwargs):
+        if armed["value"] and task.task_id != tid:
+            armed["value"] = False
+
+            def fail_save_once(*s_args, **s_kwargs):
+                store.save_task_runtime = orig_save
+                raise RuntimeError("snapshot write failed")
+
+            store.save_task_runtime = fail_save_once
+        return orig_add(task, *args, **kwargs)
+
+    mgr.add_task = add_spy
+    mgr.plan_coordinator.operations = replace(mgr.plan_coordinator.operations, add_task=add_spy)
+
+    with pytest.raises(RuntimeError, match="snapshot write failed"):
+        if variant == "next_step":
+            mgr.complete_task(tid, _iso())
+        else:
+            mgr.fail_task(tid, "boom", _iso())
+
+    res = mgr.finish_task_terminalization(tid, timestamp=_iso(), spaced_pass=False)
+    assert res is not None and res.archived is True
+    updated_plan = mgr.get_plan(plan.plan_id)
+    assert updated_plan is not None
+    assert mgr.get_task_info("root").state == ProgressState.WAITING
+
+    if variant == "next_step":
+        step_b = updated_plan.plan_steps[1]
+        assert step_b.status == ExecutionPlanItemStatus.IN_PROGRESS
+        assert step_b.current_step_task_id is not None
+        assert mgr.get_task_info(step_b.current_step_task_id) is not None
+        assert step_b.current_step_task_id in mgr.task_state.task_queue
+    else:
+        assert len(mgr.plan_state.recovery_links) == 1
+        rec_id = next(iter(mgr.plan_state.recovery_links))
+        assert mgr.get_task_info(rec_id) is not None
+        assert rec_id in mgr.task_state.task_queue
+
+
+def test_f1_dangling_followup_links_are_dropped_not_adopted(tmp_path: Path) -> None:
+    """F1: even if a phantom link exists in plan_state with no active or archived task, merge drops it and creates a real task."""
+    from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink
+
+    mgr = _manager(tmp_path, "f1_dangling")
+    _add_root(mgr, "root")
+    plan = mgr.activate_plan_execution(
+        "root",
+        steps=[{"title": "Step A", "objective": "Do A"}],
+        final_review=False,
+    )
+    assert plan is not None
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    mgr.update_main_task_state("root", ProgressState.WAITING, _iso())
+
+    # Inject a dangling link pointing to a task that does not exist anywhere.
+    phantom_id = "plan_step_task_phantom"
+    mgr.plan_state.plan_step_task_links[phantom_id] = PlanStepTaskLink(
+        root_task_id="root",
+        plan_id=plan.plan_id,
+        step_id=plan.plan_steps[0].step_id,
+        step_task_id=phantom_id,
+        created_at="2099-01-01T00:00:00+00:00",
+    )
+    mgr.plan_state.task_to_plan_id[phantom_id] = plan.plan_id
+
+    assert mgr.fail_task(step1, "boom", _iso()) is True
+    assert phantom_id not in mgr.plan_state.plan_step_task_links
+    updated_plan = mgr.get_plan(plan.plan_id)
+    assert updated_plan is not None
+    retry_id = updated_plan.plan_steps[0].current_step_task_id
+    assert retry_id is not None and retry_id not in {step1, phantom_id}
+    assert mgr.get_task_info(retry_id) is not None
+    assert retry_id in mgr.task_state.task_queue
+
+
+def test_f3_recovery_merge_writes_guidance_history_when_outbox_and_checkpoint_entries_exist(
+    tmp_path: Path,
+) -> None:
+    """F3: outbox 'Started isolated recovery' and checkpoint entries never suppress recovery guidance on original task."""
+    from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
+
+    mgr = _manager(tmp_path, "f3_recovery_history")
+    _add_root(mgr, "orig-1")
+    mgr.set_task_plan("orig-1", "Original plan")
+    ts = _iso()
+    ri = mgr.start_isolated_recovery_task(
+        "orig-1",
+        failure_type="tool_error",
+        failure_summary="boom",
+        recovery_brief="Recover cleanly",
+        header=MessageHeader(from_agent_id="gateway"),
+        meta=MessageMeta(conversation_id="rc"),
+    )
+    assert ri is not None
+    rid = ri.task.task_id
+
+    # Entries written by turn_action_outbox_runtime and scheduled_runtime BEFORE merge runs:
+    mgr.append_history_entry(
+        "orig-1",
+        f"Started isolated recovery task {rid} for runtime action batch b1.",
+        entry_type=TaskHistoryType.PLAN_EVENT,
+        importance=TaskHistoryImportance.CRITICAL,
+        related_task_id=rid,
+        tracks_to_plan=True,
+        details={
+            "event": "turn_action_isolated_recovery_started",
+            "batch_id": "b1",
+            "action_id": "a1",
+            "recovery_task_id": rid,
+        },
+    )
+    mgr.append_history_entry(
+        "orig-1",
+        f"Isolated recovery checkpoint skipped because recovery task {rid} is already terminal.",
+        entry_type=TaskHistoryType.PLAN_EVENT,
+        importance=TaskHistoryImportance.NORMAL,
+        related_task_id=rid,
+        tracks_to_plan=True,
+        details={"recovery_task_id": rid, "event": "isolated_recovery_checkpoint_skipped"},
+    )
+    mgr.update_main_task_state("orig-1", ProgressState.WAITING, ts)
+    ri.update_state(ProgressState.COMPLETED, ts)
+
+    res1 = mgr.merge_recovery_result_and_resume_original(rid, ProgressState.COMPLETED, ts)
+    assert res1 is not None and res1["resumed"] is True
+    guidance_entries = [
+        e
+        for e in mgr.get_task_info("orig-1").task.execution_history
+        if (e.details or {}).get("action") == "recovery_result_merged"
+    ]
+    assert len(guidance_entries) == 1
+    assert guidance_entries[0].summary.startswith("Isolated recovery completed. Recovery guidance:")
+
+    # Simulate crash before link commit and re-run merge: still exactly 1 guidance entry.
+    mgr.plan_state.recovery_links[rid].merged_at = None
+    mgr.merge_recovery_result_and_resume_original(rid, ProgressState.COMPLETED, ts)
+    guidance_entries_after = [
+        e
+        for e in mgr.get_task_info("orig-1").task.execution_history
+        if (e.details or {}).get("action") == "recovery_result_merged"
+    ]
+    assert len(guidance_entries_after) == 1
+
+
+def test_f7_plan_save_fault_in_retry_and_recovery_is_caught_by_engine_and_repaired_on_pass_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7: plan_repository.save_plan fault inside _enqueue_plan_step_task or record_plan_action raises into engine and repairs on Pass 2."""
+    # Part 1: RETRY_STEP save_plan fault inside _enqueue_plan_step_task (max_attempts=2 must not be exceeded).
+    mgr = _manager(tmp_path, "f7_retry_save")
+    _add_root(mgr, "root")
+    plan = mgr.activate_plan_execution(
+        "root",
+        steps=[{"title": "Flaky step", "objective": "Try twice", "max_attempts": 2}],
+        final_review=False,
+    )
+    assert plan is not None
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    mgr.update_main_task_state("root", ProgressState.WAITING, _iso())
+
+    orig_save = mgr.plan_repository.save_plan
+    faulted = {"done": False}
+
+    def fail_retry_plan_save(plan_record):
+        if not faulted["done"] and len(plan_record.plan_steps[0].step_task_ids) >= 2:
+            faulted["done"] = True
+            raise RuntimeError("plan store write failed")
+        return orig_save(plan_record)
+
+    monkeypatch.setattr(mgr.plan_repository, "save_plan", fail_retry_plan_save)
+
+    with pytest.raises(RuntimeError, match="Failed to persist plan"):
+        mgr.fail_task(step1, "boom 1", _iso())
+    assert faulted["done"] is True
+    # Engine caught the failure and kept step1 unarchived for Pass 2.
+    assert mgr.get_task_info(step1) is not None
+    assert step1 in mgr.execution_state.terminalization_records
+
+    # Pass 2 syncs the existing retry task into the stored plan and archives step1.
+    res = mgr.finish_task_terminalization(step1, timestamp=_iso(), spaced_pass=False)
+    assert res is not None and res.archived is True
+    stored = mgr.get_plan(plan.plan_id)
+    assert stored is not None
+    step = stored.plan_steps[0]
+    assert step.status == ExecutionPlanItemStatus.IN_PROGRESS
+    assert step.attempt_count == 2
+    assert len(step.step_task_ids) == 2
+    retry_id = step.current_step_task_id
+    assert retry_id is not None and retry_id != step1
+    started_actions = [
+        a
+        for a in stored.plan_actions
+        if a.action_type == PlanActionType.PLAN_STEP_STARTED and a.related_task_id == retry_id
+    ]
+    assert len(started_actions) == 1
+
+    # Failing the retry task (attempt 2 of max_attempts=2) must NOT create a 3rd retry!
+    assert mgr.fail_task(retry_id, "boom 2", _iso()) is True
+    final_plan = mgr.get_plan(plan.plan_id)
+    assert final_plan is not None
+    assert final_plan.plan_steps[0].attempt_count == 2
+    assert len(final_plan.plan_steps[0].step_task_ids) == 2
+
+    # Part 2: plan_repository.save_plan fault inside record_plan_action during start_isolated_recovery_task.
+    mgr_rec = _manager(tmp_path, "f7_rec_save")
+    _add_root(mgr_rec, "root-rec")
+    plan_rec = mgr_rec.activate_plan_execution(
+        "root-rec",
+        steps=[{"title": "Recoverable", "objective": "Context overflow"}],
+        final_review=False,
+    )
+    assert plan_rec is not None
+    step_rec = plan_rec.plan_steps[0].current_step_task_id
+    assert step_rec is not None
+    mgr_rec.get_task_info(step_rec).task.errors = ["context window exceeded"]
+    mgr_rec.update_main_task_state("root-rec", ProgressState.WAITING, _iso())
+
+    orig_save_rec = mgr_rec.plan_repository.save_plan
+    rec_faulted = {"done": False}
+
+    def fail_recovery_action_save(plan_record):
+        if not rec_faulted["done"] and any(
+            a.action_type == PlanActionType.START_ISOLATED_RECOVERY
+            for a in plan_record.plan_actions
+        ):
+            rec_faulted["done"] = True
+            raise RuntimeError("plan store busy on recovery action")
+        return orig_save_rec(plan_record)
+
+    monkeypatch.setattr(mgr_rec.plan_repository, "save_plan", fail_recovery_action_save)
+    with pytest.raises(RuntimeError, match="Failed to persist plan"):
+        mgr_rec.fail_task(step_rec, "context full", _iso())
+    assert rec_faulted["done"] is True
+    assert mgr_rec.get_task_info(step_rec) is not None
+
+    res_rec = mgr_rec.finish_task_terminalization(step_rec, timestamp=_iso(), spaced_pass=False)
+    assert res_rec is not None and res_rec.archived is True
+    stored_rec = mgr_rec.get_plan(plan_rec.plan_id)
+    assert stored_rec is not None
+    rec_actions = [
+        a for a in stored_rec.plan_actions if a.action_type == PlanActionType.START_ISOLATED_RECOVERY
+    ]
+    assert len(rec_actions) == 1
+    assert len(mgr_rec.plan_state.recovery_links) == 1

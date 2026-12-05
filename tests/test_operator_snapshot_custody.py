@@ -245,3 +245,74 @@ def test_operator_runtime_fail_reports_archive_outcome_and_marks_requester_notif
     )
     assert happy_res["archived"] is True
     assert happy_res["unarchived_task_ids"] == []
+
+
+@pytest.mark.parametrize("legacy_state", ["failed", "completed"])
+def test_f10_operator_finishes_legacy_unarchived_terminal_task_without_automatic_sweep(
+    tmp_path, legacy_state
+):
+    """F10: automatic sweep leaves legacy terminal tasks without a record untouched, while operator targeting finishes and archives them."""
+    import logging
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.enums import ProgressState
+
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / f"f10_{legacy_state}.db")}}
+    )
+    seed_mgr = TaskManager(
+        db_path=settings.sqlite_path,
+        logger=logging.getLogger("SeedF10"),
+        storage_settings=settings,
+    )
+    seed_mgr.set_owner_identity("worker", "Worker", "team", "Worker")
+    task_id = f"legacy-{legacy_state}"
+    assert seed_mgr.add_task(
+        Task(
+            task_id=task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Legacy terminal work",
+        ),
+        MessageHeader(),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    target_state = ProgressState(legacy_state)
+    # Persist terminal state WITHOUT a TaskTerminalizationRecord (as an earlier binary left behind).
+    assert seed_mgr.update_main_task_state(
+        task_id, target_state, "2026-12-05T12:00:00+00:00"
+    )
+    assert seed_mgr.execution_state.terminalization_records == {}
+
+    # Lead ruling: automatic sweep must NOT touch legacy terminal tasks without a record.
+    check_mgr = TaskManager(
+        db_path=settings.sqlite_path,
+        logger=logging.getLogger("CheckF10"),
+        storage_settings=settings,
+    )
+    check_mgr.set_owner_identity("worker", "Worker", "team", "Worker")
+    assert check_mgr.restore_runtime_state() is not None
+    assert check_mgr.finish_pending_terminalizations(spaced_pass=False) == []
+    assert check_mgr.get_task_info(task_id) is not None
+    assert check_mgr.get_task_from_db(task_id) is None
+
+    # Operator explicitly targeting the task calls finish_task_terminalization and archives it.
+    res = strands_main._fail_persisted_runtime_task(
+        storage_settings=settings,
+        db_path=settings.sqlite_path,
+        owner_agent_id="worker",
+        task_id=task_id,
+        reason="Operator legacy cleanup",
+    )
+    assert res["archived"] is True
+    assert res["unarchived_task_ids"] == []
+
+    verify_mgr = TaskManager(
+        db_path=settings.sqlite_path,
+        logger=logging.getLogger("VerifyF10"),
+        storage_settings=settings,
+    )
+    verify_mgr.set_owner_identity("worker", "Worker", "team", "Worker")
+    assert verify_mgr.restore_runtime_state() is None
+    archived = verify_mgr.get_task_from_db(task_id)
+    assert archived is not None
+    assert archived["status"] == target_state

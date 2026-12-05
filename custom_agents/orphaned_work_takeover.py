@@ -155,16 +155,20 @@ def takeover_step(attempts: Mapping[int, AgentLaunchV1], now: datetime) -> Takeo
 
 
 def _unfinished_tasks(row: Any) -> list[Any]:
-    """The owner's own unfinished tasks (not subtasks it delegated out); [] if unreadable."""
+    """The owner's own unfinished tasks (not subtasks it delegated out) and tasks with pending terminalization records; [] if unreadable."""
     try:
         snapshot = decode_runtime_snapshot(row.runtime_state_json)
     except ValueError:
         return []
+    pending_terminalizations = snapshot.terminalization_records
     return [
         record
         for record in snapshot.tasks
-        if record.state.value not in _TERMINAL_STATE_VALUES
-        and record.task_id not in snapshot.subtask_to_parent_map
+        if record.task_id not in snapshot.subtask_to_parent_map
+        and (
+            record.state.value not in _TERMINAL_STATE_VALUES
+            or record.task_id in pending_terminalizations
+        )
     ]
 
 

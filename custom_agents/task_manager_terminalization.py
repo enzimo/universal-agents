@@ -19,6 +19,9 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 )
 from custom_messages.contracts.task_v1 import written_by_this_task
 from custom_messages.enums import (
+    ExecutionPlanItemStatus,
+    PlanActionStatus,
+    PlanActionType,
     ProgressState,
     TaskActivityStage,
     TaskActivityType,
@@ -376,6 +379,7 @@ class TaskManagerTerminalizationMixin:
 
     def _run_activity_effect(self, record: TaskTerminalizationRecord) -> None:
         reason = record.reason or ""
+        stable_event_id = f"activity_terminal_{record.task_id}_{record.terminal_state.value}"
         if record.terminal_state == ProgressState.FAILED:
             self._emit_activity(
                 activity_type=TaskActivityType.FAILED,
@@ -385,6 +389,7 @@ class TaskManagerTerminalizationMixin:
                 detail=reason,
                 details={"error": reason},
                 created_at=record.timestamp,
+                activity_event_id=stable_event_id,
             )
         elif record.terminal_state == ProgressState.CANCELLED:
             self._emit_activity(
@@ -395,6 +400,7 @@ class TaskManagerTerminalizationMixin:
                 detail=reason,
                 details={"reason": reason},
                 created_at=record.timestamp,
+                activity_event_id=stable_event_id,
             )
         else:
             self._emit_activity(
@@ -404,6 +410,7 @@ class TaskManagerTerminalizationMixin:
                 summary="Task completed.",
                 detail="Task execution finished successfully.",
                 created_at=record.timestamp,
+                activity_event_id=stable_event_id,
             )
 
     def _run_objective_review_effect(self, record: TaskTerminalizationRecord) -> None:
@@ -473,6 +480,121 @@ class TaskManagerTerminalizationMixin:
         elif effect == TerminalEffect.OBJECTIVE_REVIEW:
             self._run_objective_review_effect(record)
 
+    def _parent_has_other_wait_or_already_resumed(
+        self,
+        parent_info: TaskInfo,
+        *,
+        parent_task_id: str,
+        child_task_id: str,
+        plan_id: Optional[str] = None,
+    ) -> bool:
+        """True when ``parent_task_id`` is waiting on something else or already resumed for ``child_task_id``."""
+        if self.is_waiting_on_task_query(parent_task_id):
+            return True
+        if self.task_state.human_interaction_blockers.get(parent_task_id):
+            return True
+        if self.has_pending_subtasks(parent_task_id):
+            return True
+        for other_step in self.plan_state.plan_step_task_links.values():
+            if (
+                other_step.root_task_id == parent_task_id
+                and other_step.step_task_id != child_task_id
+                and other_step.completed_at is None
+                and other_step.step_task_id in self.task_state.tasks
+            ):
+                return True
+        for other_recovery in self.plan_state.recovery_links.values():
+            if (
+                other_recovery.original_task_id == parent_task_id
+                and other_recovery.recovery_task_id != child_task_id
+                and other_recovery.merged_at is None
+                and other_recovery.recovery_task_id in self.task_state.tasks
+            ):
+                return True
+        for entry in list(getattr(parent_info.task, "execution_history", None) or []):
+            if not written_by_this_task(entry):
+                continue
+            entry_details = entry.details or {}
+            if (
+                entry_details.get("event") == "forced_archive_resumed_waiting_parent"
+                and entry_details.get("child_task_id") == child_task_id
+            ):
+                return True
+        if plan_id:
+            try:
+                plan = self.get_plan(plan_id)
+            except Exception:
+                plan = None
+            if plan is not None:
+                for action in list(getattr(plan, "plan_actions", None) or []):
+                    if (
+                        action.action_type == PlanActionType.RESUME_TASK
+                        and action.status == PlanActionStatus.COMPLETED
+                        and (
+                            action.related_task_id == child_task_id
+                            or action.recovery_task_id == child_task_id
+                        )
+                    ):
+                        return True
+        return False
+
+    def _clear_plan_step_before_forced_archive(
+        self,
+        *,
+        link: Any,
+        terminal_state: ProgressState,
+        now_ts: str,
+    ) -> None:
+        """Best-effort mark a force-archived plan step failed and clear active execution so its root stays unstuck."""
+        try:
+            plan = self.get_plan(link.plan_id)
+            if plan is None:
+                return
+            changed = False
+            for step in plan.plan_steps:
+                if step.step_id != link.step_id:
+                    continue
+                if step.current_step_task_id == link.step_task_id:
+                    if step.status in {
+                        ExecutionPlanItemStatus.PLANNED,
+                        ExecutionPlanItemStatus.IN_PROGRESS,
+                    }:
+                        step.status = ExecutionPlanItemStatus.BLOCKED
+                        step.failure_type = "forced_archive_after_merge_failures"
+                        step.failure_summary = (
+                            f"Plan step task {link.step_task_id} was force-archived after "
+                            f"repeated merge failures ({terminal_state.value})."
+                        )
+                        step.status_detail = step.failure_summary
+                    step.current_step_task_id = None
+                    step.updated_at = now_ts
+                    changed = True
+                break
+            has_other_active_step = any(
+                other.root_task_id == link.root_task_id
+                and other.step_task_id != link.step_task_id
+                and other.completed_at is None
+                and other.step_task_id in self.task_state.tasks
+                for other in self.plan_state.plan_step_task_links.values()
+            )
+            if plan.active_execution_task_id == link.root_task_id and not has_other_active_step:
+                plan.active_execution_task_id = None
+                changed = True
+            if changed:
+                plan.updated_at = now_ts
+                self._save_plan(plan)
+        except RuntimeCustodyLost:
+            raise
+        except Exception:
+            self._logger.warning(
+                "Failed to clear plan step state before forced archive. "
+                "event=forced_archive_clear_plan_step_failed task_id=%s plan_id=%s step_id=%s",
+                link.step_task_id,
+                link.plan_id,
+                link.step_id,
+                exc_info=True,
+            )
+
     def _unstick_waiting_parent(
         self,
         *,
@@ -481,11 +603,17 @@ class TaskManagerTerminalizationMixin:
         link_kind: str,
         terminal_state: ProgressState,
         now_ts: str,
+        plan_id: Optional[str] = None,
     ) -> None:
         parent_info = self.get_task_info(parent_task_id)
         if parent_info is None or parent_info.state != ProgressState.WAITING:
             return
-        if self.is_waiting_on_task_query(parent_task_id):
+        if self._parent_has_other_wait_or_already_resumed(
+            parent_info,
+            parent_task_id=parent_task_id,
+            child_task_id=child_task_id,
+            plan_id=plan_id,
+        ):
             return
         try:
             self.update_main_task_state(parent_task_id, ProgressState.PARTIAL, now_ts)
@@ -542,12 +670,18 @@ class TaskManagerTerminalizationMixin:
         if TerminalEffect.PLAN_STEP_MERGE in failed_effects:
             link = self.plan_state.plan_step_task_links.get(task_id)
             if link is not None:
+                self._clear_plan_step_before_forced_archive(
+                    link=link,
+                    terminal_state=terminal_state,
+                    now_ts=now_ts,
+                )
                 self._unstick_waiting_parent(
                     child_task_id=task_id,
                     parent_task_id=link.root_task_id,
                     link_kind="plan_step",
                     terminal_state=terminal_state,
                     now_ts=now_ts,
+                    plan_id=link.plan_id,
                 )
         if TerminalEffect.RECOVERY_MERGE in failed_effects:
             rlink = self.plan_state.recovery_links.get(task_id)
@@ -558,7 +692,18 @@ class TaskManagerTerminalizationMixin:
                     link_kind="recovery",
                     terminal_state=terminal_state,
                     now_ts=now_ts,
+                    plan_id=rlink.original_plan_id,
                 )
+
+    @staticmethod
+    def _needs_requester_notification(
+        task_info: TaskInfo, record: TaskTerminalizationRecord
+    ) -> bool:
+        return (
+            record.terminal_state == ProgressState.FAILED
+            and not record.requester_notified
+            and bool(getattr(task_info.meta, "is_response_requested", False))
+        )
 
     def _finish_terminal_effects(
         self,
@@ -567,6 +712,7 @@ class TaskManagerTerminalizationMixin:
         now_ts: str,
         spaced_pass: bool,
         raise_on_failure: bool,
+        defer_archive_until_notified: bool = False,
     ) -> TerminalizationResult:
         task_id = record.task_id
         terminal_state = record.terminal_state
@@ -702,6 +848,39 @@ class TaskManagerTerminalizationMixin:
             self._unstick_waiting_parents_before_forced_archive(
                 task_id, terminal_state, failed_effects, now_ts
             )
+        elif defer_archive_until_notified and self._needs_requester_notification(
+            task_info, record
+        ):
+            record.first_failed_at = record.first_failed_at or now_ts
+            if spaced_pass:
+                record.failed_attempts += 1
+                record.last_spaced_attempt_at = now_ts
+            should_force_archive = (
+                spaced_pass
+                and record.failed_attempts >= MAX_SPACED_TERMINALIZATION_ATTEMPTS
+                and _elapsed_seconds(record.first_failed_at, now_ts)
+                >= MIN_FORCE_ARCHIVE_AGE_SECONDS
+            )
+            if not should_force_archive:
+                self._persist_terminalization_record(
+                    record, context="awaiting_requester_notification"
+                )
+                return TerminalizationResult(
+                    task_id=task_id,
+                    terminal_state=terminal_state,
+                    archived=False,
+                    aar_batches=(),
+                    failed_effects=(),
+                )
+            self._logger.warning(
+                "Forcing task archive after repeated requester notification failures. "
+                "event=terminal_archive_forced_after_requester_notify_failures task_id=%s "
+                "terminal_state=%s failed_attempts=%d first_failed_at=%s",
+                task_id,
+                terminal_state.value,
+                record.failed_attempts,
+                record.first_failed_at,
+            )
 
         try:
             self._save_completed_task(task_id, terminal_state)
@@ -753,6 +932,8 @@ class TaskManagerTerminalizationMixin:
         reason: str,
         timestamp: str,
         review_objective: bool = True,
+        defer_archive_until_notified: bool = False,
+        requester_notified: bool = False,
     ) -> Optional[TerminalizationResult]:
         task_info = self.get_task_info(task_id)
         if not task_info:
@@ -775,6 +956,7 @@ class TaskManagerTerminalizationMixin:
             timestamp=timestamp,
             review_objective=review_objective,
             objective_id=objective_id,
+            requester_notified=bool(requester_notified),
         )
         previous_record = self.execution_state.terminalization_records.get(task_id)
         # C01: insert before try_transition_task_state so the very first durable
@@ -812,9 +994,18 @@ class TaskManagerTerminalizationMixin:
             now_ts=timestamp,
             spaced_pass=False,
             raise_on_failure=True,
+            defer_archive_until_notified=defer_archive_until_notified,
         )
 
-    def fail_task(self, task_id: str, error_msg: str, timestamp: str) -> bool:
+    def fail_task(
+        self,
+        task_id: str,
+        error_msg: str,
+        timestamp: str,
+        *,
+        defer_archive_until_notified: bool = False,
+        requester_notified: bool = False,
+    ) -> bool:
         """Mark a task failed and emit terminal effects after a successful CAS."""
         result = self._transition_and_terminalize(
             task_id,
@@ -822,6 +1013,8 @@ class TaskManagerTerminalizationMixin:
             reason=error_msg,
             timestamp=timestamp,
             review_objective=True,
+            defer_archive_until_notified=defer_archive_until_notified,
+            requester_notified=requester_notified,
         )
         return result is not None
 
@@ -870,6 +1063,7 @@ class TaskManagerTerminalizationMixin:
         timestamp: Optional[str] = None,
         review_objective: bool = True,
         spaced_pass: bool = False,
+        defer_archive_until_notified: bool = False,
     ) -> Optional[TerminalizationResult]:
         """Finish pending terminal effects and archive for an already-terminal task.
 
@@ -911,6 +1105,7 @@ class TaskManagerTerminalizationMixin:
             now_ts=now_ts,
             spaced_pass=spaced_pass,
             raise_on_failure=False,
+            defer_archive_until_notified=defer_archive_until_notified,
         )
 
     def finish_failed_task_terminalization(
@@ -918,6 +1113,8 @@ class TaskManagerTerminalizationMixin:
         task_id: str,
         error_msg: str,
         timestamp: str,
+        *,
+        defer_archive_until_notified: bool = False,
     ) -> bool:
         """Complete terminalization for an unarchived task whose ``FAILED`` state was already persisted."""
         task_info = self.get_task_info(task_id)
@@ -929,6 +1126,7 @@ class TaskManagerTerminalizationMixin:
             timestamp=timestamp,
             review_objective=True,
             spaced_pass=False,
+            defer_archive_until_notified=defer_archive_until_notified,
         )
         return result is not None
 
@@ -937,6 +1135,7 @@ class TaskManagerTerminalizationMixin:
         *,
         now_ts: Optional[str] = None,
         spaced_pass: bool = False,
+        defer_archive_until_notified: bool = False,
     ) -> List[TerminalizationResult]:
         """Advance all tasks with a persisted ``TaskTerminalizationRecord``.
 
@@ -977,6 +1176,7 @@ class TaskManagerTerminalizationMixin:
                     now_ts=ts,
                     spaced_pass=spaced_pass,
                     raise_on_failure=False,
+                    defer_archive_until_notified=defer_archive_until_notified,
                 )
             )
         return results

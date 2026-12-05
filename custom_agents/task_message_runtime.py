@@ -731,10 +731,17 @@ async def _handle_secure_credential_collection_result(
                 now_ts,
                 post_write_event="credential_result_fail_post_write_error",
                 custody_moved_event="credential_result_fail_custody_moved",
+                defer_archive_until_notified=False,
+                requester_notified=True,
             )
             if not outcome.custody_lost:
                 # Response was already sent above; record notification if task stays unarchived.
-                await mark_requester_notified_best_effort(self, self.task_manager, parent_task_id)
+                await mark_requester_notified_best_effort(
+                    self,
+                    self.task_manager,
+                    parent_task_id,
+                    finish_archive=False,
+                )
             await finalize_conversation_turn(
                 conversation_store=self._conversation_store,
                 conversation_compactor=self._conversation_compactor,

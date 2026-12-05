@@ -1956,13 +1956,13 @@ async def _scheduler_pass(
             "Could not check for due timed waits. event=timed_wait_check_failed agent_id=%s",
             agent.id,
         )
-    # Finish and archive any terminal tasks whose earlier pass hit a storage or effect error.
+    # Finish and archive any terminal tasks whose earlier pass hit a storage, reply, or effect error.
     try:
         await finish_unarchived_terminal_tasks(
             agent,
             datetime.now(timezone.utc).isoformat(),
             spaced_pass=True,
-            notify_failed_requesters=False,
+            notify_failed_requesters=True,
             wake=True,
         )
     except Exception:

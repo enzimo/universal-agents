@@ -12,6 +12,7 @@ from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinato
 from storage.plan_repository import PlanRepository
 
 from collections import deque
+from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -25,14 +26,29 @@ from custom_messages.records.plans import PlanActionRecord, PlanRecord, PlanStep
 from id_generation import new_id
 
 
-def plan_execution_active(plan: Optional[PlanRecord], root_task_id: str) -> bool:
+def plan_execution_active(
+    plan: Optional[PlanRecord],
+    root_task_id: str,
+    *,
+    active_task_ids: Optional[Collection[str]] = None,
+) -> bool:
     """Whether ``root_task_id`` is running ``plan``'s steps now.
 
     It must be the plan's active execution with a step still planned or in
-    progress. The plan coordinator and the stuck-task check
+    progress. When ``active_task_ids`` is given, an ``IN_PROGRESS`` step whose
+    ``current_step_task_id`` is no longer active is treated as stalled rather
+    than active (e.g. after a forced archive whose plan clear could not save).
+    The plan coordinator and the stuck-task check
     (``custom_agents.task_wait_reasons``) share this rule.
     """
     if plan is None or not plan.plan_steps or plan.active_execution_task_id != root_task_id:
+        return False
+    if active_task_ids is not None and any(
+        step.status == ExecutionPlanItemStatus.IN_PROGRESS
+        and step.current_step_task_id
+        and step.current_step_task_id not in active_task_ids
+        for step in plan.plan_steps
+    ):
         return False
     return any(
         step.status in {ExecutionPlanItemStatus.PLANNED, ExecutionPlanItemStatus.IN_PROGRESS}
@@ -513,11 +529,11 @@ class PlanCoordinator:
             plan.recovery_task_ids.append(recovery_task_id)
         plan.source_task_id = task_id
         plan.updated_at = now_ts
-        try:
-            self.plan_repository.save_plan(plan)
-        except Exception as exc:
-            self._logger.error("Failed to persist plan action %s for task %s: %s", action.action_id, task_id, exc)
-            return None
+        self._require_save_plan(
+            plan,
+            context=f"record_plan_action:{action.action_type.value}",
+            emit_activity=False,
+        )
 
         history_summary = f"Plan action `{action.action_type.value}` recorded: {action.summary}"
         history_details = {
@@ -570,7 +586,11 @@ class PlanCoordinator:
         plan_id = self.get_task_plan_id(root_task_id)
         if not plan_id:
             return False
-        return plan_execution_active(self.get_plan(plan_id), root_task_id)
+        return plan_execution_active(
+            self.get_plan(plan_id),
+            root_task_id,
+            active_task_ids=self.task_state.tasks,
+        )
 
     def is_final_review_pending(self, task_id: str) -> bool:
         """Return whether a suppressed terminal response queued a bounded final review turn."""
@@ -732,19 +752,20 @@ class PlanCoordinator:
             **unresolved,
         }
 
-    def _save_plan(self, plan: PlanRecord) -> bool:
+    def _save_plan(self, plan: PlanRecord, *, emit_activity: bool = True) -> bool:
         try:
             if plan.objective_id:
                 self.objective_state.plan_to_objective_id[plan.plan_id] = plan.objective_id
             self.plan_repository.save_plan(plan)
-            self.operations.emit_activity(
-                activity_type=TaskActivityType.PLAN_UPDATED,
-                stage=TaskActivityStage.PLANNING,
-                task_id=plan.active_execution_task_id or plan.root_task_id,
-                summary="Objective plan snapshot updated.",
-                user_visible=True,
-                details={"plan": plan.model_dump(mode="json")},
-            )
+            if emit_activity:
+                self.operations.emit_activity(
+                    activity_type=TaskActivityType.PLAN_UPDATED,
+                    stage=TaskActivityStage.PLANNING,
+                    task_id=plan.active_execution_task_id or plan.root_task_id,
+                    summary="Objective plan snapshot updated.",
+                    user_visible=True,
+                    details={"plan": plan.model_dump(mode="json")},
+                )
             return True
         except Exception as exc:
             self._logger.error("Failed to persist plan %s: %s", plan.plan_id, exc)
@@ -846,10 +867,21 @@ class PlanCoordinator:
             self.objective_state.task_to_objective_id[step_task_id] = step_meta.objective_id
         self.plan_state.plan_step_task_links[step_task_id] = link
         # A plan step works for its root task's person (TaskInfo.owner_person_id).
-        if not self.operations.add_task(
-            step_task, step_header, step_meta,
-            owner_person_id=root_task_info.owner_person_id,
-        ):
+        try:
+            added = bool(
+                self.operations.add_task(
+                    step_task,
+                    step_header,
+                    step_meta,
+                    owner_person_id=root_task_info.owner_person_id,
+                )
+            )
+        except Exception:
+            self.plan_state.task_to_plan_id.pop(step_task_id, None)
+            self.objective_state.task_to_objective_id.pop(step_task_id, None)
+            self.plan_state.plan_step_task_links.pop(step_task_id, None)
+            raise
+        if not added:
             self.plan_state.task_to_plan_id.pop(step_task_id, None)
             self.objective_state.task_to_objective_id.pop(step_task_id, None)
             self.plan_state.plan_step_task_links.pop(step_task_id, None)
@@ -863,8 +895,8 @@ class PlanCoordinator:
         next_step.updated_at = now_ts
         plan.updated_at = now_ts
         plan.related_task_ids = self._related_task_ids_for_plan(plan.plan_id, plan)
-        self._save_plan(plan)
-        self.record_plan_action(
+        self._require_save_plan(plan, context="enqueue_plan_step_task")
+        started_action = self.record_plan_action(
             root_task_info.task.task_id,
             PlanActionType.PLAN_STEP_STARTED,
             f"Started plan step: {next_step.title}",
@@ -877,6 +909,7 @@ class PlanCoordinator:
             agent_id=self.identity.owner_agent_id,
             timestamp=now_ts,
         )
+        self._require_plan_action(plan, started_action, context="enqueue_plan_step_task_started")
         self.operations.append_history_entry(
             step_task_id,
             "Internal plan-step task linked to root plan execution by runtime metadata.",
@@ -1354,15 +1387,20 @@ class PlanCoordinator:
         for entry in list(getattr(original_info.task, "execution_history", None) or []):
             if not written_by_this_task(entry):
                 continue
+            entry_details = entry.details or {}
             if (
                 entry.entry_type == TaskHistoryType.PLAN_EVENT
-                and (entry.details or {}).get("recovery_task_id") == recovery_task_id
+                and entry_details.get("recovery_task_id") == recovery_task_id
+                and entry_details.get("action") == "recovery_result_merged"
             ):
                 return True
         return False
 
-    def _require_save_plan(self, plan: PlanRecord, *, context: str) -> None:
-        if not self._save_plan(plan):
+    def _require_save_plan(
+        self, plan: PlanRecord, *, context: str, emit_activity: bool = True
+    ) -> None:
+        saved = self._save_plan(plan) if emit_activity else self._save_plan(plan, emit_activity=False)
+        if not saved:
             raise RuntimeError(f"Failed to persist plan {plan.plan_id} during {context}.")
 
     def _require_plan_action(
@@ -1642,6 +1680,22 @@ class PlanCoordinator:
             )
             self._require_plan_action(latest, action, context="plan_step_started_sync")
 
+    def _followup_task_exists(self, task_id: str) -> bool:
+        """True only when a follow-up task actually exists (active in memory or archived)."""
+        if self.operations.get_task_info(task_id) is not None:
+            return True
+        return self.operations.get_task_from_db(task_id) is not None
+
+    def _drop_orphan_step_link(self, step_task_id: str) -> None:
+        self.plan_state.plan_step_task_links.pop(step_task_id, None)
+        self.plan_state.task_to_plan_id.pop(step_task_id, None)
+        self.objective_state.task_to_objective_id.pop(step_task_id, None)
+
+    def _drop_orphan_recovery_link(self, recovery_task_id: str) -> None:
+        self.plan_state.recovery_links.pop(recovery_task_id, None)
+        self.plan_state.task_to_plan_id.pop(recovery_task_id, None)
+        self.objective_state.task_to_objective_id.pop(recovery_task_id, None)
+
     def _existing_retry_step_task(
         self,
         plan: PlanRecord,
@@ -1657,7 +1711,7 @@ class PlanCoordinator:
             prior_ids = set(target_step.step_task_ids[:idx])
             later_ids = list(target_step.step_task_ids[idx + 1 :])
 
-        for other in self.plan_state.plan_step_task_links.values():
+        for other in list(self.plan_state.plan_step_task_links.values()):
             if (
                 other.plan_id != link.plan_id
                 or other.step_id != link.step_id
@@ -1666,6 +1720,9 @@ class PlanCoordinator:
             ):
                 continue
             if link.created_at and other.created_at and other.created_at < link.created_at:
+                continue
+            if not self._followup_task_exists(other.step_task_id):
+                self._drop_orphan_step_link(other.step_task_id)
                 continue
             self._sync_existing_step_task_to_plan(
                 plan,
@@ -1702,7 +1759,7 @@ class PlanCoordinator:
     ) -> Optional[str]:
         """Return an already-created next-step task id after ``link`` (snapshot first, plan second)."""
         steps_by_id = {step.step_id: step for step in plan.plan_steps}
-        for other in self.plan_state.plan_step_task_links.values():
+        for other in list(self.plan_state.plan_step_task_links.values()):
             other_step = steps_by_id.get(other.step_id)
             if (
                 other.plan_id != link.plan_id
@@ -1712,6 +1769,9 @@ class PlanCoordinator:
             ):
                 continue
             if link.created_at and other.created_at and other.created_at < link.created_at:
+                continue
+            if not self._followup_task_exists(other.step_task_id):
+                self._drop_orphan_step_link(other.step_task_id)
                 continue
             self._sync_existing_step_task_to_plan(
                 plan,
@@ -1739,12 +1799,15 @@ class PlanCoordinator:
         agent_id: Optional[str],
     ) -> Optional[str]:
         """Return an already-created isolated recovery task id for ``link`` (snapshot first, plan second)."""
-        for rlink in self.plan_state.recovery_links.values():
+        for rlink in list(self.plan_state.recovery_links.values()):
             if (
                 rlink.original_plan_id == link.plan_id
                 and rlink.affected_step_id == link.step_id
                 and rlink.affected_subtask_id == link.step_task_id
             ):
+                if not self._followup_task_exists(rlink.recovery_task_id):
+                    self._drop_orphan_recovery_link(rlink.recovery_task_id)
+                    continue
                 if (
                     self._find_plan_action(
                         plan,
@@ -2507,7 +2570,7 @@ class PlanCoordinator:
                 agent_name=agent_name,
                 agent_id=agent_id,
                 tracks_to_plan=True,
-                details=details,
+                details={"action": "recovery_result_merged", **details},
             )
 
         resumed = False
@@ -2679,9 +2742,18 @@ class PlanCoordinator:
             self.objective_state.task_to_objective_id[recovery_task_id] = original_objective_id
             meta.objective_id = original_objective_id
         self.plan_state.recovery_links[recovery_task_id] = recovery_link
-        if not self.operations.add_task(
-            recovery_task, header, meta, owner_person_id=original_info.owner_person_id
-        ):
+        try:
+            added = bool(
+                self.operations.add_task(
+                    recovery_task, header, meta, owner_person_id=original_info.owner_person_id
+                )
+            )
+        except Exception:
+            self.plan_state.task_to_plan_id.pop(recovery_task_id, None)
+            self.objective_state.task_to_objective_id.pop(recovery_task_id, None)
+            self.plan_state.recovery_links.pop(recovery_task_id, None)
+            raise
+        if not added:
             self.plan_state.task_to_plan_id.pop(recovery_task_id, None)
             self.objective_state.task_to_objective_id.pop(recovery_task_id, None)
             self.plan_state.recovery_links.pop(recovery_task_id, None)
@@ -2704,7 +2776,8 @@ class PlanCoordinator:
             "notify_user": bool(notify_user),
             **(details or {}),
         }
-        self.record_plan_action(
+        plan = self.get_plan(original_plan_id)
+        start_action = self.record_plan_action(
             original_task_id,
             PlanActionType.START_ISOLATED_RECOVERY,
             f"Started isolated recovery: {failure_summary.strip()}",
@@ -2719,6 +2792,7 @@ class PlanCoordinator:
             agent_name=agent_name,
             agent_id=agent_id,
         )
+        self._require_plan_action(plan, start_action, context="start_isolated_recovery_action")
         if notify_user:
             notice = (
                 f"The task hit `{failure_type.strip()}` during execution. "
@@ -2726,7 +2800,7 @@ class PlanCoordinator:
                 "the original task context does not keep growing. You can ask me to stop and return partial "
                 "findings at any time."
             )
-            self.record_plan_action(
+            notice_action = self.record_plan_action(
                 original_task_id,
                 PlanActionType.USER_NOTICE,
                 notice,
@@ -2746,6 +2820,7 @@ class PlanCoordinator:
                 agent_name=agent_name,
                 agent_id=agent_id,
             )
+            self._require_plan_action(plan, notice_action, context="start_isolated_recovery_notice")
         self.operations.append_history_entry(
             recovery_task_id,
             "Isolated recovery task linked to the original task through runtime metadata.",

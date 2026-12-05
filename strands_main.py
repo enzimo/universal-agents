@@ -552,7 +552,11 @@ def _fail_persisted_runtime_task(
     reason: str,
 ) -> dict[str, object]:
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_manager_terminalization import run_fail_task_sync
+    from custom_agents.task_manager_terminalization import (
+        TerminalizationOutcome,
+        run_fail_task_sync,
+    )
+    from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 
     operator_logger = logging.getLogger("TaskRuntimeOperator")
     task_manager = TaskManager(
@@ -633,22 +637,43 @@ def _fail_persisted_runtime_task(
                 owner_agent_id,
             )
 
+    def _operator_fail_or_finish(tid: str, fail_reason: str, *, post_write_event: str) -> TerminalizationOutcome:
+        info = task_manager.get_task_info(tid)
+        if info is not None and info.state in TERMINALIZED_TASK_STATES:
+            # Operator explicitly targeted an already-terminal unarchived task
+            # (e.g. left behind by an earlier version without a record): finish
+            # its terminalization and archive it without an automatic sweep (F10).
+            result = task_manager.finish_task_terminalization(
+                tid,
+                reason=fail_reason,
+                timestamp=now_ts,
+                review_objective=True,
+                spaced_pass=False,
+            )
+            return TerminalizationOutcome(
+                terminalized=result is not None,
+                archived=bool(result and result.archived),
+            )
+        return run_fail_task_sync(
+            task_manager,
+            tid,
+            fail_reason,
+            now_ts,
+            post_write_event=post_write_event,
+        )
+
     for descendant_id in descendant_ids:
         if task_manager.get_task_info(descendant_id) is not None:
-            desc_outcome = run_fail_task_sync(
-                task_manager,
+            desc_outcome = _operator_fail_or_finish(
                 descendant_id,
                 descendant_reason,
-                now_ts,
                 post_write_event="operator_descendant_fail_post_write_error",
             )
             _inspect_operator_outcome(descendant_id, desc_outcome)
 
-    target_outcome = run_fail_task_sync(
-        task_manager,
+    target_outcome = _operator_fail_or_finish(
         resolved_task_id,
         reason,
-        now_ts,
         post_write_event="operator_runtime_fail_post_write_error",
     )
     _inspect_operator_outcome(resolved_task_id, target_outcome)

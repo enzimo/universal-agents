@@ -203,14 +203,28 @@ sides of every action: **the agent side and the person the task works for.**
   activity, objective reviews, or AAR batch schedules, and `completed_tasks`
   remains the final seal. Callers handle post-save errors through
   `custom_agents.task_terminalization_runtime` (with synchronous manager-side
-  helpers in `custom_agents.task_manager_terminalization`) and record
-  `requester_notified` once a failure reply is sent; startup recovery and
-  periodic scheduler passes finish any remaining records (without touching
-  terminal delegated subtasks held by a live parent) and tell the requester at
-  most once. Upgrade note: because `RuntimeSnapshotV3.terminalization_records`
-  is the sole sweep trigger, `FAILED` tasks left unarchived in a runtime
-  snapshot by an earlier version without a `TaskTerminalizationRecord` are not
-  swept or migrated on restart and require manual handling if present.
+  helpers in `custom_agents.task_manager_terminalization`), keep `FAILED` tasks
+  whose requester expects a reply unarchived until `requester_notified` is saved
+  (bounded by the spaced retry limit), and finish archival once the reply is
+  recorded; startup recovery (before re-queuing waiting roots) and periodic
+  scheduler passes send any pending failure replies and finish remaining records
+  without touching terminal delegated subtasks held by a live parent. Workers
+  holding pending records count as holding work for idle/drain exits and
+  orphaned-work takeover, and lease-loss wind-down runs a final finishing pass
+  before exit. Upgrade note: because `RuntimeSnapshotV3.terminalization_records`
+  is the sole sweep trigger, terminal tasks (`failed`, `completed`, `cancelled`)
+  left unarchived by an earlier version without a `TaskTerminalizationRecord`
+  are not swept or migrated automatically on restart. To find them, inspect
+  `active_task_runtime_records` for rows with `section = 'tasks'` in a terminal
+  state that have no matching `section = 'terminalization_records'` row (and are
+  not delegated subtasks listed in `section = 'subtask_to_parent_map'`); to
+  finish and archive one while its owning agent is stopped, run
+  `python strands_main.py --fail-runtime-task <task_id> --owner-agent-id <owner_agent_id>`.
+  Downgrade note: an older binary's `assemble_snapshot` reads only the
+  `MAP_SECTIONS` it knows, so it silently ignores `terminalization_records`
+  rather than rejecting the snapshot, and its next full save deletes those rows;
+  any tasks left unarchived across a rollback then require the same operator
+  command after upgrading again.
 - **Tools follow access:** An agent's available tools are synchronized from its
   grants before model calls; on-request tool groups load into a task on demand
   without granting new authority, and MCP server tools load dynamically rather

@@ -18,21 +18,57 @@ on Pass 1 after the terminal state is already durable, these helpers:
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 import logging
-from typing import Any
+from typing import Any, Collection, Iterator
 
 from custom_agents.custody_loss import custody_moved
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager_terminalization import (
     MIN_SPACED_RETRY_INTERVAL_SECONDS,
     TerminalizationOutcome,
+    _elapsed_seconds,
     saved_as_terminal,
 )
 from custom_messages.enums import ProgressState
+from storage.runtime_custody import RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
+
+
+def _in_flight_failure_replies(agent: Any) -> set[str]:
+    in_flight = getattr(agent, "_in_flight_failure_reply_task_ids", None)
+    if isinstance(in_flight, set):
+        return in_flight
+    return set()
+
+
+@contextmanager
+def failure_reply_in_flight(agent: Any, task_id: str) -> Iterator[None]:
+    """Mark ``task_id`` as currently sending a failure reply so periodic sweeps do not race it."""
+    in_flight = getattr(agent, "_in_flight_failure_reply_task_ids", None)
+    if not isinstance(in_flight, set):
+        in_flight = set()
+        try:
+            setattr(agent, "_in_flight_failure_reply_task_ids", in_flight)
+        except Exception:
+            yield
+            return
+    in_flight.add(task_id)
+    try:
+        yield
+    finally:
+        in_flight.discard(task_id)
+
+
+def _task_left_without_transition(manager: Any, task_id: str) -> bool:
+    """True when a task disappeared from memory and is not in this agent's archive (per-task takeover)."""
+    return (
+        manager.get_task_info(task_id) is None
+        and manager.get_task_from_db(task_id) is None
+    )
 
 
 def is_terminal_requester_notified(manager: Any, task_id: str) -> bool:
@@ -46,20 +82,96 @@ def is_terminal_requester_notified(manager: Any, task_id: str) -> bool:
 
 
 async def mark_requester_notified_best_effort(
-    agent: Any, manager: Any, task_id: str
+    agent: Any,
+    manager: Any,
+    task_id: str,
+    *,
+    finish_archive: bool = True,
+    post_write_event: str | None = None,
+    custody_moved_event: str | None = None,
 ) -> None:
-    """Persist ``requester_notified=True`` when the failed task is still unarchived."""
+    """Persist ``requester_notified=True`` and finish archiving when the failed task is still unarchived."""
     mark = getattr(manager, "mark_terminal_requester_notified", None)
-    if not callable(mark):
+    run_ops = manager.operations_runtime.run
+    if callable(mark):
+        try:
+            await run_ops(mark, task_id)
+        except asyncio.CancelledError:
+            raise
+        except RuntimeCustodyLost as exc:
+            if custody_moved(agent, task_id, exc):
+                if custody_moved_event:
+                    logger.warning(
+                        "Another agent took over a task while marking requester_notified. "
+                        "event=%s task_id=%s agent_id=%s error_type=%s",
+                        custody_moved_event,
+                        task_id,
+                        getattr(agent, "id", "-"),
+                        type(exc).__name__,
+                    )
+                return
+            raise
+        except Exception as exc:  # noqa: BLE001 - notification already sent
+            logger.warning(
+                "Requester was notified for a failed task, but marking requester_notified raised. "
+                "event=terminal_requester_notified_mark_failed task_id=%s agent_id=%s error_type=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                type(exc).__name__,
+            )
+    if not finish_archive:
+        return
+    finish_fn = getattr(manager, "finish_task_terminalization", None)
+    if not callable(finish_fn):
         return
     try:
-        await manager.operations_runtime.run(mark, task_id)
+        if await run_ops(manager.get_task_info, task_id) is None:
+            return
+        result = await run_ops(
+            partial(
+                finish_fn,
+                task_id,
+                spaced_pass=False,
+                defer_archive_until_notified=False,
+            )
+        )
+        if result is not None and not result.archived:
+            if post_write_event:
+                logger.warning(
+                    "Task moved to failed and requester was notified, but archiving failed; retrying once immediately. "
+                    "event=%s task_id=%s agent_id=%s",
+                    post_write_event,
+                    task_id,
+                    getattr(agent, "id", "-"),
+                )
+            await run_ops(
+                partial(
+                    finish_fn,
+                    task_id,
+                    spaced_pass=False,
+                    defer_archive_until_notified=False,
+                )
+            )
     except asyncio.CancelledError:
         raise
-    except Exception as exc:  # noqa: BLE001 - notification already sent
+    except RuntimeCustodyLost as exc:
+        if custody_moved(agent, task_id, exc):
+            if custody_moved_event:
+                logger.warning(
+                    "Another agent took over a task while archiving after requester reply. "
+                    "event=%s task_id=%s agent_id=%s error_type=%s",
+                    custody_moved_event,
+                    task_id,
+                    getattr(agent, "id", "-"),
+                    type(exc).__name__,
+                )
+            return
+        raise
+    except Exception as exc:  # noqa: BLE001 - notification already sent; sweep will retry archive
         logger.warning(
-            "Requester was notified for a failed task, but marking requester_notified raised. "
-            "event=terminal_requester_notified_mark_failed task_id=%s agent_id=%s error_type=%s",
+            "Requester was notified for a failed task, but finishing archive raised; leaving task for sweep. "
+            "event=%s task_id=%s agent_id=%s error_type=%s",
+            post_write_event or "terminal_archive_after_notify_failed",
             task_id,
             getattr(agent, "id", "-"),
             type(exc).__name__,
@@ -79,6 +191,7 @@ async def terminalized_despite_error(
     timestamp: str | None = None,
     review_objective: bool = True,
     finish_if_unarchived: bool = True,
+    defer_archive_until_notified: bool = False,
 ) -> TerminalizationOutcome:
     """Decide whether a terminalization call that raised still persisted ``state``.
 
@@ -88,6 +201,21 @@ async def terminalized_despite_error(
     custody moved to another agent, logs ``custody_moved_event`` and returns
     ``custody_lost=True``. Otherwise re-raises ``error``.
     """
+    if isinstance(error, RuntimeCustodyLost):
+        if custody_moved(agent, task_id, error):
+            logger.warning(
+                "Another agent took over a task this agent tried to move to %s; "
+                "leaving it to that agent without answering. "
+                "event=%s task_id=%s agent_id=%s error_type=%s",
+                state.value,
+                custody_moved_event,
+                task_id,
+                getattr(agent, "id", "-"),
+                type(error).__name__,
+            )
+            return TerminalizationOutcome(terminalized=False, archived=False, custody_lost=True)
+        raise error
+
     run_ops = manager.operations_runtime.run
     if await run_ops(partial(saved_as_terminal, manager), task_id, state):
         logger.warning(
@@ -113,9 +241,25 @@ async def terminalized_despite_error(
                         timestamp=timestamp,
                         review_objective=review_objective,
                         spaced_pass=False,
+                        defer_archive_until_notified=defer_archive_until_notified,
                     )
                 )
             except asyncio.CancelledError:
+                raise
+            except RuntimeCustodyLost as retry_exc:
+                if custody_moved(agent, task_id, retry_exc):
+                    logger.warning(
+                        "Another agent took over a task during immediate terminalization retry; "
+                        "leaving it to that agent without answering. "
+                        "event=%s task_id=%s agent_id=%s error_type=%s",
+                        custody_moved_event,
+                        task_id,
+                        getattr(agent, "id", "-"),
+                        type(retry_exc).__name__,
+                    )
+                    return TerminalizationOutcome(
+                        terminalized=False, archived=False, custody_lost=True
+                    )
                 raise
             except Exception as retry_exc:  # noqa: BLE001 - task is already terminal; sweep will retry
                 logger.warning(
@@ -158,12 +302,42 @@ async def run_fail_task(
     *,
     post_write_event: str,
     custody_moved_event: str,
+    defer_archive_until_notified: bool = True,
+    requester_notified: bool = False,
 ) -> TerminalizationOutcome:
     """Call ``agent.task_manager.fail_task`` with post-save recovery and custody handling."""
     manager = agent.task_manager
+    run_ops = manager.operations_runtime.run
     try:
-        failed = bool(await manager.operations_runtime.run(manager.fail_task, task_id, reason, timestamp))
-        return TerminalizationOutcome(terminalized=failed, archived=failed)
+        failed = bool(
+            await run_ops(
+                partial(
+                    manager.fail_task,
+                    task_id,
+                    reason,
+                    timestamp,
+                    defer_archive_until_notified=defer_archive_until_notified,
+                    requester_notified=requester_notified,
+                )
+            )
+        )
+        if not failed:
+            if await run_ops(partial(_task_left_without_transition, manager), task_id):
+                logger.warning(
+                    "Another agent took over a task while moving it to %s; "
+                    "leaving it to that agent without answering. "
+                    "event=%s task_id=%s agent_id=%s",
+                    ProgressState.FAILED.value,
+                    custody_moved_event,
+                    task_id,
+                    getattr(agent, "id", "-"),
+                )
+                return TerminalizationOutcome(
+                    terminalized=False, archived=False, custody_lost=True
+                )
+            return TerminalizationOutcome(terminalized=False, archived=False)
+        archived = await run_ops(manager.get_task_info, task_id) is None
+        return TerminalizationOutcome(terminalized=True, archived=archived)
     except Exception as exc:
         return await terminalized_despite_error(
             agent,
@@ -175,6 +349,7 @@ async def run_fail_task(
             custody_moved_event=custody_moved_event,
             reason=reason,
             timestamp=timestamp,
+            defer_archive_until_notified=defer_archive_until_notified,
         )
 
 
@@ -190,9 +365,10 @@ async def run_cancel_task(
 ) -> TerminalizationOutcome:
     """Call ``agent.task_manager.cancel_task`` with post-save recovery and custody handling."""
     manager = agent.task_manager
+    run_ops = manager.operations_runtime.run
     try:
         cancelled = bool(
-            await manager.operations_runtime.run(
+            await run_ops(
                 partial(
                     manager.cancel_task,
                     task_id,
@@ -202,7 +378,23 @@ async def run_cancel_task(
                 )
             )
         )
-        return TerminalizationOutcome(terminalized=cancelled, archived=cancelled)
+        if not cancelled:
+            if await run_ops(partial(_task_left_without_transition, manager), task_id):
+                logger.warning(
+                    "Another agent took over a task while moving it to %s; "
+                    "leaving it to that agent without answering. "
+                    "event=%s task_id=%s agent_id=%s",
+                    ProgressState.CANCELLED.value,
+                    custody_moved_event,
+                    task_id,
+                    getattr(agent, "id", "-"),
+                )
+                return TerminalizationOutcome(
+                    terminalized=False, archived=False, custody_lost=True
+                )
+            return TerminalizationOutcome(terminalized=False, archived=False)
+        archived = await run_ops(manager.get_task_info, task_id) is None
+        return TerminalizationOutcome(terminalized=True, archived=archived)
     except Exception as exc:
         return await terminalized_despite_error(
             agent,
@@ -228,11 +420,30 @@ async def run_complete_task(
 ) -> TerminalizationOutcome:
     """Call ``agent.task_manager.complete_task`` with post-save recovery and AAR batch return."""
     manager = agent.task_manager
+    run_ops = manager.operations_runtime.run
     try:
-        batches = await manager.operations_runtime.run(manager.complete_task, task_id, timestamp)
+        batches = await run_ops(manager.complete_task, task_id, timestamp)
+        if not batches and not await run_ops(
+            partial(saved_as_terminal, manager), task_id, ProgressState.COMPLETED
+        ):
+            if await run_ops(partial(_task_left_without_transition, manager), task_id):
+                logger.warning(
+                    "Another agent took over a task while moving it to %s; "
+                    "leaving it to that agent without answering. "
+                    "event=%s task_id=%s agent_id=%s",
+                    ProgressState.COMPLETED.value,
+                    custody_moved_event,
+                    task_id,
+                    getattr(agent, "id", "-"),
+                )
+                return TerminalizationOutcome(
+                    terminalized=False, archived=False, custody_lost=True
+                )
+            return TerminalizationOutcome(terminalized=False, archived=False)
+        archived = await run_ops(manager.get_task_info, task_id) is None
         return TerminalizationOutcome(
             terminalized=True,
-            archived=True,
+            archived=archived,
             aar_batches=tuple(batches or ()),
         )
     except Exception as exc:
@@ -249,16 +460,32 @@ async def run_complete_task(
         )
 
 
-def _pending_failed_notification_candidates(manager: Any) -> list[tuple[Any, str]]:
-    """Collect unarchived FAILED tasks whose requester has not yet been notified (C01, C04)."""
+def _pending_failed_notification_candidates(
+    manager: Any,
+    *,
+    spaced_pass: bool = False,
+    now_ts: str | None = None,
+    exclude_task_ids: Collection[str] = (),
+) -> list[tuple[Any, str]]:
+    """Collect unarchived FAILED tasks whose requester has not yet been notified (C01, C04, F2)."""
     execution_state = getattr(manager, "execution_state", None)
     records = getattr(execution_state, "terminalization_records", None)
     if not isinstance(records, dict):
         return []
+    excluded = set(exclude_task_ids)
     candidates: list[tuple[Any, str]] = []
     for task_id, record in list(records.items()):
+        if task_id in excluded:
+            continue
         if record.terminal_state != ProgressState.FAILED or record.requester_notified:
             continue
+        if spaced_pass and now_ts is not None:
+            anchor = record.last_spaced_attempt_at or record.first_failed_at
+            if (
+                anchor is not None
+                and _elapsed_seconds(anchor, now_ts) < MIN_SPACED_RETRY_INTERVAL_SECONDS
+            ):
+                continue
         task_info = manager.get_task_info(task_id)
         if task_info is None or task_info.state != ProgressState.FAILED:
             continue
@@ -317,11 +544,14 @@ async def finish_unarchived_terminal_tasks(
 ) -> list[Any]:
     """Finish pending terminalizations recorded in ``execution_state.terminalization_records``.
 
+    - When ``notify_failed_requesters=True``, finalizes the conversation turn
+      and notifies each eligible unnotified ``FAILED`` task's requester BEFORE
+      archiving, persisting ``requester_notified=True`` on success so a send
+      error or crash before reply never loses the notification and a crash
+      after persisting the flag never notifies twice (F2, C04).
+    - Keeps unnotified ``FAILED`` tasks unarchived (bounded by spaced retry
+      limits) until their requester reply succeeds.
     - Schedules AAR review batches returned by newly archived ``COMPLETED`` tasks (C03).
-    - When ``notify_failed_requesters=True`` (startup recovery only, never in
-      periodic scheduler passes), finalizes the conversation turn and notifies
-      each unnotified ``FAILED`` task's requester once, then persists
-      ``requester_notified=True`` if the task is still unarchived (C04).
     - Wakes the pending-work drain when ``wake=True`` and any pass ran (e.g. a
       plan-step retry or resumed root task may have been enqueued).
     """
@@ -329,10 +559,70 @@ async def finish_unarchived_terminal_tasks(
     if manager is None or not callable(getattr(manager, "finish_pending_terminalizations", None)):
         return []
     run_ops = manager.operations_runtime.run
+    send_error = getattr(agent, "_send_task_error_response", None)
 
-    notify_candidates: list[tuple[Any, str]] = []
     if notify_failed_requesters:
-        notify_candidates = await run_ops(partial(_pending_failed_notification_candidates, manager))
+        notify_candidates = await run_ops(
+            partial(
+                _pending_failed_notification_candidates,
+                manager,
+                spaced_pass=spaced_pass,
+                now_ts=now_ts,
+                exclude_task_ids=_in_flight_failure_replies(agent),
+            )
+        )
+        finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
+        notify_context = getattr(agent, "_notify_context_after_turn", None)
+        for task_info, reason in notify_candidates:
+            task_id = task_info.task.task_id
+            if callable(finalize_turn):
+                try:
+                    await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
+                    logger.warning(
+                        "Failed to finalize conversation turn for recovered FAILED task. "
+                        "event=recovered_failed_finalize_conversation_error task_id=%s agent_id=%s error_type=%s",
+                        task_id,
+                        getattr(agent, "id", "-"),
+                        type(exc).__name__,
+                    )
+            elif callable(notify_context):
+                # UniversalAgent._finalize_conversation_turn already calls
+                # _notify_context_after_turn; only call it directly when absent (F11).
+                try:
+                    await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
+                    logger.warning(
+                        "Failed to notify context for recovered FAILED task. "
+                        "event=recovered_failed_notify_context_error task_id=%s agent_id=%s error_type=%s",
+                        task_id,
+                        getattr(agent, "id", "-"),
+                        type(exc).__name__,
+                    )
+            if callable(send_error):
+                try:
+                    await send_error(task_info.task, task_info.header, task_info.meta, reason)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - leave unarchived for retry (F2)
+                    logger.warning(
+                        "Failed to notify requester for recovered FAILED task; keeping record for retry. "
+                        "event=recovered_failed_error_response_failed task_id=%s agent_id=%s error_type=%s",
+                        task_id,
+                        getattr(agent, "id", "-"),
+                        type(exc).__name__,
+                    )
+                else:
+                    await mark_requester_notified_best_effort(
+                        agent,
+                        manager,
+                        task_id,
+                        finish_archive=False,
+                    )
 
     results = list(
         await run_ops(
@@ -340,6 +630,7 @@ async def finish_unarchived_terminal_tasks(
                 manager.finish_pending_terminalizations,
                 now_ts=now_ts,
                 spaced_pass=spaced_pass,
+                defer_archive_until_notified=callable(send_error),
             )
         )
     )
@@ -362,54 +653,6 @@ async def finish_unarchived_terminal_tasks(
                         type(exc).__name__,
                     )
 
-    if notify_failed_requesters and notify_candidates:
-        finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
-        notify_context = getattr(agent, "_notify_context_after_turn", None)
-        send_error = getattr(agent, "_send_task_error_response", None)
-        for task_info, reason in notify_candidates:
-            task_id = task_info.task.task_id
-            if callable(finalize_turn):
-                try:
-                    await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
-                    logger.warning(
-                        "Failed to finalize conversation turn for recovered FAILED task. "
-                        "event=recovered_failed_finalize_conversation_error task_id=%s agent_id=%s error_type=%s",
-                        task_id,
-                        getattr(agent, "id", "-"),
-                        type(exc).__name__,
-                    )
-            if callable(notify_context):
-                try:
-                    await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - best-effort startup cleanup
-                    logger.warning(
-                        "Failed to notify context for recovered FAILED task. "
-                        "event=recovered_failed_notify_context_error task_id=%s agent_id=%s error_type=%s",
-                        task_id,
-                        getattr(agent, "id", "-"),
-                        type(exc).__name__,
-                    )
-            if callable(send_error):
-                try:
-                    await send_error(task_info.task, task_info.header, task_info.meta, reason)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - best-effort startup notification
-                    logger.warning(
-                        "Failed to notify requester for recovered FAILED task. "
-                        "event=recovered_failed_error_response_failed task_id=%s agent_id=%s error_type=%s",
-                        task_id,
-                        getattr(agent, "id", "-"),
-                        type(exc).__name__,
-                    )
-                else:
-                    await mark_requester_notified_best_effort(agent, manager, task_id)
-
     if wake and results:
         schedule_pending_work(agent)
     return results
@@ -417,6 +660,7 @@ async def finish_unarchived_terminal_tasks(
 
 __all__ = [
     "TerminalizationOutcome",
+    "failure_reply_in_flight",
     "finish_unarchived_terminal_tasks",
     "is_terminal_requester_notified",
     "mark_requester_notified_best_effort",

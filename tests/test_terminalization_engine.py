@@ -745,3 +745,316 @@ def test_c09_failed_terminal_history_save_leaves_no_record_and_sweep_drops_misma
     assert "t-running" not in mgr.execution_state.terminalization_records
     assert mgr.get_task_info("t-running").state == ProgressState.IN_PROGRESS
     assert "event=terminalization_record_state_mismatch" in caplog.text
+
+
+def test_f9_forced_archive_clears_plan_step_so_woken_root_stays_unstuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9: forced archive of a plan step marks the step failed, clears current/active execution, and keeps root unstuck."""
+    from custom_agents.task_manager_plans import plan_execution_active
+    from custom_messages.enums import ExecutionPlanItemStatus
+
+    mgr = _manager(tmp_path, "f9_force_plan")
+    _add_root(mgr, "root")
+    plan = mgr.activate_plan_execution(
+        "root",
+        steps=[{"title": "S", "objective": "o"}],
+        final_review=False,
+    )
+    assert plan is not None
+    step = plan.plan_steps[0].current_step_task_id
+    assert step is not None
+    mgr.update_main_task_state("root", ProgressState.WAITING, _utc(0))
+
+    monkeypatch.setattr(
+        mgr,
+        "merge_plan_step_result_and_continue",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("deterministic bug in merge")),
+    )
+    with pytest.raises(ValueError, match="deterministic bug in merge"):
+        mgr.fail_task(step, "child failed", _utc(0))
+
+    for i in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS + 1):
+        mgr.finish_pending_terminalizations(
+            now_ts=_utc(i * MIN_SPACED_RETRY_INTERVAL_SECONDS), spaced_pass=True
+        )
+    res = mgr.finish_pending_terminalizations(
+        now_ts=_utc(MIN_FORCE_ARCHIVE_AGE_SECONDS), spaced_pass=True
+    )
+    assert [r.archived for r in res] == [True]
+    assert mgr.get_task_info(step) is None
+    assert mgr.get_task_info("root").state == ProgressState.PARTIAL
+    assert "root" in mgr.task_state.task_queue
+
+    stored_plan = mgr.get_plan(plan.plan_id)
+    assert stored_plan is not None
+    assert stored_plan.plan_steps[0].status == ExecutionPlanItemStatus.BLOCKED
+    assert stored_plan.plan_steps[0].failure_type == "forced_archive_after_merge_failures"
+    assert stored_plan.plan_steps[0].current_step_task_id is None
+    assert stored_plan.active_execution_task_id is None
+    assert mgr.is_plan_execution_root_active("root") is False
+
+    # Root runs a turn and its batch ends: it must NOT bounce back into WAITING!
+    mgr.update_main_task_state("root", ProgressState.IN_PROGRESS, _utc(400))
+    projected = mgr.project_task_state_after_batch(
+        "root", batch_id=None, reason="turn ended", timestamp=_utc(410)
+    )
+    assert projected != ProgressState.WAITING
+
+    # Even if plan store failed to clear active_execution_task_id, plan_execution_active with active_task_ids catches gone step tasks.
+    stored_plan.plan_steps[0].status = ExecutionPlanItemStatus.IN_PROGRESS
+    stored_plan.plan_steps[0].current_step_task_id = step
+    stored_plan.active_execution_task_id = "root"
+    assert plan_execution_active(stored_plan, "root", active_task_ids={"root"}) is False
+
+
+def test_f9_forced_archive_does_not_unstick_parent_waiting_on_human_blocker_subtask_or_already_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9: forced archive leaves parents untouched when they wait on a human blocker, a pending subtask, or were already resumed."""
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+
+    mgr = _manager(tmp_path, "f9_parent_guards")
+
+    # 1. Parent with human_interaction_blocker
+    _add_root(mgr, "root-blocker")
+    plan_b = mgr.activate_plan_execution(
+        "root-blocker", steps=[{"title": "B", "objective": "b"}], final_review=False
+    )
+    assert plan_b is not None
+    step_b = plan_b.plan_steps[0].current_step_task_id
+    assert step_b is not None
+    mgr.update_main_task_state("root-blocker", ProgressState.WAITING, _utc(0))
+    record_human_interaction_blocker(
+        mgr, "root-blocker", {"kind": "timed_wait", "wait_id": "w1", "resume_at": _utc(3600)}
+    )
+
+    # 2. Parent with pending delegated subtask
+    _add_root(mgr, "root-subtask")
+    plan_s = mgr.activate_plan_execution(
+        "root-subtask", steps=[{"title": "S", "objective": "s"}], final_review=False
+    )
+    assert plan_s is not None
+    step_s = plan_s.plan_steps[0].current_step_task_id
+    assert step_s is not None
+    mgr.add_subtask(
+        "root-subtask",
+        Task(task_id="sub-live", parent_task_id="root-subtask", task_type=MessageMetaType.REQUEST, problem_statement="sub"),
+        MessageHeader(from_agent_id="agent-1"),
+        MessageMeta(is_response_requested=True),
+    )
+    mgr.update_main_task_state("root-subtask", ProgressState.WAITING, _utc(0))
+
+    # 3. Parent already resumed for this child on an earlier forced-archive pass (archive had failed)
+    _add_root(mgr, "root-resumed")
+    plan_r = mgr.activate_plan_execution(
+        "root-resumed", steps=[{"title": "R", "objective": "r"}], final_review=False
+    )
+    assert plan_r is not None
+    step_r = plan_r.plan_steps[0].current_step_task_id
+    assert step_r is not None
+    mgr.update_main_task_state("root-resumed", ProgressState.WAITING, _utc(0))
+    mgr.append_history_entry(
+        "root-resumed",
+        "Already resumed earlier.",
+        details={"event": "forced_archive_resumed_waiting_parent", "child_task_id": step_r},
+        timestamp=_utc(1),
+    )
+
+    monkeypatch.setattr(
+        mgr,
+        "merge_plan_step_result_and_continue",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("merge broken")),
+    )
+    for sid in (step_b, step_s, step_r):
+        with pytest.raises(RuntimeError, match="merge broken"):
+            mgr.fail_task(sid, "boom", _utc(0))
+    for i in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS + 1):
+        mgr.finish_pending_terminalizations(
+            now_ts=_utc(i * MIN_SPACED_RETRY_INTERVAL_SECONDS), spaced_pass=True
+        )
+    res = mgr.finish_pending_terminalizations(
+        now_ts=_utc(MIN_FORCE_ARCHIVE_AGE_SECONDS), spaced_pass=True
+    )
+    assert len(res) == 3 and all(r.archived for r in res)
+
+    for parent_id in ("root-blocker", "root-subtask", "root-resumed"):
+        assert mgr.get_task_info(parent_id).state == ProgressState.WAITING
+        assert parent_id not in mgr.task_state.task_queue
+    assert mgr.task_state.human_interaction_blockers.get("root-blocker") is not None
+
+
+@pytest.mark.parametrize(
+    "stop_after",
+    ["history", "activity", "plan_step_merge", "objective_finish", "objective_review", "archive_before_remove"],
+)
+def test_f12_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_after: str
+) -> None:
+    """F12: hard stop right after each effect + restart produces zero duplicate history, retry, review, or activity."""
+    from custom_messages.enums import ObjectiveEventType
+
+    db_path = str(tmp_path / f"f12_restart_{stop_after}.db")
+    mgr1 = TaskManager(db_path=db_path)
+    mgr1.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
+    _add_root(mgr1, "root")
+    objective = mgr1.create_objective(
+        task_id="root",
+        title="Obj",
+        desired_outcome="Done",
+        why="Test F12",
+    )
+    plan = mgr1.activate_plan_execution(
+        "root",
+        steps=[{"title": "Step 1", "objective": "Run"}],
+        final_review=False,
+    )
+    assert plan is not None
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    mgr1.update_main_task_state("root", ProgressState.WAITING, _utc(0))
+
+    class _HardStop(BaseException):
+        pass
+
+    emitted_events: list[dict[str, Any]] = []
+    orig_emit = mgr1._emit_activity
+
+    def spy_emit(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("task_id") == step1 and kwargs.get("activity_type") == TaskActivityType.FAILED:
+            emitted_events.append(dict(kwargs))
+        return orig_emit(*args, **kwargs)
+
+    monkeypatch.setattr(mgr1, "_emit_activity", spy_emit)
+
+    # Stop right BEFORE the effect following `stop_after` (simulating a hard kill after `stop_after` completed).
+    if stop_after == "history":
+        def stop_before_activity(*args: Any, **kwargs: Any) -> Any:
+            raise _HardStop("stopped after history")
+
+        monkeypatch.setattr(mgr1, "_run_activity_effect", stop_before_activity)
+    elif stop_after == "activity":
+        def stop_before_merge(*args: Any, **kwargs: Any) -> Any:
+            raise _HardStop("stopped after activity")
+
+        monkeypatch.setattr(mgr1, "merge_recovery_result_and_resume_original", stop_before_merge)
+    elif stop_after == "plan_step_merge":
+        def stop_before_obj_finish(*args: Any, **kwargs: Any) -> Any:
+            raise _HardStop("stopped after plan_step_merge")
+
+        monkeypatch.setattr(mgr1.objective_work_coordinator, "finish_for_task", stop_before_obj_finish)
+    elif stop_after == "objective_finish":
+        def stop_before_obj_review(*args: Any, **kwargs: Any) -> Any:
+            raise _HardStop("stopped after objective_finish")
+
+        monkeypatch.setattr(mgr1, "review_objective_after_task_terminal", stop_before_obj_review)
+    elif stop_after == "objective_review":
+        def stop_before_archive(*args: Any, **kwargs: Any) -> Any:
+            raise _HardStop("stopped after objective_review")
+
+        monkeypatch.setattr(mgr1.task_archive_repository, "save_completed_task", stop_before_archive)
+    elif stop_after == "archive_before_remove":
+        def stop_before_remove(*args: Any, **kwargs: Any) -> Any:
+            raise _HardStop("stopped after archive write")
+
+        monkeypatch.setattr(mgr1, "remove_task", stop_before_remove)
+
+    with pytest.raises(_HardStop):
+        mgr1.fail_task(step1, "boom", _utc(1))
+
+    # Restart a fresh TaskManager on the same DB.
+    mgr2 = TaskManager(db_path=db_path)
+    mgr2.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
+    orig_emit2 = mgr2._emit_activity
+
+    def spy_emit2(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("task_id") == step1 and kwargs.get("activity_type") == TaskActivityType.FAILED:
+            emitted_events.append(dict(kwargs))
+        return orig_emit2(*args, **kwargs)
+
+    monkeypatch.setattr(mgr2, "_emit_activity", spy_emit2)
+    assert mgr2.restore_runtime_state() is not None
+    mgr2.finish_pending_terminalizations(now_ts=_utc(10), spaced_pass=False)
+
+    assert mgr2.get_task_info(step1) is None
+    archived = mgr2.get_task_from_db(step1)
+    assert archived is not None
+    assert archived["status"] == ProgressState.FAILED
+
+    failed_hist = [
+        e for e in archived["main_task"].execution_history if e.summary == "Task failed: boom"
+    ]
+    assert len(failed_hist) == 1
+    assert len(emitted_events) == 1
+    assert emitted_events[0].get("activity_event_id") == f"activity_terminal_{step1}_failed"
+
+    retry_links = [tid for tid in mgr2.plan_state.plan_step_task_links if tid != step1]
+    assert len(retry_links) == 1
+    stored_plan = mgr2.get_plan(plan.plan_id)
+    assert stored_plan is not None
+    assert len(stored_plan.plan_steps[0].step_task_ids) == 2
+    stored_obj = mgr2.get_objective(objective.objective_id)
+    assert stored_obj is not None
+    reviews = [
+        e
+        for e in stored_obj.event_log
+        if e.event_type == ObjectiveEventType.REVIEW_COMPLETED
+        and (e.task_id == step1 or (e.details or {}).get("terminal_task_id") == step1)
+    ]
+    assert len(reviews) <= 1
+
+
+def test_f12_forced_archive_bound_pins_attempt_count_and_spaced_pass_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F12: pins both halves of the forced-archive bound (E6: >=5 spaced passes, E7: spaced_pass=True only)."""
+    mgr = _manager(tmp_path, "f12_bound")
+    _add_root(mgr, "t-single-spaced")
+    _add_root(mgr, "t-immediate-after-bound")
+
+    monkeypatch.setattr(
+        mgr.objective_work_coordinator,
+        "finish_for_task",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("persistent outage")),
+    )
+    for tid in ("t-single-spaced", "t-immediate-after-bound"):
+        with pytest.raises(RuntimeError, match="persistent outage"):
+            mgr.fail_task(tid, "boom", _utc(0))
+
+    # Case 1 (pins E6): a single spaced pass at +300 s (age >= 300 s, failed_attempts == 1) MUST NOT force-archive.
+    res_one = mgr.finish_task_terminalization(
+        "t-single-spaced", timestamp=_utc(MIN_FORCE_ARCHIVE_AGE_SECONDS), spaced_pass=True
+    )
+    assert res_one is not None and res_one.archived is False
+    assert mgr.execution_state.terminalization_records["t-single-spaced"].failed_attempts == 1
+    assert mgr.get_task_info("t-single-spaced") is not None
+
+    # Case 2 (pins E7): after 5 spaced passes AND >= 300 s, an immediate (spaced_pass=False) call MUST NOT force-archive.
+    for i in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS + 1):
+        r = mgr.finish_task_terminalization(
+            "t-immediate-after-bound",
+            timestamp=_utc(i * MIN_SPACED_RETRY_INTERVAL_SECONDS),
+            spaced_pass=True,
+        )
+        assert r is not None and r.archived is False
+    assert (
+        mgr.execution_state.terminalization_records["t-immediate-after-bound"].failed_attempts
+        == MAX_SPACED_TERMINALIZATION_ATTEMPTS
+    )
+
+    res_immediate = mgr.finish_task_terminalization(
+        "t-immediate-after-bound",
+        timestamp=_utc(MIN_FORCE_ARCHIVE_AGE_SECONDS + 10),
+        spaced_pass=False,
+    )
+    assert res_immediate is not None and res_immediate.archived is False
+    assert mgr.get_task_info("t-immediate-after-bound") is not None
+
+    # Only a spaced_pass=True call after both bounds are met forces archival.
+    res_spaced = mgr.finish_task_terminalization(
+        "t-immediate-after-bound",
+        timestamp=_utc(MIN_FORCE_ARCHIVE_AGE_SECONDS + 20),
+        spaced_pass=True,
+    )
+    assert res_spaced is not None and res_spaced.archived is True
+    assert mgr.get_task_info("t-immediate-after-bound") is None

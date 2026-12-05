@@ -17,6 +17,7 @@ from custom_agents.turn_failure_runtime import settle_failed_turn
 from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_terminalization_runtime import (
+    failure_reply_in_flight,
     mark_requester_notified_best_effort,
     run_fail_task,
 )
@@ -349,23 +350,30 @@ async def _fail_subtask_and_reconcile_parent(
         task_info=parent_task_info,
         task_status=ProgressState.FAILED.value,
     )
-    outcome = await run_fail_task(
-        self,
-        parent_task_id,
-        error_message,
-        now_ts,
-        post_write_event="subtask_failure_parent_fail_post_write_error",
-        custody_moved_event="subtask_failure_parent_custody_moved",
-    )
-    if outcome.custody_lost:
-        return
-    await self._send_task_error_response(
-        parent_task_info.task,
-        parent_task_info.header,
-        parent_task_info.meta,
-        error_message,
-    )
-    await mark_requester_notified_best_effort(self, self.task_manager, parent_task_id)
+    with failure_reply_in_flight(self, parent_task_id):
+        outcome = await run_fail_task(
+            self,
+            parent_task_id,
+            error_message,
+            now_ts,
+            post_write_event="subtask_failure_parent_fail_post_write_error",
+            custody_moved_event="subtask_failure_parent_custody_moved",
+        )
+        if outcome.custody_lost:
+            return
+        await self._send_task_error_response(
+            parent_task_info.task,
+            parent_task_info.header,
+            parent_task_info.meta,
+            error_message,
+        )
+        await mark_requester_notified_best_effort(
+            self,
+            self.task_manager,
+            parent_task_id,
+            post_write_event="subtask_failure_parent_fail_post_write_error",
+            custody_moved_event="subtask_failure_parent_custody_moved",
+        )
 
 
 async def _prepare_local_task_finalization_before_dispatch(
@@ -1114,41 +1122,48 @@ async def _recover_stalled_subtasks(self) -> None:
         )
         self._logger.warning(f"[{self.id}] {error_message} Failing task {task_id}.")
         now_ts = datetime.now(timezone.utc).isoformat()
-        outcome = await run_fail_task(
-            self,
-            task_id,
-            error_message,
-            now_ts,
-            post_write_event="task_query_timeout_fail_post_write_error",
-            custody_moved_event="task_query_timeout_custody_moved",
-        )
-        if outcome.custody_lost:
-            continue
-        await finalize_conversation_turn(
-            conversation_store=self._conversation_store,
-            conversation_compactor=self._conversation_compactor,
-            conversation_artifact_offloader=self._conversation_artifact_offloader,
-            strands_messages=task_strands_messages(task_info.task.task_id),
-            task_manager=self.task_manager,
-            task_info=task_info,
-            task_status=ProgressState.FAILED.value,
-            logger=self._logger,
-            agent_id=self.id,
-            team_id=self.team_id,
-            named_agent_type=self.named_agent_type,
-            summary_generator=self._conversation_summary_generator,
-        )
-        await self._notify_context_after_turn(
-            task_info=task_info,
-            task_status=ProgressState.FAILED.value,
-        )
-        await self._send_task_error_response(
-            task_info.task,
-            task_info.header,
-            task_info.meta,
-            error_message,
-        )
-        await mark_requester_notified_best_effort(self, self.task_manager, task_id)
+        with failure_reply_in_flight(self, task_id):
+            outcome = await run_fail_task(
+                self,
+                task_id,
+                error_message,
+                now_ts,
+                post_write_event="task_query_timeout_fail_post_write_error",
+                custody_moved_event="task_query_timeout_custody_moved",
+            )
+            if outcome.custody_lost:
+                continue
+            await finalize_conversation_turn(
+                conversation_store=self._conversation_store,
+                conversation_compactor=self._conversation_compactor,
+                conversation_artifact_offloader=self._conversation_artifact_offloader,
+                strands_messages=task_strands_messages(task_info.task.task_id),
+                task_manager=self.task_manager,
+                task_info=task_info,
+                task_status=ProgressState.FAILED.value,
+                logger=self._logger,
+                agent_id=self.id,
+                team_id=self.team_id,
+                named_agent_type=self.named_agent_type,
+                summary_generator=self._conversation_summary_generator,
+            )
+            await self._notify_context_after_turn(
+                task_info=task_info,
+                task_status=ProgressState.FAILED.value,
+            )
+            await self._send_task_error_response(
+                task_info.task,
+                task_info.header,
+                task_info.meta,
+                error_message,
+            )
+            await mark_requester_notified_best_effort(
+                self,
+                self.task_manager,
+                task_id,
+                post_write_event="task_query_timeout_fail_post_write_error",
+                custody_moved_event="task_query_timeout_custody_moved",
+            )
         recovered_any = True
 
     from custom_agents.delegation_wake import wake_due_check_backs
