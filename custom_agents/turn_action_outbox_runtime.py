@@ -26,7 +26,7 @@ from custom_agents.conversation_delivery_states import (
     DELIVERY_STATE_NOTIFICATION_QUEUED,
     DELIVERY_STATE_SUPPRESSED,
 )
-from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE, TEAM_ARCHITECT_AGENT_TYPE
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -634,6 +634,21 @@ async def _should_suppress_timer_response_after_notify_user(
     return await _timer_task_already_used_notify_user(self, incoming_content.task_id)
 
 
+def _is_no_reply_parented_task(meta: MessageMeta) -> bool:
+    """Parented runtime tasks whose sender never waits for a subtask reply.
+
+    Includes worker_result reports, manager_review investigations (such as
+    worker interruption reviews), and fire-and-forget memory review tasks.
+    """
+
+    if is_worker_result_report(meta):
+        return True
+    escalation = getattr(meta, "manager_escalation", None)
+    if getattr(escalation, "escalation_type", None) == "manager_review":
+        return True
+    return getattr(meta, "to_named_agent_type", None) == MEM_REVIEW_AGENT_TYPE
+
+
 def _should_suppress_unrequested_agent_response(
     *,
     incoming_content: ContentType,
@@ -642,8 +657,9 @@ def _should_suppress_unrequested_agent_response(
 ) -> bool:
     """Honor no-reply tasks while ordinary delegated work always answers.
 
-    Reports keep source parentage for identity and request lifecycle, without
-    making their sender wait for an acknowledgment.
+    Reports, manager reviews and memory review tasks keep source parentage for
+    identity and request lifecycle, without making their sender wait for an
+    acknowledgment.
     """
     if not (
         isinstance(incoming_content, Task)
@@ -651,7 +667,10 @@ def _should_suppress_unrequested_agent_response(
         and incoming_content.task_type == MessageMetaType.REQUEST
         and outgoing_content.task_type == MessageMetaType.RESPONSE
         and outgoing_content.task_id == incoming_content.task_id
-        and (incoming_content.parent_task_id is None or is_worker_result_report(incoming_meta))
+        and (
+            incoming_content.parent_task_id is None
+            or _is_no_reply_parented_task(incoming_meta)
+        )
     ):
         return False
     return (

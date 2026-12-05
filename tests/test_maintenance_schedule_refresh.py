@@ -266,7 +266,8 @@ def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]
     schedule.next_fire_at = "2026-09-25T12:00:00+00:00"
     world.manager.team_comms.sent.clear()
     assert asyncio.run(enqueue_internal_improvement_job(world.manager, MAINTENANCE_ID, schedule))
-    meta = world.manager.team_comms.sent[0][0].msg_meta.model_copy(deep=True)
+    sent_envelope = world.manager.team_comms.sent[0][0]
+    meta = sent_envelope.msg_meta.model_copy(deep=True)
     meta.requester_type = RequesterType.AGENT_REQUESTER
     meta.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
     tasks = world.tasks
@@ -283,7 +284,9 @@ def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]
         test_task_id=task_id,
         _schedule_store=world.manager._schedule_store,
     )
-    admitted = sign_system_escalation(lead, meta, task_id=task_id)
+    admitted = sign_system_escalation(
+        lead, meta, task_id=task_id, parent_task_id=sent_envelope.msg_content.task_id
+    )
     tasks.add_task(Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(), admitted, owner_person_id=None)
     return admitted, lead
 

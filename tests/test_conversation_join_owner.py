@@ -34,7 +34,7 @@ from types import SimpleNamespace
 import pytest
 
 from access_control.identity import ContextVerifier
-from access_control.ownership import conversation_continuation
+from access_control.ownership import conversation_continuation, request_context_id
 from assistant_gateway.gateway import _knowledge_curation_schedules
 from custom_agents import task_message_runtime
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
@@ -249,14 +249,38 @@ def test_only_the_owner_continues_a_conversation(person, owner, allowed) -> None
 async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins(tmp_path, caplog, signing_keys) -> None:
     agent = _lead(tmp_path)
     store = agent._conversation_store
-    for_ann = context_signer().issue(team_id=ADMISSION_TEAM, person_id=ANN, person_roles=("member",))
-    for_bob = context_signer().issue(team_id=ADMISSION_TEAM, person_id=BOB, person_roles=("member",))
-    for_nobody = context_signer().issue(team_id=ADMISSION_TEAM, person_id=None)
-    await _admit(agent, GatewayContext(canonical_user_id=ANN, task_context=for_ann), task_id="t1", conversation_id="c1")
+
+    def signed_for(person_id: str | None, *, task_id: str, conversation_id: str):
+        task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question")
+        return context_signer().issue(
+            team_id=ADMISSION_TEAM,
+            person_id=person_id,
+            person_roles=("member",) if person_id else (),
+            root_task_id=task.task_id,
+            conversation_id=conversation_id,
+            context_id=request_context_id(task),
+        )
+
+    await _admit(
+        agent,
+        GatewayContext(canonical_user_id=ANN, task_context=signed_for(ANN, task_id="t1", conversation_id="c1")),
+        task_id="t1",
+        conversation_id="c1",
+    )
 
     with caplog.at_level(logging.WARNING, logger=RUNTIME_LOGGER):
-        await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=for_bob), task_id="t2", conversation_id="c1")
-        await _admit(agent, GatewayContext(task_context=for_nobody), task_id="t3", conversation_id="c1")
+        await _admit(
+            agent,
+            GatewayContext(canonical_user_id=BOB, task_context=signed_for(BOB, task_id="t2", conversation_id="c1")),
+            task_id="t2",
+            conversation_id="c1",
+        )
+        await _admit(
+            agent,
+            GatewayContext(task_context=signed_for(None, task_id="t3", conversation_id="c1")),
+            task_id="t3",
+            conversation_id="c1",
+        )
 
     assert agent.task_manager.get_task_info("t2") is None and agent.task_manager.get_task_info("t3") is None
     assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id="c1", start_turn=1, limit=10)] == ["t1"]
@@ -267,7 +291,12 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
     refusals = [content for content in answers if getattr(content, "task_id", None) in {"t2", "t3"}]
     assert len(refusals) == 2 and all("cannot continue it" in content.answer for content in refusals)
 
-    await _admit(agent, GatewayContext(canonical_user_id=ANN, task_context=for_ann), task_id="t4", conversation_id="c1")
+    await _admit(
+        agent,
+        GatewayContext(canonical_user_id=ANN, task_context=signed_for(ANN, task_id="t4", conversation_id="c1")),
+        task_id="t4",
+        conversation_id="c1",
+    )
     assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id="c1", start_turn=1, limit=10)] == ["t1", "t4"]
 
 

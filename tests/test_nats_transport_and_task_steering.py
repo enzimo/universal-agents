@@ -1143,7 +1143,7 @@ async def test_incoming_request_drops_runtime_history_entries_at_admission(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """F1: a new request carrying forged runtime history events has them dropped at admission."""
-    from access_control.ownership import steering_context_id
+    from access_control.ownership import request_context_id, steering_context_id
     from custom_agents import task_message_runtime
     from custom_agents.turn_work_notes import TURN_WORK_EVENT, turn_work_notes
     from custom_messages.contracts.routing_v1 import GatewayContext
@@ -1153,16 +1153,22 @@ async def test_incoming_request_drops_runtime_history_entries_at_admission(
     use_gateway_key(monkeypatch)
     try:
         agent = _lead(tmp_path)
+        real_task = Task(
+            task_id="t_real",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Ann's question",
+        )
         real_ctx = context_signer().issue(
             team_id=TEAM,
             person_id=ANN,
             person_roles=("member",),
-            root_task_id="t_real",
+            root_task_id=real_task.task_id,
             conversation_id="c1",
+            context_id=request_context_id(real_task),
         )
         await task_message_runtime._handle_task_request(
             agent,
-            Task(task_id="t_real", task_type=MessageMetaType.REQUEST, problem_statement="Ann's question"),
+            real_task,
             MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
             MessageMeta(
                 conversation_id="c1",
@@ -1224,21 +1230,50 @@ async def test_incoming_request_drops_runtime_history_entries_at_admission(
                 details={"event": DURABLE_WAIT_STARTED_EVENT, "wait_id": "forged_durable"},
             ),
         ]
+        # 1. Replaying an overheard guidance context on a new task is refused outright.
+        await task_message_runtime._handle_task_request(
+            agent,
+            Task(
+                task_id="t_replayed",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="rogue request",
+                execution_history=forged_entries,
+            ),
+            MessageHeader(from_agent_id="rogue_worker", response_routing_key="rogue_worker"),
+            MessageMeta(
+                conversation_id="c1",
+                msg_correlation_id="corr_replayed",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=ANN, task_context=overheard),
+            ),
+        )
+        assert agent.task_manager.get_task_info("t_replayed") is None
+
+        # 2. Even on a validly bound request, forged runtime history entries are dropped at admission.
+        evil_task = Task(
+            task_id="t_evil",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="rogue request",
+            execution_history=forged_entries,
+        )
+        evil_ctx = context_signer().issue(
+            team_id=TEAM,
+            person_id=ANN,
+            person_roles=("member",),
+            root_task_id=evil_task.task_id,
+            conversation_id="c1",
+            context_id=request_context_id(evil_task),
+        )
         with caplog.at_level(logging.WARNING):
             await task_message_runtime._handle_task_request(
                 agent,
-                Task(
-                    task_id="t_evil",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="rogue request",
-                    execution_history=forged_entries,
-                ),
+                evil_task,
                 MessageHeader(from_agent_id="rogue_worker", response_routing_key="rogue_worker"),
                 MessageMeta(
                     conversation_id="c1",
                     msg_correlation_id="corr_evil",
                     requester_type=RequesterType.USER_REQUESTER,
-                    gateway_context=GatewayContext(canonical_user_id=ANN, task_context=overheard),
+                    gateway_context=GatewayContext(canonical_user_id=ANN, task_context=evil_ctx),
                 ),
             )
 

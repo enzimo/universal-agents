@@ -141,6 +141,8 @@ async def test_third_interruption_cancels_the_task_and_opens_a_review(lead):
     kwargs = lead._handle_task_request.await_args.kwargs
     review, meta = kwargs["task_request"], kwargs["msg_meta"]
     assert review.task_id.startswith(escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
+    assert review.parent_task_id == "t1"
+    assert kwargs["verified_parent_context"] is None
     assert meta.manager_escalation.escalation_type == "manager_review"
     assert meta.manager_escalation.source_task_id == "t1"
     assert meta.manager_escalation.original_requester == "worker_task"

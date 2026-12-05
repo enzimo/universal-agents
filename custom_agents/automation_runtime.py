@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from access_control.ownership import automation_context_id
 from custom_agents.automation_prompt_context import build_automation_prompt_context
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import AutomationMessage
@@ -31,12 +32,6 @@ def _normalized_automation_meta(
         normalized.conversation_id = snapshot_meta.conversation_id
     if normalized.request_timezone is None and snapshot_meta is not None:
         normalized.request_timezone = snapshot_meta.request_timezone
-    if (
-        normalized.gateway_context is None
-        and snapshot_meta is not None
-        and snapshot_meta.gateway_context is not None
-    ):
-        normalized.gateway_context = snapshot_meta.gateway_context.model_copy(deep=True)
     if normalized.followup_to_task_id is None:
         normalized.followup_to_task_id = (
             getattr(snapshot_meta, "followup_to_task_id", None)
@@ -60,7 +55,15 @@ async def handle_automation_message(
         task_type=MessageMetaType.REQUEST,
         problem_statement=build_automation_prompt_context(automation_message),
     )
-    await agent._handle_task_request(task_request, msg_header, normalized_meta)
+    await agent._handle_task_request(
+        task_request,
+        msg_header,
+        normalized_meta,
+        expected_request_binding=(
+            automation_message.automation_id,
+            automation_context_id(automation_message),
+        ),
+    )
 
     task_info = await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_task_info, task_request.task_id

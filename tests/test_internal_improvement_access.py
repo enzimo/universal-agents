@@ -147,6 +147,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     tasks = TaskManager(db_path=str(layout.root / "manager.db"))
     tasks.set_owner_identity("agent-InternalImprovementAgent", "InternalImprovementAgent", TEAM, "InternalImprovementAgent")
     envelope.msg_content.task_id = MAINTENANCE_TASK
+    sign_system_context(
+        envelope.msg_meta,
+        team_id=TEAM,
+        schedule_id=schedule.schedule_id,
+        root_task_id=MAINTENANCE_TASK,
+    )
     tasks.add_task(envelope.msg_content, envelope.msg_header, envelope.msg_meta, owner_person_id=None)
     tasks.add_task(Task(task_id=REVIEW_TASK, task_type=MessageMetaType.REQUEST), MessageHeader(), _member_review_meta(), owner_person_id=None)
     schedules = ScheduleStore(db_path=str(layout.root / "schedules.db"))
@@ -361,7 +367,9 @@ def _team_lead(world, store: ScheduleStore) -> SimpleNamespace:
 def _admit(world, lead, meta: MessageMeta) -> MessageMeta:
     """What the team lead's admission does (task_message_runtime._handle_task_request)."""
 
-    admitted = sign_system_escalation(lead, meta, task_id=ESCALATION_TASK)
+    admitted = sign_system_escalation(
+        lead, meta, task_id=ESCALATION_TASK, parent_task_id=MAINTENANCE_TASK
+    )
     world.tasks.add_task(Task(task_id=ESCALATION_TASK, task_type=MessageMetaType.REQUEST), MessageHeader(), admitted, owner_person_id=None)
     return admitted
 
@@ -431,7 +439,12 @@ def test_an_escalation_is_not_signed_for_anyone_without_a_system_schedule_owner(
     if reason == "schedule_not_system_managed":
         # System work naming a person's own schedule.
         store, escalation = world.schedules, MessageMeta(gateway_context=GatewayContext())
-        sign_system_context(escalation, team_id=TEAM, schedule_id=_person_schedule().schedule_id)
+        sign_system_context(
+            escalation,
+            team_id=TEAM,
+            schedule_id=_person_schedule().schedule_id,
+            root_task_id=MAINTENANCE_TASK,
+        )
         escalation.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
     else:
         store, escalation = _store_with(world, "ownerless", _ownerless_maintenance_schedule()), _escalation(world)
@@ -489,7 +502,12 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
     )
     object.__setattr__(lead, "_schedule_store", store)
     escalation = MessageMeta(gateway_context=GatewayContext(), requester_type=RequesterType.AGENT_REQUESTER)
-    sign_system_context(escalation, team_id="test_team", schedule_id="int_imp_review_test")
+    sign_system_context(
+        escalation,
+        team_id="test_team",
+        schedule_id="int_imp_review_test",
+        root_task_id=parent_task_id or "escalation_1",
+    )
     escalation.gateway_context.canonical_user_id = "mallory"  # forged; ignored
     escalation.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
 

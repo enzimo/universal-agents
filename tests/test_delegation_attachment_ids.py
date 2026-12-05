@@ -449,7 +449,7 @@ async def test_a_step_whose_request_works_for_someone_else_sends_none_of_its_fil
 
 @pytest.mark.asyncio
 async def test_a_plan_step_of_a_job_runs_escalation_works_on_the_escalations_files(
-    tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The lead plans the work a job run's escalation asks for; its steps work on the escalation as on a request.
 
@@ -461,11 +461,63 @@ async def test_a_plan_step_of_a_job_runs_escalation_works_on_the_escalations_fil
     reason=delegated``), and a later step could not see the file Ann sent
     with an answer to the first, though that file was kept on the escalation.
     """
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_agents.task_context_runtime import scheduler_signer
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+    from storage.config import resolve_storage_settings
+    from storage.schedule_occurrences import ensure_occurrence_schema
+    from tests.broker_access_support import use_scheduler_key
 
+    use_scheduler_key(monkeypatch)
     lead, runner = _lead(tmp_path, layout), _worker(tmp_path, layout)
     manager = lead.task_manager
     photo = _upload(layout, "fridge.png")
-    await _admit(runner, task_id="task_run", text="Plan this week's dinners.", attachments=[photo])
+    store = ScheduleStore(
+        storage_settings=resolve_storage_settings(
+            {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "schedules.db")}}
+        )
+    )
+    with store.worker_records._connect() as conn:
+        ensure_occurrence_schema(conn)
+        occ = ScheduleOccurrenceV1(
+            occurrence_id="occ_dinners",
+            schedule_id="sched_dinners",
+            due_at="2026-10-01T00:00:00+00:00",
+            task_id="task_run",
+            team_id=lead.team_id,
+            owner_canonical_user_id=ANN,
+            named_agent_type=WORKER_TYPE,
+            execution_digest="digest_dinners",
+            agent_id=runner.id,
+            claim_token="claim_dinners",
+        )
+        conn.execute(
+            "INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,"
+            "owner_id,agent_id,payload_json) VALUES (?,?,?,?,?,?,?)",
+            (occ.occurrence_id, occ.schedule_id, occ.task_id, occ.team_id, occ.owner_canonical_user_id, occ.agent_id, occ.model_dump_json()),
+        )
+        conn.commit()
+    object.__setattr__(lead, "_schedule_store", store)
+    sched_ctx = scheduler_signer().issue(
+        team_id=lead.team_id,
+        person_id=ANN,
+        person_roles=("member",),
+        schedule_id="sched_dinners",
+        root_task_id="task_run",
+        conversation_id=CONVERSATION,
+    )
+    assert runner.task_manager.add_task(
+        Task(task_id="task_run", task_type=MessageMetaType.REQUEST, problem_statement="Plan this week's dinners.", attachments=[photo]),
+        MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler"),
+        MessageMeta(
+            conversation_id=CONVERSATION,
+            msg_correlation_id="corr_task_run",
+            requester_type=RequesterType.TIMER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ANN, scheduled_job_id="sched_dinners", task_context=sched_ctx),
+        ),
+        owner_person_id=ANN,
+    )
     await _turn(runner, "task_run", [_escalate("needs_specialist_support")])
     sent = _last_sent(runner, Task)
     escalation_id = sent.msg_content.task_id

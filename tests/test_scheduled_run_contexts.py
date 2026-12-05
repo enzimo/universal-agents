@@ -492,26 +492,24 @@ def test_each_heartbeat_item_is_signed_by_the_manager_for_that_item(world) -> No
         return await fire(world, claim(world))
 
     assert asyncio.run(scenario()) == {}
+    runs = queued(world)
     signed = {
         run_context(info).schedule_id: (
             run_context(info).person_id,
             run_context(info).conversation_id,
-            run_context(info).root_task_id,
         )
-        for info in queued(world)
+        for info in runs
     }
-    expected = {}
-    for info in queued(world):
+    assert signed == {item.heartbeat_item_id: (ANN, item.conversation_id) for item in items}
+    for info in runs:
         ctx = run_context(info)
+        assert ctx.root_task_id == info.task.task_id
         assert scheduler_request_access(
             sender=ctx,
             task_id=info.task.task_id,
             conversation_id=info.meta.conversation_id,
             from_permit=False,
         ).allowed
-        expected[ctx.schedule_id] = (ANN, info.meta.conversation_id, info.task.task_id)
-    assert signed == expected
-    assert set(signed) == {item.heartbeat_item_id for item in items}
 
 
 # -- over a live NATS server ------------------------------------------------------------

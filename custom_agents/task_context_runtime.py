@@ -48,6 +48,7 @@ from access_control.identity import (
     ContextVerifier,
     IdentityRejected,
 )
+from access_control.ownership import CONTEXT_NAMES_NO_TASK
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import PersonStanding, SignedTaskContextV1, TaskContextV1
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
@@ -331,19 +332,6 @@ def sign_system_context(
     )
 
 
-def _system_work_context(agent: Any, meta: Any) -> TaskContextV1 | None:
-    """Who the escalation works for, checked like any task (a signed context or a
-    scheduled run identity), when that is system work (no person); else None.
-
-    An unverifiable identity is left alone: the access hook refuses it anyway.
-    """
-
-    from custom_agents.access_runtime import resolve_meta_identity
-
-    context = resolve_meta_identity(agent, meta)
-    return context if context is not None and context.person_id is None else None
-
-
 def _refuse_escalation(reason: str, schedule_id: str | None, task_id: str) -> None:
     logger.warning(
         "An escalation from work for no person was not signed for a person; the team lead's task "
@@ -355,8 +343,8 @@ def _refuse_escalation(reason: str, schedule_id: str | None, task_id: str) -> No
     )
 
 
-def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str) -> tuple[Any, str] | None:
-    """The system-managed schedule the verified context names and its stored owner, or None (logged)."""
+def _lookup_system_schedule_owner(agent: Any, schedule_id: str | None) -> tuple[Any, str] | str:
+    """Return ``(schedule, owner)`` for a system-managed schedule with an owner, else a refusal reason."""
 
     from custom_agents.schedule_management import is_system_managed_schedule
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
@@ -366,17 +354,67 @@ def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str)
     # The owner comes from the authoritative schedule row (applied on load).
     owner = owner_canonical_user_id_for_schedule(schedule) if schedule is not None else None
     if schedule is None:
-        _refuse_escalation("schedule_not_found", schedule_id, task_id)
-    elif not is_system_managed_schedule(schedule):
-        _refuse_escalation("schedule_not_system_managed", schedule_id, task_id)
-    elif not owner:
-        _refuse_escalation("schedule_owner_missing", schedule_id, task_id)
-    else:
-        return schedule, owner
-    return None
+        return "schedule_not_found"
+    if not is_system_managed_schedule(schedule):
+        return "schedule_not_system_managed"
+    if not owner:
+        return "schedule_owner_missing"
+    return schedule, owner
 
 
-def sign_system_escalation(agent: Any, meta: Any, *, task_id: str) -> Any:
+def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str) -> tuple[Any, str] | None:
+    """The system-managed schedule the verified context names and its stored owner, or None (logged)."""
+
+    found = _lookup_system_schedule_owner(agent, schedule_id)
+    if isinstance(found, str):
+        _refuse_escalation(found, schedule_id, task_id)
+        return None
+    return found
+
+
+def validate_system_escalation_source(
+    agent: Any,
+    context: TaskContextV1,
+    *,
+    from_permit: bool,
+    task_id: str,
+    parent_task_id: str | None,
+) -> tuple[Any, str] | str:
+    """Validate an already-verified system-work context before ``sign_system_escalation`` re-signs it.
+
+    Maintenance runs are always signed by the manager with a task-bound
+    ``SignedTaskContextV1`` (``root_task_id == occurrence_id``), never a
+    permit-only ``ScheduleRunIdentityV1``. Refusing permits and unbound or
+    mismatched ``root_task_id`` values ensures a stolen 30-day maintenance
+    permit or replayed system context cannot mint administrator tasks for
+    unknown parents. Returns ``(schedule, owner)`` on success or a refusal
+    reason string.
+    """
+
+    if from_permit:
+        return "permit_not_allowed"
+    if context.issuer != ISSUER_SCHEDULER:
+        return "sender_not_scheduler"
+    if context.person_id is not None:
+        return "system_work_required"
+    if not (context.schedule_id and context.schedule_id.strip()):
+        return "schedule_id_required"
+    expected_root_task_id = parent_task_id if parent_task_id is not None else task_id
+    if not (context.root_task_id and context.root_task_id.strip()):
+        return CONTEXT_NAMES_NO_TASK
+    if not expected_root_task_id or context.root_task_id != expected_root_task_id:
+        return "another_task"
+    return _lookup_system_schedule_owner(agent, context.schedule_id)
+
+
+def sign_system_escalation(
+    agent: Any,
+    meta: Any,
+    *,
+    task_id: str,
+    parent_task_id: str | None = None,
+    verified_identity: Any | None = None,
+) -> Any:
     """Who the team lead's task for an escalation from system work works for.
 
     A maintenance run is system work for no person (``sign_system_context``),
@@ -389,22 +427,53 @@ def sign_system_escalation(agent: Any, meta: Any, *, task_id: str) -> Any:
     schedule (``scheduled_owner_roles``). Nothing the escalation itself says about a
     person is used. Runs only in the manager, which holds the scheduler key.
 
+    Permit-only escalations (``ScheduleRunIdentityV1``) and contexts whose
+    ``root_task_id`` does not match ``parent_task_id`` (or ``task_id`` when
+    parentless) are refused before copying or re-signing anything.
+
     Returns a re-signed copy of ``meta``, or ``meta`` unchanged when this does
-    not apply or is refused (logged): the schedule is missing, not
+    not apply or is refused (logged): the incoming context is a permit, lacks
+    a matching ``root_task_id``, or the schedule is missing, not
     system-managed, has no owner, or there is no signing key.
     """
+
+    from custom_agents.access_runtime import resolve_meta_identity_strict
 
     gateway_context = getattr(meta, "gateway_context", None)
     if not getattr(agent, "is_team_lead", False) or getattr(meta, "manager_escalation", None) is None:
         return meta
-    context = _system_work_context(agent, meta) if gateway_context is not None else None
-    if context is None:
+    if gateway_context is None:
         return meta
-    found = _system_schedule_owner(agent, context.schedule_id, task_id=task_id)
-    signer = _signer_for(context.schedule_id or "") if found is not None else None
-    if found is None or signer is None:
+    resolved = verified_identity
+    if resolved is None:
+        try:
+            resolved = resolve_meta_identity_strict(agent, meta)
+        except RuntimeError as exc:
+            logger.warning(
+                "Could not check whom a message's task works for. event=task_identity_unchecked reason=%s", exc
+            )
+            return meta
+        except (IdentityRejected, ValueError):
+            return meta
+    if resolved is None:
         return meta
-    schedule, owner = found
+    context = resolved.context
+    if context.person_id is not None:
+        return meta
+    validated = validate_system_escalation_source(
+        agent,
+        context,
+        from_permit=resolved.from_permit,
+        task_id=task_id,
+        parent_task_id=parent_task_id,
+    )
+    if isinstance(validated, str):
+        _refuse_escalation(validated, context.schedule_id, task_id)
+        return meta
+    schedule, owner = validated
+    signer = _signer_for(schedule.schedule_id)
+    if signer is None:
+        return meta
     stored_context = getattr(schedule.payload_meta, "gateway_context", None)
     roles = scheduled_owner_roles(
         stored_context, people_directory(agent).person(owner), schedule_id=schedule.schedule_id, system_managed=True
@@ -510,5 +579,6 @@ __all__ = [
     "sign_scheduled_context",
     "sign_system_context",
     "sign_system_escalation",
+    "validate_system_escalation_source",
     "verified_message_context",
 ]

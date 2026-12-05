@@ -467,9 +467,77 @@ async def test_an_answer_to_a_workers_escalation_keeps_its_file_on_the_request_a
 # --- An escalation from work the lead never held ------------------------------------------------
 
 
+async def _admit_worker_job_run(
+    lead: Any,
+    worker: Any,
+    *,
+    tmp_path: Path,
+    task_id: str,
+    text: str,
+) -> None:
+    """Admit a worker-claimed scheduled job run signed by the scheduler and recorded in worker_records."""
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_agents.task_context_runtime import scheduler_signer
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+    from storage.config import resolve_storage_settings
+    from storage.schedule_occurrences import ensure_occurrence_schema
+
+    store = getattr(lead, "_schedule_store", None)
+    if store is None:
+        store = ScheduleStore(
+            storage_settings=resolve_storage_settings(
+                {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "schedules.db")}}
+            )
+        )
+        with store.worker_records._connect() as conn:
+            ensure_occurrence_schema(conn)
+            conn.commit()
+        object.__setattr__(lead, "_schedule_store", store)
+    occ = ScheduleOccurrenceV1(
+        occurrence_id=f"occ_{task_id}",
+        schedule_id="sched_dinners",
+        due_at="2026-10-01T00:00:00+00:00",
+        task_id=task_id,
+        team_id=TEAM,
+        owner_canonical_user_id=ANN,
+        named_agent_type=WORKER_TYPE,
+        execution_digest="digest_dinners",
+        agent_id=worker.id,
+        claim_token=f"claim_{task_id}",
+    )
+    with store.worker_records._connect() as conn:
+        conn.execute(
+            "INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,"
+            "owner_id,agent_id,payload_json) VALUES (?,?,?,?,?,?,?)",
+            (occ.occurrence_id, occ.schedule_id, occ.task_id, occ.team_id, occ.owner_canonical_user_id, occ.agent_id, occ.model_dump_json()),
+        )
+        conn.commit()
+    sched_ctx = scheduler_signer().issue(
+        team_id=TEAM,
+        person_id=ANN,
+        person_roles=("member",),
+        schedule_id="sched_dinners",
+        root_task_id=task_id,
+        conversation_id=CONVERSATION,
+    )
+    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=text)
+    meta = MessageMeta(
+        conversation_id=CONVERSATION,
+        msg_correlation_id=f"corr_{task_id}",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        gateway_context=GatewayContext(
+            canonical_user_id=ANN, scheduled_job_id="sched_dinners", task_context=sched_ctx
+        ),
+    )
+    await task_message_runtime._handle_task_request(
+        worker, task, MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler"), meta
+    )
+
+
 @pytest.mark.asyncio
 async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalation_and_on_the_runs_turn(
-    tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A worker's own top-level task escalates, so the lead holds no task the escalation runs for.
 
@@ -483,11 +551,12 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     covers the gateway's side.
     """
 
+    use_scheduler_key(monkeypatch)
     lead, worker = _lead(tmp_path, layout), _worker(tmp_path, layout)
     lead_turns, worker_turns = _LeadTurns(lead, worker), _WorkerTurns(worker)
     object.__setattr__(lead, "process_llm_interaction", lead_turns)
     object.__setattr__(worker, "process_llm_interaction", worker_turns)
-    await _admit(worker, task_id="task_run", text="Plan this week's dinners.", attachments=[])
+    await _admit_worker_job_run(lead, worker, tmp_path=tmp_path, task_id="task_run", text="Plan this week's dinners.")
     await _turn(worker, "task_run", [_escalate()])
     escalation = _last_sent(worker, Task)
     escalation_id = escalation.msg_content.task_id
@@ -548,7 +617,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
 
 @pytest.mark.asyncio
 async def test_an_answer_to_a_specialists_escalation_for_a_job_runs_escalation_reaches_the_specialist_and_the_run(
-    tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The lead delegates work from a job run's escalation, and the specialist doing it needs the person.
 
@@ -560,6 +629,7 @@ async def test_an_answer_to_a_specialists_escalation_for_a_job_runs_escalation_r
     (``reason=delegated_task``, ``sent_files_root_not_usable reason=delegated``).
     """
 
+    use_scheduler_key(monkeypatch)
     lead, runner = _lead(tmp_path, layout), _worker(tmp_path, layout)
     specialist = _worker(tmp_path, layout, agent_id="worker_2")
     lead_turns, specialist_turns = _LeadTurns(lead, specialist), _WorkerTurns(specialist)
@@ -567,7 +637,7 @@ async def test_an_answer_to_a_specialists_escalation_for_a_job_runs_escalation_r
     object.__setattr__(specialist, "process_llm_interaction", specialist_turns)
     manager = lead.task_manager
     # Ann's job run asks the lead for a specialist.
-    await _admit(runner, task_id="task_run", text="Plan this week's dinners.", attachments=[])
+    await _admit_worker_job_run(lead, runner, tmp_path=tmp_path, task_id="task_run", text="Plan this week's dinners.")
     await _turn(runner, "task_run", [_escalate("needs_specialist_support")])
     sent = _last_sent(runner, Task)
     run_escalation_id = sent.msg_content.task_id
@@ -841,7 +911,7 @@ async def _admit_maintenance_run(worker: Any, task_id: str) -> None:
         requester_type=RequesterType.AGENT_REQUESTER,
         gateway_context=GatewayContext(),
     )
-    sign_system_context(meta, team_id=TEAM, schedule_id="sched_maintenance")
+    sign_system_context(meta, team_id=TEAM, schedule_id="sched_maintenance", root_task_id=task_id)
     task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Weekly maintenance check.")
     await task_message_runtime._handle_task_request(
         worker, task, MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler_response"), meta
