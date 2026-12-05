@@ -1349,9 +1349,26 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
         "send_task_claimed",
         AsyncMock(side_effect=lambda **kw: outbound_claims.append(kw)),
     )
+    from custom_messages.contracts.access_v2 import TaskContextV1
+
     monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
     monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.verified_meta_person_id_async", AsyncMock(return_value="usr_alice"))
+    monkeypatch.setattr(
+        "custom_agents.task_message_runtime.resolve_meta_identity_strict_async",
+        AsyncMock(
+            return_value=TaskContextV1(
+                context_id="ctx_c31",
+                issuer="gateway",
+                issuer_roles=("gateway",),
+                team_id=TEAM,
+                person_id="usr_alice",
+                person_roles=("member",),
+                root_task_id="root_c31",
+                issued_at_utc=clock.now,
+                expires_at_utc=clock.now + timedelta(hours=1),
+            )
+        ),
+    )
 
     # 1. Deliver blocking task.question(help) and non-blocking task.report(worker_result).
     q_signed = sign_durable_frame(
@@ -1817,15 +1834,16 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
     ConversationStore.get_turn_by_task_id and calls finalize_confirmed_pool_root_task."""
 
 
-    from access_control.authority_verifier import AuthorityTokenVerifier
+    from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
     from custom_agents.conversation_store import ConversationStore
     from custom_agents.task_message_runtime import _handle_task_request
+    from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
 
     clock = _FakeClock()
     ids = _build_identities(tmp_path, clock)
     trust = ids["trust"]
-    gw_id = ids["gw"]
+    scheduler_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
     lead_id = ids["lead"]
     w1_id = ids["worker"]
     pool_type = ids["worker_agent_type"]
@@ -1846,6 +1864,7 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
         trust=trust,
         installation=INSTALLATION,
         people=access_repo,
+        clock=clock,
     )
     conv_store = ConversationStore(
         db_path=str(tmp_path / "c33.db"),
@@ -1949,11 +1968,12 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
     monkeypatch.setattr("custom_agents.task_message_runtime.admit_request_files", _fake_admit_files)
 
     auth_tok = root_task_token(
-        gw_id,
+        scheduler_id,
         team=TEAM,
         root_task_id=pool_root_id,
         request_id="req_pool_c33",
         person_ref="p-alice11111111111111111",
+        schedule_id="sched_c33",
         issued=clock.now,
     )
     conf_signed = sign_durable_frame(
@@ -1971,15 +1991,16 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
         authority=auth_tok,
         issued_at=clock.now,
     )
-    assert await bridge2.handle_control_delivery(
-        _make_delivery(
-            trust,
-            conf_signed,
-            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
-            receiver_scope=f"agent:{TEAM}:worker_1",
-            now=clock.now,
-        )
-    ) is ReplayStatus.NEW
+    with use_process_verifier(verifier):
+        assert await bridge2.handle_control_delivery(
+            _make_delivery(
+                trust,
+                conf_signed,
+                receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+                receiver_scope=f"agent:{TEAM}:worker_1",
+                now=clock.now,
+            )
+        ) is ReplayStatus.NEW
 
     # Post-restart confirmation detected missing turn via get_turn_by_task_id and finalized root admission!
     turn = conv_store.get_turn_by_task_id(pool_root_id)

@@ -2291,7 +2291,7 @@ class TeamCustodyRepository:
         replay_admission: Optional[ReplayAdmission] = None,
         build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
-        """Close a queued gateway ``person_request`` row to ``rejected`` when an eligible target refuses it."""
+        """Close a queued custody row to ``rejected`` when an eligible target refuses ``task.request``."""
 
         p = self.dialect.bind
         now_utc = _utc(now)
@@ -2321,8 +2321,6 @@ class TeamCustodyRepository:
 
             if (
                 row.state != STATE_QUEUED
-                or row.origin != "person_request"
-                or row.requester_target != "edge"
                 or not refused_message_id
                 or row.dispatch_message_id != refused_message_id
                 or not sender_agent_id
@@ -2341,7 +2339,7 @@ class TeamCustodyRepository:
                     row,
                     None,
                     status,
-                    refusal_reason="refusal_not_eligible_for_queued_person_request",
+                    refusal_reason="refusal_not_eligible_for_queued_request",
                 )
 
             delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
@@ -2363,7 +2361,7 @@ class TeamCustodyRepository:
             assert updated is not None
             outbox_entry = (
                 insert_outbox_entry_in_tx(conn, self.dialect, build_edge_failure_outbox(updated))
-                if build_edge_failure_outbox is not None
+                if updated.requester_target == "edge" and build_edge_failure_outbox is not None
                 else None
             )
             conn.commit()

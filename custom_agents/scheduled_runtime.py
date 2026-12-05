@@ -657,7 +657,11 @@ async def _prepared_heartbeat_run(
         scheduled_message,
         heartbeat_item_id=item.heartbeat_item_id,
     )
-    assert expected_task_id is not None
+    if expected_task_id is None:
+        raise ValueError(
+            f"Could not derive heartbeat run task_id for schedule {scheduled_message.schedule_id!r} "
+            f"item {item.heartbeat_item_id!r}"
+        )
     task = Task(
         task_id=expected_task_id,
         task_type=MessageMetaType.REQUEST,

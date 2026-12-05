@@ -40,7 +40,7 @@ def expected_scheduled_run_task_id(
             schedule.next_fire_at or schedule.created_at,
         )
         return f"task_{occurrence_id}"
-    if effective_system_schedule_kind(schedule) is SystemScheduleKind.INTERNAL_IMPROVEMENT:
+    if effective_system_schedule_kind(schedule) == SystemScheduleKind.INTERNAL_IMPROVEMENT.value:
         occurrence_key = hashlib.sha256(
             f"{schedule.schedule_id}:{schedule.next_fire_at or 'unknown'}".encode("utf-8")
         ).hexdigest()[:20]
@@ -73,7 +73,11 @@ def prepare_occurrence(
     if not supports_local_worker(schedule) or not (schedule.claim_named_agent_type or schedule.claim_agent_id):
         return None
     occurrence_id = occurrence_identity(schedule.schedule_id, schedule.next_fire_at)
-    expected_task_id = expected_scheduled_run_task_id(schedule) or ("task_" + occurrence_id)
+    expected_task_id = expected_scheduled_run_task_id(schedule)
+    if expected_task_id is None:
+        raise ValueError(
+            f"Could not derive scheduled occurrence task_id for schedule {schedule.schedule_id!r}"
+        )
     binding = agent._schedule_store.worker_records.get_binding(
         schedule.schedule_id, team_id=agent.team_id, active=True
     )

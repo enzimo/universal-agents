@@ -710,7 +710,7 @@ class TeamCustodyService:
         reason: str,
         task_id: str,
     ) -> ReplayStatus:
-        """Close queued ``person_request`` custody when an eligible target refuses ``task.request``."""
+        """Close queued task custody when an eligible target refuses ``task.request``."""
 
         verified = delivery.verified
         raw_sender = verified.frame.issuer.agent
@@ -796,11 +796,14 @@ class TeamCustodyService:
                     sender_is_team_services=True,
                 )
             self._logger.warning(
-                "Closed queued person_request custody after target refusal and notified edge. "
-                "event=team_custody_request_refused_closed team=%s task_id=%s refused_message_id=%s "
-                "sender=%s reason=%s",
+                "Closed queued task custody after target refusal%s. "
+                "event=team_custody_request_refused_closed team=%s task_id=%s origin=%s "
+                "requester_target=%s refused_message_id=%s sender=%s reason=%s",
+                " and notified edge" if result.outbox_entry is not None else "",
                 self._team_id,
                 task_id,
+                result.record.origin,
+                result.record.requester_target,
                 refused_message_id,
                 sender_agent_id or "-",
                 reason,

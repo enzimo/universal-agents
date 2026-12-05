@@ -1847,7 +1847,10 @@ async def _handle_task_request(
         )
     )
     if not context_ok:
-        if protocol1_custody:
+        from_protocol1_receiver = replay_admission is not None or (
+            isinstance(source_queue_name, str) and source_queue_name.startswith("protocol1:")
+        )
+        if from_protocol1_receiver:
             from custom_transport.protocol1.durable_receiver import DeliveryRefused
 
             raise DeliveryRefused("edge_not_allowed", task_id=task_request.task_id)
@@ -1859,6 +1862,30 @@ async def _handle_task_request(
             await self._send_task_error_response(
                 task_request, msg_header, msg_meta, REQUEST_CONTEXT_REJECTED_MESSAGE
             )
+        else:
+            esc = getattr(normalized_meta, "manager_escalation", None)
+            reply_q_id = getattr(esc, "reply_question_id", None) if esc is not None else None
+            reply_worker_id = getattr(esc, "reply_worker_agent_id", None) if esc is not None else None
+            reply_worker_task = getattr(esc, "reply_worker_task_id", None) if esc is not None else None
+            bridge = getattr(self, "_protocol1_work_bridge", None)
+            send_answer = getattr(bridge, "send_task_answer", None)
+            if reply_q_id and reply_worker_id and reply_worker_task and callable(send_answer):
+                try:
+                    await send_answer(
+                        recipient_agent_id=str(reply_worker_id),
+                        question_id=str(reply_q_id),
+                        task_id=str(reply_worker_task),
+                        text=REQUEST_CONTEXT_REJECTED_MESSAGE,
+                    )
+                except Exception:
+                    self._logger.warning(
+                        "Failed to answer refused worker escalation question; dropping deferred escalation. "
+                        "event=task_request_context_rejected_answer_failed agent_id=%s task_id=%s question_id=%s",
+                        getattr(self, "id", "-"),
+                        task_request.task_id,
+                        reply_q_id,
+                        exc_info=True,
+                    )
         return await _record_standalone_replay(replay_ledger, replay_admission)
     # Decision 43: a pool task.request carries no authority token until custody.confirmed.
     # For a top-level pool task (e.g. heartbeat item or memory review), defer conversation
@@ -2010,18 +2037,15 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
         )
     )
     if not context_ok:
-        if (
-            verified_identity is not None
-            and verified_identity.issuer == GATEWAY_ISSUER_ROLE
-            and verified_identity.root_task_id == task_id
-        ) or info.protocol1_origin == "person_request":
-            await self._send_task_error_response(
-                info.task,
-                info.header,
-                info.meta,
-                REQUEST_CONTEXT_REJECTED_MESSAGE,
-                custody_token=info.custody_token,
-            )
+        # This worker is already the confirmed custody holder, so always emit a failed
+        # task.result (copy-first to work.team) to close custody and unblock the requester.
+        await self._send_task_error_response(
+            info.task,
+            info.header,
+            info.meta,
+            REQUEST_CONTEXT_REJECTED_MESSAGE,
+            custody_token=info.custody_token,
+        )
         await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
         return False
     admitted = await _admit_request_turn(
