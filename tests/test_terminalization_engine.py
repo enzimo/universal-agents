@@ -25,6 +25,7 @@ from custom_agents.task_manager_terminalization import (
     MIN_FORCE_ARCHIVE_AGE_SECONDS,
     MIN_SPACED_RETRY_INTERVAL_SECONDS,
     run_fail_task_sync,
+    saved_as_terminal,
 )
 from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -877,7 +878,7 @@ def test_c06_rolled_back_and_refused_transitions_leave_no_record_and_sweep_drops
 def test_c07_archive_effect_skips_duplicate_row_after_takeover_under_new_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C07: if completed_tasks already has a row for (team_id, task_id), re-archiving under a new owner skips insert."""
+    """C07 + C10: takeover skips duplicate archive insert by lineage archive_id and saved_as_terminal stays True."""
     db_path = str(tmp_path / "c07_takeover_archive.db")
     mgr1 = TaskManager(db_path=db_path)
     mgr1.set_owner_identity("agent-1", "Manager 1", "team-c07", TEAM_ARCHITECT_AGENT_TYPE)
@@ -895,8 +896,9 @@ def test_c07_archive_effect_skips_duplicate_row_after_takeover_under_new_owner(
         mgr1.fail_task("t-dup-archive", "boom", _utc(0))
 
     # Archive row already exists under agent-1, while snapshot still holds the unremoved task and record.
-    assert mgr1.task_archive_repository.has_archived_task(
-        task_id="t-dup-archive", team_id="team-c07"
+    assert (
+        mgr1.task_archive_repository.get_archived_task_by_archive_id("agent-1::t-dup-archive")
+        is not None
     )
     rows_before = mgr1.task_archive_repository.list_archived_tasks(
         limit=10, status=None, owner_agent_id=None, include_all_agents=True
@@ -909,6 +911,7 @@ def test_c07_archive_effect_skips_duplicate_row_after_takeover_under_new_owner(
     mgr2.set_owner_identity("agent-2", "Manager 2", "team-c07", TEAM_ARCHITECT_AGENT_TYPE)
     saved_rows = mgr1.runtime_state_store.load_task_runtime_by_owner("agent-1")
     snap = RuntimeSnapshotV3.model_validate_json(saved_rows[0].runtime_state_json)
+    assert snap.terminalization_records["t-dup-archive"].archive_id == "agent-1::t-dup-archive"
     adopted = restore_snapshot_state(
         [SnapshotSource(snapshot=snap, owner_agent_id="agent-1", updated_at=_utc(0))],
         cancelled=set(),
@@ -935,6 +938,109 @@ def test_c07_archive_effect_skips_duplicate_row_after_takeover_under_new_owner(
     )
     assert len(rows_after) == 1
     assert rows_after[0].owner_agent_id == "agent-1"
+    # Adopter that skipped duplicate insert still sees the task as saved terminal via its lineage row.
+    assert saved_as_terminal(mgr2, "t-dup-archive", ProgressState.FAILED) is True
+    assert saved_as_terminal(mgr2, "t-dup-archive", ProgressState.COMPLETED) is False
+
+
+def test_c10_lead_and_worker_both_archive_their_own_copy_of_delegated_task(
+    tmp_path: Path,
+) -> None:
+    """C10: lead archiving its copy of delegated task S must not suppress worker's own archive row."""
+    db_path = str(tmp_path / "c10_cross_agent_archive.db")
+    lead = TaskManager(db_path=db_path)
+    lead.set_owner_identity("lead-1", "Team Lead", "team-c10", TEAM_ARCHITECT_AGENT_TYPE)
+    worker = TaskManager(db_path=db_path)
+    worker.set_owner_identity("worker-1", "Worker", "team-c10", "Researcher")
+
+    _add_root(lead, "S")
+    _add_root(worker, "S")
+
+    assert lead.cancel_task("S", "Stopped by user", _utc(0), review_objective=False) is True
+    assert worker.cancel_task("S", "Stopped by user", _utc(1), review_objective=False) is True
+
+    rows = lead.task_archive_repository.list_archived_tasks(
+        limit=10, status=None, owner_agent_id=None, include_all_agents=True
+    )
+    assert {(r.owner_agent_id, r.task_id) for r in rows} == {("lead-1", "S"), ("worker-1", "S")}
+    assert lead.get_task_from_db("S") is not None
+    assert worker.get_task_from_db("S") is not None
+    assert saved_as_terminal(lead, "S", ProgressState.CANCELLED) is True
+    assert saved_as_terminal(worker, "S", ProgressState.CANCELLED) is True
+
+
+def test_c10_takeover_before_archive_persists_new_archive_id_for_subsequent_takeover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C10: if agent-1 crashes before archive and agent-2 crashes after archive, agent-3 skips duplicate insert."""
+    db_path = str(tmp_path / "c10_three_hop.db")
+    mgr1 = TaskManager(db_path=db_path)
+    mgr1.set_owner_identity("agent-1", "Manager 1", "team-c10", TEAM_ARCHITECT_AGENT_TYPE)
+    _add_root(mgr1, "t-3hop")
+
+    # agent-1 crashes during archive insert (no row written yet).
+    monkeypatch.setattr(
+        mgr1.task_archive_repository,
+        "save_completed_task",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("archive offline")),
+    )
+    with pytest.raises(RuntimeError, match="archive offline"):
+        mgr1.fail_task("t-3hop", "boom", _utc(0))
+
+    # agent-2 adopts from agent-1, updates record.archive_id to agent-2::t-3hop, inserts row,
+    # then crashes before remove_task.
+    mgr2 = TaskManager(db_path=db_path)
+    mgr2.set_owner_identity("agent-2", "Manager 2", "team-c10", TEAM_ARCHITECT_AGENT_TYPE)
+    snap1 = RuntimeSnapshotV3.model_validate_json(
+        mgr1.runtime_state_store.load_task_runtime_by_owner("agent-1")[0].runtime_state_json
+    )
+    adopted1 = restore_snapshot_state(
+        [SnapshotSource(snapshot=snap1, owner_agent_id="agent-1", updated_at=_utc(0))],
+        cancelled=set(),
+        plans_enabled=True,
+        objectives_enabled=True,
+        logger=logging.getLogger("test.c10.hop1"),
+    )
+    merge_adopted_workflow_state(
+        mgr2.runtime_snapshot_coordinator.state, adopted1, plans_enabled=True, objectives_enabled=True
+    )
+
+    class _CrashAfterSecondInsert(BaseException):
+        pass
+
+    monkeypatch.setattr(
+        mgr2,
+        "remove_task",
+        lambda _tid: (_ for _ in ()).throw(_CrashAfterSecondInsert("crash before remove")),
+    )
+    with pytest.raises(_CrashAfterSecondInsert):
+        mgr2.finish_pending_terminalizations(now_ts=_utc(5), spaced_pass=False)
+
+    # agent-3 adopts from agent-2 and sees agent-2::t-3hop already archived -> skips insert.
+    mgr3 = TaskManager(db_path=db_path)
+    mgr3.set_owner_identity("agent-3", "Manager 3", "team-c10", TEAM_ARCHITECT_AGENT_TYPE)
+    snap2 = RuntimeSnapshotV3.model_validate_json(
+        mgr2.runtime_state_store.load_task_runtime_by_owner("agent-2")[0].runtime_state_json
+    )
+    assert snap2.terminalization_records["t-3hop"].archive_id == "agent-2::t-3hop"
+    adopted2 = restore_snapshot_state(
+        [SnapshotSource(snapshot=snap2, owner_agent_id="agent-2", updated_at=_utc(5))],
+        cancelled=set(),
+        plans_enabled=True,
+        objectives_enabled=True,
+        logger=logging.getLogger("test.c10.hop2"),
+    )
+    merge_adopted_workflow_state(
+        mgr3.runtime_snapshot_coordinator.state, adopted2, plans_enabled=True, objectives_enabled=True
+    )
+    results = mgr3.finish_pending_terminalizations(now_ts=_utc(10), spaced_pass=False)
+    assert len(results) == 1 and results[0].archived is True
+    rows = mgr3.task_archive_repository.list_archived_tasks(
+        limit=10, status=None, owner_agent_id=None, include_all_agents=True
+    )
+    assert len(rows) == 1
+    assert rows[0].owner_agent_id == "agent-2"
+    assert saved_as_terminal(mgr3, "t-3hop", ProgressState.FAILED) is True
 
 
 def test_c05_partial_adoption_preserves_pending_terminalization_record_and_archives_on_next_pass(

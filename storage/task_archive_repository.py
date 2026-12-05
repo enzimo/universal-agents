@@ -79,12 +79,10 @@ class TaskArchiveRepository(Protocol):
         owner_canonical_user_id: Optional[str] = None,
     ) -> Optional[ArchivedTaskRecord]: ...
 
-    def has_archived_task(
+    def get_archived_task_by_archive_id(
         self,
-        *,
-        task_id: str,
-        team_id: Optional[str],
-    ) -> bool: ...
+        archive_id: str,
+    ) -> Optional[ArchivedTaskRecord]: ...
 
     def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]: ...
 
@@ -224,31 +222,41 @@ class _RelationalTaskArchiveRepository:
             owner_canonical_user_id=row[6],
         )
 
-    def has_archived_task(
+    def get_archived_task_by_archive_id(
         self,
-        *,
-        task_id: str,
-        team_id: Optional[str],
-    ) -> bool:
-        """Whether ``completed_tasks`` already has a row for ``task_id`` in ``team_id``.
+        archive_id: str,
+    ) -> Optional[ArchivedTaskRecord]:
+        """Look up one exact ``completed_tasks`` row by its primary key ``archive_id``.
 
-        Looks up by ``(team_id, task_id)`` rather than ``archive_id`` so a re-run
-        archive after takeover under a different ``owner_agent_id`` does not insert
-        a second row for the same task.
+        Used by task terminalization to check whether this runtime lineage's own
+        archive row already exists (including after takeover under a new owner)
+        without matching another agent's copy of the same ``task_id``.
         """
+        if not archive_id:
+            return None
         bind = self._dialect.bind
         with self._connect() as conn:
-            if team_id:
-                row = conn.execute(
-                    f"SELECT 1 FROM completed_tasks WHERE task_id = {bind} AND team_id = {bind} LIMIT 1",
-                    (task_id, team_id),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    f"SELECT 1 FROM completed_tasks WHERE task_id = {bind} AND (team_id IS NULL OR team_id = '') LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-        return row is not None
+            row = conn.execute(
+                f"""
+                SELECT task_data, status, timestamp, owner_agent_id, owner_agent_name, team_id,
+                       owner_canonical_user_id
+                FROM completed_tasks
+                WHERE archive_id = {bind}
+                LIMIT 1
+                """,
+                (archive_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return ArchivedTaskRecord(
+            task_json=row[0],
+            status=row[1],
+            timestamp=row[2],
+            owner_agent_id=row[3],
+            owner_agent_name=row[4],
+            team_id=row[5],
+            owner_canonical_user_id=row[6],
+        )
 
 
 class SqliteTaskArchiveRepository(_RelationalTaskArchiveRepository):

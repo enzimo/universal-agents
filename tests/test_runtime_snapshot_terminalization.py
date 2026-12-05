@@ -325,34 +325,38 @@ def test_persist_task_history_logs_mismatched_terminalization_record(
     assert "t-live" not in loaded.terminalization_records
 
 
-def test_has_archived_task_matches_by_team_and_task_id_across_owners(tmp_path) -> None:
+def test_get_archived_task_by_archive_id_is_exact_and_per_agent(tmp_path) -> None:
     from storage.task_archive_repository import SqliteTaskArchiveRepository
 
     repo = SqliteTaskArchiveRepository(str(tmp_path / "archive.db"))
     repo.save_completed_task(
-        archive_id="agent-a::task-1",
+        archive_id="lead-1::task-1",
         task_id="task-1",
-        owner_agent_id="agent-a",
-        owner_agent_name="Lead A",
+        owner_agent_id="lead-1",
+        owner_agent_name="Lead",
         team_id="team-1",
         task_json="{}",
-        status=ProgressState.FAILED.value,
+        status=ProgressState.CANCELLED.value,
         owner_canonical_user_id="person-1",
     )
-    assert repo.has_archived_task(task_id="task-1", team_id="team-1") is True
-    assert repo.has_archived_task(task_id="task-1", team_id="team-2") is False
-    assert repo.has_archived_task(task_id="task-1", team_id=None) is False
-    assert repo.has_archived_task(task_id="task-missing", team_id="team-1") is False
+    lead_row = repo.get_archived_task_by_archive_id("lead-1::task-1")
+    assert lead_row is not None
+    assert lead_row.owner_agent_id == "lead-1"
+    assert lead_row.status == ProgressState.CANCELLED.value
+    # Same task_id under a different agent does not collide.
+    assert repo.get_archived_task_by_archive_id("worker-1::task-1") is None
+    assert repo.get_archived_task_by_archive_id("") is None
 
     repo.save_completed_task(
-        archive_id="agent-b::task-2",
-        task_id="task-2",
-        owner_agent_id="agent-b",
-        owner_agent_name="Lead B",
-        team_id=None,
+        archive_id="worker-1::task-1",
+        task_id="task-1",
+        owner_agent_id="worker-1",
+        owner_agent_name="Worker",
+        team_id="team-1",
         task_json="{}",
-        status=ProgressState.COMPLETED.value,
+        status=ProgressState.CANCELLED.value,
         owner_canonical_user_id="person-1",
     )
-    assert repo.has_archived_task(task_id="task-2", team_id=None) is True
-    assert repo.has_archived_task(task_id="task-2", team_id="team-1") is False
+    worker_row = repo.get_archived_task_by_archive_id("worker-1::task-1")
+    assert worker_row is not None
+    assert worker_row.owner_agent_id == "worker-1"

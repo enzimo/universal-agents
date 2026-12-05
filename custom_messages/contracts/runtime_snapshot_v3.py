@@ -302,6 +302,10 @@ class TaskTerminalizationRecord(SnapshotRecord):
     timestamp: str = ""
     review_objective: bool = True
     objective_id: Optional[str] = None
+    # Exact completed_tasks.archive_id for this runtime lineage (e.g. "<owner>::<task_id>"),
+    # persisted before archive insertion so re-runs and takeovers skip duplicate inserts
+    # without suppressing another agent's own copy of a delegated task.
+    archive_id: Optional[str] = None
     completed_effects: list[TerminalEffect] = Field(default_factory=list)
     failed_attempts: NonnegativeCount = 0
     first_failed_at: Optional[str] = None

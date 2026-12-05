@@ -36,6 +36,7 @@ from storage.runtime_custody import RuntimeCustodyLost
 MIN_SPACED_RETRY_INTERVAL_SECONDS = 30.0
 MAX_SPACED_TERMINALIZATION_ATTEMPTS = 5
 MIN_FORCE_ARCHIVE_AGE_SECONDS = 300.0
+_MAX_REMEMBERED_ARCHIVED_LINEAGE_IDS = 1024
 
 _TERMINAL_ALLOWED_FROM = frozenset(
     {
@@ -77,13 +78,40 @@ class TerminalizationOutcome:
     aar_batches: tuple[Any, ...] = ()
 
 
+def _lineage_archive_id_for_task(manager: Any, task_id: str) -> Optional[str]:
+    """Return the recorded ``archive_id`` for ``task_id``'s runtime lineage, if known."""
+    execution_state = getattr(manager, "execution_state", None)
+    records = getattr(execution_state, "terminalization_records", None)
+    if isinstance(records, dict):
+        record = records.get(task_id)
+        archive_id = getattr(record, "archive_id", None) if record is not None else None
+        if isinstance(archive_id, str) and archive_id:
+            return archive_id
+    remembered = getattr(manager, "_archived_lineage_ids", None)
+    if isinstance(remembered, dict):
+        archive_id = remembered.get(task_id)
+        if isinstance(archive_id, str) and archive_id:
+            return archive_id
+    return None
+
+
 def saved_as_terminal(manager: Any, task_id: str, state: ProgressState) -> bool:
-    """Whether this agent's own records show ``task_id`` in ``state`` (active or archived)."""
+    """Whether this agent's own records (or adopted archive lineage) show ``task_id`` in ``state``."""
     task_info = manager.get_task_info(task_id)
     if task_info is not None:
         return bool(task_info.state == state)
     archived = manager.get_task_from_db(task_id)
-    return archived is not None and archived.get("status") == state
+    if archived is not None and archived.get("status") == state:
+        return True
+    lineage_archive_id = _lineage_archive_id_for_task(manager, task_id)
+    if lineage_archive_id:
+        repo = getattr(manager, "task_archive_repository", None)
+        get_by_archive_id = getattr(repo, "get_archived_task_by_archive_id", None)
+        if callable(get_by_archive_id):
+            lineage_row = get_by_archive_id(lineage_archive_id)
+            if lineage_row is not None and lineage_row.status == state:
+                return True
+    return False
 
 
 def terminalized_despite_error_sync(
@@ -215,6 +243,17 @@ class TaskManagerTerminalizationMixin:
         ..., List[AfterActionReportReviewBatchRecord]
     ]
 
+    def _remember_archived_lineage(self, task_id: str, archive_id: str) -> None:
+        """Remember the archive row id of a task whose archive insert was skipped as already present."""
+        remembered = getattr(self, "_archived_lineage_ids", None)
+        if not isinstance(remembered, dict):
+            remembered = {}
+            self._archived_lineage_ids = remembered
+        remembered.pop(task_id, None)
+        remembered[task_id] = archive_id
+        while len(remembered) > _MAX_REMEMBERED_ARCHIVED_LINEAGE_IDS:
+            remembered.pop(next(iter(remembered)))
+
     def _save_completed_task(self, task_id: str, status: ProgressState | str) -> None:
         """Archive a task to durable storage and remove it from active memory."""
         task_info = self.get_task_info(task_id)
@@ -231,23 +270,39 @@ class TaskManagerTerminalizationMixin:
                 status_label,
                 exc_info=True,
             )
+        record = self.execution_state.terminalization_records.get(task_id)
+        own_archive_id = self._build_archive_id(task_id)
+        lineage_archive_id = record.archive_id if record is not None else None
         try:
-            already_archived = self.task_archive_repository.has_archived_task(
-                task_id=task_id,
-                team_id=self.identity.team_id,
+            existing_lineage_row = (
+                self.task_archive_repository.get_archived_task_by_archive_id(lineage_archive_id)
+                if lineage_archive_id
+                else None
             )
-            if already_archived:
+            if existing_lineage_row is not None and lineage_archive_id:
+                self._remember_archived_lineage(task_id, lineage_archive_id)
                 self._logger.info(
-                    "Task %s already has a completed_tasks row for team %s; skipping duplicate archive insert. "
-                    "event=task_archive_already_present task_id=%s status=%s",
+                    "Task %s already has its lineage completed_tasks row %s; skipping duplicate archive insert. "
+                    "event=task_archive_already_present task_id=%s archive_id=%s status=%s",
                     task_id,
-                    self.identity.team_id,
+                    lineage_archive_id,
                     task_id,
+                    lineage_archive_id,
                     status_label,
                 )
             else:
+                if record is not None and record.archive_id != own_archive_id:
+                    # Persist the exact archive_id this pass will insert before writing to
+                    # completed_tasks so a crash before remove_task lets the next owner find it.
+                    previous_archive_id = record.archive_id
+                    record.archive_id = own_archive_id
+                    try:
+                        self._persist_runtime_state()
+                    except Exception:
+                        record.archive_id = previous_archive_id
+                        raise
                 self.task_archive_repository.save_completed_task(
-                    archive_id=self._build_archive_id(task_id),
+                    archive_id=own_archive_id,
                     task_id=task_id,
                     owner_agent_id=self.identity.owner_agent_id,
                     owner_agent_name=self.identity.owner_agent_name,
@@ -260,6 +315,8 @@ class TaskManagerTerminalizationMixin:
                 self._logger.info(
                     "Task %s gracefully archived to database with status %s.", task_id, status
                 )
+        except RuntimeCustodyLost:
+            raise
         except Exception:
             self._logger.error(
                 "Failed to save task %s to archive repository. "
@@ -1063,6 +1120,7 @@ class TaskManagerTerminalizationMixin:
             timestamp=timestamp,
             review_objective=review_objective,
             objective_id=objective_id,
+            archive_id=self._build_archive_id(task_id),
             turn_finalized=bool(turn_finalized),
             requester_notified=bool(requester_notified),
         )
@@ -1205,6 +1263,7 @@ class TaskManagerTerminalizationMixin:
                 timestamp=now_ts,
                 review_objective=review_objective,
                 objective_id=objective_id,
+                archive_id=self._build_archive_id(task_id),
             )
             self.execution_state.terminalization_records[task_id] = record
         elif reason and not record.reason:

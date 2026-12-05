@@ -2902,6 +2902,18 @@
       "additionalProperties": false,
       "description": "Runtime-owned progress record for a task's terminal effects and archival.\n\nCreated in memory right before the terminal state transition is persisted so\nthe first durable write saves both the terminal state and this record. Serves\nas the sole trigger for startup and periodic sweeps, keeping terminal\ndelegated subtasks (which are not terminalized through fail/cancel/complete)\nuntouched.",
       "properties": {
+        "archive_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Archive Id"
+        },
         "completed_effects": {
           "items": {
             "$ref": "#/$defs/TerminalEffect"
