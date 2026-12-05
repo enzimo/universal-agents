@@ -4951,19 +4951,19 @@ class UniversalAgent(BaseModel):
         return await task_message_runtime._handle_task_request(self, *args, **kwargs)
 
     async def _check_and_process_next_task(self, lane: str = MAIN_LANE):
-        """Start the lane's next queued task; a parallel lane's worker already holds its lane."""
-        if lane != MAIN_LANE:
+        """Start the lane's next queued task; hold ``lane`` unless this task already owns it (B5)."""
+        if self._execution_lanes.owned_by_current_task(lane):
             return await task_message_runtime._check_and_process_next_task(self, lane)
-        if not self._can_continue_pending_work():
+        if lane == MAIN_LANE and not self._can_continue_pending_work():
             return False
         refresh_state = True
         try:
             # Admission must be exclusive before its first storage await. An
             # empty probe must not publish busy/idle transitions that did not
             # happen: they change the agent's record and its status row.
-            async with self._execution_lanes.hold(MAIN_LANE):
+            async with self._execution_lanes.hold(lane):
                 started = await task_message_runtime._check_and_process_next_task(
-                    self, MAIN_LANE
+                    self, lane
                 )
                 refresh_state = started
                 return started
@@ -5434,8 +5434,14 @@ class UniversalAgent(BaseModel):
                 f"(bound: {getattr(work, 'task_id', None)}); wrap its handling in runtime_context.task_work."
             )
         # The turn runs in its task's execution lane; its runner usually holds
-        # it already (custom_agents.execution_lanes).
-        async with self._execution_scope(await lane_of(self, task_id)):
+        # it already (custom_agents.execution_lanes). When nested inside a lane
+        # holder such as run_parallel_lane or _check_and_process_next_task,
+        # still announce busy before model invocation starts (B5).
+        lane = await lane_of(self, task_id)
+        nested_lane = self._execution_lanes.owned_by_current_task(lane)
+        async with self._execution_scope(lane):
+            if nested_lane:
+                await self._announce_execution_state()
             # A fresh turn must reread guidance whose previous turn ended
             # without a durable decision, including failover in this process.
             getattr(self, "_consumed_task_steering_ids", {}).pop(task_id, None)

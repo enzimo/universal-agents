@@ -265,7 +265,9 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
     assert due_at_first_receipt == [0]
     assert repository.get_due_deliveries() == []
 
-    # When the manager client is disconnected, receipts are dropped immediately without sending.
+    # B2: Even when the transport reports disconnected, receipts are still handed to the
+    # protocol 1 work bridge so durable outboxes persist them for retry; a bridge without a
+    # durable outbox that raises GatewayMessageServerReconnecting still logs and does not stall.
     for text in ("four", "five"):
         repository.add_deferred_delivery(
             session_key="session_alpha",
@@ -290,5 +292,5 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
         await disconnected_app.release_due()
 
     assert repository.get_due_deliveries() == []
-    assert disconnected_lead.attempts == 0
+    assert disconnected_lead.attempts == 2
     assert caplog.text.count("event=gateway_delivery_receipt_not_sent") == 2

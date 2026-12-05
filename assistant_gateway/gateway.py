@@ -967,7 +967,14 @@ def _gateway_protocol1_work_bridge(
 
     def _identity_provider() -> Any:
         host = getattr(message_host, "host", None)
-        identity = getattr(host, "identity", None)
+        live = getattr(host, "live", None)
+        identity = getattr(live, "identity", None) if live is not None else None
+        if identity is None and host is not None:
+            # Support test doubles that expose ``host.identity`` directly without ``host.live``.
+            try:
+                identity = getattr(host, "identity", None)
+            except AssertionError:
+                identity = None
         if identity is None or not getattr(message_host, "_joined", False):
             raise GatewayHostUnavailable("The gateway has not joined the installation yet.")
         return identity

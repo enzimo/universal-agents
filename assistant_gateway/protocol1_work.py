@@ -1821,9 +1821,12 @@ class GatewayProtocol1WorkBridge:
         self,
         dispatch: GatewayDeliveryReceiptDispatch,
     ) -> PublishAttemptResult:
-        """Sign and enqueue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12)."""
+        """Sign and durably enqueue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12, B2).
 
-        identity = self._identity_provider()
+        Uses deterministic ``idempotency_key("delivery.receipt", dispatch.receipt_id)`` so retries
+        across transient NATS disconnects and gateway restarts never duplicate the receipt.
+        """
+
         body = build_delivery_receipt_body(
             receipt_id=dispatch.receipt_id,
             delivered_message_id=dispatch.delivered_message_id,
@@ -1832,22 +1835,31 @@ class GatewayProtocol1WorkBridge:
             via=dispatch.via,
             schedule_id=dispatch.schedule_id,
         )
-        audience = {
-            "installation": identity.installation,
-            "team": self.team_id,
-            "target": "team_services",
-            "id": self.team_id,
-        }
-        return await self._outbox.enqueue_and_publish(
+        idem_key = idempotency_key("delivery.receipt", dispatch.receipt_id)
+
+        def _build_entry() -> IdempotentOutboxEntry:
+            identity = self._identity_provider()
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                correlation={
+                    "receipt_id": dispatch.receipt_id,
+                    "task_id": dispatch.task_id,
+                    "conversation_id": dispatch.conversation_id,
+                },
+            )
+
+        return await self._outbox.publish_or_enqueue_idempotent(
             kind="delivery.receipt",
-            team=self.team_id,
-            body=body,
-            audience=audience,
-            correlation={
-                "receipt_id": dispatch.receipt_id,
-                "task_id": dispatch.task_id,
-                "conversation_id": dispatch.conversation_id,
-            },
+            idempotency_key=idem_key,
+            build_entry=_build_entry,
         )
 
     async def send_access_resolved(

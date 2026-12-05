@@ -102,12 +102,13 @@ class GatewayDeferredDeliveryApplication:
         delivery_via: str,
         delivered_at: str,
     ) -> None:
-        """Queue a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12).
+        """Persist and publish a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12, B2).
 
-        If the message server is currently disconnected or refuses the publish
-        while reconnecting, this best-effort receipt is logged and dropped instead
-        of stalling other sessions' deliveries or re-emitting a message the person
-        already received.
+        Always hands the deterministic receipt dispatch to the durable protocol 1 work bridge even
+        while NATS is temporarily disconnected so the signed frame is persisted in the gateway's
+        durable outbox and delivered idempotently on reconnect. If a bridge without a durable
+        outbox still raises ``GatewayMessageServerReconnecting``, log and return without stalling
+        other sessions' deliveries or re-emitting a message the person already received.
         """
 
         del delivered_at
@@ -125,21 +126,23 @@ class GatewayDeferredDeliveryApplication:
                 f"Gateway protocol 1 work bridge is required to send delivery.receipt "
                 f"(receipt_id={dispatch.receipt_id}, task_id={dispatch.task_id})."
             )
-        if self._is_outbound_disconnected():
-            self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
-            return
         try:
-            await self._protocol1_work.send_delivery_receipt(dispatch)
+            result = await self._protocol1_work.send_delivery_receipt(dispatch)
         except GatewayMessageServerReconnecting:
             self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
-
-    def _is_outbound_disconnected(self) -> bool:
-        if hasattr(self._protocol1_work, "connected"):
-            return not bool(getattr(self._protocol1_work, "connected"))
-        manager = self._manager
-        if hasattr(manager, "_runtime") and getattr(manager, "_runtime", None) is None:
-            return False
-        return not bool(getattr(manager, "connected", True))
+            return
+        if result is not None and getattr(result, "published", True) is False:
+            self._logger.info(
+                "A delivery receipt was queued in the durable outbox for retry after reconnect. "
+                "event=gateway_delivery_receipt_queued_for_retry receipt_id=%s task_id=%s "
+                "conversation_id=%s delivery_state=%s delivery_via=%s reason=%s",
+                dispatch.receipt_id,
+                dispatch.task_id,
+                dispatch.conversation_id,
+                delivery_state,
+                delivery_via,
+                getattr(result, "reason", None) or "-",
+            )
 
     def _log_dropped_receipt(
         self,

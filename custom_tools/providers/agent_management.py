@@ -130,6 +130,59 @@ async def _live_statuses(agent: Any, targets: dict[str, str], level: str) -> dic
     return found
 
 
+def _matching_team_view_roster(
+    agent: Any,
+    filters: dict[str, Any],
+    *,
+    team_id: str,
+) -> Optional[list[dict[str, Any]]]:
+    """Return filtered roster entries from the host's ready ``TeamViewReader``, or ``None`` if unavailable (B6)."""
+
+    from custom_agents.agent_requests import process_host
+
+    host = process_host()
+    reader = getattr(host, "team_view_reader", None) if host is not None else None
+    ready = getattr(reader, "ready", None)
+    if reader is None or ready is None or not ready.is_set():
+        return None
+    snap = reader.snapshot()
+    effective_team = team_id or str(getattr(agent, "team_id", "") or "")
+    if effective_team and snap.team != effective_team:
+        return []
+    name_filter = str(filters.get("agent_name", "") or "").lower()
+    type_filter = str(filters.get("named_agent_type", "") or "")
+    exec_filter = filters.get("is_executing")
+    cap_filter = filters.get("has_execution_capacity")
+
+    matched: list[dict[str, Any]] = []
+    for agent_id in sorted(snap.roster):
+        entry = snap.roster[agent_id]
+        if type_filter and entry.agent_type != type_filter:
+            continue
+        if name_filter:
+            candidate_names = f"{entry.display_name or ''} {entry.agent}".lower()
+            if name_filter not in candidate_names:
+                continue
+        if exec_filter is True and entry.availability != "busy":
+            continue
+        if exec_filter is False and entry.availability == "busy":
+            continue
+        if cap_filter is True and entry.availability != "available":
+            continue
+        if cap_filter is False and entry.availability == "available":
+            continue
+        matched.append(
+            {
+                "agent": entry.agent,
+                "display_name": entry.display_name,
+                "agent_type": entry.agent_type,
+                "role": entry.role,
+                "availability": entry.availability,
+            }
+        )
+    return matched
+
+
 @tool
 def query_agent_state(
     agent_name: str = "",
@@ -173,7 +226,7 @@ def query_agent_state(
         return json.dumps({"error": "Agent reference not set"})
 
     agent_state_store = getattr(agent, "_agent_state_store", None)
-    filters = {}
+    filters: dict[str, Any] = {}
     if agent_name:
         filters["agent_name"] = agent_name
     if agent_type:
@@ -195,37 +248,52 @@ def query_agent_state(
 
     try:
         live_requested = live.lower() in ("true", "1", "yes")
+        roster_entries = _matching_team_view_roster(agent, filters, team_id=team_id)
+        if agent_state_store is None:
+            if not (live_requested and target_agent) and roster_entries is None:
+                return json.dumps(
+                    {"error": "AgentStateStore not initialized on this agent."}
+                )
+            results = []
+        else:
+            results = agent_state_store.query(filters)
+
         live_answers: dict[str, Any] = {}
         if live_requested:
             if target_agent:
                 live_targets = [target_agent]
-            elif agent_state_store is None:
-                return json.dumps({"error": "AgentStateStore not initialized on this agent."})
             else:
-                live_targets = [status.self_id for status in agent_state_store.query(filters) if status.self_id]
-            level = "full" if info_level == "full" else "basic"
-            targets = {raw: agent._agent_id_by_name.get(raw, raw) for raw in live_targets}
-            # All at once, within LIVE_STATUS_SECONDS, however many there are (A21).
-            live_answers = _run_agent_coroutine(agent, _live_statuses(agent, targets, level),
-                                                timeout=LIVE_STATUS_SECONDS + CONTROL_WAIT_MARGIN_SECONDS)
-
-        if agent_state_store is None:
-            if live_requested and target_agent:
-                results = []
-            else:
-                return json.dumps(
-                    {"error": "AgentStateStore not initialized on this agent."}
+                seen_targets: set[str] = set()
+                live_targets = []
+                for status in results:
+                    if status.self_id and status.self_id not in seen_targets:
+                        seen_targets.add(status.self_id)
+                        live_targets.append(status.self_id)
+                for roster_item in roster_entries or ():
+                    roster_agent_id = str(roster_item["agent"])
+                    if roster_agent_id and roster_agent_id not in seen_targets:
+                        seen_targets.add(roster_agent_id)
+                        live_targets.append(roster_agent_id)
+            if live_targets:
+                level = "full" if info_level == "full" else "basic"
+                name_map = getattr(agent, "_agent_id_by_name", None) or {}
+                targets = {raw: name_map.get(raw, raw) for raw in live_targets}
+                # All at once, within LIVE_STATUS_SECONDS, however many there are (A21).
+                live_answers = _run_agent_coroutine(
+                    agent,
+                    _live_statuses(agent, targets, level),
+                    timeout=LIVE_STATUS_SECONDS + CONTROL_WAIT_MARGIN_SECONDS,
                 )
-        else:
-            results = agent_state_store.query(filters)
-        return json.dumps(
-            {
-                "returned": len(results),
-                "agents": [r.model_dump(exclude=set(AGENT_STATUS_RUNTIME_ONLY_FIELDS)) for r in results],
-                **({"live_status": live_answers} if live_requested else {}),
-            },
-            default=str,
-        )
+
+        payload: dict[str, Any] = {
+            "returned": len(results),
+            "agents": [r.model_dump(exclude=set(AGENT_STATUS_RUNTIME_ONLY_FIELDS)) for r in results],
+        }
+        if roster_entries is not None:
+            payload["roster"] = roster_entries
+        if live_requested:
+            payload["live_status"] = live_answers
+        return json.dumps(payload, default=str)
     except Exception as e:
         return json.dumps({"error": f"Failed to query AgentStateStore: {e}"})
 
