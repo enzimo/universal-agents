@@ -122,8 +122,8 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
     )
     task_id = request_task.task_id
     assert request_context.root_task_id == task_id
-    # Request context is bound to its message and files.
-    assert request_context.context_id == request_context_id(request_task)
+    # Request context is bound to its message, conversation, and files.
+    assert request_context.context_id == request_context_id(request_task, conversation_id=conversation_id)
     # The lead derives the same id from the message as NATS delivers it.
     wire_frame = json.loads(request_frame.raw.decode("utf-8"))
     wire_body = wire_frame["body"]
@@ -133,7 +133,7 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         problem_statement=str(wire_body.get("instructions") or ""),
         attachments=decode_protocol1_attachments(wire_body.get("attachments")),
     )
-    assert request_context_id(wire_request_task) == request_context.context_id
+    assert request_context_id(wire_request_task, conversation_id=request_work.get("conversation_id")) == request_context.context_id
 
     # What the team lead decides for the request's files, from the message as it arrives.
     person = request_context.person_id
@@ -143,7 +143,7 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         conversation_id=conversation_id,
         message_conversation_id=request_work.get("conversation_id"),
         person_id=person,
-        message_context_id=request_context_id(wire_request_task),
+        message_context_id=request_context_id(wire_request_task, conversation_id=request_work.get("conversation_id")),
     ).allowed
     # The request's own context reused with a different message or different file is refused.
     other_file = request_task.attachments[0].model_copy(update={"attachment_id": "att_bobs"})
@@ -153,6 +153,9 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         conversation_id=conversation_id,
         message_conversation_id=request_work.get("conversation_id"),
         person_id=person,
-        message_context_id=request_context_id(request_task.model_copy(update={"attachments": [other_file]})),
+        message_context_id=request_context_id(
+            request_task.model_copy(update={"attachments": [other_file]}),
+            conversation_id=conversation_id,
+        ),
     )
     assert (reused.allowed, reused.reason) == (False, "context_not_for_message")

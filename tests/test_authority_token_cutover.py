@@ -688,8 +688,8 @@ def test_bootstrap_only_lead_host_admission_fetches_gateway_cert_on_demand_c12(
     monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
     monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
 
-    token = _gw_token(root_task_id="task_lead_boot", request_id="message_context_lead_boot")
     task = Task(task_id="task_lead_boot", task_type=MessageMetaType.REQUEST, problem_statement="hello")
+    token = _gw_token(root_task_id="task_lead_boot", request_id=request_context_id(task))
     meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id="usr_alice", task_context=token))
 
     # Align verifier clock with fixture timestamp.

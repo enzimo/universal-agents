@@ -241,6 +241,10 @@ class UnknownPersonRefError(RuntimeError):
     """A verified authority token's ``person_ref`` did not match any active team person."""
 
 
+class TaskRequestBindingError(ValueError):
+    """Raised when a protocol 1 ``task.request`` violates top-level identity or sender-origin invariants."""
+
+
 @dataclass(frozen=True)
 class DecodedProtocol1TaskRequest:
     """Decoded agent-side representation of a verified protocol 1 ``task.request`` frame."""
@@ -416,11 +420,35 @@ def decode_task_request_envelope(
     origin = str(work.get("origin") or "person_request")
     root_task_id = str(work.get("root_task_id") or task_id)
     parent_task_id = _optional_str(work, "parent_task_id")
+    if parent_task_id is None and task_id != root_task_id:
+        raise TaskRequestBindingError(
+            f"Top-level task.request task_id {task_id!r} must match work.root_task_id {root_task_id!r}"
+        )
     objective_id = _optional_str(work, "objective_id")
     reply_target, reply_id = _parse_work_reply_to(work)
     delivery_ref = _optional_str(work, "delivery_ref")
-    if origin == "person_request" and (reply_target != "edge" or not delivery_ref):
-        raise ValueError("person_request task.request requires reply_to.target=='edge' and delivery_ref")
+    if origin == "person_request":
+        sender_roles = (
+            frozenset(verified.certificate.roles) if verified.certificate is not None else frozenset()
+        )
+        if "gateway" not in sender_roles:
+            raise TaskRequestBindingError(
+                "person_request task.request requires a gateway-certified sender"
+            )
+        if reply_target != "edge" or not delivery_ref:
+            raise ValueError("person_request task.request requires reply_to.target=='edge' and delivery_ref")
+        if not from_pool:
+            auth_cert = getattr(verified.authority, "certificate", None) if verified.authority is not None else None
+            auth_roles = frozenset(getattr(auth_cert, "roles", ()) or ()) if auth_cert is not None else frozenset()
+            auth_bound_type = (
+                getattr(getattr(verified.authority.token, "bound_to", None), "type", None)
+                if verified.authority is not None
+                else None
+            )
+            if "gateway" not in auth_roles or auth_bound_type != "root_task":
+                raise TaskRequestBindingError(
+                    "person_request task.request requires a gateway-signed root_task authority token"
+                )
 
     delivery_mode = str(work.get("delivery_mode") or DELIVERY_MODE_INTERACTIVE)
     conversation_id = _optional_str(work, "conversation_id")
@@ -2062,6 +2090,16 @@ class AgentProtocol1WorkBridge:
                 stored_at=delivery.stored_at,
                 from_pool=from_pool,
             )
+        except TaskRequestBindingError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 task.request because its top-level binding or sender origin was invalid. "
+                "event=agent_task_request_binding_refused agent_id=%s task_id=%s message_id=%s error=%s",
+                self.agent_id,
+                task_id or "-",
+                delivery.verified.frame.message_id,
+                exc,
+            )
+            raise DeliveryRefused("edge_not_allowed", task_id=task_id or None) from exc
         except (ValueError, UnknownPersonRefError) as exc:
             self._logger.warning(
                 "Agent refused protocol 1 task.request because its work context or person could not be admitted. "
@@ -6316,13 +6354,15 @@ def build_agent_protocol1_work_bridge(
                 info is not None
                 and info.task.parent_task_id is None
                 and info.protocol1_origin != "system_work"
-                and getattr(agent, "_conversation_store", None) is not None
             ):
-                get_turn = getattr(agent._conversation_store, "get_turn_by_task_id", None)
+                conv_store = getattr(agent, "_conversation_store", None)
+                get_turn = getattr(conv_store, "get_turn_by_task_id", None) if conv_store is not None else None
                 if callable(get_turn):
                     existing = await _run_task_manager_op(agent.task_manager, get_turn, tid)
                     if existing is None:
                         needs_root_finalize = True
+                elif info.awaiting_custody:
+                    needs_root_finalize = True
         if needs_root_finalize:
             finalize_confirmed_pool_root_task = _resolve_pool_root_finalizer()
             ok = await finalize_confirmed_pool_root_task(agent, tid)

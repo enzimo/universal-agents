@@ -97,7 +97,7 @@ class GatewayAutomatedSubmissionApplication:
             task_type=MessageMetaType.REQUEST,
             problem_statement=request.instruction.strip(),
         )
-        context_id = request_context_id(task)
+        context_id = request_context_id(task, conversation_id=session.conversation_id)
         try:
             gateway_context = self._request_context.build_gateway_context(
                 session_key=session.session_key,

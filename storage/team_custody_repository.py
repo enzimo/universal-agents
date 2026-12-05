@@ -2276,6 +2276,99 @@ class TeamCustodyRepository:
             conn.commit()
             return CustodyTransitionResult(True, updated, None, status)
 
+    def record_task_request_refused(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        refused_message_id: str,
+        sender_agent_id: Optional[str],
+        sender_roles: frozenset[str],
+        sender_agent_types: frozenset[str],
+        sender_agent_type: Optional[str],
+        sender_session_role: Optional[str],
+        now: datetime,
+        replay_admission: Optional[ReplayAdmission] = None,
+        build_edge_failure_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+    ) -> CustodyTransitionResult:
+        """Close a queued gateway ``person_request`` row to ``rejected`` when an eligible target refuses it."""
+
+        p = self.dialect.bind
+        now_utc = _utc(now)
+        now_text = _iso_utc(now_utc)
+
+        with self._connect() as conn:
+            conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is None:
+                conn.rollback()
+                return CustodyTransitionResult(
+                    False,
+                    None,
+                    None,
+                    ReplayStatus.NEW,
+                    refusal_code="task_unknown",
+                    refusal_reason="task_request_copy_not_recorded",
+                )
+
+            if replay_admission is not None:
+                status = record_replay(conn, self.dialect, replay_admission)
+                if status is not ReplayStatus.NEW:
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, status)
+            else:
+                status = ReplayStatus.NEW
+
+            if (
+                row.state != STATE_QUEUED
+                or row.origin != "person_request"
+                or row.requester_target != "edge"
+                or not refused_message_id
+                or row.dispatch_message_id != refused_message_id
+                or not sender_agent_id
+                or not _claimant_matches_target(
+                    row,
+                    claimant_agent_id=sender_agent_id,
+                    claimant_agent_type=sender_agent_type,
+                    claimant_roles=sender_roles,
+                    claimant_agent_types=sender_agent_types,
+                    claimant_session_role=sender_session_role,
+                )
+            ):
+                conn.commit()
+                return CustodyTransitionResult(
+                    False,
+                    row,
+                    None,
+                    status,
+                    refusal_reason="refusal_not_eligible_for_queued_person_request",
+                )
+
+            delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+            conn.execute(
+                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                    SET state = {p},
+                        progress_state = 'abandoned',
+                        authority_token_json = NULL,
+                        custody_sequence = custody_sequence + 1,
+                        team_view_sequence = team_view_sequence + 1,
+                        team_view_dirty = 1,
+                        team_view_delete_after = {p},
+                        ended_at = {p},
+                        updated_at = {p}
+                    WHERE team_id = {p} AND task_id = {p}""",
+                (STATE_REJECTED, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
+            )
+            updated = self._select_one(conn, team_id, task_id)
+            assert updated is not None
+            outbox_entry = (
+                insert_outbox_entry_in_tx(conn, self.dialect, build_edge_failure_outbox(updated))
+                if build_edge_failure_outbox is not None
+                else None
+            )
+            conn.commit()
+            return CustodyTransitionResult(True, updated, outbox_entry, status)
+
     def record_task_handback_copy(
         self,
         *,

@@ -369,6 +369,53 @@ async def ensure_meta_issuer_known(agent: Any, meta: Any) -> bool:
     return await access.verifier.ensure_issuer_known(raw)
 
 
+def resolve_meta_identity_strict(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> TaskContextV1 | None:
+    """Strictly verify a message's signed identity without downgrading invalid tokens to ownerless work.
+
+    Returns ``None`` only when ``meta.gateway_context`` carries neither
+    ``task_context`` nor ``schedule_run``. When either is present, verifies it
+    through ``resolve_task_identity`` (preserving ``valid_at`` / ``reached_at``
+    so JetStream redelivery after expiry still checks against ``stored_at``)
+    and propagates ``IdentityRejected`` / ``ValueError`` / ``RuntimeError``.
+    """
+
+    gateway_context = getattr(meta, "gateway_context", None)
+    if gateway_context is None or (
+        getattr(gateway_context, "task_context", None) is None
+        and getattr(gateway_context, "schedule_run", None) is None
+    ):
+        _report_person_claim(agent, meta, verified_person_id=None, unverified_reason="missing_context")
+        return None
+    identity = _resolve_meta(runtime_access(agent), meta, valid_at=valid_at, reached_at=reached_at)
+    _report_person_claim(agent, meta, verified_person_id=identity.person_id, context_id=identity.context_id)
+    return identity
+
+
+async def resolve_meta_identity_strict_async(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> TaskContextV1 | None:
+    """Async strict admission helper: fetches missing issuer trust records once, then verifies strictly."""
+
+    await ensure_meta_issuer_known(agent, meta)
+    return await asyncio.to_thread(
+        resolve_meta_identity_strict,
+        agent,
+        meta,
+        valid_at=valid_at,
+        reached_at=reached_at,
+    )
+
+
 async def verified_meta_person_id_async(
     agent: Any,
     meta: Any,
@@ -1027,6 +1074,8 @@ __all__ = [
     "send_access_notice",
     "send_runtime_notice_once",
     "resolve_meta_identity",
+    "resolve_meta_identity_strict",
+    "resolve_meta_identity_strict_async",
     "step_tool_call_id",
     "task_access",
     "task_person",

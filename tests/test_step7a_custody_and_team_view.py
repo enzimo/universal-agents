@@ -2218,6 +2218,7 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
                     "origin": "delegation",
                     "reply_to": {"target": "agent", "id": "lead_1"},
                     "root_task_id": "task_c13_root",
+                    "parent_task_id": "task_c13_root",
                     "topology": "hub_and_spoke",
                 },
                 "instructions": "Reject me",

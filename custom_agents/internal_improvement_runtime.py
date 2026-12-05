@@ -519,8 +519,13 @@ async def enqueue_internal_improvement_job(
 
     python_sentence = await prune_python_envs_for_maintenance(agent, schedule_id)
     schedules_sentence = await check_schedules_for_maintenance(agent, schedule_id)
+    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
     task = scheduled_message.payload.model_copy(deep=True)
-    occurrence_id = operational_id(INTERNAL_IMPROVEMENT_ID_PREFIX, occurrence_key)
+    occurrence_id = (
+        expected_scheduled_run_task_id(scheduled_message)
+        or operational_id(INTERNAL_IMPROVEMENT_ID_PREFIX, occurrence_key)
+    )
     task.task_id = occurrence_id
     task.parent_task_id = None
     memory_json = (

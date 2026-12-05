@@ -316,6 +316,27 @@ async def _open_investigation(
         problem_statement=_instructions(streak) + "\n\n" + json.dumps(evidence, indent=2, default=str),
     )
     gateway_context = getattr(handed_back.meta, "gateway_context", None)
+    had_per_task_context = bool(
+        gateway_context is not None
+        and getattr(gateway_context, "task_context", None) is not None
+        and getattr(gateway_context, "schedule_run", None) is None
+    )
+    review_gateway_context = None
+    if gateway_context is not None:
+        existing_schedule_run = getattr(gateway_context, "schedule_run", None)
+        cleaned_schedule_run = (
+            existing_schedule_run.model_copy(update={"conversation_id": None})
+            if existing_schedule_run is not None
+            else None
+        )
+        review_gateway_context = gateway_context.model_copy(
+            update={
+                "scheduled_job_id": None,
+                "task_context": None,
+                "schedule_run": cleaned_schedule_run,
+            },
+            deep=True,
+        )
     meta = MessageMeta(
         from_agent_name=getattr(agent, "name", None),
         requester_type=RequesterType.AGENT_REQUESTER,
@@ -323,11 +344,7 @@ async def _open_investigation(
         # Same owner and channel for notify_user, but not the user's conversation
         # (the evidence is internal) and not the schedule's job id (the review
         # must not look like a run of that schedule to the overlap guard).
-        gateway_context=(
-            gateway_context.model_copy(update={"scheduled_job_id": None}, deep=True)
-            if gateway_context
-            else None
-        ),
+        gateway_context=review_gateway_context,
         manager_escalation=ManagerEscalationContext(
             escalation_type="manager_review",
             source_task_id=handed_back.task_id,
@@ -339,6 +356,16 @@ async def _open_investigation(
             ),
         ),
     )
+    if had_per_task_context:
+        from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
+        from custom_agents.task_context_runtime import sign_for_maintenance_owner
+
+        meta = sign_for_maintenance_owner(
+            agent,
+            meta,
+            task_id=review_id,
+            maintenance_schedule_id=internal_improvement_schedule_id(str(agent.team_id)),
+        )
     header = MessageHeader(
         from_agent_id=agent.id, to_routing_path=agent.id, agent_signature=""
     )

@@ -50,9 +50,22 @@ from custom_agents.message_routing import (
 )
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.runtime_budget_policy import runtime_pause_identity
+from access_control.authority_verifier import IdentityRejected
+from access_control.ownership import (
+    OwnershipDecision,
+    scheduler_request_access,
+    task_request_access,
+)
 from custom_agents.access_runtime import (
     ensure_meta_issuer_known,
-    verified_meta_person_id_async,
+    resolve_meta_identity_strict_async,
+)
+from custom_messages.contracts.access_v2 import TaskContextV1
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+from custom_messages.wire.authority_bindings import (
+    GATEWAY_ISSUER_ROLE,
+    SCHEDULER_ISSUER_ROLE,
 )
 from custom_agents.task_context_runtime import sign_system_escalation
 from custom_agents.provider_error_runtime import (
@@ -1580,6 +1593,148 @@ async def _record_standalone_replay(replay_ledger: Any, replay_admission: Any) -
     return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
 
+REQUEST_CONTEXT_REJECTED_MESSAGE = (
+    "This request could not be verified and was not started. "
+    "Please send it again; if this keeps happening, check that the gateway and agent runtime are on matching versions."
+)
+
+
+def _log_task_request_context_rejected(
+    agent: Any,
+    task_request: Task,
+    meta: MessageMeta,
+    *,
+    reason: str,
+    issuer: Optional[str] = None,
+    verified_person_id: Optional[str] = None,
+    root_task_id: Optional[str] = None,
+) -> None:
+    claimed_person_id = getattr(getattr(meta, "gateway_context", None), "canonical_user_id", None)
+    agent._logger.warning(
+        "Refused task request because its signed context failed admission checks. "
+        "event=task_request_context_rejected agent_id=%s task_id=%s parent_task_id=%s "
+        "reason=%s issuer=%s claimed_person_id=%s verified_person_id=%s root_task_id=%s "
+        "conversation_id=%s",
+        getattr(agent, "id", "-"),
+        task_request.task_id,
+        task_request.parent_task_id or "-",
+        reason,
+        issuer or "-",
+        claimed_person_id or "-",
+        verified_person_id or "-",
+        root_task_id or "-",
+        getattr(meta, "conversation_id", None) or "-",
+    )
+
+
+async def _verify_task_request_context(
+    self: Any,
+    task_request: Task,
+    normalized_meta: MessageMeta,
+    *,
+    message_stored_at: Optional[datetime],
+    protocol1_custody: bool,
+    protocol1_origin: Optional[str],
+    from_pool: bool,
+) -> tuple[bool, Optional[str], Optional[TaskContextV1], Optional[str]]:
+    """Verify signed identity and top-level request binding at admission.
+
+    Returns ``(allowed, owner_person_id, verified_identity, rejection_reason)``.
+    Never silently downgrades an invalid, expired, revoked, or mismatched
+    signed context to ownerless work.
+    """
+
+    gw = getattr(normalized_meta, "gateway_context", None)
+    has_identity_material = bool(
+        gw is not None
+        and (
+            getattr(gw, "task_context", None) is not None
+            or getattr(gw, "schedule_run", None) is not None
+        )
+    )
+    # Decision 43: a pool task.request carries no authority token until custody.confirmed.
+    if protocol1_custody and from_pool and not has_identity_material:
+        return True, None, None, None
+
+    try:
+        identity = await resolve_meta_identity_strict_async(
+            self,
+            normalized_meta,
+            valid_at=message_stored_at,
+            reached_at=message_stored_at,
+        )
+    except (IdentityRejected, ValueError, RuntimeError) as exc:
+        reason = str(getattr(exc, "code", None) or exc or "invalid_context")
+        _log_task_request_context_rejected(
+            self,
+            task_request,
+            normalized_meta,
+            reason=reason,
+        )
+        return False, None, None, reason
+
+    if identity is None:
+        if protocol1_custody and protocol1_origin in {"person_request", "schedule_run"}:
+            reason = (
+                "gateway_context_required"
+                if protocol1_origin == "person_request"
+                else "scheduler_context_required"
+            )
+            _log_task_request_context_rejected(
+                self,
+                task_request,
+                normalized_meta,
+                reason=reason,
+            )
+            return False, None, None, reason
+        return True, None, None, None
+
+    if task_request.parent_task_id is None:
+        from_permit = bool(gw is not None and getattr(gw, "schedule_run", None) is not None)
+        conversation_id = getattr(normalized_meta, "conversation_id", None)
+        if protocol1_custody and protocol1_origin == "person_request":
+            decision = task_request_access(
+                sender=identity,
+                task=task_request,
+                conversation_id=conversation_id,
+            )
+        elif protocol1_custody and protocol1_origin == "schedule_run":
+            decision = scheduler_request_access(
+                sender=identity,
+                task_id=task_request.task_id,
+                conversation_id=conversation_id,
+                from_permit=from_permit,
+            )
+        elif identity.issuer == GATEWAY_ISSUER_ROLE:
+            decision = task_request_access(
+                sender=identity,
+                task=task_request,
+                conversation_id=conversation_id,
+            )
+        elif identity.issuer == SCHEDULER_ISSUER_ROLE:
+            decision = scheduler_request_access(
+                sender=identity,
+                task_id=task_request.task_id,
+                conversation_id=conversation_id,
+                from_permit=from_permit,
+            )
+        else:
+            decision = OwnershipDecision(False, "unsupported_context_issuer")
+        if not decision.allowed:
+            _log_task_request_context_rejected(
+                self,
+                task_request,
+                normalized_meta,
+                reason=decision.reason,
+                issuer=identity.issuer,
+                verified_person_id=identity.person_id,
+                root_task_id=identity.root_task_id,
+            )
+            return False, None, identity, decision.reason
+
+    return True, identity.person_id, identity, None
+
+
 async def _handle_task_request(
     self,
     task_request: Task,
@@ -1636,6 +1791,10 @@ async def _handle_task_request(
                 else ReplayStatus.CONFLICT
             )
 
+    # Keep the incoming Task untouched for top-level request binding checks so
+    # injected runtime-only fields (including forged files entries) are caught
+    # before stripping runtime-owned history entries on unsigned tasks.
+    raw_task_request = task_request
     # Files entries are this runtime's own records (conversation_attachments).
     task_request = without_incoming_files_entries(task_request)
 
@@ -1674,13 +1833,33 @@ async def _handle_task_request(
     )
     # Decided once, at admission, from verified identity only: fetch any missing
     # issuer certificate or stale revocations once on the host loop (C12), then
-    # verify against the JetStream stored timestamp (Decision 52).
-    owner_person_id = await verified_meta_person_id_async(
-        self,
-        normalized_meta,
-        valid_at=message_stored_at,
-        reached_at=message_stored_at,
+    # verify strictly against the JetStream stored timestamp (Decision 52) and
+    # enforce top-level task/scheduler binding without silent downgrade.
+    context_ok, owner_person_id, verified_identity, _rejection_reason = (
+        await _verify_task_request_context(
+            self,
+            raw_task_request,
+            normalized_meta,
+            message_stored_at=message_stored_at,
+            protocol1_custody=protocol1_custody,
+            protocol1_origin=protocol1_origin,
+            from_pool=from_pool,
+        )
     )
+    if not context_ok:
+        if protocol1_custody:
+            from custom_transport.protocol1.durable_receiver import DeliveryRefused
+
+            raise DeliveryRefused("edge_not_allowed", task_id=task_request.task_id)
+        if (
+            verified_identity is not None
+            and verified_identity.issuer == GATEWAY_ISSUER_ROLE
+            and verified_identity.root_task_id == task_request.task_id
+        ):
+            await self._send_task_error_response(
+                task_request, msg_header, msg_meta, REQUEST_CONTEXT_REJECTED_MESSAGE
+            )
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     # Decision 43: a pool task.request carries no authority token until custody.confirmed.
     # For a top-level pool task (e.g. heartbeat item or memory review), defer conversation
     # ownership/file admission until custody.confirmed delivers the verified authority token.
@@ -1691,6 +1870,7 @@ async def _handle_task_request(
         and owner_person_id is None
         and protocol1_origin != "system_work"
     )
+    received_request_attachments: Optional[list[UserTaskAttachment]] = None
     if task_request.parent_task_id is None and not defer_pool_root_turn_admission:
         admitted_request = await _admit_request_turn(
             self,
@@ -1703,7 +1883,7 @@ async def _handle_task_request(
         )
         if admitted_request is None:
             return await _record_standalone_replay(replay_ledger, replay_admission)
-        task_request, normalized_meta = admitted_request
+        task_request, normalized_meta, received_request_attachments = admitted_request
 
     replay_status_box: list[Any] = []
     if protocol1_custody and awaiting_custody:
@@ -1731,6 +1911,7 @@ async def _handle_task_request(
                 awaiting_custody_since=awaiting_since,
                 protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
                 protocol1_origin=protocol1_origin if protocol1_custody else None,
+                received_request_attachments=received_request_attachments,
             )
             replay_status_box.append(status)
             return bool(added)
@@ -1747,6 +1928,7 @@ async def _handle_task_request(
             awaiting_custody_since=awaiting_since,
             protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
             protocol1_origin=protocol1_origin if protocol1_custody else None,
+            received_request_attachments=received_request_attachments,
         )
 
     admitted = await _admit_with_custody(
@@ -1809,24 +1991,52 @@ async def _handle_task_request(
 
 
 async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
-    """Finish deferred conversation/file admission for a Decision 43 root pool task after ``custody.confirmed``."""
+    """Finish deferred binding and conversation/file admission for a Decision 43 root pool task after ``custody.confirmed``."""
 
     info = await self.task_manager.operations_runtime.run(self.task_manager.get_task_info, task_id)
     if info is None or info.task.parent_task_id is not None:
         return True
+    stored_at = getattr(info.header, "stored_at", None)
+    clean_request = Task.model_validate(info.task.model_dump(include=HANDBACK_REQUEST_FIELDS))
+    context_ok, verified_owner, verified_identity, _rejection_reason = (
+        await _verify_task_request_context(
+            self,
+            clean_request,
+            info.meta,
+            message_stored_at=stored_at,
+            protocol1_custody=bool(info.protocol1_custody),
+            protocol1_origin=info.protocol1_origin,
+            from_pool=False,
+        )
+    )
+    if not context_ok:
+        if (
+            verified_identity is not None
+            and verified_identity.issuer == GATEWAY_ISSUER_ROLE
+            and verified_identity.root_task_id == task_id
+        ) or info.protocol1_origin == "person_request":
+            await self._send_task_error_response(
+                info.task,
+                info.header,
+                info.meta,
+                REQUEST_CONTEXT_REJECTED_MESSAGE,
+                custody_token=info.custody_token,
+            )
+        await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
+        return False
     admitted = await _admit_request_turn(
         self,
         info.task,
         info.header,
         info.meta,
         info.meta,
-        info.owner_person_id,
-        message_stored_at=getattr(info.header, "stored_at", None),
+        verified_owner,
+        message_stored_at=stored_at,
     )
     if admitted is None:
         await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
         return False
-    updated_task, updated_meta = admitted
+    updated_task, updated_meta, received_attachments = admitted
 
     def _apply_admitted_root() -> None:
         current = self.task_manager.get_task_info(task_id)
@@ -1834,6 +2044,9 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
             return
         current.task = updated_task
         current.meta = updated_meta
+        current.owner_person_id = verified_owner
+        if received_attachments is not None:
+            current.received_request_attachments = received_attachments
         self.task_manager._persist_runtime_state()
         if getattr(updated_meta, "conversation_id", None):
             record_task_conversation_history(
@@ -1856,8 +2069,8 @@ async def _admit_request_turn(
     owner_person_id: Optional[str],
     *,
     message_stored_at: Optional[datetime] = None,
-) -> Optional[tuple[Task, MessageMeta]]:
-    """A top-level request with the files admission keeps, and its meta once its turn is recorded.
+) -> Optional[tuple[Task, MessageMeta, Optional[list[UserTaskAttachment]]]]:
+    """A top-level request with the files admission keeps, its meta once its turn is recorded, and original attachments when any were dropped.
 
     The files go through the one admission rule
     (``conversation_attachments.admit_request_files``) in a thread, because
@@ -1871,6 +2084,7 @@ async def _admit_request_turn(
     here with an error response.
     """
 
+    original_attachments = list(task_request.attachments or [])
     request_files = await asyncio.to_thread(
         admit_request_files,
         task_request,
@@ -1882,6 +2096,7 @@ async def _admit_request_turn(
         valid_at=message_stored_at,
         reached_at=message_stored_at,
     )
+    received_attachments = original_attachments if request_files.not_kept > 0 else None
 
     def join_conversation() -> Any:
         return ensure_task_conversation_context(
@@ -1908,7 +2123,7 @@ async def _admit_request_turn(
         self._logger.warning(f"[{self.id}] Rejecting task {task_request.task_id}: {exc}")
         await self._send_task_error_response(task_request, msg_header, msg_meta, str(exc))
         return None
-    return request_files.task, meta
+    return request_files.task, meta, received_attachments
 
 
 @staticmethod

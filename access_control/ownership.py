@@ -70,6 +70,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
+from pydantic_core import PydanticUndefined
+
 from access_control.entities import AGENT_ROLE_SYSTEM
 from access_control.people import is_administrator, normalized_roles
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
@@ -307,11 +309,12 @@ def _unexpected_request_fields(task: Task) -> tuple[str, ...]:
 
     found: list[str] = []
     for name in REQUEST_RUNTIME_ONLY_FIELDS:
-        value = getattr(task, name, None)
-        if isinstance(value, (list, tuple, dict, set)):
-            if value:
-                found.append(name)
-        elif value is not None:
+        field_info = Task.model_fields.get(name)
+        default = field_info.get_default(call_default_factory=True) if field_info is not None else None
+        if default is PydanticUndefined:
+            default = None
+        value = getattr(task, name, default)
+        if value != default:
             found.append(name)
     return tuple(found)
 
@@ -329,11 +332,11 @@ def task_request_access(
     (``resolve_task_identity``). It must be signed by a gateway host
     certificate (never a scheduler certificate, and with no ``schedule_id``),
     bind ``root_task_id`` to ``task.task_id``, carry ``context_id`` equal to
-    ``message_context_id`` (default ``request_context_id(task)``), and carry no
-    populated runtime-only ``Task`` fields (``REQUEST_RUNTIME_ONLY_FIELDS``).
-    Protocol 1 authority tokens carry no ``conversation_id`` field, so
-    ``conversation_id`` is checked whenever ``sender.conversation_id`` is set;
-    conversation ownership is additionally checked by
+    ``message_context_id`` (default ``request_context_id(task, conversation_id=conversation_id)``),
+    and carry no populated runtime-only ``Task`` fields (``REQUEST_RUNTIME_ONLY_FIELDS``).
+    Protocol 1 authority tokens carry no ``conversation_id`` field, so the digest
+    binds ``conversation_id`` directly and ``sender.conversation_id`` is also
+    checked whenever set; conversation ownership is additionally checked by
     ``conversation_continuation``.
     """
 
@@ -344,7 +347,9 @@ def task_request_access(
         and sender.schedule_id is None
     )
     expected_context_id = (
-        message_context_id if message_context_id is not None else request_context_id(task)
+        message_context_id
+        if message_context_id is not None
+        else request_context_id(task, conversation_id=conversation_id)
     )
     if sender is None:
         reason = "gateway_context_required"
@@ -476,14 +481,15 @@ def _vouched_replied_message(replied: RepliedMessage | None) -> dict[str, Any] |
     return decoded.model_dump(mode="json") if decoded is not None else None
 
 
-def request_context_id(task: Task) -> str:
+def request_context_id(task: Task, *, conversation_id: str | None = None) -> str:
     """The id of the signed context the gateway issues for the new request ``task`` (``task_request_access``, ``sent_files_access``).
 
     Names the request by ``task.task_id`` and digests its text
     (``problem_statement``), canonical ``replied_message`` (via the shared wire
-    encode/decode pair), and file records as the gateway sent them. A context
-    reused on another task id, or on the same task id with altered text,
-    replied message, or files, never matches.
+    encode/decode pair), ``conversation_id`` (``work.conversation_id``), and
+    file records as the gateway sent them. A context reused on another task id
+    or conversation, or on the same task id with altered text, replied message,
+    or files, never matches.
     """
 
     return _message_context_id(
@@ -493,6 +499,7 @@ def request_context_id(task: Task) -> str:
         extra={
             "text": str(task.problem_statement or ""),
             "replied_message": _vouched_replied_message(task.replied_message),
+            "conversation_id": _optional_id(conversation_id),
         },
     )
 

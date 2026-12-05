@@ -105,11 +105,11 @@ def _protocol1_task_request_delivery(
     verified = VerifiedFrame(
         frame=frame,
         body=raw["body"],
-        certificate=None,
+        certificate=gw_identity.certificate,
         session=None,
         authority=VerifiedAuthority(
             token=parsed_token,
-            certificate=None,  # type: ignore[arg-type]
+            certificate=gw_identity.certificate,
         ),
         replay_key=ReplayKey(
             installation=frame.issuer.installation,
@@ -170,8 +170,16 @@ async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes
     agent = _make_agent(tmp_path)
     agent.paused = paused
     monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
+    from access_control.ownership import request_context_id
+
     token = signed_task_token(
-        "alice", team_id=agent.team_id, roles=("member",), root_task_id="new-thread",
+        "alice",
+        team_id=agent.team_id,
+        roles=("member",),
+        root_task_id="new-thread",
+        request_id=request_context_id(
+            Task(task_id="new-thread", task_type=MessageMetaType.REQUEST, problem_statement="Run this.")
+        ),
     )
     token_dict = token.model_dump(mode="json", exclude_none=True)
     bridge = _protocol1_bridge_for_agent(agent, person_id="alice", person_ref=token.person)
@@ -353,12 +361,17 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
     issued = now - timedelta(minutes=4)
     stored_at = now - timedelta(minutes=3, seconds=30)
 
+    from access_control.ownership import request_context_id
+
     task_id = "task_d52_valid_at_store"
     token_dict = root_task_token(
         broker_gateway_identity(agent.team_id),
         team=agent.team_id,
         root_task_id=task_id,
-        request_id="task_context_d52_ok",
+        request_id=request_context_id(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run this."),
+            conversation_id="conv_d52_ok",
+        ),
         person_ref=person.person_ref,
         issued=issued,
         lifetime_seconds=60,
@@ -392,7 +405,6 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     token had already expired before JetStream stored_at."""
     from custom_agents.pending_work_runtime import close_pending_work
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from storage.protocol1_replay_ledger import ReplayStatus
     from tests.broker_access_support import broker_gateway_identity, broker_people_store
     from tests.change_approval_support import use_signed_contexts
 
@@ -418,12 +430,18 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     issued = now - timedelta(minutes=4)
     stored_at = now - timedelta(minutes=1)
 
+    from access_control.ownership import request_context_id
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+
     task_id = "task_d52_expired_at_store"
     token_dict = root_task_token(
         broker_gateway_identity(agent.team_id),
         team=agent.team_id,
         root_task_id=task_id,
-        request_id="task_context_d52_expired",
+        request_id=request_context_id(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Run this."),
+            conversation_id="conv_d52_expired",
+        ),
         person_ref=person.person_ref,
         issued=issued,
         lifetime_seconds=60,
@@ -440,14 +458,16 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     )
     try:
         async with agent._execution_lanes.hold():
-            status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
-            assert status is ReplayStatus.NEW
-            # Token was expired at stored_at -> owner_person_id resolved to None -> joining
-            # Alice's conversation is refused and the task is never queued.
+            with pytest.raises(DeliveryRefused) as exc_info:
+                await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+            assert exc_info.value.reason == "edge_not_allowed"
+            assert exc_info.value.task_id == task_id
+            # Token was expired at stored_at -> strictly refused via DeliveryRefused
+            # (never downgraded to owner_person_id=None and never emitting a non-holder task.result).
             assert agent.task_manager.get_task_info(task_id) is None
             assert task_id not in agent.task_manager.task_state.task_queue
             agent.team_comms.send_message.assert_not_awaited()
-            assert len(p1.js.task_results()) == 1
+            assert p1.js.task_results() == []
     finally:
         await close_pending_work(agent)
 

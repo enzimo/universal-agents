@@ -449,6 +449,8 @@ def test_request_context_id_covers_text_replied_message_and_files() -> None:
     )
     variants = {
         request_context_id(base),
+        request_context_id(base, conversation_id="conv_1"),
+        request_context_id(base, conversation_id="conv_2"),
         request_context_id(base.model_copy(update={"task_id": "task_req_2"})),
         request_context_id(base.model_copy(update={"problem_statement": "Different text."})),
         request_context_id(base.model_copy(update={"attachments": []})),
@@ -482,7 +484,7 @@ def test_request_context_id_covers_text_replied_message_and_files() -> None:
             )
         ),
     }
-    assert len(variants) == 9
+    assert len(variants) == 11
     assert all(value.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(value) <= 120 for value in variants)
 
 
@@ -630,8 +632,9 @@ async def test_replied_message_roundtrip_preserves_request_context_id_inline_and
 
 def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields() -> None:
     task = _request([_file()], task_id="task_req_1")
-    ctx_id = request_context_id(task)
-    # Protocol 1 gateway authority token carries no conversation_id (conversation_id=None).
+    ctx_id = request_context_id(task, conversation_id="conv_1")
+    # Protocol 1 gateway authority token carries no conversation_id (conversation_id=None),
+    # while request_context_id binds work.conversation_id into the digest (C08).
     valid_p1 = _sent(
         context_id=ctx_id,
         issuer="gateway",
@@ -640,7 +643,12 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         conversation_id=None,
     )
     assert task_request_access(sender=valid_p1, task=task, conversation_id="conv_1").allowed
-    assert task_request_access(sender=valid_p1, task=task, conversation_id=None).allowed
+    swapped_conv = task_request_access(sender=valid_p1, task=task, conversation_id="conv_2")
+    assert (swapped_conv.allowed, swapped_conv.reason) == (False, "context_not_for_message")
+    dropped_conv = task_request_access(sender=valid_p1, task=task, conversation_id=None)
+    assert (dropped_conv.allowed, dropped_conv.reason) == (False, "context_not_for_message")
+    no_conv_token = valid_p1.model_copy(update={"context_id": request_context_id(task, conversation_id=None)})
+    assert task_request_access(sender=no_conv_token, task=task, conversation_id=None).allowed
 
     # Explicit conversation_id on TaskContextV1 is enforced when present.
     with_conv = valid_p1.model_copy(update={"conversation_id": "conv_1"})
@@ -687,6 +695,31 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         smuggled = task.model_copy(update={field_name: value})
         decision = task_request_access(sender=valid_p1, task=smuggled, conversation_id="conv_1")
         assert (decision.allowed, decision.reason) == (False, "unexpected_request_fields"), field_name
+
+
+def test_unexpected_request_fields_compares_against_declared_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C09: a future runtime-only Task field with a non-None scalar default is not treated as populated."""
+
+    from pydantic.fields import FieldInfo
+
+    import access_control.ownership as ownership_mod
+
+    task = _request([], task_id="task_default_check")
+    extended_fields = {
+        **Task.model_fields,
+        "priority": FieldInfo(default=0),
+        "silent": FieldInfo(default=False),
+    }
+    monkeypatch.setattr(ownership_mod, "REQUEST_RUNTIME_ONLY_FIELDS", (*REQUEST_RUNTIME_ONLY_FIELDS, "priority", "silent"))
+    monkeypatch.setattr(Task, "model_fields", extended_fields)
+
+    object.__setattr__(task, "priority", 0)
+    object.__setattr__(task, "silent", False)
+    assert ownership_mod._unexpected_request_fields(task) == ()
+
+    object.__setattr__(task, "priority", 2)
+    object.__setattr__(task, "silent", True)
+    assert ownership_mod._unexpected_request_fields(task) == ("priority", "silent")
 
 
 def test_scheduler_request_access_binds_per_run_tokens_and_checks_permits() -> None:

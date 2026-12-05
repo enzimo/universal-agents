@@ -1210,7 +1210,7 @@ def _vouched_request_files(
         task_id=task.task_id,
         conversation_id=conversation_id,
         person_id=person_id,
-        message_context_id=request_context_id(task),
+        message_context_id=request_context_id(task, conversation_id=conversation_id),
         message_conversation_id=conversation_id,
     )
     if decision.allowed:

@@ -7,6 +7,7 @@ Transport envelopes and UI rendering have separate owners.
 from typing import Annotated, Any, Dict, Literal, Optional, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import ProgressState
@@ -42,6 +43,10 @@ class TaskSnapshotRecord(SnapshotRecord):
     takeover_from_agent_id: Optional[str] = None
     # True when restart_executing_task_grace_seconds expired on recovery while awaiting custody confirmation (C28).
     fail_stale_on_custody_confirmed: bool = False
+    # Exact attachments received with a top-level request before admit_request_files dropped
+    # unkept files, preserved only when files were dropped so handback redispatch re-sends
+    # the gateway-signed attachment list intact (C07).
+    received_request_attachments: Optional[list[UserTaskAttachment]] = None
 
     @model_validator(mode="after")
     def consistent_task_identity(self) -> Self:

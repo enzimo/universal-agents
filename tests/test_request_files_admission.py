@@ -187,34 +187,18 @@ def _files_section(agent: Any, task_id: str = TASK) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_request_signed_before_the_update_keeps_no_file_and_its_turn_does_not_know_them(
+async def test_a_request_signed_before_the_update_is_refused_at_admission(
     tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, caplog: pytest.LogCaptureFixture
 ) -> None:
     agent = _lead(tmp_path, layout, storage)
     photo = _upload(layout, "photo.png")
 
-    with caplog.at_level(logging.INFO, logger="custom_agents.conversation_attachments"):
+    with caplog.at_level(logging.WARNING):
         await _admit_signed_before_the_update(agent, [photo])
 
-    info = agent.task_manager.get_task_info(TASK)
-    assert info.owner_person_id == ANN  # the request itself is admitted
-    assert info.task.attachments == []
-    turn = _turn(agent)
-    assert (turn["attachments"], turn["attachments_recorded"]) == ([], False)
-    # The count is saved with the task when it is admitted, before any turn runs.
-    assert _not_kept_counts(info.task) == [1]
-    assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
-    assert any(f"event=request_files_not_kept task_id={TASK}" in record.getMessage() for record in caplog.records)
-    # The request's own prompt says a file was sent but not accepted.
-    assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
-    # A later request in the conversation finds that turn among those whose request files are not all known.
-    await _admit(agent, task_id=FOLLOW_UP, text="What was in the photo?", attachments=[])
-    later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent._conversation_store)
-    assert later.last_unrecorded_turn() == turn["turn_index"]
-    assert later.find([photo.attachment_id]) == ([], [photo.attachment_id])
-    follow_up = _files_section(agent, FOLLOW_UP)
-    assert follow_up.splitlines()[-1] == UNRECORDED_TURNS_NOTE.format(turn=turn["turn_index"])
-    assert "were not accepted, so they are not listed" not in follow_up  # that line is for the request itself
+    assert agent.task_manager.get_task_info(TASK) is None
+    assert _turn(agent) is None
+    assert any("event=task_request_context_rejected" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -225,11 +209,14 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
 
     agent = _lead(tmp_path, layout, storage)
     page = _upload(layout, "page one.png")
+    outside = _outside(layout)
 
-    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[page, _outside(layout)])
+    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[page, outside])
 
     info = agent.task_manager.get_task_info(TASK)
     assert info.task.attachments == [page]
+    # C07: original gateway-signed attachments are preserved for handback redispatch.
+    assert info.received_request_attachments == [page, outside]
     turn = _turn(agent)
     assert [item["attachment_id"] for item in turn["attachments"]] == [page.attachment_id]
     assert turn["attachments_recorded"] is False
@@ -238,6 +225,14 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
     assert delegated_files(scope, None) == [page]  # a delegation naming no ids sends only the kept file
     assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
     assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
+    # A later request in the conversation finds that turn among those whose request files are not all known.
+    await _admit(agent, task_id=FOLLOW_UP, text="What was in the photo?", attachments=[])
+    later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent._conversation_store)
+    assert later.last_unrecorded_turn() == turn["turn_index"]
+    assert later.find([outside.attachment_id]) == ([], [outside.attachment_id])
+    follow_up = _files_section(agent, FOLLOW_UP)
+    assert follow_up.splitlines()[-1] == UNRECORDED_TURNS_NOTE.format(turn=turn["turn_index"])
+    assert "were not accepted, so they are not listed" not in follow_up  # that line is for the request itself
 
 
 @pytest.mark.asyncio

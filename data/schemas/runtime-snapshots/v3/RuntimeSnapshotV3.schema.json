@@ -2795,6 +2795,21 @@
           "default": null,
           "title": "Protocol1 Root Task Id"
         },
+        "received_request_attachments": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/UserTaskAttachment"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Received Request Attachments"
+        },
         "state": {
           "$ref": "#/$defs/ProgressState"
         },

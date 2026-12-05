@@ -323,6 +323,16 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
     root_task_id = str(work.get("root_task_id") or task_id)
     parent_raw = work.get("parent_task_id")
     parent_task_id = str(parent_raw) if isinstance(parent_raw, str) and parent_raw else None
+    if parent_task_id is None and task_id and root_task_id and task_id != root_task_id:
+        _LOGGER.warning(
+            "Refused top-level task.request copy whose task_id does not match work.root_task_id. "
+            "event=team_custody_request_root_mismatch team=%s task_id=%s root_task_id=%s runtime=%s",
+            team_id,
+            task_id,
+            root_task_id,
+            verified.frame.issuer.runtime,
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id)
     origin = str(work.get("origin") or "delegation")
     reply_to = work.get("reply_to")
     requester_target = str(reply_to.get("target") or "agent") if isinstance(reply_to, Mapping) else "agent"
@@ -691,6 +701,111 @@ class TeamCustodyService:
                     req.task_id,
                 )
         return status
+
+    async def handle_task_request_refused(
+        self,
+        delivery: DurableDelivery,
+        *,
+        refused_message_id: str,
+        reason: str,
+        task_id: str,
+    ) -> ReplayStatus:
+        """Close queued ``person_request`` custody when an eligible target refuses ``task.request``."""
+
+        verified = delivery.verified
+        raw_sender = verified.frame.issuer.agent
+        sender_agent_id = (
+            raw_sender.strip()
+            if isinstance(raw_sender, str) and raw_sender.strip()
+            else None
+        )
+        certificate = verified.certificate
+        session = verified.session
+        sender_roles = frozenset(certificate.roles) if certificate is not None else frozenset()
+        sender_agent_types = frozenset(certificate.agent_types) if certificate is not None else frozenset()
+        sender_agent_type = str(session.agent_type) if session is not None and session.agent_type else None
+        sender_session_role = str(session.agent_role) if session is not None and session.agent_role else None
+        now = self._clock()
+        outbox, installation = self._require_outbox_and_installation()
+
+        def _build_edge_failure(rec: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
+            result_body: dict[str, Any] = {
+                "task_id": rec.task_id,
+                "sequence": 1,
+                "outcome": {
+                    "state": "failed",
+                    "custody_token": max(1, int(rec.custody_token)),
+                    "failure": {
+                        "category": "error",
+                        "message": (
+                            "This request could not be verified and was not started. "
+                            "Please send it again; if this keeps happening, check that the gateway "
+                            "and agent runtime are on matching versions."
+                        ),
+                    },
+                },
+            }
+            if rec.delivery_ref:
+                result_body["delivery_ref"] = rec.delivery_ref
+            if rec.conversation_id:
+                result_body["conversation_id"] = rec.conversation_id
+            return outbox.prepare_entry(
+                kind="task.result",
+                team=self._team_id,
+                body=result_body,
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": rec.requester_id,
+                },
+                correlation={"task_id": rec.task_id, "reason": reason},
+            )
+
+        result = await asyncio.to_thread(
+            self._repository.record_task_request_refused,
+            team_id=self._team_id,
+            task_id=task_id,
+            refused_message_id=refused_message_id,
+            sender_agent_id=sender_agent_id,
+            sender_roles=sender_roles,
+            sender_agent_types=sender_agent_types,
+            sender_agent_type=sender_agent_type,
+            sender_session_role=sender_session_role,
+            now=now,
+            replay_admission=delivery.admission,
+            build_edge_failure_outbox=_build_edge_failure,
+        )
+        if result.refusal_code == "task_unknown":
+            raw_delivered = getattr(getattr(delivery.message, "metadata", None), "num_delivered", 1)
+            num_delivered = raw_delivered if isinstance(raw_delivered, int) else 1
+            if num_delivered <= 2:
+                raise DeferDelivery(
+                    delay_seconds=EARLY_CLAIM_DEFER_SECONDS,
+                    reason="task_request_copy_not_recorded",
+                )
+            return ReplayStatus.NEW
+        if result.applied and result.record is not None:
+            await self._sync_view_best_effort(result.record, now)
+            await self._publish_entry_best_effort(result.outbox_entry)
+            if self._blobs is not None and result.record.task_id == result.record.root_task_id:
+                await self._blobs.mark_request_ended_for_task(
+                    result.record.task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+            self._logger.warning(
+                "Closed queued person_request custody after target refusal and notified edge. "
+                "event=team_custody_request_refused_closed team=%s task_id=%s refused_message_id=%s "
+                "sender=%s reason=%s",
+                self._team_id,
+                task_id,
+                refused_message_id,
+                sender_agent_id or "-",
+                reason,
+            )
+        return result.replay_status
 
     async def handle_task_claimed(self, delivery: DurableDelivery) -> ReplayStatus:
         """Resolve a ``task.claimed`` frame and atomically enqueue ``custody.confirmed`` or ``custody.moved``."""

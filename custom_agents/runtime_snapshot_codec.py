@@ -77,6 +77,11 @@ def capture_task(task: TaskInfo) -> TaskSnapshotRecord:
         custody_window=dict(raw_window) if isinstance(raw_window, Mapping) else None,
         takeover_from_agent_id=getattr(task, "takeover_from_agent_id", None),
         fail_stale_on_custody_confirmed=bool(getattr(task, "fail_stale_on_custody_confirmed", False)),
+        received_request_attachments=(
+            list(task.received_request_attachments)
+            if getattr(task, "received_request_attachments", None) is not None
+            else None
+        ),
     )
 
 
@@ -156,6 +161,7 @@ def _restore_tasks(
                 custody_window=item.custody_window,
                 takeover_from_agent_id=item.takeover_from_agent_id,
                 fail_stale_on_custody_confirmed=item.fail_stale_on_custody_confirmed,
+                received_request_attachments=item.received_request_attachments,
             )
             kept_from[item.task_id] = index
     _leave_out_orphaned_delegations(sources, tasks, kept_from, logger, left_out)

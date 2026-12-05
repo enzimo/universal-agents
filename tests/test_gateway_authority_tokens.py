@@ -451,7 +451,8 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
             task_id=auto_frame.body["task_id"],
             task_type=MessageMetaType.REQUEST,
             problem_statement="Run daily check",
-        )
+        ),
+        conversation_id=session.conversation_id,
     )
     _assert_valid_raw_authority(
         auto_frame.authority,

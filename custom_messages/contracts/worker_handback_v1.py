@@ -25,7 +25,15 @@ HANDBACK_NOT_STARTED = "not_started"
 HANDBACK_INTERRUPTED = "interrupted"
 # Request fields preserved when reconstructing a handed-back Task.
 HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
-    {"message_class", "task_id", "parent_task_id", "task_type", "problem_statement", "attachments"}
+    {
+        "message_class",
+        "task_id",
+        "parent_task_id",
+        "task_type",
+        "problem_statement",
+        "attachments",
+        "replied_message",
+    }
 )
 # Why a worker winds down and hands work back (``WorkerLeaseLossEvidenceV1.cause``).
 WIND_DOWN_LEASE_LOST: Final = "launch_lease_lost"
