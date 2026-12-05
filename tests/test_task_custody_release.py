@@ -155,7 +155,7 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     request stays, because the task goes on with its new holder."""
     from custom_agents import access_runtime
 
-    withdrawn: list[tuple[str, str]] = []
+    withdrawn: list[tuple[str, str, str | None]] = []
     service = SimpleNamespace(
         store=SimpleNamespace(
             waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: (
@@ -164,7 +164,12 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
         ),
         end_task_grants=lambda ids: pytest.fail("a released task must not end the request's access"),
     )
-    requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
+    requests = SimpleNamespace(
+        service=service,
+        withdraw=lambda request_id, why, expected_requester_agent_id=None: withdrawn.append(
+            (request_id, why, expected_requester_agent_id)
+        ),
+    )
     monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
     released: list = []
     manager = SimpleNamespace(
@@ -176,8 +181,9 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     (callback,) = released
     callback("T")
 
-    assert [request_id for request_id, _why in withdrawn] == ["req_1"]
+    assert [request_id for request_id, _why, _expected in withdrawn] == ["req_1"]
     assert "moved to another agent" in withdrawn[0][1]
+    assert withdrawn[0][2] == "worker_1"
 
 
 def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_requests(monkeypatch):
@@ -188,7 +194,7 @@ def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_r
     from custom_tools import runtime_context as rc
 
     lookup_calls: list[tuple[str, str, str | None, str | None]] = []
-    withdrawn: list[tuple[str, str]] = []
+    withdrawn: list[tuple[str, str, str | None]] = []
 
     def _waiting_for_task(team, task_id, *, agent_id=None, agent_type=None):
         lookup_calls.append((team, task_id, agent_id, agent_type))
@@ -198,7 +204,12 @@ def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_r
         store=SimpleNamespace(waiting_for_task=_waiting_for_task),
         end_task_grants=lambda _ids: [],
     )
-    requests = SimpleNamespace(service=service, withdraw=lambda request_id, why: withdrawn.append((request_id, why)))
+    requests = SimpleNamespace(
+        service=service,
+        withdraw=lambda request_id, why, expected_requester_agent_id=None: withdrawn.append(
+            (request_id, why, expected_requester_agent_id)
+        ),
+    )
     monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
     agent = SimpleNamespace(
         id="worker_1",
@@ -229,7 +240,8 @@ def test_ended_and_released_task_cleanup_clears_tool_call_memory_and_withdraws_r
             ("team", "task-end", None, "WebResearchAgent"),
             ("team", "task-rel", "worker_1", None),
         ]
-        assert [rid for rid, _why in withdrawn] == ["req_task-end", "req_task-rel"]
+        assert [rid for rid, _why, _expected in withdrawn] == ["req_task-end", "req_task-rel"]
+        assert [expected for _rid, _why, expected in withdrawn] == [None, "worker_1"]
     finally:
         rc.forget_task_tool_calls("task-end")
         rc.forget_task_tool_calls("task-rel")

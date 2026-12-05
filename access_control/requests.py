@@ -148,12 +148,13 @@ SAVED_BEFORE_WORK_IDS = (
     "This request was made before an upgrade, for a task that has ended, so it can only be denied. "
     "The agent asks again if it still needs the access."
 )
-# Withdrawal reasons written only by AccessRequests when a crash-retry supersedes
-# a stale WAITING request. These strings are persisted in ``decision_note`` and
-# matched by workflow linking, clearing, and completion checks, so do not reword
-# them (if a new reason is ever introduced, keep existing strings in
+# Withdrawal reasons written only by trusted code when a crash-retry supersedes
+# a stale WAITING request or when a task moves to another agent. These strings
+# are persisted in ``decision_note`` and matched by workflow linking, clearing,
+# display, and completion checks, so do not reword them (if a new crash-retry
+# reason is ever introduced, keep existing strings in
 # ``SUPERSEDED_ACCESS_REQUEST_REASONS``). Unrelated withdrawals (ended tasks,
-# custody moves, tool setup runs) are untouched.
+# person-withdrawn requests, tool setup runs) remain untouched and blocking.
 SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON = (
     "The person no longer holds this access; superseded by an administrator review."
 )
@@ -170,6 +171,11 @@ SUPERSEDED_ACCESS_REQUEST_REASONS = frozenset(
         SUPERSEDED_ALREADY_HELD_REASON,
     }
 )
+# Written by ``custom_agents.access_runtime._clean_up_released_task`` when a
+# task moves to another agent so the old holder's Inbox card closes.
+CUSTODY_MOVE_WITHDRAWAL_REASON = (
+    "The task moved to another agent, which asks again if it needs to."
+)
 
 
 def is_superseded_withdrawal(request: AccessRequestV1 | None) -> bool:
@@ -180,6 +186,17 @@ def is_superseded_withdrawal(request: AccessRequestV1 | None) -> bool:
         and request.status is AccessRequestStatus.WITHDRAWN
         and request.kind is AccessRequestKind.ACCESS
         and request.decision_note in SUPERSEDED_ACCESS_REQUEST_REASONS
+    )
+
+
+def is_custody_move_withdrawal(request: AccessRequestV1 | None) -> bool:
+    """True when ``request`` was withdrawn because its task moved to another agent."""
+
+    return (
+        request is not None
+        and request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind in {AccessRequestKind.ACCESS, AccessRequestKind.CHANGE}
+        and request.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
     )
 
 
@@ -264,7 +281,24 @@ class ChangeApplier(Protocol):
 
 @dataclass(frozen=True)
 class SupersededAccessKey:
-    """Identity of a superseded ACCESS request, shared by durable swap and already-held unlink."""
+    """Identity of a replaceable withdrawn ACCESS or CHANGE request, shared by durable swap and already-held unlink.
+
+    Matches both crash-retry superseded withdrawals (``is_superseded_withdrawal``,
+    ACCESS only) and custody-move withdrawals (``is_custody_move_withdrawal``,
+    ACCESS and CHANGE) by ``team_id``, ``task_id``, ``person_id``,
+    ``requester_agent_type``, ``kind``, ``target``, ``level``, ``hand_on``, and
+    ``change_kind`` — never ``requester_agent_id``.
+
+    - ``hand_on`` equality applies to both crash-retry and custody-move matches
+      (always ``False`` for workers and CHANGE requests), so a narrower
+      ``hand_on=False`` request on a team-lead task never silently replaces a
+      ``hand_on=True`` request.
+    - For ``CHANGE`` requests, matching is by ``change_kind`` (plus the catalog
+      target ``tool#operation`` and level) regardless of ``change_id`` or
+      ``plan_digest``: a new holder's re-staged plan of that kind replaces every
+      custody-withdrawn change of that kind on the step, including other plans
+      of the same kind the new holder does not re-ask for.
+    """
 
     team_id: str
     task_id: str
@@ -273,10 +307,20 @@ class SupersededAccessKey:
     target: TargetRefV1
     level: AccessLevel
     hand_on: bool
+    kind: AccessRequestKind = AccessRequestKind.ACCESS
+    change_kind: str | None = None
 
     @classmethod
     def from_request(cls, request: AccessRequestV1) -> SupersededAccessKey | None:
-        if request.kind is not AccessRequestKind.ACCESS or not request.task_id or not request.requester_agent_type:
+        if not request.task_id or not request.requester_agent_type:
+            return None
+        if request.kind is AccessRequestKind.ACCESS:
+            change_kind = None
+        elif request.kind is AccessRequestKind.CHANGE:
+            if request.change is None or not request.change.kind:
+                return None
+            change_kind = request.change.kind
+        else:
             return None
         return cls(
             team_id=request.team_id,
@@ -286,14 +330,20 @@ class SupersededAccessKey:
             target=request.target,
             level=request.level,
             hand_on=request.hand_on,
+            kind=request.kind,
+            change_kind=change_kind,
         )
 
     def matches_withdrawn(self, candidate: AccessRequestV1 | None) -> bool:
-        """True when ``candidate`` is a superseded WITHDRAWN access request with this exact identity."""
+        """True when ``candidate`` is a superseded or custody-move WITHDRAWN request with this exact identity."""
 
+        if candidate is None or not (
+            is_superseded_withdrawal(candidate) or is_custody_move_withdrawal(candidate)
+        ):
+            return False
+        candidate_change_kind = candidate.change.kind if candidate.change is not None else None
         return (
-            is_superseded_withdrawal(candidate)
-            and candidate is not None
+            candidate.kind is self.kind
             and candidate.team_id == self.team_id
             and candidate.task_id == self.task_id
             and candidate.person_id == self.person_id
@@ -301,6 +351,7 @@ class SupersededAccessKey:
             and candidate.target == self.target
             and candidate.level is self.level
             and candidate.hand_on == self.hand_on
+            and candidate_change_kind == self.change_kind
         )
 
 
@@ -1226,6 +1277,20 @@ class AccessRequests:
             person, target, level, task_id=requester.work_id, agent_type=requester.agent_type
         )
         if agent_holds and person_holds:
+            if task_id and requester.agent_type:
+                self._clear_superseded(
+                    SupersededAccessKey(
+                        team_id=self.service.team_id,
+                        task_id=task_id,
+                        person_id=person.person_id if person else None,
+                        requester_agent_type=requester.agent_type,
+                        target=target,
+                        level=level,
+                        hand_on=False,
+                        kind=AccessRequestKind.CHANGE,
+                        change_kind=proposal.kind,
+                    )
+                )
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)
         request = AccessRequestV1(
             request_id=new_id("access_req"),
@@ -1814,8 +1879,14 @@ class AccessRequests:
             closed.append(request.request_id)
         return closed
 
-    def withdraw(self, request_id: str, *, why: str) -> AccessRequestV1:
-        """The waiting task ended first (or its person left); close the review.
+    def withdraw(
+        self,
+        request_id: str,
+        *,
+        why: str,
+        expected_requester_agent_id: str | None = None,
+    ) -> AccessRequestV1:
+        """The waiting task ended first (or its person left or moved); close the review.
 
         A decision in progress holds the store's write lock, so the withdrawal
         waits for it and then finds the request decided. A change applied at
@@ -1824,9 +1895,17 @@ class AccessRequests:
         then fails to store its outcome and takes back its work. Waiting
         hand-downs are denied in the same transaction
         (``AccessRepository.finish_request``).
+
+        When ``expected_requester_agent_id`` is set (custody-move release from
+        an old holder), refuses with ``HandDownRefused`` if the request was
+        already rebound to another agent before the write executes.
         """
 
         request = self.waiting_request(request_id)
+        if expected_requester_agent_id is not None and request.requester_agent_id != expected_requester_agent_id:
+            raise HandDownRefused(
+                f"Access request {request_id} moved to another agent and was not withdrawn."
+            )
         withdrawn = request.model_copy(
             update={
                 "status": AccessRequestStatus.WITHDRAWN,
@@ -1835,7 +1914,9 @@ class AccessRequests:
             }
         )
         try:
-            self.service.store.finish_request(withdrawn)
+            self.service.store.finish_request(
+                withdrawn, expected_requester_agent_id=expected_requester_agent_id
+            )
         except AccessStoreConflict as exc:
             raise HandDownRefused(str(exc)) from exc
         self._decided(withdrawn)
@@ -2183,6 +2264,7 @@ __all__ = [
     "AccessInbox",
     "AccessRequests",
     "AgentRevocation",
+    "CUSTODY_MOVE_WITHDRAWAL_REASON",
     "ChangeApplier",
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
@@ -2192,5 +2274,6 @@ __all__ = [
     "SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON",
     "SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON",
     "SupersededAccessKey",
+    "is_custody_move_withdrawal",
     "is_superseded_withdrawal",
 ]

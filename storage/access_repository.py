@@ -2350,22 +2350,43 @@ class AccessRepository:
             rows = conn.execute(query + " ORDER BY created_at, request_id", tuple(params)).fetchall()
         return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
-    def finish_request(self, updated: AccessRequestV1, *, claim_id: str | None = None) -> AccessRequestV1:
+    def finish_request(
+        self,
+        updated: AccessRequestV1,
+        *,
+        claim_id: str | None = None,
+        expected_requester_agent_id: str | None = None,
+    ) -> AccessRequestV1:
         """Record a waiting request's outcome once (raises if it was already decided).
 
         Inside ``decision_transaction`` this joins the decision's transaction,
         so its grants and its outcome are stored together. A decision with
         work outside the database passes its claim (``claim_decision``); a
-        withdrawal passes none (see ``_finish_in``).
+        withdrawal passes none (see ``_finish_in``). When
+        ``expected_requester_agent_id`` is set (a custody-move withdrawal from
+        the old holder), the write is refused with ``AccessStoreConflict`` if
+        the request was already rebound to another agent.
         """
 
         with self._connect() as conn:
             conn.begin_write()
-            self._finish_in(conn, updated, claim_id=claim_id)
+            self._finish_in(
+                conn,
+                updated,
+                claim_id=claim_id,
+                expected_requester_agent_id=expected_requester_agent_id,
+            )
             conn.commit()
         return updated
 
-    def _finish_in(self, conn: Any, updated: AccessRequestV1, *, claim_id: str | None) -> None:
+    def _finish_in(
+        self,
+        conn: Any,
+        updated: AccessRequestV1,
+        *,
+        claim_id: str | None,
+        expected_requester_agent_id: str | None = None,
+    ) -> None:
         """Record the outcome inside an open write transaction; a lost race raises and rolls it back.
 
         - ``claim_id`` is the deciding claim of a decision with work outside
@@ -2374,6 +2395,9 @@ class AccessRepository:
         - A withdrawal (the task ended, or its person left) passes no claim
           and closes the request even while such a decision runs; that
           decision then fails to store its outcome and takes back its work.
+        - ``expected_requester_agent_id`` guards a custody-move withdrawal from
+          a released holder against withdrawing a request the new holder
+          already rebound to itself.
         - When the request stops waiting, its hand-downs still waiting for
           approval are denied in this transaction, except those a granted
           outcome names (approved in place). The outcome of a Deny or a
@@ -2386,6 +2410,10 @@ class AccessRepository:
             waiting = self._require_claim_in(conn, DecisionClaim(updated.request_id, claim_id))
         else:
             waiting = self._waiting_in(conn, updated.request_id, message="Access request {request_id} was already decided.")
+        if expected_requester_agent_id is not None and waiting.requester_agent_id != expected_requester_agent_id:
+            raise AccessStoreConflict(
+                f"Access request {updated.request_id} moved to another agent and was not withdrawn."
+            )
         # A withdrawn request's task ended; no agent waits for a message.
         done = updated.status is AccessRequestStatus.WITHDRAWN
         result = conn.execute(

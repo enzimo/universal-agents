@@ -227,10 +227,14 @@ def latest_change_request_for_task(
 ) -> AccessRequestV1 | None:
     """Return the active request standing for ``proposal`` in ``task_id`` (shared by apply_change and workflow batches).
 
-    Matches requests made by ``agent_id`` or (after a restart) the same
-    ``agent_type`` for the exact ``(change_id, plan_digest)``. The latest
-    matching request stands when it is waiting, approved and not yet applied,
-    or denied. A withdrawn or already-applied latest request returns ``None``.
+    Matches requests made by ``agent_id`` or (after a restart or custody move)
+    the same ``agent_type`` for the exact ``(change_id, plan_digest)``. When a
+    matching ``WAITING`` request still points at a previous holder's
+    ``agent_id``, rebinds it to ``agent_id`` before returning it so a late
+    release cleanup on the old holder cannot withdraw the live request. The
+    latest matching request stands when it is waiting, approved and not yet
+    applied, or denied. A withdrawn or already-applied latest request returns
+    ``None``.
     """
 
     if not task_id:
@@ -251,6 +255,19 @@ def latest_change_request_for_task(
         return None
     if latest.status is AccessRequestStatus.GRANTED and latest.applied_at_utc is not None:
         return None
+    if latest.status is AccessRequestStatus.WAITING and agent_type and latest.requester_agent_id != agent_id:
+        requests.service.store.rebind_requests(
+            requests.service.team_id,
+            [latest.request_id],
+            agent_type=agent_type,
+            to_agent_id=agent_id,
+        )
+        current = requests.service.store.get_request(latest.request_id)
+        if current is None or current.status is AccessRequestStatus.WITHDRAWN:
+            return None
+        if current.status is AccessRequestStatus.GRANTED and current.applied_at_utc is not None:
+            return None
+        return current
     return latest
 
 

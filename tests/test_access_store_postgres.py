@@ -982,3 +982,39 @@ def test_consume_and_claim_change_at_once_claims_and_consumes_once(settings: Sto
     assert claim_grant is not None and claim_grant.uses_remaining == 0
     consumed_events = [e for e in first.events(TEAM, grant_id="g_pg_claim") if e.kind == "grant_consumed"]
     assert len(consumed_events) == 1
+
+
+def test_conditional_finish_request_guards_against_rebind_on_postgres(settings: StorageSettings) -> None:
+    """C02: finish_request(expected_requester_agent_id=...) refuses on PostgreSQL once rebind_requests moves the row."""
+
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    req = _request("access_req_pg_rebind").model_copy(
+        update={"requester_agent_id": "agent_old", "requester_agent_type": "WebResearchAgent"}
+    )
+    first.create_request(req)
+    withdrawn = req.model_copy(
+        update={
+            "status": AccessRequestStatus.WITHDRAWN,
+            "decision_note": "The task moved to another agent, which asks again if it needs to.",
+            "decided_at_utc": NOW,
+        }
+    )
+
+    outcomes = _race(
+        first,
+        "FROM access_requests WHERE request_id=",
+        lambda: first.rebind_requests(
+            TEAM, ["access_req_pg_rebind"], agent_type="WebResearchAgent", to_agent_id="agent_new"
+        ),
+        lambda: second.finish_request(withdrawn, expected_requester_agent_id="agent_old"),
+    )
+
+    stored = first.get_request("access_req_pg_rebind")
+    assert stored is not None
+    if isinstance(outcomes[1], AccessStoreConflict):
+        assert outcomes[0] == ["access_req_pg_rebind"]
+        assert stored.status is AccessRequestStatus.WAITING
+        assert stored.requester_agent_id == "agent_new"
+    else:
+        assert isinstance(outcomes[1], AccessRequestV1)
+        assert stored.status is AccessRequestStatus.WITHDRAWN
