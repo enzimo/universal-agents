@@ -520,3 +520,255 @@ def test_update_main_task_state_marks_tracking_only_for_existing_terminalization
     assert mgr.update_main_task_state("main-1", ProgressState.FAILED, ts) is True
     record = mgr.execution_state.terminalization_records["main-1"]
     assert record.completed_effects == [TerminalEffect.TRACKING_AND_CALLBACKS]
+
+
+def test_c10_plan_step_completed_rerun_does_not_demote_running_root(tmp_path: Path) -> None:
+    """C10 Probe 1: re-running a completed plan-step merge after root started running never demotes or re-queues root."""
+    mgr = _manager(tmp_path, "c10_step_done")
+    _add_root(mgr, "root")
+    plan = mgr.activate_plan_execution(
+        "root", steps=[{"title": "A", "objective": "a"}], final_review=False
+    )
+    assert plan is not None
+    step = plan.plan_steps[0].current_step_task_id
+    assert step is not None
+    ts = _iso()
+    mgr.get_task_info(step).update_state(ProgressState.COMPLETED, ts)
+
+    pc = mgr.plan_coordinator
+    orig = pc._commit_plan_step_link
+    calls = {"n": 0}
+
+    def flaky(link, status, t):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("persist down")
+        return orig(link, status, t)
+
+    pc._commit_plan_step_link = flaky
+    with pytest.raises(RuntimeError, match="persist down"):
+        mgr.merge_plan_step_result_and_continue(step, ProgressState.COMPLETED, ts)
+
+    # Root is picked up by the run loop and moves to IN_PROGRESS.
+    mgr.task_state.task_queue.remove("root")
+    mgr.update_main_task_state("root", ProgressState.IN_PROGRESS, _iso())
+    assert mgr.get_task_info("root").state == ProgressState.IN_PROGRESS
+
+    res = mgr.merge_plan_step_result_and_continue(step, ProgressState.COMPLETED, _iso())
+    assert res is not None
+    assert res["root_resumed"] is True
+    assert mgr.get_task_info("root").state == ProgressState.IN_PROGRESS
+    assert "root" not in mgr.task_state.task_queue
+    latest = mgr.get_plan(plan.plan_id)
+    assert latest is not None
+    assert len([
+        a for a in latest.plan_actions
+        if a.action_type == PlanActionType.RESUME_TASK and a.related_task_id == step
+    ]) == 1
+
+
+def test_c10_plan_step_replan_and_recovery_fallback_reruns_do_not_demote_running_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C10: RESUME_ROOT_FOR_REPLAN and START_ISOLATED_RECOVERY fallback never demote a running root on re-run."""
+    # Variant 1: RESUME_ROOT_FOR_REPLAN (max attempts already reached -> no retry).
+    mgr1 = _manager(tmp_path, "c10_replan")
+    _add_root(mgr1, "root-replan")
+    plan1 = mgr1.activate_plan_execution(
+        "root-replan",
+        steps=[{"title": "Replan step", "objective": "fail and replan"}],
+        final_review=False,
+    )
+    assert plan1 is not None
+    plan1.plan_steps[0].max_attempts = 1
+    mgr1.plan_repository.save_plan(plan1)
+    step1 = plan1.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    ts = _iso()
+    mgr1.get_task_info(step1).task.errors = ["permission denied"]
+    mgr1.get_task_info(step1).update_state(ProgressState.FAILED, ts)
+
+    pc1 = mgr1.plan_coordinator
+    orig1 = pc1._commit_plan_step_link
+    c1 = {"n": 0}
+
+    def flaky1(link, status, t):
+        c1["n"] += 1
+        if c1["n"] == 1:
+            raise RuntimeError("persist down replan")
+        return orig1(link, status, t)
+
+    pc1._commit_plan_step_link = flaky1
+    with pytest.raises(RuntimeError, match="persist down replan"):
+        mgr1.merge_plan_step_result_and_continue(step1, ProgressState.FAILED, ts)
+
+    mgr1.task_state.task_queue.remove("root-replan")
+    mgr1.update_main_task_state("root-replan", ProgressState.IN_PROGRESS, _iso())
+    res1 = mgr1.merge_plan_step_result_and_continue(step1, ProgressState.FAILED, _iso())
+    assert res1 is not None
+    assert res1["failure_policy"] == PlanStepFailurePolicy.RESUME_ROOT_FOR_REPLAN.value
+    assert res1["root_resumed"] is True
+    assert mgr1.get_task_info("root-replan").state == ProgressState.IN_PROGRESS
+    assert "root-replan" not in mgr1.task_state.task_queue
+
+    # Variant 2: START_ISOLATED_RECOVERY falls back to resuming root on pass 1; pass 2 must not start recovery or demote root.
+    mgr2 = _manager(tmp_path, "c10_fallback")
+    _add_root(mgr2, "root-fb")
+    plan2 = mgr2.activate_plan_execution(
+        "root-fb",
+        steps=[{"title": "Fallback step", "objective": "context failure"}],
+        final_review=False,
+    )
+    assert plan2 is not None
+    step2 = plan2.plan_steps[0].current_step_task_id
+    assert step2 is not None
+    mgr2.get_task_info(step2).task.errors = ["context window exceeded"]
+    mgr2.get_task_info(step2).update_state(ProgressState.FAILED, ts)
+
+    start_calls = {"n": 0}
+    orig_start = mgr2.plan_coordinator._start_isolated_recovery_for_plan_step_failure
+
+    def fail_recovery_start_first(*args, **kwargs):
+        start_calls["n"] += 1
+        if start_calls["n"] == 1:
+            return None
+        return orig_start(*args, **kwargs)
+
+    monkeypatch.setattr(
+        mgr2.plan_coordinator, "_start_isolated_recovery_for_plan_step_failure", fail_recovery_start_first
+    )
+    pc2 = mgr2.plan_coordinator
+    orig2 = pc2._commit_plan_step_link
+    c2 = {"n": 0}
+
+    def flaky2(link, status, t):
+        c2["n"] += 1
+        if c2["n"] == 1:
+            raise RuntimeError("persist down fallback")
+        return orig2(link, status, t)
+
+    pc2._commit_plan_step_link = flaky2
+    with pytest.raises(RuntimeError, match="persist down fallback"):
+        mgr2.merge_plan_step_result_and_continue(step2, ProgressState.FAILED, ts)
+
+    mgr2.task_state.task_queue.remove("root-fb")
+    mgr2.update_main_task_state("root-fb", ProgressState.IN_PROGRESS, _iso())
+    res2 = mgr2.merge_plan_step_result_and_continue(step2, ProgressState.FAILED, _iso())
+    assert res2 is not None
+    assert res2["recovery_task_started"] is False
+    assert res2["root_resumed"] is True
+    assert start_calls["n"] == 1
+    assert mgr2.plan_state.recovery_links == {}
+    assert mgr2.get_task_info("root-fb").state == ProgressState.IN_PROGRESS
+    assert "root-fb" not in mgr2.task_state.task_queue
+
+
+def test_c10_checkpointed_plan_root_rerun_does_not_demote_running_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C10: _resume_checkpointed_plan_root (yield path) never demotes a running root on re-run."""
+    from types import SimpleNamespace
+
+    mgr = _manager(tmp_path, "c10_ckpt")
+    _add_root(mgr, "root-ckpt")
+    plan = mgr.activate_plan_execution(
+        "root-ckpt",
+        steps=[
+            {"title": "Step 1", "objective": "Yield"},
+            {"title": "Step 2", "objective": "Later"},
+        ],
+        final_review=False,
+    )
+    assert plan is not None
+    step1 = plan.plan_steps[0].current_step_task_id
+    assert step1 is not None
+    ts = _iso()
+    mgr.get_task_info(step1).task.errors = ["objective_work_session_yield"]
+    mgr.get_task_info(step1).update_state(ProgressState.COMPLETED, ts)
+    monkeypatch.setattr(
+        mgr.objective_work_coordinator,
+        "session_for_task",
+        lambda tid: SimpleNamespace(checkpoint_id="ckpt-1") if tid == "root-ckpt" else None,
+    )
+
+    pc = mgr.plan_coordinator
+    orig = pc._commit_plan_step_link
+    calls = {"n": 0}
+
+    def flaky(link, status, t):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("persist down yield")
+        return orig(link, status, t)
+
+    pc._commit_plan_step_link = flaky
+    with pytest.raises(RuntimeError, match="persist down yield"):
+        mgr.merge_plan_step_result_and_continue(step1, ProgressState.COMPLETED, ts)
+
+    mgr.task_state.task_queue.remove("root-ckpt")
+    mgr.update_main_task_state("root-ckpt", ProgressState.IN_PROGRESS, _iso())
+    res = mgr.merge_plan_step_result_and_continue(step1, ProgressState.COMPLETED, _iso())
+    assert res is not None
+    assert res["resumed_root"] is True
+    assert mgr.get_task_info("root-ckpt").state == ProgressState.IN_PROGRESS
+    assert "root-ckpt" not in mgr.task_state.task_queue
+
+
+@pytest.mark.parametrize("fault_point", ["commit_link", "update_resume_status"])
+def test_c10_recovery_rerun_does_not_resume_original_that_waits_again(
+    tmp_path: Path, fault_point: str
+) -> None:
+    """C10 Probe 2: re-running a recovery merge after original ran and waited again leaves original WAITING."""
+    mgr = _manager(tmp_path, f"c10_recov_{fault_point}")
+    _add_root(mgr, "orig")
+    mgr.set_task_plan("orig", "Original plan")
+    ts = _iso()
+    mgr.update_main_task_state("orig", ProgressState.WAITING, ts)
+    ri = mgr.start_isolated_recovery_task(
+        "orig",
+        failure_type="context_pressure",
+        failure_summary="x",
+        recovery_brief="r",
+        header=MessageHeader(from_agent_id="gateway"),
+        meta=MessageMeta(conversation_id="rc"),
+    )
+    assert ri is not None
+    rid = ri.task.task_id
+    ri.update_state(ProgressState.COMPLETED, ts)
+
+    pc = mgr.plan_coordinator
+    calls = {"n": 0}
+    if fault_point == "commit_link":
+        orig_fn = pc._commit_recovery_link
+
+        def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("persist down")
+            return orig_fn(*args, **kwargs)
+
+        pc._commit_recovery_link = flaky
+    else:
+        orig_fn = pc._update_plan_action_status
+
+        def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("resume status save down")
+            return orig_fn(*args, **kwargs)
+
+        pc._update_plan_action_status = flaky
+
+    with pytest.raises(RuntimeError):
+        mgr.merge_recovery_result_and_resume_original(rid, ProgressState.COMPLETED, ts)
+
+    # Original runs, then waits again on something unrelated (e.g. delegated subtasks).
+    mgr.task_state.task_queue.remove("orig")
+    mgr.update_main_task_state("orig", ProgressState.IN_PROGRESS, _iso())
+    mgr.update_main_task_state("orig", ProgressState.WAITING, _iso())
+
+    res = mgr.merge_recovery_result_and_resume_original(rid, ProgressState.COMPLETED, _iso())
+    assert res is not None
+    assert res["resumed"] is True
+    assert mgr.get_task_info("orig").state == ProgressState.WAITING
+    assert "orig" not in mgr.task_state.task_queue

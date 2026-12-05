@@ -1024,18 +1024,53 @@ class PlanCoordinator:
         self.operations.persist_runtime_state()
         return self.get_plan(plan.plan_id) or latest_plan
 
-    def _resume_checkpointed_plan_root(self, plan: PlanRecord, root_info: TaskInfo, timestamp: str) -> bool:
+    def _resume_checkpointed_plan_root(
+        self,
+        plan: PlanRecord,
+        root_info: TaskInfo,
+        timestamp: str,
+        *,
+        step_task_id: str,
+        plan_step_id: str,
+        reason: str,
+        agent_name: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> bool:
         """Finish this execution window while retaining the Objective's plan."""
-        session = self.objective_work_coordinator.session_for_task(root_info.task.task_id)
-        if session is None or not session.checkpoint_id:
-            return False
-        if any(step.status == ExecutionPlanItemStatus.IN_PROGRESS for step in plan.plan_steps):
-            return False
-        plan.active_execution_task_id = None
-        plan.updated_at = timestamp
-        self._save_plan(plan)
-        self.operations.update_main_task_state(root_info.task.task_id, ProgressState.PARTIAL, timestamp)
-        return self.operations.enqueue_task(root_info.task.task_id, front=True)
+        existing = self._find_plan_action(
+            self.get_plan(plan.plan_id) or plan,
+            PlanActionType.RESUME_TASK,
+            related_task_id=step_task_id,
+            plan_step_id=plan_step_id,
+        )
+        if existing is not None and existing.status != PlanActionStatus.ACTIVE:
+            return bool(
+                (existing.details or {}).get(
+                    "resume_enqueued", existing.status == PlanActionStatus.COMPLETED
+                )
+            )
+        if existing is None:
+            session = self.objective_work_coordinator.session_for_task(root_info.task.task_id)
+            if session is None or not session.checkpoint_id:
+                return False
+            if any(step.status == ExecutionPlanItemStatus.IN_PROGRESS for step in plan.plan_steps):
+                return False
+        if plan.active_execution_task_id is not None:
+            plan.active_execution_task_id = None
+            plan.updated_at = timestamp
+            self._require_save_plan(plan, context="plan_checkpoint_clear_active")
+        return self._resume_task_once(
+            plan.plan_id,
+            root_info,
+            "Root task queued to continue after a plan-step work-session checkpoint.",
+            reason=reason,
+            context="plan_step_checkpoint_resume",
+            timestamp=timestamp,
+            related_task_id=step_task_id,
+            plan_step_id=plan_step_id,
+            agent_name=agent_name,
+            agent_id=agent_id,
+        )
 
     def _build_plan_step_result_summary(self, step_task: Task, terminal_state: ProgressState) -> str:
         answer_text = self._compact_answer_text(getattr(step_task, "answer", None))
@@ -1371,19 +1406,196 @@ class PlanCoordinator:
             link.merged_at = previous_merged_at
             raise
 
-    def _resume_plan_root_as_partial(self, root_info: TaskInfo, timestamp: str) -> bool:
-        if root_info.state in {
+    def _update_plan_action_status(
+        self,
+        plan_id: str,
+        action_id: str,
+        *,
+        status: PlanActionStatus,
+        details_update: Dict[str, Any],
+        timestamp: str,
+        context: str,
+    ) -> None:
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            return
+        for action in plan.plan_actions:
+            if action.action_id == action_id:
+                action.status = status
+                action.details = {**(action.details or {}), **details_update}
+                action.updated_at = timestamp
+                plan.updated_at = timestamp
+                self._require_save_plan(plan, context=context)
+                return
+
+    def _finish_active_resume_action(
+        self,
+        plan_id: str,
+        existing: PlanActionRecord,
+        target_info: TaskInfo,
+        *,
+        timestamp: str,
+        context: str,
+    ) -> bool:
+        """Complete an ``ACTIVE`` ``RESUME_TASK`` action after a crash or split write."""
+        target_id = target_info.task.task_id
+        details = existing.details or {}
+        raw_count = details.get("target_state_count")
+        state_count = int(raw_count) if isinstance(raw_count, int) else None
+        new_transitions = (
+            list(target_info.task.task_state[state_count:])
+            if state_count is not None
+            else []
+        )
+        if target_id in self.task_state.task_queue:
+            resumed = True
+        elif state_count is not None:
+            if (
+                target_info.state == ProgressState.PARTIAL
+                and len(new_transitions) <= 1
+                and all(state == ProgressState.PARTIAL for state, _ in new_transitions)
+            ):
+                # Stopped between PARTIAL and enqueue_task: finish queueing once.
+                resumed = self.operations.enqueue_task(target_id, front=True)
+            elif target_info.state == ProgressState.WAITING and not new_transitions:
+                # Stopped right after recording ACTIVE, before moving WAITING -> PARTIAL.
+                self.operations.update_main_task_state(target_id, ProgressState.PARTIAL, timestamp)
+                resumed = self.operations.enqueue_task(target_id, front=True)
+            else:
+                # Target already moved past the resume (e.g. IN_PROGRESS, or ran and waited again).
+                resumed = any(state == ProgressState.PARTIAL for state, _ in new_transitions) or (
+                    target_info.state == ProgressState.IN_PROGRESS
+                )
+        elif target_info.state == ProgressState.WAITING:
+            self.operations.update_main_task_state(target_id, ProgressState.PARTIAL, timestamp)
+            resumed = self.operations.enqueue_task(target_id, front=True)
+        elif target_info.state == ProgressState.PARTIAL:
+            resumed = self.operations.enqueue_task(target_id, front=True)
+        else:
+            resumed = target_info.state == ProgressState.IN_PROGRESS
+
+        self._update_plan_action_status(
+            plan_id,
+            existing.action_id,
+            status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
+            details_update={"resume_enqueued": resumed},
+            timestamp=timestamp,
+            context=context,
+        )
+        return resumed
+
+    def _resume_task_once(
+        self,
+        plan_id: str,
+        target_info: TaskInfo,
+        summary: str,
+        *,
+        reason: str,
+        context: str,
+        timestamp: str,
+        related_task_id: Optional[str] = None,
+        recovery_task_id: Optional[str] = None,
+        plan_step_id: Optional[str] = None,
+        branch_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        agent_name: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        require_waiting: bool = False,
+    ) -> bool:
+        """Resume ``target_info`` to PARTIAL + enqueue at most once per step/recovery key.
+
+        Persists an ``ACTIVE`` ``RESUME_TASK`` action before mutating task state
+        or queue, then updates it to ``COMPLETED``/``FAILED`` with
+        ``resume_enqueued``. Re-runs reuse the stored result without demoting a
+        running task or waking one that moved on to wait on something else.
+        """
+        target_id = target_info.task.task_id
+        plan = self.get_plan(plan_id)
+        existing = self._find_plan_action(
+            plan,
+            PlanActionType.RESUME_TASK,
+            related_task_id=None if recovery_task_id else related_task_id,
+            recovery_task_id=recovery_task_id,
+            plan_step_id=None if recovery_task_id else plan_step_id,
+        )
+        if existing is not None:
+            if existing.status != PlanActionStatus.ACTIVE:
+                return bool(
+                    (existing.details or {}).get(
+                        "resume_enqueued", existing.status == PlanActionStatus.COMPLETED
+                    )
+                )
+            return self._finish_active_resume_action(
+                plan_id,
+                existing,
+                target_info,
+                timestamp=timestamp,
+                context=context,
+            )
+
+        base_details = dict(details or {})
+        terminal_states = {
             ProgressState.COMPLETED,
             ProgressState.FAILED,
             ProgressState.CANCELLED,
             ProgressState.ABANDONED,
-        }:
-            return False
-        if root_info.state != ProgressState.PARTIAL:
-            self.operations.update_main_task_state(
-                root_info.task.task_id, ProgressState.PARTIAL, timestamp
+        }
+        ineligible = target_info.state in terminal_states or (
+            require_waiting
+            and (
+                target_info.state != ProgressState.WAITING
+                or self.operations.is_waiting_on_task_query(target_id)
             )
-        return self.operations.enqueue_task(root_info.task.task_id, front=True)
+        )
+        if ineligible:
+            self._record_plan_action_once(
+                plan_id,
+                target_id,
+                PlanActionType.RESUME_TASK,
+                summary,
+                context=context,
+                status=PlanActionStatus.FAILED,
+                reason=reason,
+                related_task_id=related_task_id,
+                recovery_task_id=recovery_task_id,
+                plan_step_id=plan_step_id,
+                branch_id=branch_id,
+                details={**base_details, "resume_enqueued": False},
+                agent_name=agent_name,
+                agent_id=agent_id,
+                timestamp=timestamp,
+            )
+            return False
+
+        action = self.record_plan_action(
+            target_id,
+            PlanActionType.RESUME_TASK,
+            summary,
+            status=PlanActionStatus.ACTIVE,
+            reason=reason,
+            related_task_id=related_task_id,
+            recovery_task_id=recovery_task_id,
+            plan_step_id=plan_step_id,
+            branch_id=branch_id,
+            details={**base_details, "target_state_count": len(target_info.task.task_state)},
+            agent_name=agent_name,
+            agent_id=agent_id,
+            timestamp=timestamp,
+        )
+        action = self._require_plan_action(plan, action, context=f"{context}_start")
+        if target_info.state != ProgressState.PARTIAL:
+            self.operations.update_main_task_state(target_id, ProgressState.PARTIAL, timestamp)
+        resumed = self.operations.enqueue_task(target_id, front=True)
+        if action is not None:
+            self._update_plan_action_status(
+                plan_id,
+                action.action_id,
+                status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
+                details_update={"resume_enqueued": resumed},
+                timestamp=timestamp,
+                context=f"{context}_finish",
+            )
+        return resumed
 
     def _sync_existing_step_task_to_plan(
         self,
@@ -1662,8 +1874,21 @@ class PlanCoordinator:
         )
         if next_step_info is not None:
             return True, False
+        current_plan = self.get_plan(link.plan_id) or latest_plan
+        if all(
+            step.status in {ExecutionPlanItemStatus.COMPLETED, ExecutionPlanItemStatus.DROPPED}
+            for step in current_plan.plan_steps
+        ):
+            return False, False
         resumed = self._resume_checkpointed_plan_root(
-            self.get_plan(link.plan_id) or latest_plan, root_info, timestamp
+            current_plan,
+            root_info,
+            timestamp,
+            step_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            reason="plan_step_checkpoint_resume",
+            agent_name=agent_name,
+            agent_id=agent_id,
         )
         return False, resumed
 
@@ -1858,41 +2083,58 @@ class PlanCoordinator:
         if selected_policy == PlanStepFailurePolicy.START_ISOLATED_RECOVERY:
             if existing_recovery_id is not None:
                 return selected_policy, False, True, False
-            if root_info.state != ProgressState.WAITING:
-                self.operations.update_main_task_state(link.root_task_id, ProgressState.WAITING, timestamp)
-            recovery_info = self._start_isolated_recovery_for_plan_step_failure(
-                root_info=root_info,
-                step_info=step_info,
-                plan=self.get_plan(link.plan_id) or plan,
-                target_step=target_step,
-                failure_type=failure_type,
-                result_summary=result_summary,
-                timestamp=timestamp,
-                agent_name=agent_name,
-                agent_id=agent_id,
-            )
-            if recovery_info is not None:
-                return selected_policy, False, True, False
-            resumed = self._resume_plan_root_as_partial(root_info, timestamp)
-            self._record_plan_action_once(
-                link.plan_id,
-                link.root_task_id,
+            latest_plan = self.get_plan(link.plan_id) or plan
+            existing_fallback_resume = self._find_plan_action(
+                latest_plan,
                 PlanActionType.RESUME_TASK,
-                "Root task queued to replan because isolated recovery could not be started.",
-                context="plan_step_recovery_fallback_resume",
-                status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
-                reason="isolated_recovery_start_failed",
                 related_task_id=step_task_id,
                 plan_step_id=target_step.step_id,
-                details={"resume_enqueued": resumed, "failure_type": failure_type},
+                reason="isolated_recovery_start_failed",
+            )
+            if existing_fallback_resume is None:
+                if root_info.state != ProgressState.WAITING:
+                    self.operations.update_main_task_state(link.root_task_id, ProgressState.WAITING, timestamp)
+                recovery_info = self._start_isolated_recovery_for_plan_step_failure(
+                    root_info=root_info,
+                    step_info=step_info,
+                    plan=latest_plan,
+                    target_step=target_step,
+                    failure_type=failure_type,
+                    result_summary=result_summary,
+                    timestamp=timestamp,
+                    agent_name=agent_name,
+                    agent_id=agent_id,
+                )
+                if recovery_info is not None:
+                    return selected_policy, False, True, False
+            resumed = self._resume_task_once(
+                link.plan_id,
+                root_info,
+                "Root task queued to replan because isolated recovery could not be started.",
+                reason="isolated_recovery_start_failed",
+                context="plan_step_recovery_fallback_resume",
+                timestamp=timestamp,
+                related_task_id=step_task_id,
+                plan_step_id=target_step.step_id,
+                details={"failure_type": failure_type},
                 agent_name=agent_name,
                 agent_id=agent_id,
-                timestamp=timestamp,
-                match_reason=True,
             )
             return selected_policy, False, False, resumed
 
-        resumed = self._resume_plan_root_as_partial(root_info, timestamp)
+        resumed = self._resume_task_once(
+            link.plan_id,
+            root_info,
+            "Root task queued to replan after a failed runtime plan step.",
+            reason="plan_step_needs_replanning",
+            context="plan_step_replan_resume",
+            timestamp=timestamp,
+            related_task_id=step_task_id,
+            plan_step_id=target_step.step_id,
+            details={"failure_type": failure_type},
+            agent_name=agent_name,
+            agent_id=agent_id,
+        )
         return selected_policy, False, False, resumed
 
     def merge_plan_step_result_and_continue(
@@ -1934,7 +2176,16 @@ class PlanCoordinator:
             plan.current_focus = target_step.title
             plan.updated_at = timestamp
             self._require_save_plan(plan, context="plan_step_yield")
-            resumed = self._resume_checkpointed_plan_root(plan, root_info, timestamp)
+            resumed = self._resume_checkpointed_plan_root(
+                plan,
+                root_info,
+                timestamp,
+                step_task_id=step_task_id,
+                plan_step_id=target_step.step_id,
+                reason="plan_step_checkpoint_yield",
+                agent_name=agent_name,
+                agent_id=agent_id,
+            )
             self._commit_plan_step_link(link, "checkpointed_for_next_work_session", timestamp)
             return {
                 "step_task_id": step_task_id,
@@ -1985,7 +2236,6 @@ class PlanCoordinator:
             latest_terminal_plan.updated_at = timestamp
             self._require_save_plan(latest_terminal_plan, context="plan_steps_terminal_clear")
         if terminal_state == ProgressState.COMPLETED and not next_step_enqueued and all_terminal:
-            resumed = self._resume_plan_root_as_partial(root_info, timestamp)
             self._record_plan_progress_notice_once(
                 link.plan_id,
                 link.root_task_id,
@@ -1999,38 +2249,18 @@ class PlanCoordinator:
                 agent_id=agent_id,
                 timestamp=timestamp,
             )
-            self._record_plan_action_once(
+            resumed = self._resume_task_once(
                 link.plan_id,
-                link.root_task_id,
-                PlanActionType.RESUME_TASK,
+                root_info,
                 "Root task queued to continue after runtime plan-step execution.",
-                context="plan_steps_terminal_resume",
-                status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
                 reason="plan_steps_terminal",
+                context="plan_steps_terminal_resume",
+                timestamp=timestamp,
                 related_task_id=step_task_id,
                 plan_step_id=target_step.step_id,
-                details={"resume_enqueued": resumed, "all_steps_terminal": all_terminal},
+                details={"all_steps_terminal": all_terminal},
                 agent_name=agent_name,
                 agent_id=agent_id,
-                timestamp=timestamp,
-                match_reason=True,
-            )
-        elif selected_policy == PlanStepFailurePolicy.RESUME_ROOT_FOR_REPLAN:
-            self._record_plan_action_once(
-                link.plan_id,
-                link.root_task_id,
-                PlanActionType.RESUME_TASK,
-                "Root task queued to replan after a failed runtime plan step.",
-                context="plan_step_replan_resume",
-                status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
-                reason="plan_step_needs_replanning",
-                related_task_id=step_task_id,
-                plan_step_id=target_step.step_id,
-                details={"resume_enqueued": resumed, "all_steps_terminal": all_terminal},
-                agent_name=agent_name,
-                agent_id=agent_id,
-                timestamp=timestamp,
-                match_reason=True,
             )
 
         self._commit_plan_step_link(link, final_link_status, timestamp)
@@ -2158,13 +2388,11 @@ class PlanCoordinator:
                 or self._build_recovery_result_summary(recovery_info.task, terminal_state)
             )
             action = existing_ready
-            # On re-entry after a split write where original already moved WAITING -> PARTIAL
-            # before enqueue_task ran, recover the resume decision from the stored action.
+            # Resume decision comes from the stored merge_status plus the keyed
+            # RESUME_TASK action (checked inside _resume_task_once), never from
+            # the original task's current state alone.
             should_resume = bool(
-                merge_status == "merged_resumed"
-                and original_info is not None
-                and not original_waiting_on_user
-                and original_info.state in {ProgressState.WAITING, ProgressState.PARTIAL}
+                merge_status == "merged_resumed" and original_info is not None
             )
         else:
             original_can_resume = bool(
@@ -2247,32 +2475,22 @@ class PlanCoordinator:
 
         resumed = False
         if should_resume and original_info is not None:
-            if original_info.state == ProgressState.WAITING:
-                self.operations.update_main_task_state(link.original_task_id, ProgressState.PARTIAL, timestamp)
-            resumed = self.operations.enqueue_task(link.original_task_id, front=True)
-            self._record_plan_action_once(
+            resumed = self._resume_task_once(
                 link.original_plan_id,
-                link.original_task_id,
-                PlanActionType.RESUME_TASK,
+                original_info,
                 "Original task queued to continue from the isolated recovery result.",
-                context="recovery_resume_task",
-                status=PlanActionStatus.COMPLETED if resumed else PlanActionStatus.FAILED,
                 reason="isolated_recovery_result_ready",
+                context="recovery_resume_task",
+                timestamp=timestamp,
                 related_task_id=link.affected_subtask_id,
                 recovery_task_id=recovery_task_id,
                 plan_step_id=link.affected_step_id,
                 branch_id=link.branch_id,
-                details={**details, "resume_enqueued": resumed},
+                details=details,
                 agent_name=agent_name,
                 agent_id=agent_id,
-                timestamp=timestamp,
+                require_waiting=True,
             )
-        elif (
-            merge_status == "merged_resumed"
-            and original_info is not None
-            and original_info.state == ProgressState.IN_PROGRESS
-        ):
-            resumed = True
 
         self._commit_recovery_link(link, "resumed" if resumed else merge_status, timestamp)
         self._logger.info(

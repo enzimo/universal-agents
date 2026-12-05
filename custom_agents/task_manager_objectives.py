@@ -1519,7 +1519,9 @@ class ObjectiveCoordinator:
         stored Objective inside one store transaction
         (``_apply_task_end_review``), so an agent's edit saved meanwhile stays
         and the review is never refused for it. A failed save is logged with
-        its conclusion and the task end goes on.
+        its conclusion and re-raised as ``ObjectiveSaveFailed`` so the
+        terminalization engine can retry the review on later passes up to its
+        retry bound.
         """
         objective = self._get_objective_record(objective_id)
         if objective is None:
@@ -1545,7 +1547,7 @@ class ObjectiveCoordinator:
             reviewed = self._commit_change(objective.objective_id, apply_review)
         except ObjectiveSaveFailed:
             self._log_skipped(objective.objective_id, f"task_end_review:{review.conclusion or 'not_recorded'}")
-            reviewed = None
+            raise
         if reviewed is not None and review.decided_status:
             self.operations.emit_activity(
                 activity_type=TaskActivityType.OBJECTIVE_UPDATED,
